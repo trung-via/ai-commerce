@@ -4019,6 +4019,73 @@ function Get-AuthenticodeSignature($LiteralPath) {
     }
 
 
+@pytest.mark.parametrize("change, expected", [
+    ("none", "DETERMINATE"), ("ran", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
+    ("history", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
+    ("action", "PROJECT_DEMAND_TASK_UNPROVEN"), ("instance", "PROJECT_DEMAND_TASK_UNPROVEN"),
+    ("d5", "PROJECT_DEMAND_TASK_UNPROVEN"), ("snapshot-drift", "DRIFT"),
+])
+def test_project_rebind_old_disabled_task_marker_proof_offline(change, expected):
+    """Execute the native snapshot functions against synthetic task and journal values."""
+    shell = shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell 7 not installed")
+    script = ca._CLEAN_9444_PROJECT_REBIND.split("function Get-RebindHash", 1)[1]
+    functions = "function Get-RebindHash" + script.split("\n$key = $null", 1)[0]
+    harness = r"""
+$ErrorActionPreference = 'Stop'
+$journalState = if ($case -ceq 'history') { 'COMPLETE' } else { 'FRESH' }
+$env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+$env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS = 'test-configured-action'
+function Test-ResetIdle($task) { !$task.Enabled -and $task.State -eq 1 -and $case -cne 'instance' }
+function Get-ReconcileRegistrationBaseStatus($task) { 'OK' }
+function Get-ReconcileDemandActionStatus($task) {
+    if ($case -ceq 'action') { 'CONFLICT_DEMAND_ARGS' } else { 'OK' }
+}
+function Get-ResetSnapshot($task) { $task.Xml }
+function Get-ResetAutostartMarker($key) { $key.Pending }
+function Get-RebindD5 {
+    if ($case -ceq 'd5') { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    'ABSENT'
+}
+$task = [pscustomobject]@{
+    Xml = 'original task XML and ACL image'; Enabled = $false; State = 1
+    LastRunTime = [datetime]'1999-11-30'; LastTaskResult = 0x41303; NumberOfMissedRuns = 0
+    Definition = @{ Triggers = @() }
+}
+if ($case -ceq 'ran') {
+    $task.LastRunTime = [datetime]'2026-11-18'
+    $task.LastTaskResult = 0
+}
+$state = [pscustomobject]@{ Pending = $true }
+$state | Add-Member ScriptMethod GetValueNames { @('AutostartPending') }
+$state | Add-Member ScriptMethod GetValue { param($name) return $null }
+try {
+    $snapshot = Get-RebindSnapshot $task $state
+    $prior = ConvertFrom-Json -InputObject $snapshot
+    if (!$prior.pending -or !$prior.history.never -or $prior.task -cne $task.Xml) { throw 'BAD_PROOF' }
+    if ($case -ceq 'snapshot-drift') {
+        $task.Xml += '-changed'
+        if ((Get-RebindHash (Get-RebindSnapshot $task $state)) -cne (Get-RebindHash $snapshot)) { 'DRIFT' }
+    } else { 'DETERMINATE' }
+} catch { $_.Exception.Message }
+"""
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-Command",
+         "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"],
+        input=f"$case = '{change}'\n" + functions + harness,
+        text=True, capture_output=True, timeout=20,
+    )
+    assert result.returncode == 0 and not result.stderr
+    assert result.stdout.strip() == expected
+    native = ca._CLEAN_9444_PROJECT_REBIND
+    assert native.count(".RegisterTaskDefinition(") == 1
+    assert ".RegisterTaskDefinition($name, $definition, 52," in native
+    assert native.index("$key.SetValue('ProjectDemandRebind',") < native.index(".RegisterTaskDefinition(")
+    assert native.index(".RegisterTaskDefinition(") < native.index("Remove-ReconciledAutostartMarker $key")
+    assert all(forbidden not in native for forbidden in (".DeleteTask(", ".RunEx(", "[Diagnostics.Process]::Start("))
+
+
 def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444, monkeypatch):
     for forbidden in (
         ".RegisterTaskDefinition(", ".RunEx(", ".CreateSubKey(",
