@@ -164,7 +164,7 @@ def test_registered_doorbell_rejects_foreign_port_and_legacy_issue_selector(monk
 @pytest.mark.parametrize(("fault", "expected"), [
     (None, doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
     ("slugged", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-    ("unconfigured-alias", "PROJECT_USER_TURN_UNVERIFIED"),
+    ("unconfigured-alias", "PROJECT_ALIAS_RECONCILE_REQUIRED"),
     ("near-alias", "PROJECT_USER_TURN_UNVERIFIED"),
     ("near-project", "PROJECT_USER_TURN_UNVERIFIED"),
     ("wrong-post-project", "PROJECT_USER_TURN_UNVERIFIED"),
@@ -186,7 +186,8 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
                       "unconfigured-alias": alias, "near-alias": alias + "-other",
                       "near-project": "g-p-fixture2-ai-commerce", "wrong-post-project": "g-p-other-ai-commerce"}
     selection = doorbell.ProjectSelection(
-        "g-p-fixture", "fixture-account", alias if fault in slugged_routes and fault != "unconfigured-alias" else None)
+        "g-p-fixture", "fixture-account" if fault == "account" else None,
+        alias if fault in slugged_routes and fault != "unconfigured-alias" else None)
     binding = replace(BIND, chat_url=selection.project_url)
     server = URL.replace("/c/", f"/g/{slugged_routes.get(fault, selection.project_id)}/c/")
     ephemeral = server.rsplit("/", 1)[0] + "/local-chatgpt%3Afixture"
@@ -200,7 +201,11 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            assert (args["account_id"], args["text"], args["url"]) == (selection.account_id, message, self.url)
+            assert (args["text"], args["url"]) == (message, self.url)
+            if fault == "account":
+                assert args["account_id"] == selection.account_id
+            else:
+                assert "account_id" not in args and args["projectHome"] == selection.project_url
             if script == doorbell._CHECK:
                 return "ACCOUNT_UNPROVEN" if fault == "account" else "READY"
             if script == doorbell._PRE_STAGE_REFS:
@@ -264,7 +269,7 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
             duplicate.target_id = "d" * 32
             context.pages.append(duplicate)
 
-    clock = iter((0, 1, 6, 7))
+    clock = iter((0, 1, 6, 7, 8))
     monkeypatch.setattr(doorbell.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(doorbell.time, "sleep", transition)
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
@@ -285,7 +290,13 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
         assert calls == ["stage", "fence", "send", "observe-ephemeral", "observe-server", "observe-server"]
     else:
         assert result.chat_url is None and result.turn_ref is None
-        if fault in slugged_routes and fault != "duplicate-alias":
+        if fault == "unconfigured-alias":
+            assert calls == ["stage", "fence", "send", "observe-ephemeral", "observe-server"]
+            observed = adapter.project_decision_ui(
+                binding=binding, selection=selection, message=message, revalidate=lambda: None,
+                document=document, observe=True)
+            assert observed.code == "PROJECT_ALIAS_RECONCILE_REQUIRED" and not observed.staged
+        elif fault in slugged_routes and fault != "duplicate-alias":
             assert calls == ["stage", "fence", "send", "observe-ephemeral"]
     assert result.staged == ("send" in calls)
     assert calls.count("send") <= 1
@@ -297,11 +308,67 @@ def test_project_selection_rejects_configured_alias_for_another_project():
             doorbell.ProjectSelection("g-p-fixture", "fixture-account", alias)
 
 
+def test_project_first_binding_direct_loads_without_reusing_existing_project_tabs(monkeypatch):
+    selection = doorbell.ProjectSelection("g-p-fixture", chat_route_alias="g-p-fixture-ai-commerce")
+    binding = ResolvedBinding(BIND.route_id, BIND.generation, selection.project_url, BIND.cdp_endpoint)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    events = []
+    old = SimpleNamespace(url=selection.project_url)
+
+    class FreshPage:
+        url = "about:blank"
+
+        def goto(self, url, *, wait_until, timeout):
+            assert (url, wait_until, timeout) == (selection.project_url, "load", 10000)
+            self.url = url
+            events.append("direct-load")
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return 2500
+            assert args["documentClock"] == 2500
+            if script == doorbell._CHECK:
+                return "READY"
+            assert script == doorbell._PRE_STAGE_REFS
+            return []
+
+    fresh = FreshPage()
+
+    def new_page():
+        assert events == ["reserved"]
+        context.pages.append(fresh)
+        return fresh
+
+    def session(page):
+        assert page is fresh
+        info = {"type": "page", "targetId": "a" * 32, "browserContextId": "b" * 32, "url": page.url}
+        return SimpleNamespace(send=lambda method: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[old], new_page=new_page, new_cdp_session=session)
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == BIND.cdp_endpoint
+        yield SimpleNamespace(contexts=[context])
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+    captured = []
+    result = adapter.project_decision_ui(
+        binding=binding, selection=selection, message="[AI COMMERCE PROJECT DECISION WAKE]\nfixture",
+        revalidate=lambda: None, capture=captured.append, before_open=lambda: events.append("reserved"),
+    )
+    assert result.code == "READY" and not result.staged
+    assert len(captured) == 1 and captured[0].clock == 2500 and captured[0].prior_refs == ()
+    assert events == ["reserved", "direct-load"] and context.pages == [old, fresh]
+
+
 def test_registered_doorbell_scripts_require_fresh_exact_user_reference():
     """Exercise the production JS on fake page primitives, including the synchronous click fence."""
     import json
     import shutil
     import subprocess
+
+    from ai_commerce.wakehub_runtime import runner
 
     node = shutil.which("node")
     if node is None:
@@ -311,6 +378,7 @@ const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const args = input.args;
 const check = eval(input.check), click = eval(input.click), prove = eval(input.prove);
 const existing = eval(input.existing);
+const refs = eval(input.refs), activation = eval(input.activation), agy = eval(input.agy);
 globalThis.location = {href:args.url};
 Object.defineProperty(globalThis, 'performance', {value:{timeOrigin:args.documentClock}});
 globalThis.getComputedStyle = el => ({visibility:el.hidden ? 'hidden' : 'visible', opacity:el.opacity});
@@ -327,7 +395,9 @@ const fresh = node(args.text, {'data-message-id':'turn-new'});
 fresh.closest = selector => selector.startsWith('[data-message-id]') ? fresh : null;
 let roles = [], ids = [old], clicks = 0;
 let login = [], workspace = [], prompts = [], attachments = [], buttons = [], busy = [], covered = null;
-let verification = [], totalNodes = [], accounts = [], projectLinks = [];
+let verification = [], totalNodes = [], accounts = [], projectLinks = [], bubbles = [], namedLinks = [];
+let forbidAccountLookup = false;
+let mains = [node()], composers = [editor];
 const prompt = node();
 prompt.getBoundingClientRect = () => ({width:20, height:20});
 const button = node();
@@ -339,21 +409,26 @@ button.click = () => { clicks++; roles.push(fresh); ids.push(fresh); };
 editor.parentElement = {tagName:'FORM', querySelectorAll:selector => selector === args.send ? buttons : attachments};
 globalThis.document = {
   readyState: 'complete',
+  visibilityState: 'visible',
   querySelector: selector => document.querySelectorAll(selector)[0] || null,
   elementFromPoint: x => (x < 10 ? editor : button) === covered ? prompt : x < 10 ? editor : button,
   querySelectorAll: selector => {
-    if (selector === 'main') return [node()];
-    if (selector === args.composer) return [editor];
+    if (selector === 'main') return mains;
+    if (selector === args.composer) return composers;
     if (selector === args.login) return login;
     if (selector === args.stop) return busy;
     if (selector === args.work) return workspace;
-    if (selector === '[data-account-id]') return accounts;
+    if (selector === '[data-account-id]') {
+      if (forbidAccountLookup) throw Error('new Project inspected the legacy marker');
+      return accounts;
+    }
     if (selector === 'nav a[href], aside a[href]') return projectLinks;
+    if (selector === 'a[href]') return namedLinks;
     if (selector.includes('[role="alertdialog"]')) return prompts;
     if (selector.includes('one-time-code')) return verification;
     if (selector === '*') return totalNodes;
     if (selector === 'main [data-message-author-role="user"]') return roles;
-    if (selector === 'main [data-message-author-role], main [data-user-message-bubble]') return roles;
+    if (selector === 'main [data-message-author-role], main [data-user-message-bubble]') return [...roles, ...bubbles];
     if (selector === '[data-message-id], [data-turn-id]') return ids;
     return [];
   },
@@ -514,11 +589,19 @@ args.project = true;
 args.account_id = 'fixture-account';
 roles = [candidate('project-turn')];
 ids = roles;
-if (existing(args) !== false) throw Error('project account required');
+if (existing(args) !== false) throw Error('legacy Project account required');
+accounts = [node('', {'data-account-id':'another-owner'})];
+if (existing(args) !== false) throw Error('wrong legacy owner');
 accounts = [node('', {'data-account-id':args.account_id})];
+accounts.push(accounts[0]);
+if (existing(args) !== false) throw Error('duplicate legacy marker');
+accounts.pop();
 if (existing(args) !== false) throw Error('project conversation link required');
 projectLinks = [{href:args.url}];
 if (existing(args) !== 'project-turn') throw Error('project exact USER with corroborated route');
+args.canonicalChatUrl = 'https://chatgpt.com/g/g-p-fixture/c/ba7f841f-a0b9-4acc-b168-0602e2404e21';
+projectLinks = [{href:args.canonicalChatUrl}];
+if (existing(args) !== 'project-turn') throw Error('slugged Project receipt with a canonical history link');
 roles = [roles[0], candidate('project-turn-copy')];
 if (existing(args) !== 'AMBIGUOUS PROJECT TURN') throw Error('ambiguous project USER');
 roles = [];
@@ -527,12 +610,99 @@ editor.textContent = editor.innerText = args.text;
 button.disabled = false;
 args.standbyRefs = [];
 if (click(args) !== false || clicks !== 1) throw Error('project composer is not fresh');
+
+args.url = location.href = 'https://chatgpt.com/g/g-p-fixture/project';
+args.expires_ms = Date.now() + 10000;
+args.action = 'send';
+if (!args.composer.includes('main form [contenteditable="true"][role="textbox"][aria-multiline="true"]'))
+  throw Error('bare Project textbox requires its form selector');
+editor.textContent = editor.innerText = '';
+button.disabled = true;
+ids = [];
+if (check(args) !== 'READY' || JSON.stringify(refs(args)) !== '[]') throw Error('fresh bare Project');
+const stale = node('stale SPA bubble');
+stale.hidden = true;
+mains = [mains[0], stale, stale];
+bubbles = [stale];
+if (refs(args) !== false) throw Error('hidden SPA turn prevents a fresh binding');
+editor.textContent = editor.innerText = args.text;
+button.disabled = false;
+if (agy(args) !== false || clicks !== 1) throw Error('AGY guard must reject the same stale SPA turn');
+bubbles = [];
+ids = [old];
+if (agy(args) !== false || clicks !== 1) throw Error('active old turn prevents AGY send');
+ids = [];
+editor.textContent = editor.innerText = 'owner draft';
+if (check(args) !== 'DRAFT_PRESENT') throw Error('owner draft');
+composers = [editor, node()];
+if (check(args) !== 'SURFACE_UNPROVEN') throw Error('multiple visible composers');
+
+composers = [editor];
+editor.textContent = editor.innerText = '';
+button.disabled = true;
+delete args.account_id;
+args.projectHome = args.url;
+const home = Object.assign(node('AI COMMERCE', {'aria-current':'page'}), {href:args.projectHome});
+namedLinks = [home];
+accounts = [];
+forbidAccountLookup = true;
+const selected = activation(args);
+if (!selected.selected || selected.project !== args.projectHome || selected.blocked)
+  throw Error('owner-selected Project without account markup');
+if (check(args) !== 'READY' || JSON.stringify(refs(args)) !== '[]') throw Error('fresh Project without account markup');
+editor.textContent = editor.innerText = 'owner draft';
+if (check(args) !== 'DRAFT_PRESENT') throw Error('account-free Project has a draft');
+editor.textContent = editor.innerText = '';
+composers = [editor, node()];
+if (check(args) !== 'SURFACE_UNPROVEN') throw Error('account-free Project has ambiguous composers');
+composers = [editor];
+namedLinks = [home, home];
+if (check(args) !== 'SURFACE_UNPROVEN') throw Error('multiple visible Projects');
+namedLinks = [home];
+home.href += '-wrong';
+if (check(args) !== 'SURFACE_UNPROVEN') throw Error('wrong Project');
+home.href = args.projectHome;
+login = [prompt];
+if (!activation(args).blocked || check(args) !== 'SURFACE_UNPROVEN') throw Error('signed-out Project');
+login = [];
+editor.focus = () => { document.activeElement = editor; };
+editor.dispatchEvent = () => {};
+globalThis.InputEvent = class {};
+globalThis.window = {getSelection: () => ({removeAllRanges() {}, addRange() {}})};
+document.createRange = () => ({selectNodeContents() {}, collapse() {}});
+document.execCommand = (command, _ui, text) => {
+  if (command !== 'insertText') return false;
+  editor.textContent = editor.innerText = text;
+  button.disabled = false;
+  return true;
+};
+args.action = 'stage';
+home.href += '-wrong';
+if (agy(args) !== false || editor.textContent !== '') throw Error('Project drift before AGY staging');
+home.href = args.projectHome;
+if (agy(args) !== true || editor.textContent !== args.text) throw Error('account-free AGY staging');
+args.action = 'send';
+performance.timeOrigin++;
+if (agy(args) !== false || clicks !== 1) throw Error('document drift before AGY Send');
+performance.timeOrigin--;
+if (JSON.stringify(agy(args)) !== '[]' || clicks !== 2) throw Error('account-free AGY Send');
+if (agy(args) !== false || clicks !== 2) throw Error('duplicate AGY Send');
+
+args.url = location.href = args.canonicalChatUrl.replace('/g-p-fixture/c/', '/g-p-fixture-ai-commerce/c/');
+roles = [candidate('account-free-turn')];
+ids = roles;
+projectLinks = [{href:args.canonicalChatUrl}];
+if (existing(args) !== 'account-free-turn') throw Error('account-free slugged readback');
+namedLinks = [];
+if (existing(args) !== false) throw Error('Project drift before readback');
 """
     result = subprocess.run(
         [node, "-e", program],
         input=json.dumps({
             "check": doorbell._CHECK, "click": doorbell._CLICK, "prove": doorbell._PROVE,
             "existing": doorbell._EXISTING_USER_TURN,
+            "refs": doorbell._PRE_STAGE_REFS, "agy": doorbell._PROJECT_AGY_ACTION,
+            "activation": runner._PROJECT_ACTIVATION_PAGE,
             "issueText": doorbell._doorbell_text("github-issue-created-v1:" + "b" * 64,
                                                  "trung-via/ai-commerce", send_only=True),
             "args": {**doorbell._ARGS, "url": URL, "documentClock": 100,

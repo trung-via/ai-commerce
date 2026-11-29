@@ -63,6 +63,154 @@ def event(mode, operation, parameters, *, comment=None):
     return result
 
 
+class WakeHubProjectActivationTests(unittest.TestCase):
+    """Synthetic future protected workflow envelope. No native access or writes outside fixtures."""
+
+    @contextmanager
+    def dispatch(self, *, allow_start=False, allow_rebind=False):
+        operation = "activate_wakehub_project"
+        parameters = {"allow_setup_chrome_start": True} if allow_start else {}
+        if allow_rebind:
+            parameters["allow_demand_task_rebind"] = True
+        payload = event("write", operation, parameters)
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload["comment"].update(id=43, created_at=now, updated_at=now)
+        payload["issue"]["id"] = 97
+        for user in (payload["repository"]["owner"], payload["issue"]["user"],
+                     payload["comment"]["user"], payload["sender"]):
+            user.update(id=31, type="User")
+        sha = "a" * 40
+        env = {
+            "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_REPOSITORY": hostops.REPO,
+            "GITHUB_REPOSITORY_OWNER": hostops.OWNER, "GITHUB_ACTOR": hostops.OWNER,
+            "GITHUB_TRIGGERING_ACTOR": hostops.OWNER, "GITHUB_REF": "refs/heads/main",
+            "GITHUB_WORKFLOW_REF": hostops.REPO + "/.github/workflows/issue-ingress.yml@refs/heads/main",
+            "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "AI-COMMERCE-HOSTOPS-01",
+            "GITHUB_RUN_ID": "937", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": sha,
+            "GITHUB_WORKFLOW_SHA": sha, "HOSTOPS_NATIVE_WORKFLOW_SHA": sha,
+            "HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH": "WakeHubChatEnrollment.v1",
+        }
+        request = hostops.parse_event(payload, "write")
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            env.update(RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(temp / "synthetic-event.json"))
+            with patch.object(hostops, "os", SimpleNamespace(name="nt", environ=env)), \
+                 patch.object(hostops, "_exec_v1_runner_temp", return_value=temp):
+                yield payload, env, hostops._project_activation_receipt(request, payload), temp
+
+    def test_requires_exact_setup_grant_and_owner_comment(self):
+        operation = "activate_wakehub_project"
+        parsed = hostops.parse_event(event("write", operation, {}), "write")
+        with self.assertRaisesRegex(hostops.Denied, "^PROTECTED_HOSTOPS_ONLY$"):
+            hostops.perform(parsed)
+        with self.assertRaisesRegex(hostops.Denied, "^INVALID_PARAMETERS$"):
+            hostops.parse_event(event("write", operation, {"project_id": "private"}), "write")
+        for parameter in ("allow_setup_chrome_start", "allow_demand_task_rebind"):
+            for invalid in (False, 1, "true"):
+                with self.assertRaisesRegex(hostops.Denied, "^INVALID_PARAMETERS$"):
+                    hostops.parse_event(event("write", operation, {parameter: invalid}), "write")
+        with self.assertRaisesRegex(hostops.Denied, "^INVALID_PARAMETERS$"):
+            hostops.parse_event(event("write", operation, {
+                "allow_setup_chrome_start": True, "allow_demand_task_rebind": True}), "write")
+        with self.assertRaisesRegex(hostops.Denied, "^EXACT_WRITE_APPROVAL_REQUIRED$"):
+            hostops.parse_event(event("write", operation, {}, comment="APPROVE WRITE #18"), "write")
+
+    def test_generic_wrong_marker_and_wrong_binding_never_reach_native(self):
+        with self.dispatch() as (payload, env, receipt, temp), \
+             patch.object(hostops, "_project_activation_outcome") as native:
+            output = temp / "personal-hostops-project-activation-937-1.json"
+            for marker in (None, "WakeHubChatEnrollment.v1"):
+                if marker is not None:
+                    env[hostops._PROJECT_DISPATCH_ENV] = marker
+                self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
+                self.assertEqual(receipt["code"], "PROTECTED_HOSTOPS_ONLY")
+                self.assertFalse(output.exists())
+            env[hostops._PROJECT_DISPATCH_ENV] = hostops._PROJECT_DISPATCH
+            for bad_output in (temp / "personal-hostops-result.json",
+                               temp / "personal-hostops-project-activation-937-2.json"):
+                self.assertEqual(hostops._write_project_activation(payload, receipt, bad_output), 2)
+                self.assertFalse(bad_output.exists())
+            for key, bad in (("HOSTOPS_NATIVE_WORKFLOW_SHA", "b" * 40), ("GITHUB_RUN_ATTEMPT", "2"),
+                             ("RUNNER_NAME", "AI-COMMERCE-EF02-02")):
+                with patch.dict(env, {key: bad}):
+                    self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
+            self.assertFalse(output.exists())
+            native.assert_not_called()
+
+    def test_verified_synthetic_dispatch_binds_receipt_and_excludes_replay(self):
+        self.check_verified_dispatch(allow_start=False)
+
+    def test_verified_synthetic_setup_start_keeps_unknown_receipt(self):
+        self.check_verified_dispatch(allow_start=True)
+
+    def test_verified_synthetic_dispatch_binds_rebind_only(self):
+        self.check_verified_dispatch(allow_start=False, allow_rebind=True)
+
+    def check_verified_dispatch(self, *, allow_start, allow_rebind=False):
+        from ai_commerce.wakehub_runtime import runner as runtime
+
+        with self.dispatch(allow_start=allow_start, allow_rebind=allow_rebind) as (
+            payload, env, receipt, temp
+        ), ExitStack() as stack:
+            env[hostops._PROJECT_DISPATCH_ENV] = hostops._PROJECT_DISPATCH
+            output = temp / "personal-hostops-project-activation-937-1.json"
+            root = hostops.ROOTS["workspace"]
+            sha = env["GITHUB_SHA"]
+            owner = (temp, 7, "S-1-5-21-17")
+            desktop = "d" * 64
+            config, pin = temp / "chrome.json", "e" * 64
+            run = dict(source_sha=sha, source_digest="b" * 64, desktop=desktop, session=owner[1], sid=owner[2],
+                       config=str(config), config_digest=pin, nonce="c" * 32,
+                       instance="12345678-1234-1234-1234-123456789abc")
+            api = f"{runtime._API}/repos/{runtime.REPOSITORY}"
+            issue_url = f"{api}/issues/17"
+            comment_url = f"{api}/issues/comments/43"
+            github = {issue_url: dict(payload["issue"], url=issue_url, repository_url=api),
+                      comment_url: dict(payload["comment"], url=comment_url, issue_url=issue_url)}
+
+            def activate(repo, actual_owner, actual_desktop, source_sha, authorize, *, allow_setup_chrome_start,
+                         allow_demand_task_rebind=False):
+                self.assertEqual((repo, actual_owner, actual_desktop, source_sha), (root, owner, desktop, sha))
+                self.assertIs(allow_setup_chrome_start, allow_start)
+                self.assertIs(allow_demand_task_rebind, allow_rebind)
+                authorize()
+                return code
+
+            status, code = (("UNKNOWN_EFFECT", runtime._LAUNCH_UNKNOWN) if allow_start
+                            else ("OBSERVED", runtime._PROJECT_DEMAND_REBOUND if allow_rebind
+                                  else runtime._PROJECT_ACTIVATED))
+            health = "CHROME_ABSENT" if allow_start else "CHROME_OWNED"
+            native = Mock(side_effect=activate)
+            for module, attribute, fake in (
+                (hostops, "_supervisor_source", Mock(return_value=run["source_digest"])),
+                (hostops, "_supervisor_expected_registration", Mock(return_value=(temp / "pythonw.exe", "args"))),
+                (hostops, "_supervisor_task", Mock(return_value=run["instance"])),
+                (hostops, "_read_supervisor_health", Mock(return_value={"pid": 5, "health": health})),
+                (hostops, "_supervisor_upgrade_enrollment_pending", Mock(return_value=False)),
+                (hostops, "_exec_v1_event_path", Mock(return_value=Path(env["GITHUB_EVENT_PATH"]))),
+                (hostops, "_exec_v1_read_event", Mock(return_value=payload)),
+                (acquisition, "_native_operator", Mock(return_value=owner)),
+                (runtime, "_supervisor_owner_session", Mock(return_value=(owner, desktop))),
+                (runtime, "_supervisor_slot", lambda name: nullcontext()),
+                (runtime, "_supervisor_deployment_value", lambda name: json.dumps(run) if name == "Run" else None),
+                (runtime, "_resolve_runtime_config", Mock(return_value=(config, pin))),
+                (runtime, "_activate_project_config", native),
+                (runtime.GitHubIssueCreatedSource, "_read_json", Mock(side_effect=lambda url, *a, **kw: github[url])),
+            ):
+                stack.enter_context(patch.object(module, attribute, fake))
+            self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2 if allow_start else 0)
+            raw = output.read_bytes()
+            self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": code,
+                "source_sha": sha, "workflow_sha": sha, "run_id": "937", "run_attempt": "1"})
+            self.assertEqual(runtime.GitHubIssueCreatedSource._read_json.call_count, 4)
+            self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
+            self.assertEqual(output.read_bytes(), raw)
+            native.assert_called_once()
+            self.assertTrue(acquisition._native_operator.call_args_list)
+            self.assertTrue(all(call.kwargs == {"protocol_only": not (allow_start or allow_rebind)}
+                                for call in acquisition._native_operator.call_args_list))
+
+
 class WakeHubEnrollmentTests(unittest.TestCase):
     def test_selection_preparation_requires_owner_approval_and_has_no_input_fields(self):
         operation = "prepare_wakehub_chat_enrollment"

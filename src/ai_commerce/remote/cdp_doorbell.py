@@ -113,6 +113,12 @@ const matches = () => {
 const sameDocument = () => !args.documentClock || performance.timeOrigin === args.documentClock;
 const sameRoute = () => args.documentClock ? location.href === args.url :
   location.href.replace(/\\/$/,'') === args.url;
+const projectLinks = () => visible('a[href]').filter(link => link.innerText.trim() === 'AI COMMERCE');
+const projectSelection = (home, links = projectLinks()) =>
+ links.length === 1 && links[0].href === home &&
+ (location.href !== home || ['page', 'true'].includes(links[0].getAttribute('aria-current')));
+const projectMatches = () => !args.project || (args.projectHome ?
+ projectSelection(args.projectHome) : !!args.account_id);
 const accountMatches = () => {
  if (!args.account_id) return true;
  const accounts = document.querySelectorAll('[data-account-id]');
@@ -162,6 +168,7 @@ const turnRefs = () => {
 };
 const inspect = (expectText = false) => {
  if (!sameDocument() || !sameRoute()) return 'TARGET_PAGE_CHANGED';
+ if (!projectMatches()) return 'SURFACE_UNPROVEN';
  if (!accountMatches()) return 'ACCOUNT_UNPROVEN';
  if (surfaceBlocked() || (args.project && document.readyState !== 'complete')) return 'SURFACE_UNPROVEN';
  const boxes = visible(composerSel);
@@ -242,8 +249,8 @@ _CLICK_BODY = """
 _CLICK = "(args) => { " + _GUARD + _CLICK_BODY + "}"
 _PROJECT_AGY_ACTION = "(args) => { " + _GUARD + """
  if (!Number.isSafeInteger(args.expires_ms) || Date.now() >= args.expires_ms ||
-     !args.project || !args.documentClock || !args.account_id) return false;
- if (args.action === 'stage' && turnRefs() && sameRoute() && sameDocument() && accountMatches()) {
+     !args.project || !args.documentClock) return false;
+ if (args.action === 'stage' && turnRefs()) {
 """ + _INSERT_BODY + """
  }
  if (args.action === 'send') {
@@ -270,7 +277,7 @@ _PROVE = "(args) => { " + _GUARD + """
 }"""
 
 _PRE_STAGE_REFS = "(args) => { " + _GUARD + """
- return sameDocument() && sameRoute() && accountMatches() && turnRefs();
+ return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
 }"""
 _AGY_SURFACE_READY = "(args) => { " + _GUARD + """
  return document.readyState === 'complete' && document.querySelectorAll('*').length <= 20000 &&
@@ -279,8 +286,9 @@ _AGY_SURFACE_READY = "(args) => { " + _GUARD + """
 _EXISTING_USER_TURN = "(args) => { " + _GUARD + """
  if (!args.documentClock || document.readyState !== 'complete' ||
      document.querySelectorAll('*').length > 20000 ||
-     (args.project ? (!sameDocument() || !sameRoute() || !accountMatches() || surfaceBlocked() ||
-       ![...document.querySelectorAll('nav a[href], aside a[href]')].some(a => a.href === args.url)) :
+     (args.project ? (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() || surfaceBlocked() ||
+       ![...document.querySelectorAll('nav a[href], aside a[href]')].some(
+         a => a.href === args.url || a.href === args.canonicalChatUrl)) :
        typeof inspect() === 'string') || visible(
        'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"], ' +
        'main[aria-busy="true"], main [role="progressbar"]'
@@ -327,7 +335,8 @@ _EXISTING_USER_TURN = "(args) => { " + _GUARD + """
 }"""
 
 _PROJECT_COMPETING_TURN = "(args) => { " + _GUARD + """
- return document.readyState !== 'complete' || document.querySelectorAll('*').length > 20000 ||
+ return (args.projectHome && (!sameDocument() || !sameRoute() || !projectMatches() || surfaceBlocked())) ||
+   document.readyState !== 'complete' || document.querySelectorAll('*').length > 20000 ||
    matches().length > 0 || [...document.querySelectorAll('main [data-message-author-role="user"]')].some(
      turn => turn.textContent.replace(/\\r\\n/g,'\\n') === args.text.replace(/\\n/g,''));
 }"""
@@ -1151,12 +1160,13 @@ class LocalUISurface:
 @dataclass(frozen=True, repr=False)
 class ProjectSelection:
     project_id: str
-    account_id: str
+    account_id: str | None = None
     chat_route_alias: str | None = None
 
     def __post_init__(self) -> None:
         if (type(self.project_id) is not str or not re.fullmatch(r"g-p-[A-Za-z0-9_-]{1,128}", self.project_id)
-                or type(self.account_id) is not str or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", self.account_id)
+                or (self.account_id is not None and (
+                    type(self.account_id) is not str or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", self.account_id)))
                 or (self.chat_route_alias is not None and (
                     type(self.chat_route_alias) is not str or not re.fullmatch(
                         re.escape(self.project_id) + r"-[a-z0-9]+(?:-[a-z0-9]+)*", self.chat_route_alias)
@@ -1164,7 +1174,15 @@ class ProjectSelection:
             raise ValueError("PROJECT_SELECTION_INVALID")
 
     def identity(self) -> dict[str, str]:
-        return {"project_id": self.project_id, "account_id": self.account_id}
+        fields = {"project_id": self.project_id}
+        if self.account_id is not None:
+            fields["account_id"] = self.account_id
+        return fields
+
+    def page_witness(self) -> dict[str, str]:
+        if self.account_id is None:
+            return {"projectHome": self.project_url}
+        return {"account_id": self.account_id}
 
     @property
     def project_url(self) -> str:
@@ -1287,7 +1305,7 @@ class LocalChromeDoorbellAdapter:
                 or (before_send is not None and not self.allow_submit)):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         start_url = selection.project_url
-        args = {**_ARGS, "url": start_url, "text": message, "account_id": selection.account_id,
+        args = {**_ARGS, "url": start_url, "text": message, **selection.page_witness(),
                 "project": True, "standbyRefs": [], "priorRefs": list(prior_refs)}
         possible_send = False
         try:
@@ -1306,15 +1324,12 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("TARGET_PAGE_CHANGED")
                     return commitment, clock
 
-                def new_chat_candidates(*, skip_drafts=False):
+                def new_chat_candidates(only=None):
                     candidates = []
                     for candidate in context.pages:
-                        if candidate.url == start_url:
+                        if candidate.url == start_url and (only is None or candidate is only):
                             identity, clock = witness(candidate, start_url)
                             if identity not in unavailable_documents and (document is None or identity == document):
-                                if skip_drafts and candidate.evaluate(
-                                        _CHECK, {**args, "documentClock": clock}) == "DRAFT_PRESENT":
-                                    continue
                                 candidates.append((candidate, identity, clock))
                     return candidates
 
@@ -1322,13 +1337,15 @@ class LocalChromeDoorbellAdapter:
                     revalidate()
                     pages = [(page, page.url) for page in context.pages]
                     matches = []
+                    unverified_alias = False
                     server_pages = [(page, url, chat_id) for page, url in pages
                                     if (chat_id := selection.chat_id(url)) is not None]
                     if len(server_pages) > 64:
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
                     for page, url, chat_id in server_pages:
                         identity, clock = witness(page, url)
-                        read_args = {**args, "url": url, "documentClock": clock}
+                        read_args = {**args, "url": url, "documentClock": clock,
+                                     "canonicalChatUrl": f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"}
                         if identity != document or (known_url is not None and url != known_url):
                             if (page.evaluate(_PROJECT_COMPETING_TURN, read_args) is not False or
                                     any(other is not page and other_id == chat_id
@@ -1341,52 +1358,72 @@ class LocalChromeDoorbellAdapter:
                         if (type(ref) is str and _UI_TURN_REF.fullmatch(ref) and ref not in prior_refs and
                                 witness(page, url) == (identity, clock)):
                             matches.append((url, ref))
+                    if selection.chat_route_alias is None and known_url is None:
+                        for page, url in pages:
+                            if (type(url) is not str or not _CHAT.fullmatch(url)
+                                    or not url.startswith(f"https://chatgpt.com/g/{selection.project_id}-")):
+                                continue
+                            identity, clock = witness(page, url)
+                            if identity != document:
+                                continue
+                            # This route is only a reconciliation lead. An exact turn on the
+                            # original document cannot itself establish the Project alias.
+                            ref = page.evaluate(_EXISTING_USER_TURN, {**args, "url": url, "documentClock": clock})
+                            unverified_alias |= (type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
+                                                 and ref not in prior_refs and witness(page, url) == (identity, clock))
                     revalidate()
                     if pages != [(page, page.url) for page in context.pages] or browser.contexts != [context]:
-                        return None
+                        return None, False
                     if len(matches) > 1:
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
-                    return matches[0] if matches else None
+                    return (matches[0] if matches else None), unverified_alias
 
                 def observe_turn(code, *, wait):
                     deadline = time.monotonic() + (5 if wait else 0)
                     observed = None
                     while True:
-                        result = correlate()
+                        result, unverified_alias = correlate()
                         if result is not None:
                             if observed is not None and observed != result:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                             observed = result
                             if wait:
                                 time.sleep(0.1)
-                            confirmed = correlate()
+                            confirmed, _ = correlate()
                             if confirmed == result:
                                 return LocalUISendResult(code, staged=possible_send, chat_url=result[0], turn_ref=result[1])
                             if confirmed is not None:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                         if time.monotonic() >= deadline:
-                            return LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=possible_send)
+                            failure = ("PROJECT_ALIAS_RECONCILE_REQUIRED" if unverified_alias
+                                       else "PROJECT_USER_TURN_UNVERIFIED")
+                            return LocalUISendResult(failure, staged=possible_send)
                         time.sleep(0.1)
 
                 if observe:
                     return observe_turn(LOCAL_UI_EXISTING_TURN_RECONCILED, wait=False)
 
-                # A separate decision can open its own page without taking custody of an existing draft.
-                skip_drafts = before_open is not None
-                matching = new_chat_candidates(skip_drafts=skip_drafts)
-                if not matching and before_open is not None:
+                # A fresh reservation gets its own direct load. Existing Project
+                # tabs can carry SPA remnants or drafts and remain untouched.
+                fresh_page = None
+                if before_open is not None:
                     revalidate()
-                    if browser.contexts != [context] or new_chat_candidates(skip_drafts=skip_drafts):
+                    existing = [(page, page.url) for page in context.pages]
+                    if browser.contexts != [context]:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     before_open()
+                    revalidate()
+                    if browser.contexts != [context] or existing != [(page, page.url) for page in context.pages]:
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
                     page = context.new_page()
                     if page.url != "about:blank" or browser.contexts != [context]:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     revalidate()
-                    page.goto(start_url, wait_until="domcontentloaded", timeout=10000)
-                    matching = new_chat_candidates(skip_drafts=skip_drafts)
-                    if len(matching) != 1 or matching[0][0] is not page:
+                    page.goto(start_url, wait_until="load", timeout=10000)
+                    fresh_page = page
+                    if page.url != start_url or page not in context.pages:
                         return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                matching = new_chat_candidates(fresh_page)
                 if len(matching) != 1:
                     return LocalUISendResult("PROJECT_SURFACE_AMBIGUOUS" if matching else "PROJECT_SURFACE_UNVERIFIED")
                 page, identity, clock = matching[0]
@@ -1394,7 +1431,7 @@ class LocalChromeDoorbellAdapter:
 
                 def guard():
                     revalidate()
-                    if new_chat_candidates(skip_drafts=skip_drafts) != [(page, identity, clock)]:
+                    if new_chat_candidates(fresh_page) != [(page, identity, clock)]:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
                 guard()

@@ -9226,6 +9226,496 @@ def test_protected_legacy_health_only_liveness_counterexamples_and_recovery(obse
 
 
 @pytest.fixture
+def synthetic_project_activation(supervisor, monkeypatch):
+    """Synthetic Chrome/owner evidence with real private paths, config resolver and SQLite."""
+    registration, root = supervisor.i["registration"], supervisor.i["root"]
+    owner = supervisor.owner()
+    local, _, principal = owner
+    desktop = r._supervised_desktop(*owner[1:])
+    monkeypatch.setattr(r, "_private_identity", lambda path: principal)
+    monkeypatch.setattr(r, "_supervisor_owner_session", lambda: (owner, desktop))
+    base = local / "AI-Commerce"
+    config = base / "WakeHub/runtime-config.json"
+    config.parent.mkdir(mode=0o700, parents=True)
+    env, chrome = supervisor.i["environment"], supervisor.i["chrome"]
+    chrome_path = env.config_path
+    acq = r.chrome_acquisition
+    monkeypatch.setattr(acq, "_supervisor_9444_config", lambda *args: (env, chrome))
+    monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, chrome))
+    monkeypatch.setattr(acq, "_read_pinned_legacy_json", lambda *args, **kwargs: chrome)
+    monkeypatch.setattr(acq, "_environment_from_value", lambda *args, **kwargs: env)
+    monkeypatch.setattr(acq, "_verify_google_chrome", lambda actual: None)
+    monkeypatch.setattr(r, "_user_runtime_config", lambda local: None)
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("USERPROFILE", str(local))
+    monkeypatch.delenv(r._RUNTIME_CONFIG_ENV, raising=False)
+    monkeypatch.delenv("AI_COMMERCE_WAKEHUB_PROJECT_LEGACY_REGISTRATION", raising=False)
+    monkeypatch.setattr(acq, "_native_operator", lambda: owner)
+    deployment = {}
+    monkeypatch.setattr(r, "_supervisor_deployment_value", deployment.get)
+
+    def store(name, value):
+        if value is None:
+            deployment.pop(name, None)
+        else:
+            deployment[name] = value
+
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
+
+    project_id = "g-p-" + "a" * 32
+    expected = r.ProjectSelection(project_id, chat_route_alias=project_id + "-ai-commerce")
+    url = expected.project_url
+    chat = "ba7f841f-a0b9-4acc-b168-0602e2404e21"
+    link = f"https://chatgpt.com/g/{expected.project_id}/c/{chat}"
+    slugged = f"https://chatgpt.com/g/{expected.chat_route_alias}/c/{chat}"
+    row = dict(url=url, visible=True, clock=1800, project=url,
+               blocked=False, selected=True, canonical=None, canonicalAmbiguous=False,
+               links=[link])
+    visits = []
+
+    def evaluate(script, args):
+        assert "account_id" not in args
+        if script == r._PROJECT_ACTIVATION_PAGE:
+            assert args["projectHome"] in (url, page.url)
+            return row.copy()
+        assert args["projectHome"] == url
+        assert args["url"] == url and args["documentClock"] == row["clock"]
+        assert page.url == url
+        if script == r.cdp_doorbell._CHECK:
+            return "READY"
+        assert script == r.cdp_doorbell._PRE_STAGE_REFS
+        return []
+
+    def goto(target, *, wait_until, timeout):
+        assert wait_until == "load" and timeout == 10000 and target in (link, url)
+        visits.append(target)
+        current = redirect[0] if target == link else url
+        page.url = current
+        row.update(url=current, clock=row["clock"] + 1, selected=current == url)
+
+    redirect = [slugged]
+    page = SimpleNamespace(url=url, evaluate=evaluate, goto=goto)
+    context = SimpleNamespace(pages=[page])
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == env.endpoint
+        yield SimpleNamespace(contexts=[context])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("activation attempted a legacy source, provider launch or Send")
+
+    monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=browser))
+    monkeypatch.setattr(r, "_compose_target", forbidden)
+    monkeypatch.setattr(r, "_launch_agy", forbidden)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "send_wake", forbidden)
+    workspace = local / "agy-workspace"
+    skill = workspace / ".agents/skills/wakehub-project-executor/SKILL.md"
+    skill.parent.mkdir(mode=0o700, parents=True)
+    skill.write_bytes(r._PROJECT_AGY_PROCEDURE.encode("utf-8"))
+    (workspace / "AGENTS.md").touch()
+    executable = workspace / "agy.exe"
+    executable.write_bytes(b"synthetic AGY pin")
+    (workspace / ".agents/mcp_config.json").write_text(json.dumps({"mcpServers": {"wake-browser": {
+        "command": "npx", "args": ["-y", "chrome-devtools-mcp@1.2.3", "--browserUrl", env.endpoint],
+    }}}), encoding="utf-8")
+    monkeypatch.delenv("AI_COMMERCE_WAKEHUB_PROJECT_AGY", raising=False)
+    enrollment = base / r._ENROLLMENT_CONFIG_LOCATION
+    enrollment.parent.mkdir(mode=0o700, parents=True)
+    setup = {
+        "schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration),
+        "journal": str(enrollment.with_name("enrollment.sqlite3")), "chrome_config": str(chrome_path),
+        "enrollment_approval": {"nonce": "e" * 32, "account_id": "historical-account"},
+        "ui_delivery": {
+            "schema": r._UI_DELIVERY_SCHEMA, "chat_target": registration.binding.chat_url,
+            "grants": [{"account_id": "historical-account", "source_key": "f" * 64, "expires_ms": 2**48}],
+            "agy": {
+                "executable": str(executable), "workspace": str(workspace),
+                "executable_sha256": r.bytes_digest(executable.read_bytes()),
+                "skill_sha256": "e" * 64, "model": "pinned-model", "effort": "medium",
+            },
+        },
+    }
+    supervisor.i["save"](enrollment, setup)
+
+    def resolve():
+        return r._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
+
+    def activate(authorize=lambda: None, *, allow_start=False):
+        return r._activate_project_config(root, owner, desktop, registration.source_sha, authorize,
+                                          allow_setup_chrome_start=allow_start)
+
+    return SimpleNamespace(activate=activate, resolve=resolve, root=root, config=config, chrome=chrome_path,
+                           journal=config.with_name("journal.sqlite3"), expected=expected, row=row, context=context,
+                           skill=skill, registration=registration, supervisor=supervisor, enrollment=enrollment,
+                           workspace=workspace, deployment=deployment, visits=visits, redirect=redirect, link=link)
+
+
+def test_synthetic_activation_stops_when_verified_9444_profile_drifts(
+        synthetic_project_activation, monkeypatch):
+    f = synthetic_project_activation
+    env = f.supervisor.i["environment"]
+    changed = replace(env, user_data_dir=env.user_data_dir.with_name("different-profile"))
+
+    def drift():
+        monkeypatch.setattr(r.chrome_acquisition, "_read_supervised_9444_config",
+                            lambda *args: (changed, f.supervisor.i["chrome"]))
+
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_CHROME_UNVERIFIED$"):
+        f.activate(drift)
+    assert not f.config.exists() and not f.visits and not f.supervisor.requests
+
+
+def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synthetic_project_activation, capsysbinary):
+    fixture = synthetic_project_activation
+    assert main(["project-agy-procedure"]) == 0
+    procedure = capsysbinary.readouterr().out
+    assert procedure == fixture.skill.read_bytes()
+    fixture.skill.unlink()
+    fixture.skill.parent.rmdir()
+    legacy_bytes = fixture.chrome.read_bytes()
+    enrollment_bytes = fixture.enrollment.read_bytes()
+    assert fixture.resolve()[0] == fixture.chrome
+    approval_checks = []
+    assert fixture.activate(lambda: approval_checks.append(True)) == "PROJECT_CONFIG_INSTALLED"
+    assert len(approval_checks) == 5
+    assert fixture.visits == [fixture.link, fixture.expected.project_url]
+    assert fixture.skill.read_bytes() == procedure
+    assert fixture.resolve()[0] == fixture.config
+    runtime = r._read_runtime_config(fixture.config, fixture.root)
+    assert runtime.project == fixture.expected and runtime.registration.project_only
+    assert runtime.registration.binding.chat_url == fixture.expected.project_url
+    assert not runtime.direct and runtime.targets == []
+    assert set(runtime.raw["ui_delivery"]) == {"schema", "transport", "agy"}
+    assert runtime.raw["ui_delivery"]["agy"]["model"] == "pinned-model"
+    assert runtime.raw["ui_delivery"]["agy"]["effort"] == "medium"
+    assert runtime.raw[r._PROJECT_WAKE].keys() == {
+        "schema", "project_id", "agy_skill_sha256", "chat_route_alias",
+    }
+    request = r._ProjectDoorbell(runtime.registration.binding, runtime.project, "d" * 64,
+                                 b"[AI COMMERCE PROJECT DECISION WAKE]\nfixture")
+    surface = r.cdp_doorbell.LocalUISurface("e" * 64, 1800, ())
+    prompt = r._agy_prompt(request, None, surface, 2**48, None)
+    envelope = json.loads(prompt.split("\n", 1)[1])
+    action = envelope["action_args"]
+    assert "account_id" not in envelope and "account_id" not in action
+    assert action["projectHome"] == action["url"] == runtime.project.project_url
+    assert action["text"].encode("ascii") == request.canonical_bytes
+    assert envelope["action_script"] == r.cdp_doorbell._PROJECT_AGY_ACTION
+    assert runtime.chrome_lifecycle == "demand-start"
+    assert "marker" not in runtime.raw and "chat_preload" not in runtime.raw
+    assert runtime.journal.path == fixture.journal and not fixture.journal.exists()
+    with pytest.raises(r.RuntimeHold, match="^REGISTERED_TARGET_INDEX_INVALID$"):
+        r.compose_read_only(fixture.config, fixture.root)
+    assert fixture.activate() == "PROJECT_CONFIG_ALREADY_INSTALLED"
+    assert not fixture.journal.exists()
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED" and fixture.journal.exists()
+    assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+    config_bytes, journal_bytes = fixture.config.read_bytes(), fixture.journal.read_bytes()
+    assert fixture.activate() == "PROJECT_CONFIG_ALREADY_INSTALLED"
+    other_route = "https://chatgpt.com/g/g-p-" + "b" * 32 + "/project"
+    fixture.context.pages[0].url = other_route
+    fixture.row.update(url=other_route, project=other_route, canonical=other_route)
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_ALIAS_UNPROVEN$"):
+        fixture.activate()
+    assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
+    assert fixture.chrome.read_bytes() == legacy_bytes
+    assert fixture.enrollment.read_bytes() == enrollment_bytes and fixture.supervisor.requests == []
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("login", "PROJECT_SELECTION_UNPROVEN"),
+    ("ambiguous-pages", "PROJECT_SELECTION_UNPROVEN"), ("wrong-project", "PROJECT_SELECTION_UNPROVEN"),
+    ("invalid-alias", "PROJECT_ALIAS_UNPROVEN"), ("missing-owner-agy", "PROJECT_AGY_OWNER_SELECTION_REQUIRED"),
+    ("different-agy-bytes", "PROJECT_AGY_SKILL_SETUP_REQUIRED"),
+    ("ambiguous-canonical", "PROJECT_ALIAS_UNPROVEN"), ("near-project", "PROJECT_ALIAS_UNPROVEN"),
+    ("journal", "PROJECT_JOURNAL_CONFLICT"), ("legacy-config", "PROJECT_CONFIG_CONFLICT"),
+    ("selection-drift", "PROJECT_SELECTION_UNPROVEN"),
+])
+def test_synthetic_activation_holds_and_preserves_existing_state(synthetic_project_activation, fault, code):
+    fixture = synthetic_project_activation
+    authorize = lambda: None
+    if fault == "login":
+        fixture.row["blocked"] = True
+    elif fault == "ambiguous-pages":
+        fixture.context.pages.append(fixture.context.pages[0])
+    elif fault == "wrong-project":
+        fixture.row["project"] = None
+    elif fault == "invalid-alias":
+        fixture.row["canonical"] = "https://chatgpt.com/g/g-p-" + "b" * 32 + "/project"
+    elif fault == "ambiguous-canonical":
+        fixture.row["canonicalAmbiguous"] = True
+    elif fault == "near-project":
+        url = fixture.expected.project_url.replace("/project", "1-ai-commerce/project")
+        fixture.context.pages[0].url = url
+        fixture.row.update(url=url, project=url, canonical=fixture.expected.project_url)
+    elif fault == "missing-owner-agy":
+        setup = json.loads(fixture.enrollment.read_text(encoding="utf-8"))
+        del setup["ui_delivery"]
+        setup["marker"] = fixture.registration.marker
+        fixture.supervisor.i["save"](fixture.enrollment, setup)
+    elif fault == "different-agy-bytes":
+        fixture.skill.write_bytes(fixture.skill.read_bytes() + b"\n")
+    elif fault == "journal":
+        fixture.journal.write_bytes(b"prior journal custody")
+    elif fault == "legacy-config":
+        old = replace(fixture.registration, evidence_type="GITHUB_AUTHENTICATED")
+        fixture.config.write_text(json.dumps({"schema": "WakeHubRuntimeR1.v1", "registration": asdict(old),
+            "marker": old.marker, "journal": str(fixture.journal), "chrome_config": str(fixture.chrome)}),
+            encoding="utf-8")
+        assert fixture.resolve()[0] == fixture.config
+    else:
+        def authorize():
+            fixture.row["clock"] += 1
+
+    def snapshot():
+        import stat
+
+        root = fixture.config.parent
+        entries = {}
+
+        def capture(path):
+            info = path.lstat()
+            assert not (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ), f"Unexpected link or reparse point in fixture: {path}"
+            relative = path.relative_to(root)
+            if stat.S_ISDIR(info.st_mode):
+                entries[relative] = None
+                for child in path.iterdir():
+                    capture(child)
+            else:
+                assert stat.S_ISREG(info.st_mode), f"Unexpected fixture entry: {path}"
+                entries[relative] = path.read_bytes()
+
+        capture(root)
+        return entries
+
+    before = snapshot()
+    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+        fixture.activate(authorize)
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("redirect", ["canonical", "different_conversation", "prefix_collision"])
+def test_synthetic_activation_holds_without_the_same_canonical_conversation(synthetic_project_activation, redirect):
+    f = synthetic_project_activation
+    if redirect == "canonical":
+        f.redirect[0] = f.link
+    elif redirect == "different_conversation":
+        f.redirect[0] = f.redirect[0].rsplit("/", 1)[0] + "/38f5b358-ebe8-4de5-b21b-8a89d7ea2130"
+    else:
+        f.redirect[0] = f.redirect[0].replace(f.expected.project_id + "-", f.expected.project_id + "2-")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_ALIAS_UNPROVEN$"):
+        f.activate()
+    assert f.visits == [f.link]
+    assert not f.config.exists() and not f.journal.exists() and f.supervisor.requests == []
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
+        synthetic_project_activation, uncertain):
+    f = synthetic_project_activation
+    s = f.supervisor
+    s.set_owned(False)
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
+        f.activate()
+    assert s.requests == []
+
+    def start():
+        assert not f.config.exists() and not f.journal.exists()
+        assert json.loads(f.deployment[r._PROJECT_SETUP_START])["phase"] == "RESERVED"
+        return "UNKNOWN_EFFECT" if uncertain else s.start_owned()
+
+    s.slot.start = start
+    expected = r._LAUNCH_UNKNOWN if uncertain else r._PROJECT_ACTIVATED
+    assert f.activate(allow_start=True) == expected
+    assert len(s.requests) == 1
+    if uncertain:
+        assert f.activate(allow_start=True) == r._LAUNCH_UNKNOWN
+        assert not f.config.exists() and not f.journal.exists()
+    else:
+        assert f.activate(allow_start=True) == r._PROJECT_ALREADY_ACTIVATED
+        assert f.config.exists() and not f.journal.exists()
+    assert len(s.requests) == 1
+
+
+def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(synthetic_project_activation, monkeypatch):
+    f = synthetic_project_activation
+    base = f.supervisor.owner()[0] / "AI-Commerce"
+    historical = base / "WakeHub-Enrollment-fixture" / "registration.json"
+    empty_enrollment = base / "WakeHub-Enrollment-empty"
+    historical.parent.mkdir(mode=0o700)
+    empty_enrollment.mkdir(mode=0o700)
+    setup = json.loads(f.enrollment.read_text(encoding="utf-8"))
+    agy = setup.pop("ui_delivery")["agy"]
+    agy.pop("skill_sha256")
+    setup.pop("enrollment_approval")
+    f.enrollment.unlink()
+    legacy_journal = historical.with_name("legacy.sqlite3")
+    setup.update(journal=str(legacy_journal), marker=f.registration.marker)
+    f.supervisor.i["save"](historical, setup)
+    with r.Journal(legacy_journal, f.root).locked(f.registration):
+        pass
+    history = (historical.read_bytes(), legacy_journal.read_bytes())
+    monkeypatch.setenv("AI_COMMERCE_WAKEHUB_PROJECT_LEGACY_REGISTRATION", str(historical))
+
+    mcp = f.workspace / ".agents/mcp_config.json"
+    node = f.workspace / "node.exe"
+    script = f.workspace / "chrome-devtools-mcp.js"
+    node.write_bytes(b"synthetic node pin")
+    script.write_bytes(b"synthetic installed Chrome DevTools MCP pin")
+    monkeypatch.setenv("PATH", str(node.parent))
+    monkeypatch.setenv("SYSTEMROOT", str(base / "synthetic-OS"))
+    monkeypatch.setattr(r.shutil, "which", lambda command, *, path: str(node) if path == str(node.parent) else None)
+    agy["local_mcp"] = {"node": str(node), "node_sha256": r.bytes_digest(node.read_bytes()),
+                        "script": str(script), "script_sha256": r.bytes_digest(script.read_bytes())}
+    selected = {"command": "node", "args": [str(script), "--browser-url=http://127.0.0.1:9444",
+                                             "--no-usage-statistics"]}
+    monkeypatch.setenv("AI_COMMERCE_WAKEHUB_PROJECT_AGY", json.dumps(agy))
+    mcp.write_text(json.dumps({"mcpServers": {"wake-browser": selected}}), encoding="utf-8")
+    f.skill.unlink()
+    f.skill.parent.rmdir()
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    assert runtime.targets == [] and runtime.registration.project_only and runtime.project == f.expected
+    assert runtime.journal.path == f.journal and not f.journal.exists()
+    assert runtime.raw["ui_delivery"]["agy"]["local_mcp"] == agy["local_mcp"]
+    assert f.skill.read_bytes() == r._PROJECT_AGY_PROCEDURE.encode("utf-8")
+    assert (historical.read_bytes(), legacy_journal.read_bytes()) == history
+    assert list(empty_enrollment.iterdir()) == []
+    with closing(sqlite3.connect(legacy_journal.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM identity").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
+
+    for args in (selected["args"] + ["--allow-unsafe"],
+                 [str(script), "--browser-url=http://127.0.0.1:9333", "--no-usage-statistics"]):
+        mcp.write_text(json.dumps({"mcpServers": {"wake-browser": dict(selected, args=args)}}), encoding="utf-8")
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
+            f.activate()
+    mcp.write_text(json.dumps({"mcpServers": {"wake-browser": selected}}), encoding="utf-8")
+    script.write_bytes(b"changed script")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
+        f.activate()
+
+
+@pytest.mark.parametrize(("marker", "launch_pending", "task", "code"), [
+    ("PRESENT", False, "DEMAND_DISABLED", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
+    ("PRESENT", True, "DEMAND_DISABLED", r._LAUNCH_UNKNOWN),
+    ("PRESENT", False, "DEMAND_NOT_READY", r._LAUNCH_UNKNOWN),
+    ("UNVERIFIED", False, "DEMAND_DISABLED", r._LAUNCH_UNKNOWN),
+    ("ABSENT", False, "DEMAND_DISABLED", "PROJECT_DEMAND_TASK_REBIND_REQUIRED"),
+])
+def test_project_demand_pins_active_config_and_fences_old_task(
+        synthetic_project_activation, monkeypatch, marker, launch_pending, task, code):
+    f = synthetic_project_activation
+    acq = r.chrome_acquisition
+    old = f.supervisor.i["environment"]
+    owner = f.supervisor.owner()
+    profile = owner[0] / "AI-Commerce" / "D5-Isolated-9444-Trial"
+    profile.mkdir()
+    config_path = profile / "config.json"
+    env = replace(old, user_data_dir=profile / "UserData", config_path=config_path, allow_launch=True)
+    raw = dict(f.supervisor.i["chrome"], user_data_dir=str(env.user_data_dir), allow_launch=True)
+    f.supervisor.i["save"](config_path, raw)
+    monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, raw))
+    monkeypatch.setattr(acq, "_clean_launch_pending", lambda: launch_pending)
+    monkeypatch.setattr(acq, "_clean_autostart_marker", lambda: marker)
+
+    def reconcile(actual_owner, target, candidates):
+        assert actual_owner == owner and candidates == (old.executable,)
+        return dict(task=task if target.user_data_dir == old.user_data_dir else "CONFLICT_DEMAND_ARGS",
+                    journal="FRESH", d5="ABSENT")
+
+    monkeypatch.setattr(acq, "_clean_reconcile_read", reconcile)
+    selected, candidates = r._demand_target(owner, env, project_root=f.root)
+    assert selected.command() == env.command() and selected.config_sha256 == r.bytes_digest(config_path.read_bytes())
+    launcher = acq._clean_launcher(owner, selected, candidates)
+    assert str(env.user_data_dir) in launcher and selected.config_sha256 in launcher
+    assert "if ($pending) { throw 'UNKNOWN_EFFECT' }\n    $browser = Read-Chrome" in launcher
+    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+        r._project_demand_preflight(owner, env, f.root)
+    assert f.supervisor.requests == [] and f.deployment == {}
+
+
+@pytest.mark.parametrize("fault", [None, "marker", "wrong-config", "changed-config", "write", "readback"])
+def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
+        synthetic_project_activation, monkeypatch, fault):
+    f = synthetic_project_activation
+    acq = r.chrome_acquisition
+    old = f.supervisor.i["environment"]
+    owner = f.supervisor.owner()
+    desktop = r._supervised_desktop(*owner[1:])
+    config_path = owner[0] / "AI-Commerce" / "D5-Isolated-9444-Trial" / "config.json"
+    env = replace(old, config_path=config_path, allow_launch=True,
+                  user_data_dir=config_path.parent / "UserData")
+    target = acq._ConfiguredDemandTarget(env.executable, env.user_data_dir, env.profile_directory,
+                                         env.endpoint, env.port, config_path, "a" * 64)
+    candidates = (env.executable,)
+    if fault == "wrong-config":
+        env = replace(env, config_path=env.config_path.with_name("other.json"))
+    before = "OWNED", (*owner, env, object(), desktop), False
+    sender = SimpleNamespace(repository_root=f.root, environment=env,
+                             lifecycle_snapshot=lambda **kw: before)
+    requested = []
+
+    def demand_target(*args, **kwargs):
+        if fault == "changed-config" and authorized:
+            return replace(target, user_data_dir=target.user_data_dir.with_name("OtherProfile")), candidates
+        return target, candidates
+
+    monkeypatch.setattr(r, "_demand_target", demand_target)
+    state = "old"
+
+    def ready(*args):
+        if state != "ready":
+            raise r.RuntimeHold("CHROME_DEMAND_TASK_UNPROVEN")
+        return "task-pin"
+
+    def rebind(actual_owner, actual, executables, *, snapshot=None):
+        nonlocal state
+        assert (actual_owner, actual, executables) == (owner, target, candidates)
+        if snapshot is None:
+            if state == "reserved":
+                return "UNKNOWN_EFFECT"
+            if fault == "marker":
+                return "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"
+            return "B" * 64
+        assert snapshot == "B" * 64
+        requested.append(snapshot)
+        state = "ready" if fault is None else "reserved"
+        return "UNKNOWN_EFFECT" if fault == "write" else r._PROJECT_DEMAND_REBOUND
+
+    authorized = []
+
+    def authorize():
+        authorized.append(True)
+    monkeypatch.setattr(r, "_ready_demand_task", ready)
+    monkeypatch.setattr(acq, "_clean_project_rebind", rebind)
+
+    def run():
+        return r._rebind_project_demand_task(sender, owner, desktop, before, authorize)
+
+    if fault in ("marker", "wrong-config", "changed-config"):
+        code = {"marker": "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED",
+                "wrong-config": "PROJECT_DEMAND_TASK_UNPROVEN", "changed-config": "PROJECT_CHROME_UNVERIFIED"}[fault]
+        with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+            run()
+        assert requested == []
+    elif fault:
+        assert run() == run() == r._PROJECT_DEMAND_REBIND_UNKNOWN
+    else:
+        assert run() == r._PROJECT_DEMAND_REBOUND
+        assert run() == r._PROJECT_DEMAND_ALREADY_READY
+    assert len(requested) == int(fault is None or fault in ("write", "readback"))
+    assert f.supervisor.requests == [] and f.deployment == {}
+
+
+@pytest.fixture
 def project_wake(ingress, monkeypatch):
     """Use authenticated source fixtures and real SQLite with synthetic UI evidence."""
     journal, registration, owner, demand, operation, _ = decision_fixture(
@@ -9243,6 +9733,7 @@ def project_wake(ingress, monkeypatch):
     state = SimpleNamespace(capture_fault=None, send_fault=None, reuse_server=None, process="2" * 64, created=7)
     inventory = SimpleNamespace()
     project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
+    owned_chrome_process = r._owned_chrome_process
 
     def rows():
         with closing(sqlite3.connect(journal.path)) as db:
@@ -9266,12 +9757,16 @@ def project_wake(ingress, monkeypatch):
         manifest = json.loads(message.splitlines()[1])
         decision = manifest["decision_id"]
         row = rows()[decision]
-        assert row["selection"] == {key: value for key, value in asdict(selection).items() if value is not None}
+        pinned = r.ProjectSelection(**row["selection"])
+        assert (selection == pinned or observe and pinned.chat_route_alias is None
+                and selection.identity() == pinned.identity())
         if row.get("payload_sha256") is not None:
             assert row["payload_sha256"] == r.bytes_digest(message.encode("ascii"))
         if observe:
             assert row["phase"] == "SEND_RESERVED" and document == row["document"]
             url, ref = turns.get(message, (None, None))
+            if ref and selection.chat_id(url) is None:
+                return r.cdp_doorbell.LocalUISendResult("PROJECT_ALIAS_RECONCILE_REQUIRED")
             return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_RECONCILED if ref else "PROJECT_USER_TURN_UNVERIFIED",
                                                      chat_url=url, turn_ref=ref)
         assert row["chat_url"] is None
@@ -9332,7 +9827,86 @@ def project_wake(ingress, monkeypatch):
     return SimpleNamespace(run=run, rows=rows, save=save_demand, journal=journal, registration=registration, owner=owner,
                            demand=demand, operation=operation, state=state, config=config, selection=selection,
                            opened=opened, sent=sent, turns=turns, inventory=inventory, project_ui=project_ui,
-                           restart_browser=restart_browser)
+                           restart_browser=restart_browser, owned_chrome_process=owned_chrome_process)
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_project_demand_starts_only_for_eligible_persisted_work(project_wake, request, monkeypatch, uncertain):
+    f = project_wake
+    s = request.getfixturevalue("supervisor")
+    acq = r.chrome_acquisition
+    env = s.i["environment"]
+    monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, s.i["chrome"]))
+    monkeypatch.setattr(r, "_owned_chrome_process", f.owned_chrome_process)
+    monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: f.inventory)
+    with f.journal.locked(f.registration) as (txn, _):
+        txn.write_chrome({"scope": None, "process": None, "launch": None, "request": None})
+    s.set_policy()
+    runtime = r._read_runtime_config(s.i["config_path"], s.i["root"])
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    s.set_owned(False)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_ABSENT"
+    assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+    assert s.requests == [] and f.sent == []
+    f.save()
+    f.state.capture_fault = "ACCOUNT_UNPROVEN"
+    s.slot.start = (lambda: "UNKNOWN_EFFECT") if uncertain else s.start_owned
+    result = r._run_project_wake(chrome, health)
+    if uncertain:
+        assert (result.status, result.code) == ("UNKNOWN_EFFECT", r._LAUNCH_UNKNOWN)
+    else:
+        assert result.code == "ACCOUNT_UNPROVEN"
+    assert len(s.requests) == 1 and f.sent == []
+    health = chrome.run_once(start_after=0)
+    assert health.code == (r._LAUNCH_UNKNOWN if uncertain else "CHROME_OWNED")
+    r._run_project_wake(chrome, health)
+    assert len(s.requests) == 1 and f.sent == []
+
+
+@pytest.mark.parametrize("phase", ["PRE_SEND", "SEND_RESERVED"])
+def test_project_wake_keeps_withdrawn_reservation_frozen(project_wake, phase):
+    f = project_wake
+    f.save(proposal=True)
+    packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
+                                              principal=f.owner)
+    selection = r.ProjectSelection(f.selection.project_id)
+    row = json.loads(r._ProjectReservation(selection, phase, document="b" * 64,
+                                          payload_sha256="c" * 64).record())
+    row["selection"].update(theme_account_id="6ca8b8c0-1353-4b8f-8cd4-fb4e141dcdf1",
+                            theme_chrome_config_sha256="a" * 64)
+    raw = r._continuity_json(row)
+    saved = r._ProjectReservation.read(raw, None)
+    assert saved.record() == raw
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+    result = f.run()
+    assert result.replayed and result.code == "PROJECT_RESERVATION_SCOPE_CHANGED"
+    assert result.status == ("HOLD" if phase == "PRE_SEND" else "UNKNOWN_EFFECT")
+    assert f.rows()[f.demand.decision_id] == row and not f.opened and not f.sent
+
+
+def test_project_wake_reconciles_late_verified_alias_without_new_send(project_wake):
+    f = project_wake
+    f.save()
+    f.state.send_fault = "disconnected"
+    assert f.run().status == "UNKNOWN_EFFECT"
+    assert len(f.sent) == 1
+    message, = f.sent
+    alias = f.selection.project_id + "-ai-commerce"
+    url = f"https://chatgpt.com/g/{alias}/c/00000000-0000-0000-0000-000000000099"
+    f.turns[message] = (url, "late-turn")
+    assert f.run().code == "PROJECT_ALIAS_RECONCILE_REQUIRED"
+    original = f.rows()[f.demand.decision_id]
+    f.config[r._PROJECT_WAKE]["chat_route_alias"] = alias
+    f.config[r._PROJECT_WAKE]["account_id"] = "different-account"
+    assert f.run().status == "UNKNOWN_EFFECT"
+    assert f.rows()[f.demand.decision_id] == original
+    f.config[r._PROJECT_WAKE]["account_id"] = f.selection.account_id
+    assert f.run().code == r._UI_TURN_RECONCILED
+    row = f.rows()[f.demand.decision_id]
+    assert row["chat_url"] == url and row["selection"]["chat_route_alias"] == alias
+    assert len(f.sent) == 1
 
 
 def test_project_wake_binds_exact_demand_packet_without_plan_and_preserves_existing_plans(project_wake):
