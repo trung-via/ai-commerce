@@ -1,0 +1,1582 @@
+diff --git a/src/ai_commerce/hostops_v3/personal.py b/src/ai_commerce/hostops_v3/personal.py
+index 735ff24b..4071f4b6 100644
+--- a/src/ai_commerce/hostops_v3/personal.py
++++ b/src/ai_commerce/hostops_v3/personal.py
+@@ -59,6 +59,9 @@ _SUPERVISOR_RECOVER_HEALTH_ONLY = "recover_wakehub_supervisor_health_only"
+ _SUPERVISOR_ENROLL_CHAT = "enroll_wakehub_chat"
+ _SUPERVISOR_PREPARE_CHAT = "prepare_wakehub_chat_enrollment"
+ _SUPERVISOR_CHAT_WRITES = (_SUPERVISOR_PREPARE_CHAT, _SUPERVISOR_ENROLL_CHAT)
++_SUPERVISOR_ACTIVATE_PROJECT = "activate_wakehub_project"
++_PROJECT_DISPATCH_ENV = "HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH"
++_PROJECT_DISPATCH = "WakeHubProjectActivation.v1"
+ _SUPERVISOR_CONFIG_PROBE = "wakehub_supervisor_config_probe"
+ _SUPERVISOR_TASK_PROBE = "wakehub_supervisor_task_probe"
+ _CLEAN_RUNTIME_PROBE = "clean_9444_runtime_probe"
+@@ -253,10 +256,16 @@ def parse_event(event, mode):
+                 deny("INVALID_PARAMETERS")
+             if number > 2**53 - 1:
+                 deny("ISSUE_OWNER_OR_STATE_DENIED")
++        elif operation == _SUPERVISOR_ACTIVATE_PROJECT:
++            if params and not (params.keys() == {"allow_setup_chrome_start"}
++                               and params["allow_setup_chrome_start"] is True):
++                deny("INVALID_PARAMETERS")
++            if number > 2**53 - 1:
++                deny("ISSUE_OWNER_OR_STATE_DENIED")
+         elif operation in (*_CLEAN_TASK_WRITES, _SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY):
+             if params:
+                 deny("INVALID_PARAMETERS")
+-            if operation in (_SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY) and number > 2**53 - 1:
++            if operation not in _CLEAN_TASK_WRITES and number > 2**53 - 1:
+                 deny("ISSUE_OWNER_OR_STATE_DENIED")
+         elif operation == "git_sync_main":
+             if set(params) != {"expected_local_sha", "target_sha"} or any(
+@@ -3875,6 +3884,154 @@ def _enroll_protected_supervisor_chat(event):
+     return public
+ 
+ 
++def _project_activation_receipt(request, event):
++    comment_id = event["comment"].get("id")
++    return {"status": "HOLD", "code": "PROTECTED_HOSTOPS_ONLY", "operation": _SUPERVISOR_ACTIVATE_PROJECT,
++            "issue_number": request["issue_number"], "approval_comment_id": (
++                comment_id if type(comment_id) is int and 0 < comment_id <= 2**53 - 1 else None),
++            "approval_channel": "OWNER_GITHUB_COMMENT", "source_sha": None, "workflow_sha": None,
++            "run_id": None, "run_attempt": None, "remote_shell_enabled": False,
++            "arbitrary_shell_enabled": False, "wake_sent": False}
++
++
++def _bind_project_dispatch(receipt, output):
++    if os.environ.get(_PROJECT_DISPATCH_ENV) != _PROJECT_DISPATCH:
++        deny("PROTECTED_HOSTOPS_ONLY")
++    _require_protected_clean_runner("issue_comment")
++    sha = _protected_clean_workflow_sha()
++    workflow_sha = os.environ.get("HOSTOPS_NATIVE_WORKFLOW_SHA")
++    run_id = os.environ.get("GITHUB_RUN_ID", "")
++    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
++    temp = _exec_v1_runner_temp()
++    if (workflow_sha != sha or re.fullmatch(r"[1-9][0-9]{0,19}", run_id) is None or attempt != "1"
++            or Path(os.environ.get("RUNNER_TEMP", "")) != temp
++            or output != temp / f"personal-hostops-project-activation-{run_id}-{attempt}.json"
++            or receipt["approval_comment_id"] is None):
++        deny("PROTECTED_HOSTOPS_ONLY")
++    return dict(receipt, source_sha=sha, workflow_sha=workflow_sha, run_id=run_id, run_attempt=attempt)
++
++
++def _project_activation_outcome(event, receipt, output):
++    if _bind_project_dispatch(receipt, output) != receipt:
++        deny("PROTECTED_HOSTOPS_ONLY")
++    from ai_commerce.remote import chrome_acquisition as acquisition
++    from ai_commerce.wakehub_runtime import runner as runtime
++
++    failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
++    try:
++        request = parse_event(event, "write")
++        if request["operation"] != _SUPERVISOR_ACTIVATE_PROJECT or request["issue_number"] != receipt["issue_number"]:
++            deny(failure)
++        parameters = request["parameters"]
++        comment = event["comment"]
++        issue = event["issue"]
++        owner_id = event["repository"]["owner"].get("id")
++        if (comment.get("created_at") != comment.get("updated_at") or not runtime._github_id(owner_id)
++                or not runtime._github_id(issue.get("id"))
++                or any(user.get("id") != owner_id for user in (issue["user"], comment["user"], event["sender"]))):
++            deny(failure)
++        issued = int(runtime._timestamp(comment.get("created_at"))) * 1000
++        approval = {"issue_number": receipt["issue_number"], "issue_id": issue["id"], "owner_id": owner_id,
++                    "comment_id": receipt["approval_comment_id"], "issued_ms": issued,
++                    "expires_ms": issued + runtime._ENROLLMENT_LEASE_MS}
++
++        def verify_approval():
++            if not runtime._enrollment_intent_fresh(approval):
++                deny("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
++            runtime._verify_owner_write_issue(approval, _SUPERVISOR_ACTIVATE_PROJECT, parameters,
++                                              "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED")
++            if not runtime._enrollment_intent_fresh(approval):
++                deny("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
++
++        verify_approval()
++        failure = "SOURCE_CUSTODY_UNVERIFIED"
++        sha = receipt["source_sha"]
++        source = _supervisor_source(runtime, acquisition, sha)
++        root = ROOTS["workspace"]
++        failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
++        owner, desktop = runtime._supervisor_owner_session()
++
++        def verify_owner():
++            if (runtime._supervisor_owner_session() != (owner, desktop)
++                    or acquisition._native_operator(protocol_only=True) != owner):
++                deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
++
++        verify_owner()
++        failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
++        ctx = HostOpsExecV1RuntimeContext(os.name, os.environ["RUNNER_NAME"], owner[1], False, owner[2], os.environ)
++        event_path = _exec_v1_event_path(os.environ["GITHUB_EVENT_PATH"], ctx)
++        if _exec_v1_read_event(event_path) != event:
++            deny(failure)
++
++        failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
++        executable, arguments = _supervisor_expected_registration(acquisition, root)
++        with runtime._supervisor_slot(runtime._SUPERVISOR_DEPLOY_MUTEX), \
++             runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
++            raw_run = runtime._supervisor_deployment_value("Run")
++            run = _parse_supervisor_intent(raw_run, require_instance=True)
++            if run is None or (run["source_sha"], run["source_digest"], run["desktop"], run["session"], run["sid"]) != (
++                    sha, source, desktop, owner[1], owner[2]):
++                deny(failure)
++
++            def verify_supervisor():
++                pins = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
++                health = _read_supervisor_health(runtime, pins, executable, owner)
++                if (runtime._supervisor_deployment_value("Run") != raw_run
++                        or any(runtime._supervisor_deployment_value(key) is not None
++                               for key in ("StartPending", "UpgradePending"))
++                        or health is None or health["health"] not in runtime._OBSERVED_CHROME_HEALTH
++                        or _supervisor_upgrade_enrollment_pending(runtime, run, health["pid"])
++                        or _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]
++                        or runtime._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
++                        != (Path(run["config"]), run["config_digest"])):
++                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
++
++            def authorize():
++                if _bind_project_dispatch(receipt, output) != receipt:
++                    deny("PROTECTED_HOSTOPS_ONLY")
++                if _supervisor_source(runtime, acquisition, sha) != source:
++                    deny("SOURCE_CUSTODY_UNVERIFIED")
++                verify_owner()
++                verify_supervisor()
++                if _exec_v1_read_event(event_path) != event:
++                    deny("WAKEHUB_PROJECT_APPROVAL_UNVERIFIED")
++                verify_approval()
++
++            verify_supervisor()
++            failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
++            allow_setup_start = parameters.get("allow_setup_chrome_start") is True
++            code = runtime._activate_project_config(
++                root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start)
++    except Exception as exc:
++        holds = runtime._PROJECT_ACTIVATION_HOLDS | {
++            "PROTECTED_HOSTOPS_ONLY", "SOURCE_CUSTODY_UNVERIFIED", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
++            "SUPERVISOR_ACTIVE_UNVERIFIED", "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED",
++            "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
++        }
++        code = str(exc) if isinstance(exc, (Denied, runtime.RuntimeHold)) else failure
++        if code not in runtime._PROJECT_SETUP_UNCERTAIN:
++            return dict(receipt, code=code if code in holds else failure)
++    if code in (runtime._PROJECT_ACTIVATED, runtime._PROJECT_ALREADY_ACTIVATED):
++        return dict(receipt, status="OBSERVED", code=code)
++    if code in runtime._PROJECT_SETUP_UNCERTAIN:
++        return dict(receipt, status="UNKNOWN_EFFECT", code=code)
++    return dict(receipt, status="UNKNOWN_EFFECT", code=runtime._PROJECT_ACTIVATION_UNKNOWN)
++
++
++def _write_project_activation(event, receipt, output):
++    # Exclusively reserve the bound receipt before any Windows or browser effects.
++    try:
++        receipt = _bind_project_dispatch(receipt, output)
++        if not _exec_v1_no_reparse(output.parent):
++            return 2
++        with output.open("x", encoding="utf-8") as stream:
++            result = _project_activation_outcome(event, receipt, output)
++            stream.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
++        return 0 if result["status"] == "OBSERVED" else 2
++    except (Denied, OSError):
++        return 2
++
++
+ def _recover_protected_supervisor_health_only(event):
+     """Explicitly retire one unresolved prior legacy health-only pending intent and start one fresh attempt.
+ 
+@@ -8525,7 +8682,7 @@ def perform(request):
+         if type(params) is not dict or params:
+             deny("INVALID_PARAMETERS")
+         return _clean_autostart_receipt("PROTECTED_HOSTOPS_ONLY", operation=op)
+-    if op in _SUPERVISOR_CHAT_WRITES:
++    if op in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
+         deny("PROTECTED_HOSTOPS_ONLY")
+     if op in (_SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY, _SUPERVISOR_CONFIG_PROBE, _SUPERVISOR_TASK_PROBE):
+         if type(params) is not dict or params:
+@@ -8675,6 +8832,15 @@ def main():
+             result = _recover_protected_supervisor_health_only(event)
+         elif request["operation"] in _SUPERVISOR_CHAT_WRITES:
+             result = _enroll_protected_supervisor_chat(event)
++        elif request["operation"] == _SUPERVISOR_ACTIVATE_PROJECT:
++            result = _project_activation_receipt(request, event)
++            output = Path(args.output)
++            if os.environ.get(_PROJECT_DISPATCH_ENV) == _PROJECT_DISPATCH:
++                return _write_project_activation(event, result, output)
++            # The older job can report a closed HOLD through its fixed receipt only.
++            if (output != _exec_v1_runner_temp() / "personal-hostops-result.json"
++                    or not _exec_v1_no_reparse(output)):
++                return 2
+         elif request["operation"] == _SUPERVISOR_CONFIG_PROBE:
+             result = _probe_protected_supervisor_config(event)
+         elif request["operation"] == _SUPERVISOR_TASK_PROBE:
+diff --git a/src/ai_commerce/remote/cdp_doorbell.py b/src/ai_commerce/remote/cdp_doorbell.py
+index ff758a57..09cacd5c 100644
+--- a/src/ai_commerce/remote/cdp_doorbell.py
++++ b/src/ai_commerce/remote/cdp_doorbell.py
+@@ -1322,6 +1322,7 @@ class LocalChromeDoorbellAdapter:
+                     revalidate()
+                     pages = [(page, page.url) for page in context.pages]
+                     matches = []
++                    unverified_alias = False
+                     server_pages = [(page, url, chat_id) for page, url in pages
+                                     if (chat_id := selection.chat_id(url)) is not None]
+                     if len(server_pages) > 64:
+@@ -1341,31 +1342,46 @@ class LocalChromeDoorbellAdapter:
+                         if (type(ref) is str and _UI_TURN_REF.fullmatch(ref) and ref not in prior_refs and
+                                 witness(page, url) == (identity, clock)):
+                             matches.append((url, ref))
++                    if selection.chat_route_alias is None and known_url is None:
++                        for page, url in pages:
++                            if (type(url) is not str or not _CHAT.fullmatch(url)
++                                    or not url.startswith(f"https://chatgpt.com/g/{selection.project_id}-")):
++                                continue
++                            identity, clock = witness(page, url)
++                            if identity != document:
++                                continue
++                            # This route is only a reconciliation lead. An exact turn on the
++                            # original document cannot itself establish the Project alias.
++                            ref = page.evaluate(_EXISTING_USER_TURN, {**args, "url": url, "documentClock": clock})
++                            unverified_alias |= (type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
++                                                 and ref not in prior_refs and witness(page, url) == (identity, clock))
+                     revalidate()
+                     if pages != [(page, page.url) for page in context.pages] or browser.contexts != [context]:
+-                        return None
++                        return None, False
+                     if len(matches) > 1:
+                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+-                    return matches[0] if matches else None
++                    return (matches[0] if matches else None), unverified_alias
+ 
+                 def observe_turn(code, *, wait):
+                     deadline = time.monotonic() + (5 if wait else 0)
+                     observed = None
+                     while True:
+-                        result = correlate()
++                        result, unverified_alias = correlate()
+                         if result is not None:
+                             if observed is not None and observed != result:
+                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
+                             observed = result
+                             if wait:
+                                 time.sleep(0.1)
+-                            confirmed = correlate()
++                            confirmed, _ = correlate()
+                             if confirmed == result:
+                                 return LocalUISendResult(code, staged=possible_send, chat_url=result[0], turn_ref=result[1])
+                             if confirmed is not None:
+                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
+                         if time.monotonic() >= deadline:
+-                            return LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=possible_send)
++                            failure = ("PROJECT_ALIAS_RECONCILE_REQUIRED" if unverified_alias
++                                       else "PROJECT_USER_TURN_UNVERIFIED")
++                            return LocalUISendResult(failure, staged=possible_send)
+                         time.sleep(0.1)
+ 
+                 if observe:
+diff --git a/src/ai_commerce/wakehub_runtime/__main__.py b/src/ai_commerce/wakehub_runtime/__main__.py
+index d49bf133..f502a13c 100644
+--- a/src/ai_commerce/wakehub_runtime/__main__.py
++++ b/src/ai_commerce/wakehub_runtime/__main__.py
+@@ -45,11 +45,18 @@ def main(argv: list[str] | None = None) -> int:
+                     "their own authenticated evidence. To opt in to Project decisions, add decision_project "
+                     "to the existing private runtime config with schema WakeHubDecisionProject.v1 and the "
+                     "owner-verified project_id and account_id from Chrome 9444. For a slugged chat route, "
+-                    "set chat_route_alias to the exact route segment verified for that Project and account. "
++                    "set the optional chat_route_alias only from independent evidence for that exact Project "
++                    "and account. A bare Project home needs no alias. If an unknown Send reaches an unverified "
++                    "slugged route, pin the independently verified alias and reconcile the original document "
++                    "by observation. "
+                     "Preserve the registration, "
+                     "journal and ui_delivery for historical reconciliation. For AGY, use project-agy-procedure "
+                     "to install a private wakehub-project-executor SKILL.md and put its SHA-256 in "
+-                    "decision_project.agy_skill_sha256. Project delivery starts on the verified empty "
++                    "decision_project.agy_skill_sha256. Protected activate_wakehub_project reuses owner-pinned "
++                    "setup and the existing 9444 demand task. A setup start requires the separate "
++                    "allow_setup_chrome_start grant and an existing pinned Project registration. For first "
++                    "selection with Chrome absent, use the attended ensure-clean-9444 --opt-in operation, "
++                    "then select the Project in the owner session. Project delivery starts on the verified empty "
+                     "Project New Chat surface and binds a conversation only after observing the exact USER turn. "
+                     "Only a persisted current decision demand enters this route. Existing source routes retain "
+                     "their configured delivery authority.")
+@@ -108,7 +115,11 @@ def main(argv: list[str] | None = None) -> int:
+                                   "under the owner's LOCALAPPDATA/AI-Commerce.")
+     args = parser.parse_args(argv)
+     if args.command == "project-agy-procedure":
+-        print(_PROJECT_AGY_PROCEDURE, end="")
++        output = getattr(sys.stdout, "buffer", None)
++        if output is None:
++            print(_PROJECT_AGY_PROCEDURE, end="")
++        else:
++            output.write(_PROJECT_AGY_PROCEDURE.encode("utf-8"))
+         return 0
+     root = args.repository_root or _CODE_ROOT
+     config = args.config
+diff --git a/src/ai_commerce/wakehub_runtime/runner.py b/src/ai_commerce/wakehub_runtime/runner.py
+index f5d4d080..7a486ba9 100644
+--- a/src/ai_commerce/wakehub_runtime/runner.py
++++ b/src/ai_commerce/wakehub_runtime/runner.py
+@@ -78,6 +78,24 @@ _LEGACY_UI_DELIVERY_SCHEMA = "WakeHubLocalUIDelivery.v2"
+ _UI_DELIVERY_SCHEMA = "WakeHubLocalUIDelivery.v3"
+ _PROJECT_WAKE = "decision_project"
+ _PROJECT_WAKE_SCHEMA = "WakeHubDecisionProject.v1"
++_PROJECT_ROUTE = "decision-project"
++_PROJECT_HOME = re.compile(r"https://chatgpt\.com/g/(g-p-[A-Za-z0-9_-]{1,256})/project\Z")
++_BARE_PROJECT_ID = re.compile(r"g-p-[A-Za-z0-9_]{1,128}\Z")
++_PROJECT_ACTIVATION_OPERATION = "activate_wakehub_project"
++_PROJECT_ACTIVATED = "PROJECT_CONFIG_INSTALLED"
++_PROJECT_ALREADY_ACTIVATED = "PROJECT_CONFIG_ALREADY_INSTALLED"
++_PROJECT_ACTIVATION_UNKNOWN = "PROJECT_CONFIG_READBACK_UNVERIFIED"
++_PROJECT_SETUP_UNCERTAIN = frozenset({_LAUNCH_UNKNOWN, "CHROME_OWNED_LAUNCH_UNRESOLVED",
++                                      "CHROME_ACQUISITION_NOT_READY"})
++_PROJECT_ACTIVATION_HOLDS = frozenset({
++    "PROJECT_ACCOUNT_UNPROVEN", "PROJECT_SELECTION_UNPROVEN", "PROJECT_ALIAS_UNPROVEN",
++    "PROJECT_AGY_PREREQUISITE_UNVERIFIED", "PROJECT_CONFIG_CONFLICT", "PROJECT_JOURNAL_CONFLICT",
++    "PROJECT_CHROME_UNVERIFIED", "PROJECT_CONFIG_CUSTODY_UNVERIFIED",
++    "PROJECT_AGY_OWNER_SELECTION_REQUIRED", "PROJECT_AGY_SKILL_SETUP_REQUIRED",
++    "PROJECT_SETUP_CHROME_GRANT_REQUIRED", "PROJECT_SETUP_REGISTRATION_REQUIRED",
++    "PROJECT_DEMAND_POLICY_UNPROVEN", "PROJECT_DEMAND_TASK_UNPROVEN",
++    "PROJECT_OWNER_SELECTION_REQUIRED",
++})
+ _AGY = "agy"
+ _PLAYWRIGHT = "playwright"
+ _AGY_NOT_INVOKED = frozenset({
+@@ -133,7 +151,7 @@ def _reference(value: object) -> bool:
+ 
+ @dataclass(frozen=True, repr=False)
+ class Registration:
+-    """One immutable Chat A, source revision, route and marker generation."""
++    """One immutable exact-chat or Project-home route and source revision."""
+     binding: ResolvedBinding
+     source_sha: str
+     evidence_type: Evidence
+@@ -143,12 +161,18 @@ class Registration:
+         _require(type(b) is ResolvedBinding and type(b.route_id) is str
+                  and _ROUTE.fullmatch(b.route_id) is not None
+                  and type(b.generation) is int and b.generation > 0
+-                 and type(b.chat_url) is str and _CHAT.fullmatch(b.chat_url) is not None
++                 and type(b.chat_url) is str
++                 and (_PROJECT_HOME if self.project_only else _CHAT).fullmatch(b.chat_url) is not None
+                  and b.cdp_endpoint == "http://127.0.0.1:9444", "REGISTRATION_INVALID")
+         _require(type(self.source_sha) is str and re.fullmatch(r"[0-9a-f]{40}", self.source_sha)
+                  is not None, "SOURCE_INVALID")
+         _require(self.evidence_type in ("GITHUB_AUTHENTICATED", "SYNTHETIC_FIXTURE"), "EVIDENCE_INVALID")
+ 
++    @property
++    def project_only(self) -> bool:
++        return (self.binding.route_id == _PROJECT_ROUTE and type(self.binding.chat_url) is str
++                and _PROJECT_HOME.fullmatch(self.binding.chat_url) is not None)
++
+     @property
+     def marker(self) -> str:
+         # A correlation commitment, not a grant or native origin attestation.
+@@ -240,7 +264,7 @@ class IssueRegistration:
+                  "ISSUE_REGISTRATION_INVALID")
+ 
+     def check_route(self, registration: Registration) -> None:
+-        _require(registration.evidence_type == "GITHUB_AUTHENTICATED"
++        _require(not registration.project_only and registration.evidence_type == "GITHUB_AUTHENTICATED"
+                  and self.local_source_sha == registration.source_sha
+                  and self.route_marker == registration.marker, "ISSUE_REGISTRATION_ROUTE_DRIFT")
+ 
+@@ -961,6 +985,7 @@ class NativeOriginPins:
+         _require(type(self.windows_session_id) is int and self.windows_session_id > 0
+                  and self.desktop == r"WinSta0\Default"
+                  and type(self.binding) is ResolvedBinding
++                 and type(self.binding.chat_url) is str and _CHAT.fullmatch(self.binding.chat_url) is not None
+                  and self.binding.cdp_endpoint == "http://127.0.0.1:9444"
+                  and all(_reference(getattr(self, name)) for name in
+                          ("windows_sid", "windows_logon_id", "chrome_profile_id", "chrome_custody_ref",
+@@ -3491,7 +3516,8 @@ class Journal:
+ 
+     @staticmethod
+     def _continuity_actor(db, registration: Registration, capture: TurnCapture) -> str:
+-        if (capture.role == "USER" and capture.turn is not None and capture.wake_event_key is not None
++        if (not registration.project_only and capture.role == "USER"
++                and capture.turn is not None and capture.wake_event_key is not None
+                 and capture.conversation == _CHAT.fullmatch(registration.binding.chat_url)[1]):
+             row = db.execute("SELECT record FROM events WHERE event_key=?", (capture.wake_event_key,)).fetchone()
+             if row is not None:
+@@ -4866,24 +4892,30 @@ def _direct_chat_url(target: object) -> str:
+     return url
+ 
+ 
+-def _validate_ui_delivery(consent: object) -> None:
++def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> None:
+     """Validate private owner opt-in and exact event scopes, independently of source JSON."""
+     common = {"schema", "grants"}
+     legacy = {"route_marker", "registration_id", "marker_digest"}
+     _require(type(consent) is dict, "LOCAL_UI_DELIVERY_CONFIG_INVALID")
+     direct = "chat_target" in consent
+-    if direct:
++    if project_only:
++        _require(consent.keys() == {"schema", "transport", "agy"}
++                 and consent["schema"] == _UI_DELIVERY_SCHEMA and consent["transport"] == _AGY,
++                 "LOCAL_UI_DELIVERY_CONFIG_INVALID")
++    elif direct:
+         _direct_chat_url(consent["chat_target"])
+         common.add("chat_target")
+         _require(consent.get("schema") == _UI_DELIVERY_SCHEMA, "LOCAL_UI_DELIVERY_CONFIG_INVALID")
+     else:
+         _require(bool(legacy & consent.keys()), "LOCAL_CHAT_TARGET_REQUIRED")
+         common.update(legacy)
+-    _require(common <= consent.keys() <= common | {"transport", "agy", *_STANDING_SOURCES}
+-        and consent["schema"] in (_LEGACY_UI_DELIVERY_SCHEMA, _UI_DELIVERY_SCHEMA)
+-        and type(consent["grants"]) is list and (consent["grants"] or any(kind in consent for kind in _STANDING_SOURCES)),
+-        "LOCAL_UI_DELIVERY_CONFIG_INVALID")
+-    if not direct:
++    if not project_only:
++        _require(common <= consent.keys() <= common | {"transport", "agy", *_STANDING_SOURCES}
++                 and consent["schema"] in (_LEGACY_UI_DELIVERY_SCHEMA, _UI_DELIVERY_SCHEMA)
++                 and type(consent["grants"]) is list
++                 and (consent["grants"] or any(kind in consent for kind in _STANDING_SOURCES)),
++                 "LOCAL_UI_DELIVERY_CONFIG_INVALID")
++    if not direct and not project_only:
+         _require(type(consent["route_marker"]) is str
+                  and re.fullmatch(r"wakehub-r1:[0-9a-f]{64}", consent["route_marker"]) is not None
+                  and type(consent["registration_id"]) is str
+@@ -4934,7 +4966,7 @@ def _validate_ui_delivery(consent: object) -> None:
+             _require(scope["account_id"] == consent[_STANDING_ISSUE]["account_id"],
+                      "LOCAL_UI_STANDING_ACCOUNT_DRIFT")
+     seen = set()
+-    for grant in consent["grants"]:
++    for grant in consent.get("grants", ()):
+         _require(type(grant) is dict and {"source_key", "expires_ms"} <= grant.keys()
+                  <= {"source_key", "expires_ms", "account_id"}
+                  and ("account_id" not in grant or _reference(grant["account_id"]))
+@@ -5116,38 +5148,21 @@ def _agy_report(returncode: int, stdout: bytes, _stderr: bytes, event_key: str)
+     return "AGY_RECEIPT_UNPROVEN"
+ 
+ 
+-def _agy_local_paths(runtime: _RuntimeConfig, config: dict, *, project: bool = False) -> tuple[Path, Path]:
++def _agy_skill_candidates(workspace: Path, home: Path, *, project: bool) -> tuple[Path, ...]:
++    skill = Path("wakehub-project-executor" if project else "wakehub-executor") / "SKILL.md"
++    return (workspace / ".agents/skills" / skill,
++            home / ".gemini/config/skills" / skill,
++            home / ".gemini/antigravity-cli/skills" / skill,
++            home / ".gemini/skills" / skill)
++
++
++def _agy_installation(runtime: _RuntimeConfig, config: dict) -> tuple[Path, Path]:
+     root = runtime.journal.repository_root
+     workspace = Path(config["workspace"])
+     _private_path(workspace / "AGENTS.md", root)
+     _require(_private_identity(workspace) == runtime.principal, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+     home = Path(os.environ.get("USERPROFILE", ""))
+     _require(home.is_absolute(), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+-    skill_name = "wakehub-project-executor" if project else "wakehub-executor"
+-    skill = Path(skill_name) / "SKILL.md"
+-    candidates = (workspace / ".agents/skills" / skill,
+-                  home / ".gemini/config/skills" / skill,
+-                  home / ".gemini/antigravity-cli/skills" / skill,
+-                  home / ".gemini/skills" / skill)
+-    installed = [path for path in candidates if os.path.lexists(path)]
+-    _require(len(installed) == 1, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+-    with _private_access(installed[0], root) as (owner, files):
+-        with os.fdopen(files.open(skill.name, os.O_RDONLY), "rb") as stream:
+-            _require(owner == runtime.principal and os.fstat(stream.fileno()).st_size > 0,
+-                     "AGY_LOCAL_AUTHORITY_UNPROVEN")
+-            # Check the declared delivery contract in the same owner-pinned file.
+-            prefix = stream.read(4096)
+-            skill_hash = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix))
+-            _require(skill_hash.hexdigest() == config["skill_sha256"],
+-                     "AGY_LOCAL_AUTHORITY_UNPROVEN")
+-            header = prefix.splitlines()[:6]
+-            contract = (b"protocol-only-project-send-once-v2" if project else b"protocol-only-send-once")
+-            supports_protocol = (
+-                len(header) == 6 and header[:2] == [b"---", f"name: {skill_name}".encode("ascii")]
+-                and header[2].startswith(b"description: ")
+-                and header[3:] == [b"metadata:", b"  wakehub-contract: " + contract, b"---"]
+-            )
+-
+     servers = []
+     for path in (workspace / ".agents/mcp_config.json", home / ".gemini/config/mcp_config.json"):
+         if os.path.lexists(path):
+@@ -5182,9 +5197,35 @@ def _agy_local_paths(runtime: _RuntimeConfig, config: dict, *, project: bool = F
+             _require(0 < os.fstat(stream.fileno()).st_size <= 512 * 1024**2, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+             _require(hashlib.file_digest(stream, "sha256").hexdigest() == config["executable_sha256"],
+                      "AGY_LOCAL_AUTHORITY_UNPROVEN")
++    return executable, workspace
++
++
++def _agy_local_paths(runtime: _RuntimeConfig, config: dict, *, project: bool = False) -> tuple[Path, Path]:
++    # Verify the skill before classifying a missing executable as standby-eligible.
++    home = Path(os.environ.get("USERPROFILE", ""))
++    _require(home.is_absolute(), "AGY_LOCAL_AUTHORITY_UNPROVEN")
++    candidates = _agy_skill_candidates(Path(config["workspace"]), home, project=project)
++    installed = [path for path in candidates if os.path.lexists(path)]
++    _require(len(installed) == 1, "AGY_LOCAL_AUTHORITY_UNPROVEN")
++    path, = installed
++    with _private_access(path, runtime.journal.repository_root) as (owner, files):
++        with os.fdopen(files.open(path.name, os.O_RDONLY), "rb") as stream:
++            _require(owner == runtime.principal and os.fstat(stream.fileno()).st_size > 0,
++                     "AGY_LOCAL_AUTHORITY_UNPROVEN")
++            prefix = stream.read(4096)
++            skill_hash = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix))
++            _require(skill_hash.hexdigest() == config["skill_sha256"], "AGY_LOCAL_AUTHORITY_UNPROVEN")
++    header = prefix.splitlines()[:6]
++    contract = b"protocol-only-project-send-once-v2" if project else b"protocol-only-send-once"
++    supports_protocol = (
++        len(header) == 6 and header[:2] == [b"---", f"name: {path.parent.name}".encode("ascii")]
++        and header[2].startswith(b"description: ")
++        and header[3:] == [b"metadata:", b"  wakehub-contract: " + contract, b"---"]
++    )
++    installation = _agy_installation(runtime, config)
+     if not supports_protocol:
+         raise _AgySkillIncompatible
+-    return executable, workspace
++    return installation
+ 
+ 
+ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest | _ProjectDoorbell,
+@@ -5308,9 +5349,16 @@ def _read_runtime_config(config_path: Path, repository_root: Path, *,
+     lease = config.get("registration_lease_seconds", 86400)
+     _require(type(lease) is int and lease >= 1,
+              "LOCAL_CONFIG_INVALID")
++    raw = config["registration"]
++    _require(type(raw) is dict and set(raw) == {"binding", "source_sha", "evidence_type"}
++             and type(raw["binding"]) is dict, "LOCAL_CONFIG_INVALID")
++    binding = raw["binding"]
++    home = binding.get("chat_url")
++    project_only = (binding.get("route_id") == _PROJECT_ROUTE and type(home) is str
++                    and _PROJECT_HOME.fullmatch(home) is not None)
+     consent = config.get("ui_delivery", {})
+     if "ui_delivery" in config:
+-        _validate_ui_delivery(consent)
++        _validate_ui_delivery(consent, project_only=project_only)
+     if _PROJECT_WAKE in config:
+         selection = config[_PROJECT_WAKE]
+         project_fields = {"schema", "project_id", "account_id"}
+@@ -5322,12 +5370,21 @@ def _read_runtime_config(config_path: Path, repository_root: Path, *,
+                  and ("agy_skill_sha256" not in project_fields or _chrome_digest(selection["agy_skill_sha256"])),
+                  "PROJECT_SELECTION_INVALID")
+         try:
+-            ProjectSelection(selection["project_id"], selection["account_id"], selection.get("chat_route_alias"))
++            selected = ProjectSelection(selection["project_id"], selection["account_id"],
++                                        selection.get("chat_route_alias"))
+         except ValueError:
+             raise RuntimeHold("PROJECT_SELECTION_INVALID") from None
++        if project_only:
++            _require(home == selected.project_url
++                     and consent["agy"]["skill_sha256"] == selection["agy_skill_sha256"],
++                     "PROJECT_SELECTION_INVALID")
++    if project_only:
++        fields = required | {"chrome_config", "ui_delivery", _PROJECT_WAKE}
++        _require(fields <= config.keys() <= fields | {"chrome_lifecycle", "owner_decision_ingress"},
++                 "PROJECT_ONLY_CONFIG_INVALID")
+     direct = "chat_target" in consent
+     standing = [{"kind": kind} for kind in _STANDING_SOURCES if kind in consent]
+-    if consent:
++    if consent and not project_only:
+         _require(direct or "chat_preload" in config or standing, "LOCAL_CHAT_REGISTRATION_CONFIG_REQUIRED")
+     targets = config.get("registered_targets", [{"kind": _EF02, "path": config["registered_source"]}]
+                          if "registered_source" in config else [])
+@@ -5337,17 +5394,13 @@ def _read_runtime_config(config_path: Path, repository_root: Path, *,
+     _require(bool(targets) or registration_only or _PROJECT_WAKE in config, "REGISTERED_TARGETS_INVALID")
+     policy = config.get("chrome_lifecycle", "observe")
+     _require(policy in ("observe", "paused", "demand-start"), "LOCAL_CONFIG_INVALID")
+-    raw = config["registration"]
+-    _require(type(raw) is dict and set(raw) == {"binding", "source_sha", "evidence_type"}
+-             and type(raw["binding"]) is dict, "LOCAL_CONFIG_INVALID")
+-    binding = raw["binding"]
+     if direct:
+         url = _direct_chat_url(consent["chat_target"])
+         _require(binding.get("chat_url", url) == url, "LOCAL_CHAT_TARGET_DRIFT")
+         binding = dict(binding, chat_url=url)
+     registration = Registration(ResolvedBinding(**binding), raw["source_sha"], raw["evidence_type"])
+     _require(registration.evidence_type == "GITHUB_AUTHENTICATED"
+-             and config.get("marker", registration.marker if direct else None) == registration.marker,
++             and (project_only or config.get("marker", registration.marker if direct else None) == registration.marker),
+              "REGISTRATION_MARKER_DRIFT")
+     if standing and not direct:
+         _require(consent["route_marker"] == registration.marker, "LOCAL_UI_ENROLLMENT_DRIFT")
+@@ -5478,6 +5531,12 @@ class _SupervisorChrome:
+     evaluated_start: bool = False
+     start_after: float = float("-inf")
+     demand_health: Result | None = None
++    hostops: bool = False
++
++    def _lifecycle_snapshot(self, **options) -> tuple:
++        if self.hostops:
++            options["hostops"] = True
++        return self.sender.lifecycle_snapshot(**options)
+ 
+     def _route_snapshot(self, txn, origin: dict | None = None) -> tuple:
+         runtime = self.runtime
+@@ -5611,7 +5670,7 @@ class _SupervisorChrome:
+                     saved = {"scope": None, "process": None, "launch": "UNKNOWN" if legacy else None,
+                              "request": None}
+                     txn.write_chrome(saved, migrate=True)
+-                snapshot = self.sender.lifecycle_snapshot()
++                snapshot = self._lifecycle_snapshot()
+                 code = self._reconcile_chrome(txn, saved, snapshot)
+                 if code is None:
+                     code = "CHROME_ABSENT"
+@@ -5629,7 +5688,7 @@ class _SupervisorChrome:
+         def run() -> Result:
+             authorize()
+             saved = data["chrome"]
+-            snapshot = self.sender.lifecycle_snapshot()
++            snapshot = self._lifecycle_snapshot()
+             code = self._reconcile_chrome(txn, saved, snapshot)
+             if code is None:
+                 code = self._acquire_chrome(txn, saved, snapshot, self.start_after, authorize)
+@@ -5665,7 +5724,7 @@ class _SupervisorChrome:
+                 except (OSError, ValueError):
+                     task = None
+                 task_matches = task == request["task"]
+-                _require(self.sender.lifecycle_snapshot(require_launch_identity=task_matches) == snapshot,
++                _require(self._lifecycle_snapshot(require_launch_identity=task_matches) == snapshot,
+                          "CHROME_OBSERVATION_CHANGED")
+                 if task_matches:
+                     # RunEx acknowledged the request, the exact task is idle,
+@@ -5714,7 +5773,7 @@ class _SupervisorChrome:
+                      "CHROME_ACQUISITION_TARGET_MISMATCH")
+             _require(_ready_demand_task(owner, target, candidates) == task,
+                      "CHROME_DEMAND_TASK_CHANGED")
+-            _require(self.sender.lifecycle_snapshot() == snapshot, "CHROME_OBSERVATION_CHANGED")
++            _require(self._lifecycle_snapshot() == snapshot, "CHROME_OBSERVATION_CHANGED")
+             # These private files are checked against the current Windows token
+             # under the same owner custody as the native Chrome enrollment.
+             _revalidate_owned(snapshots, runtime.journal.repository_root, runtime.path, runtime.principal)
+@@ -5740,7 +5799,7 @@ class _SupervisorChrome:
+             txn.write_chrome(reserved)
+             saved.update(reserved)
+             try:
+-                return self._reconcile_chrome(txn, saved, self.sender.lifecycle_snapshot())
++                return self._reconcile_chrome(txn, saved, self._lifecycle_snapshot())
+             except (chrome_acquisition.AcquisitionBlocked, chrome_acquisition._Lifecycle9444Hold) as exc:
+                 if str(exc) in ("PROFILE_ALREADY_ACTIVE_NO_CDP", "CDP_PROTOCOL_UNAVAILABLE",
+                                 "PROCESS_IDENTITY_UNKNOWN"):
+@@ -5950,7 +6009,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
+             if saved.phase == "PRE_SEND":
+                 result = Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=True)
+             else:
+-                result = _reconcile_project_wake(txn, adapter, frozen, saved, guard)
++                result = _reconcile_project_wake(txn, adapter, frozen, saved, guard, selection=selection)
+             if result.status == "UI_TURN_OBSERVED":
+                 return result
+             if outcome.status != "UNKNOWN_EFFECT":
+@@ -5970,7 +6029,8 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
+                        (packet.decision_id, packet.packet_id, chat_id, saved.record()))
+         else:
+             if chat_id is not None:
+-                _require(chat_id != _CHAT.fullmatch(txn.registration.binding.chat_url)[1] and db.execute(
++                _require((txn.registration.project_only or chat_id != _CHAT.fullmatch(
++                    txn.registration.binding.chat_url)[1]) and db.execute(
+                     "SELECT 1 FROM project_wakes WHERE chat_id=? AND decision_id<>?", (chat_id, packet.decision_id)
+                 ).fetchone() is None, "PROJECT_TARGET_NOT_FRESH")
+             changed = db.execute("UPDATE project_wakes SET chat_id=?, record=? WHERE decision_id=? AND packet_id=? "
+@@ -6103,7 +6163,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
+ 
+ 
+ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter,
+-                            packet: ContinuityPacket, saved: _ProjectReservation, guard: Callable[[], None]) -> Result:
++                            packet: ContinuityPacket, saved: _ProjectReservation, guard: Callable[[], None], *,
++                            selection: ProjectSelection | None = None) -> Result:
+     evidence = txn.registration.evidence_type
+     if saved.phase != "SEND_RESERVED":
+         return Result("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", evidence, replayed=True)
+@@ -6111,6 +6172,10 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
+         request = _project_request(txn, packet, saved)
+         _require(saved.payload_sha256 is None or saved.payload_sha256 == bytes_digest(request.canonical_bytes),
+                  "PROJECT_PAYLOAD_CHANGED")
++        if (saved.payload_sha256 is not None and saved.selection.chat_route_alias is None and selection is not None
++                and selection.identity() == saved.selection.identity() and selection.chat_route_alias is not None):
++            # A later owner-pinned alias expands only the read of the already reserved document.
++            saved = replace(saved, selection=selection)
+         outcome = adapter.project_decision_ui(
+             binding=replace(request.binding, chat_url=saved.selection.project_url), selection=saved.selection,
+             message=request.canonical_bytes.decode("ascii"), revalidate=guard, observe=True,
+@@ -6187,6 +6252,338 @@ def _selected_enrollment_chat(sender: NativeChrome9444, binding: ResolvedBinding
+         raise RuntimeHold("WAKEHUB_ENROLLMENT_SELECTION_UNPROVEN") from None
+ 
+ 
++def _selected_activation_project(sender: NativeChrome9444, expected_account: str | None,
++                                 prior: ProjectSelection | None = None) -> tuple[ProjectSelection, float]:
++    """Read the exact owner-selected home and account, with optional independent alias evidence."""
++    try:
++        with sender.adapter.inventory._browser(sender.environment.endpoint) as browser:
++            contexts = list(browser.contexts)
++            _require(len(contexts) == 1, "PROJECT_SELECTION_UNPROVEN")
++            pages = list(contexts[0].pages)
++            _require(len(pages) == 1, "PROJECT_SELECTION_UNPROVEN")
++            page, = pages
++            url = page.url
++            route = _PROJECT_HOME.fullmatch(url) if type(url) is str else None
++            _require(route is not None, "PROJECT_SELECTION_UNPROVEN")
++            row = page.evaluate("""() => {
++                const accounts = [...document.querySelectorAll('[data-account-id]')];
++                const canonical = [...document.querySelectorAll('link[rel="canonical"][href]')];
++                const projects = [...document.querySelectorAll('a[href]')].filter(link =>
++                    link.getClientRects().length && link.innerText.trim() === 'AI COMMERCE');
++                const selected = projects.length === 1 && ['page', 'true'].includes(
++                    projects[0].getAttribute('aria-current'));
++                return {url: location.href, visible: document.visibilityState === 'visible',
++                    clock: performance.timeOrigin, project: selected ? projects[0].href : null,
++                    canonical: canonical.length === 1 ? canonical[0].href : null,
++                    canonicalAmbiguous: canonical.length > 1,
++                    account: accounts.length === 1 ? accounts[0].getAttribute('data-account-id') : null};
++            }""")
++            _require(type(row) is dict and row.get("url") == row.get("project") == url
++                     and row.get("visible") is True and type(row.get("clock")) in (int, float)
++                     and 0 < row["clock"] < 2**53 and list(browser.contexts) == contexts
++                     and list(contexts[0].pages) == pages and page.url == url, "PROJECT_SELECTION_UNPROVEN")
++            account = row.get("account")
++            _require(type(account) is str and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", account) is not None
++                     and (expected_account is None or account == expected_account), "PROJECT_ACCOUNT_UNPROVEN")
++            home = row.get("canonical")
++            canonical = _PROJECT_HOME.fullmatch(home) if type(home) is str else None
++            _require(row.get("canonicalAmbiguous") is False and (home is None or canonical is not None),
++                     "PROJECT_ALIAS_UNPROVEN")
++            project_id = prior.project_id if prior else (canonical[1] if canonical else route[1])
++            _require(prior is not None or _BARE_PROJECT_ID.fullmatch(project_id) is not None,
++                     "PROJECT_SELECTION_UNPROVEN")
++            _require(canonical is None or canonical[1] == project_id, "PROJECT_ALIAS_UNPROVEN")
++            alias = prior.chat_route_alias if prior else None
++            if route[1] != project_id:
++                _require((canonical is not None or route[1] == alias) and alias in (None, route[1]),
++                         "PROJECT_ALIAS_UNPROVEN")
++                alias = route[1]
++            try:
++                return ProjectSelection(project_id, account, alias), row["clock"]
++            except ValueError:
++                raise RuntimeHold("PROJECT_ALIAS_UNPROVEN") from None
++    except RuntimeHold:
++        raise
++    except Exception:
++        raise RuntimeHold("PROJECT_SELECTION_UNPROVEN") from None
++
++
++def _install_project_file(path: Path, root: Path, principal: str, payload: bytes,
++                          authorize: Callable[[], None]) -> None:
++    """Publish a private, flushed file with an atomic no-overwrite rename on Windows."""
++    with _private_access(path, root) as (owner, files):
++        _require(owner == principal, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
++        name = f"{path.name}.{token_hex(16)}.part"
++        fd = files.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
++        try:
++            with os.fdopen(fd, "wb") as stream:
++                stream.write(payload)
++                stream.flush()
++                os.fsync(stream.fileno())
++            _require(_private_identity(path.with_name(name)) == owner, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
++            authorize()
++            if os.name == "nt":
++                os.rename(path.with_name(name), path)  # Windows fails if the destination exists.
++            else:
++                os.link(name, path.name, src_dir_fd=files.directory_fd, dst_dir_fd=files.directory_fd)
++        finally:
++            with suppress(FileNotFoundError):
++                if os.name == "nt":
++                    path.with_name(name).unlink()
++                else:
++                    os.unlink(name, dir_fd=files.directory_fd)
++
++
++def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _RuntimeConfig | None,
++                         skill_digest: str) -> tuple[str, dict]:
++    """Reuse owner-pinned account and AGY choices without transferring a legacy delivery grant."""
++    account = None
++    agy = None
++    try:
++        if prior is not None:
++            account = prior.project.account_id
++            agy = prior.raw["ui_delivery"]["agy"]
++            _require(agy["skill_sha256"] == skill_digest, "PROJECT_AGY_SKILL_SETUP_REQUIRED")
++        if os.path.lexists(enrollment):
++            enrolled = _read_runtime_config(enrollment, root, registration_only=True)
++            _require(enrolled.principal == sid and enrolled.journal.path == enrollment.with_name("enrollment.sqlite3")
++                     and not enrolled.registration.project_only, "PROJECT_CONFIG_CONFLICT")
++            enrolled.journal.enrolled_origin(enrolled.registration, sid, for_retirement=True)
++            approval = enrolled.raw.get("enrollment_approval")
++            _require(type(approval) is dict and approval.keys() == {"nonce", "account_id"}
++                     and type(approval["nonce"]) is str and re.fullmatch(r"[a-f0-9]{32}", approval["nonce"])
++                     and _reference(approval["account_id"]), "PROJECT_OWNER_SELECTION_REQUIRED")
++            _require(account is None or account == approval["account_id"], "PROJECT_ACCOUNT_UNPROVEN")
++            account = approval["account_id"]
++            consent = enrolled.raw.get("ui_delivery", {})
++            accounts = {entry["account_id"] for entry in consent.get("grants", []) if "account_id" in entry}
++            accounts.update(consent[kind]["account_id"] for kind in _STANDING_SOURCES if kind in consent)
++            _require(not accounts or accounts == {account}, "PROJECT_ACCOUNT_UNPROVEN")
++            if agy is None and consent.get("schema") == _UI_DELIVERY_SCHEMA and consent.get("transport", _AGY) == _AGY:
++                agy = dict(consent["agy"], skill_sha256=skill_digest)
++    except (OSError, ValueError, HandoffBlocked, PrivateStateError, sqlite3.Error) as exc:
++        if isinstance(exc, RuntimeHold) and str(exc) in _PROJECT_ACTIVATION_HOLDS:
++            raise
++        raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
++
++    if account is None:
++        account = os.environ.get("AI_COMMERCE_WAKEHUB_PROJECT_ACCOUNT", "")
++    _require(re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", account) is not None, "PROJECT_OWNER_SELECTION_REQUIRED")
++    try:
++        if agy is None:
++            # A one-time owner selection is needed only when no existing setup pins are available.
++            selected = _decode_unique(os.environ.get("AI_COMMERCE_WAKEHUB_PROJECT_AGY", ""))
++            _require(type(selected) is dict and "skill_sha256" not in selected,
++                     "PROJECT_AGY_OWNER_SELECTION_REQUIRED")
++            agy = dict(selected, skill_sha256=skill_digest)
++        consent = {"schema": _UI_DELIVERY_SCHEMA, "transport": _AGY, "agy": agy}
++        _validate_ui_delivery(consent, project_only=True)
++    except (BindingError, ValueError, TypeError, RecursionError):
++        raise RuntimeHold("PROJECT_AGY_OWNER_SELECTION_REQUIRED") from None
++    return account, consent
++
++
++def _verify_project_agy(runtime: _RuntimeConfig, agy: dict) -> None:
++    try:
++        _agy_local_paths(runtime, agy, project=True)
++    except (OSError, ValueError, HandoffBlocked, PrivateStateError, _AgySkillIncompatible):
++        raise RuntimeHold("PROJECT_AGY_SKILL_SETUP_REQUIRED") from None
++
++
++def _prepare_project_agy(runtime: _RuntimeConfig, agy: dict, procedure: bytes,
++                         authorize: Callable[[], None]) -> None:
++    """Reuse the verified wake-browser installation and publish only the pinned Project skill."""
++    try:
++        _, workspace = _agy_installation(runtime, agy)
++        home = Path(os.environ["USERPROFILE"])
++    except (OSError, ValueError, HandoffBlocked, PrivateStateError):
++        raise RuntimeHold("PROJECT_AGY_PREREQUISITE_UNVERIFIED") from None
++    candidates = _agy_skill_candidates(workspace, home, project=True)
++    root, sid = runtime.journal.repository_root, runtime.principal
++    if not any(os.path.lexists(path) for path in candidates):
++        path = candidates[0]
++        try:
++            # Only the fixed child of an existing private skills directory may be created.
++            if not os.path.lexists(path.parent):
++                with _private_access(path.parent, root) as (owner, files):
++                    _require(owner == sid, "PROJECT_AGY_SKILL_SETUP_REQUIRED")
++                    authorize()
++                    os.mkdir(path.parent if os.name == "nt" else path.parent.name, mode=0o700,
++                             dir_fd=files.directory_fd)
++            _install_project_file(path, root, sid, procedure, authorize)
++        except FileExistsError:
++            pass  # Check the winner's exact bytes below.
++        except (OSError, PrivateStateError, HandoffBlocked):
++            raise RuntimeHold("PROJECT_AGY_SKILL_SETUP_REQUIRED") from None
++    _verify_project_agy(runtime, agy)
++
++
++def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: str, source_sha: str,
++                             authorize: Callable[[], None], *, allow_setup_chrome_start: bool = False) -> str:
++    """Configure one owner-selected Project while the protected caller fences Supervisor effects."""
++    local, _, sid = owner
++    base = local / "AI-Commerce"
++    config = base / _RUNTIME_CONFIG_LOCATIONS[0]
++    enrollment = base / _ENROLLMENT_CONFIG_LOCATION
++    journal_path = config.with_name("journal.sqlite3")
++
++    def resolve():
++        return _resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
++
++    def config_custody() -> tuple[Path, str | None]:
++        try:
++            _private_path(config, root)
++            _require(_private_identity(config.parent) == sid, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
++            override = os.environ.get(_RUNTIME_CONFIG_ENV)
++            if override is None:
++                override = _user_runtime_config(local)
++            _require(override is None or Path(override) == config, "PROJECT_CONFIG_CONFLICT")
++            if not os.path.lexists(enrollment):
++                _require(not any(os.path.lexists(enrollment.with_name("enrollment.sqlite3" + suffix))
++                                 for suffix in ("", ".lock", "-journal", "-wal", "-shm")), "PROJECT_CONFIG_CONFLICT")
++            return resolve()
++        except (OSError, HandoffBlocked, PrivateStateError):
++            raise RuntimeHold("PROJECT_CONFIG_CUSTODY_UNVERIFIED") from None
++        except RuntimeHold as exc:
++            if str(exc) in _PROJECT_ACTIVATION_HOLDS:
++                raise
++            if str(exc) == "JOURNAL_LOCATION_INVALID":
++                raise RuntimeHold("PROJECT_CONFIG_CUSTODY_UNVERIFIED") from None
++            raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
++
++    resolved = config_custody()
++    prior = None
++    if os.path.lexists(config):
++        _require(resolved[0] == config, "PROJECT_CONFIG_CONFLICT")
++        prior = _read_runtime_config(config, root, registration_only=True)
++        _require(prior.registration.project_only and prior.project is not None and prior.journal.path == journal_path,
++                 "PROJECT_CONFIG_CONFLICT")
++        _require(prior.chrome_lifecycle == "demand-start", "PROJECT_DEMAND_POLICY_UNPROVEN")
++    try:
++        selected = chrome_acquisition._supervisor_9444_config(local, root, sid)
++        _require(selected is not None, "PROJECT_CHROME_UNVERIFIED")
++        env, chrome_config = selected
++        _require((resolved[0] == env.config_path if prior is None else Path(prior.raw["chrome_config"]) == env.config_path),
++                 "PROJECT_CONFIG_CONFLICT")
++        _require(chrome_acquisition._read_supervised_9444_config(env.config_path, local, root, sid) == selected,
++                 "PROJECT_CHROME_UNVERIFIED")
++        sender = NativeChrome9444(root, env, supervised=True, adopted_config=chrome_config)
++        before = sender.lifecycle_snapshot(hostops=True)
++        _require(before[1][:3] == owner and before[1][5] == desktop, "PROJECT_CHROME_UNVERIFIED")
++        if before[2]:
++            return _LAUNCH_UNKNOWN
++    except RuntimeHold:
++        raise
++    except (OSError, ValueError, HandoffBlocked):
++        raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
++
++    journal = Journal(journal_path, root)
++
++    def verify_journal() -> None:
++        try:
++            journal._owner(sid)
++            if prior is None:
++                _require(not any(os.path.lexists(journal.path.with_name(journal.path.name + suffix))
++                                 for suffix in ("", ".lock", "-journal", "-wal", "-shm")), "PROJECT_JOURNAL_CONFLICT")
++            else:
++                journal.enrolled_origin(prior.registration, sid, for_retirement=True)
++                with journal._registered_snapshot(prior.registration, sid) as (db, _, _, _):
++                    if db is not None and db.execute(
++                        "SELECT 1 FROM sqlite_master WHERE name='project_wakes'"
++                    ).fetchone():
++                        for chat_id, record in db.execute("SELECT chat_id, record FROM project_wakes"):
++                            saved = _ProjectReservation.read(record, chat_id)
++                            _require(saved.phase == "UI_TURN_OBSERVED" or
++                                     (saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging),
++                                     "PROJECT_JOURNAL_CONFLICT")
++        except (OSError, ValueError, sqlite3.Error, HandoffBlocked, PrivateStateError) as exc:
++            if isinstance(exc, RuntimeHold) and str(exc) == _LAUNCH_UNKNOWN:
++                raise
++            raise RuntimeHold("PROJECT_JOURNAL_CONFLICT") from None
++
++    verify_journal()
++    if before[0] == "ABSENT":
++        _require(allow_setup_chrome_start is True, "PROJECT_SETUP_CHROME_GRANT_REQUIRED")
++        # The reusable launch reservation needs a real, owner-pinned Project registration.
++        _require(prior is not None, "PROJECT_SETUP_REGISTRATION_REQUIRED")
++
++    try:
++        _ready_demand_task(owner, *_demand_target(owner, env))
++    except (OSError, ValueError, HandoffBlocked):
++        raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from None
++
++    procedure = _PROJECT_AGY_PROCEDURE.encode("utf-8")
++    skill_digest = bytes_digest(procedure)
++    account, consent = _project_owner_setup(enrollment, root, sid, prior, skill_digest)
++
++    def recheck_authority() -> None:
++        authorize()
++        _require(config_custody() == resolved, "PROJECT_CONFIG_CONFLICT")
++        _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest) == (account, consent),
++                 "PROJECT_CONFIG_CONFLICT")
++
++    if before[0] == "ABSENT":
++        recheck_authority()
++        try:
++            _agy_installation(prior, consent["agy"])
++        except (OSError, ValueError, HandoffBlocked, PrivateStateError):
++            raise RuntimeHold("PROJECT_AGY_PREREQUISITE_UNVERIFIED") from None
++        chrome = _SupervisorChrome(prior, sender, chrome_config, lambda: False, hostops=True)
++        health = chrome.run_once(start_after=float("-inf"))
++        if health.code == "CHROME_ABSENT":
++            with journal.locked(prior.registration) as (txn, data):
++                health = chrome.demand(txn, data, recheck_authority)
++        if health.code in _PROJECT_SETUP_UNCERTAIN:
++            return health.code
++        if health.code != "CHROME_OWNED":
++            verify_journal()
++        _require(health.code == "CHROME_OWNED", "PROJECT_DEMAND_TASK_UNPROVEN")
++        before = sender.lifecycle_snapshot(hostops=True)
++        _require(before[0] == "OWNED" and before[1][:3] == owner and before[1][5] == desktop and not before[2],
++                 "PROJECT_CHROME_UNVERIFIED")
++
++    selection, clock = _selected_activation_project(sender, account, prior.project if prior else None)
++    _require(prior is None or prior.project == selection, "PROJECT_CONFIG_CONFLICT")
++    registration = prior.registration if prior else Registration(
++        ResolvedBinding(_PROJECT_ROUTE, 1, selection.project_url, env.endpoint), source_sha, "GITHUB_AUTHENTICATED")
++    project = {"schema": _PROJECT_WAKE_SCHEMA, **selection.identity(), "agy_skill_sha256": skill_digest}
++    if selection.chat_route_alias is not None:
++        project["chat_route_alias"] = selection.chat_route_alias
++    raw = {"schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration), "journal": str(journal.path),
++           "chrome_config": str(env.config_path), "ui_delivery": consent, "chrome_lifecycle": "demand-start",
++           _PROJECT_WAKE: project}
++    candidate = prior or _RuntimeConfig(config, raw, sid, registration, journal, "demand-start", [])
++
++    def revalidate() -> None:
++        recheck_authority()
++        verify_journal()
++        _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
++        _require(_selected_activation_project(sender, account, prior.project if prior else None) == (selection, clock),
++                 "PROJECT_SELECTION_UNPROVEN")
++
++    _prepare_project_agy(candidate, consent["agy"], procedure, revalidate)
++
++    def authorize_config() -> None:
++        revalidate()
++        _verify_project_agy(candidate, consent["agy"])
++
++    if prior is not None:
++        authorize_config()
++        return _PROJECT_ALREADY_ACTIVATED
++    try:
++        payload = (json.dumps(raw, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
++        _install_project_file(config, root, sid, payload, authorize_config)
++    except FileExistsError:
++        raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
++    try:
++        _require(resolve()[0] == config and _read_runtime_config(config, root).raw == raw,
++                 _PROJECT_ACTIVATION_UNKNOWN)
++        verify_journal()
++    except Exception:
++        return _PROJECT_ACTIVATION_UNKNOWN
++    return _PROJECT_ACTIVATED
++
++
+ def _enrollment_runtime(root: Path, owner: tuple[Path, int, str], stop: Callable[[], bool]):
+     config = owner[0] / "AI-Commerce" / _ENROLLMENT_CONFIG_LOCATION
+     runtime = _read_runtime_config(config, root, registration_only=True)
+@@ -6845,6 +7242,14 @@ def _enrollment_receipt(raw: str | None, intent: dict, pid: int) -> dict | None:
+ 
+ def _verify_enrollment_issue(intent: dict) -> None:
+     """Independently verify the exact public Issue and approval in the owner process."""
++    selection = intent["selection_id"]
++    _verify_owner_write_issue(
++        intent, _ENROLLMENT_PREPARE_OPERATION if selection is None else _ENROLLMENT_OPERATION,
++        {} if selection is None else {"selection_id": selection}, "WAKEHUB_ENROLLMENT_APPROVAL_UNVERIFIED",
++    )
++
++
++def _verify_owner_write_issue(intent: dict, operation: str, parameters: dict, failure: str) -> None:
+     root = f"{_API}/repos/{REPOSITORY}"
+     number, comment_id = intent["issue_number"], intent["comment_id"]
+     issue_url = f"{root}/issues/{number}"
+@@ -6852,10 +7257,8 @@ def _verify_enrollment_issue(intent: dict) -> None:
+     try:
+         issue = GitHubIssueCreatedSource._read_json(issue_url, None, timeout=4)
+         comment = GitHubIssueCreatedSource._read_json(comment_url, None, timeout=4)
+-        selection = intent["selection_id"]
+         expected = {"schema": "ai-commerce.personal-hostops.v1",
+-                    "operation": _ENROLLMENT_PREPARE_OPERATION if selection is None else _ENROLLMENT_OPERATION,
+-                    "parameters": {} if selection is None else {"selection_id": selection}}
++                    "operation": operation, "parameters": parameters}
+         title = issue.get("title")
+         _require(issue.get("url") == issue_url and issue.get("repository_url") == root
+                  and issue.get("number") == number and issue.get("state") == "open"
+@@ -6867,9 +7270,12 @@ def _verify_enrollment_issue(intent: dict) -> None:
+                  and comment["user"]["type"] == "User" and comment.get("body") == f"APPROVE WRITE #{number}"
+                  and comment["created_at"] == comment["updated_at"]
+                  and _timestamp(comment["created_at"]) * 1000 == intent["issued_ms"],
+-                 "WAKEHUB_ENROLLMENT_APPROVAL_UNVERIFIED")
++                 failure)
++        if "owner_id" in intent:
++            _require(issue.get("id") == intent["issue_id"]
++                     and issue["user"].get("id") == comment["user"].get("id") == intent["owner_id"], failure)
+     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+-        raise RuntimeHold("WAKEHUB_ENROLLMENT_APPROVAL_UNVERIFIED") from None
++        raise RuntimeHold(failure) from None
+ 
+ 
+ def _receive_enrollment(root: Path, deployment: dict, stop: SupervisorStop) -> None:
+diff --git a/tests/test_ef02_cdp_doorbell.py b/tests/test_ef02_cdp_doorbell.py
+index 4d9481d6..95baa1b9 100644
+--- a/tests/test_ef02_cdp_doorbell.py
++++ b/tests/test_ef02_cdp_doorbell.py
+@@ -164,7 +164,7 @@ def test_registered_doorbell_rejects_foreign_port_and_legacy_issue_selector(monk
+ @pytest.mark.parametrize(("fault", "expected"), [
+     (None, doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+     ("slugged", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+-    ("unconfigured-alias", "PROJECT_USER_TURN_UNVERIFIED"),
++    ("unconfigured-alias", "PROJECT_ALIAS_RECONCILE_REQUIRED"),
+     ("near-alias", "PROJECT_USER_TURN_UNVERIFIED"),
+     ("near-project", "PROJECT_USER_TURN_UNVERIFIED"),
+     ("wrong-post-project", "PROJECT_USER_TURN_UNVERIFIED"),
+@@ -264,7 +264,7 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
+             duplicate.target_id = "d" * 32
+             context.pages.append(duplicate)
+ 
+-    clock = iter((0, 1, 6, 7))
++    clock = iter((0, 1, 6, 7, 8))
+     monkeypatch.setattr(doorbell.time, "monotonic", lambda: next(clock))
+     monkeypatch.setattr(doorbell.time, "sleep", transition)
+     adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+@@ -285,7 +285,13 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
+         assert calls == ["stage", "fence", "send", "observe-ephemeral", "observe-server", "observe-server"]
+     else:
+         assert result.chat_url is None and result.turn_ref is None
+-        if fault in slugged_routes and fault != "duplicate-alias":
++        if fault == "unconfigured-alias":
++            assert calls == ["stage", "fence", "send", "observe-ephemeral", "observe-server"]
++            observed = adapter.project_decision_ui(
++                binding=binding, selection=selection, message=message, revalidate=lambda: None,
++                document=document, observe=True)
++            assert observed.code == "PROJECT_ALIAS_RECONCILE_REQUIRED" and not observed.staged
++        elif fault in slugged_routes and fault != "duplicate-alias":
+             assert calls == ["stage", "fence", "send", "observe-ephemeral"]
+     assert result.staged == ("send" in calls)
+     assert calls.count("send") <= 1
+diff --git a/tests/test_hostops_personal.py b/tests/test_hostops_personal.py
+index 1aac8dfe..95598c81 100644
+--- a/tests/test_hostops_personal.py
++++ b/tests/test_hostops_personal.py
+@@ -63,6 +63,137 @@ def event(mode, operation, parameters, *, comment=None):
+     return result
+ 
+ 
++class WakeHubProjectActivationTests(unittest.TestCase):
++    """Synthetic future protected workflow envelope. No native access or writes outside fixtures."""
++
++    @contextmanager
++    def dispatch(self, *, allow_start=False):
++        operation = "activate_wakehub_project"
++        parameters = {"allow_setup_chrome_start": True} if allow_start else {}
++        payload = event("write", operation, parameters)
++        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++        payload["comment"].update(id=43, created_at=now, updated_at=now)
++        payload["issue"]["id"] = 97
++        for user in (payload["repository"]["owner"], payload["issue"]["user"],
++                     payload["comment"]["user"], payload["sender"]):
++            user.update(id=31, type="User")
++        sha = "a" * 40
++        env = {
++            "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_REPOSITORY": hostops.REPO,
++            "GITHUB_REPOSITORY_OWNER": hostops.OWNER, "GITHUB_ACTOR": hostops.OWNER,
++            "GITHUB_TRIGGERING_ACTOR": hostops.OWNER, "GITHUB_REF": "refs/heads/main",
++            "GITHUB_WORKFLOW_REF": hostops.REPO + "/.github/workflows/issue-ingress.yml@refs/heads/main",
++            "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "AI-COMMERCE-HOSTOPS-01",
++            "GITHUB_RUN_ID": "937", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": sha,
++            "GITHUB_WORKFLOW_SHA": sha, "HOSTOPS_NATIVE_WORKFLOW_SHA": sha,
++            "HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH": "WakeHubChatEnrollment.v1",
++        }
++        request = hostops.parse_event(payload, "write")
++        with tempfile.TemporaryDirectory() as directory:
++            temp = Path(directory)
++            env.update(RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(temp / "synthetic-event.json"))
++            with patch.object(hostops, "os", SimpleNamespace(name="nt", environ=env)), \
++                 patch.object(hostops, "_exec_v1_runner_temp", return_value=temp):
++                yield payload, env, hostops._project_activation_receipt(request, payload), temp
++
++    def test_requires_exact_setup_grant_and_owner_comment(self):
++        operation = "activate_wakehub_project"
++        parsed = hostops.parse_event(event("write", operation, {}), "write")
++        with self.assertRaisesRegex(hostops.Denied, "^PROTECTED_HOSTOPS_ONLY$"):
++            hostops.perform(parsed)
++        with self.assertRaisesRegex(hostops.Denied, "^INVALID_PARAMETERS$"):
++            hostops.parse_event(event("write", operation, {"project_id": "private"}), "write")
++        for invalid in (False, 1, "true"):
++            with self.assertRaisesRegex(hostops.Denied, "^INVALID_PARAMETERS$"):
++                hostops.parse_event(event("write", operation, {"allow_setup_chrome_start": invalid}), "write")
++        with self.assertRaisesRegex(hostops.Denied, "^EXACT_WRITE_APPROVAL_REQUIRED$"):
++            hostops.parse_event(event("write", operation, {}, comment="APPROVE WRITE #18"), "write")
++
++    def test_generic_wrong_marker_and_wrong_binding_never_reach_native(self):
++        with self.dispatch() as (payload, env, receipt, temp), \
++             patch.object(hostops, "_project_activation_outcome") as native:
++            output = temp / "personal-hostops-project-activation-937-1.json"
++            for marker in (None, "WakeHubChatEnrollment.v1"):
++                if marker is not None:
++                    env[hostops._PROJECT_DISPATCH_ENV] = marker
++                self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
++                self.assertEqual(receipt["code"], "PROTECTED_HOSTOPS_ONLY")
++                self.assertFalse(output.exists())
++            env[hostops._PROJECT_DISPATCH_ENV] = hostops._PROJECT_DISPATCH
++            for bad_output in (temp / "personal-hostops-result.json",
++                               temp / "personal-hostops-project-activation-937-2.json"):
++                self.assertEqual(hostops._write_project_activation(payload, receipt, bad_output), 2)
++                self.assertFalse(bad_output.exists())
++            for key, bad in (("HOSTOPS_NATIVE_WORKFLOW_SHA", "b" * 40), ("GITHUB_RUN_ATTEMPT", "2"),
++                             ("RUNNER_NAME", "AI-COMMERCE-EF02-02")):
++                with patch.dict(env, {key: bad}):
++                    self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
++            self.assertFalse(output.exists())
++            native.assert_not_called()
++
++    def test_verified_synthetic_dispatch_binds_receipt_and_excludes_replay(self):
++        self.check_verified_dispatch(allow_start=False)
++
++    def test_verified_synthetic_setup_start_keeps_unknown_receipt(self):
++        self.check_verified_dispatch(allow_start=True)
++
++    def check_verified_dispatch(self, *, allow_start):
++        from ai_commerce.wakehub_runtime import runner as runtime
++
++        with self.dispatch(allow_start=allow_start) as (payload, env, receipt, temp), ExitStack() as stack:
++            env[hostops._PROJECT_DISPATCH_ENV] = hostops._PROJECT_DISPATCH
++            output = temp / "personal-hostops-project-activation-937-1.json"
++            root = hostops.ROOTS["workspace"]
++            sha = env["GITHUB_SHA"]
++            owner = (temp, 7, "S-1-5-21-17")
++            desktop = "d" * 64
++            config, pin = temp / "chrome.json", "e" * 64
++            run = dict(source_sha=sha, source_digest="b" * 64, desktop=desktop, session=owner[1], sid=owner[2],
++                       config=str(config), config_digest=pin, nonce="c" * 32,
++                       instance="12345678-1234-1234-1234-123456789abc")
++            api = f"{runtime._API}/repos/{runtime.REPOSITORY}"
++            issue_url = f"{api}/issues/17"
++            comment_url = f"{api}/issues/comments/43"
++            github = {issue_url: dict(payload["issue"], url=issue_url, repository_url=api),
++                      comment_url: dict(payload["comment"], url=comment_url, issue_url=issue_url)}
++
++            def activate(repo, actual_owner, actual_desktop, source_sha, authorize, *, allow_setup_chrome_start):
++                self.assertEqual((repo, actual_owner, actual_desktop, source_sha), (root, owner, desktop, sha))
++                self.assertIs(allow_setup_chrome_start, allow_start)
++                authorize()
++                return code
++
++            status, code = (("UNKNOWN_EFFECT", runtime._LAUNCH_UNKNOWN) if allow_start
++                            else ("OBSERVED", runtime._PROJECT_ACTIVATED))
++            health = "CHROME_ABSENT" if allow_start else "CHROME_OWNED"
++            native = Mock(side_effect=activate)
++            for module, attribute, fake in (
++                (hostops, "_supervisor_source", Mock(return_value=run["source_digest"])),
++                (hostops, "_supervisor_expected_registration", Mock(return_value=(temp / "pythonw.exe", "args"))),
++                (hostops, "_supervisor_task", Mock(return_value=run["instance"])),
++                (hostops, "_read_supervisor_health", Mock(return_value={"pid": 5, "health": health})),
++                (hostops, "_supervisor_upgrade_enrollment_pending", Mock(return_value=False)),
++                (hostops, "_exec_v1_event_path", Mock(return_value=Path(env["GITHUB_EVENT_PATH"]))),
++                (hostops, "_exec_v1_read_event", Mock(return_value=payload)),
++                (acquisition, "_native_operator", Mock(return_value=owner)),
++                (runtime, "_supervisor_owner_session", Mock(return_value=(owner, desktop))),
++                (runtime, "_supervisor_slot", lambda name: nullcontext()),
++                (runtime, "_supervisor_deployment_value", lambda name: json.dumps(run) if name == "Run" else None),
++                (runtime, "_resolve_runtime_config", Mock(return_value=(config, pin))),
++                (runtime, "_activate_project_config", native),
++                (runtime.GitHubIssueCreatedSource, "_read_json", Mock(side_effect=lambda url, *a, **kw: github[url])),
++            ):
++                stack.enter_context(patch.object(module, attribute, fake))
++            self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2 if allow_start else 0)
++            raw = output.read_bytes()
++            self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": code,
++                "source_sha": sha, "workflow_sha": sha, "run_id": "937", "run_attempt": "1"})
++            self.assertEqual(runtime.GitHubIssueCreatedSource._read_json.call_count, 4)
++            self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
++            self.assertEqual(output.read_bytes(), raw)
++            native.assert_called_once()
++
++
+ class WakeHubEnrollmentTests(unittest.TestCase):
+     def test_selection_preparation_requires_owner_approval_and_has_no_input_fields(self):
+         operation = "prepare_wakehub_chat_enrollment"
+diff --git a/tests/test_wakehub_runtime.py b/tests/test_wakehub_runtime.py
+index 2c699948..1f9d21d1 100644
+--- a/tests/test_wakehub_runtime.py
++++ b/tests/test_wakehub_runtime.py
+@@ -9225,6 +9225,235 @@ def test_protected_legacy_health_only_liveness_counterexamples_and_recovery(obse
+     s.slot.pending = False
+ 
+ 
++@pytest.fixture
++def synthetic_project_activation(supervisor, monkeypatch):
++    """Synthetic Chrome/owner evidence with real private paths, config resolver and SQLite."""
++    registration, root = supervisor.i["registration"], supervisor.i["root"]
++    owner = supervisor.owner()
++    local, _, principal = owner
++    desktop = r._supervised_desktop(*owner[1:])
++    monkeypatch.setattr(r, "_private_identity", lambda path: principal)
++    monkeypatch.setattr(r, "_supervisor_owner_session", lambda: (owner, desktop))
++    base = local / "AI-Commerce"
++    config = base / "WakeHub/runtime-config.json"
++    config.parent.mkdir(mode=0o700, parents=True)
++    env, chrome = supervisor.i["environment"], supervisor.i["chrome"]
++    chrome_path = env.config_path
++    acq = r.chrome_acquisition
++    monkeypatch.setattr(acq, "_supervisor_9444_config", lambda *args: (env, chrome))
++    monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, chrome))
++    monkeypatch.setattr(acq, "_read_pinned_legacy_json", lambda *args, **kwargs: chrome)
++    monkeypatch.setattr(acq, "_environment_from_value", lambda *args, **kwargs: env)
++    monkeypatch.setattr(acq, "_verify_google_chrome", lambda actual: None)
++    monkeypatch.setattr(r, "_user_runtime_config", lambda local: None)
++    monkeypatch.setenv("LOCALAPPDATA", str(local))
++    monkeypatch.setenv("USERPROFILE", str(local))
++    monkeypatch.delenv(r._RUNTIME_CONFIG_ENV, raising=False)
++
++    expected = r.ProjectSelection("g-p-" + "a" * 32, "signed-in-fixture")
++    url = expected.project_url
++    row = dict(url=url, visible=True, clock=1800, project=url, account=expected.account_id,
++               canonical=None, canonicalAmbiguous=False)
++    page = SimpleNamespace(url=url, evaluate=lambda script: row.copy())
++    context = SimpleNamespace(pages=[page])
++
++    @contextmanager
++    def browser(endpoint):
++        assert endpoint == env.endpoint
++        yield SimpleNamespace(contexts=[context])
++
++    def forbidden(*args, **kwargs):
++        pytest.fail("activation attempted a legacy source, navigation, provider launch or Send")
++
++    monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=browser))
++    monkeypatch.setattr(r, "_compose_target", forbidden)
++    monkeypatch.setattr(r, "_launch_agy", forbidden)
++    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
++    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "send_wake", forbidden)
++    workspace = local / "agy-workspace"
++    skill = workspace / ".agents/skills/wakehub-project-executor/SKILL.md"
++    skill.parent.mkdir(mode=0o700, parents=True)
++    skill.write_bytes(r._PROJECT_AGY_PROCEDURE.encode("utf-8"))
++    (workspace / "AGENTS.md").touch()
++    executable = workspace / "agy.exe"
++    executable.write_bytes(b"synthetic AGY pin")
++    (workspace / ".agents/mcp_config.json").write_text(json.dumps({"mcpServers": {"wake-browser": {
++        "command": "npx", "args": ["-y", "chrome-devtools-mcp@1.2.3", "--browserUrl", env.endpoint],
++    }}}), encoding="utf-8")
++    monkeypatch.delenv("AI_COMMERCE_WAKEHUB_PROJECT_ACCOUNT", raising=False)
++    monkeypatch.delenv("AI_COMMERCE_WAKEHUB_PROJECT_AGY", raising=False)
++    enrollment = base / r._ENROLLMENT_CONFIG_LOCATION
++    enrollment.parent.mkdir(mode=0o700, parents=True)
++    setup = {
++        "schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration),
++        "journal": str(enrollment.with_name("enrollment.sqlite3")), "chrome_config": str(chrome_path),
++        "enrollment_approval": {"nonce": "e" * 32, "account_id": expected.account_id},
++        "ui_delivery": {
++            "schema": r._UI_DELIVERY_SCHEMA, "chat_target": registration.binding.chat_url,
++            "grants": [{"account_id": expected.account_id, "source_key": "f" * 64, "expires_ms": 2**48}],
++            "agy": {
++                "executable": str(executable), "workspace": str(workspace),
++                "executable_sha256": r.bytes_digest(executable.read_bytes()),
++                "skill_sha256": "e" * 64, "model": "pinned-model", "effort": "medium",
++            },
++        },
++    }
++    supervisor.i["save"](enrollment, setup)
++
++    def resolve():
++        return r._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
++
++    def activate(authorize=lambda: None, *, allow_start=False):
++        return r._activate_project_config(root, owner, desktop, registration.source_sha, authorize,
++                                          allow_setup_chrome_start=allow_start)
++
++    return SimpleNamespace(activate=activate, resolve=resolve, root=root, config=config, chrome=chrome_path,
++                           journal=config.with_name("journal.sqlite3"), expected=expected, row=row, context=context,
++                           skill=skill, registration=registration, supervisor=supervisor, enrollment=enrollment)
++
++
++def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synthetic_project_activation, capsysbinary):
++    fixture = synthetic_project_activation
++    assert main(["project-agy-procedure"]) == 0
++    procedure = capsysbinary.readouterr().out
++    assert procedure == fixture.skill.read_bytes()
++    fixture.skill.unlink()
++    fixture.skill.parent.rmdir()
++    legacy_bytes = fixture.chrome.read_bytes()
++    enrollment_bytes = fixture.enrollment.read_bytes()
++    assert fixture.resolve()[0] == fixture.chrome
++    approval_checks = []
++    assert fixture.activate(lambda: approval_checks.append(True)) == "PROJECT_CONFIG_INSTALLED"
++    assert len(approval_checks) == 3
++    assert fixture.skill.read_bytes() == procedure
++    assert fixture.resolve()[0] == fixture.config
++    runtime = r._read_runtime_config(fixture.config, fixture.root)
++    assert runtime.project == fixture.expected and runtime.registration.project_only
++    assert runtime.registration.binding.chat_url == fixture.expected.project_url
++    assert not runtime.direct and runtime.targets == []
++    assert set(runtime.raw["ui_delivery"]) == {"schema", "transport", "agy"}
++    assert runtime.raw["ui_delivery"]["agy"]["model"] == "pinned-model"
++    assert runtime.raw["ui_delivery"]["agy"]["effort"] == "medium"
++    assert runtime.raw[r._PROJECT_WAKE].keys() == {"schema", "account_id", "project_id", "agy_skill_sha256"}
++    assert runtime.chrome_lifecycle == "demand-start"
++    assert "marker" not in runtime.raw and "chat_preload" not in runtime.raw
++    assert runtime.journal.path == fixture.journal and not fixture.journal.exists()
++    with pytest.raises(r.RuntimeHold, match="^REGISTERED_TARGET_INDEX_INVALID$"):
++        r.compose_read_only(fixture.config, fixture.root)
++    assert fixture.activate() == "PROJECT_CONFIG_ALREADY_INSTALLED"
++    assert not fixture.journal.exists()
++    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
++    health = chrome.run_once(start_after=0)
++    assert health.code == "CHROME_OWNED" and fixture.journal.exists()
++    assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
++    config_bytes, journal_bytes = fixture.config.read_bytes(), fixture.journal.read_bytes()
++    assert fixture.activate() == "PROJECT_CONFIG_ALREADY_INSTALLED"
++    other_route = "https://chatgpt.com/g/g-p-" + "b" * 32 + "/project"
++    fixture.context.pages[0].url = other_route
++    fixture.row.update(url=other_route, project=other_route, canonical=other_route)
++    with pytest.raises(r.RuntimeHold, match="^PROJECT_ALIAS_UNPROVEN$"):
++        fixture.activate()
++    assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
++    assert fixture.chrome.read_bytes() == legacy_bytes
++    assert fixture.enrollment.read_bytes() == enrollment_bytes and fixture.supervisor.requests == []
++
++
++@pytest.mark.parametrize(("fault", "code"), [
++    ("other-account", "PROJECT_ACCOUNT_UNPROVEN"), ("ambiguous-account", "PROJECT_ACCOUNT_UNPROVEN"),
++    ("ambiguous-pages", "PROJECT_SELECTION_UNPROVEN"), ("wrong-project", "PROJECT_SELECTION_UNPROVEN"),
++    ("invalid-alias", "PROJECT_ALIAS_UNPROVEN"), ("missing-owner-agy", "PROJECT_AGY_OWNER_SELECTION_REQUIRED"),
++    ("different-agy-bytes", "PROJECT_AGY_SKILL_SETUP_REQUIRED"),
++    ("ambiguous-canonical", "PROJECT_ALIAS_UNPROVEN"), ("near-project", "PROJECT_ALIAS_UNPROVEN"),
++    ("journal", "PROJECT_JOURNAL_CONFLICT"), ("legacy-config", "PROJECT_CONFIG_CONFLICT"),
++    ("selection-drift", "PROJECT_SELECTION_UNPROVEN"),
++])
++def test_synthetic_activation_holds_and_preserves_existing_state(synthetic_project_activation, fault, code):
++    fixture = synthetic_project_activation
++    authorize = lambda: None
++    if fault == "other-account":
++        fixture.row["account"] = "another-account"
++    elif fault == "ambiguous-account":
++        fixture.row["account"] = None
++    elif fault == "ambiguous-pages":
++        fixture.context.pages.append(fixture.context.pages[0])
++    elif fault == "wrong-project":
++        fixture.row["project"] = None
++    elif fault == "invalid-alias":
++        fixture.row["canonical"] = "https://chatgpt.com/g/g-p-" + "b" * 32 + "/project"
++    elif fault == "ambiguous-canonical":
++        fixture.row["canonicalAmbiguous"] = True
++    elif fault == "near-project":
++        url = fixture.expected.project_url.replace("/project", "1-ai-commerce/project")
++        fixture.context.pages[0].url = url
++        fixture.row.update(url=url, project=url, canonical=fixture.expected.project_url)
++    elif fault == "missing-owner-agy":
++        setup = json.loads(fixture.enrollment.read_text(encoding="utf-8"))
++        del setup["ui_delivery"]
++        setup["marker"] = fixture.registration.marker
++        fixture.supervisor.i["save"](fixture.enrollment, setup)
++    elif fault == "different-agy-bytes":
++        fixture.skill.write_bytes(fixture.skill.read_bytes() + b"\n")
++    elif fault == "journal":
++        fixture.journal.write_bytes(b"prior journal custody")
++    elif fault == "legacy-config":
++        old = replace(fixture.registration, evidence_type="GITHUB_AUTHENTICATED")
++        fixture.config.write_text(json.dumps({"schema": "WakeHubRuntimeR1.v1", "registration": asdict(old),
++            "marker": old.marker, "journal": str(fixture.journal), "chrome_config": str(fixture.chrome)}),
++            encoding="utf-8")
++        assert fixture.resolve()[0] == fixture.config
++    else:
++        def authorize():
++            fixture.row["clock"] += 1
++
++    def snapshot():
++        return {path: path.read_bytes() for path in fixture.config.parent.iterdir()}
++
++    before = snapshot()
++    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
++        fixture.activate(authorize)
++    assert snapshot() == before
++
++
++def test_synthetic_activation_accepts_independent_project_alias(synthetic_project_activation):
++    f = synthetic_project_activation
++    alias = f.expected.project_id + "-ai-commerce"
++    url = f"https://chatgpt.com/g/{alias}/project"
++    f.context.pages[0].url = url
++    f.row.update(url=url, project=url, canonical=f.expected.project_url)
++    assert f.activate() == r._PROJECT_ACTIVATED
++    runtime = r._read_runtime_config(f.config, f.root)
++    assert runtime.project == replace(f.expected, chat_route_alias=alias)
++    assert runtime.registration.binding.chat_url == f.expected.project_url
++    assert f.supervisor.requests == []
++
++
++@pytest.mark.parametrize("uncertain", [False, True])
++def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
++        synthetic_project_activation, uncertain):
++    f = synthetic_project_activation
++    s = f.supervisor
++    s.set_owned(False)
++    with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_REGISTRATION_REQUIRED$"):
++        f.activate(allow_start=True)
++    assert s.requests == [] and not f.config.exists() and not f.journal.exists()
++    s.set_owned(True)
++    assert f.activate() == r._PROJECT_ACTIVATED
++    s.set_owned(False)
++    with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
++        f.activate()
++    assert s.requests == []
++    s.slot.start = (lambda: "UNKNOWN_EFFECT") if uncertain else s.start_owned
++    expected = r._LAUNCH_UNKNOWN if uncertain else r._PROJECT_ALREADY_ACTIVATED
++    assert f.activate(allow_start=True) == expected
++    assert len(s.requests) == 1
++    if uncertain:
++        with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
++            f.activate(allow_start=True)
++    else:
++        assert f.activate(allow_start=True) == r._PROJECT_ALREADY_ACTIVATED
++    assert len(s.requests) == 1
++
++
+ @pytest.fixture
+ def project_wake(ingress, monkeypatch):
+     """Use authenticated source fixtures and real SQLite with synthetic UI evidence."""
+@@ -9243,6 +9472,7 @@ def project_wake(ingress, monkeypatch):
+     state = SimpleNamespace(capture_fault=None, send_fault=None, reuse_server=None, process="2" * 64, created=7)
+     inventory = SimpleNamespace()
+     project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
++    owned_chrome_process = r._owned_chrome_process
+ 
+     def rows():
+         with closing(sqlite3.connect(journal.path)) as db:
+@@ -9266,12 +9496,16 @@ def project_wake(ingress, monkeypatch):
+         manifest = json.loads(message.splitlines()[1])
+         decision = manifest["decision_id"]
+         row = rows()[decision]
+-        assert row["selection"] == {key: value for key, value in asdict(selection).items() if value is not None}
++        pinned = r.ProjectSelection(**row["selection"])
++        assert (selection == pinned or observe and pinned.chat_route_alias is None
++                and selection.identity() == pinned.identity())
+         if row.get("payload_sha256") is not None:
+             assert row["payload_sha256"] == r.bytes_digest(message.encode("ascii"))
+         if observe:
+             assert row["phase"] == "SEND_RESERVED" and document == row["document"]
+             url, ref = turns.get(message, (None, None))
++            if ref and selection.chat_id(url) is None:
++                return r.cdp_doorbell.LocalUISendResult("PROJECT_ALIAS_RECONCILE_REQUIRED")
+             return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_RECONCILED if ref else "PROJECT_USER_TURN_UNVERIFIED",
+                                                      chat_url=url, turn_ref=ref)
+         assert row["chat_url"] is None
+@@ -9332,7 +9566,64 @@ def project_wake(ingress, monkeypatch):
+     return SimpleNamespace(run=run, rows=rows, save=save_demand, journal=journal, registration=registration, owner=owner,
+                            demand=demand, operation=operation, state=state, config=config, selection=selection,
+                            opened=opened, sent=sent, turns=turns, inventory=inventory, project_ui=project_ui,
+-                           restart_browser=restart_browser)
++                           restart_browser=restart_browser, owned_chrome_process=owned_chrome_process)
++
++
++@pytest.mark.parametrize("uncertain", [False, True])
++def test_project_demand_starts_only_for_eligible_persisted_work(project_wake, request, monkeypatch, uncertain):
++    f = project_wake
++    s = request.getfixturevalue("supervisor")
++    acq = r.chrome_acquisition
++    env = s.i["environment"]
++    monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, s.i["chrome"]))
++    monkeypatch.setattr(r, "_owned_chrome_process", f.owned_chrome_process)
++    monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: f.inventory)
++    with f.journal.locked(f.registration) as (txn, _):
++        txn.write_chrome({"scope": None, "process": None, "launch": None, "request": None})
++    s.set_policy()
++    runtime = r._read_runtime_config(s.i["config_path"], s.i["root"])
++    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
++    s.set_owned(False)
++    health = chrome.run_once(start_after=0)
++    assert health.code == "CHROME_ABSENT"
++    assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
++    assert s.requests == [] and f.sent == []
++    f.save()
++    f.state.capture_fault = "ACCOUNT_UNPROVEN"
++    s.slot.start = (lambda: "UNKNOWN_EFFECT") if uncertain else s.start_owned
++    result = r._run_project_wake(chrome, health)
++    if uncertain:
++        assert (result.status, result.code) == ("UNKNOWN_EFFECT", r._LAUNCH_UNKNOWN)
++    else:
++        assert result.code == "ACCOUNT_UNPROVEN"
++    assert len(s.requests) == 1 and f.sent == []
++    health = chrome.run_once(start_after=0)
++    assert health.code == (r._LAUNCH_UNKNOWN if uncertain else "CHROME_OWNED")
++    r._run_project_wake(chrome, health)
++    assert len(s.requests) == 1 and f.sent == []
++
++
++def test_project_wake_reconciles_late_verified_alias_without_new_send(project_wake):
++    f = project_wake
++    f.save()
++    f.state.send_fault = "disconnected"
++    assert f.run().status == "UNKNOWN_EFFECT"
++    assert len(f.sent) == 1
++    message, = f.sent
++    alias = f.selection.project_id + "-ai-commerce"
++    url = f"https://chatgpt.com/g/{alias}/c/00000000-0000-0000-0000-000000000099"
++    f.turns[message] = (url, "late-turn")
++    assert f.run().code == "PROJECT_ALIAS_RECONCILE_REQUIRED"
++    original = f.rows()[f.demand.decision_id]
++    f.config[r._PROJECT_WAKE]["chat_route_alias"] = alias
++    f.config[r._PROJECT_WAKE]["account_id"] = "different-account"
++    assert f.run().status == "UNKNOWN_EFFECT"
++    assert f.rows()[f.demand.decision_id] == original
++    f.config[r._PROJECT_WAKE]["account_id"] = f.selection.account_id
++    assert f.run().code == r._UI_TURN_RECONCILED
++    row = f.rows()[f.demand.decision_id]
++    assert row["chat_url"] == url and row["selection"]["chat_route_alias"] == alias
++    assert len(f.sent) == 1
+ 
+ 
+ def test_project_wake_binds_exact_demand_packet_without_plan_and_preserves_existing_plans(project_wake):
