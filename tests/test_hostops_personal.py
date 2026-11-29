@@ -10570,5 +10570,111 @@ class HostOpsExecV1Tests(unittest.TestCase):
             runner.assert_not_called()
 
 
+
+def test_project_activation_protected_workflow_sanitizer_offline(tmp_path):
+    """Run the real protected JS with closed receipts; no Windows or browser effects."""
+    import os
+    import shutil
+    import subprocess
+
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node and os.name == "nt" and os.environ.get("RUNNER_TEMP"):
+        runner_root = Path(os.environ["RUNNER_TEMP"]).parents[1]
+        for version in ("node24", "node20"):
+            candidate = runner_root / "externals" / version / "bin" / "node.exe"
+            if candidate.is_file():
+                node = str(candidate)
+                break
+    assert node, "Node required for protected workflow sanitizer proof"
+    workflow = (MODULE.parents[3] / ".github/workflows/issue-ingress.yml").read_text(encoding="utf-8")
+    host = workflow.split("  hostops-d5-carrier:", 1)[0]
+    assert host.count("          script: |") == 1
+    assert "HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH: ''" in host
+    assert "$env:HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH = 'WakeHubProjectActivation.v1'" in host
+    assert "$operation -ceq 'activate_wakehub_project' -and $env:GITHUB_RUN_ATTEMPT -ceq '1'" in host
+    script = "\n".join(line[12:] if line.startswith("            ") else line
+                       for line in host.split("          script: |\n", 1)[1].splitlines())
+    owner = {"login": "trung-via", "id": 17}
+    sha = "a" * 40
+    operation = "activate_wakehub_project"
+    encode = lambda value: json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+    def context(params):
+        return {"eventName": "issue_comment", "ref": "refs/heads/main", "actor": owner["login"],
+                "repo": {"owner": owner["login"], "repo": "ai-commerce"}, "sha": sha,
+                "issue": {"number": 19}, "payload": {"action": "created", "sender": owner,
+                "repository": {"full_name": "trung-via/ai-commerce", "private": False, "owner": owner},
+                "issue": {"number": 19, "user": owner, "state": "open", "title": "[HOSTOPS WRITE] test",
+                          "body": encode({"schema": hostops.SCHEMA, "operation": operation, "parameters": params})},
+                "comment": {"id": 23, "user": owner, "body": "APPROVE WRITE #19",
+                            "created_at": "2026-11-29T00:00:00Z", "updated_at": "2026-11-29T00:00:00Z"}}}
+
+    receipt = {"status": "OBSERVED", "code": "PROJECT_CONFIG_INSTALLED", "operation": operation,
+               "issue_number": 19, "approval_comment_id": 23, "approval_channel": "OWNER_GITHUB_COMMENT",
+               "source_sha": sha, "workflow_sha": sha, "run_id": "42", "run_attempt": "1",
+               "remote_shell_enabled": False, "arbitrary_shell_enabled": False, "wake_sent": False}
+    cases = []
+    def add(ctx, row, accepted, **env):
+        cases.append({"ctx": ctx, "row": row, "accepted": accepted, "env": env})
+    add(context({}), receipt, True)
+    add(context({"allow_setup_chrome_start": True}), receipt, True)
+    add(context({"allow_demand_task_rebind": True}), dict(receipt, code="PROJECT_DEMAND_TASK_REBOUND"), True)
+    add(context({"allow_demand_task_rebind": True}), dict(receipt, code="PROJECT_DEMAND_TASK_ALREADY_READY"), True)
+    add(context({}), dict(receipt, status="HOLD", code="PROJECT_SELECTION_UNPROVEN"), True)
+    add(context({"allow_demand_task_rebind": True}), dict(receipt, status="UNKNOWN_EFFECT", code="PROJECT_DEMAND_REBIND_UNKNOWN"), True)
+    for mutation in ({"wake_sent": True}, {"run_id": "43"}, {"run_attempt": "2"}, {"workflow_sha": "b"*40},
+                     {"source_sha": "b"*40}, {"approval_comment_id": 24}, {"issue_number": 20},
+                     {"status": "HOLD"}, {"code": "ARBITRARY_PRIVATE_DETAIL"}, {"private_path": "SECRET"},
+                     {"remote_shell_enabled": True}, {"arbitrary_shell_enabled": True}):
+        add(context({}), dict(receipt, **mutation), False)
+    add(context({"allow_demand_task_rebind": True}), receipt, False)
+    add(context({}), dict(receipt, code="PROJECT_DEMAND_TASK_REBOUND"), False)
+    add(context({"allow_setup_chrome_start": True, "allow_demand_task_rebind": True}), receipt, False)
+    add(context({"allow_demand_task_rebind": False}), receipt, False)
+    add(context({}), None, False)
+    add(context({}), receipt, GITHUB_RUN_ATTEMPT="2", accepted=False)
+    add(context({}), receipt, HOSTOPS_NATIVE_WORKFLOW_SHA="b"*40, accepted=False)
+    ctx = copy.deepcopy(context({}))
+    ctx["payload"]["comment"]["updated_at"] = "2026-11-29T00:01:00Z"
+    add(ctx, receipt, False)
+    ctx = copy.deepcopy(context({}))
+    ctx["payload"]["sender"] = {"login": owner["login"], "id": 99}
+    add(ctx, receipt, False)
+    ctx = copy.deepcopy(context({}))
+    ctx["payload"]["comment"]["body"] = "APPROVE WRITE #20"
+    add(ctx, receipt, False)
+    harness = r"""
+const fs = require('fs'), path = require('path');
+const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+(async () => {
+  const run = new AsyncFunction('context','github','core','require',data.script);
+  const dir = process.argv[3], file = path.join(dir,'personal-hostops-project-activation-42-1.json');
+  for (const [i,c] of data.cases.entries()) {
+    Object.assign(process.env, {RUNNER_TEMP:dir,GITHUB_RUN_ID:'42',GITHUB_RUN_ATTEMPT:'1',
+      GITHUB_TRIGGERING_ACTOR:'trung-via',HOSTOPS_NATIVE_WORKFLOW_SHA:'a'.repeat(40)},c.env);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    if (c.row !== null) fs.writeFileSync(file,JSON.stringify(c.row)+'\n');
+    const comments = [], failures = [];
+    await run(c.ctx,{rest:{issues:{createComment:async x=>comments.push(x)}}},
+      {setFailed:x=>failures.push(x)},require);
+    if (c.accepted) {
+      if (failures.length || comments.length !== 1 || comments[0].issue_number !== 19 ||
+          comments[0].body !== 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n'+JSON.stringify(c.row))
+        throw new Error('accepted case '+i+' failed');
+    } else if (comments.length || failures.length !== 1 ||
+               failures[0] !== 'INVALID_PUBLIC_WAKEHUB_PROJECT_ACTIVATION_RECEIPT')
+      throw new Error('negative case '+i+' failed');
+  }
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    js = tmp_path / "verify.cjs"
+    data = tmp_path / "cases.json"
+    js.write_text(harness, encoding="utf-8")
+    data.write_text(encode({"script": script, "cases": cases}), encoding="utf-8")
+    result = subprocess.run([node, str(js), str(data), str(tmp_path)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
 if __name__ == "__main__":
     unittest.main()
