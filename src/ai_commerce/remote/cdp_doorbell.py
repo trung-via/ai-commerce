@@ -1360,8 +1360,11 @@ class LocalChromeDoorbellAdapter:
                             matches.append((url, ref))
                     if selection.chat_route_alias is None and known_url is None:
                         for page, url in pages:
-                            if (type(url) is not str or not _CHAT.fullmatch(url)
-                                    or not url.startswith(f"https://chatgpt.com/g/{selection.project_id}-")):
+                            if type(url) is not str or not _CHAT.fullmatch(url):
+                                continue
+                            route, segment = url.split("/")[3:5]
+                            if route != "g" or re.fullmatch(
+                                    re.escape(selection.project_id) + r"-[a-z0-9]+(?:-[a-z0-9]+)*", segment) is None:
                                 continue
                             identity, clock = witness(page, url)
                             if identity != document:

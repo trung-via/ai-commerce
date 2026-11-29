@@ -3185,7 +3185,8 @@ def _parse_supervisor_upgrade(runtime, raw):
                                       or not re.fullmatch(r"[a-f0-9]{32}", value["nonce"])))
             or ("prior_source_provenance" in value and (
                 value["prior_source_provenance"] not in (
-                    _SUPERVISOR_RETIREMENT_SOURCES if "archive" in value else {_SUPERVISOR_LEGACY_RETIREMENT})
+                    _SUPERVISOR_RETIREMENT_SOURCES | {"CURRENT_SOURCE_EXACT"}
+                    if "archive" in value else {_SUPERVISOR_LEGACY_RETIREMENT})
                 or value.get("mode") != runtime._CHROME_HEALTH_ONLY or "target_sha" not in value))
             or ("archive" in value and "prior_source_provenance" not in value)):
         deny("SUPERVISOR_ACTIVE_UNVERIFIED")
@@ -3276,8 +3277,13 @@ def _supervisor_deploy_browser_result(runtime, acquisition, health, chrome_pin, 
         return browser if chrome_pin(mode, **options) == upgrade["chrome"] else None
     if browser == "CHROME_OWNED" and (legacy or upgrade is not None):
         try:
-            options = {"expected_health": browser} if legacy else {}
-            chrome_pin(mode, **options)
+            if upgrade is not None and upgrade.get("prior_source_provenance") == "CURRENT_SOURCE_EXACT":
+                # The first operational observation is fenced and intentionally
+                # cannot create the Project journal just to prove Chrome.
+                if chrome_pin(mode, observation=True) != browser:
+                    return "CHROME_OBSERVATION_CHANGED"
+            else:
+                chrome_pin(mode, **({"expected_health": browser} if legacy else {}))
         except Exception as exc:
             return _supervisor_upgrade_chrome_hold(runtime, acquisition, exc)
     return browser
@@ -3368,13 +3374,37 @@ def _deploy_protected_supervisor(event):
         def sample_chrome():
             return _supervisor_continuity_sample(runtime, acquisition, root, owner, config, config_pin)
 
-        def reserve_stop(raw_run):
+        def project_transition():
+            if prior["source_sha"] != sha or prior["source_digest"] != source:
+                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+            chrome = runtime._project_config_transition(
+                root, owner, Path(prior["config"]), prior["config_digest"], config, config_pin, sha)
+            if chrome is None:
+                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+            return chrome
+
+        def same_source_upgrade():
+            return legacy_transaction() and upgrade.get("prior_source_provenance") == "CURRENT_SOURCE_EXACT"
+
+        def reserve_stop(raw_run, *, idle=False):
             nonlocal failure, upgrade
             failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
-            if rerun or not approval_known or prior["source_sha"] == sha or not prior_owner_matches():
+            if rerun or not approval_known or not prior_owner_matches():
                 deny(failure)
             pins = {key: prior[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
-            health = _read_supervisor_health(runtime, pins, executable, owner, require_fresh=False)
+            read = runtime._supervisor_deployment_value
+            same_source = prior["source_sha"] == sha
+            if idle and not same_source:
+                deny(failure)
+            if idle:
+                raw_health = read("Health")
+                archived = read(f"RetiredRun_{prior['nonce']}") if raw_health is None else None
+                archived_health = json.loads(archived, object_pairs_hook=_object_unique)["health"] if archived else None
+                health = _parse_supervisor_health(runtime, raw_health if raw_health is not None else archived_health)
+                if health is None or any(health.get(key) != pin for key, pin in pins.items()):
+                    deny(failure)
+            else:
+                health = _read_supervisor_health(runtime, pins, executable, owner, require_fresh=False)
             if health is None:
                 deny(failure)
             pid, created = health["pid"], health["created"]
@@ -3383,10 +3413,14 @@ def _deploy_protected_supervisor(event):
             if legacy:
                 if health["health"] not in runtime._OBSERVED_CHROME_HEALTH | _SUPERVISOR_CHROME_HOLDS:
                     deny(failure)
-                provenance = _supervisor_retirement_source(runtime, root, prior, sha, source, health)
-                if provenance not in _SUPERVISOR_RETIREMENT_SOURCES:
-                    deny(failure)
-            elif (mode != runtime._OPERATIONAL_TICK_V1 or not prior_config_matches()
+                if same_source:
+                    project_transition()
+                    provenance = "CURRENT_SOURCE_EXACT"
+                else:
+                    provenance = _supervisor_retirement_source(runtime, root, prior, sha, source, health)
+                    if provenance not in _SUPERVISOR_RETIREMENT_SOURCES:
+                        deny(failure)
+            elif (same_source or mode != runtime._OPERATIONAL_TICK_V1 or not prior_config_matches()
                   or health["health"] not in runtime._OBSERVED_CHROME_HEALTH
                   or _supervisor_upgrade_source(runtime, root, prior, sha, source, mode) != "GIT_HISTORY_REHASHED"):
                 deny(failure)
@@ -3399,6 +3433,8 @@ def _deploy_protected_supervisor(event):
                         or runtime._supervisor_deployment_value("StartPending") is not None
                         or runtime._supervisor_deployment_value(upgrade_key) is not None):
                     deny(failure)
+                if same_source:
+                    project_transition()
                 check_custody(prior, pid, legacy=legacy)
                 if legacy:
                     before = sample_chrome()
@@ -3406,16 +3442,26 @@ def _deploy_protected_supervisor(event):
                     if before == "CHROME_CONTINUITY_FOREIGN":
                         failure = before
                         deny(failure)
+                    if same_source and before is None:
+                        failure = "CHROME_OWNER_UNPROVEN"
+                        deny(failure)
                     failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
                     if not _legacy_retirement_startup_matches(runtime, prior, pid):
                         deny(failure)
                 elif chrome_pin(mode) != browser:
                     deny(failure)
-                if not prove_task_process(prior, pid, allow_prior=legacy):
-                    deny(failure)
-                latest = _read_supervisor_health(runtime, pins, executable, owner, require_fresh=not legacy)
-                if not _supervisor_upgrade_health_matches(health, latest, identity_only=legacy):
-                    deny(failure)
+                if idle:
+                    if (task() != "READY" or runtime._supervisor_active()
+                            or not runtime._supervisor_process_exited(pid, created)
+                            or read("Health") != raw_health
+                            or (archived is not None and read(f"RetiredRun_{prior['nonce']}") != archived)):
+                        deny(failure)
+                else:
+                    if not prove_task_process(prior, pid, allow_prior=legacy):
+                        deny(failure)
+                    latest = _read_supervisor_health(runtime, pins, executable, owner, require_fresh=not legacy)
+                    if not _supervisor_upgrade_health_matches(health, latest, identity_only=legacy):
+                        deny(failure)
                 reservation = {"issue": issue_number, "comment": approval, "start_comment": approval,
                                "run": raw_run, "pid": pid, "created": created, "mode": mode,
                                "target": target, "target_sha": sha}
@@ -3423,7 +3469,9 @@ def _deploy_protected_supervisor(event):
                     failure = "SUPERVISOR_RETIREMENT_ARCHIVE_UNVERIFIED"
                     reservation["prior_source_provenance"] = provenance
                     reservation["archive"] = _archive_supervisor_run(runtime, prior, reservation)
-                    reservation["chrome_before"] = None if before == "CHROME_ABSENT" else before
+                    if before == "CHROME_ABSENT":
+                        before = runtime.digest([before]) if same_source else None
+                    reservation["chrome_before"] = before
                 else:
                     reservation["chrome"] = browser
                 upgrade = reservation
@@ -3446,6 +3494,9 @@ def _deploy_protected_supervisor(event):
                             raise
                         time.sleep(0.25)
                 failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
+                if idle:
+                    checkpoint()
+                    return
                 if not prove_task_process(prior, pid, allow_prior=legacy):
                     deny(failure)
                 check_custody(prior, pid, legacy=legacy)
@@ -3502,6 +3553,25 @@ def _deploy_protected_supervisor(event):
                     or not upgrade_idle()):
                 deny(failure)
             check_custody(prior, upgrade["pid"], legacy=independent_retirement)
+            if same_source_upgrade():
+                chrome = project_transition()
+
+                def authorize_reconciliation():
+                    recheck(check_source=True)
+                    if (not upgrade_idle() or runtime._supervisor_deployment_value(upgrade_key) != raw_upgrade
+                            or runtime._supervisor_deployment_value("Run") not in (None, upgrade["run"])
+                            or runtime._supervisor_deployment_value("StartPending") is not None
+                            or not _supervisor_archive_matches(runtime, prior, upgrade)):
+                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+
+                with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+                    failure = "CHROME_LAUNCH_RECONCILE_REQUIRED"
+                    try:
+                        runtime._reconcile_project_setup_start(chrome, owner, desktop, sha, authorize_reconciliation)
+                    except runtime.RuntimeHold:
+                        failure = "CHROME_LAUNCH_RECONCILE_REQUIRED"
+                        raise
+                    failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
             legacy_retirement = upgrade.get("prior_source_provenance") == _SUPERVISOR_LEGACY_RETIREMENT
             retarget = upgrade["target"] != target or upgrade.get("target_sha", sha) != sha
             if retarget:
@@ -3562,6 +3632,8 @@ def _deploy_protected_supervisor(event):
             if conflict is not None:
                 return conflict
             after = sample_chrome()
+            if after == "CHROME_ABSENT" and same_source_upgrade():
+                after = runtime.digest([after])
             before = upgrade.get("chrome_before")
             if after == "CHROME_CONTINUITY_FOREIGN" or browser in _FOREIGN_CHROME_PROBE_CODES:
                 return "CHROME_CONTINUITY_FOREIGN"
@@ -3585,6 +3657,10 @@ def _deploy_protected_supervisor(event):
                 check_custody(prior, upgrade["pid"], legacy=legacy_transaction())
                 if legacy_transaction() and not _supervisor_archive_matches(runtime, prior, upgrade):
                     return "SUPERVISOR_RETIREMENT_ARCHIVE_UNVERIFIED"
+                if same_source_upgrade():
+                    project_transition()
+                    if runtime._supervisor_deployment_value(runtime._PROJECT_SETUP_START) is not None:
+                        return "CHROME_LAUNCH_RECONCILE_REQUIRED"
             proven = _confirmed_supervisor_health(
                 runtime, expected, executable, owner, task, recheck_completion, intent, instance,
                 observe_browser_separately=legacy_transaction() or upgrade is None,
@@ -3600,6 +3676,8 @@ def _deploy_protected_supervisor(event):
                 return "SUPERVISOR_START_UNKNOWN"
             mode = proven.get("mode")
             if legacy_transaction() and mode not in (runtime._CHROME_HEALTH_ONLY, runtime._OPERATIONAL_TICK_V1):
+                return "SUPERVISOR_START_UNKNOWN"
+            if same_source_upgrade() and mode != runtime._OPERATIONAL_TICK_V1:
                 return "SUPERVISOR_START_UNKNOWN"
             browser = _supervisor_deploy_browser_result(runtime, acquisition, proven, chrome_pin, upgrade)
             if browser is None:
@@ -3622,7 +3700,8 @@ def _deploy_protected_supervisor(event):
             # A newly selected operational runtime stays behind the pending
             # effect fence when its independent browser observation conflicts.
             operational_hold = (legacy_transaction() and mode == runtime._OPERATIONAL_TICK_V1
-                                and browser in _SUPERVISOR_CHROME_PROBE_HOLDS)
+                                and (browser in _SUPERVISOR_CHROME_PROBE_HOLDS
+                                     or (same_source_upgrade() and continuity == "CHROME_CONTINUITY_UNKNOWN")))
             if (pending is not None or upgrade is not None) and not (operational_hold or conflict):
                 if not _complete_supervisor_start(runtime, intent, instance, pending, upgrade=raw_upgrade):
                     return "SUPERVISOR_START_UNKNOWN"
@@ -3681,6 +3760,15 @@ def _deploy_protected_supervisor(event):
                 reserve_stop(record)
                 reserved_here = True
                 state = task(allow_prior=legacy_transaction())
+            elif state == "READY" and upgrade is None and not rerun:
+                record = runtime._supervisor_deployment_value("Run")
+                if record is not None:
+                    failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
+                    prior = _parse_supervisor_intent(record, require_instance=True)
+                    if prior is None:
+                        deny(failure)
+                    reserve_stop(record, idle=True)
+                    reserved_here = True
             if state == "CONFLICT" or (state == "PRIOR_READY" and not legacy_transaction()):
                 return _supervisor_receipt("SUPERVISOR_TASK_CONFLICT", issue_number, sha)
             if state == "BUSY" or runtime._supervisor_active():
@@ -3701,12 +3789,15 @@ def _deploy_protected_supervisor(event):
                 return _supervisor_receipt("SUPERVISOR_START_NOT_ATTEMPTED", issue_number, sha)
             else:
                 recheck()
+                if runtime._supervisor_deployment_value("Run") is not None:
+                    return _supervisor_receipt("SUPERVISOR_ACTIVE_UNVERIFIED", issue_number, sha)
                 failure = "SUPERVISOR_RUNTIME_UNAVAILABLE"
                 if state == "MISSING":
                     state = task(mode="install")
                 if state == "CONFLICT":
                     return _supervisor_receipt("SUPERVISOR_TASK_CONFLICT", issue_number, sha)
-                if state != "READY" or runtime._supervisor_active():
+                if (state != "READY" or runtime._supervisor_active()
+                        or runtime._supervisor_deployment_value("Run") is not None):
                     return _supervisor_receipt("SUPERVISOR_ACTIVE_UNVERIFIED", issue_number, sha)
                 recheck(check_source=True)
 
@@ -3718,6 +3809,8 @@ def _deploy_protected_supervisor(event):
                         or runtime._supervisor_deployment_value("StartPending") is not None
                         or runtime._supervisor_deployment_value("Run") is not None):
                     deny(failure)
+                if same_source_upgrade() and runtime._supervisor_deployment_value(runtime._PROJECT_SETUP_START) is not None:
+                    return _supervisor_receipt("CHROME_LAUNCH_RECONCILE_REQUIRED", issue_number, sha)
             failure = "SUPERVISOR_START_UNKNOWN"
             nonce = secrets.token_hex(16)
             if upgrade is not None:
