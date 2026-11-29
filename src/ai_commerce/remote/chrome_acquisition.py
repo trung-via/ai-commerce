@@ -1771,6 +1771,21 @@ class _WakeHubEnrollmentACL(_NativeEnrollment):
             self.k.LocalFree(descriptor)
             self.descriptor = None
 
+    def prepare_runtime_parent(self, authorize):
+        self.pinned = []
+        root = self._pin_path(self.local / "AI-Commerce")
+        parent = self._relative(root, "WakeHub", directory=True, repair_acl=True, optional=True)
+        if parent is None:
+            authorize()
+            self._create(root, "WakeHub", directory=True)
+            return
+        self._owner(parent)
+        try:
+            self._acl(parent)
+        except _EnrollmentHold:
+            authorize()
+            self._repair(parent, directory=True)
+
     def prepare(self, payload=None):
         self.pinned = []
         root = self._pin_path(self.local / "AI-Commerce")
@@ -1835,6 +1850,21 @@ def _prepare_wakehub_enrollment_acl(owner: tuple[Path, int, str], *, payload: by
         if str(exc) == "WAKEHUB_ENROLLMENT_FOREIGN_OWNER":
             raise
         raise _EnrollmentHold("WAKEHUB_ENROLLMENT_ACL_UNPROVEN") from None
+
+
+def _prepare_wakehub_runtime_parent(owner: tuple[Path, int, str], authorize: Callable[[], None]) -> None:
+    local, session, sid = owner
+    with _WakeHubEnrollmentACL(None, local, session, sid, None) as custody:
+        custody.prepare_runtime_parent(authorize)
+
+
+def _create_wakehub_private_directory(path: Path, sid: str, authorize: Callable[[], None]) -> None:
+    """Create a new owner-private directory under a pinned private parent."""
+    with _WakeHubEnrollmentACL(None, None, None, sid, None) as custody:
+        custody.pinned = []
+        parent = custody._pin_path(path.parent, private=True)
+        authorize()
+        custody._create(parent, path.name, directory=True)
 
 
 def assess_existing_9444(checkout: Path) -> dict:
@@ -1966,7 +1996,7 @@ def _read_9444_config(config: Path, local: Path, checkout: Path, sid: str) -> Ch
 
 
 def _read_pinned_legacy_json(config: Path, local: Path, checkout: Path, sid: str, *,
-                             require_private_parent: bool = False) -> object:
+                             require_private_parent: bool = False, with_digest: bool = False) -> object:
     """Read a bounded JSON file under pinned, non-reparse ancestors.
 
     Always prove exact file custody. Operational adoption also requires a
@@ -2062,7 +2092,7 @@ def _read_pinned_legacy_json(config: Path, local: Path, checkout: Path, sid: str
                 except (ValueError, UnicodeError, RecursionError):
                     raise AcquisitionBlocked("CONFIG_INVALID") from None
             check_custody(fd)
-            return value
+            return (value, hashlib.sha256(raw).hexdigest()) if with_digest else value
     finally:
         for handle in reversed(handles):
             if real_os.name == "nt":
@@ -2112,6 +2142,17 @@ def _read_legacy_health_9444_config(config: Path, local: Path, checkout: Path,
     value = _read_pinned_legacy_json(config, local, checkout, sid)
     env = _validate_legacy_health_9444_value(value, config, local, checkout, sid)
     return env, value
+
+
+def _read_project_9444_config(config: Path, local: Path, checkout: Path, sid: str) -> tuple[ChromeEnvironment, dict]:
+    # The adopted D5 slot already has a pinned private file and profile. The
+    # demand-task transaction independently attests writable ancestor custody.
+    if config == local / "AI-Commerce" / "D5-Isolated-9444-Trial" / "config.json":
+        selected = _supervisor_9444_config(local, checkout, sid)
+        if selected is None or selected[0].config_path != config:
+            raise _EnrollmentHold("CONFIG_UNTRUSTED")
+        return selected
+    return _read_supervised_9444_config(config, local, checkout, sid)
 
 
 def _supervisor_9444_config(local: Path, checkout: Path,

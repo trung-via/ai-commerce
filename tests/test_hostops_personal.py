@@ -189,6 +189,19 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             with self.assertRaisesRegex(hostops.Denied, "^PAYLOAD_OVERSIZED_OR_INVALID$"):
                 hostops._exec_v1_read_event(event_path)
 
+    def test_project_activation_keeps_separate_webhook_limit(self):
+        with self.dispatch() as (payload, env, _, _):
+            event_path = Path(env["GITHUB_EVENT_PATH"])
+            boundary = event_path.read_bytes().ljust(25 * 1024 * 1024, b" ")
+            event_path.write_bytes(boundary)
+            with self.assertRaisesRegex(hostops.Denied, "^PAYLOAD_OVERSIZED_OR_INVALID$"):
+                hostops._exec_v1_read_event(event_path)
+            limit = hostops._PROJECT_ACTIVATION_MAX_EVENT_BYTES
+            self.assertEqual(hostops._exec_v1_read_event(event_path, max_bytes=limit), payload)
+            event_path.write_bytes(boundary + b" ")
+            with self.assertRaisesRegex(hostops.Denied, "^PAYLOAD_OVERSIZED_OR_INVALID$"):
+                hostops._exec_v1_read_event(event_path, max_bytes=limit)
+
     def test_custody_and_approval_fail_closed(self):
         source = "SOURCE_CUSTODY_UNVERIFIED"
         approval = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
@@ -5189,12 +5202,13 @@ $out | ConvertTo-Json -Compress
         self.assertEqual((absent["status"], absent["code"]),
                          ("HOLD", "SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT"))
         self.publish_health(nonce=nonce, mode=self.runtime._CHROME_HEALTH_ONLY, health="CHROME_OWNED")
-        self.mock(hostops, "_supervisor_upgrade_chrome_pin", return_value="2" * 64)
-        receipt = self.dispatch()
-        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED"))
-        self.assertFalse(receipt["wake_sent"])
-        self.assertFalse(receipt["exact_chat_verified"])
-        self.assertEqual(self.dispatch(), receipt)
+        with patch.object(hostops, "_supervisor_upgrade_chrome_pin", return_value="2" * 64):
+            receipt = self.dispatch()
+            self.assertEqual((receipt["status"], receipt["code"]),
+                             ("OBSERVED", "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED"))
+            self.assertFalse(receipt["wake_sent"])
+            self.assertFalse(receipt["exact_chat_verified"])
+            self.assertEqual(self.dispatch(), receipt)
         self.assertEqual({call.args for call in selected.call_args_list},
                          {(local, self.workspace, self.owner[2])})
         verify.assert_called_with(env)
@@ -5204,20 +5218,41 @@ $out | ConvertTo-Json -Compress
         self.assertEqual(self.modes.count("install"), 1)
         self.assertEqual(self.modes.count("start"), 1)
 
-        # A completed config has a new pin. Wait for the old instance to release
-        # the receiver, then start the same task without reinstalling it.
+        # A new config pin alone cannot authorize a replacement, even after exit.
+        self.prior = intent
+        legacy_pin = self.config_pin
+        self.approval["comment"]["id"] = 1001
+        stop = self.mock(self.runtime, "_stop_verified_supervisor", side_effect=AssertionError("Unexpected stop"))
+        exited = self.mock(self.runtime, "_supervisor_process_exited", side_effect=lambda pid, created: (
+            (pid, created) == (123, 456) and self.state != intent["instance"]))
         runtime_config.parent.mkdir()
         runtime_config.write_text('{"schema":"WakeHubRuntimeR1.v1"}', encoding="utf-8")
         self.config = runtime_config
         self.config_pin = "f" * 64
         self.config_read.return_value = (None, self.config_pin)
+        self.store.reset_mock()
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
-        self.assertEqual(self.modes.count("start"), 1)
         self.active.return_value = False
         self.state = "READY"
-        self.instance = "baada257-28df-48ab-8af9-c61e1d86d41a"
-        self.launch.side_effect = self.start_healthy
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.store.assert_not_called()
+        self.assertEqual(self.modes.count("start"), 1)
+
+        # Prove the Project runtime and Chrome continuity before reusing the task.
+        self.approval["comment"]["id"] = 1002
+        journal = self.stage_project_config_observation(env, value, legacy_pin)
+        self.mock(acquisition, "_commandline_argv", side_effect=lambda raw: [str(self.executable), raw])
+        self.supervisor_mode = self.runtime._OPERATIONAL_TICK_V1
+        self.launch.side_effect = self.start_replacement
+        receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]),
+                         ("OBSERVED", "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_CONTINUITY_SAME"))
+        exited.assert_called_with(123, 456)
+        stop.assert_not_called()
+        self.assertFalse(receipt["wake_sent"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual(json.loads(self.values["Run"])["config"], str(runtime_config))
+        self.assertFalse(journal.exists())
         self.assertEqual(self.modes.count("install"), 1)
         self.assertEqual(self.modes.count("start"), 2)
 
@@ -5314,6 +5349,291 @@ $out | ConvertTo-Json -Compress
         self.replacement_nonce = nonce
         self.publish_health(nonce=nonce, pid=124, created=999, mode=self.supervisor_mode, health="CHROME_OWNED")
         return self.state
+
+    def stage_project_config_observation(self, env, chrome_config, legacy_pin):
+        selected = self.runtime.ProjectSelection("g-p-" + "a" * 32)
+        journal = self.config.with_name("journal.sqlite3")
+        registration = SimpleNamespace(project_only=True, source_sha=self.sha)
+        project_runtime = SimpleNamespace(project=selected, registration=registration, chrome_lifecycle="demand-start",
+                                          journal=SimpleNamespace(path=journal))
+        sender = self.runtime.NativeChrome9444(self.workspace, env, supervised=True, adopted_config=chrome_config,
+                                               project_demand=True)
+        project = self.runtime._SupervisorChrome(project_runtime, sender, chrome_config, lambda: False)
+        self.config_read.side_effect = lambda path, *_args, **_kwargs: (
+            (project, self.config_pin) if path == self.config else (None, legacy_pin))
+        self.mock(acquisition, "_configured_9444_listener", return_value=(700, 800))
+        self.mock(sender, "lifecycle_snapshot", return_value=("OWNED", (*self.owner, env, (), self.desktop), False))
+        return journal
+
+    def run_supervisor_to_normal_stop(self, *, interrupt_cleanup=False):
+        runtime = self.runtime
+        raw_run = self.values["Run"]
+        run = json.loads(raw_run)
+        deployment = {key: value for key, value in run.items() if key != "instance"}
+        self.env["LOCALAPPDATA"] = str(self.owner[0])
+        stop_marker = runtime.StopEvent()
+        held_slots = set()
+
+        @contextmanager
+        def slot(name=runtime._SUPERVISOR_MUTEX):
+            self.assertNotIn(name, held_slots)
+            held_slots.add(name)
+            try:
+                yield
+            finally:
+                held_slots.remove(name)
+
+        key = f"RetiredRun_{run['nonce']}"
+        self.values.pop("Health", None)
+
+        def store(name, value):
+            self.assertIn(runtime._SUPERVISOR_MUTEX, held_slots)
+            if name == key or (name == "Health" and value is None):
+                self.assertIn(runtime._SUPERVISOR_DEPLOY_MUTEX, held_slots)
+            if interrupt_cleanup and name == "Health" and value is None:
+                raise OSError("Interrupted after archive")
+            self.values[name] = value
+
+        with (patch.object(runtime, "StopEvent", return_value=stop_marker),
+              patch.object(runtime.os, "getpid", return_value=123, create=True),
+              patch.object(runtime, "_supervised_desktop", return_value=self.desktop),
+              patch.object(acquisition, "_enrollment_operator", return_value=self.owner),
+              patch.object(runtime, "_supervisor_slot", side_effect=slot),
+              patch.object(runtime, "_receive_enrollment"),
+              patch.object(runtime, "_store_supervisor_deployment_value", side_effect=store)):
+            result = runtime.run_supervisor(
+                self.config, self.workspace, _deployment=deployment, on_health=lambda _: stop_marker.set(),
+            )
+        self.assertEqual(result.code, "SUPERVISOR_STOPPED")
+        record = json.loads(self.values[key])
+        self.assertEqual(record["run"], raw_run)
+        self.assertEqual(record["startup"], self.values.get("StartupReceipt"))
+        health = json.loads(record["health"])
+        self.assertEqual((health["nonce"], health["pid"], health["created"]), (run["nonce"], 123, 456))
+        self.assertEqual(self.values.get("Health"), record["health"] if interrupt_cleanup else None)
+        self.assertEqual(self.values["Run"], raw_run)
+        self.assertFalse(held_slots)
+        self.state = "READY"
+        self.active.return_value = False
+        return key
+
+    def stage_clean_restart(self, *, operational, older=False, interrupt_cleanup=False):
+        runtime = self.runtime
+        env, chrome_config = self.setup_legacy_health_only_config()
+        self.stale_supervisor(operational=operational, mock_browser=False, mock_history=older)
+        journal = self.root / "existing.sqlite3"
+        journal.write_bytes(b"existing journal")
+        sender = self.config_read.return_value[0]
+        if operational:
+            self.config = self.root / "existing-config.json"
+            self.env["AI_COMMERCE_WAKEHUB_CONFIG"] = str(self.config)
+            registration = SimpleNamespace(evidence_type="GITHUB_AUTHENTICATED")
+            journal_view = SimpleNamespace(path=journal, enrolled_origin=Mock(return_value=None))
+            running = SimpleNamespace(
+                direct=True, project=None, targets=[{"kind": runtime._STANDING_ISSUE}], raw={},
+                registration=registration, journal=journal_view,
+            )
+            sender = runtime.NativeChrome9444(self.workspace, env, supervised=True, adopted_config=chrome_config)
+            chrome = runtime._SupervisorChrome(running, sender, chrome_config, lambda: False)
+            self.config_read.return_value = chrome, self.config_pin
+            self.mock(chrome, "run_once", return_value=runtime.Result("HOLD", "CHROME_OWNED", "SOURCE_ONLY"))
+            source = Mock(return_value=runtime.Result("HOLD", "NO_EVENT", "SOURCE_ONLY"))
+            self.mock(runtime, "_compose_target", return_value=SimpleNamespace(_run_supervised_event=source))
+        self.listener = self.mock(acquisition, "_configured_9444_listener", return_value=(700, 800))
+        self.mock(sender, "lifecycle_snapshot", return_value=("OWNED", (*self.owner, env, ((), ()), self.desktop), False))
+        self.prior.update(config=str(self.config))
+        if not older:
+            self.prior.update(source_sha=self.sha, source_digest=self.source)
+        self.values["Run"] = json.dumps(self.prior)
+        self.prior_startup()
+        archive = self.run_supervisor_to_normal_stop(interrupt_cleanup=interrupt_cleanup)
+
+        if not older:
+            def start(nonce):
+                self.assertIsNone(self.values["Run"])
+                self.assertIsNone(self.values.get("Health"))
+                self.assertNotEqual(nonce, self.prior["nonce"])
+                self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
+                self.replacement_nonce = nonce
+                self.publish_health(nonce=nonce, pid=124, created=999, mode=self.supervisor_mode, health="CHROME_OWNED")
+                return self.state
+
+            self.launch.side_effect = start
+        return archive, journal
+
+    def assert_restarted_clean_supervisor(self, journal):
+        code = ("SUPERVISOR_STARTED_HEALTH_OBSERVED" if self.supervisor_mode == self.runtime._OPERATIONAL_TICK_V1
+                else "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED")
+        receipt = self.dispatch()
+        self.assertEqual(receipt["code"], code)
+        self.assertFalse(receipt["wake_sent"])
+        run = json.loads(self.values["Run"])
+        self.assertNotEqual(run["nonce"], self.prior["nonce"])
+        self.assertNotEqual(run["instance"], self.prior["instance"])
+        self.assertEqual((run["config"], run["config_digest"], run["source_sha"]),
+                         (str(self.config), self.config_pin, self.sha))
+        self.assertIsNone(self.values.get("StartPending"))
+        self.assertIsNone(self.values.get("UpgradePending"))
+        reuse = "SUPERVISOR_REUSED_HEALTH_OBSERVED" if code == "SUPERVISOR_STARTED_HEALTH_OBSERVED" else code
+        self.assertEqual(self.dispatch()["code"], reuse)
+        self.launch.assert_called_once()
+        self.stop.assert_not_called()
+        self.spawn.assert_not_called()
+        self.assertNotIn("install", self.modes)
+        self.assertEqual(journal.read_bytes(), b"existing journal")
+        self.assertEqual(self.listener.return_value, (700, 800))
+
+    def test_normal_health_only_cleanup_allows_exact_restart(self):
+        _, journal = self.stage_clean_restart(operational=False)
+        self.assert_restarted_clean_supervisor(journal)
+
+    def test_normal_operational_cleanup_allows_exact_restart(self):
+        _, journal = self.stage_clean_restart(operational=True)
+        self.assert_restarted_clean_supervisor(journal)
+
+    def test_restart_after_interrupted_cleanup_uses_exact_durable_archive(self):
+        _, journal = self.stage_clean_restart(operational=True, interrupt_cleanup=True)
+        self.assert_restarted_clean_supervisor(journal)
+
+    def test_exact_idle_restart_without_historical_health_uses_instance_exit_log(self):
+        archive, journal = self.stage_clean_restart(operational=False)
+        self.values.pop(archive)
+        self.probe_pending_state = "TASK_READY+HIST_EXIT_0+LOG_NO_MATCH"
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.launch.assert_not_called()
+        self.probe_pending_state = "TASK_READY+HIST_EXIT_0+LOG_EXIT_0"
+        self.assert_restarted_clean_supervisor(journal)
+        self.assertEqual(self.captured_pending_guids, [self.instance, self.instance])
+
+    def test_older_clean_observer_requires_verified_source_lineage(self):
+        _, journal = self.stage_clean_restart(operational=False, older=True)
+        before = self.values.copy()
+        self.history.return_value = None
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.assertEqual(self.values, before)
+        self.launch.assert_not_called()
+        self.history.return_value = "GIT_HISTORY_REHASHED"
+        self.assert_restarted_clean_supervisor(journal)
+
+    def test_older_clean_operational_run_resumes_after_durable_retirement(self):
+        _, journal = self.stage_clean_restart(operational=True, older=True)
+
+        def lose_reply(name, value):
+            self.values[name] = value
+            if name == "Run" and value is None:
+                raise OSError("Interrupted after durable retirement")
+
+        with patch.object(self.runtime, "_store_supervisor_deployment_value", side_effect=lose_reply):
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.launch.assert_not_called()
+        self.assertIsNone(self.values["Run"])
+        self.assertEqual(json.loads(self.values["UpgradePending"])["run"], json.dumps(self.prior))
+        self.approval["comment"]["id"] += 1
+        self.values[self.runtime._PROJECT_SETUP_START] = "unresolved Chrome effect"
+        self.assertEqual(self.dispatch()["code"], "CHROME_LAUNCH_RECONCILE_REQUIRED")
+        self.launch.assert_not_called()
+        self.values.pop(self.runtime._PROJECT_SETUP_START)
+        self.assert_restarted_clean_supervisor(journal)
+
+    def test_clean_archive_cannot_override_conflicting_evidence(self):
+        archive, _ = self.stage_clean_restart(operational=True)
+        original = self.values.copy()
+        for changes in (
+            {"Health": json.dumps({"nonce": "0" * 32})},
+            {"StartupReceipt": None},
+            {"Run": json.dumps({**self.prior, "instance": "baada257-28df-48ab-8af9-c61e1d86d41a"})},
+            {archive: json.dumps({**json.loads(original[archive]), "created": 99})},
+            {"StartPending": json.dumps(self.intent(self.nonce))},
+            {"UpgradePending": "unreadable"},
+        ):
+            with self.subTest(fields=list(changes)):
+                self.values.update(changes)
+                before = self.values.copy()
+                self.assertEqual(self.dispatch()["status"], "HOLD")
+                self.assertEqual(self.values, before)
+                self.values.clear()
+                self.values.update(original)
+        self.exited.return_value = False
+        self.exited.side_effect = None
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.exited.return_value = True
+        self.retirement_custody.side_effect = self.runtime.RuntimeHold("SUPERVISOR_DELIVERY_UNRESOLVED")
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+        self.assertEqual(self.values, original)
+        self.launch.assert_not_called()
+        self.stop.assert_not_called()
+
+    def check_same_source_project_transition(self, *, idle=False, archived=False, stale=False, clean=False):
+        env, chrome_config = self.setup_legacy_health_only_config()
+        legacy_pin = self.config_pin
+        self.stale_supervisor(mock_browser=False, mock_history=False)
+        self.prior.update(source_sha=self.sha, source_digest=self.source)
+        if stale:
+            self.prior["config_digest"] = "0" * 64
+        raw_run = self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(config_digest=self.prior["config_digest"], mode=self.supervisor_mode)
+        if archived:
+            hostops._archive_supervisor_run(self.runtime, self.prior, {
+                "run": raw_run, "pid": 123, "created": 456, "mode": self.supervisor_mode,
+                "prior_source_provenance": "CURRENT_SOURCE_EXACT",
+            })
+            self.values["Health"] = None
+        if clean:
+            sender = self.config_read.return_value[0]
+            self.mock(sender, "lifecycle_snapshot", return_value=("OWNED", (*self.owner, env, ((), ()), self.desktop), False))
+            self.run_supervisor_to_normal_stop()
+        elif idle:
+            self.state = "READY"
+            self.active.return_value = False
+
+        self.config = self.owner[0] / "AI-Commerce/WakeHub/runtime-config.json"
+        self.config.parent.mkdir()
+        self.config.write_text('{"schema":"WakeHubRuntimeR1.v1"}', encoding="utf-8")
+        self.config_pin = "c" * 64
+        journal = self.stage_project_config_observation(env, chrome_config, legacy_pin)
+        self.mock(self.runtime, "_read_owned_json", return_value={"schema": "WakeHubRuntimeR1.v1"})
+        self.live_process.side_effect = lambda pid, *_: 456 if pid == 123 else 999
+
+        def start(nonce):
+            self.supervisor_mode = self.runtime._OPERATIONAL_TICK_V1
+            return self.start_replacement(nonce)
+
+        self.launch.side_effect = start
+        self.store.reset_mock()
+        receipt = self.dispatch()
+        if stale:
+            self.assertEqual(receipt["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+            self.assertEqual(self.values["Run"], raw_run)
+            self.store.assert_not_called()
+            self.launch.assert_not_called()
+            return
+        self.assertEqual((receipt["status"], receipt["code"]),
+                         ("OBSERVED", "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_CONTINUITY_SAME"))
+        self.assertFalse(receipt["wake_sent"])
+        self.assertEqual(self.stop.call_count, int(not idle))
+        self.launch.assert_called_once()
+        self.assertNotIn("install", self.modes)
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertIsNone(self.values["StartPending"])
+        self.assertEqual(json.loads(self.values["Run"])["config"], str(self.config))
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        self.launch.assert_called_once()
+
+    def test_project_transition_replaces_live_same_source_observer(self):
+        self.check_same_source_project_transition()
+
+    def test_project_transition_reuses_idle_run_and_health(self):
+        self.check_same_source_project_transition(idle=True)
+
+    def test_project_transition_reuses_exact_idle_archive(self):
+        self.check_same_source_project_transition(idle=True, archived=True)
+
+    def test_project_transition_reuses_idle_run_after_normal_cleanup(self):
+        self.check_same_source_project_transition(idle=True, clean=True)
+
+    def test_project_transition_refuses_idle_run_with_stale_config_pin(self):
+        self.check_same_source_project_transition(idle=True, stale=True)
 
     def test_upgrades_one_proven_legacy_instance_after_main_sync(self):
         self.stale_supervisor()
