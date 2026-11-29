@@ -2432,10 +2432,11 @@ def _supervisor_source(runtime, acquisition, sha, *, runtime_commitment=None):
     return _persistent_clean_source(acquisition, sha, pin_runtime=True, runtime_commitment=runtime_commitment)
 
 
-def _supervisor_interpreter(acquisition, root):
+def _supervisor_interpreter(acquisition, root, *, dependencies=None):
     # Use the installed GUI-subsystem interpreter rather than a venv redirector.
     executable = Path(sys._base_executable).with_name("pythonw.exe")
-    dependencies = Path(sys.prefix) / "Lib" / "site-packages"
+    if dependencies is None:
+        dependencies = Path(sys.prefix) / "Lib" / "site-packages"
     if (not executable.is_absolute() or not executable.is_file() or not acquisition._no_links(executable)
             or not dependencies.is_absolute() or not dependencies.is_dir() or not acquisition._no_links(dependencies)
             or any(re.search(r'[%\r\n\x00]|\$\(', str(path)) for path in (root, executable, dependencies))):
@@ -2445,12 +2446,35 @@ def _supervisor_interpreter(acquisition, root):
 
 def _supervisor_expected_registration_for(acquisition, root, bootstrap_source):
     executable, dependencies = _supervisor_interpreter(acquisition, root)
+    return executable, _supervisor_registration_arguments(root, dependencies, bootstrap_source)
+
+
+def _supervisor_registration_arguments(root, dependencies, bootstrap_source):
     bootstrap = base64.b64encode(bootstrap_source.encode("ascii")).decode("ascii")
-    arguments = subprocess.list2cmdline([
+    return subprocess.list2cmdline([
         "-I", "-B", "-S", "-c", f"import base64;exec(base64.b64decode('{bootstrap}'))",
         str(root), str(dependencies), "$(Arg0)",
     ])
-    return executable, arguments
+
+
+def _supervisor_chrome_task_pins(acquisition):
+    root = ROOTS["workspace"]
+    dependencies = None
+    # The protected -S bootstrap inserts the deployment's dependency directory
+    # after its pinned source directory, independently of the interpreter prefix.
+    if sys.flags.isolated and sys.flags.no_site and len(sys.path) >= 2 and Path(sys.path[0]) == root / "src":
+        dependencies = Path(sys.path[1])
+        if dependencies.parts[-2:] != ("Lib", "site-packages"):
+            deny("SUPERVISOR_RUNTIME_UNAVAILABLE")
+    executable, dependencies = _supervisor_interpreter(acquisition, root, dependencies=dependencies)
+    return {
+        "AI_COMMERCE_9444_SUPERVISOR_IMAGE": str(executable),
+        "AI_COMMERCE_9444_SUPERVISOR_ROOT": str(root),
+        "AI_COMMERCE_9444_SUPERVISOR_ARGUMENTS": _supervisor_registration_arguments(
+            root, dependencies, _SUPERVISOR_BOOTSTRAP),
+        "AI_COMMERCE_9444_SUPERVISOR_PRIOR_ARGUMENTS": _supervisor_registration_arguments(
+            root, dependencies, _SUPERVISOR_BOOTSTRAP_PRIOR),
+    }
 
 
 def _supervisor_expected_registration(acquisition, root):
