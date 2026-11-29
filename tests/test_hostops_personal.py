@@ -160,12 +160,19 @@ class WakeHubProjectActivationTests(unittest.TestCase):
         expired = "WAKEHUB_PROJECT_APPROVAL_EXPIRED"
         for fault, final, code, reads in (
             ("wrong-path", False, "PROTECTED_HOSTOPS_ONLY", 2),
-            ("acl", False, source, 2),
+            ("wrong-path", True, "PROTECTED_HOSTOPS_ONLY", 2),
+            ("reparse-parent", False, "PROTECTED_HOSTOPS_ONLY", 2),
+            ("reparse-parent", True, "PROTECTED_HOSTOPS_ONLY", 2),
             ("missing-file", False, source, 2),
+            ("hardlink", False, source, 2),
+            ("hardlink", True, source, 2),
             ("invalid-json", False, source, 2),
+            ("duplicate-key", True, source, 2),
             ("changed-event", False, source, 2),
             ("missing-file", True, source, 2),
             ("changed-event", True, source, 2),
+            ("source-drift", True, source, 2),
+            ("wrong-owner", True, "WINDOWS_OWNER_CONTEXT_UNVERIFIED", 2),
             ("rest-unavailable", False, approval, 1),
             ("rest-incomplete", True, approval, 3),
             ("rest-grant-number", False, approval, 2),
@@ -201,9 +208,18 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             github = {issue_url: dict(payload["issue"], url=issue_url, repository_url=api),
                       comment_url: dict(payload["comment"], url=comment_url, issue_url=issue_url)}
             event_path = Path(env["GITHUB_EVENT_PATH"])
-            acl = Mock()
+            acl = Mock(side_effect=contract.Denied("ACL_UNSAFE"))
+            source_pin = Mock(return_value=run["source_digest"])
+            native_owner = Mock(return_value=owner)
             issued = int(runtime._timestamp(payload["comment"]["created_at"])) * 1000
             clock = Mock(return_value=issued * 1_000_000)
+
+            real_lstat = type(event_path).lstat
+
+            def reparse_parent(path):
+                if path == event_path.parent:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return real_lstat(path)
 
             def read_api(request, *, timeout):
                 self.assertEqual((request.get_method(), timeout), ("GET", 4))
@@ -215,11 +231,16 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             numeric_grant["parameters"]["allow_demand_task_rebind"] = 1
             faults = {
                 "wrong-path": lambda: env.update(GITHUB_EVENT_PATH=str(output)),
-                "acl": lambda: setattr(acl, "side_effect", contract.Denied("ACL_UNSAFE")),
+                "reparse-parent": lambda: stack.enter_context(patch.object(type(event_path), "lstat", reparse_parent)),
                 "missing-file": event_path.unlink,
+                "hardlink": lambda: os.link(event_path, event_path.with_name("second-link.json")),
                 "invalid-json": lambda: event_path.write_bytes(b"{private fixture details"),
+                "duplicate-key": lambda: event_path.write_text(
+                    '{"action":"created",' + json.dumps(payload)[1:], encoding="utf-8"),
                 "changed-event": lambda: event_path.write_text(
                     json.dumps(dict(payload, changed="private fixture details")), encoding="utf-8"),
+                "source-drift": lambda: setattr(source_pin, "return_value", "f" * 64),
+                "wrong-owner": lambda: setattr(native_owner, "return_value", (temp, 7, "S-1-5-21-18")),
                 "rest-unavailable": lambda: setattr(rest_open, "side_effect", URLError("private REST details")),
                 "rest-incomplete": lambda: setattr(rest_open, "side_effect", IncompleteRead(b"private REST details")),
                 "rest-grant-number": lambda: github[issue_url].update(body=json.dumps(numeric_grant)),
@@ -245,13 +266,13 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             effect = Mock(return_value=effect_code)
             native = Mock(side_effect=activate)
             for module, attribute, fake in (
-                (hostops, "_supervisor_source", Mock(return_value=run["source_digest"])),
+                (hostops, "_supervisor_source", source_pin),
                 (hostops, "_supervisor_expected_registration", Mock(return_value=(temp / "pythonw.exe", "args"))),
                 (hostops, "_supervisor_task", Mock(return_value=run["instance"])),
                 (hostops, "_read_supervisor_health", Mock(return_value={"pid": 5, "health": health})),
                 (hostops, "_supervisor_upgrade_enrollment_pending", Mock(return_value=False)),
                 (security, "windows_acl", acl),
-                (acquisition, "_native_operator", Mock(return_value=owner)),
+                (acquisition, "_native_operator", native_owner),
                 (runtime, "_supervisor_owner_session", Mock(return_value=(owner, desktop))),
                 (runtime, "_supervisor_slot", lambda name: nullcontext()),
                 (runtime, "_supervisor_deployment_value", lambda name: json.dumps(run) if name == "Run" else None),
@@ -279,18 +300,14 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 effect.assert_not_called()
             else:
                 effect.assert_called_once_with()
-            trusted = {owner[2], "S-1-5-18", "S-1-5-32-544"}
-            if fault == "acl":
-                acl.assert_called_once_with(event_path, trusted)
-            elif not hold:
-                self.assertEqual(acl.call_args_list, [call(path, trusted) for path in
-                                 (event_path, event_path.parent, event_path.parent.parent)])
+            acl.assert_not_called()
             if hold and not final:
                 native.assert_not_called()
             else:
                 native.assert_called_once()
-                self.assertEqual(acquisition._native_operator.call_args_list,
-                                 [call(protocol_only=not (allow_start or allow_rebind))] * 2)
+                owner_checks = 1 if fault == "source-drift" else 2
+                self.assertEqual(native_owner.call_args_list,
+                                 [call(protocol_only=not (allow_start or allow_rebind))] * owner_checks)
 
 
 class WakeHubEnrollmentTests(unittest.TestCase):
@@ -10382,7 +10399,7 @@ class HostOpsExecV1Tests(unittest.TestCase):
             self.assertEqual(journal.record(request["job_id"]), prior)
 
     def test_native_source_and_event_are_bound_to_the_fixed_runner_paths(self):
-        from ai_commerce.hostops_v3 import security
+        from ai_commerce.hostops_v3 import contract, security
 
         with tempfile.TemporaryDirectory() as tmp:
             runner = Path(tmp) / "runner"
@@ -10400,7 +10417,17 @@ class HostOpsExecV1Tests(unittest.TestCase):
                   patch.object(security, "windows_acl") as acl,
                   patch.object(hostops, "_exec_v1_pinned_source", return_value=(self.SHA, b"pass\n")) as source):
                 self.assertEqual(hostops._exec_v1_event_path(str(event_file), ctx), event_file)
-                self.assertEqual(acl.call_count, 3)
+                trusted = {ctx.owner_sid, "S-1-5-18", "S-1-5-32-544"}
+                checks = [call(path, trusted) for path in (event_file, event_file.parent, event_file.parent.parent)]
+                self.assertEqual(acl.call_args_list, checks)
+                for index, check in enumerate(checks):
+                    with self.subTest(denied_path=check.args[0]):
+                        acl.reset_mock()
+                        acl.side_effect = [None] * index + [contract.Denied("ACL_UNSAFE")]
+                        with self.assertRaisesRegex(contract.Denied, "^ACL_UNSAFE$"):
+                            hostops._exec_v1_event_path(str(event_file), ctx)
+                        self.assertEqual(acl.call_args_list, checks[:index + 1])
+                acl.side_effect = None
                 with self.assertRaisesRegex(hostops.Denied, "PROTECTED_HOSTOPS_ONLY"):
                     hostops._exec_v1_event_path(str(event_file.with_name("other.json")), ctx)
                 hostops._exec_v1_verify_source(self.SHA)

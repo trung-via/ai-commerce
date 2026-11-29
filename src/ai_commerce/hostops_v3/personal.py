@@ -3960,11 +3960,15 @@ def _project_activation_outcome(event, receipt, output):
                 deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
 
         verify_owner()
+
+        def verify_event():
+            # This fixed dispatch independently verifies the public event's approval with GitHub.
+            event_path = _fixed_runner_event_path(os.environ["GITHUB_EVENT_PATH"], os.environ)
+            if _exec_v1_read_event(event_path) != event:
+                deny("SOURCE_CUSTODY_UNVERIFIED")
+
         failure = "SOURCE_CUSTODY_UNVERIFIED"
-        ctx = HostOpsExecV1RuntimeContext(os.name, os.environ["RUNNER_NAME"], owner[1], False, owner[2], os.environ)
-        event_path = _exec_v1_event_path(os.environ["GITHUB_EVENT_PATH"], ctx)
-        if _exec_v1_read_event(event_path) != event:
-            deny(failure)
+        verify_event()
 
         failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
         executable, arguments = _supervisor_expected_registration(acquisition, root)
@@ -4004,8 +4008,7 @@ def _project_activation_outcome(event, receipt, output):
                 failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
                 verify_supervisor()
                 failure = "SOURCE_CUSTODY_UNVERIFIED"
-                if _exec_v1_read_event(event_path) != event:
-                    deny(failure)
+                verify_event()
                 failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
                 verify_approval()
                 failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
@@ -7875,19 +7878,24 @@ def _exec_v1_runner_temp() -> Path:
     return _EXEC_V1_RUNNER_ROOT / "_work/_temp"
 
 
-def _exec_v1_event_path(value: str, ctx: HostOpsExecV1RuntimeContext) -> Path:
-    from ai_commerce.hostops_v3.security import windows_acl
-
+def _fixed_runner_event_path(value: str, env: Mapping[str, str]) -> Path:
     event_path = Path(value)
     expected = _exec_v1_runner_temp() / "_github_workflow/event.json"
     workspace = _EXEC_V1_RUNNER_ROOT / "_work/ai-commerce/ai-commerce"
-    if (event_path != expected or Path(ctx.env.get("GITHUB_EVENT_PATH", "")) != expected
-            or Path(ctx.env.get("GITHUB_WORKSPACE", "")) != workspace
+    if (event_path != expected or Path(env.get("GITHUB_EVENT_PATH", "")) != expected
+            or Path(env.get("GITHUB_WORKSPACE", "")) != workspace
             or Path(__file__).absolute() != workspace / _EXEC_V1_SOURCE_PATH
             or not _exec_v1_no_reparse(event_path)):
         deny("PROTECTED_HOSTOPS_ONLY")
     if not event_path.is_file() or event_path.stat().st_nlink != 1:
         deny("EVENT_SHAPE_OR_STATE_DENIED")
+    return event_path
+
+
+def _exec_v1_event_path(value: str, ctx: HostOpsExecV1RuntimeContext) -> Path:
+    from ai_commerce.hostops_v3.security import windows_acl
+
+    event_path = _fixed_runner_event_path(value, ctx.env)
     for path in (event_path, event_path.parent, event_path.parent.parent):
         windows_acl(path, {ctx.owner_sid, "S-1-5-18", "S-1-5-32-544"})
     return event_path
