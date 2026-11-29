@@ -2543,9 +2543,20 @@ def test_r2_owned_reuse_reads_exact_surface_and_never_reserves_or_duplicates(nat
 
 
 @pytest.mark.parametrize("allow_launch", [False, True])
-def test_r2_clean_absence_never_launches_even_with_launch_config(native_ingress, monkeypatch, allow_launch):
+@pytest.mark.parametrize("processes", ["empty", "nonclaiming_renderer", "ordinary_chrome"])
+def test_r2_clean_absence_never_launches_even_with_launch_config(
+        native_ingress, monkeypatch, allow_launch, processes):
     i = native_ingress
     i["inventory"].update(listeners=[], processes=[])
+    exe = str(i["environment"].executable)
+    if processes != "empty":
+        renderer = dict(i["process"], ProcessId=15, ParentProcessId=14,
+                        CreationDate="2026-11-17T00:00:01Z",
+                        CommandLine=json.dumps([exe, "--type=renderer"]))
+        i["inventory"]["processes"].append(renderer)
+    if processes == "ordinary_chrome":
+        i["inventory"]["processes"].append(
+            dict(i["process"], ProcessId=14, CommandLine=json.dumps([exe])))
     i["chrome"]["allow_launch"] = allow_launch
     i["save"](r.Path(i["config"]["chrome_config"]), i["chrome"])
     env = replace(i["environment"], allow_launch=allow_launch)
@@ -2565,7 +2576,9 @@ def test_r2_clean_absence_never_launches_even_with_launch_config(native_ingress,
     ("foreign", "BROWSER_OWNERSHIP_UNPROVEN"),
     ("two_listeners", "BROWSER_OWNERSHIP_UNPROVEN"),
     ("two_owners", "BROWSER_OWNERSHIP_UNPROVEN"),
-    ("orphan_child", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("orphan_profile_claim", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("orphan_port_claim", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("unknown_candidate", "BROWSER_OWNERSHIP_UNPROVEN"),
     ("wrong_port", "WINDOWS_PROBE_INVALID"),
     ("wildcard", "CDP_NOT_LOOPBACK_OWNED"),
     ("boolean", "WINDOWS_PROBE_INVALID"),
@@ -2586,9 +2599,13 @@ def test_r2_rejects_native_identity_failures_before_browser_read(native_ingress,
         i["inventory"]["listeners"] *= 2
     elif fault == "two_owners":
         i["inventory"]["processes"].append({**i["process"], "ProcessId": 14})
-    elif fault == "orphan_child":
+    elif fault in ("orphan_profile_claim", "orphan_port_claim", "unknown_candidate"):
         i["inventory"]["listeners"] = []
-        i["process"]["CommandLine"] = json.dumps([str(i["environment"].executable), "--type=renderer"])
+        env = i["environment"]
+        claim = {"orphan_profile_claim": f"--user-data-dir={env.user_data_dir}",
+                 "orphan_port_claim": f"--remote-debugging-port={env.port}"}.get(fault)
+        i["process"]["CommandLine"] = (
+            json.dumps([str(env.executable), "--type=renderer", claim]) if claim is not None else None)
     elif fault in ("wrong_port", "wildcard"):
         i["inventory"]["listeners"][0]["LocalPort" if fault == "wrong_port" else "LocalAddress"] = (
             9333 if fault == "wrong_port" else "0.0.0.0")
@@ -4027,6 +4044,26 @@ def supervisor(r3a_ingress, monkeypatch):
 def chrome_record(supervisor):
     with sqlite3.connect(supervisor.path) as db:
         return json.loads(db.execute("SELECT record FROM chrome_lifecycle").fetchone()[0])
+
+
+def add_ordinary_chrome_churn(supervisor, monkeypatch):
+    acq = r.chrome_acquisition
+    query = acq._query_windows
+    exe = str(supervisor.i["environment"].executable)
+    pid = 700
+
+    def changing_inventory(port):
+        nonlocal pid
+        inventory = query(port)
+        pid += 2
+        template = supervisor.i["process"]
+        ordinary = dict(template, ProcessId=pid, ParentProcessId=1, CommandLine=json.dumps([exe]))
+        renderer = dict(template, ProcessId=pid + 1, ParentProcessId=pid, CommandLine=json.dumps([
+            exe, "--type=renderer", "--remote-debugging-port=0",
+        ]))
+        return dict(inventory, processes=[*inventory["processes"], ordinary, renderer])
+
+    monkeypatch.setattr(acq, "_query_windows", changing_inventory)
 
 
 @pytest.fixture
@@ -6770,24 +6807,28 @@ def test_adopted_9444_target_drift_during_marker_read_holds(shared_root_chat, dr
     assert f.s.requests == [] and f.state.new_pages == 0
 
 
-@pytest.mark.parametrize("malformed", [False, True])
-def test_adopted_9444_demand_start_requires_strict_absence(flat04, malformed):
+@pytest.mark.parametrize("fault,expected", [
+    (None, "CHROME_ABSENT"),
+    ("invalid_probe", "WINDOWS_PROBE_INVALID"),
+    ("unknown_candidate", "BROWSER_OWNERSHIP_UNPROVEN"),
+])
+def test_adopted_9444_demand_start_requires_strict_absence(flat04, monkeypatch, fault, expected):
     f = flat04
     f.s.set_policy()
     f.s.set_owned(False)
-    if malformed:
+    add_ordinary_chrome_churn(f.s, monkeypatch)
+    if fault == "invalid_probe":
         f.i["inventory"]["listeners"] = None
-    else:
-        f.i["inventory"]["processes"] = [dict(
-            f.i["process"], CommandLine=json.dumps([str(f.i["environment"].executable)]),
-        )]
+    elif fault == "unknown_candidate":
+        f.i["inventory"]["processes"] = [dict(f.i["process"], CommandLine=None)]
     result = f.s.run()
-    assert result.chrome_health == ("WINDOWS_PROBE_INVALID" if malformed else "PROCESS_IDENTITY_UNKNOWN")
+    assert result.chrome_health == expected
     assert f.s.requests == [] and f.state.attachments == 0
 
 
-def test_adopted_9444_cannot_reconcile_demand_request_with_extra_flags(flat04):
+def test_adopted_9444_cannot_reconcile_demand_request_with_extra_flags(flat04, monkeypatch):
     f = flat04
+    add_ordinary_chrome_churn(f.s, monkeypatch)
     f.s.set_policy()
     runtime = r._read_runtime_config(f.i["config_path"], f.i["root"])
     chrome = r._compose_supervisor_chrome(runtime, lambda: False)
@@ -7943,6 +7984,7 @@ def test_protected_operational_restart_preserves_journal_and_reconciles_without_
 
     f = standing_ef02
     i, s = f.i, f.s
+    add_ordinary_chrome_churn(s, monkeypatch)
     selected = f.standing.add(17, "b" * 40)
     event_id = selected.event["event_id"]
     f.ui.ref_mode = "boolean"
@@ -7984,6 +8026,12 @@ def test_protected_operational_restart_preserves_journal_and_reconciles_without_
     monkeypatch.setattr(r, "_supervisor_process", lambda *_: 123456)
     monkeypatch.setattr(r, "_supervisor_deployment_value", registry.get)
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
+    s.set_owned(False)
+    assert s.run(_deployment=deployment).code == "CHROME_ABSENT"
+    assert personal._supervisor_upgrade_chrome_pin(
+        r, r.chrome_acquisition, root, owner, path, config_pin, mode, observation=True,
+    ) == "CHROME_ABSENT"
+    s.set_owned(True)
     assert s.run(_deployment=deployment).code == "CHROME_OWNED"
     assert health[-1]["mode"] == mode and health[-1]["nonce"] == deployment["nonce"]
     assert s.path.read_bytes() == journal_before and f.rows()[event_id] == before
@@ -9620,6 +9668,7 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     s.set_owned(False)
+    add_ordinary_chrome_churn(s, monkeypatch)
     s.slot.task = "DEMAND_DISABLED"
     rebind_writes = []
     native_transport = acq.subprocess.run
@@ -10055,6 +10104,7 @@ def project_wake(ingress, monkeypatch):
 def test_project_demand_starts_only_for_eligible_persisted_work(project_wake, request, monkeypatch, uncertain):
     f = project_wake
     s = request.getfixturevalue("supervisor")
+    add_ordinary_chrome_churn(s, monkeypatch)
     acq = r.chrome_acquisition
     env = s.i["environment"]
     monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, s.i["chrome"]))
@@ -10071,6 +10121,11 @@ def test_project_demand_starts_only_for_eligible_persisted_work(project_wake, re
     assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
     assert s.requests == [] and f.sent == []
     f.save()
+    # A target appeared after the absent observation and has not bound 9444 yet.
+    s.i["inventory"]["processes"] = [s.i["process"]]
+    assert r._run_project_wake(chrome, health).code == "PROFILE_ALREADY_ACTIVE_NO_CDP"
+    assert s.requests == [] and chrome_record(s)["launch"] is None
+    s.set_owned(False)
     f.state.capture_fault = "ACCOUNT_UNPROVEN"
     s.slot.start = (lambda: "UNKNOWN_EFFECT") if uncertain else s.start_owned
     result = r._run_project_wake(chrome, health)
