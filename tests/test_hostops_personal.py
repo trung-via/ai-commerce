@@ -78,9 +78,34 @@ class WakeHubProjectActivationTests(unittest.TestCase):
         now = "2026-11-29T01:02:03Z"
         payload["comment"].update(id=43, created_at=now, updated_at=now)
         payload["issue"]["id"] = 97
+        owner_metadata = {"id": 31, "type": "User"}
+        if allow_rebind:
+            # Synthetic webhook metadata keeps the fixed Issue body small.
+            def user_metadata(login, user_id):
+                url = f"https://api.github.com/users/{login}"
+                return dict(login=login, id=user_id, type="User", url=url, site_admin=False, gravatar_id="",
+                            avatar_url=f"https://avatars.githubusercontent.com/u/{user_id}?v=4",
+                            html_url=f"https://github.com/{login}", followers_url=f"{url}/followers",
+                            following_url=f"{url}/following{{/other_user}}", gists_url=f"{url}/gists{{/gist_id}}",
+                            starred_url=f"{url}/starred{{/owner}}{{/repo}}", subscriptions_url=f"{url}/subscriptions",
+                            organizations_url=f"{url}/orgs", repos_url=f"{url}/repos",
+                            events_url=f"{url}/events{{/privacy}}", received_events_url=f"{url}/received_events")
+
+            owner_metadata = user_metadata(hostops.OWNER, 31)
+            repo_url = f"https://api.github.com/repos/{hostops.REPO}"
+            payload["repository"].update({
+                f"{name}_url": f"{repo_url}/{name}"
+                for name in ("assignees", "branches", "collaborators", "comments", "commits", "contents",
+                             "deployments", "downloads", "events", "forks", "hooks", "issues", "keys", "labels",
+                             "languages", "milestones", "pulls", "releases", "stargazers", "statuses", "tags",
+                             "teams", "topics", "contributors", "subscribers", "subscription")
+            })
+            payload["issue"]["assignees"] = [
+                user_metadata(f"fixture-contributor-{index}", 100 + index) for index in range(10)
+            ]
         for user in (payload["repository"]["owner"], payload["issue"]["user"],
                      payload["comment"]["user"], payload["sender"]):
-            user.update(id=31, type="User")
+            user.update(owner_metadata)
         sha = "a" * 40
         env = {
             "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_REPOSITORY": hostops.REPO,
@@ -99,7 +124,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             workspace = runner / "_work/ai-commerce/ai-commerce"
             event_path = temp / "_github_workflow/event.json"
             event_path.parent.mkdir(parents=True)
-            event_path.write_text(json.dumps(payload), encoding="utf-8")
+            event_path.write_bytes(json.dumps(payload, indent=2).encode("utf-8"))
             env.update(RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(event_path), GITHUB_WORKSPACE=str(workspace))
             with patch.object(hostops, "os", SimpleNamespace(name="nt", environ=env)), \
                  patch.object(hostops, "_EXEC_V1_RUNNER_ROOT", runner), \
@@ -154,6 +179,16 @@ class WakeHubProjectActivationTests(unittest.TestCase):
     def test_verified_synthetic_dispatch_binds_rebind_only(self):
         self.check_verified_dispatch(allow_start=False, allow_rebind=True)
 
+    def test_exec_v1_event_reader_limit_is_exact(self):
+        with self.dispatch() as (payload, env, _, _):
+            event_path = Path(env["GITHUB_EVENT_PATH"])
+            boundary = event_path.read_bytes().ljust(16_384, b" ")
+            event_path.write_bytes(boundary)
+            self.assertEqual(hostops._exec_v1_read_event(event_path), payload)
+            event_path.write_bytes(boundary + b" ")
+            with self.assertRaisesRegex(hostops.Denied, "^PAYLOAD_OVERSIZED_OR_INVALID$"):
+                hostops._exec_v1_read_event(event_path)
+
     def test_custody_and_approval_fail_closed(self):
         source = "SOURCE_CUSTODY_UNVERIFIED"
         approval = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
@@ -166,7 +201,15 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             ("missing-file", False, source, 2),
             ("hardlink", False, source, 2),
             ("hardlink", True, source, 2),
+            ("oversized-event", False, source, 2),
+            ("oversized-event", True, source, 2),
+            ("empty-event", False, source, 2),
+            ("empty-event", True, source, 2),
             ("invalid-json", False, source, 2),
+            ("invalid-json", True, source, 2),
+            ("invalid-utf8", False, source, 2),
+            ("invalid-utf8", True, source, 2),
+            ("duplicate-key", False, source, 2),
             ("duplicate-key", True, source, 2),
             ("changed-event", False, source, 2),
             ("missing-file", True, source, 2),
@@ -208,6 +251,13 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             github = {issue_url: dict(payload["issue"], url=issue_url, repository_url=api),
                       comment_url: dict(payload["comment"], url=comment_url, issue_url=issue_url)}
             event_path = Path(env["GITHUB_EVENT_PATH"])
+            if allow_rebind and fault is None:
+                self.assertGreater(event_path.stat().st_size, 16_384)
+                compact = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                self.assertLessEqual(len(compact), 16_384)
+                self.assertLess(len(payload["issue"]["body"].encode("utf-8")), 12_000)
+                with self.assertRaisesRegex(hostops.Denied, "^PAYLOAD_OVERSIZED_OR_INVALID$"):
+                    hostops._exec_v1_read_event(event_path)
             acl = Mock(side_effect=contract.Denied("ACL_UNSAFE"))
             source_pin = Mock(return_value=run["source_digest"])
             native_owner = Mock(return_value=owner)
@@ -229,12 +279,21 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             rest_open = Mock(side_effect=read_api)
             numeric_grant = json.loads(payload["issue"]["body"])
             numeric_grant["parameters"]["allow_demand_task_rebind"] = 1
+
+            def oversize_event():
+                # Trailing JSON whitespace makes a valid webhook one byte over 25 MiB.
+                with event_path.open("ab") as stream:
+                    stream.write(b" " * (26_214_401 - stream.tell()))
+
             faults = {
                 "wrong-path": lambda: env.update(GITHUB_EVENT_PATH=str(output)),
                 "reparse-parent": lambda: stack.enter_context(patch.object(type(event_path), "lstat", reparse_parent)),
                 "missing-file": event_path.unlink,
                 "hardlink": lambda: os.link(event_path, event_path.with_name("second-link.json")),
+                "oversized-event": oversize_event,
+                "empty-event": lambda: event_path.write_bytes(b""),
                 "invalid-json": lambda: event_path.write_bytes(b"{private fixture details"),
+                "invalid-utf8": lambda: event_path.write_bytes(b"\xff" + event_path.read_bytes()),
                 "duplicate-key": lambda: event_path.write_text(
                     '{"action":"created",' + json.dumps(payload)[1:], encoding="utf-8"),
                 "changed-event": lambda: event_path.write_text(

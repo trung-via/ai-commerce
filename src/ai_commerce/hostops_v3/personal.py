@@ -62,6 +62,8 @@ _SUPERVISOR_CHAT_WRITES = (_SUPERVISOR_PREPARE_CHAT, _SUPERVISOR_ENROLL_CHAT)
 _SUPERVISOR_ACTIVATE_PROJECT = "activate_wakehub_project"
 _PROJECT_DISPATCH_ENV = "HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH"
 _PROJECT_DISPATCH = "WakeHubProjectActivation.v1"
+# Bound the full GitHub webhook envelope, including runner indentation, at 25 MiB.
+_PROJECT_ACTIVATION_MAX_EVENT_BYTES = 26_214_400
 _SUPERVISOR_CONFIG_PROBE = "wakehub_supervisor_config_probe"
 _SUPERVISOR_TASK_PROBE = "wakehub_supervisor_task_probe"
 _CLEAN_RUNTIME_PROBE = "clean_9444_runtime_probe"
@@ -3964,7 +3966,7 @@ def _project_activation_outcome(event, receipt, output):
         def verify_event():
             # This fixed dispatch independently verifies the public event's approval with GitHub.
             event_path = _fixed_runner_event_path(os.environ["GITHUB_EVENT_PATH"], os.environ)
-            if _exec_v1_read_event(event_path) != event:
+            if _exec_v1_read_event(event_path, max_bytes=_PROJECT_ACTIVATION_MAX_EVENT_BYTES) != event:
                 deny("SOURCE_CUSTODY_UNVERIFIED")
 
         failure = "SOURCE_CUSTODY_UNVERIFIED"
@@ -7901,11 +7903,11 @@ def _exec_v1_event_path(value: str, ctx: HostOpsExecV1RuntimeContext) -> Path:
     return event_path
 
 
-def _exec_v1_read_event(event_path: Path) -> dict:
+def _exec_v1_read_event(event_path: Path, *, max_bytes: int = HOSTOPS_EXEC_V1_MAX_EVENT_BYTES) -> dict:
     try:
         with event_path.open("rb") as stream:
-            raw = stream.read(HOSTOPS_EXEC_V1_MAX_EVENT_BYTES + 1)
-        if not 0 < len(raw) <= HOSTOPS_EXEC_V1_MAX_EVENT_BYTES:
+            raw = stream.read(max_bytes + 1)
+        if not 0 < len(raw) <= max_bytes:
             deny("PAYLOAD_OVERSIZED_OR_INVALID")
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_object_unique)
     except (OSError, ValueError, UnicodeError, RecursionError):
