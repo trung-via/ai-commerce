@@ -27,7 +27,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from ai_commerce.production_orchestration.contracts import (
     CONSUMER_ROUTES, OrchestrationError, ProductionStageCompleted, ProductionStageReceipt,
-    Provenance, RouteAuthorization, StageSpec, bytes_digest, digest,
+    Provenance, RouteAuthorization, StageSpec, bytes_digest, canonical_bytes, digest,
 )
 from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
 from ai_commerce.remote import cdp_doorbell, chrome_acquisition
@@ -7641,7 +7641,7 @@ def _verify_owner_write_issue(intent: dict, operation: str, parameters: dict, fa
                  and issue.get("number") == number and issue.get("state") == "open"
                  and "pull_request" not in issue and issue["user"]["login"] == "trung-via"
                  and issue["user"]["type"] == "User" and type(title) is str and title.startswith("[HOSTOPS WRITE] ")
-                 and _decode_unique(issue["body"]) == expected
+                 and canonical_bytes(_decode_unique(issue["body"])) == canonical_bytes(expected)
                  and comment.get("url") == comment_url and comment.get("issue_url") == issue_url
                  and comment.get("id") == comment_id and comment["user"]["login"] == "trung-via"
                  and comment["user"]["type"] == "User" and comment.get("body") == f"APPROVE WRITE #{number}"

@@ -9642,7 +9642,8 @@ def test_project_demand_pins_active_config_and_fences_old_task(
     assert f.supervisor.requests == [] and f.deployment == {}
 
 
-@pytest.mark.parametrize("fault", [None, "marker", "wrong-config", "changed-config", "write", "readback"])
+@pytest.mark.parametrize("fault", [None, "marker", "wrong-config", "changed-config", "write", "readback",
+                                  "pre-write-authority", "post-write-authority"])
 def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
         synthetic_project_activation, monkeypatch, fault):
     f = synthetic_project_activation
@@ -9694,16 +9695,20 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
 
     def authorize():
         authorized.append(True)
+        if (fault, len(authorized)) in (("pre-write-authority", 3), ("post-write-authority", 4)):
+            raise r.RuntimeHold("SOURCE_CUSTODY_UNVERIFIED")
+
     monkeypatch.setattr(r, "_ready_demand_task", ready)
     monkeypatch.setattr(acq, "_clean_project_rebind", rebind)
 
     def run():
         return r._rebind_project_demand_task(sender, owner, desktop, before, authorize)
 
-    if fault in ("marker", "wrong-config", "changed-config"):
-        code = {"marker": "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED",
-                "wrong-config": "PROJECT_DEMAND_TASK_UNPROVEN", "changed-config": "PROJECT_CHROME_UNVERIFIED"}[fault]
-        with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+    holds = {"marker": "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED",
+             "wrong-config": "PROJECT_DEMAND_TASK_UNPROVEN", "changed-config": "PROJECT_CHROME_UNVERIFIED",
+             "pre-write-authority": "SOURCE_CUSTODY_UNVERIFIED"}
+    if fault in holds:
+        with pytest.raises(r.RuntimeHold, match=f"^{holds[fault]}$"):
             run()
         assert requested == []
     elif fault:
@@ -9711,7 +9716,7 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
     else:
         assert run() == r._PROJECT_DEMAND_REBOUND
         assert run() == r._PROJECT_DEMAND_ALREADY_READY
-    assert len(requested) == int(fault is None or fault in ("write", "readback"))
+    assert len(requested) == int(fault is None or fault in ("write", "readback", "post-write-authority"))
     assert f.supervisor.requests == [] and f.deployment == {}
 
 

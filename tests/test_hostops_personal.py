@@ -8,6 +8,7 @@ import ctypes
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
+from http.client import IncompleteRead
 import io
 from io import BytesIO
 from itertools import count
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, mock_open, patch
 import tempfile
 import unittest
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 from ai_commerce.remote import chrome_acquisition as acquisition
@@ -64,7 +66,7 @@ def event(mode, operation, parameters, *, comment=None):
 
 
 class WakeHubProjectActivationTests(unittest.TestCase):
-    """Synthetic future protected workflow envelope. No native access or writes outside fixtures."""
+    """Offline project dispatch using the protected workflow's event and receipt paths."""
 
     @contextmanager
     def dispatch(self, *, allow_start=False, allow_rebind=False):
@@ -73,7 +75,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
         if allow_rebind:
             parameters["allow_demand_task_rebind"] = True
         payload = event("write", operation, parameters)
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = "2026-11-29T01:02:03Z"
         payload["comment"].update(id=43, created_at=now, updated_at=now)
         payload["issue"]["id"] = 97
         for user in (payload["repository"]["owner"], payload["issue"]["user"],
@@ -92,10 +94,16 @@ class WakeHubProjectActivationTests(unittest.TestCase):
         }
         request = hostops.parse_event(payload, "write")
         with tempfile.TemporaryDirectory() as directory:
-            temp = Path(directory)
-            env.update(RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(temp / "synthetic-event.json"))
+            runner = Path(directory).resolve()
+            temp = runner / "_work/_temp"
+            workspace = runner / "_work/ai-commerce/ai-commerce"
+            event_path = temp / "_github_workflow/event.json"
+            event_path.parent.mkdir(parents=True)
+            event_path.write_text(json.dumps(payload), encoding="utf-8")
+            env.update(RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(event_path), GITHUB_WORKSPACE=str(workspace))
             with patch.object(hostops, "os", SimpleNamespace(name="nt", environ=env)), \
-                 patch.object(hostops, "_exec_v1_runner_temp", return_value=temp):
+                 patch.object(hostops, "_EXEC_V1_RUNNER_ROOT", runner), \
+                 patch.object(hostops, "__file__", str(workspace / hostops._EXEC_V1_SOURCE_PATH)):
                 yield payload, env, hostops._project_activation_receipt(request, payload), temp
 
     def test_requires_exact_setup_grant_and_owner_comment(self):
@@ -146,7 +154,32 @@ class WakeHubProjectActivationTests(unittest.TestCase):
     def test_verified_synthetic_dispatch_binds_rebind_only(self):
         self.check_verified_dispatch(allow_start=False, allow_rebind=True)
 
-    def check_verified_dispatch(self, *, allow_start, allow_rebind=False):
+    def test_custody_and_approval_fail_closed(self):
+        source = "SOURCE_CUSTODY_UNVERIFIED"
+        approval = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
+        expired = "WAKEHUB_PROJECT_APPROVAL_EXPIRED"
+        for fault, final, code, reads in (
+            ("wrong-path", False, "PROTECTED_HOSTOPS_ONLY", 2),
+            ("acl", False, source, 2),
+            ("missing-file", False, source, 2),
+            ("invalid-json", False, source, 2),
+            ("changed-event", False, source, 2),
+            ("missing-file", True, source, 2),
+            ("changed-event", True, source, 2),
+            ("rest-unavailable", False, approval, 1),
+            ("rest-incomplete", True, approval, 3),
+            ("rest-grant-number", False, approval, 2),
+            ("rest-edited-comment", True, approval, 4),
+            ("expired", False, expired, 0),
+            ("expired", True, expired, 2),
+        ):
+            with self.subTest(fault=fault, final=final):
+                self.check_verified_dispatch(allow_start=False, allow_rebind=True, fault=fault,
+                                             final=final, hold=code, reads=reads)
+
+    def check_verified_dispatch(self, *, allow_start, allow_rebind=False, fault=None, final=False,
+                                hold=None, reads=4):
+        from ai_commerce.hostops_v3 import contract, security
         from ai_commerce.wakehub_runtime import runner as runtime
 
         with self.dispatch(allow_start=allow_start, allow_rebind=allow_rebind) as (
@@ -167,19 +200,49 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             comment_url = f"{api}/issues/comments/43"
             github = {issue_url: dict(payload["issue"], url=issue_url, repository_url=api),
                       comment_url: dict(payload["comment"], url=comment_url, issue_url=issue_url)}
+            event_path = Path(env["GITHUB_EVENT_PATH"])
+            acl = Mock()
+            issued = int(runtime._timestamp(payload["comment"]["created_at"])) * 1000
+            clock = Mock(return_value=issued * 1_000_000)
+
+            def read_api(request, *, timeout):
+                self.assertEqual((request.get_method(), timeout), ("GET", 4))
+                self.assertIsNone(request.get_header("Authorization"))
+                return BytesIO(json.dumps(github[request.full_url]).encode("utf-8"))
+
+            rest_open = Mock(side_effect=read_api)
+            numeric_grant = json.loads(payload["issue"]["body"])
+            numeric_grant["parameters"]["allow_demand_task_rebind"] = 1
+            faults = {
+                "wrong-path": lambda: env.update(GITHUB_EVENT_PATH=str(output)),
+                "acl": lambda: setattr(acl, "side_effect", contract.Denied("ACL_UNSAFE")),
+                "missing-file": event_path.unlink,
+                "invalid-json": lambda: event_path.write_bytes(b"{private fixture details"),
+                "changed-event": lambda: event_path.write_text(
+                    json.dumps(dict(payload, changed="private fixture details")), encoding="utf-8"),
+                "rest-unavailable": lambda: setattr(rest_open, "side_effect", URLError("private REST details")),
+                "rest-incomplete": lambda: setattr(rest_open, "side_effect", IncompleteRead(b"private REST details")),
+                "rest-grant-number": lambda: github[issue_url].update(body=json.dumps(numeric_grant)),
+                "rest-edited-comment": lambda: github[comment_url].update(updated_at="2026-11-29T01:02:04Z"),
+                "expired": lambda: setattr(clock, "return_value", (issued + runtime._ENROLLMENT_LEASE_MS) * 1_000_000),
+            }
 
             def activate(repo, actual_owner, actual_desktop, source_sha, authorize, *, allow_setup_chrome_start,
                          allow_demand_task_rebind=False):
                 self.assertEqual((repo, actual_owner, actual_desktop, source_sha), (root, owner, desktop, sha))
                 self.assertIs(allow_setup_chrome_start, allow_start)
                 self.assertIs(allow_demand_task_rebind, allow_rebind)
+                if final:
+                    faults[fault]()
                 authorize()
-                return code
+                return effect()
 
-            status, code = (("UNKNOWN_EFFECT", runtime._LAUNCH_UNKNOWN) if allow_start
-                            else ("OBSERVED", runtime._PROJECT_DEMAND_REBOUND if allow_rebind
-                                  else runtime._PROJECT_ACTIVATED))
-            health = "CHROME_ABSENT" if allow_start else "CHROME_OWNED"
+            status, effect_code = (("UNKNOWN_EFFECT", runtime._LAUNCH_UNKNOWN) if allow_start else (
+                "OBSERVED", runtime._PROJECT_DEMAND_REBOUND if allow_rebind else runtime._PROJECT_ACTIVATED))
+            if hold:
+                status = "HOLD"
+            health = "CHROME_ABSENT" if allow_start or allow_rebind else "CHROME_OWNED"
+            effect = Mock(return_value=effect_code)
             native = Mock(side_effect=activate)
             for module, attribute, fake in (
                 (hostops, "_supervisor_source", Mock(return_value=run["source_digest"])),
@@ -187,28 +250,47 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 (hostops, "_supervisor_task", Mock(return_value=run["instance"])),
                 (hostops, "_read_supervisor_health", Mock(return_value={"pid": 5, "health": health})),
                 (hostops, "_supervisor_upgrade_enrollment_pending", Mock(return_value=False)),
-                (hostops, "_exec_v1_event_path", Mock(return_value=Path(env["GITHUB_EVENT_PATH"]))),
-                (hostops, "_exec_v1_read_event", Mock(return_value=payload)),
+                (security, "windows_acl", acl),
                 (acquisition, "_native_operator", Mock(return_value=owner)),
                 (runtime, "_supervisor_owner_session", Mock(return_value=(owner, desktop))),
                 (runtime, "_supervisor_slot", lambda name: nullcontext()),
                 (runtime, "_supervisor_deployment_value", lambda name: json.dumps(run) if name == "Run" else None),
                 (runtime, "_resolve_runtime_config", Mock(return_value=(config, pin))),
                 (runtime, "_activate_project_config", native),
-                (runtime.GitHubIssueCreatedSource, "_read_json", Mock(side_effect=lambda url, *a, **kw: github[url])),
+                (runtime, "time", SimpleNamespace(time_ns=clock)),
+                (runtime, "build_opener", Mock(return_value=SimpleNamespace(open=rest_open))),
             ):
                 stack.enter_context(patch.object(module, attribute, fake))
-            self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2 if allow_start else 0)
-            raw = output.read_bytes()
-            self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": code,
+            if fault and not final:
+                faults[fault]()
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(hostops._write_project_activation(payload, receipt, output),
+                                 0 if status == "OBSERVED" else 2)
+                raw = output.read_bytes()
+                self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
+            self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+            self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": hold or effect_code,
                 "source_sha": sha, "workflow_sha": sha, "run_id": "937", "run_attempt": "1"})
-            self.assertEqual(runtime.GitHubIssueCreatedSource._read_json.call_count, 4)
-            self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
             self.assertEqual(output.read_bytes(), raw)
-            native.assert_called_once()
-            self.assertTrue(acquisition._native_operator.call_args_list)
-            self.assertTrue(all(call.kwargs == {"protocol_only": not (allow_start or allow_rebind)}
-                                for call in acquisition._native_operator.call_args_list))
+            self.assertEqual([item.args[0].full_url for item in rest_open.call_args_list],
+                             ([issue_url, comment_url] * 2)[:reads])
+            if hold:
+                effect.assert_not_called()
+            else:
+                effect.assert_called_once_with()
+            trusted = {owner[2], "S-1-5-18", "S-1-5-32-544"}
+            if fault == "acl":
+                acl.assert_called_once_with(event_path, trusted)
+            elif not hold:
+                self.assertEqual(acl.call_args_list, [call(path, trusted) for path in
+                                 (event_path, event_path.parent, event_path.parent.parent)])
+            if hold and not final:
+                native.assert_not_called()
+            else:
+                native.assert_called_once()
+                self.assertEqual(acquisition._native_operator.call_args_list,
+                                 [call(protocol_only=not (allow_start or allow_rebind))] * 2)
 
 
 class WakeHubEnrollmentTests(unittest.TestCase):
