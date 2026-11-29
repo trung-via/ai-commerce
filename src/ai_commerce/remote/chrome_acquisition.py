@@ -2949,6 +2949,18 @@ def _clean_launch_pending() -> bool:
     return _clean_pending("LaunchPending")
 
 
+def _clean_autostart_marker() -> str:
+    """Read the historical task marker independently of the browser effect marker."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _CLEAN_9444_REGISTRY) as key:
+            value, kind = winreg.QueryValueEx(key, _CLEAN_TASK_PENDING)
+    except FileNotFoundError:
+        return "ABSENT"
+    return "PRESENT" if kind == winreg.REG_DWORD and type(value) is int and value == 1 else "UNVERIFIED"
+
+
 def _clean_pending(name: str) -> bool:
     import winreg
 
@@ -3218,6 +3230,12 @@ try {
 """
 
 
+@dataclass(frozen=True, repr=False)
+class _ConfiguredDemandTarget(_ChromeTarget):
+    config_path: Path
+    config_sha256: str
+
+
 def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
                     candidates: tuple[Path, ...]) -> str:
     def literal(value: str) -> str:
@@ -3237,8 +3255,34 @@ def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
         "mutexName": literal(_CLEAN_9444_SLOT),
         "holdCodes": "@(" + ", ".join(map(literal, sorted(_CLEAN_9444_CODES))) + ")",
     }
+    script = _CLEAN_9444_LAUNCHER
+    if isinstance(target, _ConfiguredDemandTarget):
+        values.update(ownerLocal=literal(str(owner[0])), profileName=literal(target.profile_directory),
+                      configPath=literal(str(target.config_path)), configDigest=literal(target.config_sha256))
+        # Keep the historical action byte-for-byte for read-only attestation.
+        # The configured action checks its own pin and leaves an existing launch
+        # fence in place even when a listener is already present.
+        substitutions = (
+            ("$profileDir -ine (Join-Path $local 'AI-Commerce\\WakeHub-9444-Clean')", "$local -ine $ownerLocal"),
+            ("$defaultDir = Join-Path $profileDir 'Default'", """Assert-PlainPath $configPath
+        if ((Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ine $configDigest) {
+            throw 'PROFILE_UNAVAILABLE'
+        }
+        $defaultDir = Join-Path $profileDir $profileName"""),
+            ("(Join-Path $profileDir 'Default')", "(Join-Path $profileDir $profileName)"),
+            ("@($null, 'Default')", "@($null, $profileName)"),
+            ("    $browser = Read-Chrome\n    if ($browser.Listening)", """    if ($registry -and 'AutostartPending' -in $registry.GetValueNames()) { throw 'UNKNOWN_EFFECT' }
+    if ($pending) { throw 'UNKNOWN_EFFECT' }
+    $browser = Read-Chrome
+    if ($browser.Listening)"""),
+            ("        if ($pending) { $registry.DeleteValue('LaunchPending'); $registry.Flush() }\n", ""),
+        )
+        for original, configured in substitutions:
+            if script.count(original) != 1:
+                raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
+            script = script.replace(original, configured)
     bindings = "\n".join(f"${name} = {value}" for name, value in values.items())
-    return "& {\n" + bindings + _CLEAN_9444_LAUNCHER + "\n}"
+    return "& {\n" + bindings + script + "\n}"
 
 
 _CLEAN_POWERSHELL_FLAGS = ("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command")
@@ -4248,6 +4292,12 @@ function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false, $replacemen
         if (!$localRoot) { return @{ ok = $false; reason = 'UNVERIFIED_BASE' } }
         $aiRoot = [IO.Path]::GetFullPath((Join-Path $localRoot 'AI-Commerce')).TrimEnd([char]92)
         $cleanProfile = [IO.Path]::GetFullPath((Join-Path $aiRoot 'WakeHub-9444-Clean')).TrimEnd([char]92)
+        if ($env:AI_COMMERCE_TASK_CONFIGURED_PROFILE) {
+            $cleanProfile = [IO.Path]::GetFullPath($env:AI_COMMERCE_TASK_CONFIGURED_PROFILE).TrimEnd([char]92)
+            if (!$cleanProfile.StartsWith($aiRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                return @{ ok = $false; reason = 'UNVERIFIED_BASE' }
+            }
+        }
         if ($env:AI_COMMERCE_TASK_PROFILE_DIR -and
             [IO.Path]::GetFullPath($env:AI_COMMERCE_TASK_PROFILE_DIR).TrimEnd([char]92) -ine $cleanProfile) {
             return @{ ok = $false; reason = 'UNVERIFIED_BASE' }
@@ -5302,13 +5352,20 @@ def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
                 "demand_sha256": hashlib.sha256(shell_args.encode("utf-8")).hexdigest(),
             })
         child_env["AI_COMMERCE_TASK_TRUSTED_POWERSHELLS"] = json.dumps(specs)
+    if isinstance(target, _ConfiguredDemandTarget):
+        child_env["AI_COMMERCE_TASK_CONFIGURED_PROFILE"] = str(target.user_data_dir)
     return child_env
 
 
-def _clean_task_powershell(bootstrap: Path) -> Path:
+def _clean_task_powershell(bootstrap: Path, *, configured: tuple | None = None) -> Path:
     """Read the action only after verifying the same registration used to run 9444."""
     owner = _native_operator()
-    target, candidates = _clean_target(owner)
+    if configured is None:
+        target, candidates = _clean_target(owner)
+    else:
+        expected_owner, target, candidates = configured
+        if owner != expected_owner:
+            raise _Clean9444Hold("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
     trusted = _trusted_powershells()
     result = subprocess.run(
         [str(bootstrap), "-NoProfile", "-NonInteractive", "-Command", _CLEAN_9444_TASK_IMAGE_SCRIPT],
@@ -5319,6 +5376,13 @@ def _clean_task_powershell(bootstrap: Path) -> Path:
     if result.returncode or len(result.stdout) > 4096:
         raise AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
     return Path(result.stdout.decode("utf-8").rstrip("\r\n"))
+
+
+def _demand_powershell(owner: tuple[Path, int, str], target: _ChromeTarget, candidates: tuple[Path, ...]) -> Path:
+    if isinstance(target, _ConfiguredDemandTarget):
+        return _powershell(owner_action=lambda bootstrap: _clean_task_powershell(
+            bootstrap, configured=(owner, target, candidates)))
+    return _powershell()
 
 
 _CLEAN_RECONCILE_TASK_VALUES = frozenset({
@@ -5364,7 +5428,7 @@ def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
         powershell = trusted[0]
     else:
         try:
-            powershell = _powershell()
+            powershell = _demand_powershell(owner, target, candidates)
             if powershell not in trusted:
                 powershell = trusted[0]
         except AcquisitionBlocked:
@@ -5418,6 +5482,8 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
     """Operate on the fixed owner task using an exact native definition."""
     if sum((install, start, migrate, reset)) > 1:
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
+    if isinstance(target, _ConfiguredDemandTarget) and (install or migrate or reset):
+        raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if reset:
         trusted = _trusted_powershells()
         # The old registration cannot select the executable for its own reset.
@@ -5433,7 +5499,7 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
         if powershell not in trusted:
             raise AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
     else:
-        powershell = _powershell()
+        powershell = _demand_powershell(owner, target, candidates)
         trusted = None
     child_env = _clean_task_environment(owner, target, candidates, powershell,
                                         trusted=trusted, include_legacy=migrate)

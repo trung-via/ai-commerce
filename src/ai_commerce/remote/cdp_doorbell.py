@@ -52,9 +52,29 @@ _STOP = '[data-testid="stop-button"]'
 _LOGIN = '[data-testid="login-button"], a[href^="/auth/login"]'
 _WORK = '[data-workspace-type="team"], [data-workspace-type="enterprise"], [data-workspace-type="business"], [data-testid="work-composer"]'
 
+# A theme marker is useful to diagnose an enrollment gap. It cannot supply
+# the legacy account identity used by an existing Project authorization.
+_PROJECT_ACCOUNT_WITNESS = """
+const projectAccount = expected => {
+ const legacy = document.querySelectorAll('[data-account-id]');
+ const themes = document.querySelectorAll('[data-theme-account-id]');
+ const theme = themes.length === 1 && themes[0] === document.documentElement &&
+   themes[0].getAttribute('data-theme-account-id');
+ if (themes.length && (!theme || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(theme)))
+   return {code: 'PROJECT_ACCOUNT_UNPROVEN', account: null};
+ if (!legacy.length && theme)
+   return {code: 'PROJECT_ACCOUNT_THEME_BINDING_REQUIRED', account: null};
+ const account = legacy.length === 1 && legacy[0].getAttribute('data-account-id');
+ if (!account || !/^[A-Za-z0-9_.:@-]{1,256}$/.test(account) ||
+     (expected && account !== expected) || (theme && theme !== account))
+   return {code: 'PROJECT_ACCOUNT_UNPROVEN', account: null};
+ return {code: 'READY', account};
+};
+"""
+
 # All page-side scripts return bounded status codes, never transcript contents,
 # cookies, account data or ChatGPT response text.
-_GUARD = """
+_GUARD = _PROJECT_ACCOUNT_WITNESS + """
 const visible = sel => [...document.querySelectorAll(sel)].filter(
  e => e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible');
 const composerSel = args.composer, sendSel = args.send;
@@ -114,6 +134,7 @@ const sameDocument = () => !args.documentClock || performance.timeOrigin === arg
 const sameRoute = () => args.documentClock ? location.href === args.url :
   location.href.replace(/\\/$/,'') === args.url;
 const accountMatches = () => {
+ if (args.project) return !!args.account_id && projectAccount(args.account_id).code === 'READY';
  if (!args.account_id) return true;
  const accounts = document.querySelectorAll('[data-account-id]');
  return accounts.length === 1 && accounts[0].getAttribute('data-account-id') === args.account_id;
@@ -280,7 +301,8 @@ _EXISTING_USER_TURN = "(args) => { " + _GUARD + """
  if (!args.documentClock || document.readyState !== 'complete' ||
      document.querySelectorAll('*').length > 20000 ||
      (args.project ? (!sameDocument() || !sameRoute() || !accountMatches() || surfaceBlocked() ||
-       ![...document.querySelectorAll('nav a[href], aside a[href]')].some(a => a.href === args.url)) :
+       ![...document.querySelectorAll('nav a[href], aside a[href]')].some(
+         a => a.href === args.url || a.href === args.canonicalChatUrl)) :
        typeof inspect() === 'string') || visible(
        'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"], ' +
        'main[aria-busy="true"], main [role="progressbar"]'
@@ -1306,15 +1328,12 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("TARGET_PAGE_CHANGED")
                     return commitment, clock
 
-                def new_chat_candidates(*, skip_drafts=False):
+                def new_chat_candidates(only=None):
                     candidates = []
                     for candidate in context.pages:
-                        if candidate.url == start_url:
+                        if candidate.url == start_url and (only is None or candidate is only):
                             identity, clock = witness(candidate, start_url)
                             if identity not in unavailable_documents and (document is None or identity == document):
-                                if skip_drafts and candidate.evaluate(
-                                        _CHECK, {**args, "documentClock": clock}) == "DRAFT_PRESENT":
-                                    continue
                                 candidates.append((candidate, identity, clock))
                     return candidates
 
@@ -1322,13 +1341,15 @@ class LocalChromeDoorbellAdapter:
                     revalidate()
                     pages = [(page, page.url) for page in context.pages]
                     matches = []
+                    unverified_alias = False
                     server_pages = [(page, url, chat_id) for page, url in pages
                                     if (chat_id := selection.chat_id(url)) is not None]
                     if len(server_pages) > 64:
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
                     for page, url, chat_id in server_pages:
                         identity, clock = witness(page, url)
-                        read_args = {**args, "url": url, "documentClock": clock}
+                        read_args = {**args, "url": url, "documentClock": clock,
+                                     "canonicalChatUrl": f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"}
                         if identity != document or (known_url is not None and url != known_url):
                             if (page.evaluate(_PROJECT_COMPETING_TURN, read_args) is not False or
                                     any(other is not page and other_id == chat_id
@@ -1341,52 +1362,72 @@ class LocalChromeDoorbellAdapter:
                         if (type(ref) is str and _UI_TURN_REF.fullmatch(ref) and ref not in prior_refs and
                                 witness(page, url) == (identity, clock)):
                             matches.append((url, ref))
+                    if selection.chat_route_alias is None and known_url is None:
+                        for page, url in pages:
+                            if (type(url) is not str or not _CHAT.fullmatch(url)
+                                    or not url.startswith(f"https://chatgpt.com/g/{selection.project_id}-")):
+                                continue
+                            identity, clock = witness(page, url)
+                            if identity != document:
+                                continue
+                            # This route is only a reconciliation lead. An exact turn on the
+                            # original document cannot itself establish the Project alias.
+                            ref = page.evaluate(_EXISTING_USER_TURN, {**args, "url": url, "documentClock": clock})
+                            unverified_alias |= (type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
+                                                 and ref not in prior_refs and witness(page, url) == (identity, clock))
                     revalidate()
                     if pages != [(page, page.url) for page in context.pages] or browser.contexts != [context]:
-                        return None
+                        return None, False
                     if len(matches) > 1:
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
-                    return matches[0] if matches else None
+                    return (matches[0] if matches else None), unverified_alias
 
                 def observe_turn(code, *, wait):
                     deadline = time.monotonic() + (5 if wait else 0)
                     observed = None
                     while True:
-                        result = correlate()
+                        result, unverified_alias = correlate()
                         if result is not None:
                             if observed is not None and observed != result:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                             observed = result
                             if wait:
                                 time.sleep(0.1)
-                            confirmed = correlate()
+                            confirmed, _ = correlate()
                             if confirmed == result:
                                 return LocalUISendResult(code, staged=possible_send, chat_url=result[0], turn_ref=result[1])
                             if confirmed is not None:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                         if time.monotonic() >= deadline:
-                            return LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=possible_send)
+                            failure = ("PROJECT_ALIAS_RECONCILE_REQUIRED" if unverified_alias
+                                       else "PROJECT_USER_TURN_UNVERIFIED")
+                            return LocalUISendResult(failure, staged=possible_send)
                         time.sleep(0.1)
 
                 if observe:
                     return observe_turn(LOCAL_UI_EXISTING_TURN_RECONCILED, wait=False)
 
-                # A separate decision can open its own page without taking custody of an existing draft.
-                skip_drafts = before_open is not None
-                matching = new_chat_candidates(skip_drafts=skip_drafts)
-                if not matching and before_open is not None:
+                # A fresh reservation gets its own direct load. Existing Project
+                # tabs can carry SPA remnants or drafts and remain untouched.
+                fresh_page = None
+                if before_open is not None:
                     revalidate()
-                    if browser.contexts != [context] or new_chat_candidates(skip_drafts=skip_drafts):
+                    existing = [(page, page.url) for page in context.pages]
+                    if browser.contexts != [context]:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     before_open()
+                    revalidate()
+                    if browser.contexts != [context] or existing != [(page, page.url) for page in context.pages]:
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
                     page = context.new_page()
                     if page.url != "about:blank" or browser.contexts != [context]:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     revalidate()
-                    page.goto(start_url, wait_until="domcontentloaded", timeout=10000)
-                    matching = new_chat_candidates(skip_drafts=skip_drafts)
-                    if len(matching) != 1 or matching[0][0] is not page:
+                    page.goto(start_url, wait_until="load", timeout=10000)
+                    fresh_page = page
+                    if page.url != start_url or page not in context.pages:
                         return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                matching = new_chat_candidates(fresh_page)
                 if len(matching) != 1:
                     return LocalUISendResult("PROJECT_SURFACE_AMBIGUOUS" if matching else "PROJECT_SURFACE_UNVERIFIED")
                 page, identity, clock = matching[0]
@@ -1394,7 +1435,7 @@ class LocalChromeDoorbellAdapter:
 
                 def guard():
                     revalidate()
-                    if new_chat_candidates(skip_drafts=skip_drafts) != [(page, identity, clock)]:
+                    if new_chat_candidates(fresh_page) != [(page, identity, clock)]:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
                 guard()
