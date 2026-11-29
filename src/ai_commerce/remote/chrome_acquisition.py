@@ -2400,11 +2400,12 @@ def _validate_observed_chrome(env: ChromeEnvironment, proc: dict, argv0: str, *,
 
 
 def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
-                            session: int, sid: str, for_adoption: bool = True) -> tuple[str, tuple]:
+                            session: int, sid: str, for_adoption: bool = True,
+                            require_launch_identity: bool = False) -> tuple[str, tuple]:
     """Observe the configured 9444 browser and competing claims in one inventory.
 
-    Only the target contributes to the owned identity. ABSENT here is a health
-    observation and callers still need the strict lifecycle proof for a start.
+    Only the target contributes to the identity. Strict lifecycle proof also
+    recognizes the exact launch process before its listener is ready.
     """
     if (type(inventory) is not dict or set(inventory) != {"listeners", "processes"}
             or any(type(inventory[k]) not in (list, dict) for k in inventory)):
@@ -2423,17 +2424,22 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
             raise AcquisitionBlocked("WINDOWS_PROBE_INVALID")
         listener_pid = row.get("OwningProcess")
         if row.get("LocalAddress") != "127.0.0.1" or type(listener_pid) is not int:
+            if require_launch_identity:
+                raise _Lifecycle9444Hold("FOREIGN_PORT_OWNER")
             raise AcquisitionBlocked("CDP_NOT_LOOPBACK_OWNED")
         if listener_pid not in pids:
+            if require_launch_identity:
+                raise _Lifecycle9444Hold("FOREIGN_PORT_OWNER")
             raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
-    owned = None
+    browser = None
     children = {}
     inherited = []
     profile_active = port_claimed = False
     for proc in processes:
         command = proc.get("CommandLine")
         if not isinstance(command, str) or not 1 <= len(command) <= 32768:
-            raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
+            raise AcquisitionBlocked(
+                "PROCESS_IDENTITY_UNKNOWN" if require_launch_identity else "BROWSER_OWNERSHIP_UNPROVEN")
         try:
             argv = _commandline_argv(command)
         except (ValueError, OSError):
@@ -2468,20 +2474,32 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
         if listener_pid is None:
             profile_active |= claims_profile
             port_claimed |= claims_port
-            continue
+            if not require_launch_identity:
+                continue
+        pid = proc["ProcessId"]
         if child:
-            children[proc["ProcessId"]] = (proc, argv[0], args, directory, claims_profile, port, claims_port)
-        if proc["ProcessId"] == listener_pid:
-            _observed_chrome_switch(args, "--profile-directory")
-            _observed_chrome_switch(args, "--remote-debugging-address")
-            if (child or not claims_profile or not claims_port
-                    or (for_adoption and not _adoptable_chrome_args(argv))
-                    or not Path(argv[0]).is_absolute()):
+            children[pid] = (proc, argv[0], args, directory, claims_profile, port, claims_port)
+        if pid == listener_pid or (listener_pid is None and claims_profile and not child):
+            if require_launch_identity and (child or not claims_profile):
+                raise _Lifecycle9444Hold("FOREIGN_PORT_OWNER")
+            if browser is not None:
                 raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
-            _validate_observed_chrome(env, proc, argv[0], session=session, sid=sid)
-            if not _identity_matches(env, proc["ExecutablePath"], [argv[0], *args]):
-                raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
-            owned = proc
+            try:
+                _observed_chrome_switch(args, "--profile-directory")
+                _observed_chrome_switch(args, "--remote-debugging-address")
+                if (child or not claims_profile or not claims_port
+                        or (for_adoption and not _adoptable_chrome_args(argv))
+                        or (require_launch_identity and sorted(argv[1:]) != sorted(env.command()[1:]))
+                        or not Path(argv[0]).is_absolute()):
+                    raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
+                _validate_observed_chrome(env, proc, argv[0], session=session, sid=sid)
+                if not _identity_matches(env, proc["ExecutablePath"], [argv[0], *args]):
+                    raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
+            except AcquisitionBlocked:
+                if require_launch_identity:
+                    raise AcquisitionBlocked("PROCESS_IDENTITY_UNKNOWN") from None
+                raise
+            browser = proc
         elif (claims_port and not (child and claims_profile)) or (claims_profile and not child):
             raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
         elif claims_profile:
@@ -2491,20 +2509,18 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
                     or (port is not None and not claims_port)):
                 raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
             if claims_port:
-                inherited.append(proc["ProcessId"])
+                inherited.append(pid)
             else:
                 _validate_observed_chrome(env, proc, argv[0], session=session, sid=sid)
-    if listener_pid is None:
-        if profile_active:
+    if browser is None:
+        if profile_active and not require_launch_identity:
             raise AcquisitionBlocked("PROFILE_ALREADY_ACTIVE_NO_CDP")
-        if port_claimed:
+        if profile_active or port_claimed or listener_pid is not None:
             raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
         return "ABSENT", ((), ())
-    if owned is None:
-        raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
     # CIM parent IDs can outlive a process. Require a same-owner Chrome chain
-    # with strictly increasing creation times, ending at this listener.
-    linked = {listener_pid: _creation_ticks(owned["CreationDate"])}
+    # with strictly increasing creation times, ending at the target browser.
+    linked = {browser["ProcessId"]: _creation_ticks(browser["CreationDate"])}
     for pid in inherited:
         chain = {}
         while pid not in linked:
@@ -2525,10 +2541,10 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
             if child_created <= parent_created:
                 raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
             linked[child_pid] = parent_created = child_created
-    listener_tuple = (("127.0.0.1", env.port, listener_pid),)
-    proc_tuple = (tuple(owned.get(k) for k in (
+    listener_tuple = (("127.0.0.1", env.port, listener_pid),) if listener_pid is not None else ()
+    proc_tuple = (tuple(browser[k] for k in (
         "ProcessId", "ExecutablePath", "CommandLine", "SessionId", "OwnerSid", "CreationDate")),)
-    return "OWNED", (listener_tuple, proc_tuple)
+    return ("OWNED" if listener_pid is not None else "NO_LISTENER"), (listener_tuple, proc_tuple)
 
 
 def _legacy_health_inventory(env: ChromeEnvironment, inventory: dict, *,
@@ -2597,90 +2613,14 @@ def _observe_legacy_profile_markers(env, local, session, sid, state, identity):
 
 def _lifecycle_inventory(env: ChromeEnvironment, inventory: dict, *,
                          session: int, sid: str) -> tuple[str, tuple]:
-    """Separate process presence from listener health; never infer OFF from HTTP."""
-    if (type(inventory) is not dict or set(inventory) != {"listeners", "processes"}
-            or any(type(inventory[k]) not in (list, dict) for k in inventory)):
+    """Prove configured launch identity independently of CDP health."""
+    if env.port != 9444:
         raise _Lifecycle9444Hold("WINDOWS_PROBE_INVALID")
-    listeners, processes = _rows(inventory["listeners"]), _rows(inventory["processes"])
-    pids = [p.get("ProcessId") for p in processes]
-    if (len(processes) > 256 or any(type(pid) is not int or pid <= 0 for pid in pids)
-            or len(set(pids)) != len(pids) or len(listeners) > 1):
-        raise _Lifecycle9444Hold("BROWSER_OWNERSHIP_UNPROVEN")
-    for row in listeners:
-        if type(row.get("LocalPort")) is not int or row["LocalPort"] != 9444:
-            raise _Lifecycle9444Hold("WINDOWS_PROBE_INVALID")
-        if (row.get("LocalAddress") != "127.0.0.1"
-                or type(row.get("OwningProcess")) is not int or row["OwningProcess"] <= 0
-                or row["OwningProcess"] not in pids):
-            raise _Lifecycle9444Hold("FOREIGN_PORT_OWNER")
-    profile_processes, port_claimants, profile_children = [], [], False
-    for proc in processes:
-        command = proc.get("CommandLine")
-        owner_sid, created = proc.get("OwnerSid"), proc.get("CreationDate")
-        if (not isinstance(command, str) or not 1 <= len(command) <= 32768
-                or not isinstance(proc.get("ExecutablePath"), str)
-                or type(proc.get("SessionId")) is not int or proc["SessionId"] < 0
-                or not isinstance(owner_sid, str)
-                or re.fullmatch(r"S-1-(?:\d+-){1,14}\d+", owner_sid) is None
-                or not isinstance(created, str) or not 15 <= len(created) <= 80):
-            raise _Lifecycle9444Hold("PROCESS_IDENTITY_UNKNOWN")
-        try:
-            if _creation_ticks(created) <= 0:
-                raise ValueError
-            argv = _commandline_argv(command)
-            if (not isinstance(argv, list) or not 1 <= len(argv) <= 256
-                    or any(not isinstance(arg, str) or not arg for arg in argv)):
-                raise ValueError
-            for name in ("--user-data-dir", "--profile-directory", "--remote-debugging-address",
-                         "--remote-debugging-port", "--type"):
-                switches = [a for a in argv if a.lower() == name or a.lower().startswith(name + "=")]
-                if switches and (len(switches) != 1 or not switches[0].startswith(name + "=")
-                                 or not switches[0][len(name) + 1:]):
-                    raise ValueError
-            directory = _switch(argv, "--user-data-dir")
-            child = _switch(argv, "--type") is not None
-            # Chrome children may omit their inherited profile switch. They do
-            # not constitute a second browser, but cannot prove clean absence.
-            if directory is None and child:
-                same_profile = None
-            elif directory is None or not Path(directory).is_absolute():
-                raise ValueError
-            else:
-                same_profile = Path(directory).resolve(strict=True) == env.user_data_dir
-            port = _switch(argv, "--remote-debugging-port")
-            if port is not None and (re.fullmatch(r"[0-9]{1,5}", port) is None
-                                     or not 1 <= int(port) <= 65535):
-                raise ValueError
-        except Exception:
-            raise _Lifecycle9444Hold("PROCESS_IDENTITY_UNKNOWN") from None
-        if child:
-            profile_children |= same_profile is not False
-            continue
-        if same_profile:
-            profile_processes.append((proc, argv))
-        if port is not None and int(port) == 9444:
-            port_claimants.append(proc["ProcessId"])
-    identity = (tuple((r["LocalAddress"], r["LocalPort"], r["OwningProcess"]) for r in listeners),
-                tuple(tuple(p.get(k) for k in (
-                    "ProcessId", "ExecutablePath", "CommandLine", "SessionId", "OwnerSid", "CreationDate"))
-                    for p in sorted(processes, key=lambda p: p["ProcessId"])))
-    if not profile_processes:
-        if listeners:
-            raise _Lifecycle9444Hold("FOREIGN_PORT_OWNER")
-        if port_claimants or profile_children:
-            raise _Lifecycle9444Hold("BROWSER_OWNERSHIP_UNPROVEN")
-        return "ABSENT", identity
-    if len(profile_processes) != 1:
-        raise _Lifecycle9444Hold("BROWSER_OWNERSHIP_UNPROVEN")
-    proc, argv = profile_processes[0]
-    if (proc["OwnerSid"] != sid or proc["SessionId"] != session
-            or not _identity_matches(env, proc["ExecutablePath"], argv)
-            or sorted(argv[1:]) != sorted(env.command()[1:])
-            or port_claimants != [proc["ProcessId"]]):
-        raise _Lifecycle9444Hold("PROCESS_IDENTITY_UNKNOWN")
-    if listeners and listeners[0]["OwningProcess"] != proc["ProcessId"]:
-        raise _Lifecycle9444Hold("FOREIGN_PORT_OWNER")
-    return ("OWNED" if listeners else "NO_LISTENER"), identity
+    try:
+        return _observe_9444_inventory(env, inventory, session=session, sid=sid,
+                                       for_adoption=False, require_launch_identity=True)
+    except AcquisitionBlocked as exc:
+        raise _Lifecycle9444Hold(str(exc)) from None
 
 
 def _lifecycle_9444_observation(checkout: Path) -> _Lifecycle9444Assessment:
@@ -3130,7 +3070,7 @@ function Read-Chrome {
         $child = $null -ne (Read-Switch $switches '--type')
         $port = Read-Switch $switches '--remote-debugging-port'
         $holdsPort = $listener -and $process.ProcessId -eq $listener.OwningProcess
-        if (!$sameProfile -and !$holdsPort -and ($child -or $port -notmatch '^0*9444$')) { continue }
+        if (!$sameProfile -and !$holdsPort -and $port -notmatch '^0*9444$') { continue }
         if (!$sameProfile) { throw 'FOREIGN_PORT_OWNER' }
         if ($process.SessionId -ne $session -or (Get-OwnerSid $process) -cne $sid -or
             $process.ExecutablePath -notin $executables -or !$process.CreationDate) {

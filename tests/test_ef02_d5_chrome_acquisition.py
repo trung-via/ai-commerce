@@ -2912,6 +2912,17 @@ def test_l1a_off_fault_and_healthy_require_independent_evidence(
     env, repo, home, snapshot, events = logon_fixture(monkeypatch, tmp_path, running=running)
     if not listener:
         snapshot["listeners"] = []
+    query = ca._query_windows
+
+    def query_with_unrelated_churn(port):
+        current = query(port)
+        ordinary = {**owner(env, pid=500 + events.count("inventory")), "OwnerSid": _OPERATOR_SID,
+                    "CreationDate": "2026-11-14T01:00:05Z",
+                    "CommandLine": json.dumps([str(env.executable), "--type=renderer", "--remote-debugging-port=0"])}
+        return dict(current, processes=[*current["processes"], ordinary])
+
+    monkeypatch.setattr(ca, "_query_windows", query_with_unrelated_churn)
+
     def cdp(current):
         assert current == env and listener and running
         events.append("cdp")
@@ -2934,7 +2945,7 @@ def test_l1a_off_fault_and_healthy_require_independent_evidence(
 
 @pytest.mark.parametrize("profile_switch", [False, True])
 @pytest.mark.parametrize("browser", [False, True])
-def test_l1a_children_do_not_hide_active_profile_or_duplicate_browser(
+def test_l1a_children_hold_absence_only_when_they_claim_the_target(
         monkeypatch, tmp_path, profile_switch, browser):
     env, repo, _, snapshot, events = logon_fixture(monkeypatch, tmp_path, running=browser)
     command = [str(env.executable), "--type=renderer"]
@@ -2944,7 +2955,8 @@ def test_l1a_children_do_not_hide_active_profile_or_duplicate_browser(
         "CreationDate": "2026-11-14T01:00:00Z", "CommandLine": json.dumps(command)})
     monkeypatch.setattr(ca, "_probe_cdp", lambda current: events.append("cdp"))
     result = ca._assess_lifecycle_9444(repo)
-    assert result.state == ("RUNNING_HEALTHY" if browser else "PROFILE_LOCK_OR_IDENTITY_UNPROVEN")
+    expected = "PROFILE_LOCK_OR_IDENTITY_UNPROVEN" if profile_switch else "OFF_CLEAN_ENROLLED"
+    assert result.state == ("RUNNING_HEALTHY" if browser else expected)
     assert events.count("cdp") == (2 if browser else 0)
 
 
@@ -5363,6 +5375,11 @@ function Get-NetTCPConnection($State) {
     }
 }
 function Get-CimInstance($ClassName, $Filter, $OperationTimeoutSec) {
+    [pscustomobject]@{ ProcessId = 401; CommandLine = 'chrome.exe' }
+    [pscustomobject]@{ ProcessId = 402; CommandLine = 'chrome.exe --type=renderer --remote-debugging-port=0' }
+    if ($case -eq 'child_port_claim' -or ($case -eq 'late_child_port_claim' -and $script:pending)) {
+        [pscustomobject]@{ ProcessId = 403; CommandLine = 'chrome.exe --type=renderer --remote-debugging-port=9444' }
+    }
     if (!$script:active) { return }
     $command = [string][char]34 + $executables[0] + [char]34 + ' ' + $chromeArguments
     if ($case -eq 'reuse') {
@@ -5411,6 +5428,8 @@ function Read-DevToolsVersion($milliseconds) {
     ("mixed", "BROWSER_OWNERSHIP_UNPROVEN", 0, 0, False),
     ("duplicate", "BROWSER_OWNERSHIP_UNPROVEN", 0, 0, False),
     ("claimed", "PROFILE_ALREADY_ACTIVE_NO_CDP", 0, 0, False),
+    ("child_port_claim", "FOREIGN_PORT_OWNER", 0, 0, False),
+    ("late_child_port_claim", "UNKNOWN_EFFECT", 0, 0, True),
     ("locked", "PROFILE_LOCKED", 0, 0, False),
     ("profile_unavailable", "PROFILE_UNAVAILABLE", 0, 0, False),
     ("unsigned", "CHROME_EXECUTABLE_UNTRUSTED", 0, 0, False),
@@ -5595,9 +5614,10 @@ def test_9444_inherited_profile_and_port_require_exact_listener_ancestry(monkeyp
         inventory["listeners"].append(dict(inventory["listeners"][0], OwningProcess=pid + 2))
     child["CommandLine"] = json.dumps(args)
     inventory["processes"] += [child, parent]  # Neither traversal nor proof depends on CIM row order.
-    for observe in (ca._legacy_health_inventory, ca._observe_9444_inventory):
+    for observe in (ca._legacy_health_inventory, ca._observe_9444_inventory, ca._lifecycle_inventory):
         if fault:
-            with pytest.raises(ca.AcquisitionBlocked, match="^BROWSER_OWNERSHIP_UNPROVEN$"):
+            hold = ca._Lifecycle9444Hold if observe is ca._lifecycle_inventory else ca.AcquisitionBlocked
+            with pytest.raises(hold, match="^BROWSER_OWNERSHIP_UNPROVEN$"):
                 observe(env, inventory, session=1, sid=_OPERATOR_SID)
         else:
             state, identity = observe(env, inventory, session=1, sid=_OPERATOR_SID)
@@ -5607,20 +5627,8 @@ def test_9444_inherited_profile_and_port_require_exact_listener_ancestry(monkeyp
         ca._legacy_health_inventory(env, inventory, session=1, sid=_OPERATOR_SID)
 
 
-def test_source_counterexamples_legacy_health_vs_lifecycle_and_powershell(monkeypatch, tmp_path):
-    """Focused source counterexamples for #1494/#1495 without speculating native root.
-
-    Demonstrates:
-    1. Ordinary unrelated Chrome without --user-data-dir (and its renderer child
-       without --user-data-dir) is accepted as ABSENT by evaluate() (#1495 path)
-       yet rejected by strict _lifecycle_inventory() with PROCESS_IDENTITY_UNKNOWN /
-       BROWSER_OWNERSHIP_UNPROVEN, while _legacy_health_inventory() accepts it cleanly
-       and still fails closed on foreign listeners, unknown processes, and profile helpers.
-    2. Multiple trusted PowerShell 7 installations couple default _powershell() to
-       _clean_task_powershell, whereas _prefer_installed_powershell() selects an
-       attested installed PowerShell for read-only observation without touching the clean task.
-    """
-    env, repo, home, snapshot, _ = logon_fixture(monkeypatch, tmp_path, allow_launch=True, running=False)
+def test_9444_lifecycle_distinguishes_target_from_ordinary_chrome(monkeypatch, tmp_path):
+    env, _, _, _, _ = logon_fixture(monkeypatch, tmp_path, allow_launch=True, running=False)
     sid = _OPERATOR_SID
     ordinary_browser = {
         "ProcessId": 401,
@@ -5633,31 +5641,18 @@ def test_source_counterexamples_legacy_health_vs_lifecycle_and_powershell(monkey
     ordinary_child = {
         "ProcessId": 402,
         "ExecutablePath": str(env.executable),
-        "CommandLine": json.dumps([str(env.executable), "--type=renderer"]),
+        "CommandLine": json.dumps([str(env.executable), "--type=renderer", "--remote-debugging-port=0"]),
         "SessionId": 1,
         "OwnerSid": sid,
         "CreationDate": "2026-11-05T01:00:01Z",
     }
 
-    # Counterexample 1a: ordinary Chrome browser without --user-data-dir when 9444 is OFF.
-    inv_ordinary_only = {"listeners": [], "processes": [ordinary_browser, ordinary_child]}
-    assert ca.evaluate(env, inv_ordinary_only, session_id=1, expected_sid=sid, parse=ca._commandline_argv) == ("ABSENT", None)
-    with pytest.raises(ca._Lifecycle9444Hold, match="^PROCESS_IDENTITY_UNKNOWN$"):
-        ca._lifecycle_inventory(env, inv_ordinary_only, session=1, sid=sid)
-    assert ca._legacy_health_inventory(env, inv_ordinary_only, session=1, sid=sid) == ("ABSENT", ((), ()))
+    for processes in ([], [ordinary_child], [ordinary_browser, ordinary_child]):
+        absent = {"listeners": [], "processes": processes}
+        assert ca.evaluate(env, absent, session_id=1, expected_sid=sid, parse=ca._commandline_argv) == ("ABSENT", None)
+        for observe in (ca._lifecycle_inventory, ca._legacy_health_inventory):
+            assert observe(env, absent, session=1, sid=sid) == ("ABSENT", ((), ()))
 
-    # Counterexample 1b: ordinary Chrome child without --user-data-dir alone when 9444 is OFF.
-    inv_child_only = {"listeners": [], "processes": [ordinary_child]}
-    assert ca.evaluate(env, inv_child_only, session_id=1, expected_sid=sid, parse=ca._commandline_argv) == ("ABSENT", None)
-    with pytest.raises(ca._Lifecycle9444Hold, match="^BROWSER_OWNERSHIP_UNPROVEN$"):
-        ca._lifecycle_inventory(env, inv_child_only, session=1, sid=sid)
-    assert ca._legacy_health_inventory(env, inv_child_only, session=1, sid=sid) == ("ABSENT", ((), ()))
-
-    # Positive known Chrome OFF (empty inventory) and owned 9444 alongside ordinary Chrome.
-    assert ca._legacy_health_inventory(env, {"listeners": [], "processes": []}, session=1, sid=sid) == ("ABSENT", ((), ()))
-    ordinary_child["CommandLine"] = json.dumps([
-        str(env.executable), "--type=renderer", "--remote-debugging-port=0",
-    ])
     owned_proc = {
         "ProcessId": 500,
         "ExecutablePath": str(env.executable),
@@ -5676,15 +5671,21 @@ def test_source_counterexamples_legacy_health_vs_lifecycle_and_powershell(monkey
         "listeners": [{"LocalAddress": "127.0.0.1", "LocalPort": 9444, "OwningProcess": 500}],
         "processes": [ordinary_browser, ordinary_child, owned_proc, *target_helpers],
     }
-    with pytest.raises(ca._Lifecycle9444Hold, match="^PROCESS_IDENTITY_UNKNOWN$"):
-        ca._lifecycle_inventory(env, inv_mixed_owned, session=1, sid=sid)
     state, identity = ca._legacy_health_inventory(env, inv_mixed_owned, session=1, sid=sid)
     assert state == "OWNED" and identity[0] == (("127.0.0.1", 9444, 500),) and len(identity[1]) == 1 and identity[1][0][0] == 500
+    assert ca._lifecycle_inventory(env, inv_mixed_owned, session=1, sid=sid) == (state, identity)
+    starting = dict(inv_mixed_owned, listeners=[])
+    assert ca._lifecycle_inventory(env, starting, session=1, sid=sid) == ("NO_LISTENER", ((), identity[1]))
+    with pytest.raises(ca.AcquisitionBlocked, match="^PROFILE_ALREADY_ACTIVE_NO_CDP$"):
+        ca.evaluate(env, starting, session_id=1, expected_sid=sid, parse=ca._commandline_argv)
 
     owned_proc["CommandLine"] = json.dumps(env.command() + ["--enable-logging"])
     assert ca._legacy_health_inventory(env, inv_mixed_owned, session=1, sid=sid)[0] == "OWNED"
     with pytest.raises(ca.AcquisitionBlocked, match="^BROWSER_OWNERSHIP_UNPROVEN$"):
         ca._observe_9444_inventory(env, inv_mixed_owned, session=1, sid=sid)
+    for inventory in (inv_mixed_owned, starting):
+        with pytest.raises(ca._Lifecycle9444Hold, match="^PROCESS_IDENTITY_UNKNOWN$"):
+            ca._lifecycle_inventory(env, inventory, session=1, sid=sid)
     owned_proc["CommandLine"] = json.dumps(env.command())
 
     # Fail-closed negatives: foreign listener, non-loopback listener, wrong port, missing/unparseable
@@ -5707,8 +5708,17 @@ def test_source_counterexamples_legacy_health_vs_lifecycle_and_powershell(monkey
     for bad_inventory, expected_code in negatives:
         with pytest.raises(ca.AcquisitionBlocked, match=f"^{expected_code}$"):
             ca._legacy_health_inventory(env, bad_inventory, session=1, sid=sid)
+        with pytest.raises(ca._Lifecycle9444Hold):
+            ca._lifecycle_inventory(env, bad_inventory, session=1, sid=sid)
+    for competing in (dict(owned_proc, ProcessId=501), dict(
+            ordinary_browser, CommandLine=json.dumps([str(env.executable), "--remote-debugging-port=9444"]))):
+        for listeners in ([], inv_mixed_owned["listeners"]):
+            bad_inventory = {"listeners": listeners, "processes": [owned_proc, competing]}
+            with pytest.raises(ca._Lifecycle9444Hold, match="^BROWSER_OWNERSHIP_UNPROVEN$"):
+                ca._lifecycle_inventory(env, bad_inventory, session=1, sid=sid)
 
-    # Counterexample 2: multiple trusted PowerShell installations vs _prefer_installed_powershell().
+
+def test_prefer_installed_powershell_does_not_require_clean_task(monkeypatch, tmp_path):
     stable = tmp_path / "PowerShell" / "7" / "pwsh.exe"
     preview = tmp_path / "PowerShell" / "7.7" / "pwsh.exe"
     clean_calls = []
