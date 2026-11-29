@@ -3960,7 +3960,7 @@ def _project_activation_outcome(event, receipt, output):
                 deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
 
         verify_owner()
-        failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
+        failure = "SOURCE_CUSTODY_UNVERIFIED"
         ctx = HostOpsExecV1RuntimeContext(os.name, os.environ["RUNNER_NAME"], owner[1], False, owner[2], os.environ)
         event_path = _exec_v1_event_path(os.environ["GITHUB_EVENT_PATH"], ctx)
         if _exec_v1_read_event(event_path) != event:
@@ -3990,15 +3990,25 @@ def _project_activation_outcome(event, receipt, output):
                     deny("SUPERVISOR_ACTIVE_UNVERIFIED")
 
             def authorize():
+                # The runtime calls this again at effect boundaries. Keep the
+                # same closed failure codes for exceptions during those checks.
+                nonlocal failure
+                failure = "PROTECTED_HOSTOPS_ONLY"
                 if _bind_project_dispatch(receipt, output) != receipt:
-                    deny("PROTECTED_HOSTOPS_ONLY")
+                    deny(failure)
+                failure = "SOURCE_CUSTODY_UNVERIFIED"
                 if _supervisor_source(runtime, acquisition, sha) != source:
-                    deny("SOURCE_CUSTODY_UNVERIFIED")
+                    deny(failure)
+                failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
                 verify_owner()
+                failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
                 verify_supervisor()
+                failure = "SOURCE_CUSTODY_UNVERIFIED"
                 if _exec_v1_read_event(event_path) != event:
-                    deny("WAKEHUB_PROJECT_APPROVAL_UNVERIFIED")
+                    deny(failure)
+                failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
                 verify_approval()
+                failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
 
             verify_supervisor()
             failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
