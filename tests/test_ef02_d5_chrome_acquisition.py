@@ -11,7 +11,7 @@ import struct
 import subprocess
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from ai_commerce.remote import chrome_acquisition as ca
@@ -238,6 +238,48 @@ def test_wakehub_acl_preserves_valid_object_without_rewriting_its_dacl():
     custody._owner = Mock(side_effect=AssertionError("valid ACL needs no repair"))
     custody._repair(123, directory=True)
     custody._acl.assert_called_once_with(123, exact=True, inherit=True)
+
+
+@pytest.mark.parametrize("case", ["absent", "private", "repair", "foreign", "unsafe", "expired"])
+def test_project_setup_acl_is_limited_to_the_fixed_runtime_parent(tmp_path, case):
+    custody = object.__new__(ca._WakeHubEnrollmentACL)
+    custody.local = tmp_path
+    trace = Mock()
+    custody._pin_path = trace.pin
+    custody._relative = trace.relative
+    custody._owner = trace.owner
+    custody._acl = trace.acl
+    custody._create = trace.create
+    custody._repair = trace.repair
+    trace.pin.return_value = 1
+    trace.relative.return_value = None if case in ("absent", "expired") else 2
+    blocked = ca._EnrollmentHold("ENROLLMENT_NATIVE_CUSTODY_UNPROVEN")
+    if case == "repair":
+        trace.acl.side_effect = blocked
+    if case == "foreign":
+        trace.owner.side_effect = ca._EnrollmentHold("WAKEHUB_ENROLLMENT_FOREIGN_OWNER")
+    if case == "unsafe":
+        trace.relative.side_effect = blocked
+    if case == "expired":
+        trace.authorize.side_effect = ValueError("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
+    if case in ("foreign", "unsafe", "expired"):
+        with pytest.raises(ValueError):
+            custody.prepare_runtime_parent(trace.authorize)
+    else:
+        custody.prepare_runtime_parent(trace.authorize)
+    expected = [call.pin(tmp_path / "AI-Commerce"),
+                call.relative(1, "WakeHub", directory=True, repair_acl=True, optional=True)]
+    if case in ("absent", "expired"):
+        expected += [call.authorize()]
+        if case == "absent":
+            expected += [call.create(1, "WakeHub", directory=True)]
+    elif case != "unsafe":
+        expected += [call.owner(2)]
+        if case != "foreign":
+            expected += [call.acl(2)]
+            if case == "repair":
+                expected += [call.authorize(), call.repair(2, directory=True)]
+    assert trace.mock_calls == expected
 
 
 @pytest.mark.parametrize("readback_proven", [False, True])
