@@ -7843,21 +7843,32 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
     def test_runtime_probe_reuses_source_custody_and_only_reads_task(self):
         root, workflow, source, peer, git = self._clean_source_fixture()
         self.source.side_effect = self.real_source
+        full_status = ("status", "--porcelain=v1", "--untracked-files=all")
+        tracked_status = ("status", "--porcelain=v1", "--untracked-files=no")
+        scoped_status = (*full_status, "--", "src")
+        (root / "notes.md").write_bytes(b"untracked operator notes\n")
+        git[full_status] = "?? notes.md\n"
         with patch.dict(hostops.ROOTS, workspace=root), \
                 patch.object(hostops, "__file__", workflow / "src/ai_commerce/hostops_v3/personal.py"), \
                 patch.object(self.acq, "__file__", peer), \
                 patch.object(hostops, "_git", side_effect=lambda *args: git[args]):
             for args, value in (
                 (("rev-parse", "HEAD", "refs/remotes/origin/main"), "b" * 40 + "\n" + self.sha),
-                (("status", "--porcelain=v1", "--untracked-files=all"), " M src/PRIVATE.py"),
-                (("status", "--porcelain=v1", "--untracked-files=all"), "?? src/PRIVATE.py"),
+                (tracked_status, " M src/PRIVATE.py"),
+                (tracked_status, " M pyproject.toml"),
+                (scoped_status, "?? src/PRIVATE.py"),
             ):
-                with patch.dict(git, {args: value}):
+                with self.subTest(status=value), patch.dict(git, {args: value}):
+                    for invoke in (self.invoke_probe, self.invoke_forensic):
+                        receipt = invoke()
+                        self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "SOURCE_CUSTODY_UNVERIFIED"))
+            for fault in (patch.object(hostops, "_is_reparse", side_effect=lambda path: path == source),
+                          patch.object(self.acq, "__file__", source)):
+                with fault:
                     receipt = self.invoke_probe()
                     self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "SOURCE_CUSTODY_UNVERIFIED"))
-            with patch.object(hostops, "_is_reparse", side_effect=lambda path: path == source):
-                receipt = self.invoke_probe()
-                self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "SOURCE_CUSTODY_UNVERIFIED"))
+            self.launch_pending.assert_not_called()
+            self.target_read.assert_not_called()
             self.reconcile.assert_not_called()
             self.task.assert_not_called()
 
@@ -7872,7 +7883,17 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 "arbitrary_shell_enabled": False,
                 "remote_shell_enabled": False,
             })
-        self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+            self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+
+            self.reconcile.reset_mock()
+            self.reconcile.return_value["backup"] = "VALID_BUT_UNBOUND"
+            self.pending.add("AutostartPending")
+            receipt = self.invoke_forensic()
+            self.assertEqual((receipt["status"], receipt["code"]), (
+                "HOLD", "UNKNOWN_EFFECT+VALID_BUT_UNBOUND+DEMAND_READY+D5_ENABLED+JOURNAL_COMPLETE+AUTOSTART_PENDING",
+            ))
+            self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, forensic=True)
+            self.assertEqual(self.pending, {"AutostartPending"})
         self.task.assert_not_called()
         self.inventory.assert_not_called()
         self.record.assert_not_called()
@@ -8456,6 +8477,8 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
             ("config", "--get", "remote.origin.url"): "https://github.com/trung-via/ai-commerce.git",
             ("rev-parse", "HEAD", "refs/remotes/origin/main"): f"{self.sha}\n{self.sha}\n",
             ("status", "--porcelain=v1", "--untracked-files=all"): "",
+            ("status", "--porcelain=v1", "--untracked-files=no"): "",
+            ("status", "--porcelain=v1", "--untracked-files=all", "--", "src"): "",
             ("ls-files", "-v", "-z", "--", "src"): "H " + hostops._ACQUISITION_SOURCE.as_posix() + "\0",
         }
         return root, workflow, source, peer, git

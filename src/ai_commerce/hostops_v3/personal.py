@@ -597,7 +597,8 @@ def _protected_clean_workflow_sha(*, write=False, allow_blank_workflow_sha=False
     return sha
 
 
-def _persistent_clean_source(acquisition, sha, *, pin_runtime=False, runtime_commitment=None):
+def _persistent_clean_source(acquisition, sha, *, pin_runtime=False, runtime_commitment=None,
+                             allow_untracked_outside_src=False):
     """Verify public checkout custody via Git pin, clean tree, bytes and non-reparse paths.
 
     Unlike private Chrome profile/handoff state, the public repository checkout
@@ -627,10 +628,12 @@ def _persistent_clean_source(acquisition, sha, *, pin_runtime=False, runtime_com
                 or _git("config", "--get", "remote.origin.url").strip() not in TRUSTED_ORIGIN_URLS
                 or _git("rev-parse", "HEAD", "refs/remotes/origin/main").splitlines() != [sha, sha]):
             deny("LOCAL_MAIN_SYNC_REQUIRED")
-        # The supervisor loads source from this isolated src tree. Unrelated
-        # untracked operator data cannot affect its source custody.
-        status = (("--untracked-files=all", "--", "src") if pin_runtime else ("--untracked-files=all",))
-        status_lines = [line for line in _git("status", "--porcelain=v1", *status).splitlines()
+        # READ probes still require every tracked path in the checkout to be clean.
+        if allow_untracked_outside_src and _git("status", "--porcelain=v1", "--untracked-files=no").strip():
+            deny("LOCAL_MAIN_SYNC_REQUIRED")
+        # The Supervisor and READ probes allow unrelated untracked operator data outside src.
+        scope = ("--", "src") if pin_runtime or allow_untracked_outside_src else ()
+        status_lines = [line for line in _git("status", "--porcelain=v1", "--untracked-files=all", *scope).splitlines()
                         if line.strip()]
     except (OSError, ValueError, Denied):
         deny("LOCAL_MAIN_SYNC_REQUIRED")
@@ -957,7 +960,7 @@ def _observe_clean_runtime(sha: str, *, forensic: bool = False) -> str:
     if owner is None:
         return "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
     try:
-        _persistent_clean_source(acquisition, sha)
+        _persistent_clean_source(acquisition, sha, allow_untracked_outside_src=True)
     except Denied:
         return "SOURCE_CUSTODY_UNVERIFIED"
 
