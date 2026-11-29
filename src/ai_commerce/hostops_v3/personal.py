@@ -59,6 +59,9 @@ _SUPERVISOR_RECOVER_HEALTH_ONLY = "recover_wakehub_supervisor_health_only"
 _SUPERVISOR_ENROLL_CHAT = "enroll_wakehub_chat"
 _SUPERVISOR_PREPARE_CHAT = "prepare_wakehub_chat_enrollment"
 _SUPERVISOR_CHAT_WRITES = (_SUPERVISOR_PREPARE_CHAT, _SUPERVISOR_ENROLL_CHAT)
+_SUPERVISOR_ACTIVATE_PROJECT = "activate_wakehub_project"
+_PROJECT_DISPATCH_ENV = "HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH"
+_PROJECT_DISPATCH = "WakeHubProjectActivation.v1"
 _SUPERVISOR_CONFIG_PROBE = "wakehub_supervisor_config_probe"
 _SUPERVISOR_TASK_PROBE = "wakehub_supervisor_task_probe"
 _CLEAN_RUNTIME_PROBE = "clean_9444_runtime_probe"
@@ -253,10 +256,16 @@ def parse_event(event, mode):
                 deny("INVALID_PARAMETERS")
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
+        elif operation == _SUPERVISOR_ACTIVATE_PROJECT:
+            if params and not (params.keys() == {"allow_setup_chrome_start"}
+                               and params["allow_setup_chrome_start"] is True):
+                deny("INVALID_PARAMETERS")
+            if number > 2**53 - 1:
+                deny("ISSUE_OWNER_OR_STATE_DENIED")
         elif operation in (*_CLEAN_TASK_WRITES, _SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY):
             if params:
                 deny("INVALID_PARAMETERS")
-            if operation in (_SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY) and number > 2**53 - 1:
+            if operation not in _CLEAN_TASK_WRITES and number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
         elif operation == "git_sync_main":
             if set(params) != {"expected_local_sha", "target_sha"} or any(
@@ -3873,6 +3882,154 @@ def _enroll_protected_supervisor_chat(event):
     _check_wakehub_enrollment_public_receipt(public, operation=operation, number=number, sha=sha,
                                             comment_id=comment_id, runtime=runtime)
     return public
+
+
+def _project_activation_receipt(request, event):
+    comment_id = event["comment"].get("id")
+    return {"status": "HOLD", "code": "PROTECTED_HOSTOPS_ONLY", "operation": _SUPERVISOR_ACTIVATE_PROJECT,
+            "issue_number": request["issue_number"], "approval_comment_id": (
+                comment_id if type(comment_id) is int and 0 < comment_id <= 2**53 - 1 else None),
+            "approval_channel": "OWNER_GITHUB_COMMENT", "source_sha": None, "workflow_sha": None,
+            "run_id": None, "run_attempt": None, "remote_shell_enabled": False,
+            "arbitrary_shell_enabled": False, "wake_sent": False}
+
+
+def _bind_project_dispatch(receipt, output):
+    if os.environ.get(_PROJECT_DISPATCH_ENV) != _PROJECT_DISPATCH:
+        deny("PROTECTED_HOSTOPS_ONLY")
+    _require_protected_clean_runner("issue_comment")
+    sha = _protected_clean_workflow_sha()
+    workflow_sha = os.environ.get("HOSTOPS_NATIVE_WORKFLOW_SHA")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    temp = _exec_v1_runner_temp()
+    if (workflow_sha != sha or re.fullmatch(r"[1-9][0-9]{0,19}", run_id) is None or attempt != "1"
+            or Path(os.environ.get("RUNNER_TEMP", "")) != temp
+            or output != temp / f"personal-hostops-project-activation-{run_id}-{attempt}.json"
+            or receipt["approval_comment_id"] is None):
+        deny("PROTECTED_HOSTOPS_ONLY")
+    return dict(receipt, source_sha=sha, workflow_sha=workflow_sha, run_id=run_id, run_attempt=attempt)
+
+
+def _project_activation_outcome(event, receipt, output):
+    if _bind_project_dispatch(receipt, output) != receipt:
+        deny("PROTECTED_HOSTOPS_ONLY")
+    from ai_commerce.remote import chrome_acquisition as acquisition
+    from ai_commerce.wakehub_runtime import runner as runtime
+
+    failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
+    try:
+        request = parse_event(event, "write")
+        if request["operation"] != _SUPERVISOR_ACTIVATE_PROJECT or request["issue_number"] != receipt["issue_number"]:
+            deny(failure)
+        parameters = request["parameters"]
+        comment = event["comment"]
+        issue = event["issue"]
+        owner_id = event["repository"]["owner"].get("id")
+        if (comment.get("created_at") != comment.get("updated_at") or not runtime._github_id(owner_id)
+                or not runtime._github_id(issue.get("id"))
+                or any(user.get("id") != owner_id for user in (issue["user"], comment["user"], event["sender"]))):
+            deny(failure)
+        issued = int(runtime._timestamp(comment.get("created_at"))) * 1000
+        approval = {"issue_number": receipt["issue_number"], "issue_id": issue["id"], "owner_id": owner_id,
+                    "comment_id": receipt["approval_comment_id"], "issued_ms": issued,
+                    "expires_ms": issued + runtime._ENROLLMENT_LEASE_MS}
+
+        def verify_approval():
+            if not runtime._enrollment_intent_fresh(approval):
+                deny("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
+            runtime._verify_owner_write_issue(approval, _SUPERVISOR_ACTIVATE_PROJECT, parameters,
+                                              "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED")
+            if not runtime._enrollment_intent_fresh(approval):
+                deny("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
+
+        verify_approval()
+        failure = "SOURCE_CUSTODY_UNVERIFIED"
+        sha = receipt["source_sha"]
+        source = _supervisor_source(runtime, acquisition, sha)
+        root = ROOTS["workspace"]
+        failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
+        owner, desktop = runtime._supervisor_owner_session()
+
+        def verify_owner():
+            if (runtime._supervisor_owner_session() != (owner, desktop)
+                    or acquisition._native_operator(protocol_only=True) != owner):
+                deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+
+        verify_owner()
+        failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
+        ctx = HostOpsExecV1RuntimeContext(os.name, os.environ["RUNNER_NAME"], owner[1], False, owner[2], os.environ)
+        event_path = _exec_v1_event_path(os.environ["GITHUB_EVENT_PATH"], ctx)
+        if _exec_v1_read_event(event_path) != event:
+            deny(failure)
+
+        failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
+        executable, arguments = _supervisor_expected_registration(acquisition, root)
+        with runtime._supervisor_slot(runtime._SUPERVISOR_DEPLOY_MUTEX), \
+             runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+            raw_run = runtime._supervisor_deployment_value("Run")
+            run = _parse_supervisor_intent(raw_run, require_instance=True)
+            if run is None or (run["source_sha"], run["source_digest"], run["desktop"], run["session"], run["sid"]) != (
+                    sha, source, desktop, owner[1], owner[2]):
+                deny(failure)
+
+            def verify_supervisor():
+                pins = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
+                health = _read_supervisor_health(runtime, pins, executable, owner)
+                if (runtime._supervisor_deployment_value("Run") != raw_run
+                        or any(runtime._supervisor_deployment_value(key) is not None
+                               for key in ("StartPending", "UpgradePending"))
+                        or health is None or health["health"] not in runtime._OBSERVED_CHROME_HEALTH
+                        or _supervisor_upgrade_enrollment_pending(runtime, run, health["pid"])
+                        or _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]
+                        or runtime._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
+                        != (Path(run["config"]), run["config_digest"])):
+                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+
+            def authorize():
+                if _bind_project_dispatch(receipt, output) != receipt:
+                    deny("PROTECTED_HOSTOPS_ONLY")
+                if _supervisor_source(runtime, acquisition, sha) != source:
+                    deny("SOURCE_CUSTODY_UNVERIFIED")
+                verify_owner()
+                verify_supervisor()
+                if _exec_v1_read_event(event_path) != event:
+                    deny("WAKEHUB_PROJECT_APPROVAL_UNVERIFIED")
+                verify_approval()
+
+            verify_supervisor()
+            failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
+            allow_setup_start = parameters.get("allow_setup_chrome_start") is True
+            code = runtime._activate_project_config(
+                root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start)
+    except Exception as exc:
+        holds = runtime._PROJECT_ACTIVATION_HOLDS | {
+            "PROTECTED_HOSTOPS_ONLY", "SOURCE_CUSTODY_UNVERIFIED", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
+            "SUPERVISOR_ACTIVE_UNVERIFIED", "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED",
+            "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
+        }
+        code = str(exc) if isinstance(exc, (Denied, runtime.RuntimeHold)) else failure
+        if code not in runtime._PROJECT_SETUP_UNCERTAIN:
+            return dict(receipt, code=code if code in holds else failure)
+    if code in (runtime._PROJECT_ACTIVATED, runtime._PROJECT_ALREADY_ACTIVATED):
+        return dict(receipt, status="OBSERVED", code=code)
+    if code in runtime._PROJECT_SETUP_UNCERTAIN:
+        return dict(receipt, status="UNKNOWN_EFFECT", code=code)
+    return dict(receipt, status="UNKNOWN_EFFECT", code=runtime._PROJECT_ACTIVATION_UNKNOWN)
+
+
+def _write_project_activation(event, receipt, output):
+    # Exclusively reserve the bound receipt before any Windows or browser effects.
+    try:
+        receipt = _bind_project_dispatch(receipt, output)
+        if not _exec_v1_no_reparse(output.parent):
+            return 2
+        with output.open("x", encoding="utf-8") as stream:
+            result = _project_activation_outcome(event, receipt, output)
+            stream.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
+        return 0 if result["status"] == "OBSERVED" else 2
+    except (Denied, OSError):
+        return 2
 
 
 def _recover_protected_supervisor_health_only(event):
@@ -8525,7 +8682,7 @@ def perform(request):
         if type(params) is not dict or params:
             deny("INVALID_PARAMETERS")
         return _clean_autostart_receipt("PROTECTED_HOSTOPS_ONLY", operation=op)
-    if op in _SUPERVISOR_CHAT_WRITES:
+    if op in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
         deny("PROTECTED_HOSTOPS_ONLY")
     if op in (_SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY, _SUPERVISOR_CONFIG_PROBE, _SUPERVISOR_TASK_PROBE):
         if type(params) is not dict or params:
@@ -8675,6 +8832,15 @@ def main():
             result = _recover_protected_supervisor_health_only(event)
         elif request["operation"] in _SUPERVISOR_CHAT_WRITES:
             result = _enroll_protected_supervisor_chat(event)
+        elif request["operation"] == _SUPERVISOR_ACTIVATE_PROJECT:
+            result = _project_activation_receipt(request, event)
+            output = Path(args.output)
+            if os.environ.get(_PROJECT_DISPATCH_ENV) == _PROJECT_DISPATCH:
+                return _write_project_activation(event, result, output)
+            # The older job can report a closed HOLD through its fixed receipt only.
+            if (output != _exec_v1_runner_temp() / "personal-hostops-result.json"
+                    or not _exec_v1_no_reparse(output)):
+                return 2
         elif request["operation"] == _SUPERVISOR_CONFIG_PROBE:
             result = _probe_protected_supervisor_config(event)
         elif request["operation"] == _SUPERVISOR_TASK_PROBE:

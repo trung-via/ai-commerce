@@ -45,11 +45,18 @@ def main(argv: list[str] | None = None) -> int:
                     "their own authenticated evidence. To opt in to Project decisions, add decision_project "
                     "to the existing private runtime config with schema WakeHubDecisionProject.v1 and the "
                     "owner-verified project_id and account_id from Chrome 9444. For a slugged chat route, "
-                    "set chat_route_alias to the exact route segment verified for that Project and account. "
+                    "set the optional chat_route_alias only from independent evidence for that exact Project "
+                    "and account. A bare Project home needs no alias. If an unknown Send reaches an unverified "
+                    "slugged route, pin the independently verified alias and reconcile the original document "
+                    "by observation. "
                     "Preserve the registration, "
                     "journal and ui_delivery for historical reconciliation. For AGY, use project-agy-procedure "
                     "to install a private wakehub-project-executor SKILL.md and put its SHA-256 in "
-                    "decision_project.agy_skill_sha256. Project delivery starts on the verified empty "
+                    "decision_project.agy_skill_sha256. Protected activate_wakehub_project reuses owner-pinned "
+                    "setup and the existing 9444 demand task. A setup start requires the separate "
+                    "allow_setup_chrome_start grant and an existing pinned Project registration. For first "
+                    "selection with Chrome absent, use the attended ensure-clean-9444 --opt-in operation, "
+                    "then select the Project in the owner session. Project delivery starts on the verified empty "
                     "Project New Chat surface and binds a conversation only after observing the exact USER turn. "
                     "Only a persisted current decision demand enters this route. Existing source routes retain "
                     "their configured delivery authority.")
@@ -108,7 +115,11 @@ def main(argv: list[str] | None = None) -> int:
                                   "under the owner's LOCALAPPDATA/AI-Commerce.")
     args = parser.parse_args(argv)
     if args.command == "project-agy-procedure":
-        print(_PROJECT_AGY_PROCEDURE, end="")
+        output = getattr(sys.stdout, "buffer", None)
+        if output is None:
+            print(_PROJECT_AGY_PROCEDURE, end="")
+        else:
+            output.write(_PROJECT_AGY_PROCEDURE.encode("utf-8"))
         return 0
     root = args.repository_root or _CODE_ROOT
     config = args.config

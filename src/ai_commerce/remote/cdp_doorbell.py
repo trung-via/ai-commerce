@@ -1322,6 +1322,7 @@ class LocalChromeDoorbellAdapter:
                     revalidate()
                     pages = [(page, page.url) for page in context.pages]
                     matches = []
+                    unverified_alias = False
                     server_pages = [(page, url, chat_id) for page, url in pages
                                     if (chat_id := selection.chat_id(url)) is not None]
                     if len(server_pages) > 64:
@@ -1341,31 +1342,46 @@ class LocalChromeDoorbellAdapter:
                         if (type(ref) is str and _UI_TURN_REF.fullmatch(ref) and ref not in prior_refs and
                                 witness(page, url) == (identity, clock)):
                             matches.append((url, ref))
+                    if selection.chat_route_alias is None and known_url is None:
+                        for page, url in pages:
+                            if (type(url) is not str or not _CHAT.fullmatch(url)
+                                    or not url.startswith(f"https://chatgpt.com/g/{selection.project_id}-")):
+                                continue
+                            identity, clock = witness(page, url)
+                            if identity != document:
+                                continue
+                            # This route is only a reconciliation lead. An exact turn on the
+                            # original document cannot itself establish the Project alias.
+                            ref = page.evaluate(_EXISTING_USER_TURN, {**args, "url": url, "documentClock": clock})
+                            unverified_alias |= (type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
+                                                 and ref not in prior_refs and witness(page, url) == (identity, clock))
                     revalidate()
                     if pages != [(page, page.url) for page in context.pages] or browser.contexts != [context]:
-                        return None
+                        return None, False
                     if len(matches) > 1:
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
-                    return matches[0] if matches else None
+                    return (matches[0] if matches else None), unverified_alias
 
                 def observe_turn(code, *, wait):
                     deadline = time.monotonic() + (5 if wait else 0)
                     observed = None
                     while True:
-                        result = correlate()
+                        result, unverified_alias = correlate()
                         if result is not None:
                             if observed is not None and observed != result:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                             observed = result
                             if wait:
                                 time.sleep(0.1)
-                            confirmed = correlate()
+                            confirmed, _ = correlate()
                             if confirmed == result:
                                 return LocalUISendResult(code, staged=possible_send, chat_url=result[0], turn_ref=result[1])
                             if confirmed is not None:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                         if time.monotonic() >= deadline:
-                            return LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=possible_send)
+                            failure = ("PROJECT_ALIAS_RECONCILE_REQUIRED" if unverified_alias
+                                       else "PROJECT_USER_TURN_UNVERIFIED")
+                            return LocalUISendResult(failure, staged=possible_send)
                         time.sleep(0.1)
 
                 if observe:

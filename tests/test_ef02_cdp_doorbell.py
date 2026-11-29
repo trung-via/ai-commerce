@@ -164,7 +164,7 @@ def test_registered_doorbell_rejects_foreign_port_and_legacy_issue_selector(monk
 @pytest.mark.parametrize(("fault", "expected"), [
     (None, doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
     ("slugged", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-    ("unconfigured-alias", "PROJECT_USER_TURN_UNVERIFIED"),
+    ("unconfigured-alias", "PROJECT_ALIAS_RECONCILE_REQUIRED"),
     ("near-alias", "PROJECT_USER_TURN_UNVERIFIED"),
     ("near-project", "PROJECT_USER_TURN_UNVERIFIED"),
     ("wrong-post-project", "PROJECT_USER_TURN_UNVERIFIED"),
@@ -264,7 +264,7 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
             duplicate.target_id = "d" * 32
             context.pages.append(duplicate)
 
-    clock = iter((0, 1, 6, 7))
+    clock = iter((0, 1, 6, 7, 8))
     monkeypatch.setattr(doorbell.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(doorbell.time, "sleep", transition)
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
@@ -285,7 +285,13 @@ def test_project_doorbell_binds_first_send_and_observes_stable_project_turn(monk
         assert calls == ["stage", "fence", "send", "observe-ephemeral", "observe-server", "observe-server"]
     else:
         assert result.chat_url is None and result.turn_ref is None
-        if fault in slugged_routes and fault != "duplicate-alias":
+        if fault == "unconfigured-alias":
+            assert calls == ["stage", "fence", "send", "observe-ephemeral", "observe-server"]
+            observed = adapter.project_decision_ui(
+                binding=binding, selection=selection, message=message, revalidate=lambda: None,
+                document=document, observe=True)
+            assert observed.code == "PROJECT_ALIAS_RECONCILE_REQUIRED" and not observed.staged
+        elif fault in slugged_routes and fault != "duplicate-alias":
             assert calls == ["stage", "fence", "send", "observe-ephemeral"]
     assert result.staged == ("send" in calls)
     assert calls.count("send") <= 1
