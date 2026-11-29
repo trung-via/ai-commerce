@@ -70,6 +70,7 @@ jobs:
           GITHUB_WORKFLOW_SHA: ${{ github.event_name == 'issues' && github.event.action == 'opened' && startsWith(github.event.issue.title, '[HOSTOPS READ] A10-O2b ') && github.sha || '' }}
           HOSTOPS_NATIVE_WORKFLOW_SHA: ${{ github.workflow_sha }}
           HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH: ''
+          HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH: ''
         run: |
           $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE "src"
           $receipt = Join-Path $env:RUNNER_TEMP 'personal-hostops-result.json'
@@ -79,11 +80,11 @@ jobs:
             $operation = @'
           import json
           import os
-          from ai_commerce.hostops_v3.personal import _SUPERVISOR_CHAT_WRITES, parse_event
+          from ai_commerce.hostops_v3.personal import _SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, parse_event
           try:
               with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
                   request = parse_event(json.load(stream), "write")
-              if request["operation"] in _SUPERVISOR_CHAT_WRITES:
+              if request["operation"] in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
                   print(request["operation"])
           except Exception:
               pass
@@ -92,6 +93,10 @@ jobs:
               $env:HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH = 'WakeHubChatEnrollment.v1'
               $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
               $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-enrollment-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
+            } elseif ($LASTEXITCODE -eq 0 -and $operation -ceq 'activate_wakehub_project' -and $env:GITHUB_RUN_ATTEMPT -ceq '1') {
+              $env:HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH = 'WakeHubProjectActivation.v1'
+              $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
+              $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-project-activation-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
             }
           }
           python -m ai_commerce.hostops_v3.personal --mode "$env:HOSTOPS_PERSONAL_MODE" --output "$receipt"
@@ -189,6 +194,90 @@ jobs:
               });
               return;
             }
+            if (enrollmentOperation === 'activate_wakehub_project') {
+              const owner = context.repo.owner;
+              const reject = () => core.setFailed('INVALID_PUBLIC_WAKEHUB_PROJECT_ACTIVATION_RECEIPT');
+              const run = process.env.GITHUB_RUN_ID, attempt = process.env.GITHUB_RUN_ATTEMPT;
+              const params = enrollmentRequest.parameters;
+              const rebind = exactEnrollmentKeys(params, ['allow_demand_task_rebind']) &&
+                params.allow_demand_task_rebind === true;
+              const setup = exactEnrollmentKeys(params, ['allow_setup_chrome_start']) &&
+                params.allow_setup_chrome_start === true;
+              if (context.eventName !== 'issue_comment' || action !== 'created' ||
+                  context.ref !== 'refs/heads/main' || context.actor !== owner ||
+                  process.env.GITHUB_TRIGGERING_ACTOR !== owner || sender?.login !== owner ||
+                  repository?.full_name !== 'trung-via/ai-commerce' || repository.private !== false ||
+                  repository.owner?.login !== owner || issue.user?.login !== owner ||
+                  issue.state !== 'open' || Object.prototype.hasOwnProperty.call(issue, 'pull_request') ||
+                  typeof issue.title !== 'string' || !issue.title.startsWith('[HOSTOPS WRITE] ') ||
+                  !enrollmentId(issue.number) || issue.number !== context.issue.number ||
+                  comment?.user?.login !== owner || !enrollmentId(comment.id) ||
+                  !enrollmentId(repository.owner?.id) ||
+                  [issue.user, comment.user, sender].some(user => user?.id !== repository.owner.id) ||
+                  typeof comment.created_at !== 'string' || comment.created_at !== comment.updated_at ||
+                  comment.body !== 'APPROVE WRITE #' + issue.number ||
+                  !enrollmentHex(context.sha, 40) || process.env.HOSTOPS_NATIVE_WORKFLOW_SHA !== context.sha ||
+                  !/^[1-9][0-9]{0,19}$/.test(run) || attempt !== '1' ||
+                  Buffer.byteLength(issue.body, 'utf8') > 12000 ||
+                  !exactEnrollmentKeys(enrollmentRequest, ['schema','operation','parameters']) ||
+                  enrollmentRequest.schema !== 'ai-commerce.personal-hostops.v1' ||
+                  !(rebind || setup || exactEnrollmentKeys(params, []))) {
+                reject();
+                return;
+              }
+              const keys = [
+                'status','code','operation','issue_number','approval_comment_id','approval_channel',
+                'source_sha','workflow_sha','run_id','run_attempt',
+                'remote_shell_enabled','arbitrary_shell_enabled','wake_sent',
+              ];
+              const holds = [
+                'PROJECT_ACCOUNT_UNPROVEN','PROJECT_SELECTION_UNPROVEN','PROJECT_ALIAS_UNPROVEN',
+                'PROJECT_FRESH_SURFACE_UNVERIFIED','PROJECT_AGY_PREREQUISITE_UNVERIFIED',
+                'PROJECT_CONFIG_CONFLICT','PROJECT_JOURNAL_CONFLICT','PROJECT_CHROME_UNVERIFIED',
+                'PROJECT_CONFIG_CUSTODY_UNVERIFIED','PROJECT_AGY_OWNER_SELECTION_REQUIRED',
+                'PROJECT_AGY_SKILL_SETUP_REQUIRED','PROJECT_SETUP_CHROME_GRANT_REQUIRED',
+                'PROJECT_SETUP_OWNER_SESSION_UNPROVEN','PROJECT_DEMAND_POLICY_UNPROVEN',
+                'PROJECT_DEMAND_TASK_UNPROVEN','PROJECT_DEMAND_TASK_REBIND_REQUIRED',
+                'PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED','PROJECT_OWNER_SELECTION_REQUIRED',
+                'PROTECTED_HOSTOPS_ONLY','SOURCE_CUSTODY_UNVERIFIED','WINDOWS_OWNER_CONTEXT_UNVERIFIED',
+                'SUPERVISOR_ACTIVE_UNVERIFIED','WAKEHUB_PROJECT_APPROVAL_UNVERIFIED','WAKEHUB_PROJECT_APPROVAL_EXPIRED',
+              ];
+              const uncertain = [
+                'CHROME_LAUNCH_RECONCILE_REQUIRED','CHROME_OWNED_LAUNCH_UNRESOLVED',
+                'CHROME_ACQUISITION_NOT_READY','PROJECT_DEMAND_REBIND_UNKNOWN','PROJECT_CONFIG_READBACK_UNVERIFIED',
+              ];
+              let raw, row;
+              try {
+                const receipt = path.join(process.env.RUNNER_TEMP, 'personal-hostops-project-activation-' + run + '-' + attempt + '.json');
+                if (fs.statSync(receipt).size > 4096) throw new Error('OVERSIZE');
+                raw = fs.readFileSync(receipt, 'utf8');
+                row = JSON.parse(raw);
+              } catch (_) {
+                reject();
+                return;
+              }
+              const observed = (rebind
+                ? ['PROJECT_DEMAND_TASK_REBOUND','PROJECT_DEMAND_TASK_ALREADY_READY']
+                : ['PROJECT_CONFIG_INSTALLED','PROJECT_CONFIG_ALREADY_INSTALLED']).includes(row?.code);
+              const status = observed ? 'OBSERVED' : holds.includes(row?.code) ? 'HOLD'
+                : uncertain.includes(row?.code) ? 'UNKNOWN_EFFECT' : null;
+              if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
+                  row.operation !== enrollmentOperation || row.issue_number !== issue.number ||
+                  row.approval_comment_id !== comment.id || row.source_sha !== context.sha ||
+                  row.workflow_sha !== context.sha || row.run_id !== run || row.run_attempt !== attempt ||
+                  row.approval_channel !== 'OWNER_GITHUB_COMMENT' ||
+                  row.remote_shell_enabled !== false || row.arbitrary_shell_enabled !== false || row.wake_sent !== false ||
+                  status === null || row.status !== status) {
+                reject();
+                return;
+              }
+              const sanitized = Object.fromEntries(keys.map(key => [key, row[key]]));
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: issue.number,
+                body: 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n' + JSON.stringify(sanitized),
+              });
+              return;
+            }
             const file = path.join(process.env.RUNNER_TEMP, 'personal-hostops-result.json');
             let record = {status:'BLOCKED',code:'NO_NATIVE_RECEIPT'};
             let rawNativeText = null;
@@ -202,6 +291,10 @@ jobs:
                 record = {status:'BLOCKED',code:'INVALID_NATIVE_RECEIPT'};
                 rawNativeText = null;
               }
+            }
+            if (record.operation === 'activate_wakehub_project') {
+              core.setFailed('INVALID_PUBLIC_WAKEHUB_PROJECT_ACTIVATION_RECEIPT');
+              return;
             }
             if (enrollmentOps.includes(record.operation)) {
               core.setFailed('INVALID_PUBLIC_WAKEHUB_ENROLLMENT_RECEIPT');
