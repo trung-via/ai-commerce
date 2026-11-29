@@ -9226,6 +9226,166 @@ def test_protected_legacy_health_only_liveness_counterexamples_and_recovery(obse
 
 
 @pytest.fixture
+def synthetic_project_activation(composition, monkeypatch):
+    """Synthetic Chrome/owner evidence with real private paths, config resolver and SQLite."""
+    _, _, registration, _, path, root = composition
+    local = path.parent
+    principal = r._private_identity(local)
+    owner = (local, 7, principal)
+    desktop = "d" * 64
+    base = local / "AI-Commerce"
+    config = base / "WakeHub/runtime-config.json"
+    config.parent.mkdir(mode=0o700, parents=True)
+    chrome_path = base / "chrome.json"
+    chrome = dict.fromkeys(r.chrome_acquisition._CHROME_CONFIG_FIELDS, False)
+    chrome_path.write_text(json.dumps(chrome), encoding="utf-8")
+    env = ChromeEnvironment(local / "chrome.exe", local / "profile", "Default", "http://127.0.0.1:9444",
+                            9444, False, chrome_path)
+    acq = r.chrome_acquisition
+    monkeypatch.setattr(acq, "_supervisor_9444_config", lambda *args: (env, chrome))
+    monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, chrome))
+    monkeypatch.setattr(acq, "_read_pinned_legacy_json", lambda *args, **kwargs: chrome)
+    monkeypatch.setattr(acq, "_environment_from_value", lambda *args, **kwargs: env)
+    monkeypatch.setattr(acq, "_verify_google_chrome", lambda actual: None)
+    monkeypatch.setattr(r, "_user_runtime_config", lambda local: None)
+    inventory = ((("127.0.0.1", 9444, 41),), ((41, "2026-11-18T00:00:00Z"),))
+    monkeypatch.setattr(r.NativeChrome9444, "lifecycle_snapshot",
+                        lambda self, **options: ("OWNED", (*owner, env, inventory, desktop), False))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("USERPROFILE", str(local))
+    monkeypatch.delenv(r._RUNTIME_CONFIG_ENV, raising=False)
+
+    expected = r.ProjectSelection("g-p-fixture", "signed-in-fixture", "g-p-fixture-ai-commerce")
+    url = f"https://chatgpt.com/g/{expected.chat_route_alias}/project"
+    row = dict(url=url, visible=True, clock=1800, project=url, account=expected.account_id,
+               canonical=expected.project_url)
+    page = SimpleNamespace(url=url, evaluate=lambda script: row.copy())
+    context = SimpleNamespace(pages=[page])
+
+    @contextmanager
+    def browser(self, endpoint):
+        assert endpoint == env.endpoint
+        yield SimpleNamespace(contexts=[context])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("activation attempted a legacy source, navigation, provider launch or Send")
+
+    monkeypatch.setattr(_PlaywrightInventory, "_browser", browser)
+    monkeypatch.setattr(r, "_compose_target", forbidden)
+    monkeypatch.setattr(r, "_launch_agy", forbidden)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "send_wake", forbidden)
+    monkeypatch.setattr(acq, "_clean_task", forbidden)
+    workspace = local / "agy-workspace"
+    skill = workspace / ".agents/skills/wakehub-project-executor/SKILL.md"
+    skill.parent.mkdir(mode=0o700, parents=True)
+    skill.write_bytes(r._PROJECT_AGY_PROCEDURE.encode("utf-8"))
+    (workspace / "AGENTS.md").touch()
+    executable = workspace / "agy.exe"
+    executable.write_bytes(b"synthetic AGY pin")
+    (workspace / ".agents/mcp_config.json").write_text(json.dumps({"mcpServers": {"wake-browser": {
+        "command": "npx", "args": ["-y", "chrome-devtools-mcp@1.2.3", "--browserUrl", env.endpoint],
+    }}}), encoding="utf-8")
+    monkeypatch.setenv("AI_COMMERCE_WAKEHUB_PROJECT_ACCOUNT", expected.account_id)
+    monkeypatch.setenv("AI_COMMERCE_WAKEHUB_PROJECT_AGY", json.dumps({
+        "executable": str(executable), "workspace": str(workspace),
+        "executable_sha256": r.bytes_digest(executable.read_bytes()),
+    }))
+
+    def resolve():
+        return r._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
+
+    def activate(authorize=lambda: None):
+        return r._activate_project_config(root, owner, desktop, registration.source_sha, authorize)
+
+    return SimpleNamespace(activate=activate, resolve=resolve, root=root, config=config, chrome=chrome_path,
+                           journal=config.with_name("journal.sqlite3"), expected=expected, row=row, context=context,
+                           skill=skill, registration=registration)
+
+
+def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synthetic_project_activation, capsysbinary):
+    fixture = synthetic_project_activation
+    assert main(["project-agy-procedure"]) == 0
+    assert capsysbinary.readouterr().out == fixture.skill.read_bytes()
+    legacy_bytes = fixture.chrome.read_bytes()
+    assert fixture.resolve()[0] == fixture.chrome
+    approval_checks = []
+    assert fixture.activate(lambda: approval_checks.append(True)) == "PROJECT_CONFIG_INSTALLED"
+    assert approval_checks == [True]
+    assert fixture.resolve()[0] == fixture.config
+    runtime = r._read_runtime_config(fixture.config, fixture.root)
+    assert runtime.project == fixture.expected and runtime.registration.project_only
+    assert runtime.registration.binding.chat_url == fixture.expected.project_url
+    assert not runtime.direct and runtime.targets == []
+    assert set(runtime.raw["ui_delivery"]) == {"schema", "transport", "agy"}
+    assert "marker" not in runtime.raw and "chat_preload" not in runtime.raw
+    assert runtime.journal.path == fixture.journal and not fixture.journal.exists()
+    with pytest.raises(r.RuntimeHold, match="^REGISTERED_TARGET_INDEX_INVALID$"):
+        r.compose_read_only(fixture.config, fixture.root)
+    assert fixture.activate() == "PROJECT_CONFIG_ALREADY_INSTALLED"
+    assert not fixture.journal.exists()
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED" and fixture.journal.exists()
+    assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+    config_bytes, journal_bytes = fixture.config.read_bytes(), fixture.journal.read_bytes()
+    assert fixture.activate() == "PROJECT_CONFIG_ALREADY_INSTALLED"
+    other_route = "https://chatgpt.com/g/g-p-second-ai-commerce/project"
+    fixture.context.pages[0].url = other_route
+    fixture.row.update(url=other_route, project=other_route, canonical="https://chatgpt.com/g/g-p-second/project")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
+        fixture.activate()
+    assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
+    assert fixture.chrome.read_bytes() == legacy_bytes
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("other-account", "PROJECT_ACCOUNT_UNPROVEN"), ("ambiguous-account", "PROJECT_ACCOUNT_UNPROVEN"),
+    ("ambiguous-pages", "PROJECT_SELECTION_UNPROVEN"), ("wrong-project", "PROJECT_SELECTION_UNPROVEN"),
+    ("invalid-alias", "PROJECT_ALIAS_UNPROVEN"), ("missing-agy", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
+    ("different-agy-bytes", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
+    ("journal", "PROJECT_JOURNAL_CONFLICT"), ("legacy-config", "PROJECT_CONFIG_CONFLICT"),
+    ("selection-drift", "PROJECT_SELECTION_UNPROVEN"),
+])
+def test_synthetic_activation_holds_and_preserves_existing_state(synthetic_project_activation, fault, code):
+    fixture = synthetic_project_activation
+    authorize = lambda: None
+    if fault == "other-account":
+        fixture.row["account"] = "another-account"
+    elif fault == "ambiguous-account":
+        fixture.row["account"] = None
+    elif fault == "ambiguous-pages":
+        fixture.context.pages.append(fixture.context.pages[0])
+    elif fault == "wrong-project":
+        fixture.row["project"] = None
+    elif fault == "invalid-alias":
+        fixture.row["canonical"] = "https://chatgpt.com/g/g-p-other/project"
+    elif fault == "missing-agy":
+        fixture.skill.unlink()
+    elif fault == "different-agy-bytes":
+        fixture.skill.write_bytes(fixture.skill.read_bytes() + b"\n")
+    elif fault == "journal":
+        fixture.journal.write_bytes(b"prior journal custody")
+    elif fault == "legacy-config":
+        old = replace(fixture.registration, evidence_type="GITHUB_AUTHENTICATED")
+        fixture.config.write_text(json.dumps({"schema": "WakeHubRuntimeR1.v1", "registration": asdict(old),
+            "marker": old.marker, "journal": str(fixture.journal), "chrome_config": str(fixture.chrome)}),
+            encoding="utf-8")
+        assert fixture.resolve()[0] == fixture.config
+    else:
+        def authorize():
+            fixture.row["clock"] += 1
+
+    def snapshot():
+        return {path: path.read_bytes() for path in fixture.config.parent.iterdir()}
+
+    before = snapshot()
+    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+        fixture.activate(authorize)
+    assert snapshot() == before
+
+
+@pytest.fixture
 def project_wake(ingress, monkeypatch):
     """Use authenticated source fixtures and real SQLite with synthetic UI evidence."""
     journal, registration, owner, demand, operation, _ = decision_fixture(

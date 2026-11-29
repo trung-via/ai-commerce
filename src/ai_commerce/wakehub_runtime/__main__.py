@@ -108,7 +108,11 @@ def main(argv: list[str] | None = None) -> int:
                                   "under the owner's LOCALAPPDATA/AI-Commerce.")
     args = parser.parse_args(argv)
     if args.command == "project-agy-procedure":
-        print(_PROJECT_AGY_PROCEDURE, end="")
+        output = getattr(sys.stdout, "buffer", None)
+        if output is None:
+            print(_PROJECT_AGY_PROCEDURE, end="")
+        else:
+            output.write(_PROJECT_AGY_PROCEDURE.encode("utf-8"))
         return 0
     root = args.repository_root or _CODE_ROOT
     config = args.config
