@@ -5506,9 +5506,7 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
     return outcome(code)
 
 
-def _read_runtime_config(config_path: Path, repository_root: Path, *,
-                         registration_only: bool = False) -> _RuntimeConfig:
-    config = _read_owned_json(config_path, repository_root)
+def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[Registration, str, list]:
     required = {"schema", "registration", "journal"}
     # Reject inline credentials and self-declared native authority.
     _require(required <= config.keys() and {"token", "hmac_key", "native_authority"}.isdisjoint(config)
@@ -5577,6 +5575,13 @@ def _read_runtime_config(config_path: Path, repository_root: Path, *,
              "REGISTRATION_MARKER_DRIFT")
     if standing and not direct:
         _require(consent["route_marker"] == registration.marker, "LOCAL_UI_ENROLLMENT_DRIFT")
+    return registration, policy, targets
+
+
+def _read_runtime_config(config_path: Path, repository_root: Path, *,
+                         registration_only: bool = False) -> _RuntimeConfig:
+    config = _read_owned_json(config_path, repository_root)
+    registration, policy, targets = _runtime_config_contents(config, registration_only=registration_only)
     journal_path = _config_path(config["journal"], repository_root)
     _require(journal_path != config_path, "LOCAL_CONFIG_INVALID")
     return _RuntimeConfig(config_path, config, _private_identity(config_path), registration,
@@ -7805,10 +7810,11 @@ def _protected_operational_tick(tick: Callable[[], Result], observe: Callable[[]
                 raise
             return Result("HOLD", "SUPERVISOR_ACTIVE", "SOURCE_ONLY")
         try:
-            pending = _supervisor_deployment_value("UpgradePending")
+            pending = (_supervisor_deployment_value("UpgradePending") is not None
+                       or _supervisor_deployment_value("StartPending") is not None)
         except (OSError, ValueError):
             return Result("HOLD", "SUPERVISOR_ACTIVE", "SOURCE_ONLY")
-        return tick() if pending is None else observe()
+        return observe() if pending else tick()
 
 
 def supervise(tick: Callable[[], Result], *, stop: SupervisorStop, max_ticks: int | None = None,
@@ -7964,9 +7970,42 @@ def _user_runtime_config(local: Path) -> str | None:
     return value
 
 
+def _deployment_config(path: Path, root: Path, owner: tuple[Path, int, str]) -> tuple[str, bool]:
+    """Pin usable local Supervisor configuration without opening a browser or journal."""
+    local, _, sid = owner
+    legacy_path = _is_legacy_9444_path(path, local)
+    raw = None
+    if legacy_path and path.lstat().st_size <= 8192:
+        raw = chrome_acquisition._read_pinned_legacy_json(path, local, root, sid)
+    if type(raw) is not dict or raw.keys() != chrome_acquisition._CHROME_CONFIG_FIELDS:
+        raw = _read_owned_json(path, root)
+    legacy = raw.keys() == chrome_acquisition._CHROME_CONFIG_FIELDS
+    wrapper = raw.get("schema") == _CHROME_HEALTH_SCHEMA
+    if legacy:
+        _require(legacy_path and type(raw["version"]) is int and raw["version"] == 1
+                 and raw["cdp_endpoint"] == "http://127.0.0.1:9444"
+                 and type(raw["allow_launch"]) is bool, "LOCAL_CONFIG_INVALID")
+    elif wrapper:
+        _require(raw.keys() == {"schema", "chrome_config"}, "LOCAL_CONFIG_INVALID")
+        _config_path(raw["chrome_config"], root)
+    else:
+        _runtime_config_contents(raw, registration_only=True)
+        _require(type(raw["journal"]) is str, "LOCAL_CONFIG_INVALID")
+        journal = Path(raw["journal"])
+        _require(journal.is_absolute() and journal != path and not journal.drive.startswith("\\\\")
+                 and ".." not in journal.parts and ":" not in journal.name
+                 and not any(parent == journal or parent in journal.parents for parent in (root, _CODE_ROOT)),
+                 "LOCAL_CONFIG_INVALID")
+        return digest([str(path), raw]), True
+    canonical = local / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0]
+    _require(chrome_acquisition._no_links(canonical), "LOCAL_CONFIG_INVALID")
+    return digest([str(path), raw, canonical.exists()]), False
+
+
 def _resolve_runtime_config(repository_root: Path, *, owner: tuple[Path, int, str] | None = None,
                             observe_only: bool = False, registration_only: bool = False,
-                            protected: bool = False, _probe: _ConfigProbe | None = None) -> tuple[Path, str | None]:
+                            protected: bool = False, deployment_only: bool = False,
+                            _probe: _ConfigProbe | None = None) -> tuple[Path, str | None]:
     """Resolve process, owner User environment, then the fixed enrollment paths."""
     def select(selection: _ConfigSelection) -> None:
         if _probe is not None:
@@ -7991,6 +8030,8 @@ def _resolve_runtime_config(repository_root: Path, *, owner: tuple[Path, int, st
         # through the selected command's validators. Discovery proves custody.
         if owner is None:
             return None
+        if deployment_only:
+            return _deployment_config(path, repository_root, owner)[0]
         if observe_only:
             chrome, pin = _observe_only_config(path, repository_root, owner, lambda: False, protected=protected)
             if protected and isinstance(chrome, NativeChrome9444) and chrome.environment.config_path == path:
@@ -8049,12 +8090,18 @@ def _resolve_runtime_config(repository_root: Path, *, owner: tuple[Path, int, st
             found.append((path, validate(path)))
         if protected and observe_only and (
                 not found or (len(found) == 1 and selected == _ConfigSelection.FIXED_HEALTH_WRAPPER)):
-            enrolled = _operational_enrollment_config(repository_root, owner)
+            options = {"deployment_only": True} if deployment_only else {}
+            enrolled = _operational_enrollment_config(repository_root, owner, **options)
             if enrolled is not None:
                 select(_ConfigSelection.FIXED_RUNTIME)
                 return enrolled
         if not found and observe_only and protected:
             select(_ConfigSelection.LEGACY_9444)
+            if deployment_only:
+                paths = chrome_acquisition._config_9444_registry(local, repository_root).present
+                _require(paths, "LOCAL_CONFIG_REQUIRED")
+                _require(len(paths) == 1, "LOCAL_CONFIG_AMBIGUOUS")
+                return paths[0], validate(paths[0])
             env, pin = _legacy_health_config(repository_root, owner)
             with _config_check(_ConfigCheck.CHROME_SIGNATURE), chrome_acquisition._prefer_installed_powershell():
                 chrome_acquisition._verify_google_chrome(env)
@@ -8206,7 +8253,8 @@ def _observe_only_config(config_path: Path, repository_root: Path, owner: tuple[
     return (chrome.sender if protected else chrome), digest(pins)
 
 
-def _operational_enrollment_config(root: Path, owner: tuple[Path, int, str]) -> tuple[Path, str] | None:
+def _operational_enrollment_config(root: Path, owner: tuple[Path, int, str], *,
+                                   deployment_only: bool = False) -> tuple[Path, str] | None:
     """Discover an operational config stored with the original private journal."""
     config = owner[0] / "AI-Commerce" / _ENROLLMENT_CONFIG_LOCATION
     _require(chrome_acquisition._no_links(config), "LOCAL_CONFIG_INVALID")
@@ -8216,6 +8264,10 @@ def _operational_enrollment_config(root: Path, owner: tuple[Path, int, str]) -> 
     consent = raw.get("ui_delivery")
     if type(consent) is not dict or not any(kind in consent for kind in ("chat_target", *_STANDING_SOURCES)):
         return None
+    if deployment_only:
+        pin, _ = _deployment_config(config, root, owner)
+        _require(Path(raw["journal"]) == config.with_name("enrollment.sqlite3"), "LOCAL_CONFIG_INVALID")
+        return config, pin
     chrome, pin = _observe_only_config(config, root, owner, lambda: False, protected=True)
     if isinstance(chrome, _SupervisorChrome):
         _require(chrome.runtime.journal.path == config.with_name("enrollment.sqlite3"), "LOCAL_CONFIG_INVALID")
@@ -8322,7 +8374,7 @@ def _deployment_health(deployment: dict, *, health_only: bool = False):
         with suppress(OSError, ValueError, RecursionError):
             if read("Health") != last_health:
                 return
-            raw_run = read("Run") if clean_exit else None
+            raw_run = read("Run") if clean_exit and "comment" not in deployment else None
             if raw_run is None:
                 store("Health", None)
                 return
@@ -8369,13 +8421,16 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
                              stop: SupervisorStop, max_ticks: int | None, idle_seconds: int,
                              max_backoff_seconds: int, on_health: Callable[[str], None] | None,
                              deployment: dict | None,
+                             observation_pin: str | None = None,
                              startup_receipt: Callable[[str, str], None] | None = None) -> Result:
-    config_pin = deployment["config_digest"] if deployment is not None else None
     desktop_pin = deployment["desktop"] if deployment is not None else None
     source_sha = deployment.get("source_sha") if deployment is not None else None
     protected = deployment is not None
+    deployment_bound = protected and "comment" in deployment
+    config_pin = deployment["config_digest"] if protected and not deployment_bound else observation_pin
     raw_publish, clear_health = _deployment_health(deployment, health_only=True) if protected else (None, None)
     first_health_reported = False
+    liveness_published = False
     legacy_browser_phase = False
     retain_transition_health = False
 
@@ -8398,7 +8453,7 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
     publish_fn = publish if raw_publish is not None else None
 
     def observe() -> Result:
-        nonlocal config_pin, desktop_pin, legacy_browser_phase
+        nonlocal config_pin, desktop_pin, legacy_browser_phase, liveness_published
         legacy_browser_phase = False
         _require(config_path is not None, "LOCAL_CONFIG_REQUIRED")
         owner = chrome_acquisition._enrollment_operator(attended=False, protocol_only=True)
@@ -8407,6 +8462,13 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
         desktop = _supervised_desktop(owner[1], owner[2])
         _require(desktop_pin is None or desktop_pin == desktop, "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
         desktop_pin = desktop
+        if deployment_bound:
+            _require(not stop.is_set(), "SUPERVISOR_STOPPED")
+            _require(_deployment_config(config_path, repository_root, owner)[0] == deployment["config_digest"],
+                     "LOCAL_CONFIG_CHANGED")
+            publish("CHROME_OBSERVATION_HOLD")
+            liveness_published = True
+            _receive_enrollment(repository_root, deployment, stop)
         chrome, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=protected)
         _require(config_pin is None or config_pin == pin, "LOCAL_CONFIG_CHANGED")
         config_pin = pin
@@ -8440,10 +8502,17 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
         return SupervisorTickResult("HOLD", health, "SOURCE_ONLY", False, chrome_health=health)
 
     def tick() -> Result:
-        nonlocal first_health_reported, retain_transition_health
-        if deployment is not None:
+        nonlocal first_health_reported, retain_transition_health, liveness_published
+        liveness_published = False
+        if deployment is not None and not deployment_bound:
             _receive_enrollment(repository_root, deployment, stop)
         result = _registered_result(observe)
+        if liveness_published:
+            return result
+        if deployment_bound and not isinstance(result, SupervisorTickResult):
+            clear_health()
+            _report_startup_stage(startup_receipt, "FIRST_HEALTH", result.code, fallback="FIRST_HEALTH_HOLD")
+            _require(False, result.code)
         if source_sha is not None and first_health_reported and result.code == "LOCAL_CONFIG_CHANGED":
             # A verified config transition may make the observer exit before
             # deploy. Keep its last Run-correlated Health for idle retirement.
@@ -8523,6 +8592,9 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             _report_startup_stage(_startup_receipt, "OWNER_CONFIG", str(exc), fallback="LOCAL_CONFIG_INVALID")
             return Result("HOLD", str(exc), "SOURCE_ONLY")
     stop = StopEvent()
+    deployment_bound = _deployment is not None and "comment" in _deployment
+    observation_pin = None
+    configured_runtime = None
     if _deployment is not None:
         try:
             owner = chrome_acquisition._enrollment_operator(attended=False, protocol_only=True)
@@ -8536,25 +8608,35 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             _report_startup_stage(_startup_receipt, "OWNER_CONFIG", "OWNER_UNVERIFIED", fallback="OWNER_UNVERIFIED")
             return Result("HOLD", "WINDOWS_OWNER_CONTEXT_UNVERIFIED", "SOURCE_ONLY")
         try:
-            chrome, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=True)
-            _require(pin == _deployment["config_digest"], "LOCAL_CONFIG_CHANGED")
-            observe_only = not isinstance(chrome, _SupervisorChrome)
-        except RuntimeHold as exc:
-            code = _safe_code(exc, "LOCAL_CONFIG_INVALID")
-            _report_startup_stage(_startup_receipt, "OWNER_CONFIG", code, fallback="LOCAL_CONFIG_INVALID")
-            return Result("HOLD", code, "SOURCE_ONLY")
-        except (OSError, ValueError, TypeError, PrivateStateError, HandoffBlocked):
-            _report_startup_stage(_startup_receipt, "OWNER_CONFIG", "LOCAL_CONFIG_INVALID",
-                                  fallback="LOCAL_CONFIG_INVALID")
-            return Result("HOLD", "LOCAL_CONFIG_INVALID", "SOURCE_ONLY")
+            if deployment_bound:
+                pin, is_runtime = _deployment_config(config_path, repository_root, owner)
+                _require(pin == _deployment["config_digest"], "LOCAL_CONFIG_CHANGED")
+                configured_runtime = is_runtime
+            if configured_runtime is False:
+                observe_only = True
+            else:
+                chrome, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=True)
+                _require(deployment_bound or pin == _deployment["config_digest"], "LOCAL_CONFIG_CHANGED")
+                observation_pin = pin
+                observe_only = not isinstance(chrome, _SupervisorChrome)
+        except (OSError, ValueError, TypeError, PrivateStateError, HandoffBlocked, sqlite3.Error) as exc:
+            if configured_runtime is not None:
+                # Browser composition can recover during later ticks.
+                observe_only = not is_runtime
+            else:
+                code = _safe_code(exc, "LOCAL_CONFIG_INVALID") if isinstance(exc, RuntimeHold) else "LOCAL_CONFIG_INVALID"
+                _report_startup_stage(_startup_receipt, "OWNER_CONFIG", code, fallback="LOCAL_CONFIG_INVALID")
+                return Result("HOLD", code, "SOURCE_ONLY")
     if observe_only:
         return _observe_only_supervisor(config_path, repository_root, stop=stop, max_ticks=max_ticks,
                                         idle_seconds=idle_seconds, max_backoff_seconds=max_backoff_seconds,
                                         on_health=on_health, deployment=_deployment,
+                                        **({"observation_pin": observation_pin} if deployment_bound else {}),
                                         startup_receipt=_startup_receipt)
     raw_publish, clear_health = _deployment_health(_deployment) if _deployment is not None else (None, None)
     first_health_published = False
     tick_startup_reported = False
+    liveness_published = False
 
     def publish(code: str) -> None:
         nonlocal first_health_published, tick_startup_reported
@@ -8584,12 +8666,12 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         nonlocal tick_startup_reported
         if publish_fn is None:
             return
-        if code in _OBSERVED_CHROME_HEALTH | _SUPERVISOR_DESKTOP_HOLDS:
+        if code in _OBSERVED_CHROME_HEALTH or (not deployment_bound and code in _SUPERVISOR_DESKTOP_HOLDS):
             publish_fn(code)
         elif code in ("INTERACTIVE_9444_START_GRANT_REQUIRED", "PAUSED_BY_HUMAN",
                       "CHROME_DEMAND_START_BACKOFF"):
             publish_fn("CHROME_ABSENT")
-        else:
+        elif not liveness_published:
             if not first_health_published and not tick_startup_reported:
                 tick_startup_reported = True
                 _report_startup_stage(_startup_receipt, "FIRST_HEALTH", code,
@@ -8597,7 +8679,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             clear_health()
 
     def registered_tick(*, upgrade_observation: bool = False) -> Result:
-        nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported
+        nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -8606,9 +8688,19 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             _require((owner[1], owner[2]) == (_deployment["session"], _deployment["sid"])
                      and _supervised_desktop(owner[1], owner[2]) == _deployment["desktop"],
                      "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+            if deployment_bound:
+                _require(not stop.is_set(), "SUPERVISOR_STOPPED")
+                _require(_deployment_config(config_path, repository_root, owner)[0] == _deployment["config_digest"],
+                         "LOCAL_CONFIG_CHANGED")
+                publish("CHROME_OBSERVATION_HOLD")
+                liveness_published = True
+                if upgrade_observation:
+                    return SupervisorTickResult("HOLD", "CHROME_OBSERVATION_HOLD", "SOURCE_ONLY", False)
             chrome_context, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=True)
-            _require(isinstance(chrome_context, _SupervisorChrome) and pin == _deployment["config_digest"],
+            _require(isinstance(chrome_context, _SupervisorChrome) and pin == (
+                (observation_pin or pin) if deployment_bound else _deployment["config_digest"]),
                      "LOCAL_CONFIG_CHANGED")
+            observation_pin = pin
             runtime = chrome_context.runtime
             if not upgrade_observation and not runtime.direct and runtime.project is None:
                 _receive_enrollment(repository_root, _deployment, stop)
@@ -8684,8 +8776,9 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                                     chrome_health=chrome.code)
 
     def tick() -> Result:
-        nonlocal wake_at, tick_startup_reported
+        nonlocal wake_at, tick_startup_reported, liveness_published
         tick_startup_reported = False
+        liveness_published = False
         wake_at = monotonic() + idle_seconds
 
         def run(*, upgrade_observation=False):
@@ -8697,7 +8790,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             result = _protected_operational_tick(run, lambda: run(upgrade_observation=True))
             if result.code == "SUPERVISOR_ACTIVE":
                 return result
-        if clear_health is not None and not isinstance(result, SupervisorTickResult):
+        if clear_health is not None and not liveness_published and not isinstance(result, SupervisorTickResult):
             if not first_health_published and not tick_startup_reported:
                 tick_startup_reported = True
                 _report_startup_stage(_startup_receipt, "FIRST_HEALTH", result.code,
