@@ -181,6 +181,12 @@ class WakeHubProjectActivationTests(unittest.TestCase):
     def test_verified_synthetic_dispatch_binds_rebind_only(self):
         self.check_verified_dispatch(allow_start=False, allow_rebind=True)
 
+    def test_browser_observation_hold_only_permits_registration_rebind(self):
+        health = "CHROME_OBSERVATION_HOLD"
+        self.check_verified_dispatch(allow_start=False, allow_rebind=True, supervisor_health=health)
+        self.check_verified_dispatch(allow_start=False, supervisor_health=health,
+                                     hold="SUPERVISOR_ACTIVE_UNVERIFIED", reads=2)
+
     def test_verified_synthetic_dispatch_projects_preflight_holds(self):
         for internal in (
             "AUTOSTART_RUNTIME_UNAVAILABLE", "CHROME_DEMAND_TASK_BUSY",
@@ -261,7 +267,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                                              final=final, hold=code, reads=reads)
 
     def check_verified_dispatch(self, *, allow_start, allow_rebind=False, fault=None, final=False,
-                                hold=None, reads=4, preflight_hold=None, uncertain_code=None):
+                                hold=None, reads=4, preflight_hold=None, uncertain_code=None, supervisor_health=None):
         from ai_commerce.hostops_v3 import contract, security
         from ai_commerce.wakehub_runtime import runner as runtime
 
@@ -359,7 +365,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 status = "HOLD"
             if uncertain_code:
                 status, effect_code = "UNKNOWN_EFFECT", uncertain_code
-            health = "CHROME_ABSENT" if allow_start or allow_rebind else "CHROME_OWNED"
+            health = supervisor_health or ("CHROME_ABSENT" if allow_start or allow_rebind else "CHROME_OWNED")
             effect = Mock(return_value=effect_code)
             native = Mock(side_effect=activate)
             for module, attribute, fake in (

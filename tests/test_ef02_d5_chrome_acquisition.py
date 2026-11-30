@@ -4175,7 +4175,7 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, mo
 
 @pytest.mark.parametrize("change, expected", [
     ("old-shell", "REBIND"), ("historic-owner", "REBIND"), ("metadata", "REBIND"), ("case-only", "REBIND"),
-    ("current", "READY"), ("current-blocked", "PROJECT_DEMAND_ACTION_UNPROVEN"),
+    ("current", "READY"), ("current-blocked", "REBIND"), ("current-old-gui", "REBIND"),
     ("wrong-action", "PROJECT_DEMAND_ACTION_UNPROVEN"), ("wrong-workdir", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("wrong-profile", "PROJECT_DEMAND_ACTION_UNPROVEN"), ("wrong-port", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("wrong-task-path", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
@@ -4183,9 +4183,11 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, mo
     ("instance", "CHROME_DEMAND_TASK_BUSY"), ("trigger", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
     ("owner", "PROJECT_DEMAND_DEFINITION_UNPROVEN"), ("competing-task", "PROJECT_DEMAND_TASK_CONFLICT"),
     ("opaque-legacy", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("opaque-legacy-idle", "READY"),
     ("opaque-chrome-route", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
     ("selected-profile", "PROJECT_DEMAND_TASK_CONFLICT"),
-    ("independent-running", "READY"), ("legacy-absent", "READY"), ("disabled-claim", "READY"),
+    ("independent-running", "READY"), ("independent-chrome", "READY"),
+    ("legacy-absent", "READY"), ("disabled-claim", "READY"),
     ("file-independent", "READY"), ("file-conflict", "PROJECT_DEMAND_TASK_CONFLICT"),
     ("disabled-running-claim", "PROJECT_DEMAND_TASK_CONFLICT"), ("unrelated-metadata", "READY"),
     ("unrelated-shell", "READY"),
@@ -4193,7 +4195,8 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, mo
     ("config-drift", "PROJECT_CONFIG_CONFLICT"),
     ("runtime-unavailable", "AUTOSTART_RUNTIME_UNAVAILABLE"),
     ("launch-pending", "UNKNOWN_EFFECT"), ("install-pending", "UNKNOWN_EFFECT"),
-    ("reset-incomplete", "UNKNOWN_EFFECT"), ("rebind-incomplete", "UNKNOWN_EFFECT"),
+    ("reset-incomplete", "UNKNOWN_EFFECT"), ("reset-malformed", "UNKNOWN_EFFECT"),
+    ("migration-incomplete", "UNKNOWN_EFFECT"), ("rebind-incomplete", "UNKNOWN_EFFECT"),
     ("completed-current", "READY"), ("completed-rebind", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("corrupt-rebind", "UNKNOWN_EFFECT"), ("malformed-rebind", "UNKNOWN_EFFECT"),
     ("repeat-upgrades", "VERIFIED"), ("deployed-upgrades", "VERIFIED"),
@@ -4234,7 +4237,7 @@ def test_project_demand_uses_current_task_and_preserves_pending_offline(change, 
     chrome = Path(r"C:\Current\Google\Chrome\Application\chrome.exe")
     fixed = ca._ChromeTarget(chrome, owner[0] / "AI-Commerce" / ca._CLEAN_9444_PROFILE,
                             "Default", "http://127.0.0.1:9444", 9444)
-    old_shell = Path(os.environ["ProgramFiles"]) / "PowerShell" / "7.0.1" / "pwsh.exe"
+    old_shell = Path(r"C:\Removed Shell\pwsh.exe")
     old_candidates = (Path(r"C:\Removed Installation\Google\Chrome\Application\chrome.exe"),
                       Path(r"C:\Another\Google\Chrome\Application\chrome.exe"))
     config_pin = hashlib.sha256(config.read_bytes()).hexdigest()
@@ -4275,12 +4278,22 @@ $entry = @{ Type = 0; Path = $action.Path; WorkingDirectory = $action.WorkingDir
     Arguments = $fixed }
 $actions = [pscustomobject]@{ Count = 1; Context = 'OwnerLabel'; Entry = $entry }
 $actions | Add-Member ScriptMethod Item { param($i) $this.Entry }
-$settings = @{ Enabled = $true; AllowDemandStart = $true; MultipleInstances = 2; RestartCount = 0;
-    ExecutionTimeLimit = 'PT2M'; Hidden = $true; AllowHardTerminate = $false; WakeToRun = $true }
+$expected = @{ Settings = @{
+    Enabled = $true; AllowDemandStart = $true; MultipleInstances = 2; RestartCount = 0;
+    ExecutionTimeLimit = 'PT45S'; DisallowStartIfOnBatteries = $false; StopIfGoingOnBatteries = $false;
+    RunOnlyIfIdle = $false; RunOnlyIfNetworkAvailable = $false
+} }
+$settings = $expected.Settings.Clone()
+$settings.ExecutionTimeLimit = 'PT2M'
+$settings.Hidden = $true
+$settings.AllowHardTerminate = $false
+$settings.WakeToRun = $true
 $principal = @{ UserId = $sid; Id = 'OwnerLabel'; LogonType = 3; RunLevel = 0 }
 $task = [pscustomobject]@{ Name = $name; Path = '\' + $name; Enabled = $true; State = 3; Instances = 0;
+    LastRunTime = [datetime]::new(1899, 12, 30);
     Definition = @{ Principal = $principal; Actions = $actions; Settings = $settings; Triggers = @() } }
 $task | Add-Member ScriptMethod GetInstances { param($flags) [pscustomobject]@{ Count = $this.Instances } }
+$task | Add-Member ScriptProperty Xml { '<Task>' + $this.Definition.Settings.RunOnlyIfNetworkAvailable + '</Task>' }
 $legacyEntry = @{ Type = 0; Path = 'C:\Removed PowerShell\7.0\pwsh.exe';
     WorkingDirectory = 'C:\Old Workdir With Unverified ACL';
     Arguments = '-NoProfile -Command "& ''C:\Missing\Google\Chrome\Application\chrome.exe'' ''--remote-debugging-port=9333'' ''--user-data-dir=C:\Old-9333''"' }
@@ -4296,7 +4309,7 @@ function Get-ReconcileRelevantTasks {
         @{ Task = $legacy; Root = ($case -cin @('supervisor-metadata', 'supervisor-drift')) }
     }
 }
-function Read-ResetJournal { $reset }
+function Read-ResetJournal { if ($case -ceq 'reset-malformed') { throw 'RESET_UNVERIFIED' }; $reset }
 $reset = @{ State = 'RESET_COMPLETE'; Backup = 'completed reset with a different task image' }
 $state = [pscustomobject]@{ SubKeyCount = 0; Entries = @{} }
 $state | Add-Member ScriptMethod GetValueNames { @($this.Entries.Keys) }
@@ -4324,6 +4337,10 @@ switch ($case) {
     'case-only' { $entry.Path = $action.Path.ToUpperInvariant(); $entry.WorkingDirectory += '\' }
     'current' { $entry.Arguments = $action.Arguments }
     'current-blocked' { $entry.Arguments = $action.Arguments; $settings.RunOnlyIfNetworkAvailable = $true }
+    'current-old-gui' {
+        $entry.Path = 'C:\Removed Python\pythonw.exe'; $entry.WorkingDirectory = 'C:\Removed Python'
+        $entry.Arguments = $action.Arguments
+    }
     'wrong-action' { $entry.Arguments += '; arbitrary code' }
     'wrong-workdir' { $entry.WorkingDirectory = 'C:\Other' }
     'wrong-profile' { $entry.Arguments = $fixed.Replace('WakeHub-9444-Clean', 'Other') }
@@ -4333,7 +4350,11 @@ switch ($case) {
     'instance' { $task.Instances = 1 }
     'trigger' { $task.Definition.Triggers = @(9) }
     'owner' { $principal.UserId = 'S-1-5-18' }
-    'opaque-legacy' { $legacyEntry.Arguments = '-NoProfile -EncodedCommand eAB4AA==' }
+    { $_ -cin @('opaque-legacy', 'opaque-legacy-idle') } {
+        $legacyEntry.Arguments = '-NoProfile -EncodedCommand eAB4AA=='
+        if ($_ -ceq 'opaque-legacy') { $legacy.State = 4; $legacy.Instances = 1 }
+        $entry.Arguments = $action.Arguments
+    }
     'opaque-chrome-route' {
         $legacy.Name = 'Other-Task'
         $legacyEntry.Arguments = '-NoProfile -Command "& ''C:\Missing\Google\Chrome\Application\chrome.exe'' $env:D5_CDP_SWITCH"'
@@ -4344,6 +4365,11 @@ switch ($case) {
     }
     'selected-profile' { $legacyEntry.Arguments = $legacyEntry.Arguments.Replace('C:\Old-9333', $env:AI_COMMERCE_TASK_CONFIGURED_PROFILE) }
     'independent-running' { $legacy.State = 4; $legacy.Instances = 1; $entry.Arguments = $action.Arguments }
+    'independent-chrome' {
+        $legacy.State = 4; $legacy.Instances = 1; $legacyEntry.Path = 'C:\Moved\chrome.exe'
+        $legacyEntry.Arguments = '--remote-debugging-port=9333 --user-data-dir=C:\Other'
+        $entry.Arguments = $action.Arguments
+    }
     'disabled-claim' {
         $legacy.Enabled = $false; $legacyEntry.Arguments = '--remote-debugging-port=9444'; $entry.Arguments = $action.Arguments
     }
@@ -4379,6 +4405,7 @@ switch ($case) {
     'launch-pending' { $state.Entries.LaunchPending = 1 }
     'install-pending' { $state.Entries.AutostartPending = 1 }
     'reset-incomplete' { $reset.State = 'RESET_INCOMPLETE' }
+    'migration-incomplete' { $state.Entries.DemandMigrationRollback = 'possible migration' }
     'malformed-rebind' {
         $state.Entries.ProjectDemandRebind = '{"oldAction":"duplicate","oldAction":"duplicate"}'
         $state.Entries.ProjectDemandRebindComplete = Get-RebindHash $state.Entries.ProjectDemandRebind
@@ -4419,9 +4446,12 @@ $state | Add-Member ScriptMethod Flush {
 $folder = [pscustomobject]@{}
 $folder | Add-Member ScriptMethod RegisterTaskDefinition {
     param($taskName, $definition, $flags, $user, $password, $logon, $sddl)
-    if ((Get-ProjectRebindState $state) -cne 'UNRESOLVED') { throw 'unfenced registration' }
+    if ((Get-ProjectRebindState $state) -cne 'UNRESOLVED' -or $taskName -cne $name -or
+        $flags -ne 52 -or $logon -ne 3 -or $user -or $password -or $sddl) { throw 'unfenced registration' }
     $script:registrations++
     if ($script:failure -ceq 'bad-readback') { $entry.Arguments = 'unexpected launcher' }
+    if ($script:failure -ceq 'last-run-drift') { $task.LastRunTime = $task.LastRunTime.AddSeconds(1) }
+    if ($script:failure -cne 'ambiguous-reply') { $task }
 }
 $fixedAction = $entry.Arguments
 $entry.Arguments = $launcherb
@@ -4487,7 +4517,7 @@ if ($deployed) {
 $env:AI_COMMERCE_TASK_CONFIGURED_SHA = 'c' * 64
 $action.Arguments = $launcherc
 foreach ($failure in @('wrong-target', 'journal-full', 'before-reservation', 'competing-completion',
-    'after-reservation', 'before-completion', 'bad-readback', 'after-completion', '')) {
+    'after-reservation', 'before-completion', 'bad-readback', 'last-run-drift', 'ambiguous-reply', 'after-completion', '')) {
     $script:writes = $script:registrations = 0
     $script:failure = $failure
     $entry.Arguments = $launcherb
@@ -4515,7 +4545,7 @@ foreach ($failure in @('wrong-target', 'journal-full', 'before-reservation', 'co
     $expectedCounts = switch ($failure) {
         { $_ -cin @('before-reservation', 'competing-completion') } { 0; 0; break }
         'after-reservation' { 1; 0 }
-        { $_ -cin @('before-completion', 'bad-readback') } { 1; 1; break }
+        { $_ -cin @('before-completion', 'bad-readback', 'last-run-drift', 'ambiguous-reply') } { 1; 1; break }
         default { 2; 1 }
     }
     if ($script:writes -ne $expectedCounts[0] -or $script:registrations -ne $expectedCounts[1]) {
@@ -4558,6 +4588,8 @@ if ($third.State -cne 'COMPLETE' -or $third.Attempt.previous -cne $second.Comple
 # Exercise the same transaction with a fresh synthetic registry and a fixed task.
 $state.Entries = @{}
 $entry.Arguments = $fixedAction
+$entry.Path = 'C:\Removed Python\pythonw.exe'
+$entry.WorkingDirectory = 'C:\Removed Python'
 $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = ''
 $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = Invoke-FixtureRebind
 if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_REBOUND') { throw 'first upgrade failed' }
@@ -4575,6 +4607,31 @@ $gui = Get-ProjectRebindJournal $state
 if ($gui.State -cne 'COMPLETE' -or $gui.Attempt.previous -cne $first.Completion -or
     !$gui.Record.StartsWith(($first.Record + $rebindSeparator)) -or $gui.Attempt.newPath -cne $action.Path -or
     $script:writes -ne 8 -or $script:registrations -ne 4 -or !(Test-Registration $task)) { throw 'GUI upgrade lost proof' }
+
+foreach ($settingsOnly in @('appended', 'fresh')) {
+    if ($settingsOnly -ceq 'fresh') { $state.Entries = @{} }
+    $history = Get-ProjectRebindJournal $state
+    $script:writes = $script:registrations = 0
+    $settings.RunOnlyIfNetworkAvailable = $true
+    $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = ''
+    $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = Invoke-FixtureRebind
+    $settings.RunOnlyIfNetworkAvailable = $false
+    $settings.AllowDemandStart = $false
+    if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_SNAPSHOT_DRIFT' -or $script:writes -or $script:registrations) {
+        throw 'settings changed between probe and write'
+    }
+    $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = ''
+    $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = Invoke-FixtureRebind
+    $result = Invoke-FixtureRebind
+    if ($result -cne 'PROJECT_DEMAND_TASK_REBOUND') { throw "settings-only upgrade ($settingsOnly) failed: $result" }
+    $done = Get-ProjectRebindJournal $state
+    $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = ''
+    if ($done.State -cne 'COMPLETE' -or $done.Attempt.oldAction -cne $done.Attempt.newAction -or
+        $done.Attempt.previous -cne [string]$history.Completion -or
+        ($history.Record -and !$done.Record.StartsWith(($history.Record + $rebindSeparator))) -or
+        (Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_ALREADY_READY' -or
+        $script:writes -ne 2 -or $script:registrations -ne 1) { throw 'settings-only upgrade lost proof' }
+}
 'VERIFIED'
 """
     else:
