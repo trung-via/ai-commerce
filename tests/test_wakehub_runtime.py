@@ -3928,7 +3928,8 @@ def supervisor(r3a_ingress, monkeypatch):
     acq = r.chrome_acquisition
     state = SimpleNamespace(
         active=False, slots=0, pending=False, task_pending=False, session=7, logon=1,
-        task="DEMAND_READY", journal="FRESH", read_code="ALREADY_ENROLLED", d5="ABSENT", launch_busy=False,
+        task="DEMAND_READY", journal="FRESH", read_code="ALREADY_ENROLLED", d5="ABSENT", d5_isolation=None,
+        launch_busy=False,
         start=None, on_read=None,
     )
     stops, ticks = [], []
@@ -3969,7 +3970,10 @@ def supervisor(r3a_ingress, monkeypatch):
             assert "AI_COMMERCE_TASK_INSTALL" not in env
             if state.on_read is not None:
                 state.on_read()
-            code = json.dumps({"task": state.task, "journal": state.journal, "d5": state.d5})
+            receipt = {"task": state.task, "journal": state.journal, "d5": state.d5}
+            if state.d5_isolation is not None and env.get("AI_COMMERCE_PROJECT_DEMAND_PROFILE"):
+                receipt["d5_isolation"] = state.d5_isolation
+            code = json.dumps(receipt)
         elif args[-1] == acq._CLEAN_9444_TASK_READ_SCRIPT:
             assert env["AI_COMMERCE_TASK_INSTALL"] == "0" and env["AI_COMMERCE_TASK_START_SESSION"] == ""
             code = state.read_code
@@ -9697,6 +9701,8 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     add_ordinary_chrome_churn(s, monkeypatch)
     s.slot.task = "DEMAND_READY" if prior_launcher else "DEMAND_DISABLED"
     s.slot.read_code = "AUTOSTART_CONFLICT" if prior_launcher else "ALREADY_ENROLLED"
+    s.slot.d5 = "UNVERIFIED_EXE_PATH" if prior_launcher else "UNVERIFIED_ACL"
+    s.slot.d5_isolation = "VERIFIED"
     rebind_writes = []
     native_transport = acq.subprocess.run
     native_shell = acq._powershell
@@ -9726,6 +9732,8 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
         _, prior_args = acq._clean_demand_action(Path(args[0]), launcher)
         assert json.loads(env["AI_COMMERCE_TASK_TRUSTED_POWERSHELLS"])[0]["rebind_prior_sha256"] == (
             r.bytes_digest(prior_args.encode("utf-8")))
+        _, current_args = acq._clean_demand_action(Path(args[0]), acq._clean_launcher(f.owner, target, candidates))
+        assert env["AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_0"] == current_args
         snapshot = env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"]
         if snapshot:
             assert snapshot == "B" * 64 and not rebind_writes
@@ -9918,7 +9926,10 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     ("PRESENT", False, "DEMAND_DISABLED", None, r._LAUNCH_UNKNOWN),
     ("UNVERIFIED", False, "DEMAND_DISABLED", "VERIFIED", r._LAUNCH_UNKNOWN),
     ("ABSENT", False, "DEMAND_DISABLED", "VERIFIED", "PROJECT_DEMAND_TASK_REBIND_REQUIRED"),
+    ("ABSENT", False, "LEGACY_PT1M_DISABLED", "VERIFIED", "PROJECT_DEMAND_TASK_UNPROVEN"),
     ("ABSENT", False, "DEMAND_READY", "VERIFIED", None),
+    ("ABSENT", False, "DEMAND_READY", None, "PROJECT_DEMAND_TASK_UNPROVEN"),
+    ("ABSENT", False, "MULTIPLE_CANDIDATES", "VERIFIED", "PROJECT_DEMAND_TASK_UNPROVEN"),
     ("ABSENT", True, "DEMAND_READY", "VERIFIED", r._LAUNCH_UNKNOWN),
 ])
 def test_project_demand_pins_active_config_and_fences_old_task(

@@ -2191,12 +2191,12 @@ def _project_demand_preflight(owner: tuple, env: chrome_acquisition.ChromeEnviro
             if acq._clean_launch_pending():
                 raise RuntimeHold(_LAUNCH_UNKNOWN) from None
             marker = acq._clean_autostart_marker()
-            old = acq._clean_reconcile_read(owner, *acq._clean_target(owner), project_target=target)
+            old = acq._clean_reconcile_read(owner, *acq._clean_target(owner, inspect_profile=False), project_target=target)
             _require(not acq._clean_launch_pending() and acq._clean_autostart_marker() == marker,
                      _LAUNCH_UNKNOWN)
-            old_idle = (old.get("task") in ("DEMAND_READY", "DEMAND_DISABLED", "LEGACY_PT1M_DISABLED")
+            old_idle = (old.get("task") in ("DEMAND_READY", "DEMAND_DISABLED")
                         and old.get("journal") in ("FRESH", "COMPLETE")
-                         and acq._project_d5_isolated(old))
+                        and acq._project_d5_isolated(old))
             _require(marker == "ABSENT" or (marker == "PRESENT" and old_idle), _LAUNCH_UNKNOWN)
             if marker == "PRESENT":
                 raise RuntimeHold("PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED") from None

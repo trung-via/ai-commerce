@@ -1039,8 +1039,8 @@ def _observe_clean_runtime(sha: str, *, forensic: bool = False) -> str:
     reconciled_code = f"{task_code}_{journal_code}_{d5_code}"
     if marker_state is not None:
         reconciled_code = f"{marker_state}_{reconciled_code}"
-    # An absent reset journal is relevant when Autostart is pending. Every
-    # reset suffix is present-state evidence and keeps the receipt on HOLD.
+    # The public READ reports the reset image comparison for historical evidence.
+    # An absent reset journal is relevant here when Autostart is pending.
     if separator and (reset != "RESET_ABSENT" or before[0] is True):
         return f"{reconciled_code}+{reset}"
     return reconciled_code

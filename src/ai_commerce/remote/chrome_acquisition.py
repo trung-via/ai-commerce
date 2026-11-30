@@ -2775,24 +2775,25 @@ def _clean_operator() -> tuple[Path, int, str]:
     return _enrollment_operator()
 
 
-def _clean_target(owner: tuple[Path, int, str]) -> tuple[_ChromeTarget, tuple[Path, ...]]:
+def _clean_target(owner: tuple[Path, int, str], *, inspect_profile: bool = True) -> tuple[_ChromeTarget, tuple[Path, ...]]:
     local = owner[0]
     directory = local / "AI-Commerce" / _CLEAN_9444_PROFILE
     profile = directory / "Default"
     if not local.is_absolute():
         raise _Clean9444Hold("PROFILE_UNAVAILABLE")
-    try:
-        # Check parents first so a junction is rejected before probing its children.
-        for path in (*reversed(profile.parents), profile):
-            info = path.lstat()
-            if (not stat.S_ISDIR(info.st_mode)
-                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                raise _Clean9444Hold("PROFILE_UNAVAILABLE")
-        for path in (directory, profile):
-            with os.scandir(path) as entries:
-                next(entries, None)
-    except OSError:
-        raise _Clean9444Hold("PROFILE_UNAVAILABLE") from None
+    if inspect_profile:
+        try:
+            # Check parents first so a junction is rejected before probing its children.
+            for path in (*reversed(profile.parents), profile):
+                info = path.lstat()
+                if (not stat.S_ISDIR(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise _Clean9444Hold("PROFILE_UNAVAILABLE")
+            for path in (directory, profile):
+                with os.scandir(path) as entries:
+                    next(entries, None)
+        except OSError:
+            raise _Clean9444Hold("PROFILE_UNAVAILABLE") from None
 
     roots = (*(_native_known_folder(folder) for folder in _PROGRAM_FILES_FOLDERS), local)
     candidates = []
@@ -3579,10 +3580,8 @@ function Test-Registration($registered, [bool]$allowPrior = $false) {
     }
     $a = $registered.Definition.Actions.Item(1)
     if (!$a.Arguments) { return $false }
-    if ($a.Path -ceq $action.Path -and $a.Arguments -ceq $action.Arguments -and
-        $a.WorkingDirectory -ceq $action.WorkingDirectory) { return $true }
-    return $allowPrior -and $a.Path -ieq $action.Path -and $a.WorkingDirectory -ieq $action.WorkingDirectory -and
-        $a.Arguments -ceq $env:AI_COMMERCE_TASK_PRIOR_ARGUMENTS
+    return $a.Path -ieq $action.Path -and $a.WorkingDirectory -ieq $action.WorkingDirectory -and
+        ($a.Arguments -ceq $action.Arguments -or ($allowPrior -and $a.Arguments -ceq $env:AI_COMMERCE_TASK_PRIOR_ARGUMENTS))
 }
 
 function Test-LegacyRegistration($registered) {
@@ -4260,8 +4259,8 @@ function Get-AttestedD5Script($scriptPath, $aiRoot, $cleanProfile, $d5FileOwners
 }
 
 function Get-AttestedD5PowerShellActionResult($pwshPath, $argsLine, $workDir, $aiRoot, $cleanProfile, $d5FileOwners,
-                                            [bool]$requireNoProfile = $false) {
-    if (!(Test-TrustedPowerShell $pwshPath)) { return @{ ok = $false; reason = 'UNVERIFIED_EXE' } }
+                                            [bool]$isolation = $false) {
+    if (!$isolation -and !(Test-TrustedPowerShell $pwshPath)) { return @{ ok = $false; reason = 'UNVERIFIED_EXE' } }
     if ($workDir -and !(Test-PathCustody $workDir $d5FileOwners $false)) {
         return @{ ok = $false; reason = 'UNVERIFIED_CUSTODY' }
     }
@@ -4296,7 +4295,7 @@ function Get-AttestedD5PowerShellActionResult($pwshPath, $argsLine, $workDir, $a
         if ($tok -iin @('-Command', '-c')) { if (($i + 2) -ne $tokens.Count) { return @{ ok = $false; reason = 'UNVERIFIED_ACTION' } }; $mode = 'COMMAND'; $payload = $tokens[$i + 1]; break }
         return @{ ok = $false; reason = 'UNVERIFIED_ACTION' }
     }
-    if (!$mode -or !$payload -or ($requireNoProfile -and !$seen['NoProfile'])) {
+    if (!$mode -or !$payload -or ($isolation -and !$seen['NoProfile'])) {
         return @{ ok = $false; reason = 'UNVERIFIED_ACTION' }
     }
     if ($mode -ceq 'FILE') {
@@ -4340,27 +4339,27 @@ function Get-AttestedD5PowerShellAction($pwshPath, $argsLine, $workDir, $aiRoot,
     return $null
 }
 
-function Get-HistoricalD5PowerShellIdentity($path, $replacementPowerShell) {
-    $installRoot = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($replacementPowerShell))
-    $pattern = '^' + [regex]::Escape($installRoot) + '\\7(?:\.[0-9]+){0,2}\\pwsh\.exe$'
+function Test-StaticD5PowerShellPath($path) {
+    if ($path -in $trustedPowerShellPaths) { return Test-TrustedPowerShell $path }
+    if ($path -notmatch '^[A-Za-z]:\\' -or $path -ine [IO.Path]::GetFullPath($path)) { return $false }
     $dir = [IO.Path]::GetDirectoryName($path)
-    $legacyDir = $env:AI_COMMERCE_TASK_HISTORICAL_WORKDIR
-    $legacy = $legacyDir -and $path -ieq [IO.Path]::Combine($legacyDir, 'powershell.exe')
-    if ((!$legacy -and $path -inotmatch $pattern) -or !(Test-PlainPathOrAncestors $dir)) { return }
+    $legacyDir = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0')
+    $legacy = $path -ieq [IO.Path]::Combine($legacyDir, 'powershell.exe')
+    $installRoot = [IO.Path]::GetDirectoryName($dir)
+    if ((!$legacy -and ($installRoot -notin @($trustedPowerShellDirs | ForEach-Object { [IO.Path]::GetDirectoryName($_) }) -or
+            $path -inotmatch '\\7(?:\.[0-9]+){0,2}\\pwsh\.exe$')) -or !(Test-PlainPathOrAncestors $dir)) { return $false }
     try {
         $null = Get-Item -LiteralPath $path -Force -ErrorAction Stop
-        if ($legacy -and (Test-HistoricalLegacyWorkDir $dir) -and
+        return $legacy -and (Test-PathCustody $dir $installOwnerSids $false) -and
             (Test-SignedExecutable $path '(^|, )CN=Microsoft (Windows|Corporation)(,|$)') -and
-            [Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename -ieq 'PowerShell.exe') {
-            return 'SIGNED_HISTORICAL'
-        }
+            [Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename -ieq 'PowerShell.exe'
     } catch [Management.Automation.ItemNotFoundException] {
         $existingDir = if ([IO.Directory]::Exists($dir)) { $dir } else { $installRoot }
-        if (Test-PathCustody $existingDir $installOwnerSids $false) { return 'MISSING' }
+        return Test-PathCustody $existingDir $installOwnerSids $false
     }
 }
 
-function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false, $replacementPowerShell = $null) {
+function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false) {
     try {
         if (!$d5 -or (!$allowDisabled -and !$d5.Enabled) -or $d5.Name -cne 'AI-Commerce-D5-CDP-AtLogon') {
             return @{ ok = $false; reason = 'UNVERIFIED_BASE' }
@@ -4375,7 +4374,6 @@ function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false, $replacemen
             return @{ ok = $false; reason = 'UNVERIFIED_ACL' }
         }
         $trustedSids = @($sid, 'S-1-5-18', 'S-1-5-32-544')
-        $d5FileOwners = @($sid) + $installOwnerSids
         if (!$d5Acl.Owner -or $d5Acl.Owner.Value -cnotin $trustedSids -or !$d5Acl.DiscretionaryAcl) {
             return @{ ok = $false; reason = 'UNVERIFIED_ACL' }
         }
@@ -4401,6 +4399,13 @@ function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false, $replacemen
             ($t.Repetition -and ($t.Repetition.Interval -or $t.Repetition.Duration))) {
             return @{ ok = $false; reason = 'UNVERIFIED_TRIGGER' }
         }
+        return Get-D5ActionResult $def
+    } catch { return @{ ok = $false; reason = 'UNVERIFIED' } }
+}
+
+function Get-D5ActionResult($def, [bool]$isolation = $false) {
+    try {
+        $d5FileOwners = @($sid) + $installOwnerSids
         if ($def.Actions.Count -ne 1) { return @{ ok = $false; reason = 'UNVERIFIED_ACTION' } }
         $a = $def.Actions.Item(1)
         if ($a.Type -ne 0 -or !$a.Path -or !$a.Arguments) { return @{ ok = $false; reason = 'UNVERIFIED_ACTION' } }
@@ -4455,20 +4460,10 @@ function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false, $replacemen
             }
             return @{ ok = $true; value = ('CHROME|' + $rawPath.ToLowerInvariant() + '|' + ($d5Args -join [char]31)) }
         }
-        if ($rawPath -in $trustedPowerShellPaths) {
-            return Get-AttestedD5PowerShellActionResult $rawPath ([string]$a.Arguments) $d5Work $aiRoot $cleanProfile $d5FileOwners
-        }
-        if ($replacementPowerShell) {
-            # Use the replacement solely to attest static 9333 action content.
-            $identity = Get-HistoricalD5PowerShellIdentity $rawPath $replacementPowerShell
-            if ($identity) {
-                $proof = Get-AttestedD5PowerShellActionResult $replacementPowerShell ([string]$a.Arguments) `
-                    $d5Work $aiRoot $cleanProfile $d5FileOwners $true
-                if ($proof.ok) {
-                    return @{ ok = $false; reason = 'UNVERIFIED_EXE_PATH';
-                              isolation = (@($identity, $rawPath, $proof.value) -join '|') }
-                }
-            }
+        if ((!$isolation -and $rawPath -in $trustedPowerShellPaths) -or
+            ($isolation -and (Test-StaticD5PowerShellPath $rawPath))) {
+            return Get-AttestedD5PowerShellActionResult $rawPath ([string]$a.Arguments) `
+                $d5Work $aiRoot $cleanProfile $d5FileOwners $isolation
         }
         return @{ ok = $false; reason = 'UNVERIFIED_EXE_PATH' }
     } catch { return @{ ok = $false; reason = 'UNVERIFIED' } }
@@ -4634,7 +4629,7 @@ function Get-ReconcileRegistrationBaseStatus($reg) {
     return 'OK'
 }
 
-function Get-ReconcileDemandActionStatus($reg, [bool]$allowProjectPrior = $false) {
+function Get-ReconcileDemandActionStatus($reg, [bool]$allowProjectPrior = $false, $matchedShell = $null) {
     $a = $reg.Definition.Actions.Item(1)
     if (!$a) { return 'CONFLICT_BASE_ACTION' }
     if (!$a.Path -or $a.Path -ine $action.Path) {
@@ -4666,6 +4661,7 @@ function Get-ReconcileDemandActionStatus($reg, [bool]$allowProjectPrior = $false
     if ($matched.Count -ne 1 -or !(Test-TrustedPowerShell ([string]$matched[0].path))) {
         return 'CONFLICT_DEMAND_PWSH'
     }
+    if ($matchedShell) { $matchedShell.Value = [string]$matched[0].path }
     return 'OK'
 }
 
@@ -5222,29 +5218,21 @@ function Test-ResetIdle($task) {
 
 
 _CLEAN_9444_TASK_RECONCILE_OBSERVATION = _CLEAN_9444_RECONCILE_INSPECTION + _CLEAN_9444_TASK_CANDIDATES + r"""
-function Get-ProjectD5Evidence($task, [bool]$requireIsolation = $false) {
+function Get-ProjectD5Evidence($task) {
     try {
-        if (!(Test-ResetIdle $task)) { return }
+        if (!(Test-ResetIdle $task) -or (Test-9444TaskCandidate $task $true)) { return }
         $xml = [string]$task.Xml
-        $acl = [string]$task.GetSecurityDescriptor(7)
+        if (!$xml) { return }
         $enabled = $task.Enabled
-        $lastRun = $task.LastRunTime
-        $lastResult = $task.LastTaskResult
-        $attestation = Get-D5AttestationResult $task (!$enabled)
-        if ($requireIsolation -and $attestation.reason -cne 'UNVERIFIED_EXE_PATH') { return }
-        $value = $attestation.value
-        if (!$attestation.ok -and $attestation.reason -ceq 'UNVERIFIED_EXE_PATH') {
-            if ($lastRun -isnot [datetime] -or $lastResult -isnot [int]) { return }
-            $proof = Get-D5AttestationResult $task (!$enabled) $env:AI_COMMERCE_TASK_POWERSHELL
-            $value = $proof.isolation
+        $value = 'DISABLED'
+        if ($enabled) {
+            $proof = Get-D5ActionResult $task.Definition $true
+            if (!$proof.ok) { return }
+            $value = $proof.value
         }
-        if ($value -and $xml -and $acl) {
-            $current = Read-Registration 'AI-Commerce-D5-CDP-AtLogon'
-            if ($current -and $current.Xml -ceq $xml -and $current.GetSecurityDescriptor(7) -ceq $acl -and
-                $current.Enabled -ceq $enabled -and $current.LastRunTime -ceq $lastRun -and
-                $current.LastTaskResult -ceq $lastResult -and (Test-ResetIdle $current)) {
-                return @($xml, $acl, $lastRun.Ticks, $lastResult, $value) -join "`0"
-            }
+        $current = Read-Registration 'AI-Commerce-D5-CDP-AtLogon'
+        if ($current -and $current.Xml -ceq $xml -and $current.Enabled -ceq $enabled -and (Test-ResetIdle $current)) {
+            return @($xml, $value) -join "`0"
         }
     } catch { return }
 }
@@ -5268,7 +5256,7 @@ try {
         if (Test-9444TaskCandidate $item.Task $item.Root) {
             $wakeCandidates.Add($item)
         }
-        if (Test-D5TaskName $tName) {
+        if (!$projectTaskRebind -and (Test-D5TaskName $tName)) {
             $d5Candidates.Add($item)
         }
     }
@@ -5320,24 +5308,22 @@ try {
         }
     }
 
-    $d5Task = Read-Registration 'AI-Commerce-D5-CDP-AtLogon'
-    if ($d5Candidates.Count -gt 1 -or ($d5Task -and $d5Candidates.Count -ne 1)) {
-        $d5State = 'UNVERIFIED_MULTIPLE'
-    } elseif ($d5Candidates.Count -eq 1 -and (!$d5Candidates[0].Root -or $d5Candidates[0].Task.Name -cne 'AI-Commerce-D5-CDP-AtLogon')) {
-        $d5State = 'UNVERIFIED_MOVED'
-    } elseif (!$d5Task) {
-        $d5State = 'ABSENT'
-    } elseif (!$d5Task.Enabled -and !(Test-ResetIdle $d5Task)) {
-        $d5State = 'UNVERIFIED_STATE'
-    } else {
-        $d5Res = Get-D5AttestationResult $d5Task (!$d5Task.Enabled)
-        if ($d5Res.ok) {
-            $d5State = if ($d5Task.Enabled) { 'ENABLED_ATTESTED' } else { 'DISABLED_ATTESTED' }
+    if (!$projectTaskRebind) {
+        $d5Task = Read-Registration 'AI-Commerce-D5-CDP-AtLogon'
+        if ($d5Candidates.Count -gt 1 -or ($d5Task -and $d5Candidates.Count -ne 1)) {
+            $d5State = 'UNVERIFIED_MULTIPLE'
+        } elseif ($d5Candidates.Count -eq 1 -and (!$d5Candidates[0].Root -or $d5Candidates[0].Task.Name -cne 'AI-Commerce-D5-CDP-AtLogon')) {
+            $d5State = 'UNVERIFIED_MOVED'
+        } elseif (!$d5Task) {
+            $d5State = 'ABSENT'
+        } elseif (!$d5Task.Enabled -and !(Test-ResetIdle $d5Task)) {
+            $d5State = 'UNVERIFIED_STATE'
         } else {
-            $d5State = $d5Res.reason
-            if ($env:AI_COMMERCE_PROJECT_DEMAND_PROFILE -and $d5State -ceq 'UNVERIFIED_EXE_PATH') {
-                $d5Evidence = Get-ProjectD5Evidence $d5Task $true
-            }
+            $d5Res = Get-D5AttestationResult $d5Task (!$d5Task.Enabled)
+            $d5State = if ($d5Res.ok) {
+                if ($d5Task.Enabled) { 'ENABLED_ATTESTED' } else { 'DISABLED_ATTESTED' }
+            } else { $d5Res.reason }
+            if ($env:AI_COMMERCE_PROJECT_DEMAND_PROFILE) { $d5Evidence = Get-ProjectD5Evidence $d5Task }
         }
     }
 } catch {
@@ -5352,7 +5338,7 @@ if ([Diagnostics.Process]::GetCurrentProcess().SessionId -ne $session) {
 
 $receipt = @{ task = $taskState; journal = $journalState; d5 = $d5State }
 if ($readRollbackCustody) { $receipt['backup'] = $backupState }
-if ($d5Evidence -and $d5State -ceq 'UNVERIFIED_EXE_PATH') { $receipt['d5_isolation'] = 'VERIFIED' }
+if ($d5Evidence) { $receipt['d5_isolation'] = 'VERIFIED' }
 """
 
 _CLEAN_9444_TASK_RECONCILE_SCRIPT = _CLEAN_9444_TASK_RECONCILE_OBSERVATION + "$receipt | ConvertTo-Json -Compress\n"
@@ -5592,22 +5578,20 @@ try {
 """
 
 
-_CLEAN_9444_PROJECT_REBIND = _CLEAN_9444_TASK_RECONCILE_OBSERVATION + _CLEAN_9444_TASK_CUSTODY + r"""
+_CLEAN_9444_PROJECT_REBIND = (
+    "$projectTaskRebind = $true\n" + _CLEAN_9444_TASK_RECONCILE_OBSERVATION + _CLEAN_9444_TASK_CUSTODY
+) + r"""
 function Get-RebindHash([string]$value) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value)))
 }
 
-function Get-RebindHistory($task) {
-    $last = [datetime]$task.LastRunTime
-    $result = $task.LastTaskResult
-    $missed = $task.NumberOfMissedRuns
-    if (!$last -or $result -isnot [int] -or $missed -isnot [int] -or $missed -ne 0) {
-        throw 'PROJECT_DEMAND_TASK_UNPROVEN'
-    }
-    $never = $result -eq 0x41303 -and $last.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) -cin @(
-        '1899-12-30', '1999-11-30')
-    if (!$never -and ($result -ne 0 -or $last.Year -lt 2000)) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
-    [ordered]@{ last = $last.Ticks; result = $result; missed = $missed; never = [bool]$never }
+function Get-RebindHistory($task, [bool]$pending) {
+    $last = $task.LastRunTime
+    $never = $pending -and $last -is [datetime] -and
+        $task.LastTaskResult -is [int] -and $task.LastTaskResult -eq 0x41303 -and
+        $task.NumberOfMissedRuns -is [int] -and $task.NumberOfMissedRuns -eq 0 -and
+        $last.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) -cin @('1899-12-30', '1999-11-30')
+    [ordered]@{ last = $last.Ticks; never = $never }
 }
 
 function Get-RebindD5 {
@@ -5626,31 +5610,32 @@ function Get-RebindHistoricalJournal($state) {
     }
     $rollback = if ($state) { $state.GetValue('DemandMigrationRollback') }
     $complete = if ($state) { $state.GetValue('DemandMigrationComplete') }
-    ConvertTo-Json -Compress -InputObject @($rollback, $complete)
+    $reset = Read-ResetJournal
+    if ($reset.State -cnotin @('RESET_ABSENT', 'RESET_COMPLETE')) { throw 'UNKNOWN_EFFECT' }
+    ConvertTo-Json -Compress -InputObject @($rollback, $complete, $reset.State, $reset.Backup)
 }
 
 function Test-RebindConfig {
     $path = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG
     (Test-TaskSession) -and $path -and
-        (Test-PathCustody $path ($installOwnerSids + @($sid)) $true) -and
         (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA
 }
 
-function Get-RebindSnapshot($task, $state) {
+function Get-RebindSnapshot($task, $state, $newArguments = $null) {
     $pending = Get-ResetAutostartMarker $state
+    $shell = $null
     # Only the original fixed-task action can account for a pending install.
     if (!$task -or !(Test-ResetIdle $task) -or (Get-ReconcileRegistrationBaseStatus $task) -cne 'OK' -or
         $task.Definition.Triggers.Count -ne 0 -or
-        (Get-ReconcileDemandActionStatus $task (!$pending)) -cne 'OK') {
+        (Get-ReconcileDemandActionStatus $task (!$pending) ([ref]$shell)) -cne 'OK') {
         throw 'PROJECT_DEMAND_TASK_UNPROVEN'
     }
-    # The update changes arguments, so the preserved fields must already match.
-    $priorAction = $task.Definition.Actions.Item(1)
-    if ($priorAction.Path -cne $action.Path -or $priorAction.WorkingDirectory -cne $action.WorkingDirectory) {
-        throw 'PROJECT_DEMAND_TASK_UNPROVEN'
-    }
-    $image = Get-ResetSnapshot $task $true $true
-    $history = Get-RebindHistory $task
+    $arguments = [Environment]::GetEnvironmentVariable(
+        'AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_' + [Array]::IndexOf($trustedPowerShellPaths, $shell))
+    if (!$arguments) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    if ($newArguments) { $newArguments.Value = $arguments }
+    $image = Get-ResetSnapshot $task $true
+    $history = Get-RebindHistory $task $pending
     # The historical install reserved only an absent task. An exact idle
     # demand registration with intact never-run history proves installation
     # without a run. A marker alongside migration history remains ambiguous.
@@ -5661,7 +5646,7 @@ function Get-RebindSnapshot($task, $state) {
         task = $image; history = $history; pending = $pending; d5 = (Get-RebindD5);
         journal = Get-RebindHash (Get-RebindHistoricalJournal $state);
         target = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA;
-        newAction = Get-RebindHash $env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS
+        newAction = Get-RebindHash $arguments
     })
 }
 
@@ -5674,9 +5659,7 @@ try {
     $pending = Get-ResetAutostartMarker $key
     if ($taskState -cnotin @('DEMAND_READY', 'DEMAND_DISABLED') -or
         $journalState -cnotin @('FRESH', 'COMPLETE') -or
-        ($d5State -cnotin @('ABSENT', 'DISABLED_ATTESTED', 'ENABLED_ATTESTED') -and !$d5Evidence) -or
-        !(Test-RebindConfig) -or !(Test-DemandRuntime) -or
-        !(Test-TrustedPowerShell $env:AI_COMMERCE_TASK_POWERSHELL)) {
+        !(Test-RebindConfig) -or !(Test-DemandRuntime)) {
         if ($pending) { 'PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED' }
         else { 'PROJECT_DEMAND_TASK_UNPROVEN' }
         exit
@@ -5701,28 +5684,25 @@ try {
     $key.SetValue('ProjectDemandRebind', $snapshot, [Microsoft.Win32.RegistryValueKind]::String)
     $key.Flush()
     $current = Read-Registration
+    $arguments = $null
     if ($key.GetValue('ProjectDemandRebind') -cne $snapshot -or
-        (Get-RebindSnapshot $current $key) -cne $snapshot -or !(Test-RebindConfig)) {
+        (Get-RebindSnapshot $current $key ([ref]$arguments)) -cne $snapshot -or !(Test-RebindConfig)) {
         'UNKNOWN_EFFECT'; exit
     }
 
     $before = ConvertFrom-Json -InputObject $snapshot -AsHashtable
     $definition = $current.Definition
-    $definition.Actions.Item(1).Arguments = $env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS
+    $definition.Actions.Item(1).Arguments = $arguments
     $definition.Settings.Enabled = $true
-    $action.Arguments = $env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS
-    $acl = $current.GetSecurityDescriptor(7)
+    $action.Arguments = $arguments
     # Update only, preserve the OS-managed permissions and suppress registration triggers.
     $null = $folder.RegisterTaskDefinition($name, $definition, 52, $null, $null, 3, $null)
     $after = Read-Registration
-    if (!(Test-Registration $after) -or $after.Definition.Actions.Item(1).Arguments -cne $action.Arguments -or
-        !(Test-ResetIdle $after) -or !(Get-ResetSnapshot $after $true)) {
+    if (!(Test-Registration $after) -or !(Test-ResetIdle $after) -or !(Get-ResetSnapshot $after $true)) {
         'UNKNOWN_EFFECT'; exit
     }
-    $historyAfter = Get-RebindHistory $after
-    if ($after.GetSecurityDescriptor(7) -cne $acl -or
-        $historyAfter.last -ne $before.history.last -or $historyAfter.result -ne $before.history.result -or
-        $historyAfter.missed -ne $before.history.missed -or
+    $historyAfter = Get-RebindHistory $after $before.pending
+    if ($historyAfter.last -ne $before.history.last -or $historyAfter.never -ne $before.history.never -or
         (Get-RebindD5) -cne $before.d5 -or
         (Get-RebindHash (Get-RebindHistoricalJournal $key)) -cne $before.journal -or
         (Get-ResetAutostartMarker $key) -ne $before.pending -or
@@ -5760,20 +5740,20 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
             or (snapshot is not None and re.fullmatch(r"[A-F0-9]{64}", snapshot) is None)):
         return fallback
     try:
-        old, old_candidates = _clean_target(owner)
-        _clean_require_unlocked(old)
+        # The old target supplies the prior action pin. The caller checks
+        # live Chrome against the configured target under the launch slot.
+        old, old_candidates = _clean_target(owner, inspect_profile=False)
         trusted = _trusted_powershells()
-        with _prefer_installed_powershell():
-            shell = _powershell()
-        if shell not in trusted:
-            return fallback
-        env = _clean_task_environment(owner, old, old_candidates, shell, trusted=trusted, include_legacy=True,
+        shell = trusted[0]
+        env = _clean_task_environment(owner, old, old_candidates, shell, trusted=trusted,
                                       rebind_target=target)
         env.update(_clean_supervisor_task_pins())
-        _, arguments = _clean_demand_action(shell, _clean_launcher(owner, target, candidates))
+        launcher = _clean_launcher(owner, target, candidates)
+        for index, registered_shell in enumerate(trusted):
+            _, arguments = _clean_demand_action(registered_shell, launcher)
+            env[f"AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_{index}"] = arguments
         env.update(AI_COMMERCE_PROJECT_DEMAND_CONFIG=str(target.config_path),
                    AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA=target.config_sha256,
-                   AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS=arguments,
                    AI_COMMERCE_PROJECT_DEMAND_PROFILE=str(target.user_data_dir),
                    AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT=snapshot or "")
         result = subprocess.run(
@@ -5904,11 +5884,14 @@ _CLEAN_RECONCILE_D5_VALUES = frozenset({
     "UNVERIFIED_CUSTODY", "UNVERIFIED_SCRIPT",
 })
 _CLEAN_ATTESTED_D5 = frozenset({"ABSENT", "ENABLED_ATTESTED", "DISABLED_ATTESTED"})
+_PROJECT_D5_ISOLATION_STATES = _CLEAN_RECONCILE_D5_VALUES - {
+    "ABSENT", "UNVERIFIED_MULTIPLE", "UNVERIFIED_MOVED", "UNVERIFIED_STATE",
+}
 
 
 def _project_d5_isolated(receipt: dict[str, str]) -> bool:
-    return (receipt.get("d5") in _CLEAN_ATTESTED_D5
-            or (receipt.get("d5") == "UNVERIFIED_EXE_PATH" and receipt.get("d5_isolation") == "VERIFIED"))
+    d5 = receipt.get("d5")
+    return d5 == "ABSENT" or (d5 in _PROJECT_D5_ISOLATION_STATES and receipt.get("d5_isolation") == "VERIFIED")
 
 
 def _clean_supervisor_task_pins() -> dict[str, str]:
@@ -5942,7 +5925,8 @@ def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
         except AcquisitionBlocked:
             powershell = trusted[0]
     child_env = _clean_task_environment(owner, target, candidates, powershell,
-                                        trusted=trusted, include_legacy=True)
+                                        trusted=trusted, include_legacy=True,
+                                        rebind_target=project_target if project_target != target and not forensic else None)
     child_env.update(_clean_supervisor_task_pins())
     if project_target is not None and not forensic:
         child_env["AI_COMMERCE_PROJECT_DEMAND_PROFILE"] = str(project_target.user_data_dir)
@@ -5987,7 +5971,8 @@ def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
             return fallback
         if data == {"error": "WINDOWS_OWNER_CONTEXT_UNVERIFIED"}:
             return {"error": "WINDOWS_OWNER_CONTEXT_UNVERIFIED"}
-        if (project_target is not None and not forensic and data.get("d5") == "UNVERIFIED_EXE_PATH"
+        if (project_target is not None and not forensic and type(data.get("d5")) is str
+                and data["d5"] in _PROJECT_D5_ISOLATION_STATES
                 and "d5_isolation" in data):
             fields["d5_isolation"] = {"VERIFIED"}
         if (data.keys() == fields.keys()
