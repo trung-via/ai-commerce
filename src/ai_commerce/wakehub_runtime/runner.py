@@ -1254,19 +1254,18 @@ def _owned_chrome_process(inventory: tuple, desktop: str) -> tuple[str, int]:
     return digest([desktop, pid, created]), created
 
 
-def _supervised_desktop(session: int, sid: str) -> str:
+def _supervised_desktop(session: int, _sid: str) -> str:
     _require(os.name == "nt" and not any(
         os.environ.get(key) for key in (
             "CI", "GITHUB_ACTIONS", "GITHUB_RUN_ID", "GITHUB_EVENT_PATH", "TF_BUILD", "BUILD_BUILDID",
         )
     ) and not any(key.startswith("AI_COMMERCE_GIT_GUARD_") for key in os.environ),
              "LOCAL_OPERATOR_ONLY")
-    # The acquisition path already binds the process token SID to this session.
     # Keep the same logon commitment across lock/unlock and process restarts.
-    return _active_logon(session)[2]
+    return _active_logon(session)[1]
 
 
-def _active_logon(session: int | None = None) -> tuple[int, str, str]:
+def _active_logon(session: int | None = None) -> tuple[int, str]:
     """Read the active WTS logon without acquiring an input desktop."""
     _require(os.name == "nt", "WINDOWS_INTERACTIVE_REQUIRED")
     import ctypes
@@ -1302,7 +1301,7 @@ def _active_logon(session: int | None = None) -> tuple[int, str, str]:
         _require(bool(rows) and 0 < count.value <= 256, "WINDOWS_INTERACTIVE_REQUIRED")
         active = [rows[i].id for i in range(count.value) if rows[i].state == 0]  # WTSActive
         _require(bool(active) or session is not None, "WINDOWS_INTERACTIVE_REQUIRED")
-        _require(len(active) == 1 if session is None else session in active,
+        _require(len(active) == 1 and (session is None or session == active[0]),
                  "CHROME_INTERACTIVE_SESSION_CONFLICT")
         if session is None:
             session = active[0]
@@ -1325,7 +1324,7 @@ def _active_logon(session: int | None = None) -> tuple[int, str, str]:
         _require(info.level == 1 and data.id == session and data.state == 0
                  and 0 < data.logon <= data.current,
                  "WINDOWS_INTERACTIVE_REQUIRED")
-        return session, data.domain + "\\" + data.user, digest([session, data.logon])
+        return session, digest([session, data.logon])
     finally:
         free(raw)
 
@@ -2155,7 +2154,7 @@ def _project_chrome_config_digest(owner: tuple, env: chrome_acquisition.ChromeEn
 
 
 def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_held: bool = False) -> str:
-    """Check an idle, exact native demand task and return its expected action pin."""
+    """Check an idle native demand task and return its attested current action pin."""
     acq = chrome_acquisition
     project = isinstance(target, acq._ConfiguredDemandTarget)
     receipt = acq._clean_reconcile_read(owner, target, candidates, project_target=target) if project else (
@@ -2166,17 +2165,18 @@ def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_h
     isolated = (acq._project_d5_isolated(receipt) if project else receipt.get("d5") in acq._CLEAN_ATTESTED_D5)
     _require(task == "DEMAND_READY" and receipt.get("journal") in ("FRESH", "COMPLETE") and isolated,
              "CHROME_DEMAND_TASK_UNPROVEN")
-    _require(acq._clean_task(owner, target, candidates, install=False) == "ALREADY_ENROLLED",
-             "CHROME_DEMAND_TASK_UNPROVEN")
     shell = acq._demand_powershell(owner, target, candidates)
     gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(owner, target, candidates))
+    pin = acq._clean_demand_action_pin(gui, arguments)
     # Probe the existing launch lane. Release it before RunEx so the demand
     # action can acquire its own mutex and perform its native checks.
     with nullcontext() if launch_slot_held else acq._clean_supervisor_slot():
         if project:
             _require(not acq._clean_launch_pending(), _LAUNCH_UNKNOWN)
         _require(not acq._clean_pending(acq._CLEAN_TASK_PENDING), "CHROME_DEMAND_TASK_UNRESOLVED")
-    return digest([str(gui), arguments])
+        _require(acq._clean_task(owner, target, candidates, install=False, action_pin=pin) == "ALREADY_ENROLLED",
+                 "CHROME_DEMAND_TASK_UNPROVEN")
+    return pin
 
 
 def _project_demand_preflight(owner: tuple, env: chrome_acquisition.ChromeEnvironment, root: Path) -> None:
@@ -5970,7 +5970,8 @@ class _SupervisorChrome:
             txn.write_chrome(saved)
             return "SUPERVISOR_STOPPED"
         try:
-            code = chrome_acquisition._clean_task(owner, target, candidates, install=False, start=True)
+            code = chrome_acquisition._clean_task(owner, target, candidates, install=False, start=True,
+                                                 action_pin=task)
         except Exception:
             return _LAUNCH_UNKNOWN
         if code in _DEMAND_NOT_ATTEMPTED:
@@ -6811,7 +6812,7 @@ def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: s
         check_session()
         _require(_ready_demand_task(owner, target, candidates) == task
                  and sender.lifecycle_snapshot(hostops=True) == before, _LAUNCH_UNKNOWN)
-        code = acq._clean_task(owner, target, candidates, install=False, start=True)
+        code = acq._clean_task(owner, target, candidates, install=False, start=True, action_pin=task)
         if code in _DEMAND_NOT_ATTEMPTED and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw:
             _store_supervisor_deployment_value(_PROJECT_SETUP_START, None)
             _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
@@ -7509,24 +7510,12 @@ _STARTUP_STAGE_REASONS = {
 
 
 def _supervisor_owner_session() -> tuple[tuple[Path, int, str], str]:
-    """Bind the protected HostOps owner token to the active Windows logon."""
-    import ctypes as c
-    from ctypes import wintypes as w
-
+    """Resolve the scheduler's active session and the process's local Windows routes."""
     from ai_commerce.hostops_v3.security import windows_identity
 
     sid, elevated = windows_identity()
-    _require(not elevated and re.fullmatch(r"S-1-(?:\d+-){1,14}\d+", sid)
-             and sid not in {"S-1-5-18", "S-1-5-19", "S-1-5-20"},
-             "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
-    session, name, desktop = _active_logon()
-    secur = c.WinDLL("secur32", use_last_error=True)
-    secur.GetUserNameExW.argtypes = [c.c_int, w.LPWSTR, c.POINTER(w.DWORD)]
-    secur.GetUserNameExW.restype = w.BOOL
-    size = w.DWORD(512)
-    current_name = c.create_unicode_buffer(size.value)
-    _require(secur.GetUserNameExW(2, current_name, c.byref(size))
-             and current_name.value == name, "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+    _require(not elevated and sid, "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+    session, desktop = _active_logon()
     return (chrome_acquisition._native_local_app_data(), session, sid), desktop
 
 
