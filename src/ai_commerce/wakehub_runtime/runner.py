@@ -2208,15 +2208,16 @@ def _project_demand_preflight(owner: tuple, env: chrome_acquisition.ChromeEnviro
             if probe in acq._PROJECT_DEMAND_PREFLIGHT_HOLDS:
                 raise RuntimeHold(probe) from None
             if probe == _PROJECT_DEMAND_ALREADY_READY:
+                # Rebind can reuse the registration without proving launch isolation.
+                _ready_demand_task(owner, target, candidates, launch_slot_held=True)
                 return
         raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from exc
 
 
-def _rebind_project_demand_task(sender: NativeChrome9444, owner: tuple, desktop: str, before: tuple,
+def _rebind_project_demand_task(owner: tuple, env: chrome_acquisition.ChromeEnvironment, root: Path,
                                 authorize: Callable[[], None]) -> str:
-    """Advance only the exact D5 task setup, leaving any verified Chrome untouched."""
+    """Update the selected task while excluding competing native effects."""
     acq = chrome_acquisition
-    root, env = sender.repository_root, sender.environment
     target, candidates = _demand_target(owner, env, project_root=root)
 
     def check_pending():
@@ -2226,32 +2227,38 @@ def _rebind_project_demand_task(sender: NativeChrome9444, owner: tuple, desktop:
         _require(marker in ("ABSENT", "PRESENT"), _LAUNCH_UNKNOWN)
         _require(marker != "PRESENT", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED")
 
+    def check_native():
+        try:
+            with acq._prefer_installed_powershell():
+                inventory = acq._query_windows(9444, demand_claims=True)
+                state, identity = acq._observe_9444_inventory(
+                    env, inventory, session=owner[1], sid=owner[2], for_adoption=False, allow_no_listener=True)
+                acq._verify_google_chrome(target)
+                acq._observe_legacy_profile_markers(env, *owner, "ABSENT" if state == "ABSENT" else "OWNED", identity)
+        except (OSError, ValueError, HandoffBlocked):
+            raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
+
     with acq._clean_supervisor_slot():
         check_pending()
-        try:
-            _ready_demand_task(owner, target, candidates, launch_slot_held=True)
-        except (OSError, ValueError) as exc:
-            reason = str(exc)
-            if reason == _LAUNCH_UNKNOWN:
-                return _PROJECT_DEMAND_REBIND_UNKNOWN
-            if reason in acq._PROJECT_DEMAND_PREFLIGHT_HOLDS - {"PROJECT_DEMAND_ACTION_UNPROVEN"}:
-                raise RuntimeHold(reason) from None
-        else:
-            return _PROJECT_DEMAND_ALREADY_READY
         snapshot = acq._clean_project_rebind(owner, target, candidates)
         if snapshot == "UNKNOWN_EFFECT":
             return _PROJECT_DEMAND_REBIND_UNKNOWN
         if snapshot == _PROJECT_DEMAND_ALREADY_READY:
+            check_native()
             return snapshot
         _require(re.fullmatch(r"[A-F0-9]{64}", snapshot) is not None, snapshot)
-        check_pending()
-        current = sender.lifecycle_snapshot(hostops=True)
-        _require(current == before and current[1][5] == desktop, "PROJECT_CHROME_UNVERIFIED")
         authorize()
+        check_pending()
+        check_native()
         code = acq._clean_project_rebind(owner, target, candidates, snapshot=snapshot)
         if code == "UNKNOWN_EFFECT":
             return _PROJECT_DEMAND_REBIND_UNKNOWN
         _require(code == _PROJECT_DEMAND_REBOUND, code)
+        try:
+            check_pending()
+            check_native()
+        except (OSError, ValueError):
+            return _PROJECT_DEMAND_REBIND_UNKNOWN
     return _PROJECT_DEMAND_REBOUND
 
 
@@ -6666,11 +6673,35 @@ def _selected_project_enrollment(base: Path) -> Path:
     return selected
 
 
-def _verify_project_journal(runtime: _RuntimeConfig) -> None:
+def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False) -> None:
     journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
-    journal.enrolled_origin(registration, sid, for_retirement=True)
-    with journal._registered_snapshot(registration, sid) as (db, _, _, _):
-        if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
+    if not rebind:
+        journal.enrolled_origin(registration, sid, for_retirement=True)
+    with journal._registered_snapshot(registration, sid) as (db, _, decisions, _):
+        if db is None:
+            return
+        if rebind:
+            # Native markers cannot account for a lost RunEx reply held only in SQLite.
+            schemas = dict(db.execute("SELECT name, sql FROM sqlite_master "
+                                      "WHERE name IN ('chrome_lifecycle', 'events') AND type='table'"))
+            if "chrome_lifecycle" in schemas:
+                _require(schemas["chrome_lifecycle"] == _CHROME_TABLE, "PROJECT_JOURNAL_CONFLICT")
+                rows = db.execute("SELECT singleton, record FROM chrome_lifecycle").fetchall()
+                _require(len(rows) == 1 and rows[0][0] == 1, "PROJECT_JOURNAL_CONFLICT")
+                chrome = _decode_unique(rows[0][1])
+                _validate_chrome(chrome)
+                _require(chrome["launch"] is None, _LAUNCH_UNKNOWN)
+            else:
+                _require(db.execute("PRAGMA user_version").fetchone() == (2,), "PROJECT_JOURNAL_CONFLICT")
+            _require(schemas.get("events") == _TABLES["events"] and db.execute(
+                "SELECT 1 FROM events WHERE json_extract(record, '$.status') IN ('RESERVED', 'UNKNOWN_EFFECT') "
+                "OR json_extract(record, '$.evidence.local_route.readiness')=? LIMIT 1",
+                (_PRELOAD_RESERVED,)).fetchone() is None, "PROJECT_JOURNAL_CONFLICT")
+            if decisions:
+                _require(db.execute("SELECT 1 FROM decision_outbox "
+                                    "WHERE state IN ('RECEIVER_RESERVED', 'EFFECT_RESERVED', 'UNKNOWN') LIMIT 1"
+                                    ).fetchone() is None, "PROJECT_JOURNAL_CONFLICT")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
             for chat_id, record in db.execute("SELECT chat_id, record FROM project_wakes"):
                 saved = _ProjectReservation.read(record, chat_id)
                 _require(saved.phase == "UI_TURN_OBSERVED" or
@@ -6870,6 +6901,46 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         env, chrome_config = selected
         _require(prior is None or Path(prior.raw["chrome_config"]) == env.config_path,
                  "PROJECT_CONFIG_CONFLICT")
+    except RuntimeHold:
+        raise
+    except (OSError, ValueError, HandoffBlocked):
+        raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
+
+    def verify_selection() -> None:
+        current = read_project()
+        _require((current.raw if current else None) == (prior.raw if prior else None), "PROJECT_CONFIG_CONFLICT")
+
+    def verify_journal(*, rebind: bool = False) -> None:
+        if not rebind:
+            verify_selection()
+        try:
+            if prior is None or (rebind and not os.path.lexists(journal_path)):
+                _require(not any(os.path.lexists(journal_path.with_name(journal_path.name + suffix))
+                                 for suffix in ("", ".lock", "-journal", "-wal", "-shm")), "PROJECT_JOURNAL_CONFLICT")
+            else:
+                _verify_project_journal(prior, rebind=rebind)
+        except (OSError, ValueError, sqlite3.Error, HandoffBlocked, PrivateStateError) as exc:
+            if isinstance(exc, RuntimeHold) and str(exc) == _LAUNCH_UNKNOWN:
+                raise
+            raise RuntimeHold("PROJECT_JOURNAL_CONFLICT") from None
+
+    if allow_demand_task_rebind is True:
+        _require(allow_setup_chrome_start is False, "PROJECT_DEMAND_POLICY_UNPROVEN")
+        verify_journal(rebind=True)
+
+        def authorize_rebind() -> None:
+            authorize()
+            verify_selection()
+
+        code = _rebind_project_demand_task(owner, env, root, authorize_rebind)
+        if code == _PROJECT_DEMAND_REBOUND:
+            try:
+                verify_selection()
+            except RuntimeHold:
+                return _PROJECT_DEMAND_REBIND_UNKNOWN
+        return code
+
+    try:
         sender = NativeChrome9444(root, env, supervised=True, adopted_config=chrome_config, project_demand=True)
         before = sender.lifecycle_snapshot(hostops=True)
         _require(before[1][:3] == owner and before[1][5] == desktop, "PROJECT_CHROME_UNVERIFIED")
@@ -6880,28 +6951,6 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
     except (OSError, ValueError, HandoffBlocked):
         raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
 
-    def verify_journal() -> None:
-        current = read_project()
-        _require((current.raw if current else None) == (prior.raw if prior else None), "PROJECT_CONFIG_CONFLICT")
-        try:
-            if prior is None:
-                _require(not any(os.path.lexists(journal_path.with_name(journal_path.name + suffix))
-                                 for suffix in ("", ".lock", "-journal", "-wal", "-shm")), "PROJECT_JOURNAL_CONFLICT")
-            else:
-                _verify_project_journal(prior)
-        except (OSError, ValueError, sqlite3.Error, HandoffBlocked, PrivateStateError) as exc:
-            if isinstance(exc, RuntimeHold) and str(exc) == _LAUNCH_UNKNOWN:
-                raise
-            raise RuntimeHold("PROJECT_JOURNAL_CONFLICT") from None
-
-    if allow_demand_task_rebind is True:
-        _require(allow_setup_chrome_start is False, "PROJECT_DEMAND_POLICY_UNPROVEN")
-
-        def authorize_rebind() -> None:
-            verify_journal()
-            authorize()
-
-        return _rebind_project_demand_task(sender, owner, desktop, before, authorize_rebind)
     verify_journal()
     resolved = resolve()
     _require(resolved[0] == (env.config_path if prior is None else config), "PROJECT_CONFIG_CONFLICT")
