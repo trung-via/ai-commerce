@@ -179,6 +179,24 @@ class WakeHubProjectActivationTests(unittest.TestCase):
     def test_verified_synthetic_dispatch_binds_rebind_only(self):
         self.check_verified_dispatch(allow_start=False, allow_rebind=True)
 
+    def test_verified_synthetic_dispatch_projects_preflight_holds(self):
+        for internal in (
+            "AUTOSTART_RUNTIME_UNAVAILABLE", "CHROME_DEMAND_TASK_BUSY",
+            "PROJECT_DEMAND_DEFINITION_UNPROVEN", "PROJECT_DEMAND_ACTION_UNPROVEN",
+            "PROJECT_DEMAND_TASK_CONFLICT", "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+            "PROJECT_DEMAND_SNAPSHOT_DRIFT", "PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
+        ):
+            with self.subTest(internal=internal):
+                public = internal if internal in {"PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED"} else (
+                    "PROJECT_DEMAND_TASK_UNPROVEN"
+                )
+                self.check_verified_dispatch(allow_start=False, allow_rebind=True,
+                                             preflight_hold=(internal, public))
+
+    def test_verified_synthetic_dispatch_keeps_rebind_unknown(self):
+        self.check_verified_dispatch(allow_start=False, allow_rebind=True,
+                                     uncertain_code="PROJECT_DEMAND_REBIND_UNKNOWN")
+
     def test_exec_v1_event_reader_limit_is_exact(self):
         with self.dispatch() as (payload, env, _, _):
             event_path = Path(env["GITHUB_EVENT_PATH"])
@@ -241,7 +259,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                                              final=final, hold=code, reads=reads)
 
     def check_verified_dispatch(self, *, allow_start, allow_rebind=False, fault=None, final=False,
-                                hold=None, reads=4):
+                                hold=None, reads=4, preflight_hold=None, uncertain_code=None):
         from ai_commerce.hostops_v3 import contract, security
         from ai_commerce.wakehub_runtime import runner as runtime
 
@@ -274,6 +292,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             acl = Mock(side_effect=contract.Denied("ACL_UNSAFE"))
             source_pin = Mock(return_value=run["source_digest"])
             native_owner = Mock(return_value=owner)
+            owner_session = Mock(return_value=(owner, desktop))
             issued = int(runtime._timestamp(payload["comment"]["created_at"])) * 1000
             clock = Mock(return_value=issued * 1_000_000)
 
@@ -312,7 +331,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 "changed-event": lambda: event_path.write_text(
                     json.dumps(dict(payload, changed="private fixture details")), encoding="utf-8"),
                 "source-drift": lambda: setattr(source_pin, "return_value", "f" * 64),
-                "wrong-owner": lambda: setattr(native_owner, "return_value", (temp, 7, "S-1-5-21-18")),
+                "wrong-owner": lambda: setattr(owner_session, "return_value", ((temp, 8, owner[2]), desktop)),
                 "rest-unavailable": lambda: setattr(rest_open, "side_effect", URLError("private REST details")),
                 "rest-incomplete": lambda: setattr(rest_open, "side_effect", IncompleteRead(b"private REST details")),
                 "rest-grant-number": lambda: github[issue_url].update(body=json.dumps(numeric_grant)),
@@ -328,12 +347,16 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 if final:
                     faults[fault]()
                 authorize()
+                if preflight_hold:
+                    raise runtime.RuntimeHold(preflight_hold[0])
                 return effect()
 
             status, effect_code = (("UNKNOWN_EFFECT", runtime._LAUNCH_UNKNOWN) if allow_start else (
                 "OBSERVED", runtime._PROJECT_DEMAND_REBOUND if allow_rebind else runtime._PROJECT_ACTIVATED))
-            if hold:
+            if hold or preflight_hold:
                 status = "HOLD"
+            if uncertain_code:
+                status, effect_code = "UNKNOWN_EFFECT", uncertain_code
             health = "CHROME_ABSENT" if allow_start or allow_rebind else "CHROME_OWNED"
             effect = Mock(return_value=effect_code)
             native = Mock(side_effect=activate)
@@ -342,10 +365,12 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 (hostops, "_supervisor_expected_registration", Mock(return_value=(temp / "pythonw.exe", "args"))),
                 (hostops, "_supervisor_task", Mock(return_value=run["instance"])),
                 (hostops, "_read_supervisor_health", Mock(return_value={"pid": 5, "health": health})),
-                (hostops, "_supervisor_upgrade_enrollment_pending", Mock(return_value=False)),
+                (hostops, "_supervisor_upgrade_enrollment_pending",
+                 Mock(side_effect=AssertionError("task-only Rebind read legacy enrollment")) if allow_rebind
+                 else Mock(return_value=False)),
                 (security, "windows_acl", acl),
                 (acquisition, "_native_operator", native_owner),
-                (runtime, "_supervisor_owner_session", Mock(return_value=(owner, desktop))),
+                (runtime, "_supervisor_owner_session", owner_session),
                 (runtime, "_supervisor_slot", lambda name: nullcontext()),
                 (runtime, "_supervisor_deployment_value", lambda name: json.dumps(run) if name == "Run" else None),
                 (runtime, "_resolve_runtime_config", Mock(return_value=(config, pin))),
@@ -363,12 +388,13 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 raw = output.read_bytes()
                 self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
             self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
-            self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": hold or effect_code,
+            public_code = preflight_hold[1] if preflight_hold else hold or effect_code
+            self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": public_code,
                 "source_sha": sha, "workflow_sha": sha, "run_id": "937", "run_attempt": "1"})
             self.assertEqual(output.read_bytes(), raw)
             self.assertEqual([item.args[0].full_url for item in rest_open.call_args_list],
                              ([issue_url, comment_url] * 2)[:reads])
-            if hold:
+            if hold or preflight_hold:
                 effect.assert_not_called()
             else:
                 effect.assert_called_once_with()
@@ -377,7 +403,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 native.assert_not_called()
             else:
                 native.assert_called_once()
-                owner_checks = int(fault != "source-drift") + int(not allow_rebind)
+                owner_checks = 0 if allow_rebind else 1 + int(fault != "source-drift")
                 self.assertEqual(native_owner.call_args_list,
                                  [call(protocol_only=not allow_start)] * owner_checks)
 
@@ -5205,6 +5231,27 @@ $out | ConvertTo-Json -Compress
         absent = self.dispatch()
         self.assertEqual((absent["status"], absent["code"]),
                          ("HOLD", "SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT"))
+        standby = self.runtime.NativeChrome9444(self.workspace, env, supervised=True, legacy_health_only=True)
+        with (
+            patch.object(self.runtime, "_observe_only_config", return_value=(standby, self.config_pin)),
+            patch.object(acquisition, "_read_pinned_legacy_json", return_value=(value, "a" * 64)),
+            patch.object(acquisition, "_trusted_powershells", return_value=(self.root / "pwsh.exe",)),
+            patch.object(acquisition, "_clean_supervisor_slot", side_effect=nullcontext),
+            patch.object(acquisition, "_clean_launch_pending", return_value=False),
+            patch.object(acquisition, "_clean_pending", return_value=False),
+            patch.object(acquisition, "_clean_task", return_value="ALREADY_ENROLLED") as demand,
+        ):
+            proven = self.dispatch()
+            self.assertEqual((proven["status"], proven["code"]), (
+                "OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
+            ))
+            self.assertFalse(proven["wake_sent"])
+            self.assertFalse(proven["exact_chat_verified"])
+            self.assertIsInstance(demand.call_args.args[1], acquisition._ConfiguredDemandTarget)
+            self.values[self.runtime._PROJECT_SETUP_START] = "unresolved"
+            self.assertEqual(self.dispatch(), absent)
+            self.values.pop(self.runtime._PROJECT_SETUP_START)
+            demand.assert_called_once()
         self.publish_health(nonce=nonce, mode=self.runtime._CHROME_HEALTH_ONLY, health="CHROME_OWNED")
         with patch.object(hostops, "_supervisor_upgrade_chrome_pin", return_value="2" * 64):
             receipt = self.dispatch()
@@ -5216,7 +5263,7 @@ $out | ConvertTo-Json -Compress
         self.assertEqual({call.args for call in selected.call_args_list},
                          {(local, self.workspace, self.owner[2])})
         verify.assert_called_with(env)
-        self.config_read.assert_not_called()
+        self.config_read.assert_called_once()
         self.assertFalse(runtime_config.parent.exists())
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual(self.modes.count("install"), 1)
@@ -5274,7 +5321,7 @@ $out | ConvertTo-Json -Compress
     def test_reuse_needs_matching_live_source_owner_and_fresh_health(self):
         self.state = self.instance
         self.values["Run"] = json.dumps({**self.intent(self.nonce), "instance": self.instance})
-        self.publish_health()
+        self.publish_health(health="CHROME_OWNED")
         receipt = self.dispatch()
         self.assertEqual((receipt["status"], receipt["code"], receipt["source_sha"]),
                          ("OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED", self.sha))
@@ -5627,7 +5674,13 @@ $out | ConvertTo-Json -Compress
         self.assertIsNone(self.values["StartPending"])
         self.assertEqual(json.loads(self.values["Run"])["config"], str(self.config))
         self.assertFalse(journal.exists())
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        reused = self.dispatch()
+        expected_reuse = (
+            ("HOLD", "SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT") if browser_absent
+            else ("OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        )
+        self.assertEqual((reused["status"], reused["code"]), expected_reuse)
+        self.assertFalse(reused["wake_sent"])
         self.launch.assert_called_once()
 
     def test_project_transition_replaces_live_same_source_observer(self):
@@ -6375,7 +6428,9 @@ $out | ConvertTo-Json -Compress
         self.assertEqual(self.dispatch(), receipt)
         self.store.assert_not_called()
         self.publish_health(nonce=nonce)
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        reconciled = self.dispatch()
+        self.assertEqual((reconciled["status"], reconciled["code"]),
+                         ("HOLD", "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT"))
         self.assertIsNone(self.values["StartPending"])
         self.assertEqual(json.loads(self.values["Run"]), {**self.intent(nonce), "instance": self.instance})
         self.assertEqual(set(self.modes), {"inspect"})
@@ -6392,7 +6447,10 @@ $out | ConvertTo-Json -Compress
         self.assertEqual(self.dispatch()["code"], "WINDOWS_INTERACTIVE_REQUIRED")
         nonce = json.loads(self.values["StartPending"])["nonce"]
         self.publish_health(nonce=nonce)
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        reconciled = self.dispatch()
+        self.assertEqual((reconciled["status"], reconciled["code"]),
+                         ("HOLD", "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT"))
+        self.assertIsNone(self.values["StartPending"])
         self.launch.assert_called_once()
 
     def dispatch_recovery(self):
@@ -11222,7 +11280,12 @@ def test_project_activation_protected_workflow_sanitizer_offline(tmp_path):
     add(context({"allow_demand_task_rebind": True}), dict(receipt, code="PROJECT_DEMAND_TASK_REBOUND"), True)
     add(context({"allow_demand_task_rebind": True}), dict(receipt, code="PROJECT_DEMAND_TASK_ALREADY_READY"), True)
     add(context({}), dict(receipt, status="HOLD", code="PROJECT_SELECTION_UNPROVEN"), True)
-    add(context({"allow_demand_task_rebind": True}), dict(receipt, status="UNKNOWN_EFFECT", code="PROJECT_DEMAND_REBIND_UNKNOWN"), True)
+    rebind = context({"allow_demand_task_rebind": True})
+    for code in ("PROJECT_DEMAND_TASK_UNPROVEN", "PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED"):
+        add(rebind, dict(receipt, status="HOLD", code=code), True)
+    add(rebind, dict(receipt, status="HOLD", code="PROJECT_DEMAND_CLAIM_UNRESOLVED"), False)
+    add(rebind, dict(receipt, status="UNKNOWN_EFFECT", code="PROJECT_DEMAND_REBIND_UNKNOWN"), True)
+    add(rebind, dict(receipt, status="HOLD", code="PROJECT_DEMAND_REBIND_UNKNOWN"), False)
     for mutation in ({"wake_sent": True}, {"run_id": "43"}, {"run_attempt": "2"}, {"workflow_sha": "b"*40},
                      {"source_sha": "b"*40}, {"approval_comment_id": 24}, {"issue_number": 20},
                      {"status": "HOLD"}, {"code": "ARBITRARY_PRIVATE_DETAIL"}, {"private_path": "SECRET"},

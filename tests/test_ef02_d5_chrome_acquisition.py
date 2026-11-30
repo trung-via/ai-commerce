@@ -1,6 +1,7 @@
 """D5 Chrome Acquisition: synthetic and read-only checks; never launch Chrome."""
 from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
+import hashlib
 import json
 import re
 import os
@@ -774,11 +775,14 @@ def test_probe_owned_requires_handshake(monkeypatch, tmp_path):
     assert handshake == [9222] and not spawns
 
 
-def test_launch_not_authorized_has_no_spawn(monkeypatch, tmp_path):
-    env = read(*fixture(tmp_path)[:3])
+@pytest.mark.parametrize(("opt_in", "allow_launch"), [(False, True), (True, False)])
+def test_launch_not_authorized_has_no_spawn(monkeypatch, tmp_path, opt_in, allow_launch):
+    config, repo, home, data = fixture(tmp_path)
+    config.write_text(json.dumps(dict(data, allow_launch=allow_launch)), encoding="utf-8")
+    env = read(config, repo, home)
     spawns, _ = _fake_windows_run(monkeypatch, states=[("ABSENT", None)])
     with pytest.raises(ca.AcquisitionBlocked, match="LAUNCH_NOT_AUTHORIZED"):
-        ca.run(env, launch=True, opt_in=False)
+        ca.run(env, launch=True, opt_in=opt_in)
     assert not spawns
 
 
@@ -4141,20 +4145,60 @@ function Get-AuthenticodeSignature($LiteralPath) {
     }
 
 
+@pytest.mark.parametrize(("stage", "expected"), [
+    ("prepare", "AUTOSTART_RUNTIME_UNAVAILABLE"),
+    ("dispatch", "UNKNOWN_EFFECT"),
+])
+def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, monkeypatch, tmp_path):
+    owner = (tmp_path, 7, _OPERATOR_SID)
+    base = tmp_path / "AI-Commerce"
+    chrome = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
+    target = ca._ConfiguredDemandTarget(
+        chrome, base / "Selected", "Default", "http://127.0.0.1:9444", 9444, base / "chrome.json", "a" * 64,
+    )
+    snapshot = "B" * 64
+
+    def choose_shell(*args):
+        if stage == "prepare":
+            raise ca.AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
+        return tmp_path / "pwsh.exe"
+
+    def transport(*args, env, **kwargs):
+        assert stage == "dispatch" and env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"] == snapshot
+        raise ca.AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
+
+    monkeypatch.setattr(ca, "_demand_powershell", choose_shell)
+    monkeypatch.setattr(ca, "_clean_supervisor_task_pins", dict)
+    monkeypatch.setattr(ca.subprocess, "run", transport)
+    assert ca._clean_project_rebind(owner, target, (chrome,), snapshot=snapshot) == expected
+
+
 @pytest.mark.parametrize("change, expected", [
     ("old-shell", "REBIND"), ("historic-owner", "REBIND"), ("metadata", "REBIND"), ("case-only", "REBIND"),
-    ("current", "READY"), ("current-blocked", "PROJECT_DEMAND_TASK_UNPROVEN"),
-    ("wrong-action", "PROJECT_DEMAND_TASK_UNPROVEN"), ("wrong-workdir", "PROJECT_DEMAND_TASK_UNPROVEN"),
-    ("instance", "PROJECT_DEMAND_TASK_UNPROVEN"), ("trigger", "PROJECT_DEMAND_TASK_UNPROVEN"),
-    ("owner", "PROJECT_DEMAND_TASK_UNPROVEN"), ("competing-task", "PROJECT_DEMAND_TASK_UNPROVEN"),
-    ("opaque-legacy", "PROJECT_DEMAND_TASK_UNPROVEN"),
+    ("current", "READY"), ("current-blocked", "PROJECT_DEMAND_ACTION_UNPROVEN"),
+    ("wrong-action", "PROJECT_DEMAND_ACTION_UNPROVEN"), ("wrong-workdir", "PROJECT_DEMAND_ACTION_UNPROVEN"),
+    ("wrong-profile", "PROJECT_DEMAND_ACTION_UNPROVEN"), ("wrong-port", "PROJECT_DEMAND_ACTION_UNPROVEN"),
+    ("wrong-task-path", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
+    ("multiple-actions", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
+    ("instance", "CHROME_DEMAND_TASK_BUSY"), ("trigger", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
+    ("owner", "PROJECT_DEMAND_DEFINITION_UNPROVEN"), ("competing-task", "PROJECT_DEMAND_TASK_CONFLICT"),
+    ("opaque-legacy", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("opaque-chrome-route", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("selected-profile", "PROJECT_DEMAND_TASK_CONFLICT"),
+    ("independent-running", "READY"), ("legacy-absent", "READY"), ("disabled-claim", "READY"),
+    ("file-independent", "READY"), ("file-conflict", "PROJECT_DEMAND_TASK_CONFLICT"),
+    ("disabled-running-claim", "PROJECT_DEMAND_TASK_CONFLICT"), ("unrelated-metadata", "READY"),
+    ("unrelated-shell", "READY"),
+    ("supervisor-metadata", "READY"), ("supervisor-drift", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("config-drift", "PROJECT_CONFIG_CONFLICT"),
+    ("runtime-unavailable", "AUTOSTART_RUNTIME_UNAVAILABLE"),
     ("launch-pending", "UNKNOWN_EFFECT"), ("install-pending", "UNKNOWN_EFFECT"),
     ("reset-incomplete", "UNKNOWN_EFFECT"), ("rebind-incomplete", "UNKNOWN_EFFECT"),
-    ("completed-current", "READY"), ("completed-rebind", "PROJECT_DEMAND_TASK_UNPROVEN"),
+    ("completed-current", "READY"), ("completed-rebind", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("corrupt-rebind", "UNKNOWN_EFFECT"), ("malformed-rebind", "UNKNOWN_EFFECT"),
     ("repeat-upgrades", "VERIFIED"), ("deployed-upgrades", "VERIFIED"),
 ])
-def test_project_demand_uses_current_task_and_preserves_pending_offline(change, expected):
+def test_project_demand_uses_current_task_and_preserves_pending_offline(change, expected, tmp_path):
     shell = shutil.which("pwsh")
     if not shell or os.name != "nt":
         pytest.skip("Windows PowerShell 7 path semantics required")
@@ -4168,9 +4212,8 @@ def test_project_demand_uses_current_task_and_preserves_pending_offline(change, 
         functions(native, "function Test-RegistrationBase", "function Test-SignedExecutable")
         + functions(native, "function Test-Registration(", "function Test-LegacyRegistration")
         + functions(native, "function Test-Ready(", "function Get-MigrationState")
-        + functions(native, "function Get-D5ActionResult", "function Get-D5Attestation(")
-        + functions(native, "function Test-9444TaskClaim", "function Test-ProjectDemandIsolation")
-        + functions(native, "function Test-ProjectDemandIsolation", "$key = $null\n$reserved")
+        + functions(native, "function Split-TaskArguments", "function Get-AttestedD5PowerShellActionResult")
+        + functions(native, "function Test-9444TaskClaim", "$key = $null\n$reserved")
     )
     transaction = native[native.index("$key = $null\n$reserved"):]
     transaction = transaction.replace(
@@ -4179,17 +4222,57 @@ def test_project_demand_uses_current_task_and_preserves_pending_offline(change, 
     )
     assert "CreateSubKey" not in transaction
     transaction = re.sub(r"\bexit\b", "return", transaction)
+    read = ca._CLEAN_9444_PROJECT_TASK_READ.removeprefix(ca._CLEAN_9444_PROJECT_TASK)
+    read = re.sub(r"\bexit\b", "return", read)
+    def assign(name, value):
+        return f"{name} = '{str(value).replace(chr(39), chr(39) * 2)}'\n"
+
+    owner = (Path(r"C:\Owner"), 7, _OPERATOR_SID)
+    config = tmp_path / "project.json"
+    config.write_bytes(b"synthetic selected configuration")
+    profile = owner[0] / "AI-Commerce" / "Selected-9444"
+    chrome = Path(r"C:\Current\Google\Chrome\Application\chrome.exe")
+    fixed = ca._ChromeTarget(chrome, owner[0] / "AI-Commerce" / ca._CLEAN_9444_PROFILE,
+                            "Default", "http://127.0.0.1:9444", 9444)
+    old_shell = Path(os.environ["ProgramFiles"]) / "PowerShell" / "7.0.1" / "pwsh.exe"
+    old_candidates = (Path(r"C:\Removed Installation\Google\Chrome\Application\chrome.exe"),
+                      Path(r"C:\Another\Google\Chrome\Application\chrome.exe"))
+    config_pin = hashlib.sha256(config.read_bytes()).hexdigest()
+    setup = assign("$env:AI_COMMERCE_TASK_CONFIGURED_PROFILE", profile)
+    setup += assign("$env:AI_COMMERCE_PROJECT_DEMAND_CONFIG", config)
+    setup += assign("$configPin", config_pin)
+    if change in ("file-independent", "file-conflict"):
+        legacy_script = tmp_path / "legacy.ps1"
+        port = "--remote-debugging-port=9333" if change == "file-independent" else "/Remote-Debugging-Port:9444"
+        legacy_script.write_text(
+            f"& 'C:\\Missing\\Google\\Chrome\\Application\\chrome.exe' '{port}' '--user-data-dir=C:\\Old-9333'\n",
+            encoding="utf-8",
+        )
+        setup += assign("$legacyFileArguments", f'-NoProfile -File "{legacy_script}"')
+    for prior, name, binding in ((False, "fixed", "PRIOR"), (True, "fixedOwner", "PRIOR_OWNER")):
+        old = ca._clean_launcher(owner, fixed, old_candidates, prior=prior)
+        setup += assign("$" + name, ca._clean_demand_action(old_shell, old)[1])
+        shell_slot = Path(r"C:\__SHELL_SLOT__")
+        chrome_slot = Path(r"C:\__CHROME_SLOT__")
+        template = ca._clean_launcher((owner[0], 7, "__HISTORICAL_SID__"), fixed, (chrome_slot,), prior=prior)
+        setup += assign(f"$env:AI_COMMERCE_PROJECT_DEMAND_{binding}", ca._clean_demand_action(shell_slot, template)[1])
+    for revision in "abcd":
+        target = ca._ConfiguredDemandTarget(
+            chrome, profile, "Default", "http://127.0.0.1:9444", 9444, config,
+            config_pin if revision == "a" else revision * 64,
+        )
+        launcher = ca._clean_launcher(owner, target, (chrome,))
+        setup += assign(f"$launcher{revision}", ca._clean_demand_action(Path(shell), launcher)[1])
     harness = r"""
 $ErrorActionPreference = 'Stop'
 $name = 'AI-Commerce-WakeHub-9444-Clean-S-1-5-21-42'
 $sid = 'S-1-5-21-42'
-$env:AI_COMMERCE_TASK_CONFIGURED_SHA = 'a' * 64
-$env:AI_COMMERCE_PROJECT_DEMAND_PRIOR = 'fixed launcher: {shell-slot} immutable trailer'
-$env:AI_COMMERCE_PROJECT_DEMAND_PRIOR_OWNER = 'fixed owner: {historical-sid} {shell-slot} immutable trailer'
+$env:AI_COMMERCE_TASK_CONFIGURED_SHA = $configPin
+$env:AI_COMMERCE_TASK_POWERSHELL = 'C:\Current\pwsh.exe'
 $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = ''
-$action = @{ Path = 'C:\Python\pythonw.exe'; WorkingDirectory = 'C:\Python'; Arguments = 'current launcher' }
+$action = @{ Path = 'C:\Python\pythonw.exe'; WorkingDirectory = 'C:\Python'; Arguments = $launchera }
 $entry = @{ Type = 0; Path = $action.Path; WorkingDirectory = $action.WorkingDirectory;
-    Arguments = 'fixed launcher: 7.7.2 immutable trailer' }
+    Arguments = $fixed }
 $actions = [pscustomobject]@{ Count = 1; Context = 'OwnerLabel'; Entry = $entry }
 $actions | Add-Member ScriptMethod Item { param($i) $this.Entry }
 $settings = @{ Enabled = $true; AllowDemandStart = $true; MultipleInstances = 2; RestartCount = 0;
@@ -4198,13 +4281,20 @@ $principal = @{ UserId = $sid; Id = 'OwnerLabel'; LogonType = 3; RunLevel = 0 }
 $task = [pscustomobject]@{ Name = $name; Path = '\' + $name; Enabled = $true; State = 3; Instances = 0;
     Definition = @{ Principal = $principal; Actions = $actions; Settings = $settings; Triggers = @() } }
 $task | Add-Member ScriptMethod GetInstances { param($flags) [pscustomobject]@{ Count = $this.Instances } }
-$legacy = [pscustomobject]@{ Name = 'Moved-D5-CDP-AtLogon'; Enabled = $false; State = 1; Instances = 0 }
+$legacyEntry = @{ Type = 0; Path = 'C:\Removed PowerShell\7.0\pwsh.exe';
+    WorkingDirectory = 'C:\Old Workdir With Unverified ACL';
+    Arguments = '-NoProfile -Command "& ''C:\Missing\Google\Chrome\Application\chrome.exe'' ''--remote-debugging-port=9333'' ''--user-data-dir=C:\Old-9333''"' }
+$legacyActions = [pscustomobject]@{ Count = 1; Entry = $legacyEntry }
+$legacyActions | Add-Member ScriptMethod Item { param($i) $this.Entry }
+$legacy = [pscustomobject]@{ Name = 'Moved-D5-CDP-AtLogon'; Enabled = $true; State = 3; Instances = 0;
+    Definition = @{ Principal = $principal; Actions = $legacyActions };
+    Xml = '<Task><Description>stale --remote-debugging-port=9444</Description></Task>' }
 $legacy | Add-Member ScriptMethod GetInstances { param($flags) [pscustomobject]@{ Count = $this.Instances } }
-$competing = [pscustomobject]@{ Name = 'Other-Task'; Xml = '<Arguments>--remote-debugging-port=9444</Arguments>' }
 function Get-ReconcileRelevantTasks {
     @{ Task = $task; Root = $true }
-    @{ Task = $legacy; Root = $false }
-    if ($case -ceq 'competing-task') { @{ Task = $competing; Root = $true } }
+    if ($case -cne 'legacy-absent') {
+        @{ Task = $legacy; Root = ($case -cin @('supervisor-metadata', 'supervisor-drift')) }
+    }
 }
 function Read-ResetJournal { $reset }
 $reset = @{ State = 'RESET_COMPLETE'; Backup = 'completed reset with a different task image' }
@@ -4221,20 +4311,71 @@ function Open-MigrationState($write) {
     $state
 }
 function Read-Registration { $task }
-function Test-DemandRuntime { $true }
-function Test-ProjectDemandConfig { $true }
+function Test-DemandRuntime { $case -cne 'runtime-unavailable' }
+function Test-TrustedPowerShell($image) {
+    if ($image -cne $env:AI_COMMERCE_TASK_POWERSHELL) { throw 'historical shell was queried' }
+    $true
+}
+function Test-SignedExecutable { throw 'historical executable was queried' }
+function Test-PathCustody { throw 'historical ACL was queried' }
 switch ($case) {
-    'historic-owner' { $entry.Arguments = 'fixed owner: S-1-5-21-91824 7.7 immutable trailer' }
+    'historic-owner' { $entry.Arguments = $fixedOwner }
     'metadata' { $task.Enabled = $false; $task.State = 1; $settings.Enabled = $false }
     'case-only' { $entry.Path = $action.Path.ToUpperInvariant(); $entry.WorkingDirectory += '\' }
     'current' { $entry.Arguments = $action.Arguments }
     'current-blocked' { $entry.Arguments = $action.Arguments; $settings.RunOnlyIfNetworkAvailable = $true }
     'wrong-action' { $entry.Arguments += '; arbitrary code' }
     'wrong-workdir' { $entry.WorkingDirectory = 'C:\Other' }
+    'wrong-profile' { $entry.Arguments = $fixed.Replace('WakeHub-9444-Clean', 'Other') }
+    'wrong-port' { $entry.Arguments = $fixed.Replace('--remote-debugging-port=9444', '--remote-debugging-port=9333') }
+    'wrong-task-path' { $task.Path = '\other\' + $name }
+    'multiple-actions' { $actions.Count = 2 }
     'instance' { $task.Instances = 1 }
     'trigger' { $task.Definition.Triggers = @(9) }
     'owner' { $principal.UserId = 'S-1-5-18' }
-    'opaque-legacy' { $legacy.Enabled = $true; $legacy.State = 3 }
+    'opaque-legacy' { $legacyEntry.Arguments = '-NoProfile -EncodedCommand eAB4AA==' }
+    'opaque-chrome-route' {
+        $legacy.Name = 'Other-Task'
+        $legacyEntry.Arguments = '-NoProfile -Command "& ''C:\Missing\Google\Chrome\Application\chrome.exe'' $env:D5_CDP_SWITCH"'
+    }
+    'competing-task' {
+        $legacy.Name = 'Other-Task'; $legacyEntry.Path = 'C:\Missing\chrome.exe'
+        $legacyEntry.Arguments = '"/ReMoTe-DeBuGgInG-PoRt" "9444"'
+    }
+    'selected-profile' { $legacyEntry.Arguments = $legacyEntry.Arguments.Replace('C:\Old-9333', $env:AI_COMMERCE_TASK_CONFIGURED_PROFILE) }
+    'independent-running' { $legacy.State = 4; $legacy.Instances = 1; $entry.Arguments = $action.Arguments }
+    'disabled-claim' {
+        $legacy.Enabled = $false; $legacyEntry.Arguments = '--remote-debugging-port=9444'; $entry.Arguments = $action.Arguments
+    }
+    'disabled-running-claim' {
+        $legacy.Enabled = $false; $legacyEntry.Arguments = '--remote-debugging-port=9444'; $legacy.Instances = 1
+    }
+    'unrelated-metadata' {
+        $legacy.Name = 'AI-Commerce-WakeHub-Other'; $legacyEntry.Path = 'C:\Windows\defrag.exe'
+        $legacyEntry.Arguments = ''; $entry.Arguments = $action.Arguments
+    }
+    'unrelated-shell' {
+        $legacy.Name = 'Owner-Maintenance'
+        $legacyEntry.Arguments = '-NoProfile -File "C:\Owner\AI-Commerce\Maintenance\Clear-Cache.ps1"'
+        $entry.Arguments = $action.Arguments
+    }
+    'supervisor-drift' {
+        $legacy.Name = 'AI-Commerce-WakeHub-Supervisor'; $legacyEntry.Path = 'C:\Current\pythonw.exe'
+        $legacyEntry.Arguments = 'unproven Supervisor bootstrap'
+    }
+    'supervisor-metadata' {
+        $legacy.Name = 'AI-Commerce-WakeHub-Supervisor'; $legacyEntry.Path = 'C:\Current\pythonw.exe'
+        $legacyEntry.WorkingDirectory = 'C:\Checkout'; $legacyEntry.Arguments = 'exact Supervisor bootstrap'
+        $env:AI_COMMERCE_9444_SUPERVISOR_IMAGE = $legacyEntry.Path
+        $env:AI_COMMERCE_9444_SUPERVISOR_ROOT = $legacyEntry.WorkingDirectory
+        $env:AI_COMMERCE_9444_SUPERVISOR_ARGUMENTS = $legacyEntry.Arguments
+        $entry.Arguments = $action.Arguments
+    }
+    'legacy-absent' { $entry.Arguments = $action.Arguments }
+    { $_ -cin @('file-independent', 'file-conflict') } {
+        $legacyEntry.Arguments = $legacyFileArguments; $entry.Arguments = $action.Arguments
+    }
+    'config-drift' { $env:AI_COMMERCE_TASK_CONFIGURED_SHA = '9' * 64 }
     'launch-pending' { $state.Entries.LaunchPending = 1 }
     'install-pending' { $state.Entries.AutostartPending = 1 }
     'reset-incomplete' { $reset.State = 'RESET_INCOMPLETE' }
@@ -4256,23 +4397,11 @@ switch ($case) {
         if ($_ -ceq 'corrupt-rebind') { $state.Entries.ProjectDemandRebindComplete = '0' * 64 }
     }
 }
-if ((Test-Registration $task) -and (Test-Ready $task) -and
-    (Test-ProjectDemandJournal $state) -and (Test-ProjectDemandIsolation)) { 'READY'; exit }
 $registered = $task
 """
-    setup = ""
     if change in ("repeat-upgrades", "deployed-upgrades"):
-        owner = (Path(r"C:\Owner"), 7, _OPERATOR_SID)
-        config = owner[0] / "AI-Commerce" / "project.json"
-        for revision in "bcd":
-            target = ca._ConfiguredDemandTarget(
-                Path(r"C:\Chrome\chrome.exe"), owner[0] / "Profile", "Default",
-                "http://127.0.0.1:9444", 9444, config, revision * 64,
-            )
-            launcher = ca._clean_launcher(owner, target, (target.executable,))
-            _, arguments = ca._clean_demand_action(Path(shell), launcher)
-            setup += f"$launcher{revision} = '{arguments.replace(chr(39), chr(39) * 2)}'\n"
         probe = r"""
+function Test-ProjectDemandConfig { $true } # Subsequent synthetic revisions use fixture action pins.
 $script:writes = 0
 $script:registrations = 0
 $script:failure = ''
@@ -4303,7 +4432,7 @@ if ($deployed) {
     $image = '<?xml version="1.0" encoding="UTF-16"?>' + "`r`n" +
         '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' +
         "<RegistrationInfo><URI>\$name</URI></RegistrationInfo><Triggers/>" +
-        "<Actions><Exec><Command>$($entry.Path)</Command><Arguments>$fixedAction</Arguments>" +
+        "<Actions><Exec><Command>$($entry.Path)</Command><Arguments>$([Security.SecurityElement]::Escape($fixedAction))</Arguments>" +
         "<WorkingDirectory>$($entry.WorkingDirectory)</WorkingDirectory></Exec></Actions></Task>"
     $history = [ordered]@{ last = [datetime]::new(1899, 12, 30).Ticks; never = $true }
     $historicJournal = ConvertTo-Json -Compress -InputObject @($null, $null, 'RESET_COMPLETE', 'past reset image')
@@ -4326,8 +4455,8 @@ if ($deployed) {
     $journal = Get-ProjectRebindJournal $state
     if ($journal.State -cne 'COMPLETE' -or $journal.Record -cne $singleton -or
         $journal.Completion -cne $singletonHash -or !(Test-Registration $task) -or
-        !(Test-Ready $task) -or !(Test-ProjectDemandJournal $state) -or !(Test-ProjectDemandIsolation) -or
-        (Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_UNPROVEN' -or $script:writes -or $script:registrations) {
+        !(Test-Ready $task) -or !(Test-ProjectDemandJournal $state) -or (Get-ProjectDemandIsolationFailure) -or
+        (Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_ALREADY_READY' -or $script:writes -or $script:registrations) {
         throw 'deployed current action did not stay ready without writes'
     }
     $invalid = [ordered]@{
@@ -4373,6 +4502,7 @@ foreach ($failure in @('wrong-target', 'journal-full', 'before-reservation', 'co
     $pin = Invoke-FixtureRebind
     if ($failure -cin @('wrong-target', 'journal-full')) {
         $expectedPin = if ($deployed -and $failure -ceq 'wrong-target') { 'UNKNOWN_EFFECT' }
+            elseif ($failure -ceq 'wrong-target') { 'PROJECT_DEMAND_ACTION_UNPROVEN' }
             else { 'PROJECT_DEMAND_TASK_UNPROVEN' }
         if ($pin -cne $expectedPin -or $script:writes) { throw "unsafe probe: $failure" }
         continue
@@ -4410,13 +4540,13 @@ if ($second.Attempt.previous -cne $singletonHash -or $second.Attempt.target -cne
 }
 if (!(Test-Registration $task) -or !(Test-ProjectDemandJournal $state)) { throw 'current action not ready' }
 $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = ''
-if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_UNPROVEN' -or $script:writes -ne 2) {
+if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_ALREADY_READY' -or $script:writes -ne 2) {
     throw 'current action was reserved again'
 }
 $env:AI_COMMERCE_TASK_CONFIGURED_SHA = 'd' * 64
 $action.Arguments = $launcherd
 $entry.Arguments = $launcherb
-if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_UNPROVEN') { throw 'stale action accepted' }
+if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_ACTION_UNPROVEN') { throw 'stale action accepted' }
 $entry.Arguments = $launcherc
 $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = Invoke-FixtureRebind
 if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_REBOUND') { throw 'third upgrade failed' }
@@ -4434,14 +4564,26 @@ if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_REBOUND') { throw 'first up
 $first = Get-ProjectRebindJournal $state
 if ($first.State -cne 'COMPLETE' -or $first.Attempt.previous -cne '' -or $script:writes -ne 6 -or
     $script:registrations -ne 3 -or !(Test-Registration $task)) { throw 'first upgrade lost proof' }
+
+# A trusted GUI runtime upgrade can change only the executable and workdir.
+$action.Path = 'C:\NewPython\pythonw.exe'
+$action.WorkingDirectory = 'C:\NewPython'
+$env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = ''
+$env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT = Invoke-FixtureRebind
+if ((Invoke-FixtureRebind) -cne 'PROJECT_DEMAND_TASK_REBOUND') { throw 'GUI upgrade failed' }
+$gui = Get-ProjectRebindJournal $state
+if ($gui.State -cne 'COMPLETE' -or $gui.Attempt.previous -cne $first.Completion -or
+    !$gui.Record.StartsWith(($first.Record + $rebindSeparator)) -or $gui.Attempt.newPath -cne $action.Path -or
+    $script:writes -ne 8 -or $script:registrations -ne 4 -or !(Test-Registration $task)) { throw 'GUI upgrade lost proof' }
 'VERIFIED'
 """
     else:
-        probe = "Invoke-FixtureRebind\n"
+        probe = "if ((Invoke-FixtureRead) -ceq 'ALREADY_ENROLLED') { 'READY' } else { Invoke-FixtureRebind }\n"
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-Command",
          "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"],
-        input=f"$case = '{change}'\n" + logic + harness + setup
+        input=f"$case = '{change}'\n" + logic + setup + harness
+        + "function Invoke-FixtureRead {\n" + read + "}\n"
         + "function Invoke-FixtureRebind {\n" + transaction + "}\n" + probe,
         text=True, capture_output=True, timeout=20,
     )

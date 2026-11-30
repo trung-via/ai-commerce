@@ -1106,6 +1106,10 @@ _SUPERVISOR_OBSERVED = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED",
     "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED",
 })
+_SUPERVISOR_DEMAND_STANDBY = frozenset({
+    "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
+    "SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
+})
 _SUPERVISOR_DESKTOP_HOLDS = frozenset({
     "WINDOWS_INTERACTIVE_REQUIRED", "CHROME_INTERACTIVE_SESSION_CONFLICT",
 })
@@ -2316,7 +2320,7 @@ def _supervisor_receipt(code, issue_number, sha=None, *, operation=_SUPERVISOR_D
         observed = _SUPERVISOR_RECOVERY_OBSERVED
         allowed = observed | _SUPERVISOR_RECOVERY_HOLDS
     else:
-        observed = _SUPERVISOR_OBSERVED
+        observed = _SUPERVISOR_OBSERVED | _SUPERVISOR_DEMAND_STANDBY
         allowed = (observed | _SUPERVISOR_HOLDS | _SUPERVISOR_CHROME_PROBE_HOLDS | _SUPERVISOR_RETIREMENT_HOLDS
                    | _CHROME_CONTINUITY_CONFLICTS
                    | {f"{state}+{browser}" for state in ("SUPERVISOR_STARTED_HEALTH_OBSERVED",
@@ -3248,6 +3252,25 @@ def _supervisor_deploy_browser_result(runtime, acquisition, health, chrome_pin, 
     return browser
 
 
+def _supervisor_demand_standby(runtime, root, owner, config, config_pin):
+    """Read the exact selected demand lane after Supervisor startup is settled."""
+    try:
+        if any(runtime._supervisor_deployment_value(name) is not None
+               for name in ("StartPending", "UpgradePending", runtime._PROJECT_SETUP_START)):
+            return False
+        chrome, pin = runtime._observe_only_config(config, root, owner, lambda: False, protected=True)
+        sender = chrome.sender if isinstance(chrome, runtime._SupervisorChrome) else chrome
+        if not isinstance(sender, runtime.NativeChrome9444) or pin != config_pin:
+            return False
+        if (isinstance(chrome, runtime._SupervisorChrome)
+                and chrome.runtime.chrome_lifecycle != "demand-start"):
+            return False
+        runtime._ready_demand_task(owner, *runtime._demand_target(owner, sender.environment, project_root=root))
+        return True
+    except (OSError, ValueError, Denied):
+        return False
+
+
 def _deploy_protected_supervisor(event):
     request = parse_event(event, "write")
     if request["operation"] != _SUPERVISOR_DEPLOY:
@@ -3754,6 +3777,10 @@ def _deploy_protected_supervisor(event):
                 if not _complete_supervisor_start(runtime, intent, instance, pending, upgrade=raw_upgrade):
                     return "SUPERVISOR_START_UNKNOWN"
             started = "SUPERVISOR_STARTED_HEALTH_OBSERVED" if pending is not None else "SUPERVISOR_REUSED_HEALTH_OBSERVED"
+            if browser == "CHROME_ABSENT" and upgrade is None:
+                if _supervisor_demand_standby(runtime, root, owner, config, config_pin):
+                    return f"{started}+CHROME_ABSENT+DEMAND_READY"
+                return f"{started}+CHROME_ABSENT"
             if browser in _SUPERVISOR_CHROME_PROBE_HOLDS or (
                 browser == "CHROME_ABSENT" and mode == runtime._CHROME_HEALTH_ONLY
             ):
@@ -4064,6 +4091,11 @@ def _project_activation_outcome(event, receipt, output):
     from ai_commerce.remote import chrome_acquisition as acquisition
     from ai_commerce.wakehub_runtime import runner as runtime
 
+    holds = runtime._PROJECT_ACTIVATION_HOLDS | {
+        "PROTECTED_HOSTOPS_ONLY", "SOURCE_CUSTODY_UNVERIFIED", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
+        "SUPERVISOR_ACTIVE_UNVERIFIED", "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED",
+        "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
+    }
     failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
     try:
         request = parse_event(event, "write")
@@ -4102,11 +4134,11 @@ def _project_activation_outcome(event, receipt, output):
 
         def verify_owner():
             if (runtime._supervisor_owner_session() != (owner, desktop)
-                    or acquisition._native_operator(protocol_only=not allow_setup_start) != owner):
+                    or (not allow_rebind and acquisition._native_operator(protocol_only=not allow_setup_start) != owner)):
                 deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
 
-        if not allow_rebind:
-            verify_owner()
+        if not allow_rebind and acquisition._native_operator(protocol_only=not allow_setup_start) != owner:
+            deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
 
         def verify_event():
             # This fixed dispatch independently verifies the public event's approval with GitHub.
@@ -4134,10 +4166,15 @@ def _project_activation_outcome(event, receipt, output):
                         or any(runtime._supervisor_deployment_value(key) is not None
                                for key in ("StartPending", "UpgradePending"))
                         or health is None or health["health"] not in runtime._OBSERVED_CHROME_HEALTH
-                        or _supervisor_upgrade_enrollment_pending(runtime, run, health["pid"])
-                        or _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]
-                        or runtime._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
-                        != (Path(run["config"]), run["config_digest"])):
+                        or _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]):
+                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                # Rebind verifies the selected Chrome config and its launch
+                # fences in the task owner. It has no enrollment effect.
+                if not allow_rebind and (
+                    _supervisor_upgrade_enrollment_pending(runtime, run, health["pid"])
+                    or runtime._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
+                    != (Path(run["config"]), run["config_digest"])
+                ):
                     deny("SUPERVISOR_ACTIVE_UNVERIFIED")
 
             def authorize():
@@ -4166,19 +4203,21 @@ def _project_activation_outcome(event, receipt, output):
                 root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start,
                 **({"allow_demand_task_rebind": True} if allow_rebind else {}))
     except Exception as exc:
-        holds = runtime._PROJECT_ACTIVATION_HOLDS | {
-            "PROTECTED_HOSTOPS_ONLY", "SOURCE_CUSTODY_UNVERIFIED", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
-            "SUPERVISOR_ACTIVE_UNVERIFIED", "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED",
-            "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
-        }
         code = str(exc) if isinstance(exc, (Denied, runtime.RuntimeHold)) else failure
-        if code not in runtime._PROJECT_SETUP_UNCERTAIN:
-            return dict(receipt, code=code if code in holds else failure)
+        if code not in holds and code not in runtime._PROJECT_SETUP_UNCERTAIN:
+            code = failure
     if code in (runtime._PROJECT_ACTIVATED, runtime._PROJECT_ALREADY_ACTIVATED,
                 runtime._PROJECT_DEMAND_REBOUND, runtime._PROJECT_DEMAND_ALREADY_READY):
         return dict(receipt, status="OBSERVED", code=code)
     if code in runtime._PROJECT_SETUP_UNCERTAIN:
         return dict(receipt, status="UNKNOWN_EFFECT", code=code)
+    if code in holds:
+        # The protected workflow publishes one HOLD for an unproven demand lane.
+        if code in acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS - {
+            "PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
+        }:
+            code = "PROJECT_DEMAND_TASK_UNPROVEN"
+        return dict(receipt, code=code)
     return dict(receipt, status="UNKNOWN_EFFECT", code=runtime._PROJECT_ACTIVATION_UNKNOWN)
 
 
