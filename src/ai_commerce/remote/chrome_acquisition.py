@@ -462,7 +462,7 @@ def _powershell_file_major(exe: Path) -> int:
     return 0
 
 
-def _trusted_powershells() -> tuple[Path, ...]:
+def _trusted_powershells(*, first_only: bool = False) -> tuple[Path, ...]:
     """Discover and attest PowerShell in the native Program Files install layout."""
     try:
         if os.name != "nt":
@@ -484,6 +484,8 @@ def _trusted_powershells() -> tuple[Path, ...]:
                     continue
                 _verify_powershell_custody(exe)
                 if _microsoft_signed_powershell(exe) and _powershell_file_major(exe) >= 7:
+                    if first_only:
+                        return (exe,)
                     candidates.append(exe)
             except (OSError, ValueError):
                 # Each install must prove its own custody before joining the trusted set.
@@ -748,13 +750,37 @@ def _windows_process_owners(processes: list[dict], *, include_creation_ticks: bo
         raise AcquisitionBlocked("WINDOWS_PROBE_OWNER_FAILED") from None
 
 
+def _claimants_with_ancestors(processes: list[dict], claimants: list[dict]) -> list[dict]:
+    """Keep claimant rows and all available ancestors in inventory order."""
+    by_pid: dict[int, list[dict]] = {}
+    for row in processes:
+        pid = row.get("ProcessId")
+        if type(pid) is int and 0 < pid < 2**32:
+            by_pid.setdefault(pid, []).append(row)
+
+    # Keep malformed seed rows for identity validation.
+    relevant_rows = {id(row) for row in claimants}
+    pending = [row.get("ProcessId") for row in claimants]
+    visited = set()
+    while pending:
+        pid = pending.pop()
+        if type(pid) is not int or pid not in by_pid or pid in visited:
+            continue
+        visited.add(pid)
+        for row in by_pid[pid]:
+            relevant_rows.add(id(row))
+            pending.append(row.get("ParentProcessId"))
+    return [row for row in processes if id(row) in relevant_rows]
+
+
 def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = None,
-                   listener_only: bool = False, demand_claims: bool = False) -> dict:
+                   listener_only: bool = False, demand_claims: bool = False,
+                   rebind_shell: Path | None = None, rebind_profile: Path | None = None) -> dict:
     """Bounded, read-only Windows process and TCP inventory with no raw diagnostics."""
     def powershell():
         return _powershell(owner_action=owner_action) if owner_action else _powershell()
 
-    executable = None if listener_only else powershell()
+    executable = None if listener_only else rebind_shell or powershell()
     listeners = _windows_tcp_listeners(port)
     script = _PROBE_SCRIPT
     if listener_only:
@@ -793,6 +819,10 @@ def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = N
             or type(value["processes"]) is not list or len(value["processes"]) > 256):
         raise AcquisitionBlocked("WINDOWS_PROBE_INVALID")
     processes = _rows(value["processes"])
+    if rebind_profile is not None:
+        # Attest claimants and their ancestors, including possible aliases
+        # and unobservable command lines.
+        processes = _rebind_chrome_claimants(processes, listeners, port, rebind_profile)
     pids = set()
     for row in processes:
         pid = row.get("ProcessId")
@@ -815,24 +845,48 @@ def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = N
         _windows_process_owners(processes, include_creation_ticks=True)
     else:
         if demand_claims:
-            by_pid = {row["ProcessId"]: row for row in processes}
-            relevant = {row["OwningProcess"] for row in listeners}
+            listener_pids = {row["OwningProcess"] for row in listeners}
             # Keep malformed and aliased claims for _observed_chrome_switch
             # to reject. Windows quoting can split the raw switch spelling.
-            relevant.update(row["ProcessId"] for row in processes if re.search(
+            claimants = [row for row in processes if row["ProcessId"] in listener_pids or re.search(
                 r"[-/](?:user-data-dir|remote-debugging-port)",
-                row["CommandLine"].replace('"', ''), re.IGNORECASE))
+                row["CommandLine"].replace('"', ''), re.IGNORECASE)]
             # A renderer can inherit switches through a parent without them.
-            for pid in tuple(relevant & pids):
-                parent = by_pid[pid]["ParentProcessId"]
-                while parent in by_pid and parent not in relevant:
-                    relevant.add(parent)
-                    parent = by_pid[parent]["ParentProcessId"]
-            processes = [row for row in processes if row["ProcessId"] in relevant]
+            processes = _claimants_with_ancestors(processes, claimants)
         _windows_process_owners(processes)
     if _windows_tcp_listeners(port) != listeners:
         raise AcquisitionBlocked("CHROME_OBSERVATION_CHANGED")
     return {"listeners": listeners, "processes": processes}
+
+
+def _rebind_chrome_claimants(processes: list[dict], listeners: list[dict], port: int, profile: Path) -> list[dict]:
+    listener_pids = {row["OwningProcess"] for row in listeners}
+    claimants = []
+    for row in processes:
+        pid = row.get("ProcessId")
+        line = row.get("CommandLine")
+        if type(pid) is not int or pid in listener_pids or not isinstance(line, str) or not line:
+            claimants.append(row)
+            continue
+        raw = line.replace('"', '')
+        if re.search(rf"(?:^|\s)(?:--?|/)remote-debugging-port(?:\s*[=:]\s*|\s+)0*{port}(?![0-9])",
+                     raw, re.IGNORECASE):
+            claimants.append(row)
+        elif re.search(r"[-/]user-data-dir", raw, re.IGNORECASE):
+            args = _commandline_argv(line)[1:]
+            if "--" in args:
+                args = args[:args.index("--")]
+            directory = _observed_chrome_switch(args, "--user-data-dir")
+            if directory is not None:
+                path = Path(directory)
+                if not path.is_absolute() or path.anchor.startswith("\\\\"):
+                    raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
+                path = path.resolve()
+                if _inside(path, profile) or _inside(profile, path):
+                    raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
+                if path == profile:
+                    claimants.append(row)
+    return _claimants_with_ancestors(processes, claimants)
 
 
 def _rows(value) -> list[dict]:
@@ -2152,11 +2206,13 @@ def _validate_legacy_health_9444_value(value, config: Path, local: Path, checkou
 
 
 def _read_legacy_health_9444_config(config: Path, local: Path, checkout: Path,
-                                    sid: str) -> tuple[ChromeEnvironment, dict]:
+                                    sid: str, *, with_digest: bool = False) -> tuple:
     """One bounded pinned read and custody validation for legacy 9444 health."""
-    value = _read_pinned_legacy_json(config, local, checkout, sid)
+    pinned = (_read_pinned_legacy_json(config, local, checkout, sid, with_digest=True) if with_digest
+              else _read_pinned_legacy_json(config, local, checkout, sid))
+    value, checksum = pinned if with_digest else (pinned, None)
     env = _validate_legacy_health_9444_value(value, config, local, checkout, sid)
-    return env, value
+    return (env, value, checksum) if with_digest else (env, value)
 
 
 def _read_project_9444_config(config: Path, local: Path, checkout: Path, sid: str, *,
@@ -2170,7 +2226,7 @@ def _read_project_9444_config(config: Path, local: Path, checkout: Path, sid: st
 
 
 def _supervisor_9444_config(local: Path, checkout: Path,
-                            sid: str) -> tuple[ChromeEnvironment, dict] | None:
+                            sid: str, *, with_digest: bool = False) -> tuple | None:
     """Adopt a sole registered legacy 9444 Chrome config for health reads only."""
     with _supervisor_config_check(_SupervisorConfigCheck.LEGACY_REGISTRY_DISCOVERY):
         registry = _config_9444_registry(local, checkout)
@@ -2179,6 +2235,8 @@ def _supervisor_9444_config(local: Path, checkout: Path,
     with _supervisor_config_check(_SupervisorConfigCheck.LEGACY_REGISTRY_AMBIGUOUS):
         if len(registry.present) != 1:
             raise _EnrollmentHold("LOCAL_CONFIG_AMBIGUOUS")
+    if with_digest:
+        return _read_legacy_health_9444_config(registry.present[0], local, checkout, sid, with_digest=True)
     return _read_legacy_health_9444_config(registry.present[0], local, checkout, sid)
 
 
@@ -5898,9 +5956,9 @@ function Get-ProjectDemandIsolationFailure([bool]$rebind = $false) {
             $browser = $image -match '(?:^|[\\/])chrome(?:\.exe)?$'
             $shell = $image -match '(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$'
             $interpreter = $image -match '(?:^|[\\/])(?:cmd|wscript|cscript|mshta|pythonw?|node)(?:\.exe)?$'
-            $route = $arguments -match '\bchrome\.exe\b|(?:--?|/)(?:remote-debugging-port|user-data-dir)\b' -or
-                (Test-D5TaskName "$image $arguments") -or
+            $targetRoute = $arguments -match '\bchrome\.exe\b|(?:--?|/)(?:remote-debugging-port|user-data-dir)\b' -or
                 $candidate.Name -ieq 'AI-Commerce-WakeHub-Supervisor' -or $supervisorAction
+            $route = $targetRoute -or (Test-D5TaskName "$image $arguments")
             $legacyRoute = ($shell -or $interpreter) -and (Test-D5TaskName $candidate.Name)
             if (!$claim -and !$browser -and !$route -and !$legacyRoute) { continue }
             if (!$candidate.Enabled -and !$checkedInstances) {
@@ -5908,10 +5966,13 @@ function Get-ProjectDemandIsolationFailure([bool]$rebind = $false) {
                 if ($null -eq $instances -or $instances.Count -isnot [int]) {
                     return 'PROJECT_DEMAND_CLAIM_UNRESOLVED'
                 }
-                if (!$instances.Count) { break }
+                if (!$instances.Count -and (!$rebind -or $candidate.State -eq 1)) { break }
                 $checkedInstances = $true
             }
             if ($claim) { return 'PROJECT_DEMAND_TASK_CONFLICT' }
+            if ($rebind -and !$targetRoute -and
+                !($legacyRoute -and $candidate.Enabled -and $definition.Triggers.Count) -and
+                (Test-ResetIdle $candidate)) { continue }
             try {
                 if ($browser -and (Test-IndependentChromeAction $image (Split-TaskArguments $arguments))) { continue }
                 if ($shell -and ($route -or $legacyRoute) -and (Test-IndependentShellAction $arguments)) { continue }
@@ -5936,12 +5997,12 @@ function Test-ProjectDemandConfig {
     } catch { return $false }
 }
 
-function Get-ProjectDemandBoundaryFailure([bool]$rebind = $false) {
+function Get-ProjectDemandBoundaryFailure {
     if (!(Test-DemandRuntime) -or !(Test-TrustedPowerShell $env:AI_COMMERCE_TASK_POWERSHELL)) {
         return 'AUTOSTART_RUNTIME_UNAVAILABLE'
     }
     if (!(Test-ProjectDemandConfig)) { return 'PROJECT_CONFIG_CONFLICT' }
-    try { Get-ProjectDemandIsolationFailure -rebind $rebind }
+    try { Get-ProjectDemandIsolationFailure }
     catch { 'PROJECT_DEMAND_CLAIM_UNRESOLVED' }
 }
 
@@ -6047,81 +6108,146 @@ function Get-RebindSnapshot($task, $journal) {
     $xml = $task.Xml
     if (!$xml) { throw 'PROJECT_DEMAND_DEFINITION_UNPROVEN' }
     $lastRun = $task.LastRunTime
-    return @{ Record = $record; LastRun = $lastRun; Pin = Get-RebindHash "$lastRun`n$xml`n$record" }
+    return @{ Record = $record; LastRun = $lastRun; Xml = $xml; Enabled = [bool]$task.Enabled;
+        Pin = Get-RebindHash "$lastRun`n$xml`n$record" }
+}
+
+function Test-ProjectRebindRuntime {
+    (Test-PlainPathOrAncestors ([IO.Path]::GetDirectoryName($action.Path))) -and
+        (Get-Item -LiteralPath $action.Path -Force -ErrorAction SilentlyContinue | Where-Object {
+            $_ -is [IO.FileInfo] -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        })
+}
+
+function Write-RebindFailure($stage, $code, $result = $code) {
+    [Console]::Error.WriteLine("PROJECT_REBIND $stage $code")
+    $result
 }
 
 $key = $null
 $reserved = $false
+$stage = 'JOURNAL'
 try {
     $key = Open-MigrationState $false
     $journal = Get-ProjectRebindJournal $key
     $values = if ($key) { $journal }
     if ($journal.State -ceq 'UNRESOLVED' -or !(Test-ProjectDemandJournal $key $values)) {
-        'UNKNOWN_EFFECT'; exit
+        Write-RebindFailure $stage 'UNKNOWN_EFFECT'; exit
     }
-    $failure = Get-ProjectDemandBoundaryFailure -rebind $true
-    if ($failure) { $failure; exit }
-    if ((Test-Registration $registered) -and (Test-ResetIdle $registered)) {
-        if ($env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) { 'PROJECT_DEMAND_SNAPSHOT_DRIFT' }
+    $stage = 'RUNTIME'
+    if (!(Test-ProjectRebindRuntime)) { Write-RebindFailure $stage 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
+    $stage = 'CONFIG'
+    if (!(Test-ProjectDemandConfig)) { Write-RebindFailure $stage 'PROJECT_CONFIG_CONFLICT'; exit }
+    $stage = 'ISOLATION'
+    $failure = Get-ProjectDemandIsolationFailure -rebind $true
+    if ($failure) { Write-RebindFailure $stage $failure; exit }
+    $stage = 'DEFINITION'
+    if (Test-Registration $registered) {
+        $stage = 'IDLE'
+        if (!(Test-ResetIdle $registered)) { Write-RebindFailure 'IDLE' 'CHROME_DEMAND_TASK_BUSY'; exit }
+        if ($env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) {
+            Write-RebindFailure 'SNAPSHOT' 'PROJECT_DEMAND_SNAPSHOT_DRIFT'
+        }
         else { 'PROJECT_DEMAND_TASK_ALREADY_READY' }
         exit
     }
+    $stage = 'SNAPSHOT'
     $snapshot = Get-RebindSnapshot $registered $journal
     if (!$env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) {
         $snapshot.Pin
         exit
     }
     if ($snapshot.Pin -cne $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) {
-        'PROJECT_DEMAND_SNAPSHOT_DRIFT'; exit
+        Write-RebindFailure $stage 'PROJECT_DEMAND_SNAPSHOT_DRIFT'; exit
     }
+    $stage = 'RESERVATION'
     if ($key) { $key.Dispose(); $key = $null }
+    $reserved = $true
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($env:AI_COMMERCE_TASK_REGISTRY)
     if (!(Test-ProjectDemandJournal $key $journal)) {
-        'UNKNOWN_EFFECT'; exit
+        Write-RebindFailure $stage 'UNKNOWN_EFFECT'; exit
     }
     $reservation = @{ Record = $snapshot.Record; Completion = $journal.Completion }
-    $reserved = $true
     $key.SetValue('ProjectDemandRebind', $reservation.Record, [Microsoft.Win32.RegistryValueKind]::String)
     $key.Flush()
-    if ((Get-ProjectDemandIsolationFailure -rebind $true) -or !(Test-ProjectDemandConfig) -or
-        !(Test-ProjectDemandJournal $key $reservation)) {
-        'UNKNOWN_EFFECT'; exit
+    $stage = 'ISOLATION'
+    $failure = Get-ProjectDemandIsolationFailure -rebind $true
+    if ($failure) { Write-RebindFailure $stage $failure 'UNKNOWN_EFFECT'; exit }
+    $stage = 'CONFIG'
+    if (!(Test-ProjectDemandConfig)) {
+        Write-RebindFailure $stage 'PROJECT_CONFIG_CONFLICT' 'UNKNOWN_EFFECT'; exit
     }
+    $stage = 'SNAPSHOT'
     $current = Read-Registration
-    if ((Get-RebindSnapshot $current $journal).Pin -cne $snapshot.Pin) { 'UNKNOWN_EFFECT'; exit }
+    if (!$current -or $current.Xml -cne $snapshot.Xml -or $current.LastRunTime -ne $snapshot.LastRun -or
+        $current.Enabled -ne $snapshot.Enabled) {
+        Write-RebindFailure $stage 'PROJECT_DEMAND_SNAPSHOT_DRIFT' 'UNKNOWN_EFFECT'; exit
+    }
+    $stage = 'IDLE'
+    if (!(Test-ResetIdle $current)) { Write-RebindFailure $stage 'CHROME_DEMAND_TASK_BUSY' 'UNKNOWN_EFFECT'; exit }
 
+    $stage = 'WRITE'
     $definition = $current.Definition
     $updated = $definition.Actions.Item(1)
     $updated.Path = $action.Path
     $updated.WorkingDirectory = $action.WorkingDirectory
     $updated.Arguments = $action.Arguments
     $settings = $definition.Settings
+    $repairedFields = @()
     if (!(Test-ProjectDemandSettings $settings)) {
-        if ($settings.RestartCount) { $settings.RestartInterval = $expected.Settings.RestartInterval }
-        foreach ($field in @('Enabled', 'AllowDemandStart', 'MultipleInstances', 'RestartCount', 'ExecutionTimeLimit',
-            'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'RunOnlyIfIdle', 'RunOnlyIfNetworkAvailable')) {
+        if ($settings.RestartCount) { $repairedFields += 'RestartInterval' }
+        $repairedFields += @('Enabled', 'AllowDemandStart', 'MultipleInstances', 'RestartCount', 'ExecutionTimeLimit',
+            'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'RunOnlyIfIdle', 'RunOnlyIfNetworkAvailable')
+        foreach ($field in $repairedFields) {
             $settings.$field = $expected.Settings.$field
         }
     }
     # Update only, preserve the OS-managed permissions and suppress registration triggers.
-    if (!(Test-ProjectDemandJournal $key $reservation)) { 'UNKNOWN_EFFECT'; exit }
-    $reply = $folder.RegisterTaskDefinition($name, $definition, 52, $null, $null, 3, $null)
-    $after = Read-Registration
-    if (!$reply -or !(Test-Registration $after) -or !(Test-ResetIdle $after) -or $after.LastRunTime -ne $snapshot.LastRun -or
-        (Get-ProjectDemandIsolationFailure -rebind $true) -or !(Test-ProjectDemandConfig) -or
-        !(Test-ProjectDemandJournal $key $reservation)) {
-        'UNKNOWN_EFFECT'; exit
+    if (!(Test-ProjectDemandJournal $key $reservation)) {
+        Write-RebindFailure 'RESERVATION' 'UNKNOWN_EFFECT'; exit
     }
+    $reply = $folder.RegisterTaskDefinition($name, $definition, 52, $null, $null, 3, $null)
+    $stage = 'READBACK'
+    $after = Read-Registration
+    if (!$reply -or !(Test-Registration $after) -or !(Test-ResetIdle $after) -or
+        $after.LastRunTime -ne $snapshot.LastRun) {
+        Write-RebindFailure $stage 'UNKNOWN_EFFECT'; exit
+    }
+    $actualSettings = $after.Definition.Settings
+    foreach ($field in $repairedFields) {
+        if ($actualSettings.$field -cne $expected.Settings.$field) {
+            Write-RebindFailure $stage 'UNKNOWN_EFFECT'; exit
+        }
+    }
+    $stage = 'ISOLATION'
+    $failure = Get-ProjectDemandIsolationFailure -rebind $true
+    if ($failure) { Write-RebindFailure $stage $failure 'UNKNOWN_EFFECT'; exit }
+    $stage = 'CONFIG'
+    if (!(Test-ProjectDemandConfig)) {
+        Write-RebindFailure $stage 'PROJECT_CONFIG_CONFLICT' 'UNKNOWN_EFFECT'; exit
+    }
+    $stage = 'COMPLETION'
+    if (!(Test-ProjectDemandJournal $key $reservation)) { Write-RebindFailure $stage 'UNKNOWN_EFFECT'; exit }
     $reservation.Completion = Get-RebindHash $reservation.Record
     $key.SetValue('ProjectDemandRebindComplete', $reservation.Completion, [Microsoft.Win32.RegistryValueKind]::String)
     $key.Flush()
-    if (!(Test-ProjectDemandJournal $key $reservation)) { 'UNKNOWN_EFFECT'; exit }
+    if (!(Test-ProjectDemandJournal $key $reservation)) { Write-RebindFailure $stage 'UNKNOWN_EFFECT'; exit }
     'PROJECT_DEMAND_TASK_REBOUND'
 } catch {
-    if ($reserved -or $_.Exception.Message -ceq 'UNKNOWN_EFFECT') { 'UNKNOWN_EFFECT' }
-    elseif ($_.Exception.Message -cin @('PROJECT_DEMAND_DEFINITION_UNPROVEN', 'PROJECT_DEMAND_ACTION_UNPROVEN',
-        'CHROME_DEMAND_TASK_BUSY')) { $_.Exception.Message }
+    $message = $_.Exception.Message
+    $cause = switch -CaseSensitive ($message) {
+        'PROJECT_DEMAND_DEFINITION_UNPROVEN' { $stage = 'DEFINITION'; $_ }
+        'PROJECT_DEMAND_ACTION_UNPROVEN' { $stage = 'PRIOR_ACTION'; $_ }
+        'CHROME_DEMAND_TASK_BUSY' { $stage = 'IDLE'; $_ }
+        'PROJECT_DEMAND_TASK_UNPROVEN' { $_ }
+        default { 'NATIVE_EXCEPTION' }
+    }
+    $result = if ($reserved -or $stage -ceq 'JOURNAL' -or $message -ceq 'UNKNOWN_EFFECT') {
+        'UNKNOWN_EFFECT'
+    } elseif ($cause -cne 'NATIVE_EXCEPTION') { $cause }
+    elseif ($stage -ceq 'ISOLATION') { 'PROJECT_DEMAND_CLAIM_UNRESOLVED' }
     else { 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    Write-RebindFailure $stage $cause $result
 } finally {
     if ($key) { $key.Dispose() }
 }
@@ -6136,8 +6262,20 @@ _PROJECT_DEMAND_PREFLIGHT_HOLDS = frozenset({
 })
 
 
+_PROJECT_REBIND_NATIVE_STAGES = frozenset({
+    "JOURNAL", "RUNTIME", "CONFIG", "ISOLATION", "DEFINITION", "PRIOR_ACTION", "IDLE",
+    "SNAPSHOT", "RESERVATION", "WRITE", "READBACK", "COMPLETION",
+})
+_PROJECT_REBIND_NATIVE_HOLDS = _PROJECT_DEMAND_PREFLIGHT_HOLDS | {"UNKNOWN_EFFECT", "PROJECT_DEMAND_TASK_UNPROVEN"}
+
+
+def _project_rebind_log(stage: str, code: str) -> None:
+    print(f"PROJECT_REBIND {stage} {code}", file=sys.stderr)
+
+
 def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDemandTarget,
-                          candidates: tuple[Path, ...], *, snapshot: str | None = None) -> str:
+                          candidates: tuple[Path, ...], *, snapshot: str | None = None,
+                          shell: Path | None = None) -> str:
     """Read or update the owned demand registration for the selected Project target."""
     fallback = "UNKNOWN_EFFECT" if snapshot is not None else "PROJECT_DEMAND_TASK_UNPROVEN"
     if (type(target) is not _ConfiguredDemandTarget
@@ -6146,10 +6284,15 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
             or candidates != (target.executable,)
             or re.fullmatch(r"[a-f0-9]{64}", target.config_sha256) is None
             or (snapshot is not None and re.fullmatch(r"[A-F0-9]{64}", snapshot) is None)):
+        _project_rebind_log("TARGET", "INVALID_TARGET")
         return fallback
     try:
-        shell = _demand_powershell(owner, target, candidates)
-        env = _clean_task_environment(owner, target, candidates, shell, trusted=(shell,))
+        shell = shell if shell is not None else _demand_powershell(owner, target, candidates, rebind=True)
+    except (OSError, ValueError):
+        _project_rebind_log("SHELL_SELECTION", "AUTOSTART_RUNTIME_UNAVAILABLE")
+        return "AUTOSTART_RUNTIME_UNAVAILABLE"
+    try:
+        env = _clean_task_environment(owner, target, candidates, shell)
         env.update(_clean_supervisor_task_pins())
         # Describe the old fixed action structurally. These data slots are
         # matched against the registered action, not the installed executables.
@@ -6164,8 +6307,10 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
             env[f"AI_COMMERCE_PROJECT_DEMAND_{key}"] = arguments
         env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"] = snapshot or ""
     except (AcquisitionBlocked, _Clean9444Hold):
+        _project_rebind_log("ENV_BUILD", "AUTOSTART_RUNTIME_UNAVAILABLE")
         return "AUTOSTART_RUNTIME_UNAVAILABLE"
     except (OSError, ValueError):
+        _project_rebind_log("ENV_BUILD", "PROJECT_DEMAND_TASK_UNPROVEN")
         return "PROJECT_DEMAND_TASK_UNPROVEN"
     try:
         result = subprocess.run(
@@ -6173,21 +6318,45 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
              "[Console]::InputEncoding=[Text.UTF8Encoding]::new(); "
              "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"],
             input=_CLEAN_9444_PROJECT_REBIND.encode("utf-8"), stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=45, check=False, env=env,
+            stderr=subprocess.PIPE, timeout=45, check=False, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if result.returncode or not 0 < len(result.stdout) <= 128:
-            return fallback
+    except subprocess.TimeoutExpired:
+        _project_rebind_log("PROCESS_TIMEOUT", fallback)
+        return fallback
+    except (OSError, ValueError):
+        _project_rebind_log("PROCESS_EXECUTION", fallback)
+        return fallback
+    if result.returncode:
+        _project_rebind_log("PROCESS_NONZERO", fallback)
+        return fallback
+    try:
+        if type(result.stdout) is not bytes or not 0 < len(result.stdout) <= 128:
+            raise ValueError
         code = result.stdout.decode("ascii").strip()
-        if code in _PROJECT_DEMAND_PREFLIGHT_HOLDS | {"UNKNOWN_EFFECT", "PROJECT_DEMAND_TASK_UNPROVEN",
-                                                     "PROJECT_DEMAND_TASK_ALREADY_READY"}:
+    except (TypeError, ValueError):
+        _project_rebind_log("PROCESS_INVALID_OUTPUT", fallback)
+        return fallback
+    if code in _PROJECT_REBIND_NATIVE_HOLDS:
+        # A whole fixed diagnostic line from the script is the only stderr
+        # content eligible for logging. A failed transport supplies no cause.
+        diagnostic = (re.fullmatch(rb"PROJECT_REBIND ([A-Z_]+) ([A-Z_]+)\r?\n", result.stderr)
+                      if type(result.stderr) is bytes and len(result.stderr) <= 128 else None)
+        if diagnostic:
+            stage, cause = (token.decode("ascii") for token in diagnostic.groups())
+            if (stage in _PROJECT_REBIND_NATIVE_STAGES and
+                    (cause == code or (code == "UNKNOWN_EFFECT" and cause in _PROJECT_REBIND_NATIVE_HOLDS)
+                     or (cause == "NATIVE_EXCEPTION" and code in _PROJECT_REBIND_NATIVE_HOLDS))):
+                _project_rebind_log(stage, cause)
+                return code
+        _project_rebind_log("NATIVE_RESULT", code)
+        return code
+    if snapshot is None:
+        if code == "PROJECT_DEMAND_TASK_ALREADY_READY" or re.fullmatch(r"[A-F0-9]{64}", code):
             return code
-        if snapshot is not None:
-            return code if code == "PROJECT_DEMAND_TASK_REBOUND" else fallback
-        if re.fullmatch(r"[A-F0-9]{64}", code):
-            return code
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        pass
+    elif code == "PROJECT_DEMAND_TASK_REBOUND":
+        return code
+    _project_rebind_log("PROCESS_INVALID_OUTPUT", fallback)
     return fallback
 
 
@@ -6259,9 +6428,10 @@ def _clean_task_powershell(bootstrap: Path) -> Path:
     return Path(result.stdout.decode("utf-8").rstrip("\r\n"))
 
 
-def _demand_powershell(owner: tuple[Path, int, str], target: _ChromeTarget, candidates: tuple[Path, ...]) -> Path:
+def _demand_powershell(owner: tuple[Path, int, str], target: _ChromeTarget, candidates: tuple[Path, ...], *,
+                       rebind: bool = False) -> Path:
     if isinstance(target, _ConfiguredDemandTarget):
-        return _trusted_powershells()[0]
+        return (_trusted_powershells(first_only=True) if rebind else _trusted_powershells())[0]
     return _powershell()
 
 

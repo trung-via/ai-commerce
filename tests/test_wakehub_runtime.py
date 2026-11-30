@@ -2494,8 +2494,10 @@ def native_ingress(ingress, monkeypatch):
     monkeypatch.setattr(acq, "_check_enrollment_custody", lambda *a, **kw: None)
     monkeypatch.setattr(acq, "_commandline_argv", json.loads)
 
-    def query(port, *, demand_claims=False):
+    def query(port, *, demand_claims=False, rebind_shell=None, rebind_profile=None):
         assert port == 9444
+        if rebind_shell is not None:
+            assert not demand_claims and rebind_profile == env.user_data_dir
         native_calls.append("inventory")
         return json.loads(json.dumps(inventory))
 
@@ -4038,7 +4040,7 @@ def supervisor(r3a_ingress, monkeypatch):
     monkeypatch.setattr(acq, "_verify_google_chrome", lambda _: None)
     monkeypatch.setattr(acq, "_historical_legacy_workdir", lambda: None)
     monkeypatch.setattr(acq, "_powershell", lambda: shell)
-    monkeypatch.setattr(acq, "_trusted_powershells", lambda: (shell,))
+    monkeypatch.setattr(acq, "_trusted_powershells", lambda *, first_only=False: (shell,))
     monkeypatch.setattr(acq, "_clean_supervisor_slot", launch_slot)
     monkeypatch.setattr(acq, "_clean_pending", lambda name: state.task_pending)
     monkeypatch.setattr(acq, "_clean_autostart_marker", lambda: "PRESENT" if state.task_pending else "ABSENT")
@@ -9789,6 +9791,8 @@ def test_synthetic_activation_accepts_canonical_chat_without_alias(synthetic_pro
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
 @pytest.mark.parametrize("prior_launcher", [False, True])
 def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_activation, monkeypatch, prior_launcher):
+    from unittest.mock import Mock, call
+
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     chrome_bytes = f.chrome.read_bytes()
@@ -9870,11 +9874,20 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     assert diagnostic == "LEGACY_9444_VERIFIED"
     legacy_path, legacy_pin = legacy
     assert legacy_path == f.chrome and not f.config.parent.exists() and not f.skill.parent.exists()
+    marker = f.env.user_data_dir / "SingletonLock"
+    marker.write_bytes(b"historical marker")
     with monkeypatch.context() as rebind:
         rebind.setattr(r.sqlite3, "connect", lambda *args, **kwargs: pytest.fail("Rebind opened a new journal"))
         rebind.setattr(r.NativeChrome9444, "lifecycle_snapshot", lambda *args, **kwargs: pytest.fail("Rebind probed CDP"))
+        rebind.setattr(acq, "_verify_google_chrome", lambda *_: pytest.fail("Rebind verified Chrome signing"))
+        rebind.setattr(acq, "_observe_legacy_profile_markers", lambda *_: pytest.fail("Rebind inspected profile markers"))
+        choose = Mock(wraps=acq._trusted_powershells)
+        rebind.setattr(acq, "_trusted_powershells", choose)
         assert f.activate(allow_rebind=True) == r._PROJECT_DEMAND_REBOUND
         assert f.activate(allow_rebind=True) == r._PROJECT_DEMAND_ALREADY_READY
+        assert choose.call_args_list == [call(first_only=True), call(first_only=True)]
+    assert marker.read_bytes() == b"historical marker"
+    marker.unlink()
     assert len(rebind_writes) == 1 and not f.config.parent.exists() and s.requests == []
     with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
         f.activate()
@@ -10155,9 +10168,10 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
         foreign_chrome()
     inventory_before = dict(f.supervisor.i["inventory"])
 
-    def rebind(actual_owner, actual, executables, *, snapshot=None):
+    def rebind(actual_owner, actual, executables, *, snapshot=None, shell):
         nonlocal state
         assert (actual_owner, actual, executables) == (owner, target, candidates)
+        assert shell == acq._powershell()
         if snapshot is None:
             if state == "reserved":
                 return "UNKNOWN_EFFECT"
@@ -10222,9 +10236,10 @@ def test_enrolled_project_rebind_reads_only_existing_effect_state(synthetic_proj
     monkeypatch.setattr(r.Journal, "enrolled_origin", lambda *args, **kwargs: pytest.fail("Rebind audited enrollment"))
     probes = []
 
-    def rebind(owner, target, candidates, *, snapshot=None):
+    def rebind(owner, target, candidates, *, snapshot=None, shell):
         assert owner == f.owner and target.config_path == f.chrome and candidates == (target.executable,)
         assert snapshot is None
+        assert shell == r.chrome_acquisition._powershell()
         probes.append(target)
         return r._PROJECT_DEMAND_ALREADY_READY
 

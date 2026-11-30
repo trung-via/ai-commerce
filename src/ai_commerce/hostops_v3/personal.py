@@ -3640,6 +3640,7 @@ def _project_activation_outcome(event, receipt, output):
         "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
     }
     failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
+    allow_rebind = False
     try:
         request = parse_event(event, "write")
         if request["operation"] != _SUPERVISOR_ACTIVATE_PROJECT or request["issue_number"] != receipt["issue_number"]:
@@ -3764,6 +3765,8 @@ def _project_activation_outcome(event, receipt, output):
         if code in acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS - {
             "PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
         }:
+            if allow_rebind:
+                acquisition._project_rebind_log("PUBLIC_HOLD", code)
             code = "PROJECT_DEMAND_TASK_UNPROVEN"
         return dict(receipt, code=code)
     return dict(receipt, status="UNKNOWN_EFFECT", code=runtime._PROJECT_ACTIVATION_UNKNOWN)
