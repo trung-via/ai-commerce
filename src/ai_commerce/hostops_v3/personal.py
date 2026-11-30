@@ -1321,39 +1321,8 @@ _SUPERVISOR_STARTUP_RECEIPT_CODES = frozenset({
     ),
 })
 
-# Pure comparator functions shared verbatim by protected task probe and deploy.
-_SUPERVISOR_TASK_COMPARATOR_FUNCTIONS = r"""
-function Test-SupervisorInt($value, [int]$want) {
-    if ($null -eq $value -or $value -is [bool] -or $value -is [string] -or
-        $value -is [float] -or $value -is [double] -or $value -is [decimal]) {
-        return $false
-    }
-    try { return [int]$value -eq $want } catch { return $false }
-}
-
-function Test-SupervisorCompatibility($value) {
-    if ($null -eq $value -or $value -is [bool] -or $value -is [string] -or
-        $value -is [float] -or $value -is [double] -or $value -is [decimal]) {
-        return $false
-    }
-    try { return [int]$value -ge 2 } catch { return $false }
-}
-
-function Test-SupervisorZeroDuration($value) {
-    if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) { return $false }
-    if ($value.Trim() -cne $value) { return $false }
-    try {
-        return [Xml.XmlConvert]::ToTimeSpan($value) -eq [TimeSpan]::Zero
-    } catch {
-        return $false
-    }
-}
-
-function Test-SupervisorEmptySetting($value) {
-    if ($null -eq $value) { return $true }
-    return $value -is [string] -and $value.Length -eq 0
-}
-
+# Pure comparator fragments shared by Supervisor and Clean 9444.
+_TASK_DACL_COMPARATOR_FUNCTION = r"""
 function Get-SupervisorDaclStatus($sddlText, $expectedSid) {
     if ($sddlText -isnot [string] -or [string]::IsNullOrEmpty($sddlText)) { return 'TASK_SD_UNVERIFIED' }
     try {
@@ -1413,6 +1382,40 @@ function Get-SupervisorDaclStatus($sddlText, $expectedSid) {
         return 'TASK_DACL_REPR_MISMATCH'
     }
     return 'OK'
+}
+
+"""
+
+_SUPERVISOR_TASK_REGISTRATION_FUNCTIONS = r"""
+function Test-SupervisorInt($value, [int]$want) {
+    if ($null -eq $value -or $value -is [bool] -or $value -is [string] -or
+        $value -is [float] -or $value -is [double] -or $value -is [decimal]) {
+        return $false
+    }
+    try { return [int]$value -eq $want } catch { return $false }
+}
+
+function Test-SupervisorCompatibility($value) {
+    if ($null -eq $value -or $value -is [bool] -or $value -is [string] -or
+        $value -is [float] -or $value -is [double] -or $value -is [decimal]) {
+        return $false
+    }
+    try { return [int]$value -ge 2 } catch { return $false }
+}
+
+function Test-SupervisorZeroDuration($value) {
+    if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) { return $false }
+    if ($value.Trim() -cne $value) { return $false }
+    try {
+        return [Xml.XmlConvert]::ToTimeSpan($value) -eq [TimeSpan]::Zero
+    } catch {
+        return $false
+    }
+}
+
+function Test-SupervisorEmptySetting($value) {
+    if ($null -eq $value) { return $true }
+    return $value -is [string] -and $value.Length -eq 0
 }
 
 function Get-SupervisorRegistrationStatus($registered, $expected, $expectedAction, $name, $sid) {
@@ -1517,6 +1520,8 @@ function Get-SupervisorRegistrationStatus($registered, $expected, $expectedActio
     return 'OK'
 }
 """
+
+_SUPERVISOR_TASK_COMPARATOR_FUNCTIONS = _TASK_DACL_COMPARATOR_FUNCTION + _SUPERVISOR_TASK_REGISTRATION_FUNCTIONS
 
 _SUPERVISOR_TASK_SETUP_SCRIPT = r"""
 $sid = $env:AI_COMMERCE_SUPERVISOR_SID

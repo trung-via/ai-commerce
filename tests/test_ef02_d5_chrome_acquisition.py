@@ -4333,6 +4333,11 @@ def _offline_supervisor_pins():
     ("malicious_trigger_daily", "CONFLICT_LEGACY_TRIGGER_TYPE", "FRESH", "ENABLED_ATTESTED"),
     ("wrong_owner_sddl", "CONFLICT_BASE_OWNER", "FRESH", "ENABLED_ATTESTED"),
     ("wrong_acl_sddl", "CONFLICT_BASE_ACL", "FRESH", "ENABLED_ATTESTED"),
+    ("mapped_acl_sddl", "DEMAND_READY", "FRESH", "ENABLED_ATTESTED"),
+    ("reordered_acl_sddl", "DEMAND_READY", "FRESH", "ENABLED_ATTESTED"),
+    *((case, "CONFLICT_BASE_ACL", "FRESH", "ENABLED_ATTESTED") for case in (
+        "inherited_acl_sddl", "deny_acl_sddl", "missing_ace_sddl", "partial_ace_sddl", "duplicate_ace_sddl",
+    )),
     ("unreadable_task_sddl", "SD_UNVERIFIED", "FRESH", "ENABLED_ATTESTED"),
     ("malformed_task_sddl", "SD_UNVERIFIED", "FRESH", "ENABLED_ATTESTED"),
     ("wrong_principal_runlevel", "CONFLICT_BASE_PRINCIPAL", "FRESH", "ENABLED_ATTESTED"),
@@ -4814,6 +4819,20 @@ switch ($case) {
         $script:current.Sddl = 'O:' + $sid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')(A;;GW;;;AU)'
         $script:values = @{}
     }
+    { $_ -in @('mapped_acl_sddl', 'reordered_acl_sddl', 'inherited_acl_sddl', 'deny_acl_sddl',
+               'missing_ace_sddl', 'partial_ace_sddl', 'duplicate_ace_sddl') } {
+        $script:current = New-FakeWakeTask $true 'demand-args-0'
+        $script:values = @{}
+        $script:current.Sddl = switch ($case) {
+            'mapped_acl_sddl' { $sddl.Replace(';;GA;', ';;0x001f01ff;') }
+            'reordered_acl_sddl' { 'O:' + $sid + 'D:P(A;;GA;;;BA)(A;;GA;;;' + $sid + ')(A;;GA;;;SY)' }
+            'inherited_acl_sddl' { $sddl.Replace('(A;;GA;;;SY)', '(A;ID;GA;;;SY)') }
+            'deny_acl_sddl' { $sddl.Replace('(A;;GA;;;SY)', '(D;;GA;;;SY)') }
+            'missing_ace_sddl' { $sddl.Replace('(A;;GA;;;BA)', '') }
+            'partial_ace_sddl' { $sddl.Replace('(A;;GA;;;BA)', '(A;;FR;;;BA)') }
+            'duplicate_ace_sddl' { $sddl + '(A;;GA;;;BA)' }
+        }
+    }
     'unreadable_task_sddl' {
         $script:current | Add-Member -Force ScriptMethod GetSecurityDescriptor { throw 'private descriptor error' }
         $script:values = @{}
@@ -5164,6 +5183,15 @@ _RESET_OFFLINE_CASES = (
     ("marker_race", "UNKNOWN_EFFECT", 0, (), "UNKNOWN_EFFECT"),
     ("candidate_race", "UNKNOWN_EFFECT", 0, (), "UNKNOWN_EFFECT"),
     ("failed_readback", "UNKNOWN_EFFECT", 1, ("wake:34",), "UNKNOWN_EFFECT"),
+    ("resume_mapped_acl", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
+    ("resume_matching_image", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
+    *((case, "UNKNOWN_EFFECT", 0, (), None) for case in (
+        "resume_acl_mismatch", "resume_action_drift", "resume_malformed_backup", "resume_missing_backup",
+        "resume_wrong_task", "resume_saved_without_marker", "resume_missing_marker", "resume_launch_pending",
+        "resume_journal_race", "resume_task_race", "resume_marker_race", "resume_unrelated_migration",
+        "resume_missing_task", "resume_active_task", "resume_foreign_candidate",
+    )),
+    ("resume_after_retirement", "UNKNOWN_EFFECT", 0, (), "UNKNOWN_EFFECT"),
 )
 
 
@@ -5207,14 +5235,6 @@ function New-ResetDefinition($id, $path, $arguments, $workDir, $triggerCount, $i
         Principal = [pscustomobject]@{ Id = $id; UserId = $sid; LogonType = 3; RunLevel = 0; GroupId = $null }
         Settings = $settings.PSObject.Copy(); Actions = $actions; Triggers = $triggers
     }
-    $definition | Add-Member ScriptProperty XmlText {
-        $a = $this.Actions.Item(1)
-        $t = $this.Triggers.Item(1)
-        $escape = { param($text) [Security.SecurityElement]::Escape([string]$text) }
-        '<Task><Exec>' + (& $escape $a.Path) + '</Exec><Arguments>' + (& $escape $a.Arguments) +
-            '</Arguments><Triggers count="' + $this.Triggers.Count + '">' +
-            (& $escape $t.Repetition.Interval) + '</Triggers></Task>'
-    }
     return $definition
 }
 function New-ResetTask($taskName, $definition) {
@@ -5222,13 +5242,25 @@ function New-ResetTask($taskName, $definition) {
         Name = $taskName; Path = '\' + $taskName; Definition = $definition
         Enabled = $true; State = 3; Sddl = $sddl; InstanceCount = 0
     }
-    $task | Add-Member ScriptProperty Xml { $this.Definition.XmlText }
+    $task | Add-Member ScriptProperty Xml {
+        $a = $this.Definition.Actions.Item(1)
+        $t = $this.Definition.Triggers.Item(1)
+        $escape = { param($text) [Security.SecurityElement]::Escape([string]$text) }
+        '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><URI>' +
+            (& $escape $this.Path) + '</URI></RegistrationInfo><Principals><Principal><UserId>' +
+            (& $escape $this.Definition.Principal.UserId) + '</UserId></Principal></Principals><Settings/>' +
+            '<Actions><Exec><Command>' + (& $escape $a.Path) + '</Command><Arguments>' +
+            (& $escape $a.Arguments) + '</Arguments></Exec></Actions><Triggers count="' +
+            $this.Definition.Triggers.Count + '">' + (& $escape $t.Repetition.Interval) + '</Triggers></Task>'
+    }
     $task | Add-Member ScriptMethod GetSecurityDescriptor {
         param($flags)
         if ($this.Name -ceq $name -and $case -eq 'inaccessible_descriptor') { throw 'Access denied' }
         $this.Sddl
     }
     $task | Add-Member ScriptMethod GetInstances { param($flags) [pscustomobject]@{ Count = $this.InstanceCount } }
+    $task | Add-Member ScriptMethod Run { $script:runCalls++; throw 'Never run task during reset' }
+    $task | Add-Member ScriptMethod RunEx { $script:runCalls++; throw 'Never run task during reset' }
     return $task
 }
 
@@ -5279,6 +5311,8 @@ $d5BeforeTriggers = $script:d5.Definition.Triggers | ConvertTo-Json -Depth 5 -Co
 $script:deletes = [Collections.Generic.List[string]]::new()
 $script:registrations = [Collections.Generic.List[string]]::new()
 $script:events = [Collections.Generic.List[string]]::new()
+$script:runCalls = 0
+$script:wakeReads = 0
 
 $script:archive = [pscustomobject]@{ Path = '\Other\Archive' }
 $script:archive | Add-Member ScriptMethod GetTasks {
@@ -5296,6 +5330,11 @@ $folder | Add-Member ScriptMethod GetTask {
     param($taskName)
     if ($taskName -ceq $name) {
         $script:events.Add('read:wake')
+        if ((++$script:wakeReads) -eq 2) {
+            if ($case -ceq 'resume_task_race') { $script:wake.Sddl = $sddl.Replace(';;GA;', ';;FA;') }
+            if ($case -ceq 'resume_marker_race') { $script:prior.Values.AutostartPending = 2 }
+            if ($case -ceq 'resume_journal_race') { $script:resetJournal.Values.Backup += ' ' }
+        }
         if (!$script:wake) { throw [Runtime.InteropServices.COMException]::new('Task absent', -2147024894) }
         return $script:wake
     }
@@ -5345,7 +5384,7 @@ $folder | Add-Member ScriptMethod RegisterTaskDefinition {
 }
 
 function New-FakeResetKey($values) {
-    $key = [pscustomobject]@{ Values = $values }
+    $key = [pscustomobject]@{ Values = $values; SubKeyCount = 0 }
     $key | Add-Member ScriptMethod GetValueNames { $this.Values.Keys }
     $key | Add-Member ScriptMethod GetValue { param($field) $this.Values[$field] }
     $key | Add-Member ScriptMethod GetValueKind {
@@ -5353,7 +5392,11 @@ function New-FakeResetKey($values) {
         if ($this.Values[$field] -is [int]) { return [Microsoft.Win32.RegistryValueKind]::DWord }
         return [Microsoft.Win32.RegistryValueKind]::String
     }
-    $key | Add-Member ScriptMethod SetValue { param($field, $value, $kind) $this.Values[$field] = $value }
+    $key | Add-Member ScriptMethod SetValue {
+        param($field, $value, $kind)
+        $script:events.Add("write:$field")
+        $this.Values[$field] = $value
+    }
     $key | Add-Member ScriptMethod DeleteValue {
         param($field)
         if ($field -cne 'AutostartPending') { throw 'Historical journal is immutable' }
@@ -5361,7 +5404,10 @@ function New-FakeResetKey($values) {
         $this.Values.Remove($field)
     }
     $key | Add-Member ScriptMethod Flush {
-        if (!$this.Values.ContainsKey('Backup')) { return }
+        if (!$this.Values.ContainsKey('Backup')) {
+            if ($case -ceq 'resume_after_retirement') { throw 'Injected error after marker removal' }
+            return
+        }
         if ($this.Values.ContainsKey('Complete')) { $script:events.Add('complete:flush'); return }
         $script:events.Add('backup:flush')
         if ($case -eq 'marker_race') {
@@ -5377,6 +5423,35 @@ function New-FakeResetKey($values) {
 $script:prior = New-FakeResetKey @{ DemandMigrationRollback = 'original #1270 journal'; DemandMigrationComplete = 1 }
 if ($case -cnotin @('already_ready', 'already_ready_supervisor')) { $script:prior.Values['AutostartPending'] = 1 }
 $script:resetJournal = $null
+$initialBackup = $null
+if ($case -like 'resume_*') {
+    $script:wake = New-ResetTask $name $expected
+    $savedTask = if ($case -ceq 'resume_matching_image') { $script:wake } else {
+        New-ResetTask $name $legacy
+    }
+    $savedXml = $savedTask.Xml
+    if ($case -ceq 'resume_wrong_task') { $savedXml = $savedXml.Replace($name, 'OtherTask') }
+    $savedImage = [ordered]@{ Xml = $savedXml; SecurityDescriptor = $savedTask.Sddl } | ConvertTo-Json -Compress
+    $initialBackup = @{ WakeHub = $savedImage; AutostartPending = ($case -cne 'resume_saved_without_marker') } |
+        ConvertTo-Json -Compress
+    if ($case -ceq 'resume_malformed_backup') { $initialBackup = '{"WakeHub":[],"AutostartPending":true}' }
+    $script:resetJournal = New-FakeResetKey @{ Backup = $initialBackup }
+    $script:prior = New-FakeResetKey @{ AutostartPending = 1 }
+    switch ($case) {
+        'resume_mapped_acl' { $script:wake.Sddl = 'O:' + $sid + 'D:P(A;;FA;;;BA)(A;;FA;;;' + $sid + ')(A;;FA;;;SY)' }
+        'resume_acl_mismatch' { $script:wake.Sddl = $sddl.Replace('(A;;GA;;;BA)', '(A;;FR;;;BA)') }
+        'resume_action_drift' {
+            $script:wake.Definition = New-ResetDefinition 'WakeHubOwner' $action.Path 'drift' $action.WorkingDirectory 0 $null
+        }
+        'resume_missing_backup' { $script:resetJournal.Values.Remove('Backup'); $initialBackup = $null }
+        'resume_missing_marker' { $script:prior.Values.Remove('AutostartPending') }
+        'resume_launch_pending' { $script:prior.Values.LaunchPending = 1 }
+        'resume_unrelated_migration' { $script:prior.Values.DemandMigrationComplete = 1 }
+        'resume_active_task' { $script:wake.InstanceCount = 1 }
+        'resume_missing_task' { $script:wake = $null }
+        'resume_foreign_candidate' { $script:otherNames += 'AI-Commerce-WakeHub-9444-Clean-' + $foreignSid }
+    }
+}
 function New-FakeResetJournal($keyName) {
     if ($keyName -cne 'OFFLINE-RESET-ONLY-TaskReset' -or $script:resetJournal) { throw 'Unexpected journal create' }
     $script:resetJournal = New-FakeResetKey @{}
@@ -5396,30 +5471,37 @@ def test_clean_9444_reset_offline(case, code, deletes, registrations, second):
     # Replace only the scheduler setup and HKCU access. Task, ACL and runtime checks stay live.
     registry_seams = {
         '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($env:AI_COMMERCE_TASK_REGISTRY, $write)': '$script:prior',
-        '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($resetKey, $true)': '$script:resetJournal',
+        "[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(($env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'), $write)":
+            '$script:resetJournal',
         '[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($resetKey)': '(New-FakeResetJournal $resetKey)',
     }
     for original, fake in registry_seams.items():
         assert script.count(original) == 1
         script = script.replace(original, fake)
     assert "Registry]::CurrentUser" not in script
+    # Keep inline and standalone exits inside $reset so the harness can emit its JSON receipt.
+    script = re.sub(r"(?m)^([ \t]*)exit$", r"\1return", script.replace("; exit", "; return"))
     harness = (
         f"$case = '{case}'\n$retry = $" + str(second is not None).lower() + "\n"
         + _OFFLINE_SUPERVISOR_IDENTITY + _RESET_OFFLINE_SCHEDULER
-        + "\n$reset = {\n" + script.replace("; exit", "; return") + "\n}\n"
+        + "\n$reset = {\n" + script + "\n}\n"
         + r"""
 $first = & $reset
 $again = if ($retry) { & $reset }
-$backup = if ($script:resetJournal) { $script:resetJournal.GetValue('Backup') | ConvertFrom-Json }
+$rawBackup = if ($script:resetJournal) { $script:resetJournal.GetValue('Backup') }
+$backup = if ($rawBackup -and $case -notlike 'resume_*') { $rawBackup | ConvertFrom-Json }
 $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
 @{
     first = $first; again = $again; wakeName = $name; deletes = @($script:deletes)
     registrations = @($script:registrations); events = @($script:events)
+    runCalls = $script:runCalls
     rollback = $script:prior.Values['DemandMigrationRollback']
     migrationComplete = $script:prior.Values['DemandMigrationComplete']
     autostartPending = $script:prior.Values.ContainsKey('AutostartPending')
+    autostartValue = $script:prior.Values['AutostartPending']
     launchPending = $script:prior.Values.ContainsKey('LaunchPending')
     complete = if ($script:resetJournal) { $script:resetJournal.GetValue('Complete') }
+    rawBackupPreserved = $rawBackup -ceq $initialBackup
     backupMatches = $null -ne $backup -and
         $backupWake.Xml -ceq $wakeBefore.Xml -and $backupWake.SecurityDescriptor -ceq $wakeBefore.Sddl -and
         $backup.AutostartPending -eq $true -and $backup.PSObject.Properties.Name -cnotcontains 'D5'
@@ -5449,7 +5531,28 @@ $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
     assert (observed["first"], observed["again"]) == (code, second), observed
     assert observed["deletes"] == [observed["wakeName"]] * deletes
     assert observed["registrations"] == list(registrations)
+    assert observed["runCalls"] == 0
     assert {"AI-Commerce-EF02-01", "AI-Commerce-HostOps-01"} <= set(observed["otherNames"])
+    assert all(observed[field] for field in ("d5XmlPreserved", "d5TriggerPreserved",
+                                            "d5AclPreserved", "d5StatePreserved"))
+    events = observed["events"]
+    assert "read:unexpected" not in events
+    if case.startswith("resume_"):
+        completed = code == "TASK_RESET_ALREADY_READY"
+        retired = completed or case == "resume_after_retirement"
+        expected_writes = ["retire:autostart"] if retired else []
+        if completed:
+            expected_writes += ["write:Complete", "complete:flush"]
+        assert [event for event in events if event != "read:wake"] == expected_writes
+        assert observed["complete"] == (1 if completed else None)
+        assert observed["rawBackupPreserved"] == (case != "resume_journal_race")
+        assert observed["rollback"] is None
+        assert observed["migrationComplete"] == (1 if case == "resume_unrelated_migration" else None)
+        assert observed["launchPending"] == (case == "resume_launch_pending")
+        marker = 2 if case == "resume_marker_race" else 1
+        assert observed["autostartValue"] == (None if retired or case == "resume_missing_marker" else marker)
+        return
+
     assert observed["rollback"] == "original #1270 journal"
     assert observed["migrationComplete"] == 1
     assert observed["launchPending"] == (case == "marker_race")
@@ -5458,10 +5561,6 @@ $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
     assert observed["complete"] == (1 if reconciled else None)
     assert observed["backupMatches"] == journaled
     assert observed["autostartPending"] == (not reconciled and case not in {"already_ready", "already_ready_supervisor"})
-    assert all(observed[field] for field in ("d5XmlPreserved", "d5TriggerPreserved",
-                                            "d5AclPreserved", "d5StatePreserved"))
-    events = observed["events"]
-    assert "read:unexpected" not in events
     assert events.count("backup:flush") == int(journaled)
     assert events.count("complete:flush") == int(reconciled)
     if deletes:
