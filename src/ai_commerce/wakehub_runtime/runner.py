@@ -2127,7 +2127,8 @@ def _validate_route_receipt(proof: object, identity: SourceIdentity | None,
              "LOCAL_ROUTE_RECEIPT_INVALID")
 
 
-def _demand_target(owner: tuple, env: chrome_acquisition.ChromeEnvironment, *, project_root: Path | None = None) -> tuple:
+def _demand_target(owner: tuple, env: chrome_acquisition.ChromeEnvironment, *, project_root: Path | None = None,
+                   config_sha: str | None = None) -> tuple:
     acq = chrome_acquisition
     if project_root is None:
         target, candidates = acq._clean_target(owner)
@@ -2137,7 +2138,8 @@ def _demand_target(owner: tuple, env: chrome_acquisition.ChromeEnvironment, *, p
     # Project start authority is checked by Activation and persisted demand callers.
     _require((env.endpoint, env.port) == ("http://127.0.0.1:9444", 9444),
              "PROJECT_DEMAND_POLICY_UNPROVEN")
-    config_sha = _project_chrome_config_digest(owner, env, project_root)
+    if config_sha is None:
+        config_sha = _project_chrome_config_digest(owner, env, project_root)
     return acq._ConfiguredDemandTarget(env.executable, env.user_data_dir, env.profile_directory,
                                        env.endpoint, env.port, env.config_path, config_sha), (env.executable,)
 
@@ -2215,48 +2217,63 @@ def _project_demand_preflight(owner: tuple, env: chrome_acquisition.ChromeEnviro
 
 
 def _rebind_project_demand_task(owner: tuple, env: chrome_acquisition.ChromeEnvironment, root: Path,
-                                authorize: Callable[[], None]) -> str:
+                                authorize: Callable[[], None], *, config_sha: str | None = None) -> str:
     """Update the selected task while excluding competing native effects."""
     acq = chrome_acquisition
-    target, candidates = _demand_target(owner, env, project_root=root)
+    try:
+        target, candidates = _demand_target(owner, env, project_root=root, config_sha=config_sha)
+    except RuntimeHold as exc:
+        acq._project_rebind_log("TARGET", str(exc))
+        raise
 
     def check_pending():
-        _require(not acq._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None,
-                 _LAUNCH_UNKNOWN)
-        marker = acq._clean_autostart_marker()
-        _require(marker in ("ABSENT", "PRESENT"), _LAUNCH_UNKNOWN)
-        _require(marker != "PRESENT", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED")
-
-    def check_native():
         try:
-            with acq._prefer_installed_powershell():
-                inventory = acq._query_windows(9444, demand_claims=True)
-                state, identity = acq._observe_9444_inventory(
-                    env, inventory, session=owner[1], sid=owner[2], for_adoption=False, allow_no_listener=True)
-                acq._verify_google_chrome(target)
-                acq._observe_legacy_profile_markers(env, *owner, "ABSENT" if state == "ABSENT" else "OWNED", identity)
+            pending = acq._clean_launch_pending() or _supervisor_deployment_value(_PROJECT_SETUP_START) is not None
+            marker = None if pending else acq._clean_autostart_marker()
+        except (OSError, ValueError):
+            acq._project_rebind_log("EFFECT_FENCE", "MARKER_UNVERIFIED")
+            raise RuntimeHold(_LAUNCH_UNKNOWN) from None
+        if pending or marker not in ("ABSENT", "PRESENT"):
+            acq._project_rebind_log("EFFECT_FENCE", _LAUNCH_UNKNOWN)
+            raise RuntimeHold(_LAUNCH_UNKNOWN)
+        if marker == "PRESENT":
+            code = "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"
+            acq._project_rebind_log("EFFECT_FENCE", code)
+            raise RuntimeHold(code)
+
+    def check_live_claims():
+        try:
+            inventory = acq._query_windows(9444, rebind_shell=shell, rebind_profile=target.user_data_dir)
+            acq._observe_9444_inventory(
+                env, inventory, session=owner[1], sid=owner[2], for_adoption=False, allow_no_listener=True)
         except (OSError, ValueError, HandoffBlocked):
+            acq._project_rebind_log("LIVE_CLAIM", "PROJECT_CHROME_UNVERIFIED")
             raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
 
     with acq._clean_supervisor_slot():
         check_pending()
-        snapshot = acq._clean_project_rebind(owner, target, candidates)
+        try:
+            shell = acq._demand_powershell(owner, target, candidates, rebind=True)
+        except (OSError, ValueError):
+            acq._project_rebind_log("SHELL_SELECTION", "AUTOSTART_RUNTIME_UNAVAILABLE")
+            raise RuntimeHold("AUTOSTART_RUNTIME_UNAVAILABLE") from None
+        snapshot = acq._clean_project_rebind(owner, target, candidates, shell=shell)
         if snapshot == "UNKNOWN_EFFECT":
             return _PROJECT_DEMAND_REBIND_UNKNOWN
         if snapshot == _PROJECT_DEMAND_ALREADY_READY:
-            check_native()
+            check_live_claims()
             return snapshot
         _require(re.fullmatch(r"[A-F0-9]{64}", snapshot) is not None, snapshot)
         authorize()
         check_pending()
-        check_native()
-        code = acq._clean_project_rebind(owner, target, candidates, snapshot=snapshot)
+        check_live_claims()
+        code = acq._clean_project_rebind(owner, target, candidates, snapshot=snapshot, shell=shell)
         if code == "UNKNOWN_EFFECT":
             return _PROJECT_DEMAND_REBIND_UNKNOWN
         _require(code == _PROJECT_DEMAND_REBOUND, code)
         try:
             check_pending()
-            check_native()
+            check_live_claims()
         except (OSError, ValueError):
             return _PROJECT_DEMAND_REBIND_UNKNOWN
     return _PROJECT_DEMAND_REBOUND
@@ -6893,17 +6910,24 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         _require(saved.chrome_lifecycle == "demand-start", "PROJECT_DEMAND_POLICY_UNPROVEN")
         return saved
 
-    prior = read_project()
+    rebind_only = allow_demand_task_rebind is True
     try:
-        selected = (chrome_acquisition._read_project_9444_config(Path(prior.raw["chrome_config"]), local, root, sid)
-                    if prior is not None else chrome_acquisition._supervisor_9444_config(local, root, sid))
+        prior = read_project()
+        digest_option = {"with_digest": True} if rebind_only else {}
+        selected = (chrome_acquisition._read_project_9444_config(
+            Path(prior.raw["chrome_config"]), local, root, sid, **digest_option) if prior is not None
+            else chrome_acquisition._supervisor_9444_config(local, root, sid, **digest_option))
         _require(selected is not None, "PROJECT_CHROME_UNVERIFIED")
-        env, chrome_config = selected
+        env, chrome_config, *config_pin = selected
         _require(prior is None or Path(prior.raw["chrome_config"]) == env.config_path,
                  "PROJECT_CONFIG_CONFLICT")
-    except RuntimeHold:
+    except RuntimeHold as exc:
+        if rebind_only:
+            chrome_acquisition._project_rebind_log("TARGET", str(exc))
         raise
     except (OSError, ValueError, HandoffBlocked):
+        if rebind_only:
+            chrome_acquisition._project_rebind_log("TARGET", "PROJECT_CHROME_UNVERIFIED")
         raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
 
     def verify_selection() -> None:
@@ -6924,19 +6948,24 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
                 raise
             raise RuntimeHold("PROJECT_JOURNAL_CONFLICT") from None
 
-    if allow_demand_task_rebind is True:
+    if rebind_only:
         _require(allow_setup_chrome_start is False, "PROJECT_DEMAND_POLICY_UNPROVEN")
-        verify_journal(rebind=True)
+        try:
+            verify_journal(rebind=True)
+        except RuntimeHold as exc:
+            chrome_acquisition._project_rebind_log("RUNTIME_JOURNAL", str(exc))
+            raise
 
         def authorize_rebind() -> None:
             authorize()
             verify_selection()
 
-        code = _rebind_project_demand_task(owner, env, root, authorize_rebind)
+        code = _rebind_project_demand_task(owner, env, root, authorize_rebind, config_sha=config_pin[0])
         if code == _PROJECT_DEMAND_REBOUND:
             try:
                 verify_selection()
             except RuntimeHold:
+                chrome_acquisition._project_rebind_log("SELECTION_READBACK", "PROJECT_CONFIG_CONFLICT")
                 return _PROJECT_DEMAND_REBIND_UNKNOWN
         return code
 

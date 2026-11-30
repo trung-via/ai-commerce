@@ -395,7 +395,9 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                                  0 if status == "OBSERVED" else 2)
                 raw = output.read_bytes()
                 self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
-            self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+            expected_diagnostic = (f"PROJECT_REBIND PUBLIC_HOLD {preflight_hold[0]}\n"
+                                   if preflight_hold and preflight_hold[0] != preflight_hold[1] else "")
+            self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", expected_diagnostic))
             public_code = preflight_hold[1] if preflight_hold else hold or effect_code
             self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": public_code,
                 "source_sha": sha, "workflow_sha": sha, "run_id": "937", "run_attempt": "1"})
