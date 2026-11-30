@@ -3280,7 +3280,7 @@ def test_clean_9444_mixed_install_uses_attested_action(clean_9444, monkeypatch, 
         if len(calls) == 1:
             assert args[0] == str(stable)
             assert "Test-LegacyRegistration $registered" in args[-1]
-            assert "GetSecurityDescriptor(7)" in args[-1]
+            assert "$registered.GetSecurityDescriptor(1)" in args[-1]
             assert ".RegisterTaskDefinition(" not in args[-1] and ".RunEx(" not in args[-1]
             specs = json.loads(kwargs["env"]["AI_COMMERCE_TASK_TRUSTED_POWERSHELLS"])
             assert [s["path"] for s in specs] == [str(stable), str(versioned)]
@@ -3398,7 +3398,8 @@ function New-FakeTask($demand, $path, $dir, $argsText) {
     $actions | Add-Member ScriptMethod Item { $this.Entry }
     $triggers = [pscustomobject]@{ Count = [int](!$demand); Entry = $t }
     $triggers | Add-Member ScriptMethod Item { $this.Entry }
-    $task = [pscustomobject]@{ Enabled = $true; State = 3; Instances = 0; Xml = 'xml'; Sddl = $sddl
+    $task = [pscustomobject]@{ Name = $name; Path = '\' + $name; Enabled = $true; State = 3
+        Instances = 0; Xml = 'xml'; Sddl = $sddl
         Definition = [pscustomobject]@{ Principal = $expected.Principal.PSObject.Copy()
             Settings = $expected.Settings.PSObject.Copy(); Actions = $actions; Triggers = $triggers } }
     $task | Add-Member ScriptMethod GetSecurityDescriptor { $this.Sddl }
@@ -3491,7 +3492,8 @@ function New-FakeTask($demand, $legacyPath = $trustedPowerShellPaths[0], $legacy
     $actions | Add-Member ScriptMethod Item { $this.Entry }
     $triggers = [pscustomobject]@{ Count = [int](!$demand); Entry = $t }
     $triggers | Add-Member ScriptMethod Item { $this.Entry }
-    $task = [pscustomobject]@{ Name = $name; Enabled = $true; State = 3; Instances = 0; Xml = 'prior xml'
+    $task = [pscustomobject]@{ Name = $name; Path = '\' + $name; Enabled = $true; State = 3
+        Instances = 0; Xml = 'prior xml'
         Sddl = $sddl; Definition = [pscustomobject]@{ Principal = $expected.Principal.PSObject.Copy()
             Settings = $expected.Settings.PSObject.Copy(); Actions = $actions; Triggers = $triggers } }
     $task | Add-Member ScriptMethod GetSecurityDescriptor { $this.Sddl }
@@ -4332,10 +4334,8 @@ def _offline_supervisor_pins():
     ("malicious_trigger_pt5m", "CONFLICT_LEGACY_TRIGGER_PT1M", "FRESH", "ENABLED_ATTESTED"),
     ("malicious_trigger_daily", "CONFLICT_LEGACY_TRIGGER_TYPE", "FRESH", "ENABLED_ATTESTED"),
     ("wrong_owner_sddl", "CONFLICT_BASE_OWNER", "FRESH", "ENABLED_ATTESTED"),
-    ("wrong_acl_sddl", "CONFLICT_BASE_ACL", "FRESH", "ENABLED_ATTESTED"),
-    ("mapped_acl_sddl", "DEMAND_READY", "FRESH", "ENABLED_ATTESTED"),
-    ("reordered_acl_sddl", "DEMAND_READY", "FRESH", "ENABLED_ATTESTED"),
-    *((case, "CONFLICT_BASE_ACL", "FRESH", "ENABLED_ATTESTED") for case in (
+    *((case, "DEMAND_READY", "FRESH", "ENABLED_ATTESTED") for case in (
+        "additional_ace_sddl", "mapped_acl_sddl", "reordered_acl_sddl",
         "inherited_acl_sddl", "deny_acl_sddl", "missing_ace_sddl", "partial_ace_sddl", "duplicate_ace_sddl",
     )),
     ("unreadable_task_sddl", "SD_UNVERIFIED", "FRESH", "ENABLED_ATTESTED"),
@@ -4343,6 +4343,7 @@ def _offline_supervisor_pins():
     ("wrong_principal_runlevel", "CONFLICT_BASE_PRINCIPAL", "FRESH", "ENABLED_ATTESTED"),
     ("wrong_action_count", "CONFLICT_BASE_ACTION", "FRESH", "ENABLED_ATTESTED"),
     ("wrong_settings_limit", "CONFLICT_BASE_SETTINGS", "FRESH", "ENABLED_ATTESTED"),
+    ("wrong_registered_path", "CONFLICT", "FRESH", "ENABLED_ATTESTED"),
     ("foreign_moved_wakehub_task", "FOREIGN_CANDIDATE", "FRESH", "ENABLED_ATTESTED"),
     ("demand_pwsh77_direct_path", "CONFLICT_DEMAND_PWSH_PATH", "FRESH", "ENABLED_ATTESTED"),
     ("demand_untrusted_path", "CONFLICT_DEMAND_PATH", "FRESH", "ENABLED_ATTESTED"),
@@ -4371,7 +4372,7 @@ def _offline_supervisor_pins():
     ("d5_multiple_candidates", "DEMAND_READY", "COMPLETE", "UNVERIFIED_MULTIPLE"),
     ("d5_moved_subfolder", "DEMAND_READY", "COMPLETE", "UNVERIFIED_MOVED"),
     ("d5_xml_contaminated", "MULTIPLE_CANDIDATES", "COMPLETE", "UNVERIFIED_BASE"),
-    *((case, "CONFLICT_BASE_ACL", f"FRESH+{state}", "ENABLED_ATTESTED") for case, state in (
+    *((case, "DEMAND_READY", f"FRESH+{state}", "ENABLED_ATTESTED") for case, state in (
         ("reset_absent", "RESET_ABSENT"),
         ("reset_empty", "RESET_INCOMPLETE"),
         ("reset_backup_only", "RESET_INCOMPLETE_IMAGE_MATCH"),
@@ -4598,6 +4599,7 @@ if ($case -eq 'canonical_supervisor' -or $case -like 'supervisor_*' -or $case -e
     Set-FakeSupervisorIdentity $supervisor
     if ($case -eq 'canonical_supervisor') {
         $supervisor.Definition.Actions.Entry.Arguments = $env:AI_COMMERCE_9444_SUPERVISOR_ARGUMENTS
+        $supervisor.Sddl = 'O:' + $sid + 'D:(A;ID;FA;;;BA)(A;;FA;;;' + $sid + ')(A;;FA;;;SY)(A;;GA;;;SY)'
     }
     $script:extraTasks = @($supervisor)
     if ($case -eq 'supervisor_moved') {
@@ -4814,7 +4816,7 @@ switch ($case) {
         $script:current.Sddl = $sddl.Replace('O:' + $sid, 'O:SY')
         $script:values = @{}
     }
-    'wrong_acl_sddl' {
+    'additional_ace_sddl' {
         $script:current = New-FakeWakeTask $true 'demand-args-0'
         $script:current.Sddl = 'O:' + $sid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')(A;;GW;;;AU)'
         $script:values = @{}
@@ -4856,6 +4858,10 @@ switch ($case) {
         $script:current.Definition.Settings.ExecutionTimeLimit = 'PT72H'
         $script:values = @{}
     }
+    'wrong_registered_path' {
+        $script:current.Path = '\Other\' + $name
+        $script:values = @{}
+    }
     'foreign_moved_wakehub_task' {
         $script:current = $null
         $script:subFolderTasks = @(New-FakeWakeTask $true 'demand-args-0')
@@ -4877,7 +4883,7 @@ switch ($case) {
         $script:values = @{}
     }
     'demand_args_mismatch' {
-        $script:current = New-FakeWakeTask $true 'modified-demand-args'
+        $script:current = New-FakeWakeTask $true ('demand-args-0 --user-data-dir=' + $d5Profile)
         $script:values = @{}
     }
     'demand_pwsh_untrusted' {
@@ -5118,7 +5124,7 @@ function Open-ResetJournal {
             "rollback_wrong_sddl_acl": "NO_TRUSTED_1270_CUSTODY",
             "rollback_xml_dtd_xxe": "NO_TRUSTED_1270_CUSTODY",
             "multiple_wakehub_candidates": "VALID_BUT_UNBOUND",
-            "wrong_acl_sddl": "JOURNAL_ABSENT",
+            "additional_ace_sddl": "JOURNAL_ABSENT",
             "unreadable_task_sddl": "JOURNAL_ABSENT",
             "malformed_task_sddl": "JOURNAL_ABSENT",
             "foreign_moved_wakehub_task": "JOURNAL_ABSENT",
@@ -5160,38 +5166,29 @@ function Open-ResetJournal {
 
 
 _RESET_OFFLINE_CASES = (
-    ("owned_acl_and_old_definition", "TASK_RESET_VERIFIED", 1, ("wake:34",), "TASK_RESET_ALREADY_READY"),
-    ("already_ready", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
-    ("already_ready_supervisor", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
-    ("already_ready_pending", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
-    ("historical_d5", "TASK_RESET_VERIFIED", 1, ("wake:34",), "TASK_RESET_ALREADY_READY"),
-    ("foreign_candidate", "AUTOSTART_CONFLICT", 0, (), None),
-    ("competing_action", "AUTOSTART_CONFLICT", 0, (), None),
-    ("supervisor_claim", "AUTOSTART_CONFLICT", 0, (), None),
-    ("supervisor_wrong_action", "AUTOSTART_CONFLICT", 0, (), None),
-    ("nested_alias", "AUTOSTART_CONFLICT", 0, (), None),
-    ("foreign_owner", "AUTOSTART_CONFLICT", 0, (), None),
-    ("missing_owner", "AUTOSTART_CONFLICT", 0, (), None),
-    ("malformed_descriptor", "AUTOSTART_CONFLICT", 0, (), None),
-    ("inaccessible_descriptor", "AUTOSTART_RUNTIME_UNAVAILABLE", 0, (), None),
-    ("wrong_folder", "AUTOSTART_CONFLICT", 0, (), None),
-    ("unverified_legacy_custody", "AUTOSTART_CONFLICT", 0, (), None),
-    ("active_instance", "TASK_RESET_NOT_READY", 0, (), None),
-    ("missing_task", "TASK_RESET_NOT_READY", 0, (), None),
-    ("after_delete", "UNKNOWN_EFFECT", 1, (), "UNKNOWN_EFFECT"),
-    ("before_registration", "UNKNOWN_EFFECT", 1, ("wake:34",), "UNKNOWN_EFFECT"),
-    ("marker_race", "UNKNOWN_EFFECT", 0, (), "UNKNOWN_EFFECT"),
-    ("candidate_race", "UNKNOWN_EFFECT", 0, (), "UNKNOWN_EFFECT"),
-    ("failed_readback", "UNKNOWN_EFFECT", 1, ("wake:34",), "UNKNOWN_EFFECT"),
-    ("resume_mapped_acl", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
-    ("resume_matching_image", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
-    *((case, "UNKNOWN_EFFECT", 0, (), None) for case in (
-        "resume_acl_mismatch", "resume_action_drift", "resume_malformed_backup", "resume_missing_backup",
+    ("owned_acl_and_old_definition", "TASK_RESET_DRIFT", None),
+    ("already_ready", "TASK_RESET_ALREADY_READY", None),
+    ("already_ready_supervisor", "TASK_RESET_ALREADY_READY", None),
+    ("already_ready_pending", "TASK_RESET_DRIFT", None),
+    ("historical_d5", "TASK_RESET_ALREADY_READY", None),
+    *((case, "AUTOSTART_CONFLICT", None) for case in (
+        "foreign_candidate", "competing_action", "supervisor_claim", "supervisor_wrong_action",
+        "nested_alias", "foreign_owner", "missing_owner", "malformed_descriptor",
+        "wrong_folder", "unverified_legacy_custody",
+    )),
+    ("inaccessible_descriptor", "AUTOSTART_RUNTIME_UNAVAILABLE", None),
+    ("active_instance", "TASK_RESET_NOT_READY", None),
+    ("missing_task", "TASK_RESET_NOT_READY", None),
+    ("resume_mapped_acl", "TASK_RESET_ALREADY_READY", "TASK_RESET_ALREADY_READY"),
+    ("resume_alternate_acl", "TASK_RESET_ALREADY_READY", None),
+    ("resume_matching_image", "TASK_RESET_ALREADY_READY", None),
+    *((case, "UNKNOWN_EFFECT", None) for case in (
+        "resume_action_drift", "resume_malformed_backup", "resume_missing_backup",
         "resume_wrong_task", "resume_saved_without_marker", "resume_missing_marker", "resume_launch_pending",
         "resume_journal_race", "resume_task_race", "resume_marker_race", "resume_unrelated_migration",
         "resume_missing_task", "resume_active_task", "resume_foreign_candidate",
     )),
-    ("resume_after_retirement", "UNKNOWN_EFFECT", 0, (), "UNKNOWN_EFFECT"),
+    ("resume_after_retirement", "UNKNOWN_EFFECT", "UNKNOWN_EFFECT"),
 )
 
 
@@ -5273,7 +5270,9 @@ $aiRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'AI-C
 $d5Profile = Join-Path $aiRoot 'D5-Chrome-9333'
 $chromePath = Join-Path $aiRoot 'StubChrome.exe'
 $env:AI_COMMERCE_TASK_REGISTRY = 'OFFLINE-RESET-ONLY'
-if ($case -like 'already_ready*') { $script:wake = New-ResetTask $name $expected }
+if ($case -like 'already_ready*' -or $case -eq 'historical_d5') {
+    $script:wake = New-ResetTask $name $expected
+}
 if ($case -eq 'already_ready_supervisor' -or $case -like 'supervisor_*') {
     $supervisorName = 'AI-Commerce-WakeHub-Supervisor'
     $supervisor = New-ResetTask $supervisorName (New-ResetDefinition 'WakeHubSupervisorOwner' '' '' '' 0 $null)
@@ -5355,32 +5354,12 @@ $folder | Add-Member ScriptMethod GetFolders { param($flags) $script:otherFolder
 $folder | Add-Member ScriptMethod DeleteTask {
     param($taskName, $flags)
     $script:deletes.Add($taskName)
-    $script:events.Add('delete:wake')
-    if ($taskName -cne $name -or $flags -ne 0 -or !$script:wake) { throw 'Unexpected delete' }
-    $script:wake = $null
-    if ($case -eq 'after_delete') { throw 'Injected error after deletion' }
+    throw 'Never delete task during reset'
 }
 $folder | Add-Member ScriptMethod RegisterTaskDefinition {
     param($taskName, $definition, $flags, $user, $password, $logon, $acl)
-    $label = if ($taskName -ceq $name) { 'wake' } else { $taskName }
-    $script:registrations.Add("$($label):$flags")
-    if ($user -cne $sid -or $null -ne $password -or $logon -ne 3 -or $acl -cne $sddl) {
-        throw 'Unexpected principal or ACL'
-    }
-    if ($taskName -ceq $name) {
-        $script:events.Add('register:wake')
-        if ($script:wake -or $flags -ne 34 -or ![object]::ReferenceEquals($definition, $expected)) {
-            throw 'Expected exact create-only demand definition'
-        }
-        if ($case -eq 'before_registration') { throw 'Injected registration error' }
-        $script:wake = New-ResetTask $name $definition
-        if ($case -eq 'failed_readback') {
-            $drifted = New-ResetDefinition 'WakeHubOwner' $action.Path 'drift' $action.WorkingDirectory 0 $null
-            $script:wake = New-ResetTask $name $drifted
-        }
-        return New-ResetTask $name $definition
-    }
-    throw 'Unexpected registration'
+    $script:registrations.Add($taskName)
+    throw 'Never register task during reset'
 }
 
 function New-FakeResetKey($values) {
@@ -5410,18 +5389,14 @@ function New-FakeResetKey($values) {
         }
         if ($this.Values.ContainsKey('Complete')) { $script:events.Add('complete:flush'); return }
         $script:events.Add('backup:flush')
-        if ($case -eq 'marker_race') {
-            $script:prior.Values['LaunchPending'] = 1
-        }
-        if ($case -eq 'candidate_race') {
-            $script:otherNames += 'AI-Commerce-WakeHub-9444-Clean-' + $foreignSid
-        }
     }
     $key | Add-Member ScriptMethod Dispose {}
     return $key
 }
 $script:prior = New-FakeResetKey @{ DemandMigrationRollback = 'original #1270 journal'; DemandMigrationComplete = 1 }
-if ($case -cnotin @('already_ready', 'already_ready_supervisor')) { $script:prior.Values['AutostartPending'] = 1 }
+if ($case -cnotin @('already_ready', 'already_ready_supervisor', 'historical_d5')) {
+    $script:prior.Values['AutostartPending'] = 1
+}
 $script:resetJournal = $null
 $initialBackup = $null
 if ($case -like 'resume_*') {
@@ -5439,7 +5414,7 @@ if ($case -like 'resume_*') {
     $script:prior = New-FakeResetKey @{ AutostartPending = 1 }
     switch ($case) {
         'resume_mapped_acl' { $script:wake.Sddl = 'O:' + $sid + 'D:P(A;;FA;;;BA)(A;;FA;;;' + $sid + ')(A;;FA;;;SY)' }
-        'resume_acl_mismatch' { $script:wake.Sddl = $sddl.Replace('(A;;GA;;;BA)', '(A;;FR;;;BA)') }
+        'resume_alternate_acl' { $script:wake.Sddl = $sddl.Replace('(A;;GA;;;BA)', '(A;;FR;;;BA)') + '(A;;GA;;;SY)' }
         'resume_action_drift' {
             $script:wake.Definition = New-ResetDefinition 'WakeHubOwner' $action.Path 'drift' $action.WorkingDirectory 0 $null
         }
@@ -5452,33 +5427,29 @@ if ($case -like 'resume_*') {
         'resume_foreign_candidate' { $script:otherNames += 'AI-Commerce-WakeHub-9444-Clean-' + $foreignSid }
     }
 }
-function New-FakeResetJournal($keyName) {
-    if ($keyName -cne 'OFFLINE-RESET-ONLY-TaskReset' -or $script:resetJournal) { throw 'Unexpected journal create' }
-    $script:resetJournal = New-FakeResetKey @{}
-    return $script:resetJournal
-}
-$wakeBefore = $script:wake
 """
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell reset with fake Task Scheduler")
-@pytest.mark.parametrize("case, code, deletes, registrations, second", _RESET_OFFLINE_CASES)
-def test_clean_9444_reset_offline(case, code, deletes, registrations, second):
+@pytest.mark.parametrize("case, code, second", _RESET_OFFLINE_CASES)
+def test_clean_9444_reset_offline(case, code, second):
     import sys
 
     real_pwsh = ca._trusted_powershells()[0]
     script = "\nfunction Read-Registration" + ca._CLEAN_9444_TASK_RESET.split("\nfunction Read-Registration", 1)[1]
-    # Replace only the scheduler setup and HKCU access. Task, ACL and runtime checks stay live.
+    # Replace only the scheduler setup and HKCU access. Registration, owner and runtime checks stay live.
     registry_seams = {
         '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($env:AI_COMMERCE_TASK_REGISTRY, $write)': '$script:prior',
         "[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(($env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'), $write)":
             '$script:resetJournal',
-        '[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($resetKey)': '(New-FakeResetJournal $resetKey)',
     }
     for original, fake in registry_seams.items():
         assert script.count(original) == 1
         script = script.replace(original, fake)
     assert "Registry]::CurrentUser" not in script
+    for forbidden in ("DeleteTask(", "RegisterTaskDefinition(", ".Run(", ".RunEx(",
+                      "SetSecurityDescriptor(", "CreateSubKey("):
+        assert forbidden not in script
     # Keep inline and standalone exits inside $reset so the harness can emit its JSON receipt.
     script = re.sub(r"(?m)^([ \t]*)exit$", r"\1return", script.replace("; exit", "; return"))
     harness = (
@@ -5489,10 +5460,8 @@ def test_clean_9444_reset_offline(case, code, deletes, registrations, second):
 $first = & $reset
 $again = if ($retry) { & $reset }
 $rawBackup = if ($script:resetJournal) { $script:resetJournal.GetValue('Backup') }
-$backup = if ($rawBackup -and $case -notlike 'resume_*') { $rawBackup | ConvertFrom-Json }
-$backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
 @{
-    first = $first; again = $again; wakeName = $name; deletes = @($script:deletes)
+    first = $first; again = $again; deletes = @($script:deletes)
     registrations = @($script:registrations); events = @($script:events)
     runCalls = $script:runCalls
     rollback = $script:prior.Values['DemandMigrationRollback']
@@ -5502,9 +5471,6 @@ $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
     launchPending = $script:prior.Values.ContainsKey('LaunchPending')
     complete = if ($script:resetJournal) { $script:resetJournal.GetValue('Complete') }
     rawBackupPreserved = $rawBackup -ceq $initialBackup
-    backupMatches = $null -ne $backup -and
-        $backupWake.Xml -ceq $wakeBefore.Xml -and $backupWake.SecurityDescriptor -ceq $wakeBefore.Sddl -and
-        $backup.AutostartPending -eq $true -and $backup.PSObject.Properties.Name -cnotcontains 'D5'
     d5XmlPreserved = $script:d5.Xml -ceq $d5BeforeXml
     d5TriggerPreserved = ($script:d5.Definition.Triggers | ConvertTo-Json -Depth 5 -Compress) -ceq $d5BeforeTriggers
     d5AclPreserved = $script:d5.Sddl -ceq $d5BeforeSddl
@@ -5529,8 +5495,7 @@ $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
     assert result.returncode == 0 and not result.stderr, result.stderr
     observed = json.loads(result.stdout)
     assert (observed["first"], observed["again"]) == (code, second), observed
-    assert observed["deletes"] == [observed["wakeName"]] * deletes
-    assert observed["registrations"] == list(registrations)
+    assert observed["deletes"] == observed["registrations"] == []
     assert observed["runCalls"] == 0
     assert {"AI-Commerce-EF02-01", "AI-Commerce-HostOps-01"} <= set(observed["otherNames"])
     assert all(observed[field] for field in ("d5XmlPreserved", "d5TriggerPreserved",
@@ -5555,22 +5520,10 @@ $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
 
     assert observed["rollback"] == "original #1270 journal"
     assert observed["migrationComplete"] == 1
-    assert observed["launchPending"] == (case == "marker_race")
-    reconciled = code == "TASK_RESET_VERIFIED" or case == "already_ready_pending"
-    journaled = reconciled or code == "UNKNOWN_EFFECT"
-    assert observed["complete"] == (1 if reconciled else None)
-    assert observed["backupMatches"] == journaled
-    assert observed["autostartPending"] == (not reconciled and case not in {"already_ready", "already_ready_supervisor"})
-    assert events.count("backup:flush") == int(journaled)
-    assert events.count("complete:flush") == int(reconciled)
-    if deletes:
-        assert events.index("backup:flush") < events.index("delete:wake")
-    if "wake:34" in registrations:
-        start = events.index("delete:wake")
-        assert events[start:start + 3] == ["delete:wake", "read:wake", "register:wake"]
-    if reconciled:
-        assert events[events.index("retire:autostart") - 1] == "read:wake"
-        assert events.index("retire:autostart") < events.index("complete:flush")
+    assert not observed["launchPending"]
+    assert observed["complete"] is None and observed["rawBackupPreserved"]
+    assert observed["autostartPending"] == (case not in {"already_ready", "already_ready_supervisor", "historical_d5"})
+    assert set(events) == {"read:wake"}
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell launcher")

@@ -5016,7 +5016,7 @@ function New-FakeTask {
     }
     $task | Add-Member -MemberType ScriptMethod -Name GetSecurityDescriptor -Value {
         param($info)
-        if ($ThrowSd) { throw 'SD read denied' }
+        if ($ThrowSd -or $info -ne 1) { throw 'SD read denied' }
         return $Sddl
     }.GetNewClosure()
     return $task
@@ -5038,16 +5038,13 @@ $cases = @(
     @{ name = 'neg_path'; task = (New-FakeTask -Path '\Other\AI-Commerce-WakeHub-Supervisor'); want = 'TASK_PATH_MISMATCH' },
     @{ name = 'neg_sd_throw'; task = (New-FakeTask -ThrowSd $true); want = 'TASK_SD_UNVERIFIED' },
     @{ name = 'neg_sd_invalid'; task = (New-FakeTask -Sddl 'NOT-VALID-SDDL'); want = 'TASK_SD_UNVERIFIED' },
+    @{ name = 'neg_sd_without_owner'; task = (New-FakeTask -Sddl 'D:(A;;FA;;;SY)'); want = 'TASK_SD_UNVERIFIED' },
     @{ name = 'neg_owner'; task = (New-FakeTask -Sddl ('O:' + $otherSid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')')); want = 'TASK_OWNER_MISMATCH' },
-    @{ name = 'neg_dacl_unprotected'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_foreign_trustee'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')(A;;FR;;;WD)')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_missing_ba'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_inherited_ace'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_deny_ace'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(D;;GA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_weak_rights'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_repr_flags'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_REPR_MISMATCH' },
-    @{ name = 'neg_dacl_repr_dup'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;GA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_REPR_MISMATCH' },
-    @{ name = 'neg_dacl_repr_combined_mask'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;0x101f01ff;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_REPR_MISMATCH' },
+    @{ name = 'owner_only'; task = (New-FakeTask -Sddl ('O:' + $sid)); want = 'OK' },
+    @{ name = 'dacl_unprotected_inherited'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'dacl_extra_trustee'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;' + $sid + ')(A;;FR;;;WD)')); want = 'OK' },
+    @{ name = 'dacl_duplicate'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;GA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'dacl_combined_mask'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;0x101f01ff;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
     @{ name = 'neg_null_def'; task = (New-FakeTask -NullDefinition $true); want = 'TASK_DEFINITION_UNVERIFIED' },
     @{ name = 'neg_principal_user'; task = (New-FakeTask -UserId $otherSid); want = 'TASK_PRINCIPAL_USER_MISMATCH' },
     @{ name = 'neg_principal_group'; task = (New-FakeTask -GroupId 'S-1-5-32-544'); want = 'TASK_PRINCIPAL_GROUP_MISMATCH' },
@@ -5097,7 +5094,9 @@ $out | ConvertTo-Json -Compress
                 self.assertEqual(row["got"], row["want"])
             if row["got"] != "OK":
                 observed_mismatches.add(row["got"])
-        self.assertEqual(observed_mismatches, hostops._SUPERVISOR_TASK_MISMATCH_CODES - {"TASK_MISSING"})
+        self.assertEqual(observed_mismatches, hostops._SUPERVISOR_TASK_MISMATCH_CODES - {
+            "TASK_MISSING", "TASK_DACL_SEMANTIC_MISMATCH", "TASK_DACL_REPR_MISMATCH",
+        })
 
     def test_authorization_and_parameters_are_fixed(self):
         with self.assertRaisesRegex(hostops.Denied, "READ_OPERATION_DENIED"):
@@ -6807,6 +6806,8 @@ $out | ConvertTo-Json -Compress
         for forbidden in ("DeleteTask", ".Stop("):
             self.assertNotIn(forbidden, hostops._SUPERVISOR_TASK_SCRIPT)
             self.assertNotIn(forbidden, hostops._SUPERVISOR_TASK_PROBE_SCRIPT)
+        self.assertIn("RegisterTaskDefinition($name, $expected, 52, $sid, $null, 3, $null)",
+                      hostops._SUPERVISOR_TASK_SCRIPT)
 
         self.stack.close()
         harness = hostops._SUPERVISOR_TASK_COMPARATOR_FUNCTIONS + r"""

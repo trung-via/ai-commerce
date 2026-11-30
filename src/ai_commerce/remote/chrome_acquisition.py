@@ -3384,22 +3384,21 @@ function Test-Owner($value) {
         return $account.Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid
     } catch { return $false }
 }
-""" + _hostops_personal._TASK_DACL_COMPARATOR_FUNCTION + r"""
+""" + _hostops_personal._TASK_OWNER_FUNCTION + r"""
 
-function Get-RegistrationAclStatus($registered) {
-    try { $status = Get-SupervisorDaclStatus ($registered.GetSecurityDescriptor(7)) $sid }
-    catch { return 'SD_UNVERIFIED' }
-    switch -CaseSensitive ($status) {
+function Get-RegistrationOwnerStatus($registered) {
+    if (!$registered -or $registered.Name -cne $name -or $registered.Path -cne ('\' + $name)) {
+        return 'CONFLICT'
+    }
+    switch -CaseSensitive (Get-TaskOwnerStatus $registered $sid) {
         'OK' { return 'OK' }
         'TASK_OWNER_MISMATCH' { return 'CONFLICT_BASE_OWNER' }
-        'TASK_DACL_SEMANTIC_MISMATCH' { return 'CONFLICT_BASE_ACL' }
-        'TASK_DACL_REPR_MISMATCH' { return 'CONFLICT_BASE_ACL' }
         default { return 'SD_UNVERIFIED' }
     }
 }
 
 function Test-RegistrationBase($registered) {
-    if (!$registered -or !$registered.Enabled -or (Get-RegistrationAclStatus $registered) -cne 'OK') {
+    if (!$registered -or !$registered.Enabled -or (Get-RegistrationOwnerStatus $registered) -cne 'OK') {
         return $false
     }
     $definition = $registered.Definition
@@ -4531,9 +4530,8 @@ _CLEAN_9444_RECONCILE_INSPECTION = (
     _CLEAN_9444_TASK_INSPECTION + _CLEAN_9444_D5_ATTESTATION + _TASK_XML_READ_FUNCTIONS
 ) + r"""
 function Get-ReconcileRegistrationBaseStatus($reg) {
-    if (!$reg) { return 'CONFLICT' }
-    $aclStatus = Get-RegistrationAclStatus $reg
-    if ($aclStatus -cne 'OK') { return $aclStatus }
+    $ownerStatus = Get-RegistrationOwnerStatus $reg
+    if ($ownerStatus -cne 'OK') { return $ownerStatus }
     $definition = $reg.Definition
     if (!$definition -or !$definition.Principal -or !$definition.Actions -or !$definition.Settings) {
         return 'CONFLICT'
@@ -4975,6 +4973,8 @@ function Test-ReconcileRollbackMetadata($rbVal) {
     $actionsObj | Add-Member ScriptMethod Item { param($idx) if ($idx -ne 1) { throw 'Invalid action index' }; $this.Entry }
 
     $parsedTask = [pscustomobject]@{
+        Name = $name
+        Path = $regUri
         Enabled = [bool]$settingsObj.Enabled
         Sddl = $aclText
         Definition = [pscustomobject]@{
@@ -4998,6 +4998,8 @@ function Test-ReconcileRollbackMetadata($rbVal) {
         }
         if ([string]$comDef.RegistrationInfo.URI -cne ('\' + $name)) { return 'MISMATCH' }
         $comTask = [pscustomobject]@{
+            Name = $name
+            Path = $regUri
             Enabled = [bool]$comDef.Settings.Enabled
             Sddl = $aclText
             Definition = $comDef
@@ -5291,12 +5293,12 @@ function Get-ResetImage($task) {
     }
     $xml = [string]$task.Xml
     $acl = [string]$task.GetSecurityDescriptor(7)
-    if (!$xml -or $xml.Length -gt 65536 -or !$acl -or $acl.Length -gt 2048) {
+    if (!$xml -or $xml.Length -gt 65536 -or !$acl) {
         throw 'AUTOSTART_CONFLICT'
     }
     try { $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl) }
     catch { throw 'AUTOSTART_CONFLICT' }
-    # The old DACL and action can drift. Verify custody before preserving the image.
+    # Verify owner custody before using the raw snapshot for reconciliation.
     if (!$descriptor.Owner -or $descriptor.Owner.Value -cne $sid -or
         !(Test-Owner $task.Definition.Principal.UserId)) {
         throw 'AUTOSTART_CONFLICT'
@@ -5502,8 +5504,6 @@ function Assert-ResetCompletionReadback($backup, $journalState, $image, [bool]$p
 $key = $null
 $prior = $null
 $resume = $false
-$effectPossible = $false
-$resetKey = $env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'
 try {
     $journal = Read-ResetJournal
     $resume = $journal.State -ceq 'RESET_INCOMPLETE'
@@ -5523,7 +5523,8 @@ try {
         exit
     }
     $wakeReady = Test-Registration $registered
-    if (!$resume -and $wakeReady -and !$hadAutostart) {
+    if (!$resume) {
+        if (!$wakeReady -or $hadAutostart) { 'TASK_RESET_DRIFT'; exit }
         $current = Read-Registration
         if ((Get-ResetSnapshot $current) -cne $wakeBefore -or !(Test-Registration $current) -or
             !(Test-ResetIdle $current) -or
@@ -5532,59 +5533,22 @@ try {
         }
         'TASK_RESET_ALREADY_READY'; exit
     }
-    if ($resume) {
-        # The saved image can differ from the live one. Only an already desired live task can proceed.
-        if (!$wakeReady -or !$hadAutostart) { 'UNKNOWN_EFFECT'; exit }
-        $backup = $journal.Backup
-        $key = Open-ResetJournal $true
-        if (!$key) { 'UNKNOWN_EFFECT'; exit }
-    } else {
-        if ($journal.State -cne 'RESET_ABSENT') { 'TASK_RESET_DRIFT'; exit }
-        $effectPossible = $true
-        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($resetKey)
-        if ($key.GetValueNames().Count -ne 0) { 'UNKNOWN_EFFECT'; exit }
-        $backup = @{ WakeHub = $wakeBefore; AutostartPending = $hadAutostart } | ConvertTo-Json -Compress
-        $key.SetValue('Backup', $backup, [Microsoft.Win32.RegistryValueKind]::String)
-        $key.Flush()
-        $current = Read-Registration
-        if ($key.GetValueKind('Backup') -ne [Microsoft.Win32.RegistryValueKind]::String -or
-            $key.GetValue('Backup') -cne $backup -or (Read-ResetAutostartMarker) -ne $hadAutostart -or
-            (Get-ResetSnapshot $current) -cne $wakeBefore -or !(Test-ResetIdle $current) -or
-            !(Test-ResetOwnerContext)) { 'UNKNOWN_EFFECT'; exit }
-        if (!$wakeReady) {
-            $folder.DeleteTask($name, 0)
-            if ((Read-Registration) -or !(Test-ResetOwnerContext) -or
-                (Read-ResetAutostartMarker) -ne $hadAutostart) { 'UNKNOWN_EFFECT'; exit }
-            # TASK_CREATE | TASK_IGNORE_REGISTRATION_TRIGGERS.
-            $null = $folder.RegisterTaskDefinition($name, $expected, 34, $sid, $null, 3, $sddl)
-        }
-        $after = Read-Registration
-        if (!(Get-ResetSnapshot $after) -or !(Test-Registration $after) -or !(Test-ResetIdle $after) -or
-            !(Test-ResetOwnerContext)) { 'UNKNOWN_EFFECT'; exit }
-    }
 
-    # Retire the stale install marker only after readback and private backup.
-    # The original demand migration journal and Issue #1270 are historical evidence.
-    $prior = Open-MigrationState $hadAutostart
-    if ((Get-ResetAutostartMarker $prior) -ne $hadAutostart) { 'UNKNOWN_EFFECT'; exit }
-    if ($resume) {
-        Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $true
-        $effectPossible = $true
-    }
-    if ($hadAutostart) {
-        Remove-ReconciledAutostartMarker $prior
-    }
-    if ($resume) {
-        Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $false
-    } elseif ((Read-ResetAutostartMarker) -or !(Test-ResetOwnerContext)) {
-        'UNKNOWN_EFFECT'; exit
-    }
+    # Complete only the existing reset against the desired live task and stable backup.
+    if (!$wakeReady -or !$hadAutostart) { 'UNKNOWN_EFFECT'; exit }
+    $backup = $journal.Backup
+    $key = Open-ResetJournal $true
+    $prior = Open-MigrationState $true
+    if (!$key -or !$prior) { 'UNKNOWN_EFFECT'; exit }
+    Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $true
+    Remove-ReconciledAutostartMarker $prior
+    Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $false
     $key.SetValue('Complete', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
     $key.Flush()
-    if ($resume) { Assert-ResetCompletionReadback $backup 'RESET_COMPLETE' $wakeBefore $false }
-    if ($wakeReady) { 'TASK_RESET_ALREADY_READY' } else { 'TASK_RESET_VERIFIED' }
+    Assert-ResetCompletionReadback $backup 'RESET_COMPLETE' $wakeBefore $false
+    'TASK_RESET_ALREADY_READY'
 } catch {
-    if ($effectPossible -or $resume -or $_.Exception.Message -cin @('UNKNOWN_EFFECT', 'RESET_UNVERIFIED')) { 'UNKNOWN_EFFECT' }
+    if ($resume -or $_.Exception.Message -cin @('UNKNOWN_EFFECT', 'RESET_UNVERIFIED')) { 'UNKNOWN_EFFECT' }
     elseif ($_.Exception.Message -ceq 'AUTOSTART_CONFLICT') { 'AUTOSTART_CONFLICT' }
     else { 'AUTOSTART_RUNTIME_UNAVAILABLE' }
 } finally {
