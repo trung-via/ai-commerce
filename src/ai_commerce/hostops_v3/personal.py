@@ -628,10 +628,9 @@ def _persistent_clean_source(acquisition, sha, *, pin_runtime=False, runtime_com
                 or _git("config", "--get", "remote.origin.url").strip() not in TRUSTED_ORIGIN_URLS
                 or _git("rev-parse", "HEAD", "refs/remotes/origin/main").splitlines() != [sha, sha]):
             deny("LOCAL_MAIN_SYNC_REQUIRED")
-        # READ probes still require every tracked path in the checkout to be clean.
+        # Allowing untracked operator data still requires every tracked path to be clean.
         if allow_untracked_outside_src and _git("status", "--porcelain=v1", "--untracked-files=no").strip():
             deny("LOCAL_MAIN_SYNC_REQUIRED")
-        # The Supervisor and READ probes allow unrelated untracked operator data outside src.
         scope = ("--", "src") if pin_runtime or allow_untracked_outside_src else ()
         status_lines = [line for line in _git("status", "--porcelain=v1", "--untracked-files=all", *scope).splitlines()
                         if line.strip()]
@@ -4649,7 +4648,7 @@ def _change_protected_clean_task(event, *, operation):
             deny("PROTECTED_HOSTOPS_ONLY")
         from ai_commerce.remote import chrome_acquisition as acquisition
         owner = acquisition._native_operator()
-        _persistent_clean_source(acquisition, sha)
+        _persistent_clean_source(acquisition, sha, allow_untracked_outside_src=reset)
         with acquisition._clean_supervisor_slot():
             target, candidates = acquisition._clean_target(owner)
             if acquisition._native_operator() != owner:
