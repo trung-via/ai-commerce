@@ -4190,6 +4190,9 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
         SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_EXE_PATH","d5_isolation":"VERIFIED"}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_SCRIPT","d5_isolation":"VERIFIED"}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_EXE_PATH","d5_isolation":"VERIFIED"}'),
+        SimpleNamespace(returncode=0, stdout=b'{"task":"CONFLICT_BASE_ACL","journal":"FRESH+RESET_INCOMPLETE_IMAGE_MATCH","d5":"UNVERIFIED_EXE_PATH"}'),
+        SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH+PRIVATE","d5":"DISABLED_ATTESTED"}'),
+        SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"DISABLED_ATTESTED"}'),
     ))
     calls = []
 
@@ -4245,6 +4248,14 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
     assert calls[-1][1]["env"]["AI_COMMERCE_PROJECT_DEMAND_PROFILE"] == str(project_target.user_data_dir)
     assert ca._clean_reconcile_read(owner, target, candidates, project_target=project_target) == fallback
     assert ca._clean_reconcile_read(owner, target, candidates) == fallback
+    assert ca._clean_reconcile_read(owner, target, candidates, inspect_reset=True) == {
+        "task": "CONFLICT_BASE_ACL", "journal": "FRESH+RESET_INCOMPLETE_IMAGE_MATCH", "d5": "UNVERIFIED_EXE_PATH",
+    }
+    assert calls[-1][1]["input"] == ca._CLEAN_9444_RESET_PROBE_SCRIPT.encode("utf-8")
+    for _ in range(2):
+        assert ca._clean_reconcile_read(owner, target, candidates, inspect_reset=True) == {
+            **fallback, "journal": "UNVERIFIED+RESET_UNVERIFIED",
+        }
 
 
 _OFFLINE_SUPERVISOR_IDENTITY = r"""
@@ -4355,6 +4366,19 @@ def _offline_supervisor_pins():
     ("d5_multiple_candidates", "DEMAND_READY", "COMPLETE", "UNVERIFIED_MULTIPLE"),
     ("d5_moved_subfolder", "DEMAND_READY", "COMPLETE", "UNVERIFIED_MOVED"),
     ("d5_xml_contaminated", "MULTIPLE_CANDIDATES", "COMPLETE", "UNVERIFIED_BASE"),
+    *((case, "CONFLICT_BASE_ACL", f"FRESH+{state}", "ENABLED_ATTESTED") for case, state in (
+        ("reset_absent", "RESET_ABSENT"),
+        ("reset_empty", "RESET_INCOMPLETE"),
+        ("reset_backup_only", "RESET_INCOMPLETE_IMAGE_MATCH"),
+        ("reset_complete", "RESET_COMPLETE_IMAGE_MATCH"),
+        ("reset_acl_drift", "RESET_COMPLETE_IMAGE_DRIFT"),
+        ("reset_marker_drift", "RESET_COMPLETE_IMAGE_MATCH_MARKER_DRIFT"),
+        ("reset_wrong_owner", "RESET_UNVERIFIED"),
+        ("reset_wrong_task", "RESET_UNVERIFIED"),
+        ("reset_malformed", "RESET_UNVERIFIED"),
+        ("reset_journal_changes", "RESET_UNVERIFIED"),
+        ("reset_task_changes", "RESET_UNVERIFIED"),
+    )),
 ])
 def test_clean_9444_reconcile_script_offline(case, expected_task, expected_journal, expected_d5):
     import hashlib
@@ -4410,7 +4434,9 @@ def test_clean_9444_reconcile_script_offline(case, expected_task, expected_journ
         if case == "d5_stale_project_profile":
             script_body = script_body.replace("D5-Chrome-9333", "ProjectChrome\\UserData")
         d5_script.write_text(script_body, encoding="utf-8")
-        functions = ca._CLEAN_9444_TASK_RECONCILE_SCRIPT.split("\nfunction Read-Registration", 1)[1]
+        reset_probe = case.startswith("reset_")
+        script = ca._CLEAN_9444_RESET_PROBE_SCRIPT if reset_probe else ca._CLEAN_9444_TASK_RECONCILE_SCRIPT
+        functions = script.split("\nfunction Read-Registration", 1)[1]
         seam = "\n$registered = Read-Registration"
         fixture = r"""
 $ErrorActionPreference = 'Stop'
@@ -4912,11 +4938,50 @@ $registry | Add-Member ScriptMethod SetValue { $script:regWrites++; throw 'Never
 $registry | Add-Member ScriptMethod DeleteValue { $script:regWrites++; throw 'Never delete registry' }
 $registry | Add-Member ScriptMethod Dispose {}
 
+if ($case -like 'reset_*') {
+    $script:values = @{ AutostartPending = 1 }
+    $registry | Add-Member ScriptMethod GetValueKind { param($k) [Microsoft.Win32.RegistryValueKind]::DWord }
+    $script:current.Xml = (New-LegacyRollbackXml -cmdPath $action.Path -cmdArgs $action.Arguments `
+        -workDir $action.WorkingDirectory) -creplace '<Triggers>.*</Triggers>', '<Triggers />'
+    $script:current.Sddl += '(A;;GW;;;AU)'
+    $savedXml = $script:current.Xml
+    $savedAcl = $script:current.Sddl
+    if ($case -ceq 'reset_wrong_owner') { $savedAcl = $savedAcl.Replace('O:' + $sid, 'O:S-1-0-0') }
+    if ($case -ceq 'reset_wrong_task') { $savedXml = $savedXml.Replace($name, 'OtherTask') }
+    if ($case -ceq 'reset_acl_drift') { $savedAcl = $sddl }
+    $image = ([ordered]@{ Xml = $savedXml; SecurityDescriptor = $savedAcl } | ConvertTo-Json -Compress)
+    $script:resetValues = @{}
+    if ($case -cnotin @('reset_absent', 'reset_empty')) {
+        $script:resetValues.Backup = @{ WakeHub = $image; AutostartPending = ($case -cne 'reset_marker_drift') } |
+            ConvertTo-Json -Compress
+    }
+    if ($case -cnotin @('reset_absent', 'reset_empty', 'reset_backup_only', 'reset_journal_changes')) {
+        $script:resetValues.Complete = 1
+    }
+    if ($case -ceq 'reset_malformed') { $script:resetValues.Backup = '{"WakeHub":[],"AutostartPending":true}' }
+    $resetJournal = [pscustomobject]@{ SubKeyCount = 0 }
+    $resetJournal | Add-Member ScriptMethod GetValueNames { $script:resetValues.Keys }
+    $resetJournal | Add-Member ScriptMethod GetValue { param($k) $script:resetValues[$k] }
+    $resetJournal | Add-Member ScriptMethod GetValueKind {
+        param($k)
+        if ($k -ceq 'Backup') { return [Microsoft.Win32.RegistryValueKind]::String }
+        return [Microsoft.Win32.RegistryValueKind]::DWord
+    }
+    $resetJournal | Add-Member ScriptMethod SetValue { $script:regWrites++; throw 'Never write reset journal' }
+    $resetJournal | Add-Member ScriptMethod DeleteValue { $script:regWrites++; throw 'Never delete reset journal' }
+    $resetJournal | Add-Member ScriptMethod Dispose {}
+    $script:resetReads = 0
+    $script:wakeReads = 0
+}
+
 $folder = [pscustomobject]@{ Path = '\' }
 $folder | Add-Member ScriptMethod GetTask {
     param($taskName)
     if ($taskName -ceq 'AI-Commerce-D5-CDP-AtLogon') { return $script:d5 }
-    if ($taskName -ceq $name) { return $script:current }
+    if ($taskName -ceq $name) {
+        if ($case -ceq 'reset_task_changes' -and (++$script:wakeReads) -eq 2) { $script:current.Sddl = $sddl }
+        return $script:current
+    }
     return $null
 }
 $folder | Add-Member ScriptMethod GetTasks {
@@ -4936,6 +5001,7 @@ $folder | Add-Member ScriptMethod GetFolders {
     return ,@()
 }
 $folder | Add-Member ScriptMethod RegisterTaskDefinition { $script:writes++; throw 'Never mutate task' }
+$folder | Add-Member ScriptMethod DeleteTask { $script:writes++; throw 'Never delete task' }
 """
         overrides = r"""
 function Test-DemandRuntime { return $case -ne 'demand_runtime_unsigned' }
@@ -5003,6 +5069,15 @@ function Get-AttestedPathCustodySddl($path, $allowedOwners, $expectFile = $false
 }
 """
         functions = functions.replace(seam, overrides + seam, 1)
+        if reset_probe:
+            seam = "\n$receipt['journal'] +="
+            functions = functions.replace(seam, r"""
+function Open-ResetJournal {
+    if ($case -ceq 'reset_absent') { return }
+    if ($case -ceq 'reset_journal_changes' -and (++$script:resetReads) -eq 2) { $script:resetValues.Complete = 1 }
+    return $resetJournal
+}
+""" + seam, 1)
         env = ca._child_environment()
         env.update(_offline_supervisor_pins())
         env.update(

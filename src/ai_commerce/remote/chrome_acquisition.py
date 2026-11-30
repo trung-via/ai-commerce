@@ -5284,7 +5284,7 @@ _CLEAN_9444_TASK_RECONCILE_SCRIPT = _CLEAN_9444_TASK_RECONCILE_OBSERVATION + "$r
 _CLEAN_9444_FORENSIC_READ_SCRIPT = "$readRollbackCustody = $true\n" + _CLEAN_9444_TASK_RECONCILE_SCRIPT
 
 
-_CLEAN_9444_TASK_CUSTODY = r"""
+_CLEAN_9444_TASK_READ_CUSTODY = r"""
 function Get-ResetImage($task) {
     if ($task.Name -cne $name -or $task.Path -cne ('\' + $name)) {
         throw 'AUTOSTART_CONFLICT'
@@ -5348,7 +5348,126 @@ function Read-ResetAutostartMarker {
     finally { if ($state) { $state.Dispose() } }
 }
 
-function Remove-ReconciledAutostartMarker($state) {
+"""
+
+_CLEAN_9444_RESET_PROBE_SCRIPT = _CLEAN_9444_TASK_RECONCILE_OBSERVATION + _CLEAN_9444_TASK_READ_CUSTODY + r"""
+function Open-ResetJournal {
+    [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(($env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'), $false)
+}
+
+function Read-ResetJournal {
+    $key = Open-ResetJournal
+    if (!$key) { return @{ State = 'RESET_ABSENT'; Backup = $null } }
+    try {
+        if ($key.SubKeyCount -ne 0) { throw 'RESET_UNVERIFIED' }
+        $names = @($key.GetValueNames())
+        foreach ($field in $names) {
+            if ($field -cnotin @('Backup', 'Complete')) { throw 'RESET_UNVERIFIED' }
+        }
+        if (!$names.Count) { return @{ State = 'RESET_INCOMPLETE'; Backup = $null } }
+        if ('Backup' -cnotin $names -or $key.GetValueKind('Backup') -ne [Microsoft.Win32.RegistryValueKind]::String) {
+            throw 'RESET_UNVERIFIED'
+        }
+        $backup = $key.GetValue('Backup')
+        if ($backup -isnot [string] -or !$backup -or $backup.Length -gt 1048576) { throw 'RESET_UNVERIFIED' }
+        if ('Complete' -cnotin $names) { return @{ State = 'RESET_INCOMPLETE'; Backup = $backup } }
+        $complete = $key.GetValue('Complete')
+        if ($key.GetValueKind('Complete') -ne [Microsoft.Win32.RegistryValueKind]::DWord -or
+            $complete -isnot [int] -or $complete -ne 1) {
+            throw 'RESET_UNVERIFIED'
+        }
+        return @{ State = 'RESET_COMPLETE'; Backup = $backup }
+    } finally { $key.Dispose() }
+}
+
+function Read-ResetBackupObject($text, $fields) {
+    $options = [Text.Json.JsonDocumentOptions]::new()
+    $options.MaxDepth = 2
+    $doc = [Text.Json.JsonDocument]::Parse($text, $options)
+    try {
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($prop in $doc.RootElement.EnumerateObject()) {
+            if ($prop.Name -cnotin $fields -or !$seen.Add($prop.Name)) { throw 'RESET_UNVERIFIED' }
+        }
+        if ($seen.Count -ne $fields.Count) { throw 'RESET_UNVERIFIED' }
+        return $doc.RootElement.Clone()
+    } finally { $doc.Dispose() }
+}
+
+function Read-ResetSavedImage($backup) {
+    $root = Read-ResetBackupObject $backup @('WakeHub', 'AutostartPending')
+    $marker = $root.GetProperty('AutostartPending').GetBoolean()
+    $saved = Read-ResetBackupObject ($root.GetProperty('WakeHub').GetString()) @('Xml', 'SecurityDescriptor')
+    $xml = $saved.GetProperty('Xml').GetString()
+    $acl = $saved.GetProperty('SecurityDescriptor').GetString()
+    if (!$xml -or $xml.Length -gt 65536 -or !$acl -or $acl.Length -gt 2048) { throw 'RESET_UNVERIFIED' }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl)
+    if (!$descriptor.Owner -or $descriptor.Owner.Value -cne $sid) { throw 'RESET_UNVERIFIED' }
+
+    # Bind the saved XML to the fixed root task and owner, allowing the old action and DACL to drift.
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 65536
+    $source = [IO.StringReader]::new($xml)
+    $reader = $null
+    try {
+        $reader = [Xml.XmlReader]::Create($source, $settings)
+        $taskDoc = [Xml.XmlDocument]::new()
+        $taskDoc.XmlResolver = $null
+        $taskDoc.Load($reader)
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        $source.Dispose()
+    }
+    $ns = [Xml.XmlNamespaceManager]::new($taskDoc.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $registration = $taskDoc.SelectNodes('/t:Task/t:RegistrationInfo', $ns)
+    $principals = $taskDoc.SelectNodes('/t:Task/t:Principals', $ns)
+    if ($registration.Count -ne 1 -or $principals.Count -ne 1 -or
+        $taskDoc.SelectNodes('/t:Task/t:Settings', $ns).Count -ne 1 -or
+        $taskDoc.SelectNodes('/t:Task/t:Actions', $ns).Count -ne 1) { throw 'RESET_UNVERIFIED' }
+    $uri = $registration[0].SelectNodes('t:URI', $ns)
+    $principal = Get-XmlElementChildren $principals[0]
+    if ($uri.Count -ne 1 -or (Get-XmlLeafText $uri[0]) -cne ('\' + $name) -or
+        $principal.Count -ne 1 -or $principal[0].LocalName -cne 'Principal') { throw 'RESET_UNVERIFIED' }
+    $user = $principal[0].SelectNodes('t:UserId', $ns)
+    if ($user.Count -ne 1 -or $principal[0].SelectSingleNode('t:GroupId', $ns) -or
+        !(Test-Owner (Get-XmlLeafText $user[0]))) { throw 'RESET_UNVERIFIED' }
+    $image = ConvertTo-Json -Compress -InputObject ([ordered]@{ Xml = $xml; SecurityDescriptor = $acl })
+    return @{ Image = $image; Marker = $marker }
+}
+
+function Get-ResetProbeState {
+    try {
+        $before = Read-ResetJournal
+        $state = $before.State
+        if ($before.Backup) {
+            $saved = Read-ResetSavedImage $before.Backup
+            $marker = Read-ResetAutostartMarker
+            $image = Get-ResetSnapshot $registered
+            if ((Get-ResetSnapshot (Read-Registration)) -cne $image -or (Read-ResetAutostartMarker) -ne $marker) {
+                return 'RESET_UNVERIFIED'
+            }
+            if ($image) {
+                $state += if ($image -cne $saved.Image) { '_IMAGE_DRIFT' }
+                elseif ($marker -ne $saved.Marker) { '_IMAGE_MATCH_MARKER_DRIFT' }
+                else { '_IMAGE_MATCH' }
+            }
+        }
+        $after = Read-ResetJournal
+        if ($before.State -cne $after.State -or $before.Backup -cne $after.Backup -or !(Test-ResetOwnerContext)) {
+            return 'RESET_UNVERIFIED'
+        }
+        return $state
+    } catch { return 'RESET_UNVERIFIED' }
+}
+
+$receipt['journal'] += '+' + (Get-ResetProbeState)
+$receipt | ConvertTo-Json -Compress
+"""
+
+_CLEAN_9444_TASK_CUSTODY = _CLEAN_9444_TASK_READ_CUSTODY + r"""function Remove-ReconciledAutostartMarker($state) {
     if (!(Get-ResetAutostartMarker $state)) { throw 'UNKNOWN_EFFECT' }
     $state.DeleteValue('AutostartPending')
     $state.Flush()
@@ -5746,8 +5865,9 @@ def _clean_reconcile_unique_object(pairs):
 
 def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
                           candidates: tuple[Path, ...], *, forensic: bool = False,
+                          inspect_reset: bool = False,
                           project_target: _ConfiguredDemandTarget | None = None) -> dict[str, str]:
-    """Read the 9444 task, journal and D5, with isolation proof only for project callers."""
+    """Read the 9444 task, migration journal and D5, with opt-in reset custody or project isolation."""
     trusted = _trusted_powershells()
     if len(trusted) == 1:
         powershell = trusted[0]
@@ -5778,6 +5898,14 @@ def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
         script = _CLEAN_9444_FORENSIC_READ_SCRIPT
         fields["backup"] = _CLEAN_RECONCILE_BACKUP_VALUES
         fallback["backup"] = "NO_TRUSTED_1270_CUSTODY"
+    elif inspect_reset:
+        script = _CLEAN_9444_RESET_PROBE_SCRIPT
+        fields["journal"] = {
+            f"{journal}+{reset}"
+            for journal in _CLEAN_RECONCILE_JOURNAL_VALUES
+            for reset in _hostops_personal._CLEAN_RESET_READ_CODES
+        }
+        fallback["journal"] = "UNVERIFIED+RESET_UNVERIFIED"
     try:
         result = subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-Command", stdin_runner],
