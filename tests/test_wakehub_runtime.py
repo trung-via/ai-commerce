@@ -4448,6 +4448,80 @@ def test_health_uses_existing_9444_without_route_or_journal(observe_only, monkey
     assert {item: item.read_bytes() for item in (canonical, cfg) if item.exists()} == before
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_protected_deploy_publishes_source_bound_liveness_during_browser_hold(observe_only, monkeypatch, legacy):
+    s = observe_only
+    _, session, sid = s.owner()
+    root = s.i["root"]
+    config = r.Path(s.i["config"]["chrome_config"]) if legacy else s.i["config_path"]
+    before = config.read_bytes()
+    pin, _ = r._deployment_config(config, root, s.owner())
+    deployment = {
+        "source_sha": "a" * 40, "source_digest": "b" * 64, "config_digest": pin,
+        "desktop": r._supervised_desktop(session, sid), "config": str(config), "sid": sid,
+        "session": session, "nonce": "c" * 32, "comment": 101,
+    }
+    preserved = {r._PROJECT_SETUP_START: "original browser reservation", "Run": json.dumps(deployment)}
+    registry = dict(preserved)
+    records = []
+    receiver_slot = r._supervisor_slot
+    slots = []
+    tick_active = False
+
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        nonlocal tick_active
+        slots.append(name)
+        if name == r._SUPERVISOR_MUTEX:
+            with receiver_slot():
+                yield
+            return
+        assert name == r._SUPERVISOR_TICK_MUTEX
+        assert s.slot.active and not tick_active
+        tick_active = True
+        try:
+            yield
+        finally:
+            tick_active = False
+
+    def store(key, value):
+        assert key == "Health"
+        if value is None:
+            registry.pop(key)
+        else:
+            assert s.slot.active and tick_active == (not legacy)
+            registry[key] = value
+            records.append(json.loads(value))
+
+    def browser_unavailable(*args, **kwargs):
+        raise r.RuntimeHold("CHROME_OWNER_UNPROVEN")
+
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r, "_observe_only_config", browser_unavailable)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", registry.get)
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
+    monkeypatch.setattr(r, "_supervisor_process", lambda pid, exe, owner: 1234 if owner == s.owner() else 0)
+    outcome = r.run_supervisor(config, root, max_ticks=1, observe_only=True, _deployment=deployment)
+
+    expected_slots = [r._SUPERVISOR_MUTEX]
+    if not legacy:
+        expected_slots.append(r._SUPERVISOR_TICK_MUTEX)
+    assert slots == expected_slots
+    assert s.slot.slots == 1 and not s.slot.active and not tick_active
+    assert outcome.code == "CHROME_OWNER_UNPROVEN"
+    assert len(records) == 1
+    record = records[0]
+    assert record["health"] == "CHROME_OBSERVATION_HOLD"
+    assert record["mode"] == (r._CHROME_HEALTH_ONLY if legacy else r._OPERATIONAL_TICK_V1)
+    assert record["created"] == 1234 and record["pid"] > 0
+    assert {key: record[key] for key in (*r._ENROLLMENT_PINS, "config_digest")} == {
+        key: deployment[key] for key in (*r._ENROLLMENT_PINS, "config_digest")
+    }
+    assert registry == preserved
+    assert config.read_bytes() == before
+    assert not s.path.exists() and not s.requests and not s.ticks
+
+
 @pytest.mark.parametrize("change", ["demand-start", "preload", "delivery", "missing", "observe"])
 def test_observe_only_holds_on_config_drift_without_effects(observe_only, change):
     s = observe_only
@@ -8036,7 +8110,9 @@ def test_protected_operational_restart_preserves_journal_and_reconciles_without_
     chrome, config_pin = r._observe_only_config(path, root, owner, lambda: False, protected=True)
     assert isinstance(chrome, r._SupervisorChrome)
     mode = r._OPERATIONAL_TICK_V1
-    browser_pin = personal._supervisor_upgrade_chrome_pin(r, r.chrome_acquisition, root, owner, path, config_pin, mode)
+    assert personal._supervisor_upgrade_chrome_pin(
+        r, r.chrome_acquisition, root, owner, path, config_pin,
+    ) == "CHROME_OWNED"
     journal_before = s.path.read_bytes()
     config_before = path.read_bytes()
     origin_before = f.origin()
@@ -8068,15 +8144,15 @@ def test_protected_operational_restart_preserves_journal_and_reconciles_without_
     s.set_owned(False)
     assert s.run(_deployment=deployment).code == "CHROME_ABSENT"
     assert personal._supervisor_upgrade_chrome_pin(
-        r, r.chrome_acquisition, root, owner, path, config_pin, mode, observation=True,
+        r, r.chrome_acquisition, root, owner, path, config_pin,
     ) == "CHROME_ABSENT"
     s.set_owned(True)
     assert s.run(_deployment=deployment).code == "CHROME_OWNED"
     assert health[-1]["mode"] == mode and health[-1]["nonce"] == deployment["nonce"]
     assert s.path.read_bytes() == journal_before and f.rows()[event_id] == before
     assert personal._supervisor_upgrade_chrome_pin(
-        r, r.chrome_acquisition, root, owner, path, config_pin, mode,
-    ) == browser_pin
+        r, r.chrome_acquisition, root, owner, path, config_pin,
+    ) == "CHROME_OWNED"
     del registry["UpgradePending"]
     resumed = s.run(2, _deployment=deployment)
     assert resumed.code == "LOCAL_UI_EXISTING_TURN_RECONCILED" and resumed.replayed
@@ -9546,8 +9622,6 @@ def test_synthetic_activation_stops_when_verified_9444_profile_drifts(synthetic_
 
 
 def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synthetic_project_activation, capsysbinary):
-    from ai_commerce.hostops_v3 import personal
-
     fixture = synthetic_project_activation
     assert main(["project-agy-procedure"]) == 0
     procedure = capsysbinary.readouterr().out
@@ -9562,9 +9636,12 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synt
     assert len(approval_checks) == 7
     assert fixture.visits == [fixture.link, fixture.expected.project_url]
     assert fixture.skill.read_bytes() == procedure
-    config, pin = fixture.resolve()
+    config, _ = fixture.resolve()
     assert config == fixture.config
-    assert personal._supervisor_demand_standby(r, fixture.root, fixture.owner, config, pin)
+    assert r._resolve_runtime_config(fixture.root, owner=fixture.owner, observe_only=True, protected=True,
+                                     deployment_only=True) == (
+        config, r._deployment_config(config, fixture.root, fixture.owner)[0],
+    )
     runtime = r._read_runtime_config(fixture.config, fixture.root)
     assert runtime.project == fixture.expected and runtime.registration.project_only
     assert runtime.registration.binding.chat_url == fixture.expected.project_url
