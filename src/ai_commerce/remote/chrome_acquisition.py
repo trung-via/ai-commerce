@@ -2789,25 +2789,24 @@ def _clean_operator() -> tuple[Path, int, str]:
     return _enrollment_operator()
 
 
-def _clean_target(owner: tuple[Path, int, str], *, inspect_profile: bool = True) -> tuple[_ChromeTarget, tuple[Path, ...]]:
+def _clean_target(owner: tuple[Path, int, str]) -> tuple[_ChromeTarget, tuple[Path, ...]]:
     local = owner[0]
     directory = local / "AI-Commerce" / _CLEAN_9444_PROFILE
     profile = directory / "Default"
     if not local.is_absolute():
         raise _Clean9444Hold("PROFILE_UNAVAILABLE")
-    if inspect_profile:
-        try:
-            # Check parents first so a junction is rejected before probing its children.
-            for path in (*reversed(profile.parents), profile):
-                info = path.lstat()
-                if (not stat.S_ISDIR(info.st_mode)
-                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                    raise _Clean9444Hold("PROFILE_UNAVAILABLE")
-            for path in (directory, profile):
-                with os.scandir(path) as entries:
-                    next(entries, None)
-        except OSError:
-            raise _Clean9444Hold("PROFILE_UNAVAILABLE") from None
+    try:
+        # Check parents first so a junction is rejected before probing its children.
+        for path in (*reversed(profile.parents), profile):
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise _Clean9444Hold("PROFILE_UNAVAILABLE")
+        for path in (directory, profile):
+            with os.scandir(path) as entries:
+                next(entries, None)
+    except OSError:
+        raise _Clean9444Hold("PROFILE_UNAVAILABLE") from None
 
     roots = (*(_native_known_folder(folder) for folder in _PROGRAM_FILES_FOLDERS), local)
     candidates = []
@@ -3501,9 +3500,14 @@ function Test-ProjectDemandDefinition($task) {
     if ($principal.LogonType -ne 3 -or $principal.RunLevel -ne 0 -or $principal.GroupId -or
         $actions.Count -ne 1 -or $actions.Item(1).Type -ne 0 -or $definition.Triggers.Count -ne 0 -or
         ($actions.Context -and $actions.Context -cne $principal.Id)) { return $false }
+    Test-CurrentTaskPrincipal $principal
+}
+
+function Test-CurrentTaskPrincipal($principal) {
     try {
         $account = [string]$principal.UserId
-        return $account -ceq $sid -or ($account -and
+        return $account -ceq $sid -or $account -ieq ([Environment]::UserDomainName + '\' + [Environment]::UserName) -or
+            ($account -and
             [Security.Principal.NTAccount]::new($account).Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid)
     } catch { return $false }
 }
@@ -3518,10 +3522,11 @@ function Test-ProjectDemandSettings($settings) {
 }
 
 function Test-ProjectTaskPath($first, $second) {
-    if (!$first -or $first -notmatch '^[A-Za-z]:[\\/]' -or $first -match '[%"\r\n\x00]|(^|[\\/])\.\.([\\/]|$)') {
-        return $false
-    }
-    return [IO.Path]::GetFullPath($first).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($second).TrimEnd([char]92)
+    if (!$first -or !$second -or $first -notmatch '^[A-Za-z]:[\\/]' -or
+        $first -match '[%"\r\n\x00]|(^|[\\/])\.\.([\\/]|$)') { return $false }
+    try {
+        return [IO.Path]::GetFullPath($first).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($second).TrimEnd([char]92)
+    } catch { return $false }
 }
 
 function Test-SignedExecutable($path, $publisher) {
@@ -3756,18 +3761,33 @@ function Read-ProjectRebindAttempt([string]$text, [bool]$first) {
                     throw 'UNKNOWN_EFFECT'
                 }
             } finally { $xml.Dispose() }
-            return @{ task = $attempt.task; target = $attempt.target; newAction = $attempt.newAction }
+            $exec = @($image.Root.Elements() | Where-Object { $_.Name.LocalName -ceq 'Actions' } |
+                ForEach-Object { $_.Elements() })
+            if ($exec.Count -ne 1 -or $exec[0].Name.LocalName -cne 'Exec') { throw 'UNKNOWN_EFFECT' }
+            $namespace = $image.Root.Name.NamespaceName
+            $path = [string]$exec[0].Element([Xml.Linq.XName]::Get('Command', $namespace)).Value
+            $workDir = [string]$exec[0].Element([Xml.Linq.XName]::Get('WorkingDirectory', $namespace)).Value
+            if (!(Test-ProjectTaskPath $path $path) -or !(Test-ProjectTaskPath $workDir $workDir)) { throw 'UNKNOWN_EFFECT' }
+            return @{ task = $attempt.task; target = $attempt.target; newAction = $attempt.newAction;
+                path = $path; workDir = $workDir }
         }
         $fields = @('oldAction', 'enabled', 'target', 'newAction')
         if (!$first -or $attempt.ContainsKey('previous')) { $fields += @('previous', 'path', 'workDir') }
+        if ($attempt.ContainsKey('newPath')) { $fields += @('newPath', 'newWorkDir') }
         if ($attempt.Count -ne $fields.Count -or @($fields | Where-Object { !$attempt.ContainsKey($_) }).Count -or
             $attempt.oldAction -cnotmatch '\A[A-F0-9]{64}\z' -or $attempt.newAction -cnotmatch '\A[A-F0-9]{64}\z' -or
-            $attempt.oldAction -ceq $attempt.newAction -or $attempt.target -cnotmatch '\A[a-f0-9]{64}\z') {
+            $attempt.target -cnotmatch '\A[a-f0-9]{64}\z') {
             throw 'UNKNOWN_EFFECT'
         }
         if ($attempt.ContainsKey('previous') -and ($null -eq $attempt.previous -or
             !(Test-ProjectTaskPath $attempt.path $attempt.path) -or
             !(Test-ProjectTaskPath $attempt.workDir $attempt.workDir))) { throw 'UNKNOWN_EFFECT' }
+        if ($attempt.ContainsKey('newPath') -and (!$attempt.ContainsKey('previous') -or
+            !(Test-ProjectTaskPath $attempt.newPath $attempt.newPath) -or
+            !(Test-ProjectTaskPath $attempt.newWorkDir $attempt.newWorkDir))) { throw 'UNKNOWN_EFFECT' }
+        if ($attempt.oldAction -ceq $attempt.newAction -and (!$attempt.newPath -or
+            ((Test-ProjectTaskPath $attempt.path $attempt.newPath) -and
+            (Test-ProjectTaskPath $attempt.workDir $attempt.newWorkDir)))) { throw 'UNKNOWN_EFFECT' }
         return $attempt
     } finally { $doc.Dispose() }
 }
@@ -3787,9 +3807,11 @@ function Get-ProjectRebindJournal($key) {
         foreach ($text in $record.Split($rebindSeparator, [StringSplitOptions]::None)) {
             $attempt = Read-ProjectRebindAttempt $text (!$prior)
             if ($prior) {
+                $priorPath = if ($prior.newPath) { $prior.newPath } else { $prior.path }
+                $priorWorkDir = if ($prior.newWorkDir) { $prior.newWorkDir } else { $prior.workDir }
                 if ($attempt.previous -cne (Get-RebindHash $prefix) -or $attempt.oldAction -cne $prior.newAction -or
-                    ($prior.path -and (!(Test-ProjectTaskPath $attempt.path $prior.path) -or
-                    !(Test-ProjectTaskPath $attempt.workDir $prior.workDir)))) { throw 'UNKNOWN_EFFECT' }
+                    ($priorPath -and (!(Test-ProjectTaskPath $attempt.path $priorPath) -or
+                    !(Test-ProjectTaskPath $attempt.workDir $priorWorkDir)))) { throw 'UNKNOWN_EFFECT' }
                 $prefix += $rebindSeparator + $text
             } else {
                 if ($attempt.ContainsKey('previous') -and $attempt.previous -cne '') { throw 'UNKNOWN_EFFECT' }
@@ -3802,8 +3824,8 @@ function Get-ProjectRebindJournal($key) {
             $current = Read-Registration
             if (!(Test-ProjectDemandDefinition $current)) { throw 'UNKNOWN_EFFECT' }
             $entry = $current.Definition.Actions.Item(1)
-            if (!(Test-ProjectTaskPath $entry.Path $action.Path) -or
-                !(Test-ProjectTaskPath $entry.WorkingDirectory $action.WorkingDirectory) -or
+            if (!(Test-ProjectTaskPath $entry.Path $prior.path) -or
+                !(Test-ProjectTaskPath $entry.WorkingDirectory $prior.workDir) -or
                 (Get-RebindHash $entry.Arguments) -cne $prior.newAction -or
                 !(Test-ProjectRebindTarget $entry.Arguments $prior.target)) { throw 'UNKNOWN_EFFECT' }
         }
@@ -3853,10 +3875,7 @@ if (!$registered -or !$trustedPowerShellSpecs.Count) { exit 2 }
 if ($registered.Definition.Triggers.Count -eq 0) {
     if (!(Test-RegistrationBase $registered) -or !(Test-DemandRuntime)) { exit 2 }
     $a = $registered.Definition.Actions.Item(1)
-    $pathsMatch = if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) {
-        (Test-ProjectTaskPath $a.Path $action.Path) -and (Test-ProjectTaskPath $a.WorkingDirectory $action.WorkingDirectory)
-    } else { $a.Path -ieq $action.Path -and $a.WorkingDirectory -ieq $action.WorkingDirectory }
-    if (!$pathsMatch -or !$a.Arguments) {
+    if ($a.Path -ine $action.Path -or $a.WorkingDirectory -ine $action.WorkingDirectory -or !$a.Arguments) {
         exit 2
     }
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -3898,23 +3917,25 @@ else { 'ALREADY_ENROLLED' }
 _CLEAN_9444_TASK_BODY = r"""
 if ($env:AI_COMMERCE_TASK_START_SESSION) {
     $session = [int]$env:AI_COMMERCE_TASK_START_SESSION
+    $project = [bool]$env:AI_COMMERCE_TASK_CONFIGURED_SHA
     if ($session -le 0 -or $session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
         !(Test-Registration $registered)) { 'AUTOSTART_CONFLICT'; exit }
     if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
     $key = Open-MigrationState $false
     try {
-        $blocked = if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) { !(Test-ProjectDemandJournal $key) }
+        $blocked = if ($project) { !(Test-ProjectDemandJournal $key) }
         else { (Get-MigrationState $key) -eq 'UNRESOLVED' -or (Test-DemandPending $key) }
         if ($blocked) {
-            'START_NOT_ATTEMPTED'; exit
+            if ($project) { 'UNKNOWN_EFFECT' } else { 'START_NOT_ATTEMPTED' }
+            exit
         }
     } finally {
         if ($key) { $key.Dispose() }
     }
-    if (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
-    if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA -and (!(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig))) {
-        'AUTOSTART_CONFLICT'; exit
-    }
+    if ($project) {
+        $failure = Get-ProjectDemandBoundaryFailure
+        if ($failure) { $failure; exit }
+    } elseif (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
     $registered = Read-Registration
     if (!(Test-Registration $registered)) { 'AUTOSTART_CONFLICT'; exit }
     if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
@@ -4248,8 +4269,9 @@ function Resolve-D5ChromeArgs($rawArgVal) {
     return $null
 }
 
-function Test-AttestedD5ScriptAst($ast, $aiRoot, $cleanProfile, $scriptDir, $d5FileOwners) {
-    if (!$ast -or $ast.BeginBlock -or $ast.ProcessBlock -or $ast.DynamicParamBlock -or !$ast.EndBlock) { return $false }
+function Test-D5StaticLaunch($ast, $scriptDir, [scriptblock]$checkLaunch, [scriptblock]$checkWorkDir) {
+    if (!$ast -or $ast.BeginBlock -or $ast.ProcessBlock -or $ast.DynamicParamBlock -or $ast.CleanBlock -or
+        $ast.UsingStatements.Count -or !$ast.EndBlock -or $ast.EndBlock.Traps.Count) { return $false }
     $vars = @{}; $guardVars = @{}
     if ($ast.ParamBlock) {
         foreach ($pAst in $ast.ParamBlock.Parameters) {
@@ -4329,7 +4351,7 @@ function Test-AttestedD5ScriptAst($ast, $aiRoot, $cleanProfile, $scriptDir, $d5F
                 $expr.Member.Value -ieq 'Start' -and $expr.Arguments.Count -eq 2) {
                 $exe = Resolve-D5StaticValue $expr.Arguments[0] $vars $scriptDir
                 $resolvedArgs = Resolve-D5ChromeArgs (Resolve-D5StaticValue $expr.Arguments[1] $vars $scriptDir)
-                if (!(Test-AttestedChromeLaunch $exe $resolvedArgs $aiRoot $cleanProfile)) { return $false }
+                if (!(& $checkLaunch $exe $resolvedArgs)) { return $false }
                 $launchCount++; continue
             }
             return $false
@@ -4357,7 +4379,7 @@ function Test-AttestedD5ScriptAst($ast, $aiRoot, $cleanProfile, $scriptDir, $d5F
                 }
             }
             $resolvedArgs = Resolve-D5ChromeArgs ([string[]]$argItems.ToArray())
-            if (!(Test-AttestedChromeLaunch $exe $resolvedArgs $aiRoot $cleanProfile)) { return $false }
+            if (!(& $checkLaunch $exe $resolvedArgs)) { return $false }
             $launchCount++; continue
         }
         if ($op -cne 'Unknown' -or $element.GetCommandName() -ine 'Start-Process') { return $false }
@@ -4380,17 +4402,23 @@ function Test-AttestedD5ScriptAst($ast, $aiRoot, $cleanProfile, $scriptDir, $d5F
             elseif ($posIdx -eq 1 -and $null -eq $spArgs) { $spArgs = $v; $posIdx++ }
             else { return $false }
         }
-        if ($spWork) {
-            if ($spWork -notmatch '^[A-Za-z]:\\' -or $spWork -match '(^|[\\/])\.\.([\\/]|$)' -or
-                (Test-D5Contamination $spWork) -or !(Test-PathCustody $spWork $d5FileOwners $false)) { return $false }
-            $wFull = [IO.Path]::GetFullPath($spWork).TrimEnd([char]92)
-            if (Test-D5ProfilePath $wFull $cleanProfile) { return $false }
-        }
+        if ($spWork -and !(& $checkWorkDir $spWork)) { return $false }
         $resolvedArgs = Resolve-D5ChromeArgs $spArgs
-        if (!(Test-AttestedChromeLaunch $spExe $resolvedArgs $aiRoot $cleanProfile)) { return $false }
+        if (!(& $checkLaunch $spExe $resolvedArgs)) { return $false }
         $launchCount++
     }
     return $launchCount -eq 1
+}
+
+function Test-AttestedD5ScriptAst($ast, $aiRoot, $cleanProfile, $scriptDir, $d5FileOwners) {
+    Test-D5StaticLaunch $ast $scriptDir {
+        param($exe, $arguments) Test-AttestedChromeLaunch $exe $arguments $aiRoot $cleanProfile
+    } {
+        param($dir)
+        $dir -match '^[A-Za-z]:\\' -and $dir -notmatch '(^|[\\/])\.\.([\\/]|$)' -and
+            !(Test-D5Contamination $dir) -and (Test-PathCustody $dir $d5FileOwners $false) -and
+            !(Test-D5ProfilePath ([IO.Path]::GetFullPath($dir).TrimEnd([char]92)) $cleanProfile)
+    }
 }
 
 function Get-AttestedD5ScriptResult($scriptPath, $aiRoot, $cleanProfile, $d5FileOwners) {
@@ -4442,12 +4470,7 @@ function Get-AttestedD5Script($scriptPath, $aiRoot, $cleanProfile, $d5FileOwners
     return $null
 }
 
-function Get-AttestedD5PowerShellActionResult($pwshPath, $argsLine, $workDir, $aiRoot, $cleanProfile, $d5FileOwners,
-                                            [bool]$isolation = $false) {
-    if (!$isolation -and !(Test-TrustedPowerShell $pwshPath)) { return @{ ok = $false; reason = 'UNVERIFIED_EXE' } }
-    if ($workDir -and !(Test-PathCustody $workDir $d5FileOwners $false)) {
-        return @{ ok = $false; reason = 'UNVERIFIED_CUSTODY' }
-    }
+function Read-D5PowerShellPayload($argsLine, [bool]$isolation) {
     $tokens = Split-TaskArguments $argsLine
     if (!$tokens) { return @{ ok = $false; reason = 'UNVERIFIED_ACTION' } }
     $seen = @{}; $mode = $null; $payload = $null
@@ -4482,6 +4505,18 @@ function Get-AttestedD5PowerShellActionResult($pwshPath, $argsLine, $workDir, $a
     if (!$mode -or !$payload -or ($isolation -and !$seen['NoProfile'])) {
         return @{ ok = $false; reason = 'UNVERIFIED_ACTION' }
     }
+    return @{ ok = $true; mode = $mode; payload = $payload }
+}
+
+function Get-AttestedD5PowerShellActionResult($pwshPath, $argsLine, $workDir, $aiRoot, $cleanProfile, $d5FileOwners,
+                                            [bool]$isolation = $false) {
+    if (!$isolation -and !(Test-TrustedPowerShell $pwshPath)) { return @{ ok = $false; reason = 'UNVERIFIED_EXE' } }
+    if ($workDir -and !(Test-PathCustody $workDir $d5FileOwners $false)) {
+        return @{ ok = $false; reason = 'UNVERIFIED_CUSTODY' }
+    }
+    $parsed = Read-D5PowerShellPayload $argsLine $isolation
+    if (!$parsed.ok) { return $parsed }
+    $mode = $parsed.mode; $payload = $parsed.payload
     if ($mode -ceq 'FILE') {
         $sa = Get-AttestedD5ScriptResult $payload $aiRoot $cleanProfile $d5FileOwners
         if (!$sa.ok) { return $sa }
@@ -5339,8 +5374,16 @@ function Get-ReconcileRelevantTasks {
     return ,$all.ToArray()
 }
 """ + _hostops_personal._SUPERVISOR_TASK_REGISTRATION_FUNCTIONS + r"""
-function Test-9444TaskClaim($text) {
+function Test-9444TaskClaim($text, [bool]$project = $false) {
     if (!$text) { return $false }
+    if ($project) {
+        $unquoted = $text.Replace([string][char]34, '')
+        $profile = $env:AI_COMMERCE_TASK_CONFIGURED_PROFILE
+        return $unquoted.Replace([string][char]39, '') -match
+            '(?i)(?:^|[\s=])(?:--?|/)remote-debugging-port(?:\s*[=:]\s*|\s+)0*9444(?![0-9])' -or
+            ($profile -and $text.Replace('/', '\') -match
+                ([regex]::Escape($profile.TrimEnd([char]92)) + '(?:$|[\\''";,]|\s+(?=--?))'))
+    }
     if ($text -match '(?i)(WakeHub-9444-Clean|--remote-debugging-port(?:\s*[=:]\s*|\s+)"?9444(?![0-9]))' -or
         $text.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
     foreach ($profile in @($env:AI_COMMERCE_TASK_CONFIGURED_PROFILE, $env:AI_COMMERCE_PROJECT_DEMAND_PROFILE)) {
@@ -5765,30 +5808,138 @@ try {
 
 
 _CLEAN_9444_PROJECT_TASK = _CLEAN_9444_TASK_INSPECTION + _CLEAN_9444_D5_ATTESTATION + _CLEAN_9444_TASK_CANDIDATES + r"""
-function Test-ProjectDemandIsolation {
+function Test-IndependentChromeAction($image, $arguments) {
+    if ($image -notmatch '^[A-Za-z]:[\\/](?:.*[\\/])?Google[\\/]Chrome[\\/]Application[\\/]chrome\.exe$' -or
+        !$arguments) { return $false }
+    if (Test-9444TaskClaim ($arguments -join ' ') $true) { throw 'PROJECT_DEMAND_TASK_CONFLICT' }
+    $ports = @($arguments | Where-Object { $_ -match '^(?:--?|/)remote-debugging-port(?:[=:]|$)' })
+    $profiles = @($arguments | Where-Object { $_ -match '^(?:--?|/)user-data-dir(?:[=:]|$)' })
+    if ($ports.Count -ne 1 -or $ports[0] -cnotmatch '^--remote-debugging-port=[0-9]{1,5}$' -or
+        [int]($ports[0].Substring(24)) -le 0 -or [int]($ports[0].Substring(24)) -gt 65535 -or
+        $profiles.Count -ne 1 -or $profiles[0] -cnotmatch '^--user-data-dir=[A-Za-z]:[\\/]' -or
+        @($arguments | Where-Object { $_ -match '^(?:--?|/)type(?:[=:]|$)' }).Count) { return $false }
+    $profile = $profiles[0].Substring(16)
+    if ($profile -match '[%"\r\n\x00*?<>|]|^.{2}.*:|~[0-9]+(?:[\\/.]|$)') { return $false }
+    $profile = [IO.Path]::GetFullPath($profile).TrimEnd([char]92)
+    if (Test-D5ProfilePath $profile $env:AI_COMMERCE_TASK_CONFIGURED_PROFILE $true) {
+        throw 'PROJECT_DEMAND_TASK_CONFLICT'
+    }
+    Test-PlainPathOrAncestors $profile
+}
+
+function Test-IndependentShellAction($image, $arguments) {
+    if (!(Test-ProjectTaskPath $image $image)) { return $false }
+    $parsed = Read-D5PowerShellPayload $arguments $true
+    if (!$parsed.ok -or $parsed.payload.Length -gt 65536) { return $false }
+    $file = if ($parsed.mode -ceq 'FILE') { $parsed.payload }
+    $scriptText = $parsed.payload
+    if (!$file -and $scriptText -match '^\s*&\s*''([^''\r\n]+\.ps1)''\s*$') { $file = $Matches[1] }
+    $directory = $null
+    if ($file) {
+        if ($file -notmatch '^[A-Za-z]:[\\/].*\.ps1$' -or $file -ine [IO.Path]::GetFullPath($file)) { return $false }
+        $directory = [IO.Path]::GetDirectoryName($file)
+        if (!(Test-PlainPathOrAncestors $directory)) { return $false }
+        $item = Get-Item -LiteralPath $file -Force
+        if ($item -isnot [IO.FileInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $stream = $item.OpenRead()
+        try {
+            if ($stream.Length -lt 1 -or $stream.Length -gt 65536) { return $false }
+            $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true))
+            $buffer = [char[]]::new(65537)
+            $length = $reader.ReadBlock($buffer, 0, $buffer.Length)
+            if ($length -gt 65536) { return $false }
+            $scriptText = [string]::new($buffer, 0, $length)
+        } finally { $stream.Dispose() }
+    }
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { return $false }
+    # A bounded static launch can establish noninterference. An unknown
+    # command, dynamic target or additional effect cannot establish it.
+    Test-D5StaticLaunch $ast $directory `
+        { param($exe, $argsList) Test-IndependentChromeAction $exe $argsList } { $true }
+}
+
+function Get-ProjectDemandIsolationFailure {
     $found = $false
     foreach ($item in (Get-ReconcileRelevantTasks)) {
         $candidate = $item.Task
         if ($item.Root -and $candidate.Name -ieq $name) {
-            if ($found) { return $false }
+            if ($found) { return 'PROJECT_DEMAND_TASK_CONFLICT' }
             $found = $true
-        } elseif (Test-D5TaskName $candidate.Name) {
-            # A running instance could predate the registered definition.
-            # An idle enabled task still needs a bounded proof of isolation.
-            if (!(Test-ResetIdle $candidate)) { return $false }
-            if (!$candidate.Enabled) { continue }
-            if (!(Get-D5ActionResult $candidate.Definition $true).ok) { return $false }
-        } elseif (Test-9444TaskCandidate $candidate $item.Root) { return $false }
+            continue
+        }
+        $definition = $candidate.Definition
+        $actions = $definition.Actions
+        $checkedInstances = $false
+        for ($i = 1; $i -le $actions.Count; $i++) {
+            $entry = $actions.Item($i)
+            if ($entry.Type -ne 0) { continue }
+            $image = ([string]$entry.Path).Trim('"')
+            $arguments = [string]$entry.Arguments
+            $supervisorAction = $arguments -and $arguments -cin @($env:AI_COMMERCE_9444_SUPERVISOR_ARGUMENTS,
+                $env:AI_COMMERCE_9444_SUPERVISOR_PRIOR_ARGUMENTS)
+            if ($item.Root -and $candidate.Name -ceq 'AI-Commerce-WakeHub-Supervisor' -and
+                $actions.Count -eq 1 -and $env:AI_COMMERCE_9444_SUPERVISOR_IMAGE -and
+                $env:AI_COMMERCE_9444_SUPERVISOR_ROOT -and
+                (Test-ProjectTaskPath $image $env:AI_COMMERCE_9444_SUPERVISOR_IMAGE) -and
+                (Test-ProjectTaskPath $entry.WorkingDirectory $env:AI_COMMERCE_9444_SUPERVISOR_ROOT) -and
+                $supervisorAction -and
+                $definition.Principal.LogonType -eq 3 -and (Test-CurrentTaskPrincipal $definition.Principal)) {
+                $instances = $candidate.GetInstances(0)
+                if ($null -eq $instances -or $instances.Count -isnot [int]) { return 'PROJECT_DEMAND_CLAIM_UNRESOLVED' }
+                if ($instances.Count -gt 1) { return 'PROJECT_DEMAND_TASK_CONFLICT' }
+                continue
+            }
+            $claim = (Test-9444TaskClaim $arguments $true) -or (Test-9444TaskClaim $image $true)
+            $browser = $image -match '(?:^|[\\/])chrome(?:\.exe)?$'
+            $shell = $image -match '(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$'
+            $interpreter = $image -match '(?:^|[\\/])(?:cmd|wscript|cscript|mshta|pythonw?|node)(?:\.exe)?$'
+            $route = $arguments -match '\bchrome\.exe\b|(?:--?|/)(?:remote-debugging-port|user-data-dir)\b' -or
+                (Test-D5TaskName "$image $arguments") -or
+                (($shell -or $interpreter) -and (Test-D5TaskName $candidate.Name)) -or
+                $candidate.Name -ieq 'AI-Commerce-WakeHub-Supervisor' -or $supervisorAction
+            # The interpreter and owner alone do not establish a Chrome route.
+            # The native inventory independently checks live processes and listeners.
+            if (!$claim -and !$browser -and !$route) { continue }
+            if (!$candidate.Enabled -and !$checkedInstances) {
+                $instances = $candidate.GetInstances(0)
+                if ($null -eq $instances -or $instances.Count -isnot [int]) {
+                    return 'PROJECT_DEMAND_CLAIM_UNRESOLVED'
+                }
+                if (!$instances.Count) { break }
+                $checkedInstances = $true
+            }
+            if ($claim) { return 'PROJECT_DEMAND_TASK_CONFLICT' }
+            try {
+                if ($browser -and (Test-IndependentChromeAction $image (Split-TaskArguments $arguments))) { continue }
+                if ($shell -and (Test-IndependentShellAction $image $arguments)) { continue }
+            } catch {
+                if ($_.Exception.Message -ceq 'PROJECT_DEMAND_TASK_CONFLICT') { return $_.Exception.Message }
+            }
+            return 'PROJECT_DEMAND_CLAIM_UNRESOLVED'
+        }
     }
-    return $found
+    if (!$found) { return 'PROJECT_DEMAND_DEFINITION_UNPROVEN' }
 }
 
 function Test-ProjectDemandConfig {
-    $path = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG
-    if (!$path -or !(Test-PlainPathOrAncestors ([IO.Path]::GetDirectoryName($path)))) { return $false }
-    $file = Get-Item -LiteralPath $path -Force
-    return $file -is [IO.FileInfo] -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $env:AI_COMMERCE_TASK_CONFIGURED_SHA
+    try {
+        $path = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG
+        if (!$path -or !(Test-PlainPathOrAncestors ([IO.Path]::GetDirectoryName($path)))) { return $false }
+        $file = Get-Item -LiteralPath $path -Force
+        return $file -is [IO.FileInfo] -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $env:AI_COMMERCE_TASK_CONFIGURED_SHA
+    } catch { return $false }
+}
+
+function Get-ProjectDemandBoundaryFailure {
+    if (!(Test-DemandRuntime) -or !(Test-TrustedPowerShell $env:AI_COMMERCE_TASK_POWERSHELL)) {
+        return 'AUTOSTART_RUNTIME_UNAVAILABLE'
+    }
+    if (!(Test-ProjectDemandConfig)) { return 'PROJECT_CONFIG_CONFLICT' }
+    try { Get-ProjectDemandIsolationFailure }
+    catch { 'PROJECT_DEMAND_CLAIM_UNRESOLVED' }
 }
 
 function Test-ProjectDemandJournal($key, $rebindValues = $null) {
@@ -5817,45 +5968,89 @@ $key = Open-MigrationState $false
 try {
     if (!(Test-ProjectDemandJournal $key)) { 'UNKNOWN_EFFECT'; exit }
 } finally { if ($key) { $key.Dispose() } }
-if (!(Test-Registration $registered) -or !(Test-Ready $registered) -or !(Test-DemandRuntime) -or
-    !(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig)) { 'AUTOSTART_CONFLICT'; exit }
+if (!(Test-ProjectDemandDefinition $registered)) { 'PROJECT_DEMAND_DEFINITION_UNPROVEN'; exit }
+if (!(Test-Registration $registered)) { 'PROJECT_DEMAND_ACTION_UNPROVEN'; exit }
+if (!(Test-Ready $registered)) { 'CHROME_DEMAND_TASK_BUSY'; exit }
+$failure = Get-ProjectDemandBoundaryFailure
+if ($failure) { $failure; exit }
 'ALREADY_ENROLLED'
 """
 _CLEAN_9444_PROJECT_TASK_START = _CLEAN_9444_PROJECT_TASK + _CLEAN_9444_TASK_BODY
 
 
 _CLEAN_9444_PROJECT_REBIND = _CLEAN_9444_PROJECT_TASK + r"""
-function Get-RebindSnapshot($task, $journal) {
-    if (!(Test-ProjectDemandDefinition $task) -or !(Test-ResetIdle $task)) {
-        throw 'PROJECT_DEMAND_TASK_UNPROVEN'
+function Test-PriorFixedDemandArguments($arguments) {
+    # Only these data slots may differ in the exact fixed launcher. Match
+    # their escaped representation in pythonw's -c argument, without running it.
+    $sep = '\\{2}'
+    $root = '[A-Za-z]:' + $sep + '(?:[^\\''"%\r\n\x00:<>|?*]+' + $sep + '){1,12}'
+    $chrome = '(?i:' + $root + 'Google' + $sep + 'Chrome' + $sep + 'Application' + $sep + 'chrome\.exe)'
+    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+    if (!$programFiles) { return $false }
+    $shell = '(?i:' + [regex]::Escape($programFiles.Replace('\', '\\')) + $sep +
+        'PowerShell' + $sep + '7(?:\.[0-9]+){0,2}(?:-preview)?' + $sep + 'pwsh\.exe)'
+    $item = [regex]::Escape("\'") + $chrome + [regex]::Escape("\'")
+    foreach ($prior in @($env:AI_COMMERCE_PROJECT_DEMAND_PRIOR, $env:AI_COMMERCE_PROJECT_DEMAND_PRIOR_OWNER)) {
+        if (!$prior) { continue }
+        $pattern = [regex]::Escape($prior).Replace([regex]::Escape('C:\\__SHELL_SLOT__'), $shell).
+            Replace([regex]::Escape("\'C:\\__CHROME_SLOT__\'"), ($item + '(?:, ' + $item + '){0,7}')).
+            Replace('__HISTORICAL_SID__', 'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}')
+        if ([regex]::IsMatch($arguments, ('\A' + $pattern + '\z'),
+            [Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromMilliseconds(500))) { return $true }
     }
+    return $false
+}
+
+function Test-PriorDemandGui($entry) {
+    if (!(Test-ProjectTaskPath $entry.Path $entry.Path) -or
+        !(Test-ProjectTaskPath $entry.WorkingDirectory ([IO.Path]::GetDirectoryName($entry.Path))) -or
+        [IO.Path]::GetFileName($entry.Path) -ine 'pythonw.exe') { return $false }
+    if (Test-ProjectTaskPath $entry.Path $action.Path) { return $true }
+    # A journal image pin can prove other supported layouts. For an initial
+    # fixed launcher, allow the standard Python installer locations without
+    # consulting the old installation. Custom unpinned layouts remain HOLD.
+    foreach ($root in @([Environment]::GetFolderPath('ProgramFiles'),
+        [Environment]::GetFolderPath('ProgramFilesX86'),
+        (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Python'))) {
+        if ($root -and [IO.Path]::GetFullPath($entry.Path) -imatch
+            ('\A' + [regex]::Escape($root) + '\\Python3[0-9]{1,2}(?:-32|-64)?\\pythonw\.exe\z')) { return $true }
+    }
+    return $false
+}
+
+function Get-RebindSnapshot($task, $journal) {
+    if (!(Test-ProjectDemandDefinition $task)) { throw 'PROJECT_DEMAND_DEFINITION_UNPROVEN' }
+    if (!(Test-ResetIdle $task)) { throw 'CHROME_DEMAND_TASK_BUSY' }
     $oldAction = $task.Definition.Actions.Item(1)
-    if (!(Test-ProjectTaskPath $oldAction.Path $action.Path) -or
-        !(Test-ProjectTaskPath $oldAction.WorkingDirectory $action.WorkingDirectory) -or
-        $oldAction.Arguments -ceq $action.Arguments) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    $sameImage = (Test-ProjectTaskPath $oldAction.Path $action.Path) -and
+        (Test-ProjectTaskPath $oldAction.WorkingDirectory $action.WorkingDirectory)
+    if (!$oldAction.Arguments -or $oldAction.Arguments.Length -gt 32767 -or
+        ($sameImage -and $oldAction.Arguments -ceq $action.Arguments)) { throw 'PROJECT_DEMAND_ACTION_UNPROVEN' }
     $oldHash = Get-RebindHash $oldAction.Arguments
     $known = $false
     if ($journal.State -ceq 'COMPLETE') {
         $proof = $journal.Attempt
-        # Match the target binding in the escaped Python task action.
-        # Appended attempts also pin the observed path/workdir.
+        $path = if ($proof.newPath) { $proof.newPath } else { $proof.path }
+        $workDir = if ($proof.newWorkDir) { $proof.newWorkDir } else { $proof.workDir }
+        $knownGui = if ($path) {
+            (Test-ProjectTaskPath $oldAction.Path $path) -and (Test-ProjectTaskPath $oldAction.WorkingDirectory $workDir)
+        } else { Test-PriorDemandGui $oldAction }
         $known = $oldHash -ceq $proof.newAction -and (Test-ProjectRebindTarget $oldAction.Arguments $proof.target) -and
-            (!$proof.path -or ((Test-ProjectTaskPath $oldAction.Path $proof.path) -and
-            (Test-ProjectTaskPath $oldAction.WorkingDirectory $proof.workDir)))
+            $knownGui
     } elseif ($journal.State -ceq 'ABSENT') {
-        foreach ($prior in @($env:AI_COMMERCE_PROJECT_DEMAND_PRIOR, $env:AI_COMMERCE_PROJECT_DEMAND_PRIOR_OWNER)) {
-            if (!$prior) { continue }
-            $pattern = [regex]::Escape($prior).Replace([regex]::Escape('{shell-slot}'), '7(?:\.[0-9]+){0,2}(?i:-preview)?')
-            $pattern = '\A' + $pattern.Replace([regex]::Escape('{historical-sid}'), 'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}') + '\z'
-            if ($oldAction.Arguments -cmatch $pattern) { $known = $true; break }
-        }
+        $known = (Test-PriorDemandGui $oldAction) -and (Test-PriorFixedDemandArguments $oldAction.Arguments)
     }
-    if (!$known) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
-    $attempt = ConvertTo-Json -Compress -InputObject ([ordered]@{
+    if (!$known) { throw 'PROJECT_DEMAND_ACTION_UNPROVEN' }
+    $fields = [ordered]@{
         oldAction = $oldHash; enabled = [bool]$task.Enabled;
         target = $env:AI_COMMERCE_TASK_CONFIGURED_SHA; newAction = Get-RebindHash $action.Arguments;
         previous = [string]$journal.Completion; path = [string]$oldAction.Path; workDir = [string]$oldAction.WorkingDirectory
-    })
+    }
+    if (!$sameImage) {
+        $fields.newPath = $action.Path
+        $fields.newWorkDir = $action.WorkingDirectory
+    }
+    $attempt = ConvertTo-Json -Compress -InputObject $fields
     $record = if ($journal.Record) { $journal.Record + $rebindSeparator + $attempt } else { $attempt }
     if ($record.Length -gt 140000) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
     return $record
@@ -5865,11 +6060,17 @@ $key = $null
 $reserved = $false
 try {
     $key = Open-MigrationState $false
-    if (!(Test-ProjectDemandJournal $key)) { 'UNKNOWN_EFFECT'; exit }
     $journal = Get-ProjectRebindJournal $key
-    if ($journal.State -ceq 'UNRESOLVED') { 'UNKNOWN_EFFECT'; exit }
-    if (!(Test-DemandRuntime) -or !(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig)) {
-        'PROJECT_DEMAND_TASK_UNPROVEN'; exit
+    $values = if ($key) { $journal }
+    if ($journal.State -ceq 'UNRESOLVED' -or !(Test-ProjectDemandJournal $key $values)) {
+        'UNKNOWN_EFFECT'; exit
+    }
+    $failure = Get-ProjectDemandBoundaryFailure
+    if ($failure) { $failure; exit }
+    if ((Test-Registration $registered) -and (Test-Ready $registered)) {
+        if ($env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) { 'PROJECT_DEMAND_SNAPSHOT_DRIFT' }
+        else { 'PROJECT_DEMAND_TASK_ALREADY_READY' }
+        exit
     }
     $snapshot = Get-RebindSnapshot $registered $journal
     if (!$env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) {
@@ -5877,7 +6078,7 @@ try {
         exit
     }
     if ((Get-RebindHash $snapshot) -cne $env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) {
-        'PROJECT_DEMAND_TASK_UNPROVEN'; exit
+        'PROJECT_DEMAND_SNAPSHOT_DRIFT'; exit
     }
     if ($key) { $key.Dispose(); $key = $null }
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($env:AI_COMMERCE_TASK_REGISTRY)
@@ -5888,7 +6089,7 @@ try {
     $reserved = $true
     $key.SetValue('ProjectDemandRebind', $snapshot, [Microsoft.Win32.RegistryValueKind]::String)
     $key.Flush()
-    if (!(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig) -or
+    if ((Get-ProjectDemandIsolationFailure) -or !(Test-ProjectDemandConfig) -or
         !(Test-ProjectDemandJournal $key $reservation)) {
         'UNKNOWN_EFFECT'; exit
     }
@@ -5896,7 +6097,10 @@ try {
     if ((Get-RebindSnapshot $current $journal) -cne $snapshot) { 'UNKNOWN_EFFECT'; exit }
 
     $definition = $current.Definition
-    $definition.Actions.Item(1).Arguments = $action.Arguments
+    $updated = $definition.Actions.Item(1)
+    $updated.Path = $action.Path
+    $updated.WorkingDirectory = $action.WorkingDirectory
+    $updated.Arguments = $action.Arguments
     $settings = $definition.Settings
     if (!(Test-ProjectDemandSettings $settings)) {
         if ($settings.RestartCount) { $settings.RestartInterval = $expected.Settings.RestartInterval }
@@ -5911,7 +6115,7 @@ try {
     $null = $folder.RegisterTaskDefinition($name, $definition, 52, $null, $null, 3, $null)
     $after = Read-Registration
     if (!(Test-Registration $after) -or !(Test-Ready $after) -or $after.LastRunTime -ne $lastRun -or
-        !(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig) -or
+        (Get-ProjectDemandIsolationFailure) -or !(Test-ProjectDemandConfig) -or
         !(Test-ProjectDemandJournal $key $reservation)) {
         'UNKNOWN_EFFECT'; exit
     }
@@ -5922,11 +6126,21 @@ try {
     'PROJECT_DEMAND_TASK_REBOUND'
 } catch {
     if ($reserved -or $_.Exception.Message -ceq 'UNKNOWN_EFFECT') { 'UNKNOWN_EFFECT' }
+    elseif ($_.Exception.Message -cin @('PROJECT_DEMAND_DEFINITION_UNPROVEN', 'PROJECT_DEMAND_ACTION_UNPROVEN',
+        'CHROME_DEMAND_TASK_BUSY')) { $_.Exception.Message }
     else { 'PROJECT_DEMAND_TASK_UNPROVEN' }
 } finally {
     if ($key) { $key.Dispose() }
 }
 """
+
+
+_PROJECT_DEMAND_PREFLIGHT_HOLDS = frozenset({
+    "AUTOSTART_RUNTIME_UNAVAILABLE", "CHROME_DEMAND_TASK_BUSY", "PROJECT_CONFIG_CONFLICT",
+    "PROJECT_DEMAND_DEFINITION_UNPROVEN", "PROJECT_DEMAND_ACTION_UNPROVEN",
+    "PROJECT_DEMAND_TASK_CONFLICT", "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+    "PROJECT_DEMAND_SNAPSHOT_DRIFT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
+})
 
 
 def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDemandTarget,
@@ -5941,20 +6155,26 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
             or (snapshot is not None and re.fullmatch(r"[A-F0-9]{64}", snapshot) is None)):
         return fallback
     try:
-        # Recognize exact historical fixed launchers across the bounded
-        # installed-shell layout without consulting their old executable.
-        old, old_candidates = _clean_target(owner, inspect_profile=False)
-        trusted = _trusted_powershells()
-        shell = trusted[0]
-        env = _clean_task_environment(owner, target, candidates, shell, trusted=trusted)
+        shell = _demand_powershell(owner, target, candidates)
+        env = _clean_task_environment(owner, target, candidates, shell, trusted=(shell,))
         env.update(_clean_supervisor_task_pins())
-        historical_shell = shell.parent.parent / "{shell-slot}" / "pwsh.exe"
+        # Describe the old fixed action structurally. These data slots are
+        # matched against the registered action, not the installed executables.
+        historical_shell = Path(r"C:\__SHELL_SLOT__")
+        chrome_slot = Path(r"C:\__CHROME_SLOT__")
+        old = _ChromeTarget(chrome_slot, owner[0] / "AI-Commerce" / _CLEAN_9444_PROFILE,
+                            "Default", target.endpoint, target.port)
         for prior, key in ((False, "PRIOR"), (True, "PRIOR_OWNER")):
-            historical_owner = (owner[0], owner[1], "{historical-sid}") if prior else owner
-            launcher = _clean_launcher(historical_owner, old, old_candidates, prior=prior)
+            historical_owner = (owner[0], owner[1], "__HISTORICAL_SID__") if prior else owner
+            launcher = _clean_launcher(historical_owner, old, (chrome_slot,), prior=prior)
             _, arguments = _clean_demand_action(historical_shell, launcher)
             env[f"AI_COMMERCE_PROJECT_DEMAND_{key}"] = arguments
         env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"] = snapshot or ""
+    except (AcquisitionBlocked, _Clean9444Hold):
+        return "AUTOSTART_RUNTIME_UNAVAILABLE"
+    except (OSError, ValueError):
+        return "PROJECT_DEMAND_TASK_UNPROVEN"
+    try:
         result = subprocess.run(
             [str(shell), "-NoProfile", "-NonInteractive", "-Command",
              "[Console]::InputEncoding=[Text.UTF8Encoding]::new(); "
@@ -5966,8 +6186,8 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
         if result.returncode or not 0 < len(result.stdout) <= 128:
             return fallback
         code = result.stdout.decode("ascii").strip()
-        if code in {"UNKNOWN_EFFECT", "PROJECT_DEMAND_TASK_UNPROVEN",
-                    "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED", "WINDOWS_OWNER_CONTEXT_UNVERIFIED"}:
+        if code in _PROJECT_DEMAND_PREFLIGHT_HOLDS | {"UNKNOWN_EFFECT", "PROJECT_DEMAND_TASK_UNPROVEN",
+                                                     "PROJECT_DEMAND_TASK_ALREADY_READY"}:
             return code
         if snapshot is not None:
             return code if code == "PROJECT_DEMAND_TASK_REBOUND" else fallback
@@ -6030,21 +6250,16 @@ def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
     return child_env
 
 
-def _clean_task_powershell(bootstrap: Path, *, configured: tuple | None = None) -> Path:
+def _clean_task_powershell(bootstrap: Path) -> Path:
     """Read the action only after verifying the same registration used to run 9444."""
-    owner = _native_operator() if configured is None else _native_operator(protocol_only=True)
-    if configured is None:
-        target, candidates = _clean_target(owner)
-    else:
-        expected_owner, target, candidates = configured
-        if owner != expected_owner:
-            raise _Clean9444Hold("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+    owner = _native_operator()
+    target, candidates = _clean_target(owner)
     trusted = _trusted_powershells()
     result = subprocess.run(
         [str(bootstrap), "-NoProfile", "-NonInteractive", "-Command", _CLEAN_9444_TASK_IMAGE_SCRIPT],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False,
         env=_clean_task_environment(owner, target, candidates, bootstrap,
-                                    trusted=trusted, include_legacy=configured is None),
+                                    trusted=trusted, include_legacy=True),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode or len(result.stdout) > 4096:
         raise AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
@@ -6053,8 +6268,7 @@ def _clean_task_powershell(bootstrap: Path, *, configured: tuple | None = None) 
 
 def _demand_powershell(owner: tuple[Path, int, str], target: _ChromeTarget, candidates: tuple[Path, ...]) -> Path:
     if isinstance(target, _ConfiguredDemandTarget):
-        return _powershell(owner_action=lambda bootstrap: _clean_task_powershell(
-            bootstrap, configured=(owner, target, candidates)))
+        return _trusted_powershells()[0]
     return _powershell()
 
 
@@ -6210,7 +6424,7 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
         trusted = None
     project = isinstance(target, _ConfiguredDemandTarget)
     child_env = _clean_task_environment(owner, target, candidates, powershell,
-                                        trusted=_trusted_powershells() if project else trusted, include_legacy=migrate)
+                                        trusted=(powershell,) if project else trusted, include_legacy=migrate)
     if action_pin is not None and action_pin != _clean_demand_action_pin(
             Path(child_env["AI_COMMERCE_TASK_GUI"]), child_env["AI_COMMERCE_TASK_ARGUMENTS"]):
         return "AUTOSTART_CONFLICT"
@@ -6246,6 +6460,8 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
         code = result.stdout.strip().decode("ascii")
         expected = {"AUTOSTART_CONFLICT", "UNKNOWN_EFFECT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
                     "AUTOSTART_RUNTIME_UNAVAILABLE"}
+        if project:
+            expected.update(_PROJECT_DEMAND_PREFLIGHT_HOLDS)
         if reset:
             expected.update(("TASK_RESET_VERIFIED", "TASK_RESET_ALREADY_READY", "TASK_RESET_D5_UNVERIFIED",
                              "TASK_RESET_NOT_READY", "TASK_RESET_DRIFT"))
