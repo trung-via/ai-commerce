@@ -7836,7 +7836,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 hostops._protected_clean_workflow_sha()
             a10 = hostops._protected_a10_readiness(17)
             self.assertEqual((a10["status"], a10["code"]), ("BLOCKED", "A10_PROTECTED_WORKFLOW_REQUIRED"))
-        self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+        self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, inspect_reset=True)
         self.task.assert_not_called()
         self.record.assert_not_called()
 
@@ -7883,7 +7883,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 "arbitrary_shell_enabled": False,
                 "remote_shell_enabled": False,
             })
-            self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+            self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, inspect_reset=True)
 
             self.reconcile.reset_mock()
             self.reconcile.return_value["backup"] = "VALID_BUT_UNBOUND"
@@ -7981,7 +7981,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 self.assertEqual((receipt["status"], receipt["code"]), (expected_status, expected_code))
                 self.assertIn(receipt["code"], hostops._CLEAN_RUNTIME_PROBE_CODES)
                 self.assertRegex(receipt["code"], r"^[A-Z0-9_]{2,96}$")
-                self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+                self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, inspect_reset=True)
 
         self.reconcile.return_value = {"task": "DEMAND_READY", "journal": "COMPLETE", "d5": "ENABLED_ATTESTED"}
         self.session.side_effect = (7, 7, 8)
@@ -8047,8 +8047,30 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 self.assertIn(receipt["code"], hostops._CLEAN_RUNTIME_PROBE_CODES)
                 self.assertRegex(receipt["code"], r"^[A-Z0-9_]{2,96}$")
                 self.assertEqual(self.pending, pending_set)
-                self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+                self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, inspect_reset=True)
+
         self.pending.clear()
+        self.pending.add("AutostartPending")
+        for state in ("RESET_ABSENT", "RESET_INCOMPLETE_IMAGE_MATCH", "RESET_COMPLETE_IMAGE_DRIFT", "RESET_UNVERIFIED"):
+            with self.subTest(reset=state):
+                self.reconcile.return_value = {
+                    "task": "CONFLICT_BASE_ACL", "journal": f"FRESH+{state}", "d5": "UNVERIFIED_EXE_PATH",
+                }
+                receipt = self.invoke_probe()
+                self.assertEqual(set(receipt), expected_keys)
+                self.assertEqual((receipt["status"], receipt["code"]), (
+                    "HOLD", f"AUTOSTART_PENDING_TASK_CONFLICT_ACL_JOURNAL_FRESH_D5_UNVERIFIED_EXE_PATH+{state}",
+                ))
+                self.assertEqual(self.pending, {"AutostartPending"})
+        self.pending.clear()
+        for journal, status, suffix in (
+            ("COMPLETE+RESET_ABSENT", "OBSERVED", ""),
+            ("COMPLETE+RESET_COMPLETE_IMAGE_MATCH_MARKER_DRIFT", "HOLD", "+RESET_COMPLETE_IMAGE_MATCH_MARKER_DRIFT"),
+        ):
+            with self.subTest(journal=journal):
+                self.reconcile.return_value = {"task": "DEMAND_READY", "journal": journal, "d5": "ENABLED_ATTESTED"}
+                receipt = self.invoke_probe()
+                self.assertEqual((receipt["status"], receipt["code"]), (status, f"DEMAND_READY_JOURNAL_COMPLETE_D5_ENABLED{suffix}"))
         self.task.assert_not_called()
         self.record.assert_not_called()
         self.inventory.assert_not_called()
@@ -8098,7 +8120,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                     self.assertFalse(receipt["wake_sent"])
                     self.assertFalse(receipt["arbitrary_shell_enabled"])
                     self.assertFalse(receipt["remote_shell_enabled"])
-                    self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+                    self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, inspect_reset=True)
                     # Read-only guarantee: markers stay intact and WRITE still HOLDs.
                     self.assertEqual(self.pending, autostart_set)
         self.pending.clear()
@@ -8132,7 +8154,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", expected))
                 self.assertIn(receipt["code"], hostops._CLEAN_RUNTIME_PROBE_CODES)
                 self.assertNotIn("HKCU", json.dumps(receipt))
-                self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+                self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, inspect_reset=True)
 
         # Pending marker with target/profile unavailable skips task read and preserves marker visibility.
         self.pending.add("AutostartPending")
@@ -8203,10 +8225,11 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                                "credential", "secret-token", "--user-data-dir", self.sid, str(self.local)):
                     self.assertNotIn(secret, raw)
         # Non-allowlisted return value from _observe_clean_runtime fails closed to HOLD/UNKNOWN.
-        with patch.object(hostops, "_observe_clean_runtime", return_value=private_detail):
-            receipt = self.invoke_probe()
-            self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "UNKNOWN"))
-            self.assertNotIn("PRIVATE", json.dumps(receipt))
+        for code in (private_detail, f"DEMAND_READY_JOURNAL_FRESH_D5_ENABLED+{private_detail}", "UNKNOWN+RESET_COMPLETE"):
+            with self.subTest(code=code), patch.object(hostops, "_observe_clean_runtime", return_value=code):
+                receipt = self.invoke_probe()
+                self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "UNKNOWN"))
+                self.assertNotIn("PRIVATE", json.dumps(receipt))
         self.task.assert_not_called()
         self.record.assert_not_called()
         self.inventory.assert_not_called()
@@ -8315,7 +8338,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
         self.reconcile.return_value = {"task": "ABSENT", "journal": "FRESH", "d5": "ENABLED_ATTESTED"}
         receipt = self.invoke_probe()
         self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "TASK_ABSENT_JOURNAL_FRESH_D5_ENABLED"))
-        self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates)
+        self.reconcile.assert_called_once_with(self.owner, self.target, self.candidates, inspect_reset=True)
         self.task.assert_not_called()
 
         responses = iter(("AUTOSTART_NOT_ENROLLED", "ENROLLED", "ALREADY_ENROLLED"))

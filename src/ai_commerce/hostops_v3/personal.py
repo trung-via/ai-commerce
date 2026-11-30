@@ -777,6 +777,12 @@ _CLEAN_RUNTIME_PENDING_RECONCILED_CODES = frozenset(
     for prefix in _CLEAN_RUNTIME_PENDING_PREFIXES
     for reconciled in _CLEAN_RUNTIME_RECONCILED_CODES
 )
+_CLEAN_RESET_READ_CODES = frozenset({
+    "RESET_ABSENT", "RESET_UNVERIFIED",
+    *(f"RESET_{state}{comparison}"
+      for state in ("INCOMPLETE", "COMPLETE")
+      for comparison in ("", "_IMAGE_MATCH", "_IMAGE_DRIFT", "_IMAGE_MATCH_MARKER_DRIFT")),
+})
 # Present-state read-only native attestation only (never historical mutation proof):
 # D5_ENABLED and D5_DISABLED reflect independently attested present D5 task
 # definitions; D5_ABSENT and all D5_UNVERIFIED subcauses always HOLD with explicit visibility.
@@ -966,7 +972,7 @@ def _observe_clean_runtime(sha: str, *, forensic: bool = False) -> str:
     if read_owner() != owner:
         return "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
     # Independently observe both markers without mutating registry state, then
-    # inspect the fixed WakeHub 9444 task, migration journal and D5 read-only.
+    # inspect the fixed WakeHub 9444 task, journals and D5 read-only.
     before = sample_markers()
     marker_state = classify_markers(*before)
     try:
@@ -985,17 +991,16 @@ def _observe_clean_runtime(sha: str, *, forensic: bool = False) -> str:
         if forensic:
             reconciled = acquisition._clean_reconcile_read(owner, target, candidates, forensic=True)
         else:
-            reconciled = acquisition._clean_reconcile_read(owner, target, candidates)
+            reconciled = acquisition._clean_reconcile_read(owner, target, candidates, inspect_reset=True)
     except (acquisition.AcquisitionBlocked, acquisition._EnrollmentHold, acquisition._Clean9444Hold, OSError):
         read_error = True
     process_stable = process_before is not None and read_process() == process_before
     if read_owner() != owner or (not read_error and reconciled == {"error": "WINDOWS_OWNER_CONTEXT_UNVERIFIED"}):
         return "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
     after = sample_markers()
-    if forensic and after != before:
-        return _clean_1270_unavailable("PENDING_STATE_CHANGED")
-    after_state = classify_markers(*after)
-    if after_state != marker_state:
+    if after != before:
+        if forensic:
+            return _clean_1270_unavailable("PENDING_STATE_CHANGED")
         return "PENDING_STATE_CHANGED"
     pending = marker_state or "PENDING_CLEAR"
     if read_error:
@@ -1012,9 +1017,11 @@ def _observe_clean_runtime(sha: str, *, forensic: bool = False) -> str:
             return "UNKNOWN"
         return f"{marker_state}_TASK_UNAVAILABLE_JOURNAL_UNVERIFIED_D5_UNVERIFIED"
     task_code = _CLEAN_RECONCILE_TASK_MAP.get(reconciled["task"])
-    journal_code = _CLEAN_RECONCILE_JOURNAL_MAP.get(reconciled["journal"])
+    journal, separator, reset = reconciled["journal"].partition("+")
+    journal_code = _CLEAN_RECONCILE_JOURNAL_MAP.get(journal)
     d5_code = _CLEAN_RECONCILE_D5_MAP.get(reconciled["d5"])
-    if task_code is None or journal_code is None or d5_code is None:
+    if (task_code is None or journal_code is None or d5_code is None
+            or (separator and (forensic or reset not in _CLEAN_RESET_READ_CODES))):
         if forensic:
             return _clean_1270_unavailable(pending)
         if marker_state is None:
@@ -1030,7 +1037,13 @@ def _observe_clean_runtime(sha: str, *, forensic: bool = False) -> str:
             pending = "PROCESS_IDENTITY_UNVERIFIED"
         return _clean_1270_public_code(task_code, journal_code, d5_code, backup, pending)
     reconciled_code = f"{task_code}_{journal_code}_{d5_code}"
-    return reconciled_code if marker_state is None else f"{marker_state}_{reconciled_code}"
+    if marker_state is not None:
+        reconciled_code = f"{marker_state}_{reconciled_code}"
+    # An absent reset journal is relevant when Autostart is pending. Every
+    # reset suffix is present-state evidence and keeps the receipt on HOLD.
+    if separator and (reset != "RESET_ABSENT" or before[0] is True):
+        return f"{reconciled_code}+{reset}"
+    return reconciled_code
 
 
 def _probe_protected_clean_runtime(event=None, *, forensic=False):
@@ -1070,9 +1083,17 @@ def _probe_protected_clean_runtime(event=None, *, forensic=False):
                 result.update(status=status, code=observed)
             return result
         observed = _observe_clean_runtime(sha)
-        code = observed if type(observed) is str and observed in _CLEAN_RUNTIME_PROBE_CODES else "UNKNOWN"
-        result["code"] = code
-        if code in _CLEAN_RUNTIME_PROBE_OBSERVED_CODES:
+        if type(observed) is not str:
+            return result
+        base, separator, reset = observed.partition("+")
+        if separator:
+            if (reset in _CLEAN_RESET_READ_CODES and
+                    (base in _CLEAN_RUNTIME_RECONCILED_CODES or base in _CLEAN_RUNTIME_PENDING_RECONCILED_CODES)):
+                result["code"] = observed
+            return result
+        if base in _CLEAN_RUNTIME_PROBE_CODES:
+            result["code"] = base
+        if base in _CLEAN_RUNTIME_PROBE_OBSERVED_CODES:
             result["status"] = "OBSERVED"
     except Exception as exc:
         # A failed probe can never project native output or exception text.
