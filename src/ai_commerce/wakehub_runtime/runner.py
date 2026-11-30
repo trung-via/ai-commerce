@@ -102,7 +102,7 @@ _PROJECT_ACTIVATION_HOLDS = frozenset({
     "PROJECT_DEMAND_POLICY_UNPROVEN", "PROJECT_DEMAND_TASK_UNPROVEN", "PROJECT_DEMAND_TASK_REBIND_REQUIRED",
     "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED",
     "PROJECT_OWNER_SELECTION_REQUIRED",
-})
+}) | chrome_acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS
 _AGY = "agy"
 _PLAYWRIGHT = "playwright"
 _AGY_NOT_INVOKED = frozenset({
@@ -121,7 +121,7 @@ _CHROME_READY = {"CHROME_OWNED", "CHROME_OWNED_LAUNCH_UNRESOLVED"}
 _DEMAND_NOT_ATTEMPTED = frozenset({
     "START_NOT_ATTEMPTED", "AUTOSTART_CONFLICT", "AUTOSTART_RUNTIME_UNAVAILABLE",
     "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
-})
+}) | chrome_acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS
 _NEXT = {
     "PENDING": {"RESERVED", "BLOCKED_EXTERNAL", "FAILED"},
     "RESERVED": _DELIVERY_STATES | {"UNKNOWN_EFFECT", "BLOCKED_EXTERNAL"},
@@ -1422,9 +1422,7 @@ class NativeChrome9444:
         if self.adopted_config is None:
             current = chrome_acquisition._read_9444_config(env.config_path, local, self.repository_root, sid)
             _require(current == env, "CHROME_ENROLLMENT_DRIFT")
-        configured_demand = (self.project_demand
-                             and env.user_data_dir != local / "AI-Commerce" / chrome_acquisition._CLEAN_9444_PROFILE)
-        inventory = (chrome_acquisition._query_windows(9444, demand_claims=True) if configured_demand
+        inventory = (chrome_acquisition._query_windows(9444, demand_claims=True) if self.project_demand
                      else chrome_acquisition._query_windows(9444))
         if self.adopted_config is not None:
             state, identity = chrome_acquisition._observe_9444_inventory(
@@ -2131,12 +2129,13 @@ def _validate_route_receipt(proof: object, identity: SourceIdentity | None,
 
 def _demand_target(owner: tuple, env: chrome_acquisition.ChromeEnvironment, *, project_root: Path | None = None) -> tuple:
     acq = chrome_acquisition
-    if project_root is None or env.user_data_dir == owner[0] / "AI-Commerce" / acq._CLEAN_9444_PROFILE:
+    if project_root is None:
         target, candidates = acq._clean_target(owner)
         _require(target.command() == env.command() and target.endpoint == env.endpoint,
                  "CHROME_ACQUISITION_TARGET_MISMATCH")
         return target, candidates
-    _require(env.allow_launch, "CHROME_ACQUISITION_TARGET_MISMATCH")
+    _require(env.allow_launch and (env.endpoint, env.port) == ("http://127.0.0.1:9444", 9444),
+             "PROJECT_DEMAND_POLICY_UNPROVEN")
     config_sha = _project_chrome_config_digest(owner, env, project_root)
     return acq._ConfiguredDemandTarget(env.executable, env.user_data_dir, env.profile_directory,
                                        env.endpoint, env.port, env.config_path, config_sha), (env.executable,)
@@ -2144,9 +2143,12 @@ def _demand_target(owner: tuple, env: chrome_acquisition.ChromeEnvironment, *, p
 
 def _project_chrome_config_digest(owner: tuple, env: chrome_acquisition.ChromeEnvironment, root: Path) -> str:
     local, _, sid = owner
-    current, _, checksum = chrome_acquisition._read_project_9444_config(
-        env.config_path, local, root, sid, with_digest=True)
-    _require(current == env, "CHROME_ACQUISITION_TARGET_MISMATCH")
+    try:
+        current, _, checksum = chrome_acquisition._read_project_9444_config(
+            env.config_path, local, root, sid, with_digest=True)
+    except (OSError, ValueError):
+        raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
+    _require(current == env, "PROJECT_CONFIG_CONFLICT")
     return checksum
 
 
@@ -2161,7 +2163,12 @@ def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_h
         _require(task != "DEMAND_NOT_READY", "CHROME_DEMAND_TASK_BUSY")
         _require(task == "DEMAND_READY" and receipt.get("journal") in ("FRESH", "COMPLETE")
                  and receipt.get("d5") in acq._CLEAN_ATTESTED_D5, "CHROME_DEMAND_TASK_UNPROVEN")
-    shell = acq._demand_powershell(owner, target, candidates)
+    try:
+        shell = acq._demand_powershell(owner, target, candidates)
+    except acq.AcquisitionBlocked:
+        if project:
+            raise RuntimeHold("AUTOSTART_RUNTIME_UNAVAILABLE") from None
+        raise
     gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(owner, target, candidates))
     pin = acq._clean_demand_action_pin(gui, arguments)
     # Probe the existing launch lane. Release it before RunEx so the demand
@@ -2173,6 +2180,7 @@ def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_h
         code = acq._clean_task(owner, target, candidates, install=False, action_pin=pin)
         if project:
             _require(code != "UNKNOWN_EFFECT", _LAUNCH_UNKNOWN)
+            _require(code not in acq._PROJECT_DEMAND_PREFLIGHT_HOLDS, code)
         _require(code == "ALREADY_ENROLLED", "CHROME_DEMAND_TASK_UNPROVEN")
     return pin
 
@@ -2183,17 +2191,23 @@ def _project_demand_preflight(owner: tuple, env: chrome_acquisition.ChromeEnviro
     try:
         _ready_demand_task(owner, target, candidates)
     except (OSError, ValueError) as exc:
-        if not isinstance(target, acq._ConfiguredDemandTarget):
-            raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from exc
+        reason = str(exc)
+        if reason == _LAUNCH_UNKNOWN or reason in acq._PROJECT_DEMAND_PREFLIGHT_HOLDS - {
+            "PROJECT_DEMAND_ACTION_UNPROVEN",
+        }:
+            raise RuntimeHold(reason) from None
         with acq._clean_supervisor_slot():
             marker = acq._clean_autostart_marker()
             _require(not acq._clean_launch_pending() and marker in ("ABSENT", "PRESENT"), _LAUNCH_UNKNOWN)
             _require(marker != "PRESENT", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED")
-            _require(str(exc) != _LAUNCH_UNKNOWN, _LAUNCH_UNKNOWN)
             probe = acq._clean_project_rebind(owner, target, candidates)
             _require(probe != "UNKNOWN_EFFECT", _LAUNCH_UNKNOWN)
             if re.fullmatch(r"[A-F0-9]{64}", probe):
                 raise RuntimeHold("PROJECT_DEMAND_TASK_REBIND_REQUIRED") from None
+            if probe in acq._PROJECT_DEMAND_PREFLIGHT_HOLDS:
+                raise RuntimeHold(probe) from None
+            if probe == _PROJECT_DEMAND_ALREADY_READY:
+                return
         raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from exc
 
 
@@ -2203,7 +2217,6 @@ def _rebind_project_demand_task(sender: NativeChrome9444, owner: tuple, desktop:
     acq = chrome_acquisition
     root, env = sender.repository_root, sender.environment
     target, candidates = _demand_target(owner, env, project_root=root)
-    _require(isinstance(target, acq._ConfiguredDemandTarget), "PROJECT_DEMAND_TASK_UNPROVEN")
 
     def check_pending():
         _require(not acq._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None,
@@ -2217,13 +2230,18 @@ def _rebind_project_demand_task(sender: NativeChrome9444, owner: tuple, desktop:
         try:
             _ready_demand_task(owner, target, candidates, launch_slot_held=True)
         except (OSError, ValueError) as exc:
-            if str(exc) == _LAUNCH_UNKNOWN:
+            reason = str(exc)
+            if reason == _LAUNCH_UNKNOWN:
                 return _PROJECT_DEMAND_REBIND_UNKNOWN
+            if reason in acq._PROJECT_DEMAND_PREFLIGHT_HOLDS - {"PROJECT_DEMAND_ACTION_UNPROVEN"}:
+                raise RuntimeHold(reason) from None
         else:
             return _PROJECT_DEMAND_ALREADY_READY
         snapshot = acq._clean_project_rebind(owner, target, candidates)
         if snapshot == "UNKNOWN_EFFECT":
             return _PROJECT_DEMAND_REBIND_UNKNOWN
+        if snapshot == _PROJECT_DEMAND_ALREADY_READY:
+            return snapshot
         _require(re.fullmatch(r"[A-F0-9]{64}", snapshot) is not None, snapshot)
         check_pending()
         current = sender.lifecycle_snapshot(hostops=True)
@@ -5921,19 +5939,18 @@ class _SupervisorChrome:
         snapshots = _snapshots((runtime.path, runtime.raw), (path, self.config))
         target, candidates = self._demand_target(owner, env)
         task = _ready_demand_task(owner, target, candidates)
-        shell = chrome_acquisition._prefer_installed_powershell() if isinstance(
-            target, chrome_acquisition._ConfiguredDemandTarget) else nullcontext()
-        with shell:
+        project = isinstance(target, chrome_acquisition._ConfiguredDemandTarget)
+        if not project:
             chrome_acquisition._verify_google_chrome(target)
         reserved = dict(saved, launch="UNKNOWN", request={
             "desktop": desktop, "task": task, "after": time_ns() // 100 + 116444736000000000,
         })
         txn.write_chrome(reserved)
         try:
-            _require(self._demand_target(owner, env) == (target, candidates),
-                     "CHROME_ACQUISITION_TARGET_MISMATCH")
-            _require(_ready_demand_task(owner, target, candidates) == task,
-                     "CHROME_DEMAND_TASK_CHANGED")
+            if not project:
+                _require(self._demand_target(owner, env) == (target, candidates),
+                         "CHROME_ACQUISITION_TARGET_MISMATCH")
+                _require(_ready_demand_task(owner, target, candidates) == task, "CHROME_DEMAND_TASK_CHANGED")
             _require(self._lifecycle_snapshot() == snapshot, "CHROME_OBSERVATION_CHANGED")
             # These private files are checked against the current Windows token
             # under the same owner custody as the native Chrome enrollment.
@@ -6768,11 +6785,6 @@ def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: s
         except (OSError, ValueError):
             raise RuntimeHold("PROJECT_SETUP_OWNER_SESSION_UNPROVEN") from None
 
-    authorize()
-    check_session()
-    with acq._prefer_installed_powershell():
-        acq._verify_google_chrome(target)
-    _require(_ready_demand_task(owner, target, candidates) == task, "PROJECT_DEMAND_TASK_UNPROVEN")
     with acq._clean_supervisor_slot():
         _require(not acq._clean_launch_pending() and not acq._clean_pending(acq._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
         _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
@@ -6789,13 +6801,12 @@ def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: s
     try:
         authorize()
         check_session()
-        _require(_ready_demand_task(owner, target, candidates) == task
-                 and sender.lifecycle_snapshot(hostops=True) == before, _LAUNCH_UNKNOWN)
+        _require(sender.lifecycle_snapshot(hostops=True) == before, _LAUNCH_UNKNOWN)
         code = acq._clean_task(owner, target, candidates, install=False, start=True, action_pin=task)
         if code in _DEMAND_NOT_ATTEMPTED and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw:
             _store_supervisor_deployment_value(_PROJECT_SETUP_START, None)
             _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
-            return "PROJECT_DEMAND_TASK_UNPROVEN"
+            return code if code in acq._PROJECT_DEMAND_PREFLIGHT_HOLDS else "PROJECT_DEMAND_TASK_UNPROVEN"
         if code != "START_REQUESTED" or _supervisor_deployment_value(_PROJECT_SETUP_START) != raw:
             return _LAUNCH_UNKNOWN
         saved["phase"] = "REQUESTED"
@@ -6969,7 +6980,8 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             return health.code
         if health.code != "CHROME_OWNED":
             verify_journal()
-        _require(health.code == "CHROME_OWNED", "PROJECT_DEMAND_TASK_UNPROVEN")
+        _require(health.code == "CHROME_OWNED", health.code if health.code in
+                 chrome_acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS else "PROJECT_DEMAND_TASK_UNPROVEN")
         before = sender.lifecycle_snapshot(hostops=True)
         _require(before[0] == "OWNED" and before[1][:3] == owner and before[1][5] == desktop and not before[2],
                  "PROJECT_CHROME_UNVERIFIED")

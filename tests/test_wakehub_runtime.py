@@ -2473,8 +2473,8 @@ def native_ingress(ingress, monkeypatch):
     """
     i = ingress
     acq = r.chrome_acquisition
-    env = acq.load_environment(r.Path(i["config"]["chrome_config"]), i["root"],
-                               local_app_data=r.Path(os.environ["LOCALAPPDATA"]))
+    local = r.Path(os.environ["LOCALAPPDATA"])
+    env = acq.load_environment(r.Path(i["config"]["chrome_config"]), i["root"], local_app_data=local)
     sid = r._private_identity(i["config_path"]) if os.name == "nt" else "S-1-5-21-111-222-333-1001"
     process = {"ProcessId": 13, "ExecutablePath": str(env.executable),
                "CommandLine": json.dumps(env.command()), "SessionId": 7,
@@ -2503,6 +2503,12 @@ def native_ingress(ingress, monkeypatch):
         assert current == env
         native_calls.append("protocol")
 
+    def select_environment(config_path):
+        nonlocal env
+        env = acq.load_environment(config_path, i["root"], local_app_data=local)
+        process.update(ExecutablePath=str(env.executable), CommandLine=json.dumps(env.command()))
+        return env
+
     def forbidden(*args, **kwargs):
         pytest.fail("R2 crossed a native effect or Send boundary")
 
@@ -2514,7 +2520,8 @@ def native_ingress(ingress, monkeypatch):
     monkeypatch.setattr(r.NativeChrome9444, "send", forbidden)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "send_wake", forbidden)
     monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: browser)
-    return {**i, "environment": env, "inventory": inventory, "process": process,
+    return {**i, "environment": env, "select_environment": select_environment,
+            "inventory": inventory, "process": process,
             "page": page, "browser": browser, "native_calls": native_calls}
 
 
@@ -9386,13 +9393,12 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
             for path in (chrome_path, user_data, user_data / env.profile_directory):
                 _set_windows_fixture_custody(path, principal)
         env.config_path.unlink()
-        env = acq.load_environment(chrome_path, root, local_app_data=local)
-        supervisor.i["process"]["CommandLine"] = json.dumps(env.command())
         for name in ("_require_operator_control", "_check_enrollment_custody"):
             monkeypatch.setattr(acq, name, supervisor.i["chrome_custody"][name])
-        monkeypatch.setattr(acq, "_probe_cdp", lambda actual: pytest.fail("wrong Chrome") if actual != env else None)
     else:
         config.parent.mkdir(mode=0o700, parents=True)
+        chrome = dict(chrome, allow_launch=True)
+        supervisor.i["save"](chrome_path, chrome)
 
         def read_fixture_chrome(path, *_owner, with_digest=False):
             raw = path.read_bytes()
@@ -9402,6 +9408,7 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
         monkeypatch.setattr(acq, "_supervisor_9444_config", lambda *args: (env, chrome))
         monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, chrome))
         monkeypatch.setattr(acq, "_read_pinned_legacy_json", read_fixture_chrome)
+    env = supervisor.i["environment"] = supervisor.i["select_environment"](chrome_path)
     monkeypatch.setattr(acq, "_verify_google_chrome", lambda actual: None)
     monkeypatch.setattr(r, "_user_runtime_config", lambda local: None)
     monkeypatch.setenv("LOCALAPPDATA", str(local))
@@ -9718,6 +9725,12 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     slot_held = False
     monkeypatch.setattr(acq, "_powershell", lambda **kwargs: native_shell())
 
+    def legacy_lookup(*args):
+        pytest.fail("configured Rebind consulted the legacy installation")
+
+    monkeypatch.setattr(acq, "_clean_target", legacy_lookup)
+    monkeypatch.setattr(acq, "_clean_task_powershell", legacy_lookup)
+
     @contextmanager
     def launch_slot():
         nonlocal slot_held
@@ -9732,13 +9745,26 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     def transport(args, *, input=None, env, **kwargs):
         if input != acq._CLEAN_9444_PROJECT_REBIND.encode("utf-8"):
             return native_transport(args, input=input, env=env, **kwargs)
-        assert not f.config.parent.exists()
+        assert not f.config.parent.exists() and not f.journal.exists() and s.requests == []
+        assert slot_held and Path(args[0]) == native_shell()
         assert env["AI_COMMERCE_PROJECT_DEMAND_CONFIG"] == str(f.chrome)
         assert env["AI_COMMERCE_TASK_CONFIGURED_SHA"] == r.bytes_digest(f.chrome.read_bytes())
         target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
         _, current_args = acq._clean_demand_action(Path(args[0]), acq._clean_launcher(f.owner, target, candidates))
         assert env["AI_COMMERCE_TASK_ARGUMENTS"] == current_args
-        assert "{shell-slot}" in env["AI_COMMERCE_PROJECT_DEMAND_PRIOR"]
+        old_shell = Path(r"C:\Program Files\PowerShell\7.0.1\pwsh.exe")
+        old_chrome = Path(r"C:\Removed\Google\Chrome\Application\chrome.exe")
+        old_target = acq._ChromeTarget(old_chrome, f.owner[0] / "AI-Commerce" / acq._CLEAN_9444_PROFILE,
+                                      "Default", target.endpoint, target.port)
+        old_sid = "S-1-5-21-11-22-33-1001"
+        for prior, key in ((False, "PRIOR"), (True, "PRIOR_OWNER")):
+            old_owner = (f.owner[0], f.owner[1], old_sid) if prior else f.owner
+            old_launcher = acq._clean_launcher(old_owner, old_target, (old_chrome,), prior=prior)
+            _, old_args = acq._clean_demand_action(old_shell, old_launcher)
+            template = env[f"AI_COMMERCE_PROJECT_DEMAND_{key}"]
+            assert template.replace(r"C:\\__SHELL_SLOT__", repr(str(old_shell))[1:-1]).replace(
+                r"C:\\__CHROME_SLOT__", repr(str(old_chrome))[1:-1],
+            ).replace("__HISTORICAL_SID__", old_sid) == old_args
         snapshot = env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"]
         if snapshot:
             assert snapshot == "B" * 64 and not rebind_writes
@@ -9848,11 +9874,19 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
     assert f.activate(allow_start=True) == expected
     assert len(s.requests) == 1
     if uncertain:
+        reservation = f.deployment[r._PROJECT_SETUP_START]
+        assert json.loads(reservation)["phase"] == "RESERVED"
         assert f.activate(allow_start=True) == r._LAUNCH_UNKNOWN
+        assert f.deployment[r._PROJECT_SETUP_START] == reservation
         assert not f.config.exists() and not f.journal.exists()
     else:
+        assert json.loads(f.deployment[r._PROJECT_SETUP_START])["phase"] == "REQUESTED"
+        assert s.i["native_calls"].count("protocol") > 0
         assert f.activate(allow_start=True) == r._PROJECT_ALREADY_ACTIVATED
         assert f.config.exists() and not f.journal.exists()
+        chrome = r._compose_supervisor_chrome(r._read_runtime_config(f.config, f.root), lambda: False)
+        r._reconcile_project_setup_start(chrome, f.owner, f.desktop, f.registration.source_sha, lambda: None)
+        assert r._PROJECT_SETUP_START not in f.deployment
     assert len(s.requests) == 1
 
 
@@ -9925,6 +9959,7 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
 
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
+@pytest.mark.parametrize("clean_profile", [False, True])
 @pytest.mark.parametrize(("marker", "launch_pending", "read", "probe", "code"), [
     ("PRESENT", False, "UNKNOWN_EFFECT", None, "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
     ("PRESENT", True, "UNKNOWN_EFFECT", None, r._LAUNCH_UNKNOWN),
@@ -9932,21 +9967,34 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     ("ABSENT", False, "AUTOSTART_CONFLICT", "B" * 64, "PROJECT_DEMAND_TASK_REBIND_REQUIRED"),
     ("ABSENT", False, "ALREADY_ENROLLED", None, None),
     ("ABSENT", False, "AUTOSTART_CONFLICT", "PROJECT_DEMAND_TASK_UNPROVEN", "PROJECT_DEMAND_TASK_UNPROVEN"),
+    ("ABSENT", False, "PROJECT_DEMAND_ACTION_UNPROVEN", "PROJECT_DEMAND_ACTION_UNPROVEN",
+     "PROJECT_DEMAND_ACTION_UNPROVEN"),
+    ("ABSENT", False, "PROJECT_DEMAND_TASK_CONFLICT", None, "PROJECT_DEMAND_TASK_CONFLICT"),
     ("ABSENT", False, "UNKNOWN_EFFECT", None, r._LAUNCH_UNKNOWN),
     ("ABSENT", True, "ALREADY_ENROLLED", None, r._LAUNCH_UNKNOWN),
 ])
 def test_project_demand_pins_active_config_and_fences_old_task(
-        synthetic_project_activation, monkeypatch, marker, launch_pending, read, probe, code):
+        synthetic_project_activation, monkeypatch, clean_profile, marker, launch_pending, read, probe, code):
     f = synthetic_project_activation
     acq = r.chrome_acquisition
     unrelated = f.owner[0] / "AI-Commerce" / "Chrome-Acquisition" / "config.json"
     unrelated.parent.mkdir(exist_ok=True)
     unrelated.write_text("unrelated historical file", encoding="utf-8")
-    selected, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
-    assert selected.command() == f.env.command()
+    env = f.env
+    if clean_profile:
+        profile = f.owner[0] / "AI-Commerce" / acq._CLEAN_9444_PROFILE
+        (profile / env.profile_directory).mkdir(parents=True, exist_ok=True)
+        raw = json.loads(f.chrome.read_bytes())
+        raw["user_data_dir"] = str(profile)
+        f.chrome.write_text(json.dumps(raw), encoding="utf-8")
+        env = f.supervisor.i["environment"] = f.supervisor.i["select_environment"](f.chrome)
+    monkeypatch.setattr(acq, "_clean_target", lambda *_: pytest.fail("project rebuilt the legacy target"))
+    monkeypatch.setattr(acq, "_clean_reconcile_read", lambda *_: pytest.fail("project read the legacy D5 attestation"))
+    selected, candidates = r._demand_target(f.owner, env, project_root=f.root)
+    assert isinstance(selected, acq._ConfiguredDemandTarget) and selected.command() == env.command()
     assert selected.config_sha256 == r.bytes_digest(f.chrome.read_bytes())
     launcher = acq._clean_launcher(f.owner, selected, candidates)
-    assert str(f.env.user_data_dir) in launcher and selected.config_sha256 in launcher
+    assert str(env.user_data_dir) in launcher and selected.config_sha256 in launcher
     assert "explorer.exe" not in launcher
 
     monkeypatch.setattr(acq, "_clean_launch_pending", lambda: launch_pending)
@@ -9962,10 +10010,18 @@ def test_project_demand_pins_active_config_and_fences_old_task(
 
     monkeypatch.setattr(acq, "_clean_project_rebind", rebind)
     if code is None:
-        r._project_demand_preflight(f.owner, f.env, f.root)
+        r._project_demand_preflight(f.owner, env, f.root)
+        raw = json.loads(f.chrome.read_bytes())
+        f.supervisor.i["save"](f.chrome, dict(raw, allow_launch=False))
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
+            r._demand_target(f.owner, env, project_root=f.root)
+        no_launch = f.supervisor.i["environment"] = f.supervisor.i["select_environment"](f.chrome)
+        assert no_launch == replace(env, allow_launch=False)
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_DEMAND_POLICY_UNPROVEN$"):
+            r._project_demand_preflight(f.owner, no_launch, f.root)
     else:
         with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
-            r._project_demand_preflight(f.owner, f.env, f.root)
+            r._project_demand_preflight(f.owner, env, f.root)
     assert f.supervisor.requests == [] and f.deployment == {}
 
 
@@ -10156,7 +10212,10 @@ def test_project_demand_starts_only_for_eligible_persisted_work(project_wake, re
     s = request.getfixturevalue("supervisor")
     add_ordinary_chrome_churn(s, monkeypatch)
     acq = r.chrome_acquisition
-    env = s.i["environment"]
+    path = s.i["environment"].config_path
+    s.i["chrome"]["allow_launch"] = True
+    s.i["save"](path, s.i["chrome"])
+    env = s.i["environment"] = s.i["select_environment"](path)
     monkeypatch.setattr(acq, "_read_supervised_9444_config", lambda *args: (env, s.i["chrome"]))
     monkeypatch.setattr(r, "_owned_chrome_process", f.owned_chrome_process)
     monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: f.inventory)
