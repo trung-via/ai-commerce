@@ -3861,14 +3861,13 @@ def test_protected_and_local_cdp_logon_ignore_input_desktop(monkeypatch, desktop
     class SessionInfoEx(ctypes.Structure):
         _fields_ = [("level", w.DWORD), ("data", SessionData)]
 
-    session, sid = 7, "S-1-5-21-101-202-303-1001"
-    rows = (SessionRow * 1)(SessionRow(session, "Console", 0))
+    session, sid = 7, "S-1-12-1-101-202-303-1001"
+    rows = (SessionRow * 2)(SessionRow(session, "Console", 0), SessionRow(8, "RDP-Tcp", 4))
     info = SessionInfoEx(level=1)
     info.data.session_id = session
     info.data.flags = 0 if desktop_state == "wts_locked" else 1
-    info.data.username, info.data.domain = "FixtureOwner", "FixtureHost"
+    info.data.username, info.data.domain = "OtherAccountAlias", "AzureAD"
     info.data.times[0], info.data.times[4] = 1234, 2000
-    active = w.DWORD(0)
 
     def enumerate_sessions(server, reserved, version, out, count):
         assert (server, reserved, version) == (None, 0, 1)
@@ -3878,20 +3877,14 @@ def test_protected_and_local_cdp_logon_ignore_input_desktop(monkeypatch, desktop
 
     def query_session(server, session_id, info_class, out, size):
         assert (server, session_id) == (None, session)
-        value = {25: info, 8: active}[info_class]
-        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(value)
-        ctypes.cast(size, ctypes.POINTER(w.DWORD))[0] = ctypes.sizeof(value)
-        return True
-
-    def user_name(format_id, output, size):
-        assert format_id == 2
-        output.value = r"FixtureHost\FixtureOwner"
+        assert info_class == 25
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(info)
+        ctypes.cast(size, ctypes.POINTER(w.DWORD))[0] = ctypes.sizeof(info)
         return True
 
     wts = SimpleNamespace(WTSEnumerateSessionsW=enumerate_sessions, WTSQuerySessionInformationW=query_session,
                           WTSFreeMemory=Mock())
-    libraries = {"wtsapi32": wts, "secur32": SimpleNamespace(GetUserNameExW=user_name)}
-    load = Mock(side_effect=lambda name, *, use_last_error: libraries[name])
+    load = Mock(side_effect=lambda name, *, use_last_error: {"wtsapi32": wts}[name])
     actions = SimpleNamespace(name="nt", environ={"GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "123"})
     monkeypatch.setattr(r, "os", actions)
     monkeypatch.setattr(ctypes, "WinDLL", load, raising=False)
@@ -3906,7 +3899,12 @@ def test_protected_and_local_cdp_logon_ignore_input_desktop(monkeypatch, desktop
     with monkeypatch.context() as local:
         local.setattr(r, "os", SimpleNamespace(name="nt", environ={}))
         assert r._supervised_desktop(session, sid) == digest([session, 1234])
-    assert all(call.args[0] in libraries for call in load.call_args_list)
+        rows[1].state = 0
+        with pytest.raises(r.RuntimeHold, match="^CHROME_INTERACTIVE_SESSION_CONFLICT$"):
+            r._supervised_desktop(session, sid)
+    with pytest.raises(r.RuntimeHold, match="^CHROME_INTERACTIVE_SESSION_CONFLICT$"):
+        r._supervisor_owner_session()
+    assert all(call.args[0] == "wtsapi32" for call in load.call_args_list)
 
 
 @pytest.mark.parametrize("key", ["TF_BUILD", "BUILD_BUILDID", "AI_COMMERCE_GIT_GUARD_TEST"])
@@ -3965,7 +3963,7 @@ def supervisor(r3a_ingress, monkeypatch):
 
     def task_transport(args, *, env, input=None, **kwargs):
         assert args[0] == str(shell)
-        assert env["AI_COMMERCE_TASK_SID"] == owner()[2]
+        assert env["AI_COMMERCE_TASK_SESSION"] == str(owner()[1])
         assert "AI_COMMERCE_GITHUB_READ_TOKEN" not in env and "AI_COMMERCE_WAKE_HMAC_KEY_HEX" not in env
         if input == acq._CLEAN_9444_TASK_RECONCILE_SCRIPT.encode("utf-8"):
             assert "AI_COMMERCE_TASK_INSTALL" not in env
@@ -6849,6 +6847,32 @@ def test_adopted_9444_cannot_reconcile_demand_request_with_extra_flags(flat04, m
     assert chrome_record(f.s)["launch"] is None and f.s.requests == []
 
 
+def test_adopted_9444_historical_action_pin_stays_unresolved_after_launcher_change(flat04, monkeypatch):
+    f = flat04
+    add_ordinary_chrome_churn(f.s, monkeypatch)
+    f.s.set_policy()
+    acq = r.chrome_acquisition
+    runtime = r._read_runtime_config(f.i["config_path"], f.i["root"])
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    owner, env = f.s.owner(), chrome.sender.environment
+    target, candidates = r._demand_target(owner, env)
+    shell = acq._demand_powershell(owner, target, candidates)
+    gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(owner, target, candidates))
+    prior_pin = digest([str(gui), arguments])  # The prior code emitted this even for an old action.
+    assert r._ready_demand_task(owner, target, candidates) == acq._clean_demand_action_pin(gui, arguments)
+    requested = {"scope": r._chrome_scope(owner[0], owner[2], env), "process": None, "launch": "REQUESTED",
+                 "request": {"desktop": r._supervised_desktop(*owner[1:]), "task": prior_pin,
+                             "after": acq._creation_ticks("2026-11-16T00:00:00Z")}}
+    with runtime.journal.locked(runtime.registration) as (txn, _):
+        txn.write_chrome(requested, migrate=True)
+    assert chrome.run_once(start_after=0).code == "CHROME_OWNED_LAUNCH_UNRESOLVED"
+    f.s.set_owned(False)
+    assert chrome.run_once(start_after=0).code == "CHROME_ACQUISITION_NOT_READY"
+    observed = chrome_record(f.s)
+    assert observed["request"] == requested["request"] and observed["launch"] == "REQUESTED"
+    assert f.s.requests == []
+
+
 def test_protected_supervisor_resolves_enrolled_chat_with_common_ancestor_acls(shared_root_chat):
     f = shared_root_chat
     prepared = f.enroll()
@@ -9665,12 +9689,14 @@ def test_synthetic_activation_accepts_canonical_chat_without_alias(synthetic_pro
 
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
-def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_activation, monkeypatch):
+@pytest.mark.parametrize("prior_launcher", [False, True])
+def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_activation, monkeypatch, prior_launcher):
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     s.set_owned(False)
     add_ordinary_chrome_churn(s, monkeypatch)
-    s.slot.task = "DEMAND_DISABLED"
+    s.slot.task = "DEMAND_READY" if prior_launcher else "DEMAND_DISABLED"
+    s.slot.read_code = "AUTOSTART_CONFLICT" if prior_launcher else "ALREADY_ENROLLED"
     rebind_writes = []
     native_transport = acq.subprocess.run
     native_shell = acq._powershell
@@ -9695,11 +9721,17 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
         assert not f.config.parent.exists()
         assert env["AI_COMMERCE_PROJECT_DEMAND_CONFIG"] == str(f.chrome)
         assert env["AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA"] == r.bytes_digest(f.chrome.read_bytes())
+        target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+        launcher = acq._clean_launcher(f.owner, target, candidates, prior=True)
+        _, prior_args = acq._clean_demand_action(Path(args[0]), launcher)
+        assert json.loads(env["AI_COMMERCE_TASK_TRUSTED_POWERSHELLS"])[0]["rebind_prior_sha256"] == (
+            r.bytes_digest(prior_args.encode("utf-8")))
         snapshot = env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"]
         if snapshot:
             assert snapshot == "B" * 64 and not rebind_writes
             rebind_writes.append(snapshot)
             s.slot.task = "DEMAND_READY"
+            s.slot.read_code = "ALREADY_ENROLLED"
         return SimpleNamespace(returncode=0, stdout=(r._PROJECT_DEMAND_REBOUND if snapshot else "B" * 64).encode())
 
     if os.name != "nt":
@@ -9765,6 +9797,18 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
         r._reconcile_project_setup_start(chrome, f.owner, f.desktop, "0" * 40, lambda: None)
     assert f.deployment[r._PROJECT_SETUP_START] == raw
+    target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+    shell = acq._demand_powershell(f.owner, target, candidates)
+    gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(f.owner, target, candidates))
+    historical = json.loads(raw)
+    historical["pin"] = digest([source_sha, r._chrome_scope(f.owner[0], f.owner[2], f.env),
+                                f.desktop, digest([str(gui), arguments])])
+    historical_raw = r._continuity_json(historical)
+    f.deployment[r._PROJECT_SETUP_START] = historical_raw
+    with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
+        r._reconcile_project_setup_start(chrome, f.owner, f.desktop, source_sha, lambda: None)
+    assert f.deployment[r._PROJECT_SETUP_START] == historical_raw
+    f.deployment[r._PROJECT_SETUP_START] = raw
     r._reconcile_project_setup_start(chrome, f.owner, f.desktop, source_sha, lambda: None)
     assert r._PROJECT_SETUP_START not in f.deployment
     assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
@@ -9922,7 +9966,7 @@ def test_project_demand_pins_active_config_and_fences_old_task(
     assert f.supervisor.requests == [] and f.deployment == {}
 
 
-@pytest.mark.parametrize("fault", [None, "marker", "wrong-config", "changed-config", "write", "readback",
+@pytest.mark.parametrize("fault", [None, "marker", "wrong-config", "changed-config", "completed-prior", "write", "readback",
                                   "pre-write-authority", "post-write-authority"])
 def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
         synthetic_project_activation, monkeypatch, fault):
@@ -9954,14 +9998,14 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
 
     def reconcile(actual_owner, actual, executables, *, project_target):
         assert (actual_owner, actual, executables, project_target) == (owner, target, candidates, target)
-        return dict(task="DEMAND_READY" if state == "ready" else "CONFLICT_DEMAND_ARGS",
+        return dict(task="DEMAND_READY" if state != "reserved" else "CONFLICT_DEMAND_ARGS",
                     journal="FRESH", d5="UNVERIFIED_EXE_PATH", d5_isolation="VERIFIED")
 
     def rebind(actual_owner, actual, executables, *, snapshot=None):
         nonlocal state
         assert (actual_owner, actual, executables) == (owner, target, candidates)
         if snapshot is None:
-            if state == "reserved":
+            if state == "reserved" or fault == "completed-prior":
                 return "UNKNOWN_EFFECT"
             if fault == "marker":
                 return "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"
@@ -9979,7 +10023,8 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
             raise r.RuntimeHold("SOURCE_CUSTODY_UNVERIFIED")
 
     monkeypatch.setattr(acq, "_clean_reconcile_read", reconcile)
-    monkeypatch.setattr(acq, "_clean_task", lambda *args, **kwargs: "ALREADY_ENROLLED")
+    monkeypatch.setattr(acq, "_clean_task", lambda *args, **kwargs: (
+        "ALREADY_ENROLLED" if state == "ready" else "AUTOSTART_CONFLICT"))
     monkeypatch.setattr(acq, "_demand_powershell", lambda *args: Path("fixture-pwsh.exe"))
     monkeypatch.setattr(acq, "_clean_demand_action", lambda *args: (Path("fixture-pythonw.exe"), "demand"))
     monkeypatch.setattr(acq, "_clean_pending", lambda name: False)

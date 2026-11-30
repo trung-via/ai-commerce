@@ -1065,12 +1065,10 @@ def _enrollment_operator(*, attended: bool = True,
 def _native_operator(*, protocol_only: bool = False) -> tuple[Path, int, str]:
     """Bind the real process token and session. Callers supply effect authority."""
     session = _interactive_session(protocol_only=True) if protocol_only else _interactive_session()
+    if type(session) is not int or session <= 0:
+        raise _EnrollmentHold("ENROLLMENT_IDENTITY_UNPROVEN")
     from .local_wake_entry import _windows_process_sid
     sid = _windows_process_sid()
-    if (type(session) is not int or session <= 0 or not isinstance(sid, str)
-            or not re.fullmatch(r"S-1-(?:\d+-){1,14}\d+", sid)
-            or sid in {"S-1-5-18", "S-1-5-19", "S-1-5-20"}):
-        raise _EnrollmentHold("ENROLLMENT_IDENTITY_UNPROVEN")
     return _native_local_app_data(), session, sid
 
 
@@ -3008,17 +3006,16 @@ function Get-OwnerSid($process) {
     (Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -OperationTimeoutSec 2).Sid
 }
 
-function Assert-OwnerSession {
+function Assert-InteractiveSession {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    if ($identity.User.Value -cne $sid -or $session -le 0 -or
+    if ($session -le 0 -or
         ![Environment]::UserInteractive -or
         $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'WINDOWS_INTERACTIVE_REQUIRED'
     }
     $sessions = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -OperationTimeoutSec 2 |
-        Where-Object { (Get-OwnerSid $_) -ceq $sid } |
         Select-Object -ExpandProperty SessionId -Unique)
     if ($sessions.Count -ne 1 -or $sessions[0] -ne $session) { throw 'WINDOWS_INTERACTIVE_REQUIRED' }
     return $session
@@ -3161,7 +3158,7 @@ $slot = $null
 $registry = $null
 $pending = $false
 try {
-    $session = Assert-OwnerSession
+    $session = Assert-InteractiveSession
     $slot = Open-LauncherSlot
     Assert-CleanProfile
     $registry = Open-LaunchState
@@ -3181,7 +3178,7 @@ try {
     $pending = $true
     $registry.SetValue('LaunchPending', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
     $registry.Flush()
-    if ((Read-Chrome) -or (Assert-OwnerSession) -ne $session) { throw 'UNKNOWN_EFFECT' }
+    if ((Read-Chrome) -or (Assert-InteractiveSession) -ne $session) { throw 'UNKNOWN_EFFECT' }
     Assert-CleanProfile
     Assert-UnlockedProfile
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
@@ -3213,6 +3210,24 @@ try {
 """
 
 
+# Exact session check embedded in installed actions before the single-user change.
+_CLEAN_9444_PRIOR_SESSION = r"""function Assert-OwnerSession {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($identity.User.Value -cne $sid -or $session -le 0 -or
+        ![Environment]::UserInteractive -or
+        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'WINDOWS_INTERACTIVE_REQUIRED'
+    }
+    $sessions = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -OperationTimeoutSec 2 |
+        Where-Object { (Get-OwnerSid $_) -ceq $sid } |
+        Select-Object -ExpandProperty SessionId -Unique)
+    if ($sessions.Count -ne 1 -or $sessions[0] -ne $session) { throw 'WINDOWS_INTERACTIVE_REQUIRED' }
+    return $session
+}"""
+
+
 @dataclass(frozen=True, repr=False)
 class _ConfiguredDemandTarget(_ChromeTarget):
     config_path: Path
@@ -3220,7 +3235,7 @@ class _ConfiguredDemandTarget(_ChromeTarget):
 
 
 def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
-                    candidates: tuple[Path, ...]) -> str:
+                    candidates: tuple[Path, ...], *, prior: bool = False) -> str:
     def literal(value: str) -> str:
         # Task Scheduler may expand percent-delimited text in exec arguments.
         if re.search(r"[%\r\n\x00\u2018\u2019\u201a\u201b]", value):
@@ -3228,7 +3243,7 @@ def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
         return "'" + value.replace("'", "''") + "'"
 
     values = {
-        "sid": literal(owner[2]),
+        "sid": literal(owner[2]) if prior else "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
         "profileDir": literal(str(target.user_data_dir)),
         "executables": "@(" + ", ".join(literal(str(path)) for path in candidates) + ")",
         "chromeArguments": literal(subprocess.list2cmdline(target.command()[1:])),
@@ -3239,10 +3254,14 @@ def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
         "holdCodes": "@(" + ", ".join(map(literal, sorted(_CLEAN_9444_CODES))) + ")",
     }
     script = _CLEAN_9444_LAUNCHER
+    if prior:
+        begin = script.index('function Assert-InteractiveSession {')
+        end = script.index('function Assert-UnlockedProfile', begin)
+        script = (script[:begin] + _CLEAN_9444_PRIOR_SESSION + "\n\n" + script[end:]).replace(
+            "Assert-InteractiveSession", "Assert-OwnerSession")
     if isinstance(target, _ConfiguredDemandTarget):
         values.update(ownerLocal=literal(str(owner[0])), profileName=literal(target.profile_directory),
                       configPath=literal(str(target.config_path)), configDigest=literal(target.config_sha256))
-        # Keep the historical action byte-for-byte for read-only attestation.
         # The configured action checks its own pin and leaves an existing launch
         # fence in place even when a listener is already present.
         substitutions = (
@@ -3334,12 +3353,49 @@ def _clean_demand_action(powershell: Path, launcher: str) -> tuple[Path, str]:
     return gui, subprocess.list2cmdline(["-I", "-B", "-S", "-c", script])
 
 
+def _clean_demand_action_pin(gui: Path, arguments: str) -> str:
+    # Include the working directory so older pins, which could describe an
+    # unattested action, cannot reconcile against a newly attested one.
+    action = json.dumps([str(gui), arguments, str(gui.parent)], ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(action.encode("ascii")).hexdigest()
+
+
+_CLEAN_9444_RESET_JOURNAL_FUNCTIONS = r"""
+function Open-ResetJournal([bool]$write = $false) {
+    [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(($env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'), $write)
+}
+
+function Read-ResetJournal {
+    $key = Open-ResetJournal
+    if (!$key) { return @{ State = 'RESET_ABSENT'; Backup = $null } }
+    try {
+        if ($key.SubKeyCount -ne 0) { throw 'RESET_UNVERIFIED' }
+        $names = @($key.GetValueNames())
+        foreach ($field in $names) {
+            if ($field -cnotin @('Backup', 'Complete')) { throw 'RESET_UNVERIFIED' }
+        }
+        if (!$names.Count) { return @{ State = 'RESET_INCOMPLETE'; Backup = $null } }
+        if ('Backup' -cnotin $names -or $key.GetValueKind('Backup') -ne [Microsoft.Win32.RegistryValueKind]::String) {
+            throw 'RESET_UNVERIFIED'
+        }
+        $backup = $key.GetValue('Backup')
+        if ($backup -isnot [string] -or !$backup -or $backup.Length -gt 1048576) { throw 'RESET_UNVERIFIED' }
+        if ('Complete' -cnotin $names) { return @{ State = 'RESET_INCOMPLETE'; Backup = $backup } }
+        $complete = $key.GetValue('Complete')
+        if ($key.GetValueKind('Complete') -ne [Microsoft.Win32.RegistryValueKind]::DWord -or
+            $complete -isnot [int] -or $complete -ne 1) {
+            throw 'RESET_UNVERIFIED'
+        }
+        return @{ State = 'RESET_COMPLETE'; Backup = $backup }
+    } finally { $key.Dispose() }
+}
+"""
+
+
 _CLEAN_9444_TASK_INSPECTION = _POWERSHELL_TASK_READ_PREAMBLE + r"""
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-if ($sid -cne $env:AI_COMMERCE_TASK_SID -or $session -le 0 -or
-    $session -ne [int]$env:AI_COMMERCE_TASK_SESSION) { 'WINDOWS_OWNER_CONTEXT_UNVERIFIED'; exit }
-$sddl = 'O:' + $sid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')'
+if ($session -le 0 -or $session -ne [int]$env:AI_COMMERCE_TASK_SESSION) { 'WINDOWS_OWNER_CONTEXT_UNVERIFIED'; exit }
 $name = 'AI-Commerce-WakeHub-9444-Clean-' + $sid
 $service = New-Object -ComObject 'Schedule.Service'
 $service.Connect()
@@ -3376,35 +3432,15 @@ function Read-Registration($taskName = $name) {
     }
 }
 
-function Test-Owner($value) {
-    if ($value -ceq $sid) { return $true }
-    if ([string]::IsNullOrEmpty($value)) { return $false }
-    try {
-        $account = [Security.Principal.NTAccount]::new($value)
-        return $account.Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid
-    } catch { return $false }
-}
-""" + _hostops_personal._TASK_DACL_COMPARATOR_FUNCTION + r"""
-
-function Get-RegistrationAclStatus($registered) {
-    try { $status = Get-SupervisorDaclStatus ($registered.GetSecurityDescriptor(7)) $sid }
-    catch { return 'SD_UNVERIFIED' }
-    switch -CaseSensitive ($status) {
-        'OK' { return 'OK' }
-        'TASK_OWNER_MISMATCH' { return 'CONFLICT_BASE_OWNER' }
-        'TASK_DACL_SEMANTIC_MISMATCH' { return 'CONFLICT_BASE_ACL' }
-        'TASK_DACL_REPR_MISMATCH' { return 'CONFLICT_BASE_ACL' }
-        default { return 'SD_UNVERIFIED' }
-    }
-}
-
+""" + _CLEAN_9444_RESET_JOURNAL_FUNCTIONS + r"""
 function Test-RegistrationBase($registered) {
-    if (!$registered -or !$registered.Enabled -or (Get-RegistrationAclStatus $registered) -cne 'OK') {
+    if (!$registered -or !$registered.Enabled -or $registered.Name -cne $name -or
+        $registered.Path -cne ('\' + $name)) {
         return $false
     }
     $definition = $registered.Definition
     $principal = $definition.Principal
-    if ($principal.Id -cne $expected.Principal.Id -or !(Test-Owner $principal.UserId) -or
+    if ($principal.Id -cne $expected.Principal.Id -or
         $principal.LogonType -ne 3 -or
         $principal.RunLevel -ne 0 -or $principal.GroupId -or $definition.Actions.Count -ne 1 -or
         $definition.Actions.Item(1).Type -ne 0 -or
@@ -3537,13 +3573,16 @@ function Test-TrustedPowerShell($path) {
     } catch { return $false }
 }
 
-function Test-Registration($registered) {
+function Test-Registration($registered, [bool]$allowPrior = $false) {
     if (!(Test-RegistrationBase $registered) -or $registered.Definition.Triggers.Count -ne 0) {
         return $false
     }
     $a = $registered.Definition.Actions.Item(1)
-    return $a.Path -ieq $action.Path -and $a.Arguments -ceq $action.Arguments -and
-        $a.WorkingDirectory -ieq $action.WorkingDirectory
+    if (!$a.Arguments) { return $false }
+    if ($a.Path -ceq $action.Path -and $a.Arguments -ceq $action.Arguments -and
+        $a.WorkingDirectory -ceq $action.WorkingDirectory) { return $true }
+    return $allowPrior -and $a.Path -ieq $action.Path -and $a.WorkingDirectory -ieq $action.WorkingDirectory -and
+        $a.Arguments -ceq $env:AI_COMMERCE_TASK_PRIOR_ARGUMENTS
 }
 
 function Test-LegacyRegistration($registered) {
@@ -3551,7 +3590,7 @@ function Test-LegacyRegistration($registered) {
         return $false
     }
     $t = $registered.Definition.Triggers.Item(1)
-    if ($t.Type -ne 9 -or !$t.Enabled -or !(Test-Owner $t.UserId) -or $t.Delay -or
+    if ($t.Type -ne 9 -or !$t.Enabled -or $t.Delay -or
         $t.StartBoundary -or $t.EndBoundary -or $t.Repetition.Duration -or
         $t.Repetition.StopAtDurationEnd -or [string]$t.ExecutionTimeLimit -cnotin @('', 'PT72H')) {
         return $false
@@ -3592,8 +3631,10 @@ function Get-ProjectRebindState($key) {
     if ($key.GetValue($complete) -cne $hash) { return 'UNRESOLVED' }
     if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) {
         $pins = ConvertFrom-Json -InputObject $attempt -AsHashtable
+        $current = Read-Registration
+        if (!(Test-Registration $current $true)) { return 'UNRESOLVED' }
         $actionHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
-            [Text.Encoding]::UTF8.GetBytes([string]$action.Arguments)))
+            [Text.Encoding]::UTF8.GetBytes([string]$current.Definition.Actions.Item(1).Arguments)))
         if ($pins.target -cne $env:AI_COMMERCE_TASK_CONFIGURED_SHA -or $pins.newAction -cne $actionHash) {
             return 'UNRESOLVED'
         }
@@ -3602,6 +3643,9 @@ function Get-ProjectRebindState($key) {
 }
 
 function Get-MigrationState($key) {
+    try {
+        if ((Read-ResetJournal).State -ceq 'RESET_INCOMPLETE') { return 'UNRESOLVED' }
+    } catch { return 'UNRESOLVED' }
     if (!$key) { return 'FRESH' }
     if ((Get-ProjectRebindState $key) -ceq 'UNRESOLVED') { return 'UNRESOLVED' }
     $names = $key.GetValueNames()
@@ -3617,6 +3661,12 @@ function Get-MigrationState($key) {
 
 function Open-MigrationState($write) {
     [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($env:AI_COMMERCE_TASK_REGISTRY, $write)
+}
+
+function Test-DemandPending($key) {
+    if (!$key) { return $false }
+    $names = $key.GetValueNames()
+    return 'LaunchPending' -in $names -or 'AutostartPending' -in $names
 }
 
 $registered = Read-Registration
@@ -3635,7 +3685,7 @@ if ($registered.Definition.Triggers.Count -eq 0) {
     try {
         $argHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$a.Arguments))).Replace('-', '')
     } finally { $sha.Dispose() }
-    $matched = @($trustedPowerShellSpecs | Where-Object { [string]$_.demand_sha256 -ieq $argHash })
+    $matched = @($trustedPowerShellSpecs | Where-Object { ([string]$_.demand_sha256 -ieq $argHash -or [string]$_.prior_demand_sha256 -ieq $argHash) })
     if ($matched.Count -ne 1 -or !(Test-TrustedPowerShell ([string]$matched[0].path))) { exit 2 }
     [string]$matched[0].path
     exit
@@ -3654,19 +3704,20 @@ exit 2
 _CLEAN_9444_TASK_READ_SCRIPT = _CLEAN_9444_TASK_INSPECTION + r"""
 $key = Open-MigrationState $false
 try {
-    if ((Get-MigrationState $key) -eq 'UNRESOLVED') { 'UNKNOWN_EFFECT'; exit }
+    if ((Get-MigrationState $key) -eq 'UNRESOLVED' -or
+        ($env:AI_COMMERCE_TASK_ATTEST_READY -ceq '1' -and (Test-DemandPending $key))) { 'UNKNOWN_EFFECT'; exit }
 } finally {
     if ($key) { $key.Dispose() }
 }
 if (!$registered) { 'AUTOSTART_NOT_ENROLLED' }
 elseif (!(Test-Registration $registered)) { 'AUTOSTART_CONFLICT' }
 elseif (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE' }
+elseif ($env:AI_COMMERCE_TASK_ATTEST_READY -ceq '1' -and !(Test-Ready $registered)) { 'AUTOSTART_CONFLICT' }
 else { 'ALREADY_ENROLLED' }
 """
 
 
 _CLEAN_9444_TASK_SCRIPT = _CLEAN_9444_TASK_INSPECTION + r"""
-if (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
 if ($env:AI_COMMERCE_TASK_START_SESSION) {
     $session = [int]$env:AI_COMMERCE_TASK_START_SESSION
     if ($session -le 0 -or $session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
@@ -3674,23 +3725,34 @@ if ($env:AI_COMMERCE_TASK_START_SESSION) {
     if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
     $key = Open-MigrationState $false
     try {
-        if ((Get-MigrationState $key) -eq 'UNRESOLVED') { 'START_NOT_ATTEMPTED'; exit }
+        if ((Get-MigrationState $key) -eq 'UNRESOLVED' -or (Test-DemandPending $key)) {
+            'START_NOT_ATTEMPTED'; exit
+        }
     } finally {
         if ($key) { $key.Dispose() }
     }
+    if (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
+    $registered = Read-Registration
+    if (!(Test-Registration $registered)) { 'AUTOSTART_CONFLICT'; exit }
+    if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
     # TASK_RUN_USE_SESSION_ID | TASK_RUN_USER_SID, no substituted arguments.
     $instance = $registered.RunEx($null, 12, $session, $sid)
     if (!$instance -or !$instance.InstanceGuid) { 'UNKNOWN_EFFECT'; exit }
     'START_REQUESTED'
     exit
 }
+if (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
 if ($registered) {
     if (Test-Registration $registered) { 'ALREADY_ENROLLED' } else { 'AUTOSTART_CONFLICT' }
     exit
 }
 if ($env:AI_COMMERCE_TASK_INSTALL -cne '1') { 'AUTOSTART_NOT_ENROLLED'; exit }
-# TASK_CREATE | TASK_IGNORE_REGISTRATION_TRIGGERS. A racing registration is never updated.
-try { $null = $folder.RegisterTaskDefinition($name, $expected, 34, $sid, $null, 3, $sddl) }
+$key = Open-MigrationState $false
+try {
+    if ((Get-MigrationState $key) -eq 'UNRESOLVED') { 'UNKNOWN_EFFECT'; exit }
+} finally { if ($key) { $key.Dispose() } }
+# TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE | TASK_IGNORE_REGISTRATION_TRIGGERS.
+try { $null = $folder.RegisterTaskDefinition($name, $expected, 50, $sid, $null, 3, $null) }
 catch {
     if ($_.Exception.GetBaseException().HResult -ne -2147024713) { throw }
     if (Test-Registration (Read-Registration)) { 'ALREADY_ENROLLED' } else { 'AUTOSTART_CONFLICT' }
@@ -3701,6 +3763,15 @@ if (Test-Registration (Read-Registration)) { 'ENROLLED' } else { 'UNKNOWN_EFFECT
 
 
 _CLEAN_9444_D5_ATTESTATION = r"""
+function Test-HistoricalTaskOwner($value) {
+    if ($value -ceq $sid) { return $true }
+    if ([string]::IsNullOrEmpty($value)) { return $false }
+    try {
+        $account = [Security.Principal.NTAccount]::new($value)
+        return $account.Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid
+    } catch { return $false }
+}
+
 $chromeExecutables = if ($env:AI_COMMERCE_TASK_CHROME_EXECUTABLES) {
     @($env:AI_COMMERCE_TASK_CHROME_EXECUTABLES | ConvertFrom-Json)
 } else { @() }
@@ -4318,7 +4389,7 @@ function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false, $replacemen
             }
         }
         $def = $d5.Definition; $p = $def.Principal
-        if (!(Test-Owner $p.UserId) -or $p.LogonType -ne 3 -or $p.RunLevel -ne 0 -or $p.GroupId) {
+        if (!(Test-HistoricalTaskOwner $p.UserId) -or $p.LogonType -ne 3 -or $p.RunLevel -ne 0 -or $p.GroupId) {
             return @{ ok = $false; reason = 'UNVERIFIED_PRINCIPAL' }
         }
         if ($def.Actions.Context -and $def.Actions.Context -cne $p.Id) {
@@ -4326,7 +4397,7 @@ function Get-D5AttestationResult($d5, [bool]$allowDisabled = $false, $replacemen
         }
         if ($def.Triggers.Count -ne 1) { return @{ ok = $false; reason = 'UNVERIFIED_TRIGGER' } }
         $t = $def.Triggers.Item(1)
-        if ($t.Type -ne 9 -or (!$allowDisabled -and !$t.Enabled) -or !(Test-Owner $t.UserId) -or
+        if ($t.Type -ne 9 -or (!$allowDisabled -and !$t.Enabled) -or !(Test-HistoricalTaskOwner $t.UserId) -or
             ($t.Repetition -and ($t.Repetition.Interval -or $t.Repetition.Duration))) {
             return @{ ok = $false; reason = 'UNVERIFIED_TRIGGER' }
         }
@@ -4480,10 +4551,12 @@ try {
         'UNKNOWN_EFFECT'; exit
     }
     # TASK_UPDATE | TASK_DONT_ADD_PRINCIPAL_ACE | TASK_IGNORE_REGISTRATION_TRIGGERS.
-    $null = $folder.RegisterTaskDefinition($name, $expected, 52, $sid, $null, 3, $priorAcl)
+    $expected.Principal.UserId = $current.Definition.Principal.UserId
+    $null = $folder.RegisterTaskDefinition($name, $expected, 52, $null, $null, 3, $null)
     $after = Read-Registration
     $d5After = Get-D5Snapshot
-    if (!(Test-Registration $after) -or !(Test-Ready $after) -or
+    if (!(Test-Registration $after) -or $after.Definition.Actions.Item(1).Arguments -cne $action.Arguments -or
+        !(Test-Ready $after) -or
         $null -eq $d5After -or $d5After -cne $d5Before -or
         $after.GetSecurityDescriptor(7) -cne $priorAcl) { 'UNKNOWN_EFFECT'; exit }
     $key.SetValue($completed, 1, [Microsoft.Win32.RegistryValueKind]::DWord)
@@ -4531,15 +4604,13 @@ _CLEAN_9444_RECONCILE_INSPECTION = (
     _CLEAN_9444_TASK_INSPECTION + _CLEAN_9444_D5_ATTESTATION + _TASK_XML_READ_FUNCTIONS
 ) + r"""
 function Get-ReconcileRegistrationBaseStatus($reg) {
-    if (!$reg) { return 'CONFLICT' }
-    $aclStatus = Get-RegistrationAclStatus $reg
-    if ($aclStatus -cne 'OK') { return $aclStatus }
+    if (!$reg -or $reg.Name -cne $name -or $reg.Path -cne ('\' + $name)) { return 'CONFLICT' }
     $definition = $reg.Definition
     if (!$definition -or !$definition.Principal -or !$definition.Actions -or !$definition.Settings) {
         return 'CONFLICT'
     }
     $principal = $definition.Principal
-    if ($principal.Id -cne $expected.Principal.Id -or !(Test-Owner $principal.UserId) -or
+    if ($principal.Id -cne $expected.Principal.Id -or
         $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0 -or $principal.GroupId) {
         return 'CONFLICT_BASE_PRINCIPAL'
     }
@@ -4563,7 +4634,7 @@ function Get-ReconcileRegistrationBaseStatus($reg) {
     return 'OK'
 }
 
-function Get-ReconcileDemandActionStatus($reg) {
+function Get-ReconcileDemandActionStatus($reg, [bool]$allowProjectPrior = $false) {
     $a = $reg.Definition.Actions.Item(1)
     if (!$a) { return 'CONFLICT_BASE_ACTION' }
     if (!$a.Path -or $a.Path -ine $action.Path) {
@@ -4585,7 +4656,10 @@ function Get-ReconcileDemandActionStatus($reg) {
     try {
         $argHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$a.Arguments))).Replace('-', '')
     } finally { $sha.Dispose() }
-    $matched = @($trustedPowerShellSpecs | Where-Object { [string]$_.demand_sha256 -ieq $argHash })
+    $matched = @($trustedPowerShellSpecs | Where-Object {
+        [string]$_.demand_sha256 -ieq $argHash -or [string]$_.prior_demand_sha256 -ieq $argHash -or
+        ($allowProjectPrior -and [string]$_.rebind_prior_sha256 -ieq $argHash)
+    })
     if ($matched.Count -eq 0) {
         return 'CONFLICT_DEMAND_ARGS'
     }
@@ -4599,7 +4673,6 @@ function Get-ReconcileLegacyStatus($reg) {
     if ($reg.Definition.Triggers.Count -ne 1) { return 'CONFLICT_TRIGGER_COUNT' }
     $t = $reg.Definition.Triggers.Item(1)
     if (!$t -or $t.Type -ne 9) { return 'CONFLICT_LEGACY_TRIGGER_TYPE' }
-    if (!(Test-Owner $t.UserId)) { return 'CONFLICT_LEGACY_TRIGGER_OWNER' }
     if (!$t.Repetition -or !$t.Repetition.Interval) { return 'CONFLICT_LEGACY_TRIGGER_PT1M' }
     try {
         if ([Xml.XmlConvert]::ToTimeSpan($t.Repetition.Interval) -ne [TimeSpan]::FromMinutes(1)) {
@@ -4634,7 +4707,9 @@ function Test-ReconcileRollbackSddl($aclText) {
     }
     try {
         $acl = [Security.AccessControl.RawSecurityDescriptor]::new($aclText)
-        $want = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+        # The historical #1270 rollback format used this descriptor.
+        $want = [Security.AccessControl.RawSecurityDescriptor]::new(
+            ('O:' + $sid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')'))
     } catch {
         return 'UNVERIFIED'
     }
@@ -4975,8 +5050,9 @@ function Test-ReconcileRollbackMetadata($rbVal) {
     $actionsObj | Add-Member ScriptMethod Item { param($idx) if ($idx -ne 1) { throw 'Invalid action index' }; $this.Entry }
 
     $parsedTask = [pscustomobject]@{
+        Name = $name
+        Path = $regUri
         Enabled = [bool]$settingsObj.Enabled
-        Sddl = $aclText
         Definition = [pscustomobject]@{
             Principal = $principalObj
             Settings = $settingsObj
@@ -4984,8 +5060,8 @@ function Test-ReconcileRollbackMetadata($rbVal) {
             Triggers = $triggersObj
         }
     }
-    $parsedTask | Add-Member ScriptMethod GetSecurityDescriptor { param($flags) $this.Sddl }
-    if (!(Test-LegacyRegistration $parsedTask)) { return 'MISMATCH' }
+    if (!(Test-HistoricalTaskOwner $principalObj.UserId) -or !(Test-HistoricalTaskOwner $triggerObj.UserId) -or
+        !(Test-LegacyRegistration $parsedTask)) { return 'MISMATCH' }
 
     # On live Windows COM runtime, also verify non-mutating registerable task shape via ITaskDefinition.XmlText.
     $svcVar = Get-Variable -Name service -ErrorAction SilentlyContinue
@@ -4998,12 +5074,13 @@ function Test-ReconcileRollbackMetadata($rbVal) {
         }
         if ([string]$comDef.RegistrationInfo.URI -cne ('\' + $name)) { return 'MISMATCH' }
         $comTask = [pscustomobject]@{
+            Name = $name
+            Path = [string]$comDef.RegistrationInfo.URI
             Enabled = [bool]$comDef.Settings.Enabled
-            Sddl = $aclText
             Definition = $comDef
         }
-        $comTask | Add-Member ScriptMethod GetSecurityDescriptor { param($flags) $this.Sddl }
-        if (!(Test-LegacyRegistration $comTask)) { return 'MISMATCH' }
+        if (!(Test-LegacyRegistration $comTask) -or !(Test-HistoricalTaskOwner $comDef.Principal.UserId) -or
+            !(Test-HistoricalTaskOwner $comDef.Triggers.Item(1).UserId)) { return 'MISMATCH' }
     }
     return 'VALID'
 }
@@ -5123,7 +5200,7 @@ function Test-9444TaskCandidate($task, [bool]$root) {
                                      $env:AI_COMMERCE_9444_SUPERVISOR_PRIOR_ARGUMENTS)) {
             if (!$expectedArgs -or (Test-9444TaskClaim $expectedArgs)) { continue }
             $supervisorAction.Arguments = $expectedArgs
-            $status = Get-SupervisorRegistrationStatus $task $supervisor $supervisorAction $taskName $sid
+            $status = Get-SupervisorRegistrationStatus $task $supervisor $supervisorAction $taskName
             if ($status -ceq 'OK') { return $false }
             if ($status -cne 'TASK_ACTION_ARGS_MISMATCH') { break }
         }
@@ -5207,7 +5284,7 @@ try {
         if ($baseStatus -cne 'OK') {
             $taskState = $baseStatus
         } elseif ($registered.Definition.Triggers.Count -eq 0) {
-            $demandStatus = Get-ReconcileDemandActionStatus $registered
+            $demandStatus = Get-ReconcileDemandActionStatus $registered $true
             if ($demandStatus -cne 'OK') {
                 $taskState = $demandStatus
             } elseif (!$registered.Enabled) {
@@ -5268,9 +5345,7 @@ try {
     $d5State = 'UNVERIFIED'
 }
 
-$afterSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$afterSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
-if ($afterSid -cne $sid -or $afterSession -le 0 -or $afterSession -ne $session) {
+if ([Diagnostics.Process]::GetCurrentProcess().SessionId -ne $session) {
     @{ error = 'WINDOWS_OWNER_CONTEXT_UNVERIFIED' } | ConvertTo-Json -Compress
     exit
 }
@@ -5285,35 +5360,28 @@ _CLEAN_9444_FORENSIC_READ_SCRIPT = "$readRollbackCustody = $true\n" + _CLEAN_944
 
 
 _CLEAN_9444_TASK_READ_CUSTODY = r"""
-function Get-ResetImage($task) {
+function Get-ResetImage($task, [bool]$readDescriptor) {
     if ($task.Name -cne $name -or $task.Path -cne ('\' + $name)) {
         throw 'AUTOSTART_CONFLICT'
     }
     $xml = [string]$task.Xml
+    if (!$xml -or $xml.Length -gt 65536) { throw 'AUTOSTART_CONFLICT' }
+    if (!$readDescriptor) { return $xml }
     $acl = [string]$task.GetSecurityDescriptor(7)
-    if (!$xml -or $xml.Length -gt 65536 -or !$acl -or $acl.Length -gt 2048) {
-        throw 'AUTOSTART_CONFLICT'
-    }
-    try { $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl) }
-    catch { throw 'AUTOSTART_CONFLICT' }
-    # The old DACL and action can drift. Verify custody before preserving the image.
-    if (!$descriptor.Owner -or $descriptor.Owner.Value -cne $sid -or
-        !(Test-Owner $task.Definition.Principal.UserId)) {
-        throw 'AUTOSTART_CONFLICT'
-    }
+    if (!$acl -or $acl.Length -gt 2048) { throw 'AUTOSTART_CONFLICT' }
     ConvertTo-Json -Compress -InputObject ([ordered]@{ Xml = $xml; SecurityDescriptor = $acl })
 }
 
-function Get-ResetSnapshot($task, [bool]$checkD5 = $false) {
+function Get-ResetSnapshot($task, [bool]$checkD5 = $false, [bool]$readDescriptor = $false) {
     if ($folder.Path -cne '\') { throw 'AUTOSTART_CONFLICT' }
-    $image = if ($task) { Get-ResetImage $task }
+    $image = if ($task) { Get-ResetImage $task $readDescriptor }
     $matched = $false
     $matchedD5 = $false
     foreach ($item in (Get-ReconcileRelevantTasks)) {
         $candidate = $item.Task
         if (Test-9444TaskCandidate $candidate $item.Root) {
             if ($matched -or !$task -or !$item.Root -or
-                (Get-ResetImage $candidate) -cne $image) { throw 'AUTOSTART_CONFLICT' }
+                (Get-ResetImage $candidate $readDescriptor) -cne $image) { throw 'AUTOSTART_CONFLICT' }
             $matched = $true
         }
         if ($checkD5 -and (Test-D5TaskName $candidate.Name)) {
@@ -5327,9 +5395,8 @@ function Get-ResetSnapshot($task, [bool]$checkD5 = $false) {
     return $image
 }
 
-function Test-ResetOwnerContext {
-    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq $sid -and
-        [Diagnostics.Process]::GetCurrentProcess().SessionId -eq $session
+function Test-TaskSession {
+    [Diagnostics.Process]::GetCurrentProcess().SessionId -eq $session
 }
 
 function Get-ResetAutostartMarker($state) {
@@ -5350,36 +5417,7 @@ function Read-ResetAutostartMarker {
 
 """
 
-_CLEAN_9444_RESET_JOURNAL_FUNCTIONS = r"""
-function Open-ResetJournal([bool]$write = $false) {
-    [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(($env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'), $write)
-}
-
-function Read-ResetJournal {
-    $key = Open-ResetJournal
-    if (!$key) { return @{ State = 'RESET_ABSENT'; Backup = $null } }
-    try {
-        if ($key.SubKeyCount -ne 0) { throw 'RESET_UNVERIFIED' }
-        $names = @($key.GetValueNames())
-        foreach ($field in $names) {
-            if ($field -cnotin @('Backup', 'Complete')) { throw 'RESET_UNVERIFIED' }
-        }
-        if (!$names.Count) { return @{ State = 'RESET_INCOMPLETE'; Backup = $null } }
-        if ('Backup' -cnotin $names -or $key.GetValueKind('Backup') -ne [Microsoft.Win32.RegistryValueKind]::String) {
-            throw 'RESET_UNVERIFIED'
-        }
-        $backup = $key.GetValue('Backup')
-        if ($backup -isnot [string] -or !$backup -or $backup.Length -gt 1048576) { throw 'RESET_UNVERIFIED' }
-        if ('Complete' -cnotin $names) { return @{ State = 'RESET_INCOMPLETE'; Backup = $backup } }
-        $complete = $key.GetValue('Complete')
-        if ($key.GetValueKind('Complete') -ne [Microsoft.Win32.RegistryValueKind]::DWord -or
-            $complete -isnot [int] -or $complete -ne 1) {
-            throw 'RESET_UNVERIFIED'
-        }
-        return @{ State = 'RESET_COMPLETE'; Backup = $backup }
-    } finally { $key.Dispose() }
-}
-
+_CLEAN_9444_RESET_BACKUP_FUNCTIONS = r"""
 function Read-ResetBackupObject($text, $fields) {
     $options = [Text.Json.JsonDocumentOptions]::new()
     $options.MaxDepth = 2
@@ -5401,10 +5439,7 @@ function Read-ResetSavedImage($backup) {
     $xml = $saved.GetProperty('Xml').GetString()
     $acl = $saved.GetProperty('SecurityDescriptor').GetString()
     if (!$xml -or $xml.Length -gt 65536 -or !$acl -or $acl.Length -gt 2048) { throw 'RESET_UNVERIFIED' }
-    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl)
-    if (!$descriptor.Owner -or $descriptor.Owner.Value -cne $sid) { throw 'RESET_UNVERIFIED' }
-
-    # Bind the saved XML to the fixed root task and owner, allowing the old action and DACL to drift.
+    # Bind the historical image to the fixed root task.
     $settings = [Xml.XmlReaderSettings]::new()
     $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
     $settings.XmlResolver = $null
@@ -5433,7 +5468,7 @@ function Read-ResetSavedImage($backup) {
         $principal.Count -ne 1 -or $principal[0].LocalName -cne 'Principal') { throw 'RESET_UNVERIFIED' }
     $user = $principal[0].SelectNodes('t:UserId', $ns)
     if ($user.Count -ne 1 -or $principal[0].SelectSingleNode('t:GroupId', $ns) -or
-        !(Test-Owner (Get-XmlLeafText $user[0]))) { throw 'RESET_UNVERIFIED' }
+        !(Get-XmlLeafText $user[0])) { throw 'RESET_UNVERIFIED' }
     $image = ConvertTo-Json -Compress -InputObject ([ordered]@{ Xml = $xml; SecurityDescriptor = $acl })
     return @{ Image = $image; Marker = $marker }
 }
@@ -5441,7 +5476,7 @@ function Read-ResetSavedImage($backup) {
 """
 
 _CLEAN_9444_RESET_PROBE_SCRIPT = (
-    _CLEAN_9444_TASK_RECONCILE_OBSERVATION + _CLEAN_9444_TASK_READ_CUSTODY + _CLEAN_9444_RESET_JOURNAL_FUNCTIONS
+    _CLEAN_9444_TASK_RECONCILE_OBSERVATION + _CLEAN_9444_TASK_READ_CUSTODY + _CLEAN_9444_RESET_BACKUP_FUNCTIONS
 ) + r"""
 function Get-ResetProbeState {
     try {
@@ -5450,8 +5485,8 @@ function Get-ResetProbeState {
         if ($before.Backup) {
             $saved = Read-ResetSavedImage $before.Backup
             $marker = Read-ResetAutostartMarker
-            $image = Get-ResetSnapshot $registered
-            if ((Get-ResetSnapshot (Read-Registration)) -cne $image -or (Read-ResetAutostartMarker) -ne $marker) {
+            $image = Get-ResetSnapshot $registered $false $true
+            if ((Get-ResetSnapshot (Read-Registration) $false $true) -cne $image -or (Read-ResetAutostartMarker) -ne $marker) {
                 return 'RESET_UNVERIFIED'
             }
             if ($image) {
@@ -5461,7 +5496,7 @@ function Get-ResetProbeState {
             }
         }
         $after = Read-ResetJournal
-        if ($before.State -cne $after.State -or $before.Backup -cne $after.Backup -or !(Test-ResetOwnerContext)) {
+        if ($before.State -cne $after.State -or $before.Backup -cne $after.Backup -or !(Test-TaskSession)) {
             return 'RESET_UNVERIFIED'
         }
         return $state
@@ -5481,12 +5516,13 @@ _CLEAN_9444_TASK_CUSTODY = _CLEAN_9444_TASK_READ_CUSTODY + r"""function Remove-R
 
 _CLEAN_9444_TASK_RESET = (
     _CLEAN_9444_TASK_INSPECTION + _CLEAN_9444_TASK_CANDIDATES + _CLEAN_9444_TASK_CUSTODY
-    + _TASK_XML_READ_FUNCTIONS + _CLEAN_9444_RESET_JOURNAL_FUNCTIONS
+    + _TASK_XML_READ_FUNCTIONS + _CLEAN_9444_RESET_BACKUP_FUNCTIONS
 ) + r"""
 function Assert-ResetCompletionReadback($backup, $journalState, $image, [bool]$pending) {
     $current = Read-Registration
-    if (!$current -or (Get-ResetSnapshot $current) -cne $image -or !(Test-Registration $current) -or
-        !(Test-ResetIdle $current) -or !(Test-ResetOwnerContext)) { throw 'UNKNOWN_EFFECT' }
+    if (!$current -or (Get-ResetSnapshot $current) -cne $image -or !(Test-Registration $current $true) -or
+        !(Test-ResetIdle $current) -or !(Test-TaskSession) -or !(Test-DemandRuntime) -or
+        !(Test-TrustedPowerShell $env:AI_COMMERCE_TASK_POWERSHELL)) { throw 'UNKNOWN_EFFECT' }
     $journal = Read-ResetJournal
     if ($journal.State -cne $journalState -or $journal.Backup -cne $backup) { throw 'UNKNOWN_EFFECT' }
     # Completion of an interrupted reset is limited to the fresh migration state.
@@ -5502,8 +5538,6 @@ function Assert-ResetCompletionReadback($backup, $journalState, $image, [bool]$p
 $key = $null
 $prior = $null
 $resume = $false
-$effectPossible = $false
-$resetKey = $env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'
 try {
     $journal = Read-ResetJournal
     $resume = $journal.State -ceq 'RESET_INCOMPLETE'
@@ -5512,79 +5546,43 @@ try {
         $saved = Read-ResetSavedImage $journal.Backup
         if (!$saved.Marker) { 'UNKNOWN_EFFECT'; exit }
     }
-    if (!(Test-ResetOwnerContext)) { 'WINDOWS_OWNER_CONTEXT_UNVERIFIED'; exit }
+    if (!(Test-TaskSession)) { 'WINDOWS_OWNER_CONTEXT_UNVERIFIED'; exit }
     if (!(Test-DemandRuntime) -or !(Test-TrustedPowerShell $env:AI_COMMERCE_TASK_POWERSHELL)) {
         'AUTOSTART_RUNTIME_UNAVAILABLE'; exit
     }
     $hadAutostart = Read-ResetAutostartMarker
     $wakeBefore = Get-ResetSnapshot $registered
-    if (!$registered -or !(Test-ResetIdle $registered)) {
+    if (!$registered -or !(Test-ResetIdle $registered) -or !(Test-Registration $registered $true)) {
         if ($resume) { 'UNKNOWN_EFFECT' } else { 'TASK_RESET_NOT_READY' }
         exit
     }
-    $wakeReady = Test-Registration $registered
-    if (!$resume -and $wakeReady -and !$hadAutostart) {
+    if (!$resume) {
+        if ($hadAutostart) { 'UNKNOWN_EFFECT'; exit }
         $current = Read-Registration
-        if ((Get-ResetSnapshot $current) -cne $wakeBefore -or !(Test-Registration $current) -or
-            !(Test-ResetIdle $current) -or
-            (Read-ResetAutostartMarker) -or !(Test-ResetOwnerContext)) {
+        $after = Read-ResetJournal
+        if ((Get-ResetSnapshot $current) -cne $wakeBefore -or !(Test-Registration $current $true) -or
+            !(Test-ResetIdle $current) -or (Read-ResetAutostartMarker) -or !(Test-TaskSession) -or
+            $after.State -cne $journal.State -or $after.Backup -cne $journal.Backup) {
             'TASK_RESET_DRIFT'; exit
         }
         'TASK_RESET_ALREADY_READY'; exit
     }
-    if ($resume) {
-        # The saved image can differ from the live one. Only an already desired live task can proceed.
-        if (!$wakeReady -or !$hadAutostart) { 'UNKNOWN_EFFECT'; exit }
-        $backup = $journal.Backup
-        $key = Open-ResetJournal $true
-        if (!$key) { 'UNKNOWN_EFFECT'; exit }
-    } else {
-        if ($journal.State -cne 'RESET_ABSENT') { 'TASK_RESET_DRIFT'; exit }
-        $effectPossible = $true
-        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($resetKey)
-        if ($key.GetValueNames().Count -ne 0) { 'UNKNOWN_EFFECT'; exit }
-        $backup = @{ WakeHub = $wakeBefore; AutostartPending = $hadAutostart } | ConvertTo-Json -Compress
-        $key.SetValue('Backup', $backup, [Microsoft.Win32.RegistryValueKind]::String)
-        $key.Flush()
-        $current = Read-Registration
-        if ($key.GetValueKind('Backup') -ne [Microsoft.Win32.RegistryValueKind]::String -or
-            $key.GetValue('Backup') -cne $backup -or (Read-ResetAutostartMarker) -ne $hadAutostart -or
-            (Get-ResetSnapshot $current) -cne $wakeBefore -or !(Test-ResetIdle $current) -or
-            !(Test-ResetOwnerContext)) { 'UNKNOWN_EFFECT'; exit }
-        if (!$wakeReady) {
-            $folder.DeleteTask($name, 0)
-            if ((Read-Registration) -or !(Test-ResetOwnerContext) -or
-                (Read-ResetAutostartMarker) -ne $hadAutostart) { 'UNKNOWN_EFFECT'; exit }
-            # TASK_CREATE | TASK_IGNORE_REGISTRATION_TRIGGERS.
-            $null = $folder.RegisterTaskDefinition($name, $expected, 34, $sid, $null, 3, $sddl)
-        }
-        $after = Read-Registration
-        if (!(Get-ResetSnapshot $after) -or !(Test-Registration $after) -or !(Test-ResetIdle $after) -or
-            !(Test-ResetOwnerContext)) { 'UNKNOWN_EFFECT'; exit }
-    }
 
-    # Retire the stale install marker only after readback and private backup.
-    # The original demand migration journal and Issue #1270 are historical evidence.
-    $prior = Open-MigrationState $hadAutostart
-    if ((Get-ResetAutostartMarker $prior) -ne $hadAutostart) { 'UNKNOWN_EFFECT'; exit }
-    if ($resume) {
-        Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $true
-        $effectPossible = $true
-    }
-    if ($hadAutostart) {
-        Remove-ReconciledAutostartMarker $prior
-    }
-    if ($resume) {
-        Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $false
-    } elseif ((Read-ResetAutostartMarker) -or !(Test-ResetOwnerContext)) {
-        'UNKNOWN_EFFECT'; exit
-    }
+    # Complete only the existing journal once the desired live state is proven.
+    if (!$hadAutostart) { 'UNKNOWN_EFFECT'; exit }
+    $backup = $journal.Backup
+    $key = Open-ResetJournal $true
+    $prior = Open-MigrationState $true
+    if (!$key -or !$prior) { 'UNKNOWN_EFFECT'; exit }
+    Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $true
+    Remove-ReconciledAutostartMarker $prior
+    Assert-ResetCompletionReadback $backup 'RESET_INCOMPLETE' $wakeBefore $false
     $key.SetValue('Complete', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
     $key.Flush()
-    if ($resume) { Assert-ResetCompletionReadback $backup 'RESET_COMPLETE' $wakeBefore $false }
-    if ($wakeReady) { 'TASK_RESET_ALREADY_READY' } else { 'TASK_RESET_VERIFIED' }
+    Assert-ResetCompletionReadback $backup 'RESET_COMPLETE' $wakeBefore $false
+    'TASK_RESET_ALREADY_READY'
 } catch {
-    if ($effectPossible -or $resume -or $_.Exception.Message -cin @('UNKNOWN_EFFECT', 'RESET_UNVERIFIED')) { 'UNKNOWN_EFFECT' }
+    if ($resume -or $_.Exception.Message -cin @('UNKNOWN_EFFECT', 'RESET_UNVERIFIED')) { 'UNKNOWN_EFFECT' }
     elseif ($_.Exception.Message -ceq 'AUTOSTART_CONFLICT') { 'AUTOSTART_CONFLICT' }
     else { 'AUTOSTART_RUNTIME_UNAVAILABLE' }
 } finally {
@@ -5633,19 +5631,26 @@ function Get-RebindHistoricalJournal($state) {
 
 function Test-RebindConfig {
     $path = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG
-    (Test-ResetOwnerContext) -and $path -and
+    (Test-TaskSession) -and $path -and
         (Test-PathCustody $path ($installOwnerSids + @($sid)) $true) -and
         (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA
 }
 
 function Get-RebindSnapshot($task, $state) {
+    $pending = Get-ResetAutostartMarker $state
+    # Only the original fixed-task action can account for a pending install.
     if (!$task -or !(Test-ResetIdle $task) -or (Get-ReconcileRegistrationBaseStatus $task) -cne 'OK' -or
-        $task.Definition.Triggers.Count -ne 0 -or (Get-ReconcileDemandActionStatus $task) -cne 'OK') {
+        $task.Definition.Triggers.Count -ne 0 -or
+        (Get-ReconcileDemandActionStatus $task (!$pending)) -cne 'OK') {
         throw 'PROJECT_DEMAND_TASK_UNPROVEN'
     }
-    $image = Get-ResetSnapshot $task $true
+    # The update changes arguments, so the preserved fields must already match.
+    $priorAction = $task.Definition.Actions.Item(1)
+    if ($priorAction.Path -cne $action.Path -or $priorAction.WorkingDirectory -cne $action.WorkingDirectory) {
+        throw 'PROJECT_DEMAND_TASK_UNPROVEN'
+    }
+    $image = Get-ResetSnapshot $task $true $true
     $history = Get-RebindHistory $task
-    $pending = Get-ResetAutostartMarker $state
     # The historical install reserved only an absent task. An exact idle
     # demand registration with intact never-run history proves installation
     # without a run. A marker alongside migration history remains ambiguous.
@@ -5664,7 +5669,8 @@ $key = $null
 $reserved = $false
 try {
     $key = Open-MigrationState $false
-    if ((Get-ProjectRebindState $key) -cne 'ABSENT') { 'UNKNOWN_EFFECT'; exit }
+    if ((Get-ProjectRebindState $key) -cne 'ABSENT' -or
+        (Get-MigrationState $key) -ceq 'UNRESOLVED') { 'UNKNOWN_EFFECT'; exit }
     $pending = Get-ResetAutostartMarker $key
     if ($taskState -cnotin @('DEMAND_READY', 'DEMAND_DISABLED') -or
         $journalState -cnotin @('FRESH', 'COMPLETE') -or
@@ -5687,7 +5693,7 @@ try {
     if ($key) { $key.Dispose(); $key = $null }
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($env:AI_COMMERCE_TASK_REGISTRY)
     $current = Read-Registration
-    if ((Get-ProjectRebindState $key) -cne 'ABSENT' -or
+    if ((Get-ProjectRebindState $key) -cne 'ABSENT' -or (Get-MigrationState $key) -ceq 'UNRESOLVED' -or
         (Get-RebindSnapshot $current $key) -cne $snapshot -or !(Test-RebindConfig)) {
         'PROJECT_DEMAND_TASK_UNPROVEN'; exit
     }
@@ -5706,10 +5712,11 @@ try {
     $definition.Settings.Enabled = $true
     $action.Arguments = $env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS
     $acl = $current.GetSecurityDescriptor(7)
-    # Update only, preserve the ACL and suppress registration triggers.
-    $null = $folder.RegisterTaskDefinition($name, $definition, 52, $sid, $null, 3, $acl)
+    # Update only, preserve the OS-managed permissions and suppress registration triggers.
+    $null = $folder.RegisterTaskDefinition($name, $definition, 52, $null, $null, 3, $null)
     $after = Read-Registration
-    if (!(Test-Registration $after) -or !(Test-ResetIdle $after) -or !(Get-ResetSnapshot $after $true)) {
+    if (!(Test-Registration $after) -or $after.Definition.Actions.Item(1).Arguments -cne $action.Arguments -or
+        !(Test-ResetIdle $after) -or !(Get-ResetSnapshot $after $true)) {
         'UNKNOWN_EFFECT'; exit
     }
     $historyAfter = Get-RebindHistory $after
@@ -5726,6 +5733,7 @@ try {
     if ((Get-ResetAutostartMarker $key) -or !(Test-RebindConfig)) { 'UNKNOWN_EFFECT'; exit }
     $key.SetValue('ProjectDemandRebindComplete', (Get-RebindHash $snapshot), [Microsoft.Win32.RegistryValueKind]::String)
     $key.Flush()
+    $env:AI_COMMERCE_TASK_CONFIGURED_SHA = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA
     if ((Get-ProjectRebindState $key) -cne 'COMPLETE') { 'UNKNOWN_EFFECT'; exit }
     'PROJECT_DEMAND_TASK_REBOUND'
 } catch {
@@ -5759,7 +5767,8 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
             shell = _powershell()
         if shell not in trusted:
             return fallback
-        env = _clean_task_environment(owner, old, old_candidates, shell, trusted=trusted, include_legacy=True)
+        env = _clean_task_environment(owner, old, old_candidates, shell, trusted=trusted, include_legacy=True,
+                                      rebind_target=target)
         env.update(_clean_supervisor_task_pins())
         _, arguments = _clean_demand_action(shell, _clean_launcher(owner, target, candidates))
         env.update(AI_COMMERCE_PROJECT_DEMAND_CONFIG=str(target.config_path),
@@ -5793,35 +5802,46 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
 def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
                             candidates: tuple[Path, ...], powershell: Path, *,
                             trusted: tuple[Path, ...] | None = None,
-                            include_legacy: bool = False) -> dict[str, str]:
-    _, session, sid = owner
+                            include_legacy: bool = False,
+                            rebind_target: _ConfiguredDemandTarget | None = None) -> dict[str, str]:
+    _, session, _ = owner
     launcher = _clean_launcher(owner, target, candidates)
+    prior_launcher = _clean_launcher(owner, target, candidates, prior=True)
     gui, arguments = _clean_demand_action(powershell, launcher)
+    _, prior_arguments = _clean_demand_action(powershell, prior_launcher)
     historical_workdir = _historical_legacy_workdir() if include_legacy else None
     child_env = _child_environment()
     child_env.update(
-        AI_COMMERCE_TASK_SID=sid,
         AI_COMMERCE_TASK_SESSION=str(session),
         AI_COMMERCE_TASK_POWERSHELL=str(powershell),
         AI_COMMERCE_TASK_GUI=str(gui),
         AI_COMMERCE_TASK_ARGUMENTS=arguments,
+        AI_COMMERCE_TASK_PRIOR_ARGUMENTS=prior_arguments,
         AI_COMMERCE_TASK_REGISTRY=_CLEAN_9444_REGISTRY,
         AI_COMMERCE_TASK_PROFILE_DIR=str(target.user_data_dir),
         AI_COMMERCE_TASK_CHROME_EXECUTABLES=json.dumps([str(path) for path in candidates]),
         AI_COMMERCE_TASK_HISTORICAL_WORKDIR=str(historical_workdir) if historical_workdir else "",
         AI_COMMERCE_TASK_LEGACY_ARGUMENTS=(
-            subprocess.list2cmdline([*_CLEAN_POWERSHELL_FLAGS, launcher]) if include_legacy else ""
+            subprocess.list2cmdline([*_CLEAN_POWERSHELL_FLAGS, prior_launcher]) if include_legacy else ""
         ),
     )
     if trusted is not None:
+        rebind_prior = (_clean_launcher(owner, rebind_target, (rebind_target.executable,), prior=True)
+                        if rebind_target is not None else None)
         specs = []
         for shell in trusted:
             _, shell_args = _clean_demand_action(shell, launcher)
-            specs.append({
+            _, prior_shell_args = _clean_demand_action(shell, prior_launcher)
+            spec = {
                 "path": str(shell),
                 "dir": str(shell.parent),
                 "demand_sha256": hashlib.sha256(shell_args.encode("utf-8")).hexdigest(),
-            })
+                "prior_demand_sha256": hashlib.sha256(prior_shell_args.encode("utf-8")).hexdigest(),
+            }
+            if rebind_prior is not None:
+                _, rebind_prior_args = _clean_demand_action(shell, rebind_prior)
+                spec["rebind_prior_sha256"] = hashlib.sha256(rebind_prior_args.encode("utf-8")).hexdigest()
+            specs.append(spec)
         child_env["AI_COMMERCE_TASK_TRUSTED_POWERSHELLS"] = json.dumps(specs)
     if isinstance(target, _ConfiguredDemandTarget):
         child_env["AI_COMMERCE_TASK_CONFIGURED_PROFILE"] = str(target.user_data_dir)
@@ -5980,9 +6000,13 @@ def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
 
 def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
                 candidates: tuple[Path, ...], *, install: bool, start: bool = False,
-                migrate: bool = False, reset: bool = False) -> str:
+                migrate: bool = False, reset: bool = False, action_pin: str | None = None) -> str:
     """Operate on the fixed owner task using an exact native definition."""
     if sum((install, start, migrate, reset)) > 1:
+        raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
+    if start and action_pin is None:
+        return "START_NOT_ATTEMPTED"
+    if action_pin is not None and (install or migrate or reset):
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if isinstance(target, _ConfiguredDemandTarget) and (install or migrate or reset):
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
@@ -6005,9 +6029,13 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
         trusted = None
     child_env = _clean_task_environment(owner, target, candidates, powershell,
                                         trusted=trusted, include_legacy=migrate)
+    if action_pin is not None and action_pin != _clean_demand_action_pin(
+            Path(child_env["AI_COMMERCE_TASK_GUI"]), child_env["AI_COMMERCE_TASK_ARGUMENTS"]):
+        return "AUTOSTART_CONFLICT"
     if reset:
         child_env.update(_clean_supervisor_task_pins())
     child_env.update(AI_COMMERCE_TASK_START_SESSION=str(owner[1]) if start else "",
+                     AI_COMMERCE_TASK_ATTEST_READY="1" if action_pin is not None and not start else "",
                      AI_COMMERCE_TASK_INSTALL="1" if install else "0")
     if reset:
         script = _CLEAN_9444_TASK_RESET

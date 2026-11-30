@@ -4232,7 +4232,7 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.assert_task_probe_has_no_effects()
 
     def test_task_probe_shares_deploy_comparator_and_emits_finite_scalar_codes(self):
-        shared_prefix = hostops._SUPERVISOR_TASK_COMPARATOR_FUNCTIONS + hostops._SUPERVISOR_TASK_SETUP_SCRIPT
+        shared_prefix = hostops._SUPERVISOR_TASK_REGISTRATION_FUNCTIONS + hostops._SUPERVISOR_TASK_SETUP_SCRIPT
         self.assertTrue(hostops._SUPERVISOR_TASK_PROBE_SCRIPT.startswith(shared_prefix))
         self.assertTrue(hostops._SUPERVISOR_TASK_SCRIPT.startswith(shared_prefix))
         for forbidden in ("RegisterTaskDefinition", "RunEx", "DeleteTask", ".Stop("):
@@ -4915,7 +4915,7 @@ $logOut = foreach ($c in $logCases) {
 
         # Unpatch setUp mocks so this offline in-memory PowerShell check runs real pwsh.
         self.stack.close()
-        harness = hostops._SUPERVISOR_TASK_COMPARATOR_FUNCTIONS + r"""
+        harness = hostops._SUPERVISOR_TASK_REGISTRATION_FUNCTIONS + r"""
 $sid = 'S-1-5-21-101-202-303-1001'
 $otherSid = 'S-1-5-21-999-888-777-1002'
 $name = 'AI-Commerce-WakeHub-Supervisor'
@@ -5030,26 +5030,26 @@ $cases = @(
     @{ name = 'equiv_zero_duration_pt0m'; task = (New-FakeTask -ExecutionTimeLimit 'PT0M'); want = 'OK' },
     @{ name = 'equiv_null_empty_settings'; task = (New-FakeTask -RestartInterval $null -DeleteExpiredTaskAfter $null); want = 'OK' },
     @{ name = 'equiv_compat_v2_4'; task = (New-FakeTask -Compatibility 6); want = 'OK' },
-    @{ name = 'dropped_priority_diff'; task = (New-FakeTask -Priority 4); want = 'OK' },
+    @{ name = 'ignored_principal_user_alias'; task = (New-FakeTask -UserId 'AzureAD\FixtureOwner' -Priority 4); want = 'OK' },
     @{ name = 'dropped_dup_settings_enabled'; task = (New-FakeTask -SettingsEnabled $false); want = 'OK' },
     @{ name = 'equiv_path_case'; task = (New-FakeTask -ActionPath 'c:\python311\PYTHONW.EXE' -ActionCwd 'c:\tool\AI-COMMERCE'); want = 'OK' },
 
     @{ name = 'neg_disabled'; task = (New-FakeTask -Enabled $false); want = 'TASK_DISABLED' },
     @{ name = 'neg_path'; task = (New-FakeTask -Path '\Other\AI-Commerce-WakeHub-Supervisor'); want = 'TASK_PATH_MISMATCH' },
-    @{ name = 'neg_sd_throw'; task = (New-FakeTask -ThrowSd $true); want = 'TASK_SD_UNVERIFIED' },
-    @{ name = 'neg_sd_invalid'; task = (New-FakeTask -Sddl 'NOT-VALID-SDDL'); want = 'TASK_SD_UNVERIFIED' },
-    @{ name = 'neg_owner'; task = (New-FakeTask -Sddl ('O:' + $otherSid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')')); want = 'TASK_OWNER_MISMATCH' },
-    @{ name = 'neg_dacl_unprotected'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_foreign_trustee'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')(A;;FR;;;WD)')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_missing_ba'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_inherited_ace'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_deny_ace'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(D;;GA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_weak_rights'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;' + $sid + ')')); want = 'TASK_DACL_SEMANTIC_MISMATCH' },
-    @{ name = 'neg_dacl_repr_flags'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_REPR_MISMATCH' },
-    @{ name = 'neg_dacl_repr_dup'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;GA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_REPR_MISMATCH' },
-    @{ name = 'neg_dacl_repr_combined_mask'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;0x101f01ff;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'TASK_DACL_REPR_MISMATCH' },
+    @{ name = 'ignored_sd_throw'; task = (New-FakeTask -ThrowSd $true); want = 'OK' },
+    @{ name = 'ignored_sd_invalid'; task = (New-FakeTask -Sddl 'NOT-VALID-SDDL'); want = 'OK' },
+    @{ name = 'ignored_owner'; task = (New-FakeTask -Sddl ('O:' + $otherSid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_unprotected'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_foreign_trustee'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')(A;;FR;;;WD)')); want = 'OK' },
+    @{ name = 'ignored_dacl_missing_ba'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_inherited_ace'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_deny_ace'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(D;;GA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_weak_rights'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_repr_flags'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_repr_dup'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;FA;;;SY)(A;;GA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
+    @{ name = 'ignored_dacl_repr_combined_mask'; task = (New-FakeTask -Sddl ('O:' + $sid + 'D:P(A;;0x101f01ff;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')')); want = 'OK' },
     @{ name = 'neg_null_def'; task = (New-FakeTask -NullDefinition $true); want = 'TASK_DEFINITION_UNVERIFIED' },
-    @{ name = 'neg_principal_user'; task = (New-FakeTask -UserId $otherSid); want = 'TASK_PRINCIPAL_USER_MISMATCH' },
+    @{ name = 'ignored_principal_user_sid'; task = (New-FakeTask -UserId $otherSid); want = 'OK' },
     @{ name = 'neg_principal_group'; task = (New-FakeTask -GroupId 'S-1-5-32-544'); want = 'TASK_PRINCIPAL_GROUP_MISMATCH' },
     @{ name = 'neg_principal_id'; task = (New-FakeTask -PrincipalId 'Author'); want = 'TASK_PRINCIPAL_ID_MISMATCH' },
     @{ name = 'neg_principal_logon'; task = (New-FakeTask -LogonType 2); want = 'TASK_PRINCIPAL_LOGON_MISMATCH' },
@@ -5080,7 +5080,7 @@ $cases = @(
 )
 
 $out = foreach ($c in $cases) {
-    $got = Get-SupervisorRegistrationStatus $c.task $expected $expectedAction $name $sid
+    $got = Get-SupervisorRegistrationStatus $c.task $expected $expectedAction $name
     [pscustomobject]@{ name = $c.name; want = $c.want; got = $got }
 }
 $out | ConvertTo-Json -Compress
@@ -5097,7 +5097,11 @@ $out | ConvertTo-Json -Compress
                 self.assertEqual(row["got"], row["want"])
             if row["got"] != "OK":
                 observed_mismatches.add(row["got"])
-        self.assertEqual(observed_mismatches, hostops._SUPERVISOR_TASK_MISMATCH_CODES - {"TASK_MISSING"})
+        historical_codes = {
+            "TASK_SD_UNVERIFIED", "TASK_OWNER_MISMATCH", "TASK_DACL_SEMANTIC_MISMATCH",
+            "TASK_DACL_REPR_MISMATCH", "TASK_PRINCIPAL_USER_MISMATCH",
+        }
+        self.assertEqual(observed_mismatches, hostops._SUPERVISOR_TASK_MISMATCH_CODES - historical_codes - {"TASK_MISSING"})
 
     def test_authorization_and_parameters_are_fixed(self):
         with self.assertRaisesRegex(hostops.Denied, "READ_OPERATION_DENIED"):
@@ -6809,7 +6813,7 @@ $out | ConvertTo-Json -Compress
             self.assertNotIn(forbidden, hostops._SUPERVISOR_TASK_PROBE_SCRIPT)
 
         self.stack.close()
-        harness = hostops._SUPERVISOR_TASK_COMPARATOR_FUNCTIONS + r"""
+        harness = hostops._SUPERVISOR_TASK_REGISTRATION_FUNCTIONS + r"""
 $sid = 'S-1-5-21-101-202-303-1001'
 $name = 'AI-Commerce-WakeHub-Supervisor'
 $sddl = 'O:' + $sid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')'
@@ -6855,8 +6859,8 @@ function New-Task([string]$argsText, [int]$state, [int]$instCount) {
 function Run-Migrate($task, [string]$mode) {
     $regCalls = [System.Collections.Generic.List[int]]::new()
     $state = [pscustomobject]@{ current = $task }
-    $status = Get-SupervisorRegistrationStatus $state.current $expected $expectedAction $name $sid
-    $isPrior = ($status -ceq 'TASK_ACTION_ARGS_MISMATCH' -and (Get-SupervisorRegistrationStatus $state.current $expected $priorAction $name $sid) -ceq 'OK')
+    $status = Get-SupervisorRegistrationStatus $state.current $expected $expectedAction $name
+    $isPrior = ($status -ceq 'TASK_ACTION_ARGS_MISMATCH' -and (Get-SupervisorRegistrationStatus $state.current $expected $priorAction $name) -ceq 'OK')
     if ($mode -ceq 'inspect_recovery') {
         if ($status -cne 'OK' -and !$isPrior) { return @{ out = 'CONFLICT'; calls = @($regCalls) } }
         $inst = $state.current.GetInstances(0)
@@ -6870,7 +6874,7 @@ function Run-Migrate($task, [string]$mode) {
     if ($state.current.State -ne 3 -or $inst.Count -ne 0) { return @{ out = 'BUSY'; calls = @($regCalls) } }
     $regCalls.Add(52)
     $state.current = New-Task $newArgs 3 0
-    if ((Get-SupervisorRegistrationStatus $state.current $expected $expectedAction $name $sid) -cne 'OK') {
+    if ((Get-SupervisorRegistrationStatus $state.current $expected $expectedAction $name) -cne 'OK') {
         return @{ out = 'CONFLICT'; calls = @($regCalls) }
     }
     return @{ out = 'MIGRATED'; calls = @($regCalls) }
@@ -8280,12 +8284,8 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
         self.task.assert_not_called()
 
     def test_session_owner_profile_and_custody_fail_before_task_access(self):
-        for owner, name, result in (
-            (self.acq, "_interactive_session", 0),
-            (self.wake, "_windows_process_sid", "S-1-5-18"),
-        ):
-            with patch.object(owner, name, return_value=result):
-                self.assertEqual(self.invoke()["code"], "ENROLLMENT_IDENTITY_UNPROVEN")
+        with patch.object(self.acq, "_interactive_session", return_value=0):
+            self.assertEqual(self.invoke()["code"], "ENROLLMENT_IDENTITY_UNPROVEN")
         for owner, name, error, expected in (
             (self.acq, "_interactive_session", self.acq.AcquisitionBlocked, "ELEVATED_CHROME_DISALLOWED"),
             (self.acq, "_interactive_session", self.acq.AcquisitionBlocked, "WINDOWS_INTERACTIVE_REQUIRED"),
@@ -8910,11 +8910,18 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
 
     def test_start_requests_only_the_exact_demand_task_in_owner_session(self):
         powershell = self.local / "PowerShell" / "7" / "pwsh.exe"
+        launcher = self.acq._clean_launcher(self.owner, self.target, self.candidates)
+        gui, arguments = self.acq._clean_demand_action(powershell, launcher)
+        pin = self.acq._clean_demand_action_pin(gui, arguments)
         with patch.object(self.acq, "_powershell", return_value=powershell):
+            self.assertEqual(self.real_task(self.owner, self.target, self.candidates,
+                                            install=False, start=True), "START_NOT_ATTEMPTED")
+            self.native_run.assert_not_called()
             self.native_run.side_effect = None
             self.native_run.return_value = SimpleNamespace(returncode=0, stdout=b"START_REQUESTED")
             self.assertEqual(self.real_task(self.owner, self.target, self.candidates,
-                                            install=False, start=True), "START_REQUESTED")
+                                            install=False, start=True, action_pin=pin), "START_REQUESTED")
+        self.native_run.assert_called_once()
         task_call = self.native_run.call_args
         script, env = task_call.args[0][-1], task_call.kwargs["env"]
         self.assertEqual(env["AI_COMMERCE_TASK_POWERSHELL"], str(powershell))
@@ -8924,7 +8931,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
         self.assertEqual(env["AI_COMMERCE_TASK_INSTALL"], "0")
         self.assertIn("-Command", env["AI_COMMERCE_TASK_ARGUMENTS"])
         self.assertIn(".RunEx($null, 12, $session, $sid)", script)
-        self.assertIn(".RegisterTaskDefinition($name, $expected, 34, $sid, $null, 3, $sddl)", script)
+        self.assertIn(".RegisterTaskDefinition($name, $expected, 50, $sid, $null, 3, $null)", script)
         self.assertNotIn("Triggers.Create", script)
         self.assertNotIn("PT1M", script)
         self.assertNotRegex(script, r"Stop-Process|\.Stop\(|DeleteTask|TerminateProcess")
