@@ -4077,7 +4077,8 @@ function Get-AuthenticodeSignature($LiteralPath) {
     ("none", "DETERMINATE"), ("ran", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
     ("history", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
     ("action", "PROJECT_DEMAND_TASK_UNPROVEN"), ("instance", "PROJECT_DEMAND_TASK_UNPROVEN"),
-    ("d5", "PROJECT_DEMAND_TASK_UNPROVEN"), ("snapshot-drift", "DRIFT"),
+    ("d5", "PROJECT_DEMAND_TASK_UNPROVEN"), ("d5-isolated", "DETERMINATE"),
+    ("d5-drift", "DRIFT"), ("snapshot-drift", "DRIFT"),
 ])
 def test_project_rebind_old_disabled_task_marker_proof_offline(change, expected):
     """Execute the native snapshot functions against synthetic task and journal values."""
@@ -4098,10 +4099,12 @@ function Get-ReconcileDemandActionStatus($task) {
 }
 function Get-ResetSnapshot($task) { $task.Xml }
 function Get-ResetAutostartMarker($key) { $key.Pending }
-function Get-RebindD5 {
-    if ($case -ceq 'd5') { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
-    'ABSENT'
+function Read-Registration($name) {
+    if ($name -cne 'AI-Commerce-D5-CDP-AtLogon') { throw 'UNEXPECTED_READ' }
+    if ($case -like 'd5*') { return $d5Task }
 }
+function Get-ProjectD5Evidence($task) { $task.Isolation }
+$d5Task = [pscustomobject]@{ Isolation = if ($case -ne 'd5') { 'stable isolated 9333 action' } }
 $task = [pscustomobject]@{
     Xml = 'original task XML and ACL image'; Enabled = $false; State = 1
     LastRunTime = [datetime]'1999-11-30'; LastTaskResult = 0x41303; NumberOfMissedRuns = 0
@@ -4118,8 +4121,9 @@ try {
     $snapshot = Get-RebindSnapshot $task $state
     $prior = ConvertFrom-Json -InputObject $snapshot
     if (!$prior.pending -or !$prior.history.never -or $prior.task -cne $task.Xml) { throw 'BAD_PROOF' }
-    if ($case -ceq 'snapshot-drift') {
-        $task.Xml += '-changed'
+    if ($case -cin @('snapshot-drift', 'd5-drift')) {
+        if ($case -ceq 'd5-drift') { $d5Task.Isolation += '-changed' }
+        else { $task.Xml += '-changed' }
         if ((Get-RebindHash (Get-RebindSnapshot $task $state)) -cne (Get-RebindHash $snapshot)) { 'DRIFT' }
     } else { 'DETERMINATE' }
 } catch { $_.Exception.Message }
@@ -4183,6 +4187,9 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
         SimpleNamespace(returncode=0, stdout=b'{"task":"ABSENT","journal":"FRESH","d5":"ABSENT","backup":"JOURNAL_ABSENT","backup":"VALID_BUT_UNBOUND"}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"ABSENT","journal":"FRESH","d5":"ABSENT","backup":[]}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"ABSENT","journal":"FRESH","d5":"ABSENT"}'),
+        SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_EXE_PATH","d5_isolation":"VERIFIED"}'),
+        SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_SCRIPT","d5_isolation":"VERIFIED"}'),
+        SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_EXE_PATH","d5_isolation":"VERIFIED"}'),
     ))
     calls = []
 
@@ -4229,6 +4236,43 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
     specs = json.loads(kwargs["env"]["AI_COMMERCE_TASK_TRUSTED_POWERSHELLS"])
     assert [s["path"] for s in specs] == [str(pwsh_7), str(pwsh_77)]
     assert all(len(s["demand_sha256"]) == 64 for s in specs)
+    project_target = ca._ConfiguredDemandTarget(
+        target.executable, local / "AI-Commerce" / "ProjectChrome", target.profile_directory,
+        target.endpoint, target.port, local / "config.json", "a" * 64)
+    assert ca._clean_reconcile_read(owner, target, candidates, project_target=project_target) == {
+        "task": "DEMAND_READY", "journal": "FRESH", "d5": "UNVERIFIED_EXE_PATH", "d5_isolation": "VERIFIED",
+    }
+    assert calls[-1][1]["env"]["AI_COMMERCE_PROJECT_DEMAND_PROFILE"] == str(project_target.user_data_dir)
+    assert ca._clean_reconcile_read(owner, target, candidates, project_target=project_target) == fallback
+    assert ca._clean_reconcile_read(owner, target, candidates) == fallback
+
+
+_OFFLINE_SUPERVISOR_IDENTITY = r"""
+function Set-FakeSupervisorIdentity($task) {
+    $task.Definition.Principal.Id = 'WakeHubSupervisorOwner'
+    $task.Definition.Actions.Context = 'WakeHubSupervisorOwner'
+    $task.Definition.Actions.Entry.Arguments = $env:AI_COMMERCE_9444_SUPERVISOR_PRIOR_ARGUMENTS
+    $task.Definition.Actions.Entry.Path = $env:AI_COMMERCE_9444_SUPERVISOR_IMAGE
+    $task.Definition.Actions.Entry.WorkingDirectory = $env:AI_COMMERCE_9444_SUPERVISOR_ROOT
+    $task.Definition.Settings.ExecutionTimeLimit = 'PT0S'
+    $task.Definition.Settings | Add-Member NoteProperty Compatibility 2
+}
+"""
+
+
+def _offline_supervisor_pins():
+    from ai_commerce.hostops_v3 import personal
+
+    root = Path(r"C:\Fixture\Protected Workspace")
+    deps = Path(r"C:\Fixture\venv\Lib\site-packages")
+    return {
+        "AI_COMMERCE_9444_SUPERVISOR_IMAGE": r"C:\Fixture\Python\pythonw.exe",
+        "AI_COMMERCE_9444_SUPERVISOR_ROOT": str(root),
+        "AI_COMMERCE_9444_SUPERVISOR_ARGUMENTS": personal._supervisor_registration_arguments(
+            root, deps, personal._SUPERVISOR_BOOTSTRAP),
+        "AI_COMMERCE_9444_SUPERVISOR_PRIOR_ARGUMENTS": personal._supervisor_registration_arguments(
+            root, deps, personal._SUPERVISOR_BOOTSTRAP_PRIOR),
+    }
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell post-UNKNOWN reconciler")
@@ -4266,6 +4310,11 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
     ("legacy_not_ready_queued", "LEGACY_PT1M_NOT_READY", "FRESH", "ENABLED_ATTESTED"),
     ("task_absent", "ABSENT", "FRESH", "ENABLED_ATTESTED"),
     ("multiple_wakehub_candidates", "MULTIPLE_CANDIDATES", "COMPLETE", "ENABLED_ATTESTED"),
+    ("canonical_supervisor", "DEMAND_READY", "COMPLETE", "ENABLED_ATTESTED"),
+    ("supervisor_moved", "MULTIPLE_CANDIDATES", "COMPLETE", "ENABLED_ATTESTED"),
+    ("supervisor_wrong_owner", "MULTIPLE_CANDIDATES", "COMPLETE", "ENABLED_ATTESTED"),
+    ("supervisor_wrong_action", "MULTIPLE_CANDIDATES", "COMPLETE", "ENABLED_ATTESTED"),
+    ("supervisor_claim", "MULTIPLE_CANDIDATES", "COMPLETE", "ENABLED_ATTESTED"),
     ("rogue_aicommerce_9444_candidate", "MULTIPLE_CANDIDATES", "COMPLETE", "ENABLED_ATTESTED"),
     ("benign_ef02_task_with_9444_timestamp", "DEMAND_READY", "COMPLETE", "ENABLED_ATTESTED"),
     ("malicious_trigger_two_triggers", "CONFLICT_TRIGGER_COUNT", "FRESH", "ENABLED_ATTESTED"),
@@ -4291,6 +4340,10 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
     ("legacy_pwsh77_workdir_mismatch", "CONFLICT_LEGACY_WORKDIR", "FRESH", "ENABLED_ATTESTED"),
     ("d5_pwsh_unverified_unsigned", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE"),
     ("d5_untrusted_exe_powershell51", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
+    ("d5_stale_isolated", "DEMAND_READY", "FRESH", "UNVERIFIED_EXE_PATH"),
+    ("d5_stale_busy", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
+    ("d5_stale_foreign", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
+    ("d5_stale_project_profile", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
     ("d5_pwsh_script_9444_contamination", "DEMAND_READY", "COMPLETE", "UNVERIFIED_SCRIPT"),
     ("d5_pwsh_script_malicious_ast", "DEMAND_READY", "COMPLETE", "UNVERIFIED_SCRIPT"),
     ("d5_pwsh_script_bad_custody", "DEMAND_READY", "COMPLETE", "UNVERIFIED_CUSTODY"),
@@ -4301,7 +4354,7 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
     ("d5_disabled_active_instance", "DEMAND_READY", "COMPLETE", "UNVERIFIED_STATE"),
     ("d5_multiple_candidates", "DEMAND_READY", "COMPLETE", "UNVERIFIED_MULTIPLE"),
     ("d5_moved_subfolder", "DEMAND_READY", "COMPLETE", "UNVERIFIED_MOVED"),
-    ("d5_xml_contaminated", "DEMAND_READY", "COMPLETE", "UNVERIFIED_BASE"),
+    ("d5_xml_contaminated", "MULTIPLE_CANDIDATES", "COMPLETE", "UNVERIFIED_BASE"),
 ])
 def test_clean_9444_reconcile_script_offline(case, expected_task, expected_journal, expected_d5):
     import hashlib
@@ -4354,6 +4407,8 @@ def test_clean_9444_reconcile_script_offline(case, expected_task, expected_journ
             else malicious_script if case == "d5_pwsh_script_malicious_ast"
             else good_script
         )
+        if case == "d5_stale_project_profile":
+            script_body = script_body.replace("D5-Chrome-9333", "ProjectChrome\\UserData")
         d5_script.write_text(script_body, encoding="utf-8")
         functions = ca._CLEAN_9444_TASK_RECONCILE_SCRIPT.split("\nfunction Read-Registration", 1)[1]
         seam = "\n$registered = Read-Registration"
@@ -4463,7 +4518,8 @@ function New-FakeWakeTask($demand, $argsText = 'demand-args-0', $enabled = $true
     $triggers | Add-Member ScriptMethod Item { $this.Entry }
     $settings = $expected.Settings.PSObject.Copy()
     $settings.Enabled = $enabled
-    $task = [pscustomobject]@{ Name = $taskName; Enabled = $enabled; State = $state; Instances = $instances
+    $task = [pscustomobject]@{ Name = $taskName; Path = '\' + $taskName
+        Enabled = $enabled; State = $state; Instances = $instances
         Xml = '<Task><URI>\' + $taskName + '</URI></Task>'; Sddl = $sddl
         Definition = [pscustomobject]@{ Principal = $expected.Principal.PSObject.Copy()
             Settings = $settings; Actions = $actions; Triggers = $triggers } }
@@ -4488,6 +4544,7 @@ function New-FakeD5Task($enabled = $true, $state = 3, $exePath = $chromePath, $a
     $triggers | Add-Member ScriptMethod Item { $this.Entry }
     $principal = [pscustomobject]@{ Id = 'D5Owner'; UserId = $sid; LogonType = 3; RunLevel = 0; GroupId = $null }
     $task = [pscustomobject]@{ Name = $taskName; Enabled = $enabled; State = $state; Instances = $instances
+        LastRunTime = [datetime]'1999-11-30'; LastTaskResult = 0x41303
         Xml = '<Task><RegistrationInfo><URI>\' + $taskName + '</URI></RegistrationInfo></Task>'
         Sddl = $d5Sddl; Definition = [pscustomobject]@{ Principal = $principal
             Settings = [pscustomobject]@{}; Actions = $actions; Triggers = $triggers } }
@@ -4504,6 +4561,31 @@ $script:d5 = New-FakeD5Task -enabled $true -state 3 -exePath $trustedPowerShellP
 $script:extraTasks = @()
 $script:subFolderTasks = @()
 $script:values = @{ DemandMigrationRollback = $validRollback; DemandMigrationComplete = 1 }
+
+if ($case -eq 'canonical_supervisor' -or $case -like 'supervisor_*' -or $case -eq 'd5_stale_isolated') {
+    $supervisor = New-FakeWakeTask -demand $true -state 4 -instances 1 -taskName 'AI-Commerce-WakeHub-Supervisor'
+    Set-FakeSupervisorIdentity $supervisor
+    if ($case -eq 'canonical_supervisor') {
+        $supervisor.Definition.Actions.Entry.Arguments = $env:AI_COMMERCE_9444_SUPERVISOR_ARGUMENTS
+    }
+    $script:extraTasks = @($supervisor)
+    if ($case -eq 'supervisor_moved') {
+        $supervisor.Path = '\Other\' + $supervisor.Name
+        $script:extraTasks = @()
+        $script:subFolderTasks = @($supervisor)
+    }
+    if ($case -eq 'supervisor_wrong_owner') { $supervisor.Sddl = $sddl.Replace('O:' + $sid, 'O:SY') }
+    if ($case -eq 'supervisor_wrong_action') { $supervisor.Definition.Actions.Entry.Arguments += ' extra' }
+    if ($case -eq 'supervisor_claim') { $supervisor.Xml = '<Task>--remote-debugging-port=9444</Task>' }
+}
+if ($case -like 'd5_stale_*') {
+    $env:AI_COMMERCE_PROJECT_DEMAND_PROFILE = Join-Path $aiRoot 'ProjectChrome\UserData'
+    $script:stalePath = Join-Path ([IO.Path]::GetDirectoryName($trustedPowerShellDirs[0])) '7.999999\pwsh.exe'
+    $oldPath = if ($case -eq 'd5_stale_foreign') { 'C:\Foreign\pwsh.exe' } else { $script:stalePath }
+    $script:d5 = New-FakeD5Task -exePath $oldPath -argsOverride $pwshFileArgs `
+        -instances ([int]($case -eq 'd5_stale_busy'))
+    if ($case -eq 'd5_stale_isolated') { $script:values = @{ AutostartPending = 1 } }
+}
 
 switch ($case) {
     'demand_ready_77_complete_d5_disabled' {
@@ -4830,7 +4912,7 @@ $registry | Add-Member ScriptMethod SetValue { $script:regWrites++; throw 'Never
 $registry | Add-Member ScriptMethod DeleteValue { $script:regWrites++; throw 'Never delete registry' }
 $registry | Add-Member ScriptMethod Dispose {}
 
-$folder = [pscustomobject]@{}
+$folder = [pscustomobject]@{ Path = '\' }
 $folder | Add-Member ScriptMethod GetTask {
     param($taskName)
     if ($taskName -ceq 'AI-Commerce-D5-CDP-AtLogon') { return $script:d5 }
@@ -4845,8 +4927,9 @@ $folder | Add-Member ScriptMethod GetTasks {
     $list += $script:extraTasks
     return ,$list
 }
-$subFolder = [pscustomobject]@{ Name = 'AI-Commerce' }
+$subFolder = [pscustomobject]@{ Path = '\Other' }
 $subFolder | Add-Member ScriptMethod GetTasks { param($flags) return ,$script:subFolderTasks }
+$subFolder | Add-Member ScriptMethod GetFolders { param($flags) return ,@() }
 $folder | Add-Member ScriptMethod GetFolders {
     param($flags)
     if ($script:subFolderTasks.Count) { return ,@($subFolder) }
@@ -4877,6 +4960,8 @@ function Test-TrustedPowerShell($path) {
 }
 $realCustody = (Get-Item function:Get-AttestedPathCustodySddl).ScriptBlock
 function Get-AttestedPathCustodySddl($path, $allowedOwners, $expectFile = $false) {
+    if ($case -like 'd5_stale_*' -and !$expectFile -and
+        $path -ieq [IO.Path]::GetDirectoryName($trustedPowerShellDirs[0])) { return 'test-install-custody' }
     $full = [IO.Path]::GetFullPath($path).TrimEnd([char]92)
     $rootPrefix = [IO.Path]::GetFullPath($script:d5RootDir).TrimEnd([char]92)
     if ($full -ieq $rootPrefix -or $full.StartsWith($rootPrefix + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -4919,7 +5004,9 @@ function Get-AttestedPathCustodySddl($path, $allowedOwners, $expectFile = $false
 """
         functions = functions.replace(seam, overrides + seam, 1)
         env = ca._child_environment()
+        env.update(_offline_supervisor_pins())
         env.update(
+            AI_COMMERCE_TASK_POWERSHELL=str(real_pwsh),
             AI_COMMERCE_TASK_TRUSTED_POWERSHELLS=specs,
             AI_COMMERCE_TASK_HISTORICAL_WORKDIR=str(historical_dir),
             TEST_HISTORICAL_WORKDIR=str(historical_dir),
@@ -4948,7 +5035,7 @@ function Get-AttestedPathCustodySddl($path, $allowedOwners, $expectFile = $false
         if case in forensic_backups:
             forensic_prefix = ca._CLEAN_9444_FORENSIC_READ_SCRIPT.removesuffix(ca._CLEAN_9444_TASK_RECONCILE_SCRIPT)
         harness_script = (
-            forensic_prefix + f"$case = '{case}'\n" + fixture
+            forensic_prefix + f"$case = '{case}'\n" + _OFFLINE_SUPERVISOR_IDENTITY + fixture
             + "\n$outJson = & {\nfunction Read-Registration" + functions.replace("; exit", "; return")
             + "\n}\n"
             + "@{ out = ($outJson | ConvertFrom-Json); writes = $script:writes; regWrites = $script:regWrites;"
@@ -4968,6 +5055,8 @@ function Get-AttestedPathCustodySddl($path, $allowedOwners, $expectFile = $false
     assert result.returncode == 0 and not result.stderr, result.stderr
     observed = json.loads(result.stdout)
     expected = {"task": expected_task, "journal": expected_journal, "d5": expected_d5}
+    if case == "d5_stale_isolated":
+        expected["d5_isolation"] = "VERIFIED"
     if case in forensic_backups:
         expected["backup"] = forensic_backups[case]
     assert observed == {
@@ -4979,10 +5068,13 @@ function Get-AttestedPathCustodySddl($path, $allowedOwners, $expectFile = $false
 _RESET_OFFLINE_CASES = (
     ("owned_acl_and_old_definition", "TASK_RESET_VERIFIED", 1, ("wake:34",), "TASK_RESET_ALREADY_READY"),
     ("already_ready", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
+    ("already_ready_supervisor", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
     ("already_ready_pending", "TASK_RESET_ALREADY_READY", 0, (), "TASK_RESET_ALREADY_READY"),
     ("historical_d5", "TASK_RESET_VERIFIED", 1, ("wake:34",), "TASK_RESET_ALREADY_READY"),
     ("foreign_candidate", "AUTOSTART_CONFLICT", 0, (), None),
     ("competing_action", "AUTOSTART_CONFLICT", 0, (), None),
+    ("supervisor_claim", "AUTOSTART_CONFLICT", 0, (), None),
+    ("supervisor_wrong_action", "AUTOSTART_CONFLICT", 0, (), None),
     ("nested_alias", "AUTOSTART_CONFLICT", 0, (), None),
     ("foreign_owner", "AUTOSTART_CONFLICT", 0, (), None),
     ("missing_owner", "AUTOSTART_CONFLICT", 0, (), None),
@@ -5074,7 +5166,18 @@ $aiRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'AI-C
 $d5Profile = Join-Path $aiRoot 'D5-Chrome-9333'
 $chromePath = Join-Path $aiRoot 'StubChrome.exe'
 $env:AI_COMMERCE_TASK_REGISTRY = 'OFFLINE-RESET-ONLY'
-if ($case -in @('already_ready', 'already_ready_pending')) { $script:wake = New-ResetTask $name $expected }
+if ($case -like 'already_ready*') { $script:wake = New-ResetTask $name $expected }
+if ($case -eq 'already_ready_supervisor' -or $case -like 'supervisor_*') {
+    $supervisorName = 'AI-Commerce-WakeHub-Supervisor'
+    $supervisor = New-ResetTask $supervisorName (New-ResetDefinition 'WakeHubSupervisorOwner' '' '' '' 0 $null)
+    Set-FakeSupervisorIdentity $supervisor
+    $supervisor.State = 4
+    $supervisor.InstanceCount = 1
+    if ($case -eq 'supervisor_wrong_action') { $supervisor.Definition.Actions.Entry.Arguments += ' extra' }
+    if ($case -eq 'supervisor_claim') {
+        $supervisor | Add-Member -Force NoteProperty Xml '<Task>--remote-debugging-port=9444</Task>'
+    }
+}
 if ($case -eq 'owned_acl_and_old_definition') {
     $script:wake.Sddl += '(A;;GA;;;' + $foreignSid + ')'
     $script:wake.Definition.Actions.Item(1).Arguments = 'obsolete action'
@@ -5127,6 +5230,7 @@ $folder | Add-Member ScriptMethod GetTask {
 $folder | Add-Member ScriptMethod GetTasks {
     param($flags)
     $tasks = @($script:wake; $script:d5)
+    if ($supervisor) { $tasks += $supervisor }
     $tasks += @($script:otherNames | ForEach-Object { [pscustomobject]@{ Name = $_; Xml = '<Task/>' } })
     if ($case -eq 'competing_action') {
         $tasks += [pscustomobject]@{ Name = 'AI-Commerce-Other'; Xml = '<Task>--remote-debugging-port=9444</Task>' }
@@ -5196,7 +5300,7 @@ function New-FakeResetKey($values) {
     return $key
 }
 $script:prior = New-FakeResetKey @{ DemandMigrationRollback = 'original #1270 journal'; DemandMigrationComplete = 1 }
-if ($case -ne 'already_ready') { $script:prior.Values['AutostartPending'] = 1 }
+if ($case -cnotin @('already_ready', 'already_ready_supervisor')) { $script:prior.Values['AutostartPending'] = 1 }
 $script:resetJournal = $null
 function New-FakeResetJournal($keyName) {
     if ($keyName -cne 'OFFLINE-RESET-ONLY-TaskReset' -or $script:resetJournal) { throw 'Unexpected journal create' }
@@ -5225,7 +5329,8 @@ def test_clean_9444_reset_offline(case, code, deletes, registrations, second):
         script = script.replace(original, fake)
     assert "Registry]::CurrentUser" not in script
     harness = (
-        f"$case = '{case}'\n$retry = $" + str(second is not None).lower() + "\n" + _RESET_OFFLINE_SCHEDULER
+        f"$case = '{case}'\n$retry = $" + str(second is not None).lower() + "\n"
+        + _OFFLINE_SUPERVISOR_IDENTITY + _RESET_OFFLINE_SCHEDULER
         + "\n$reset = {\n" + script.replace("; exit", "; return") + "\n}\n"
         + r"""
 $first = & $reset
@@ -5252,6 +5357,7 @@ $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
 """
     )
     env = ca._child_environment()
+    env.update(_offline_supervisor_pins())
     env.update(AI_COMMERCE_TASK_POWERSHELL=str(real_pwsh),
                TEST_RESET_PYTHONW=str(Path(sys._base_executable).with_name("pythonw.exe")))
     stdin_runner = (
@@ -5276,7 +5382,7 @@ $backupWake = if ($backup) { $backup.WakeHub | ConvertFrom-Json }
     journaled = reconciled or code == "UNKNOWN_EFFECT"
     assert observed["complete"] == (1 if reconciled else None)
     assert observed["backupMatches"] == journaled
-    assert observed["autostartPending"] == (not reconciled and case != "already_ready")
+    assert observed["autostartPending"] == (not reconciled and case not in {"already_ready", "already_ready_supervisor"})
     assert all(observed[field] for field in ("d5XmlPreserved", "d5TriggerPreserved",
                                             "d5AclPreserved", "d5StatePreserved"))
     events = observed["events"]

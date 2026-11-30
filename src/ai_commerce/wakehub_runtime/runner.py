@@ -2157,12 +2157,14 @@ def _project_chrome_config_digest(owner: tuple, env: chrome_acquisition.ChromeEn
 def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_held: bool = False) -> str:
     """Check an idle, exact native demand task and return its expected action pin."""
     acq = chrome_acquisition
-    receipt = acq._clean_reconcile_read(owner, target, candidates)
+    project = isinstance(target, acq._ConfiguredDemandTarget)
+    receipt = acq._clean_reconcile_read(owner, target, candidates, project_target=target) if project else (
+        acq._clean_reconcile_read(owner, target, candidates))
     task = receipt.get("task")
     _require(task != "DEMAND_DISABLED", "CHROME_DEMAND_TASK_DISABLED")
     _require(task != "DEMAND_NOT_READY", "CHROME_DEMAND_TASK_BUSY")
-    _require(task == "DEMAND_READY" and receipt.get("journal") in ("FRESH", "COMPLETE")
-             and receipt.get("d5") in ("ABSENT", "ENABLED_ATTESTED", "DISABLED_ATTESTED"),
+    isolated = (acq._project_d5_isolated(receipt) if project else receipt.get("d5") in acq._CLEAN_ATTESTED_D5)
+    _require(task == "DEMAND_READY" and receipt.get("journal") in ("FRESH", "COMPLETE") and isolated,
              "CHROME_DEMAND_TASK_UNPROVEN")
     _require(acq._clean_task(owner, target, candidates, install=False) == "ALREADY_ENROLLED",
              "CHROME_DEMAND_TASK_UNPROVEN")
@@ -2171,6 +2173,8 @@ def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_h
     # Probe the existing launch lane. Release it before RunEx so the demand
     # action can acquire its own mutex and perform its native checks.
     with nullcontext() if launch_slot_held else acq._clean_supervisor_slot():
+        if project:
+            _require(not acq._clean_launch_pending(), _LAUNCH_UNKNOWN)
         _require(not acq._clean_pending(acq._CLEAN_TASK_PENDING), "CHROME_DEMAND_TASK_UNRESOLVED")
     return digest([str(gui), arguments])
 
@@ -2187,12 +2191,12 @@ def _project_demand_preflight(owner: tuple, env: chrome_acquisition.ChromeEnviro
             if acq._clean_launch_pending():
                 raise RuntimeHold(_LAUNCH_UNKNOWN) from None
             marker = acq._clean_autostart_marker()
-            old = acq._clean_reconcile_read(owner, *acq._clean_target(owner))
+            old = acq._clean_reconcile_read(owner, *acq._clean_target(owner), project_target=target)
             _require(not acq._clean_launch_pending() and acq._clean_autostart_marker() == marker,
                      _LAUNCH_UNKNOWN)
             old_idle = (old.get("task") in ("DEMAND_READY", "DEMAND_DISABLED", "LEGACY_PT1M_DISABLED")
                         and old.get("journal") in ("FRESH", "COMPLETE")
-                        and old.get("d5") in ("ABSENT", "ENABLED_ATTESTED", "DISABLED_ATTESTED"))
+                         and acq._project_d5_isolated(old))
             _require(marker == "ABSENT" or (marker == "PRESENT" and old_idle), _LAUNCH_UNKNOWN)
             if marker == "PRESENT":
                 raise RuntimeHold("PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED") from None

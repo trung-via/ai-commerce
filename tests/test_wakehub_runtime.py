@@ -16,6 +16,7 @@ import hmac
 import io
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import sqlite3
@@ -9866,15 +9867,18 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         f.activate()
 
 
-@pytest.mark.parametrize(("marker", "launch_pending", "task", "code"), [
-    ("PRESENT", False, "DEMAND_DISABLED", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
-    ("PRESENT", True, "DEMAND_DISABLED", r._LAUNCH_UNKNOWN),
-    ("PRESENT", False, "DEMAND_NOT_READY", r._LAUNCH_UNKNOWN),
-    ("UNVERIFIED", False, "DEMAND_DISABLED", r._LAUNCH_UNKNOWN),
-    ("ABSENT", False, "DEMAND_DISABLED", "PROJECT_DEMAND_TASK_REBIND_REQUIRED"),
+@pytest.mark.parametrize(("marker", "launch_pending", "task", "d5_isolation", "code"), [
+    ("PRESENT", False, "DEMAND_DISABLED", "VERIFIED", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
+    ("PRESENT", True, "DEMAND_DISABLED", "VERIFIED", r._LAUNCH_UNKNOWN),
+    ("PRESENT", False, "DEMAND_NOT_READY", "VERIFIED", r._LAUNCH_UNKNOWN),
+    ("PRESENT", False, "DEMAND_DISABLED", None, r._LAUNCH_UNKNOWN),
+    ("UNVERIFIED", False, "DEMAND_DISABLED", "VERIFIED", r._LAUNCH_UNKNOWN),
+    ("ABSENT", False, "DEMAND_DISABLED", "VERIFIED", "PROJECT_DEMAND_TASK_REBIND_REQUIRED"),
+    ("ABSENT", False, "DEMAND_READY", "VERIFIED", None),
+    ("ABSENT", True, "DEMAND_READY", "VERIFIED", r._LAUNCH_UNKNOWN),
 ])
 def test_project_demand_pins_active_config_and_fences_old_task(
-        synthetic_project_activation, monkeypatch, marker, launch_pending, task, code):
+        synthetic_project_activation, monkeypatch, marker, launch_pending, task, d5_isolation, code):
     f = synthetic_project_activation
     acq = r.chrome_acquisition
     old = f.supervisor.i["environment"]
@@ -9891,19 +9895,30 @@ def test_project_demand_pins_active_config_and_fences_old_task(
     monkeypatch.setattr(acq, "_clean_launch_pending", lambda: launch_pending)
     monkeypatch.setattr(acq, "_clean_autostart_marker", lambda: marker)
 
-    def reconcile(actual_owner, target, candidates):
+    def reconcile(actual_owner, target, candidates, *, project_target):
         assert actual_owner == owner and candidates == (old.executable,)
-        return dict(task=task if target.user_data_dir == old.user_data_dir else "CONFLICT_DEMAND_ARGS",
-                    journal="FRESH", d5="ABSENT")
+        assert project_target == selected
+        state = task if target.user_data_dir == old.user_data_dir or task == "DEMAND_READY" else "CONFLICT_DEMAND_ARGS"
+        result = dict(task=state, journal="FRESH", d5="UNVERIFIED_EXE_PATH")
+        if d5_isolation:
+            result["d5_isolation"] = d5_isolation
+        return result
 
     monkeypatch.setattr(acq, "_clean_reconcile_read", reconcile)
+    monkeypatch.setattr(acq, "_clean_task", lambda *args, **kwargs: "ALREADY_ENROLLED")
+    monkeypatch.setattr(acq, "_demand_powershell", lambda *args: Path("fixture-pwsh.exe"))
+    monkeypatch.setattr(acq, "_clean_demand_action", lambda *args: (Path("fixture-pythonw.exe"), "demand"))
+    monkeypatch.setattr(acq, "_clean_pending", lambda name: marker != "ABSENT")
     selected, candidates = r._demand_target(owner, env, project_root=f.root)
     assert selected.command() == env.command() and selected.config_sha256 == r.bytes_digest(config_path.read_bytes())
     launcher = acq._clean_launcher(owner, selected, candidates)
     assert str(env.user_data_dir) in launcher and selected.config_sha256 in launcher
     assert "if ($pending) { throw 'UNKNOWN_EFFECT' }\n    $browser = Read-Chrome" in launcher
-    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+    if code is None:
         r._project_demand_preflight(owner, env, f.root)
+    else:
+        with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+            r._project_demand_preflight(owner, env, f.root)
     assert f.supervisor.requests == [] and f.deployment == {}
 
 
@@ -9937,10 +9952,10 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
     monkeypatch.setattr(r, "_demand_target", demand_target)
     state = "old"
 
-    def ready(*args):
-        if state != "ready":
-            raise r.RuntimeHold("CHROME_DEMAND_TASK_UNPROVEN")
-        return "task-pin"
+    def reconcile(actual_owner, actual, executables, *, project_target):
+        assert (actual_owner, actual, executables, project_target) == (owner, target, candidates, target)
+        return dict(task="DEMAND_READY" if state == "ready" else "CONFLICT_DEMAND_ARGS",
+                    journal="FRESH", d5="UNVERIFIED_EXE_PATH", d5_isolation="VERIFIED")
 
     def rebind(actual_owner, actual, executables, *, snapshot=None):
         nonlocal state
@@ -9963,7 +9978,11 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
         if (fault, len(authorized)) in (("pre-write-authority", 3), ("post-write-authority", 4)):
             raise r.RuntimeHold("SOURCE_CUSTODY_UNVERIFIED")
 
-    monkeypatch.setattr(r, "_ready_demand_task", ready)
+    monkeypatch.setattr(acq, "_clean_reconcile_read", reconcile)
+    monkeypatch.setattr(acq, "_clean_task", lambda *args, **kwargs: "ALREADY_ENROLLED")
+    monkeypatch.setattr(acq, "_demand_powershell", lambda *args: Path("fixture-pwsh.exe"))
+    monkeypatch.setattr(acq, "_clean_demand_action", lambda *args: (Path("fixture-pythonw.exe"), "demand"))
+    monkeypatch.setattr(acq, "_clean_pending", lambda name: False)
     monkeypatch.setattr(acq, "_clean_project_rebind", rebind)
 
     def run():
