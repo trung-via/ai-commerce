@@ -36,13 +36,16 @@ def test_windows_tcp_table_keeps_both_families_and_filters_only_port():
         ca._tcp_listener_rows(rows6[:-1], socket.AF_INET6, 9444)
 
 
-def test_windows_inventory_retains_process_rows_and_checks_tcp_stability(monkeypatch):
+@pytest.mark.parametrize("demand_claims", [False, True])
+def test_windows_inventory_retains_process_rows_and_checks_tcp_stability(monkeypatch, demand_claims):
     listener = {"LocalAddress": "127.0.0.1", "LocalPort": 9444, "OwningProcess": 123}
     processes = [{
         "ProcessId": pid, "ParentProcessId": 123 if pid > 123 else 1, "SessionId": 7,
-        "CommandLine": "chrome.exe --remote-debugging-port=9444" if pid == 123 else "chrome.exe --type=renderer",
+        "CommandLine": ("chrome.exe --remote-debugging-port=9444" if pid in (123, 125)
+                        else "chrome.exe --type=renderer"),
         "ExecutablePath": r"C:\example\chrome.exe", "CreationDate": "2026-11-26T01:00:00Z",
     } for pid in range(123, 223)]
+    processes[2]["ParentProcessId"] = 124
     query = Mock(return_value=[listener])
     monkeypatch.setattr(ca, "_windows_tcp_listeners", query)
     monkeypatch.setattr(ca, "_powershell", lambda: Path("pwsh.exe"))
@@ -55,12 +58,13 @@ def test_windows_inventory_retains_process_rows_and_checks_tcp_stability(monkeyp
 
     read = Mock(side_effect=read_owners)
     monkeypatch.setattr(ca, "_windows_process_owners", read)
-    result = ca._query_windows(9444)
+    result = ca._query_windows(9444, demand_claims=demand_claims)
     assert result["listeners"] == [listener]
+    expected = processes[:3] if demand_claims else processes
     assert result["processes"] == [
-        {**row, "OwnerSid": "S-1-5-21-101-202-303-1001"} for row in processes
+        {**row, "OwnerSid": "S-1-5-21-101-202-303-1001"} for row in expected
     ]
-    read.assert_called_once()
+    read.assert_called_once_with(result["processes"])
     run.assert_called_once()
     script = run.call_args.args[0][-1]
     assert script.startswith(ca._POWERSHELL_TASK_READ_PREAMBLE)
@@ -69,7 +73,7 @@ def test_windows_inventory_retains_process_rows_and_checks_tcp_stability(monkeyp
 
     query.side_effect = [[listener], [listener, {**listener, "LocalAddress": "::"}]]
     with pytest.raises(ca.AcquisitionBlocked, match="^CHROME_OBSERVATION_CHANGED$"):
-        ca._query_windows(9444)
+        ca._query_windows(9444, demand_claims=demand_claims)
 
 
 def test_listener_only_windows_inventory_queries_one_pid_and_keeps_native_creation(monkeypatch):
@@ -4100,114 +4104,111 @@ function Get-AuthenticodeSignature($LiteralPath) {
 
 
 @pytest.mark.parametrize("change, expected", [
-    ("none", "DETERMINATE"), ("ran", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
-    ("history", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
-    ("pending-missed", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
-    ("no-pending-old-history", "DETERMINATE"), ("case-only", "DETERMINATE"),
-    ("action", "PROJECT_DEMAND_TASK_UNPROVEN"), ("instance", "PROJECT_DEMAND_TASK_UNPROVEN"),
-    ("workdir", "PROJECT_DEMAND_TASK_UNPROVEN"),
-    ("d5", "PROJECT_DEMAND_TASK_UNPROVEN"), ("d5-isolated", "DETERMINATE"),
-    ("d5-drift", "DRIFT"), ("snapshot-drift", "DRIFT"), ("reset-journal-drift", "DRIFT"),
-    ("target-drift", "DRIFT"), ("reset-incomplete", "UNKNOWN_EFFECT"),
+    ("old-shell", "REBIND"), ("historic-owner", "REBIND"), ("metadata", "REBIND"), ("case-only", "REBIND"),
+    ("current", "READY"), ("current-blocked", "UNPROVEN"),
+    ("wrong-action", "UNPROVEN"), ("wrong-workdir", "UNPROVEN"),
+    ("instance", "UNPROVEN"), ("trigger", "UNPROVEN"), ("owner", "UNPROVEN"),
+    ("competing-task", "UNPROVEN"), ("opaque-legacy", "UNPROVEN"),
+    ("launch-pending", "UNKNOWN"), ("install-pending", "UNKNOWN"),
+    ("reset-incomplete", "UNKNOWN"), ("rebind-incomplete", "UNKNOWN"),
+    ("completed-current", "READY"), ("completed-rebind", "HISTORY_OCCUPIED"),
 ])
-def test_project_rebind_old_disabled_task_marker_proof_offline(change, expected):
-    """Execute the native snapshot functions against synthetic task and journal values."""
+def test_project_demand_uses_current_task_and_preserves_pending_offline(change, expected):
     shell = shutil.which("pwsh")
-    if not shell:
-        pytest.skip("PowerShell 7 not installed")
-    script = ca._CLEAN_9444_PROJECT_REBIND.split("function Get-RebindHash", 1)[1]
-    functions = "function Get-RebindHash" + script.split("\n$key = $null", 1)[0]
+    if not shell or os.name != "nt":
+        pytest.skip("Windows PowerShell 7 path semantics required")
+
+    native = ca._CLEAN_9444_PROJECT_REBIND
+
+    def functions(script, start, end):
+        return script[script.index(start):script.index(end, script.index(start))]
+
+    logic = (
+        functions(native, "function Test-RegistrationBase", "function Test-SignedExecutable")
+        + functions(native, "function Test-Registration(", "function Test-LegacyRegistration")
+        + functions(native, "function Test-Ready(", "function Get-MigrationState")
+        + functions(native, "function Get-D5ActionResult", "function Get-D5Attestation(")
+        + functions(native, "function Test-9444TaskClaim", "function Test-ProjectDemandIsolation")
+        + functions(native, "function Test-ProjectDemandIsolation", "$key = $null\n$reserved")
+    )
     harness = r"""
 $ErrorActionPreference = 'Stop'
-$journalState = if ($case -ceq 'history') { 'COMPLETE' } else { 'FRESH' }
-$env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-$trustedPowerShellPaths = @('bootstrap-pwsh.exe', 'registered-pwsh.exe')
-$env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_0 = 'bootstrap-action'
-$env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_1 = 'registered-shell-action'
-function Test-ResetIdle($task) { !$task.Enabled -and $task.State -eq 1 -and $case -cne 'instance' }
-function Get-ReconcileRegistrationBaseStatus($task) { 'OK' }
-function Get-ReconcileDemandActionStatus($task, $allowProjectPrior, $shell) {
-    $actual = $task.Definition.Actions.Item(1)
-    if ($case -ceq 'action' -or $actual.Path -ine $action.Path -or $actual.WorkingDirectory -ine $action.WorkingDirectory) {
-        return 'CONFLICT_DEMAND_ARGS'
-    }
-    $shell.Value = $trustedPowerShellPaths[1]
-    'OK'
-}
-function Get-ResetSnapshot($task, $checkD5, $readDescriptor) {
-    if (!$checkD5 -or $readDescriptor) { throw 'BAD_SCOPE' }
-    $task.Xml
-}
-function Get-ResetAutostartMarker($key) { $key.Pending }
-function Read-ResetJournal { $resetJournal }
-function Read-Registration($name) {
-    if ($name -cne 'AI-Commerce-D5-CDP-AtLogon') { throw 'UNEXPECTED_READ' }
-    if ($case -like 'd5*') { return $d5Task }
-}
-function Get-ProjectD5Evidence($task) { $task.Isolation }
-$d5Task = [pscustomobject]@{ Isolation = if ($case -ne 'd5') { 'stable isolated 9333 action' } }
-$action = [pscustomobject]@{ Path = 'C:\Python\pythonw.exe'; WorkingDirectory = 'C:\Python' }
-$actions = [pscustomobject]@{ Entry = $action.PSObject.Copy() }
+$name = 'AI-Commerce-WakeHub-9444-Clean-S-1-5-21-42'
+$sid = 'S-1-5-21-42'
+$env:AI_COMMERCE_TASK_CONFIGURED_SHA = 'a' * 64
+$env:AI_COMMERCE_PROJECT_DEMAND_PRIOR = 'fixed launcher: {shell-slot} immutable trailer'
+$env:AI_COMMERCE_PROJECT_DEMAND_PRIOR_OWNER = 'fixed owner: {historical-sid} {shell-slot} immutable trailer'
+$action = @{ Path = 'C:\Python\pythonw.exe'; WorkingDirectory = 'C:\Python'; Arguments = 'current launcher' }
+$entry = @{ Type = 0; Path = $action.Path; WorkingDirectory = $action.WorkingDirectory;
+    Arguments = 'fixed launcher: 7.7.2 immutable trailer' }
+$actions = [pscustomobject]@{ Count = 1; Context = 'OwnerLabel'; Entry = $entry }
 $actions | Add-Member ScriptMethod Item { param($i) $this.Entry }
-if ($case -ceq 'workdir') { $actions.Entry.WorkingDirectory = 'C:\Other' }
-if ($case -ceq 'case-only') {
-    $actions.Entry.Path = $action.Path.ToUpperInvariant()
-    $actions.Entry.WorkingDirectory = $action.WorkingDirectory.ToLowerInvariant()
+$settings = @{ Enabled = $true; AllowDemandStart = $true; MultipleInstances = 2; RestartCount = 0;
+    ExecutionTimeLimit = 'PT2M'; Hidden = $true; AllowHardTerminate = $false; WakeToRun = $true }
+$principal = @{ UserId = $sid; Id = 'OwnerLabel'; LogonType = 3; RunLevel = 0 }
+$task = [pscustomobject]@{ Name = $name; Path = '\' + $name; Enabled = $true; State = 3; Instances = 0;
+    Definition = @{ Principal = $principal; Actions = $actions; Settings = $settings; Triggers = @() } }
+$task | Add-Member ScriptMethod GetInstances { param($flags) [pscustomobject]@{ Count = $this.Instances } }
+$legacy = [pscustomobject]@{ Name = 'Moved-D5-CDP-AtLogon'; Enabled = $false; State = 1; Instances = 0 }
+$legacy | Add-Member ScriptMethod GetInstances { param($flags) [pscustomobject]@{ Count = $this.Instances } }
+$competing = [pscustomobject]@{ Name = 'Other-Task'; Xml = '<Arguments>--remote-debugging-port=9444</Arguments>' }
+function Get-ReconcileRelevantTasks {
+    @{ Task = $task; Root = $true }
+    @{ Task = $legacy; Root = $false }
+    if ($case -ceq 'competing-task') { @{ Task = $competing; Root = $true } }
 }
-$task = [pscustomobject]@{
-    Xml = 'original task XML'; Enabled = $false; State = 1
-    LastRunTime = [datetime]'1999-11-30'; LastTaskResult = 0x41303; NumberOfMissedRuns = 0
-    Definition = @{ Triggers = @(); Actions = $actions }
+function Read-ResetJournal { $reset }
+$reset = @{ State = 'RESET_COMPLETE'; Backup = 'completed reset with a different task image' }
+$state = [pscustomobject]@{ SubKeyCount = 0; Entries = @{} }
+$state | Add-Member ScriptMethod GetValueNames { @($this.Entries.Keys) }
+$state | Add-Member ScriptMethod GetValueKind { param($field) [Microsoft.Win32.RegistryValueKind]::String }
+$state | Add-Member ScriptMethod GetValue { param($field) $this.Entries[$field] }
+switch ($case) {
+    'historic-owner' { $entry.Arguments = 'fixed owner: S-1-5-21-91824 7.7 immutable trailer' }
+    'metadata' { $task.Enabled = $false; $task.State = 1; $settings.Enabled = $false }
+    'case-only' { $entry.Path = $action.Path.ToUpperInvariant(); $entry.WorkingDirectory += '\' }
+    'current' { $entry.Arguments = $action.Arguments }
+    'current-blocked' { $entry.Arguments = $action.Arguments; $settings.RunOnlyIfNetworkAvailable = $true }
+    'wrong-action' { $entry.Arguments += '; arbitrary code' }
+    'wrong-workdir' { $entry.WorkingDirectory = 'C:\Other' }
+    'instance' { $task.Instances = 1 }
+    'trigger' { $task.Definition.Triggers = @(9) }
+    'owner' { $principal.UserId = 'S-1-5-18' }
+    'opaque-legacy' { $legacy.Enabled = $true; $legacy.State = 3 }
+    'launch-pending' { $state.Entries.LaunchPending = 1 }
+    'install-pending' { $state.Entries.AutostartPending = 1 }
+    'reset-incomplete' { $reset.State = 'RESET_INCOMPLETE' }
+    'rebind-incomplete' { $state.Entries.ProjectDemandRebind = '{"target":"first"}' }
+    { $_ -clike 'completed-*' } {
+        $state.Entries.ProjectDemandRebind = '{"target":"first","newAction":"old hash"}'
+        $state.Entries.ProjectDemandRebindComplete = Get-RebindHash $state.Entries.ProjectDemandRebind
+        if ($_ -ceq 'completed-current') { $entry.Arguments = $action.Arguments }
+    }
 }
-if ($case -ceq 'ran') {
-    $task.LastRunTime = [datetime]'2026-11-18'
-    $task.LastTaskResult = 0
-}
-if ($case -cin @('pending-missed', 'no-pending-old-history')) { $task.NumberOfMissedRuns = 3 }
-if ($case -ceq 'no-pending-old-history') {
-    $task.LastRunTime = [datetime]'2026-11-18'
-    $task.LastTaskResult = 1
-}
-$state = [pscustomobject]@{ Pending = $case -cne 'no-pending-old-history' }
-$state | Add-Member ScriptMethod GetValueNames { if ($this.Pending) { 'AutostartPending' } }
-$state | Add-Member ScriptMethod GetValue { param($name) return $null }
-$resetJournal = @{ State = 'RESET_COMPLETE'; Backup = 'historical reset image differs from current task' }
-if ($case -ceq 'reset-incomplete') { $resetJournal.State = 'RESET_INCOMPLETE' }
+if (!(Test-ProjectDemandJournal $state)) { 'UNKNOWN'; exit }
+if (!(Test-ProjectDemandIsolation)) { 'UNPROVEN'; exit }
+if ((Test-Registration $task) -and (Test-Ready $task)) { 'READY'; exit }
+if ((Get-ProjectRebindState $state) -ceq 'COMPLETE') { 'HISTORY_OCCUPIED'; exit }
 try {
-    $arguments = $null
-    $snapshot = Get-RebindSnapshot $task $state ([ref]$arguments)
-    $prior = ConvertFrom-Json -InputObject $snapshot
-    if ($prior.pending -ne $state.Pending -or $prior.history.never -ne $state.Pending -or
-        $prior.task -cne $task.Xml -or $arguments -cne 'registered-shell-action' -or
-        $prior.newAction -cne (Get-RebindHash $arguments)) { throw 'BAD_PROOF' }
-    if ($case -like '*-drift') {
-        switch ($case) {
-            'd5-drift' { $d5Task.Isolation += '-changed' }
-            'reset-journal-drift' { $resetJournal.Backup += '-changed' }
-            'target-drift' { $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA = 'b' * 64 }
-            'snapshot-drift' { $task.Xml += '-changed' }
-        }
-        if ((Get-RebindHash (Get-RebindSnapshot $task $state)) -cne (Get-RebindHash $snapshot)) { 'DRIFT' }
-    } else { 'DETERMINATE' }
-} catch { $_.Exception.Message }
+    $snapshot = ConvertFrom-Json (Get-RebindSnapshot $task)
+    if ($snapshot.target -cne $env:AI_COMMERCE_TASK_CONFIGURED_SHA -or
+        $snapshot.newAction -cne (Get-RebindHash $action.Arguments)) { throw 'BAD_PROOF' }
+    'REBIND'
+} catch { if ($_.Exception.Message -ceq 'PROJECT_DEMAND_TASK_UNPROVEN') { 'UNPROVEN' } else { throw } }
 """
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-Command",
          "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"],
-        input=f"$case = '{change}'\n" + functions + harness,
+        input=f"$case = '{change}'\n" + logic + harness,
         text=True, capture_output=True, timeout=20,
     )
     assert result.returncode == 0 and not result.stderr
     assert result.stdout.strip() == expected
-    native = ca._CLEAN_9444_PROJECT_REBIND
+    register = native.index(".RegisterTaskDefinition($name, $definition, 52,")
     assert native.count(".RegisterTaskDefinition(") == 1
-    assert ".RegisterTaskDefinition($name, $definition, 52," in native
-    assert native.index("$key.SetValue('ProjectDemandRebind',") < native.index(".RegisterTaskDefinition(")
-    assert native.index(".RegisterTaskDefinition(") < native.index("Remove-ReconciledAutostartMarker $key")
-    assert all(forbidden not in native for forbidden in (".DeleteTask(", ".RunEx(", "[Diagnostics.Process]::Start("))
-    assert all(forbidden not in native.split("function Get-RebindHash", 1)[1] for forbidden in (
-        "GetSecurityDescriptor", "Open-ResetJournal", "SetSecurityDescriptor",
-    ))
+    assert native.index("$key.SetValue('ProjectDemandRebind',") < register
+    assert register < native.index("$key.SetValue('ProjectDemandRebindComplete',")
+    assert all(forbidden not in native for forbidden in (".DeleteTask(", ".DeleteValue(", ".RunEx("))
 
 
 def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444, monkeypatch):
