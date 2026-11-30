@@ -377,9 +377,9 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 native.assert_not_called()
             else:
                 native.assert_called_once()
-                owner_checks = 1 if fault == "source-drift" else 2
+                owner_checks = int(fault != "source-drift") + int(not allow_rebind)
                 self.assertEqual(native_owner.call_args_list,
-                                 [call(protocol_only=not (allow_start or allow_rebind))] * owner_checks)
+                                 [call(protocol_only=not allow_start)] * owner_checks)
 
 
 class WakeHubEnrollmentTests(unittest.TestCase):
@@ -5567,7 +5567,8 @@ $out | ConvertTo-Json -Compress
         self.launch.assert_not_called()
         self.stop.assert_not_called()
 
-    def check_same_source_project_transition(self, *, idle=False, archived=False, stale=False, clean=False):
+    def check_same_source_project_transition(self, *, idle=False, archived=False, stale=False, clean=False,
+                                             browser_absent=False):
         env, chrome_config = self.setup_legacy_health_only_config()
         legacy_pin = self.config_pin
         self.stale_supervisor(mock_browser=False, mock_history=False)
@@ -5597,10 +5598,15 @@ $out | ConvertTo-Json -Compress
         journal = self.stage_project_config_observation(env, chrome_config, legacy_pin)
         self.mock(self.runtime, "_read_owned_json", return_value={"schema": "WakeHubRuntimeR1.v1"})
         self.live_process.side_effect = lambda pid, *_: 456 if pid == 123 else 999
+        if browser_absent:
+            self.mock(hostops, "_supervisor_continuity_sample", return_value="CHROME_ABSENT")
 
         def start(nonce):
             self.supervisor_mode = self.runtime._OPERATIONAL_TICK_V1
-            return self.start_replacement(nonce)
+            instance = self.start_replacement(nonce)
+            if browser_absent:
+                self.publish_health(**dict(json.loads(self.values["Health"]), health="CHROME_ABSENT"))
+            return instance
 
         self.launch.side_effect = start
         self.store.reset_mock()
@@ -5626,6 +5632,9 @@ $out | ConvertTo-Json -Compress
 
     def test_project_transition_replaces_live_same_source_observer(self):
         self.check_same_source_project_transition()
+
+    def test_project_transition_observes_operational_supervisor_with_chrome_absent(self):
+        self.check_same_source_project_transition(browser_absent=True)
 
     def test_project_transition_reuses_idle_run_and_health(self):
         self.check_same_source_project_transition(idle=True)

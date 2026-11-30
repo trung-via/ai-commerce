@@ -749,7 +749,7 @@ def _windows_process_owners(processes: list[dict], *, include_creation_ticks: bo
 
 
 def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = None,
-                   listener_only: bool = False) -> dict:
+                   listener_only: bool = False, demand_claims: bool = False) -> dict:
     """Bounded, read-only Windows process and TCP inventory with no raw diagnostics."""
     def powershell():
         return _powershell(owner_action=owner_action) if owner_action else _powershell()
@@ -814,6 +814,21 @@ def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = N
             raise AcquisitionBlocked("PROCESS_IDENTITY_UNKNOWN")
         _windows_process_owners(processes, include_creation_ticks=True)
     else:
+        if demand_claims:
+            by_pid = {row["ProcessId"]: row for row in processes}
+            relevant = {row["OwningProcess"] for row in listeners}
+            # Keep malformed and aliased claims for _observed_chrome_switch
+            # to reject. Windows quoting can split the raw switch spelling.
+            relevant.update(row["ProcessId"] for row in processes if re.search(
+                r"[-/](?:user-data-dir|remote-debugging-port)",
+                row["CommandLine"].replace('"', ''), re.IGNORECASE))
+            # A renderer can inherit switches through a parent without them.
+            for pid in tuple(relevant & pids):
+                parent = by_pid[pid]["ParentProcessId"]
+                while parent in by_pid and parent not in relevant:
+                    relevant.add(parent)
+                    parent = by_pid[parent]["ParentProcessId"]
+            processes = [row for row in processes if row["ProcessId"] in relevant]
         _windows_process_owners(processes)
     if _windows_tcp_listeners(port) != listeners:
         raise AcquisitionBlocked("CHROME_OBSERVATION_CHANGED")
@@ -2144,15 +2159,14 @@ def _read_legacy_health_9444_config(config: Path, local: Path, checkout: Path,
     return env, value
 
 
-def _read_project_9444_config(config: Path, local: Path, checkout: Path, sid: str) -> tuple[ChromeEnvironment, dict]:
-    # The adopted D5 slot already has a pinned private file and profile. The
-    # demand-task transaction independently attests writable ancestor custody.
-    if config == local / "AI-Commerce" / "D5-Isolated-9444-Trial" / "config.json":
-        selected = _supervisor_9444_config(local, checkout, sid)
-        if selected is None or selected[0].config_path != config:
-            raise _EnrollmentHold("CONFIG_UNTRUSTED")
-        return selected
-    return _read_supervised_9444_config(config, local, checkout, sid)
+def _read_project_9444_config(config: Path, local: Path, checkout: Path, sid: str, *,
+                              with_digest: bool = False) -> tuple:
+    pinned = _read_pinned_legacy_json(config, local, checkout, sid, with_digest=with_digest)
+    value, checksum = pinned if with_digest else (pinned, None)
+    env = _environment_from_value(value, config, checkout, local_app_data=local)
+    if (env.endpoint, env.port) != ("http://127.0.0.1:9444", 9444):
+        raise _EnrollmentHold("CONFIG_UNTRUSTED")
+    return (env, value, checksum) if with_digest else (env, value)
 
 
 def _supervisor_9444_config(local: Path, checkout: Path,
@@ -3265,7 +3279,25 @@ def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
                       configPath=literal(str(target.config_path)), configDigest=literal(target.config_sha256))
         # The configured action checks its own pin and leaves an existing launch
         # fence in place even when a listener is already present.
-        substitutions = (
+        substitutions = (() if prior else (
+            ('''    $sessions = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -OperationTimeoutSec 2 |
+        Select-Object -ExpandProperty SessionId -Unique)
+    if ($sessions.Count -ne 1 -or $sessions[0] -ne $session) { throw 'WINDOWS_INTERACTIVE_REQUIRED' }
+''', ""),
+            ("        $line = $process.CommandLine\n", r"""        $line = $process.CommandLine
+        if ($line -and (!$listener -or $process.ProcessId -ne $listener.OwningProcess) -and
+            $line.Replace([string][char]34, '') -notmatch '[-/](?:user-data-dir|remote-debugging-port)') { continue }
+"""),
+            ("    $match = @($arguments | Where-Object { ($_ -split '=', 2)[0] -ieq $name })", r"""    $aliases = @($name, $name.Substring(1), ('/' + $name.Substring(2)))
+    $match = @($arguments | Where-Object { ($_ -split '=', 2)[0] -iin $aliases })"""),
+            ("!$match[0].StartsWith($name + '=')", "!$match[0].StartsWith($name + '=', [StringComparison]::Ordinal)"),
+            ("$match[0].Length -eq ($name.Length + 1)",
+             "[string]::IsNullOrWhiteSpace($match[0].Substring($name.Length + 1))"),
+            ("        $port = Read-Switch $switches '--remote-debugging-port'\n", r"""        $port = Read-Switch $switches '--remote-debugging-port'
+        if ($null -ne $port -and ($port -cnotmatch '\A[0-9]{1,5}\z' -or
+            [int]$port -gt 65535 -or ([int]$port -eq 0 -and !$child))) { throw 'BROWSER_OWNERSHIP_UNPROVEN' }
+"""),
+        )) + (
             ("$profileDir -ine (Join-Path $local 'AI-Commerce\\WakeHub-9444-Clean')", "$local -ine $ownerLocal"),
             ("$defaultDir = Join-Path $profileDir 'Default'", """Assert-PlainPath $configPath
         if ((Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ine $configDigest) {
@@ -3435,6 +3467,10 @@ function Read-Registration($taskName = $name) {
 
 """ + _CLEAN_9444_RESET_JOURNAL_FUNCTIONS + r"""
 function Test-RegistrationBase($registered) {
+    if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) {
+        return $registered.Enabled -and (Test-ProjectDemandDefinition $registered) -and
+            (Test-ProjectDemandSettings $registered.Definition.Settings)
+    }
     if (!$registered -or !$registered.Enabled -or $registered.Name -cne $name -or
         $registered.Path -cne ('\' + $name)) {
         return $false
@@ -3455,6 +3491,37 @@ function Test-RegistrationBase($registered) {
         if ($definition.Settings.$key -cne $expected.Settings.$key) { return $false }
     }
     return $true
+}
+
+function Test-ProjectDemandDefinition($task) {
+    if (!$task -or $task.Name -ine $name -or $task.Path -ine ('\' + $name)) { return $false }
+    $definition = $task.Definition
+    $principal = $definition.Principal
+    $actions = $definition.Actions
+    if ($principal.LogonType -ne 3 -or $principal.RunLevel -ne 0 -or $principal.GroupId -or
+        $actions.Count -ne 1 -or $actions.Item(1).Type -ne 0 -or $definition.Triggers.Count -ne 0 -or
+        ($actions.Context -and $actions.Context -cne $principal.Id)) { return $false }
+    try {
+        $account = [string]$principal.UserId
+        return $account -ceq $sid -or ($account -and
+            [Security.Principal.NTAccount]::new($account).Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid)
+    } catch { return $false }
+}
+
+function Test-ProjectDemandSettings($settings) {
+    # A restart is a second launch. The launcher needs at most 40 seconds.
+    $limit = if ($settings.ExecutionTimeLimit) { [Xml.XmlConvert]::ToTimeSpan($settings.ExecutionTimeLimit) }
+    return $settings.Enabled -and $settings.AllowDemandStart -and $settings.MultipleInstances -eq 2 -and
+        $settings.RestartCount -eq 0 -and ($null -eq $limit -or $limit.TotalSeconds -eq 0 -or $limit.TotalSeconds -ge 40) -and
+        !$settings.DisallowStartIfOnBatteries -and !$settings.StopIfGoingOnBatteries -and
+        !$settings.RunOnlyIfIdle -and !$settings.RunOnlyIfNetworkAvailable
+}
+
+function Test-ProjectTaskPath($first, $second) {
+    if (!$first -or $first -notmatch '^[A-Za-z]:[\\/]' -or $first -match '[%"\r\n\x00]|(^|[\\/])\.\.([\\/]|$)') {
+        return $false
+    }
+    return [IO.Path]::GetFullPath($first).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($second).TrimEnd([char]92)
 }
 
 function Test-SignedExecutable($path, $publisher) {
@@ -3575,12 +3642,15 @@ function Test-TrustedPowerShell($path) {
 }
 
 function Test-Registration($registered, [bool]$allowPrior = $false) {
-    if (!(Test-RegistrationBase $registered) -or $registered.Definition.Triggers.Count -ne 0) {
-        return $false
-    }
+    if (!(Test-RegistrationBase $registered)) { return $false }
     $a = $registered.Definition.Actions.Item(1)
     if (!$a.Arguments) { return $false }
-    return $a.Path -ieq $action.Path -and $a.WorkingDirectory -ieq $action.WorkingDirectory -and
+    if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) {
+        return (Test-ProjectTaskPath $a.Path $action.Path) -and
+            (Test-ProjectTaskPath $a.WorkingDirectory $action.WorkingDirectory) -and $a.Arguments -ceq $action.Arguments
+    }
+    return $registered.Definition.Triggers.Count -eq 0 -and
+        $a.Path -ieq $action.Path -and $a.WorkingDirectory -ieq $action.WorkingDirectory -and
         ($a.Arguments -ceq $action.Arguments -or ($allowPrior -and $a.Arguments -ceq $env:AI_COMMERCE_TASK_PRIOR_ARGUMENTS))
 }
 
@@ -3615,30 +3685,136 @@ function Test-Ready($registered) {
     return $registered.State -eq 3 -and $registered.GetInstances(0).Count -eq 0
 }
 
-function Get-ProjectRebindState($key) {
-    if (!$key) { return 'ABSENT' }
-    $names = $key.GetValueNames()
-    $backup = 'ProjectDemandRebind'
-    $complete = 'ProjectDemandRebindComplete'
-    if ($backup -cnotin $names -and $complete -cnotin $names) { return 'ABSENT' }
-    if ($backup -cnotin $names -or $complete -cnotin $names -or
-        $key.GetValueKind($backup) -ne [Microsoft.Win32.RegistryValueKind]::String -or
-        $key.GetValueKind($complete) -ne [Microsoft.Win32.RegistryValueKind]::String) { return 'UNRESOLVED' }
-    $attempt = [string]$key.GetValue($backup)
-    if (!$attempt -or $attempt.Length -gt 140000) { return 'UNRESOLVED' }
-    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($attempt)))
-    if ($key.GetValue($complete) -cne $hash) { return 'UNRESOLVED' }
-    if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) {
-        $pins = ConvertFrom-Json -InputObject $attempt -AsHashtable
-        $current = Read-Registration
-        if (!(Test-Registration $current $true)) { return 'UNRESOLVED' }
-        $actionHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
-            [Text.Encoding]::UTF8.GetBytes([string]$current.Definition.Actions.Item(1).Arguments)))
-        if ($pins.target -cne $env:AI_COMMERCE_TASK_CONFIGURED_SHA -or $pins.newAction -cne $actionHash) {
-            return 'UNRESOLVED'
+$rebindSeparator = "`n---`n"
+
+function Get-RebindHash([string]$value) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value)))
+}
+
+function Test-ProjectRebindTarget([string]$arguments, [string]$target) {
+    $binding = '\n$configDigest' + " = \'$target\'\n" + '$ErrorActionPreference'
+    return $arguments.Contains($binding)
+}
+
+function Read-ProjectRebindValues($key) {
+    $values = @{ Record = $null; Completion = $null }
+    if (!$key) { return $values }
+    $names = @($key.GetValueNames())
+    foreach ($field in @('Record', 'Completion')) {
+        $name = if ($field -ceq 'Record') { 'ProjectDemandRebind' } else { 'ProjectDemandRebindComplete' }
+        if ($name -in $names) {
+            if ($name -cnotin $names -or
+                $key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::String) { throw 'UNKNOWN_EFFECT' }
+            $values[$field] = $key.GetValue($name)
+            if ($values[$field] -isnot [string] -or !$values[$field]) { throw 'UNKNOWN_EFFECT' }
         }
     }
-    return 'COMPLETE'
+    return $values
+}
+
+function Read-ProjectRebindAttempt([string]$text, [bool]$first) {
+    $doc = [Text.Json.JsonDocument]::Parse($text, [Text.Json.JsonDocumentOptions]::new())
+    try {
+        $attempt = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($field in $doc.RootElement.EnumerateObject()) {
+            $value = switch -CaseSensitive ($field.Name) {
+                { $_ -cin @('enabled', 'pending') } { $field.Value.GetBoolean(); break }
+                'history' { $field.Value; break }
+                default { $field.Value.GetString() }
+            }
+            $attempt.Add($field.Name, $value)
+        }
+        if ($first -and $attempt.ContainsKey('task')) {
+            # Deployed main stored the pre-update task XML and historical evidence in the singleton.
+            $fields = @('task', 'history', 'pending', 'd5', 'journal', 'target', 'newAction')
+            if ($attempt.Count -ne $fields.Count -or @($fields | Where-Object { !$attempt.ContainsKey($_) }).Count -or
+                !$attempt.task -or $attempt.task.Length -gt 65536 -or
+                $attempt.d5 -cnotmatch '\A(?:ABSENT|[A-F0-9]{64})\z' -or
+                $attempt.journal -cnotmatch '\A[A-F0-9]{64}\z' -or
+                $attempt.target -cnotmatch '\A[a-f0-9]{64}\z' -or $attempt.newAction -cnotmatch '\A[A-F0-9]{64}\z') {
+                throw 'UNKNOWN_EFFECT'
+            }
+            $history = [hashtable]::new([StringComparer]::Ordinal)
+            foreach ($field in $attempt.history.EnumerateObject()) { $history.Add($field.Name, $field.Value) }
+            if ($history.Count -ne 2 -or !$history.ContainsKey('last') -or !$history.ContainsKey('never')) {
+                throw 'UNKNOWN_EFFECT'
+            }
+            $ticks = $history.last.GetInt64()
+            if ($ticks -lt 0 -or $ticks -gt [datetime]::MaxValue.Ticks -or
+                $history.never.GetBoolean() -ne $attempt.pending) { throw 'UNKNOWN_EFFECT' }
+            if ($attempt.pending -and [datetime]::new($ticks).ToString(
+                'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) -cnotin @('1899-12-30', '1999-11-30')) {
+                throw 'UNKNOWN_EFFECT'
+            }
+            $xmlSettings = [Xml.XmlReaderSettings]::new()
+            $xmlSettings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+            $xml = [Xml.XmlReader]::Create([IO.StringReader]::new($attempt.task), $xmlSettings)
+            try {
+                $image = [Xml.Linq.XDocument]::Load($xml)
+                if ($image.Root.Name.LocalName -cne 'Task' -or
+                    $image.Root.Name.NamespaceName -cne 'http://schemas.microsoft.com/windows/2004/02/mit/task') {
+                    throw 'UNKNOWN_EFFECT'
+                }
+            } finally { $xml.Dispose() }
+            return @{ task = $attempt.task; target = $attempt.target; newAction = $attempt.newAction }
+        }
+        $fields = @('oldAction', 'enabled', 'target', 'newAction')
+        if (!$first -or $attempt.ContainsKey('previous')) { $fields += @('previous', 'path', 'workDir') }
+        if ($attempt.Count -ne $fields.Count -or @($fields | Where-Object { !$attempt.ContainsKey($_) }).Count -or
+            $attempt.oldAction -cnotmatch '\A[A-F0-9]{64}\z' -or $attempt.newAction -cnotmatch '\A[A-F0-9]{64}\z' -or
+            $attempt.oldAction -ceq $attempt.newAction -or $attempt.target -cnotmatch '\A[a-f0-9]{64}\z') {
+            throw 'UNKNOWN_EFFECT'
+        }
+        if ($attempt.ContainsKey('previous') -and ($null -eq $attempt.previous -or
+            !(Test-ProjectTaskPath $attempt.path $attempt.path) -or
+            !(Test-ProjectTaskPath $attempt.workDir $attempt.workDir))) { throw 'UNKNOWN_EFFECT' }
+        return $attempt
+    } finally { $doc.Dispose() }
+}
+
+function Get-ProjectRebindJournal($key) {
+    try {
+        $values = Read-ProjectRebindValues $key
+        $record = $values.Record
+        if (!$record -and !$values.Completion) { return @{ State = 'ABSENT' } }
+        if (!$record -or $record.Length -gt 140000 -or $values.Completion -cne (Get-RebindHash $record)) {
+            return @{ State = 'UNRESOLVED' }
+        }
+        # A completed reservation stays byte-for-byte at the front of the next one.
+        # Each appended attempt carries the exact completion hash of that prefix.
+        $prefix = ''
+        $prior = $null
+        foreach ($text in $record.Split($rebindSeparator, [StringSplitOptions]::None)) {
+            $attempt = Read-ProjectRebindAttempt $text (!$prior)
+            if ($prior) {
+                if ($attempt.previous -cne (Get-RebindHash $prefix) -or $attempt.oldAction -cne $prior.newAction -or
+                    ($prior.path -and (!(Test-ProjectTaskPath $attempt.path $prior.path) -or
+                    !(Test-ProjectTaskPath $attempt.workDir $prior.workDir)))) { throw 'UNKNOWN_EFFECT' }
+                $prefix += $rebindSeparator + $text
+            } else {
+                if ($attempt.ContainsKey('previous') -and $attempt.previous -cne '') { throw 'UNKNOWN_EFFECT' }
+                $prefix = $text
+            }
+            $prior = $attempt
+        }
+        if ($prior.ContainsKey('task') -and $env:AI_COMMERCE_TASK_CONFIGURED_SHA) {
+            # The singleton is the latest proof until an R3 attempt is appended.
+            $current = Read-Registration
+            if (!(Test-ProjectDemandDefinition $current)) { throw 'UNKNOWN_EFFECT' }
+            $entry = $current.Definition.Actions.Item(1)
+            if (!(Test-ProjectTaskPath $entry.Path $action.Path) -or
+                !(Test-ProjectTaskPath $entry.WorkingDirectory $action.WorkingDirectory) -or
+                (Get-RebindHash $entry.Arguments) -cne $prior.newAction -or
+                !(Test-ProjectRebindTarget $entry.Arguments $prior.target)) { throw 'UNKNOWN_EFFECT' }
+        }
+        $after = Read-ProjectRebindValues $key
+        if ($after.Record -cne $record -or $after.Completion -cne $values.Completion) { throw 'UNKNOWN_EFFECT' }
+        return @{ State = 'COMPLETE'; Record = $record; Completion = $values.Completion; Attempt = $prior }
+    } catch { return @{ State = 'UNRESOLVED' } }
+}
+
+function Get-ProjectRebindState($key) {
+    (Get-ProjectRebindJournal $key).State
 }
 
 function Get-MigrationState($key) {
@@ -3677,7 +3853,10 @@ if (!$registered -or !$trustedPowerShellSpecs.Count) { exit 2 }
 if ($registered.Definition.Triggers.Count -eq 0) {
     if (!(Test-RegistrationBase $registered) -or !(Test-DemandRuntime)) { exit 2 }
     $a = $registered.Definition.Actions.Item(1)
-    if ($a.Path -ine $action.Path -or $a.WorkingDirectory -ine $action.WorkingDirectory -or !$a.Arguments) {
+    $pathsMatch = if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) {
+        (Test-ProjectTaskPath $a.Path $action.Path) -and (Test-ProjectTaskPath $a.WorkingDirectory $action.WorkingDirectory)
+    } else { $a.Path -ieq $action.Path -and $a.WorkingDirectory -ieq $action.WorkingDirectory }
+    if (!$pathsMatch -or !$a.Arguments) {
         exit 2
     }
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -3716,7 +3895,7 @@ else { 'ALREADY_ENROLLED' }
 """
 
 
-_CLEAN_9444_TASK_SCRIPT = _CLEAN_9444_TASK_INSPECTION + r"""
+_CLEAN_9444_TASK_BODY = r"""
 if ($env:AI_COMMERCE_TASK_START_SESSION) {
     $session = [int]$env:AI_COMMERCE_TASK_START_SESSION
     if ($session -le 0 -or $session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
@@ -3724,13 +3903,18 @@ if ($env:AI_COMMERCE_TASK_START_SESSION) {
     if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
     $key = Open-MigrationState $false
     try {
-        if ((Get-MigrationState $key) -eq 'UNRESOLVED' -or (Test-DemandPending $key)) {
+        $blocked = if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA) { !(Test-ProjectDemandJournal $key) }
+        else { (Get-MigrationState $key) -eq 'UNRESOLVED' -or (Test-DemandPending $key) }
+        if ($blocked) {
             'START_NOT_ATTEMPTED'; exit
         }
     } finally {
         if ($key) { $key.Dispose() }
     }
     if (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
+    if ($env:AI_COMMERCE_TASK_CONFIGURED_SHA -and (!(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig))) {
+        'AUTOSTART_CONFLICT'; exit
+    }
     $registered = Read-Registration
     if (!(Test-Registration $registered)) { 'AUTOSTART_CONFLICT'; exit }
     if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
@@ -4447,7 +4631,8 @@ function Get-D5ActionResult($def, [bool]$isolation = $false) {
             }
         }
         if ($rawPath -in $chromeExecutables) {
-            if (!(Test-SignedExecutable $rawPath '(^|, )CN=Google (LLC|Inc)(,|$)')) {
+            # The isolation gate only needs the result of Test-AttestedChromeLaunch.
+            if (!$isolation -and !(Test-SignedExecutable $rawPath '(^|, )CN=Google (LLC|Inc)(,|$)')) {
                 return @{ ok = $false; reason = 'UNVERIFIED_EXE' }
             }
             $d5Args = Split-TaskArguments ([string]$a.Arguments)
@@ -4497,6 +4682,7 @@ function Get-D5Snapshot {
     return $null
 }
 """
+_CLEAN_9444_TASK_SCRIPT = _CLEAN_9444_TASK_INSPECTION + _CLEAN_9444_TASK_BODY
 
 
 _CLEAN_9444_TASK_MIGRATION = _CLEAN_9444_TASK_INSPECTION + _CLEAN_9444_D5_ATTESTATION + r"""
@@ -5578,94 +5764,114 @@ try {
 """
 
 
-_CLEAN_9444_PROJECT_REBIND = (
-    "$projectTaskRebind = $true\n" + _CLEAN_9444_TASK_RECONCILE_OBSERVATION + _CLEAN_9444_TASK_CUSTODY
-) + r"""
-function Get-RebindHash([string]$value) {
-    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value)))
-}
-
-function Get-RebindHistory($task, [bool]$pending) {
-    $last = $task.LastRunTime
-    $never = $pending -and $last -is [datetime] -and
-        $task.LastTaskResult -is [int] -and $task.LastTaskResult -eq 0x41303 -and
-        $task.NumberOfMissedRuns -is [int] -and $task.NumberOfMissedRuns -eq 0 -and
-        $last.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) -cin @('1899-12-30', '1999-11-30')
-    [ordered]@{ last = $last.Ticks; never = $never }
-}
-
-function Get-RebindD5 {
-    $task = Read-Registration 'AI-Commerce-D5-CDP-AtLogon'
-    if (!$task) { return 'ABSENT' }
-    $evidence = Get-ProjectD5Evidence $task
-    if (!$evidence) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
-    Get-RebindHash $evidence
-}
-
-function Get-RebindHistoricalJournal($state) {
-    $names = if ($state) { @($state.GetValueNames()) } else { @() }
-    if (@($names | Where-Object { $_ -cnotin @('AutostartPending', 'DemandMigrationRollback',
-             'DemandMigrationComplete', 'ProjectDemandRebind', 'ProjectDemandRebindComplete') }).Count) {
-        throw 'UNKNOWN_EFFECT'
+_CLEAN_9444_PROJECT_TASK = _CLEAN_9444_TASK_INSPECTION + _CLEAN_9444_D5_ATTESTATION + _CLEAN_9444_TASK_CANDIDATES + r"""
+function Test-ProjectDemandIsolation {
+    $found = $false
+    foreach ($item in (Get-ReconcileRelevantTasks)) {
+        $candidate = $item.Task
+        if ($item.Root -and $candidate.Name -ieq $name) {
+            if ($found) { return $false }
+            $found = $true
+        } elseif (Test-D5TaskName $candidate.Name) {
+            # A running instance could predate the registered definition.
+            # An idle enabled task still needs a bounded proof of isolation.
+            if (!(Test-ResetIdle $candidate)) { return $false }
+            if (!$candidate.Enabled) { continue }
+            if (!(Get-D5ActionResult $candidate.Definition $true).ok) { return $false }
+        } elseif (Test-9444TaskCandidate $candidate $item.Root) { return $false }
     }
-    $rollback = if ($state) { $state.GetValue('DemandMigrationRollback') }
-    $complete = if ($state) { $state.GetValue('DemandMigrationComplete') }
-    $reset = Read-ResetJournal
-    if ($reset.State -cnotin @('RESET_ABSENT', 'RESET_COMPLETE')) { throw 'UNKNOWN_EFFECT' }
-    ConvertTo-Json -Compress -InputObject @($rollback, $complete, $reset.State, $reset.Backup)
+    return $found
 }
 
-function Test-RebindConfig {
+function Test-ProjectDemandConfig {
     $path = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG
-    (Test-TaskSession) -and $path -and
-        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA
+    if (!$path -or !(Test-PlainPathOrAncestors ([IO.Path]::GetDirectoryName($path)))) { return $false }
+    $file = Get-Item -LiteralPath $path -Force
+    return $file -is [IO.FileInfo] -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $env:AI_COMMERCE_TASK_CONFIGURED_SHA
 }
 
-function Get-RebindSnapshot($task, $state, $newArguments = $null) {
-    $pending = Get-ResetAutostartMarker $state
-    $shell = $null
-    # Only the original fixed-task action can account for a pending install.
-    if (!$task -or !(Test-ResetIdle $task) -or (Get-ReconcileRegistrationBaseStatus $task) -cne 'OK' -or
-        $task.Definition.Triggers.Count -ne 0 -or
-        (Get-ReconcileDemandActionStatus $task (!$pending) ([ref]$shell)) -cne 'OK') {
+function Test-ProjectDemandJournal($key, $rebindValues = $null) {
+    if ((Read-ResetJournal).State -cnotin @('RESET_ABSENT', 'RESET_COMPLETE')) { return $false }
+    if (!$key) { return !$rebindValues }
+    $names = @($key.GetValueNames())
+    if ($key.SubKeyCount -or @($names | Where-Object { $_ -cnotin @('DemandMigrationRollback',
+        'DemandMigrationComplete', 'ProjectDemandRebind', 'ProjectDemandRebindComplete') }).Count) { return $false }
+    if ($rebindValues) {
+        $values = Read-ProjectRebindValues $key
+        if ($values.Record -cne $rebindValues.Record -or
+            $values.Completion -cne $rebindValues.Completion) { return $false }
+    } elseif ((Get-ProjectRebindState $key) -ceq 'UNRESOLVED') { return $false }
+    $rollback = 'DemandMigrationRollback' -cin $names
+    $complete = 'DemandMigrationComplete' -cin $names
+    return $rollback -eq $complete -and (!$rollback -or (
+        $key.GetValueKind('DemandMigrationRollback') -eq [Microsoft.Win32.RegistryValueKind]::String -and
+        $key.GetValueKind('DemandMigrationComplete') -eq [Microsoft.Win32.RegistryValueKind]::DWord -and
+        $key.GetValue('DemandMigrationRollback') -and $key.GetValue('DemandMigrationComplete') -eq 1))
+}
+"""
+
+
+_CLEAN_9444_PROJECT_TASK_READ = _CLEAN_9444_PROJECT_TASK + r"""
+$key = Open-MigrationState $false
+try {
+    if (!(Test-ProjectDemandJournal $key)) { 'UNKNOWN_EFFECT'; exit }
+} finally { if ($key) { $key.Dispose() } }
+if (!(Test-Registration $registered) -or !(Test-Ready $registered) -or !(Test-DemandRuntime) -or
+    !(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig)) { 'AUTOSTART_CONFLICT'; exit }
+'ALREADY_ENROLLED'
+"""
+_CLEAN_9444_PROJECT_TASK_START = _CLEAN_9444_PROJECT_TASK + _CLEAN_9444_TASK_BODY
+
+
+_CLEAN_9444_PROJECT_REBIND = _CLEAN_9444_PROJECT_TASK + r"""
+function Get-RebindSnapshot($task, $journal) {
+    if (!(Test-ProjectDemandDefinition $task) -or !(Test-ResetIdle $task)) {
         throw 'PROJECT_DEMAND_TASK_UNPROVEN'
     }
-    $arguments = [Environment]::GetEnvironmentVariable(
-        'AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_' + [Array]::IndexOf($trustedPowerShellPaths, $shell))
-    if (!$arguments) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
-    if ($newArguments) { $newArguments.Value = $arguments }
-    $image = Get-ResetSnapshot $task $true
-    $history = Get-RebindHistory $task $pending
-    # The historical install reserved only an absent task. An exact idle
-    # demand registration with intact never-run history proves installation
-    # without a run. A marker alongside migration history remains ambiguous.
-    if ($pending -and (!$history.never -or $journalState -cne 'FRESH')) {
-        throw 'PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED'
+    $oldAction = $task.Definition.Actions.Item(1)
+    if (!(Test-ProjectTaskPath $oldAction.Path $action.Path) -or
+        !(Test-ProjectTaskPath $oldAction.WorkingDirectory $action.WorkingDirectory) -or
+        $oldAction.Arguments -ceq $action.Arguments) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    $oldHash = Get-RebindHash $oldAction.Arguments
+    $known = $false
+    if ($journal.State -ceq 'COMPLETE') {
+        $proof = $journal.Attempt
+        # Match the target binding in the escaped Python task action.
+        # Appended attempts also pin the observed path/workdir.
+        $known = $oldHash -ceq $proof.newAction -and (Test-ProjectRebindTarget $oldAction.Arguments $proof.target) -and
+            (!$proof.path -or ((Test-ProjectTaskPath $oldAction.Path $proof.path) -and
+            (Test-ProjectTaskPath $oldAction.WorkingDirectory $proof.workDir)))
+    } elseif ($journal.State -ceq 'ABSENT') {
+        foreach ($prior in @($env:AI_COMMERCE_PROJECT_DEMAND_PRIOR, $env:AI_COMMERCE_PROJECT_DEMAND_PRIOR_OWNER)) {
+            if (!$prior) { continue }
+            $pattern = [regex]::Escape($prior).Replace([regex]::Escape('{shell-slot}'), '7(?:\.[0-9]+){0,2}(?i:-preview)?')
+            $pattern = '\A' + $pattern.Replace([regex]::Escape('{historical-sid}'), 'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}') + '\z'
+            if ($oldAction.Arguments -cmatch $pattern) { $known = $true; break }
+        }
     }
-    ConvertTo-Json -Compress -InputObject ([ordered]@{
-        task = $image; history = $history; pending = $pending; d5 = (Get-RebindD5);
-        journal = Get-RebindHash (Get-RebindHistoricalJournal $state);
-        target = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA;
-        newAction = Get-RebindHash $arguments
+    if (!$known) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    $attempt = ConvertTo-Json -Compress -InputObject ([ordered]@{
+        oldAction = $oldHash; enabled = [bool]$task.Enabled;
+        target = $env:AI_COMMERCE_TASK_CONFIGURED_SHA; newAction = Get-RebindHash $action.Arguments;
+        previous = [string]$journal.Completion; path = [string]$oldAction.Path; workDir = [string]$oldAction.WorkingDirectory
     })
+    $record = if ($journal.Record) { $journal.Record + $rebindSeparator + $attempt } else { $attempt }
+    if ($record.Length -gt 140000) { throw 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    return $record
 }
 
 $key = $null
 $reserved = $false
 try {
     $key = Open-MigrationState $false
-    if ((Get-ProjectRebindState $key) -cne 'ABSENT' -or
-        (Get-MigrationState $key) -ceq 'UNRESOLVED') { 'UNKNOWN_EFFECT'; exit }
-    $pending = Get-ResetAutostartMarker $key
-    if ($taskState -cnotin @('DEMAND_READY', 'DEMAND_DISABLED') -or
-        $journalState -cnotin @('FRESH', 'COMPLETE') -or
-        !(Test-RebindConfig) -or !(Test-DemandRuntime)) {
-        if ($pending) { 'PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED' }
-        else { 'PROJECT_DEMAND_TASK_UNPROVEN' }
-        exit
+    if (!(Test-ProjectDemandJournal $key)) { 'UNKNOWN_EFFECT'; exit }
+    $journal = Get-ProjectRebindJournal $key
+    if ($journal.State -ceq 'UNRESOLVED') { 'UNKNOWN_EFFECT'; exit }
+    if (!(Test-DemandRuntime) -or !(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig)) {
+        'PROJECT_DEMAND_TASK_UNPROVEN'; exit
     }
-    $snapshot = Get-RebindSnapshot (Read-Registration) $key
-    if (!$snapshot -or $snapshot.Length -gt 140000) { 'PROJECT_DEMAND_TASK_UNPROVEN'; exit }
+    $snapshot = Get-RebindSnapshot $registered $journal
     if (!$env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) {
         Get-RebindHash $snapshot
         exit
@@ -5675,52 +5881,48 @@ try {
     }
     if ($key) { $key.Dispose(); $key = $null }
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($env:AI_COMMERCE_TASK_REGISTRY)
-    $current = Read-Registration
-    if ((Get-ProjectRebindState $key) -cne 'ABSENT' -or (Get-MigrationState $key) -ceq 'UNRESOLVED' -or
-        (Get-RebindSnapshot $current $key) -cne $snapshot -or !(Test-RebindConfig)) {
-        'PROJECT_DEMAND_TASK_UNPROVEN'; exit
+    if (!(Test-ProjectDemandJournal $key $journal)) {
+        'UNKNOWN_EFFECT'; exit
     }
+    $reservation = @{ Record = $snapshot; Completion = $journal.Completion }
     $reserved = $true
     $key.SetValue('ProjectDemandRebind', $snapshot, [Microsoft.Win32.RegistryValueKind]::String)
     $key.Flush()
-    $current = Read-Registration
-    $arguments = $null
-    if ($key.GetValue('ProjectDemandRebind') -cne $snapshot -or
-        (Get-RebindSnapshot $current $key ([ref]$arguments)) -cne $snapshot -or !(Test-RebindConfig)) {
+    if (!(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig) -or
+        !(Test-ProjectDemandJournal $key $reservation)) {
         'UNKNOWN_EFFECT'; exit
     }
+    $current = Read-Registration
+    if ((Get-RebindSnapshot $current $journal) -cne $snapshot) { 'UNKNOWN_EFFECT'; exit }
 
-    $before = ConvertFrom-Json -InputObject $snapshot -AsHashtable
     $definition = $current.Definition
-    $definition.Actions.Item(1).Arguments = $arguments
-    $definition.Settings.Enabled = $true
-    $action.Arguments = $arguments
+    $definition.Actions.Item(1).Arguments = $action.Arguments
+    $settings = $definition.Settings
+    if (!(Test-ProjectDemandSettings $settings)) {
+        if ($settings.RestartCount) { $settings.RestartInterval = $expected.Settings.RestartInterval }
+        foreach ($field in @('Enabled', 'AllowDemandStart', 'MultipleInstances', 'RestartCount', 'ExecutionTimeLimit',
+            'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'RunOnlyIfIdle', 'RunOnlyIfNetworkAvailable')) {
+            $settings.$field = $expected.Settings.$field
+        }
+    }
     # Update only, preserve the OS-managed permissions and suppress registration triggers.
+    $lastRun = $current.LastRunTime
+    if (!(Test-ProjectDemandJournal $key $reservation)) { 'UNKNOWN_EFFECT'; exit }
     $null = $folder.RegisterTaskDefinition($name, $definition, 52, $null, $null, 3, $null)
     $after = Read-Registration
-    if (!(Test-Registration $after) -or !(Test-ResetIdle $after) -or !(Get-ResetSnapshot $after $true)) {
+    if (!(Test-Registration $after) -or !(Test-Ready $after) -or $after.LastRunTime -ne $lastRun -or
+        !(Test-ProjectDemandIsolation) -or !(Test-ProjectDemandConfig) -or
+        !(Test-ProjectDemandJournal $key $reservation)) {
         'UNKNOWN_EFFECT'; exit
     }
-    $historyAfter = Get-RebindHistory $after $before.pending
-    if ($historyAfter.last -ne $before.history.last -or $historyAfter.never -ne $before.history.never -or
-        (Get-RebindD5) -cne $before.d5 -or
-        (Get-RebindHash (Get-RebindHistoricalJournal $key)) -cne $before.journal -or
-        (Get-ResetAutostartMarker $key) -ne $before.pending -or
-        $key.GetValue('ProjectDemandRebind') -cne $snapshot -or !(Test-RebindConfig)) {
-        'UNKNOWN_EFFECT'; exit
-    }
-    if ($before.pending) { Remove-ReconciledAutostartMarker $key }
-    if ((Get-ResetAutostartMarker $key) -or !(Test-RebindConfig)) { 'UNKNOWN_EFFECT'; exit }
-    $key.SetValue('ProjectDemandRebindComplete', (Get-RebindHash $snapshot), [Microsoft.Win32.RegistryValueKind]::String)
+    $reservation.Completion = Get-RebindHash $snapshot
+    $key.SetValue('ProjectDemandRebindComplete', $reservation.Completion, [Microsoft.Win32.RegistryValueKind]::String)
     $key.Flush()
-    $env:AI_COMMERCE_TASK_CONFIGURED_SHA = $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA
-    if ((Get-ProjectRebindState $key) -cne 'COMPLETE') { 'UNKNOWN_EFFECT'; exit }
+    if (!(Test-ProjectDemandJournal $key $reservation)) { 'UNKNOWN_EFFECT'; exit }
     'PROJECT_DEMAND_TASK_REBOUND'
 } catch {
     if ($reserved -or $_.Exception.Message -ceq 'UNKNOWN_EFFECT') { 'UNKNOWN_EFFECT' }
-    elseif ($_.Exception.Message -ceq 'PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED') {
-        'PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED'
-    } else { 'PROJECT_DEMAND_TASK_UNPROVEN' }
+    else { 'PROJECT_DEMAND_TASK_UNPROVEN' }
 } finally {
     if ($key) { $key.Dispose() }
 }
@@ -5729,33 +5931,30 @@ try {
 
 def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDemandTarget,
                           candidates: tuple[Path, ...], *, snapshot: str | None = None) -> str:
-    """Read or update the single old demand registration for the fixed Supervisor D5 target."""
+    """Read or update the owned demand registration for the selected Project target."""
     fallback = "UNKNOWN_EFFECT" if snapshot is not None else "PROJECT_DEMAND_TASK_UNPROVEN"
     if (type(target) is not _ConfiguredDemandTarget
-            or target.config_path != owner[0] / "AI-Commerce" / "D5-Isolated-9444-Trial" / "config.json"
-            or target.user_data_dir == owner[0] / "AI-Commerce" / _CLEAN_9444_PROFILE
+            or not _inside(target.config_path, owner[0] / "AI-Commerce")
             or (target.endpoint, target.port) != ("http://127.0.0.1:9444", 9444)
             or candidates != (target.executable,)
             or re.fullmatch(r"[a-f0-9]{64}", target.config_sha256) is None
             or (snapshot is not None and re.fullmatch(r"[A-F0-9]{64}", snapshot) is None)):
         return fallback
     try:
-        # The old target supplies the prior action pin. The caller checks
-        # live Chrome against the configured target under the launch slot.
+        # Recognize exact historical fixed launchers across the bounded
+        # installed-shell layout without consulting their old executable.
         old, old_candidates = _clean_target(owner, inspect_profile=False)
         trusted = _trusted_powershells()
         shell = trusted[0]
-        env = _clean_task_environment(owner, old, old_candidates, shell, trusted=trusted,
-                                      rebind_target=target)
+        env = _clean_task_environment(owner, target, candidates, shell, trusted=trusted)
         env.update(_clean_supervisor_task_pins())
-        launcher = _clean_launcher(owner, target, candidates)
-        for index, registered_shell in enumerate(trusted):
-            _, arguments = _clean_demand_action(registered_shell, launcher)
-            env[f"AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_{index}"] = arguments
-        env.update(AI_COMMERCE_PROJECT_DEMAND_CONFIG=str(target.config_path),
-                   AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA=target.config_sha256,
-                   AI_COMMERCE_PROJECT_DEMAND_PROFILE=str(target.user_data_dir),
-                   AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT=snapshot or "")
+        historical_shell = shell.parent.parent / "{shell-slot}" / "pwsh.exe"
+        for prior, key in ((False, "PRIOR"), (True, "PRIOR_OWNER")):
+            historical_owner = (owner[0], owner[1], "{historical-sid}") if prior else owner
+            launcher = _clean_launcher(historical_owner, old, old_candidates, prior=prior)
+            _, arguments = _clean_demand_action(historical_shell, launcher)
+            env[f"AI_COMMERCE_PROJECT_DEMAND_{key}"] = arguments
+        env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"] = snapshot or ""
         result = subprocess.run(
             [str(shell), "-NoProfile", "-NonInteractive", "-Command",
              "[Console]::InputEncoding=[Text.UTF8Encoding]::new(); "
@@ -5786,9 +5985,10 @@ def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
                             rebind_target: _ConfiguredDemandTarget | None = None) -> dict[str, str]:
     _, session, _ = owner
     launcher = _clean_launcher(owner, target, candidates)
-    prior_launcher = _clean_launcher(owner, target, candidates, prior=True)
+    project = isinstance(target, _ConfiguredDemandTarget)
+    prior_launcher = _clean_launcher(owner, target, candidates, prior=True) if not project else None
     gui, arguments = _clean_demand_action(powershell, launcher)
-    _, prior_arguments = _clean_demand_action(powershell, prior_launcher)
+    prior_arguments = _clean_demand_action(powershell, prior_launcher)[1] if prior_launcher is not None else ""
     historical_workdir = _historical_legacy_workdir() if include_legacy else None
     child_env = _child_environment()
     child_env.update(
@@ -5802,7 +6002,7 @@ def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
         AI_COMMERCE_TASK_CHROME_EXECUTABLES=json.dumps([str(path) for path in candidates]),
         AI_COMMERCE_TASK_HISTORICAL_WORKDIR=str(historical_workdir) if historical_workdir else "",
         AI_COMMERCE_TASK_LEGACY_ARGUMENTS=(
-            subprocess.list2cmdline([*_CLEAN_POWERSHELL_FLAGS, prior_launcher]) if include_legacy else ""
+            subprocess.list2cmdline([*_CLEAN_POWERSHELL_FLAGS, prior_launcher]) if include_legacy and prior_launcher else ""
         ),
     )
     if trusted is not None:
@@ -5811,7 +6011,7 @@ def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
         specs = []
         for shell in trusted:
             _, shell_args = _clean_demand_action(shell, launcher)
-            _, prior_shell_args = _clean_demand_action(shell, prior_launcher)
+            prior_shell_args = _clean_demand_action(shell, prior_launcher)[1] if prior_launcher is not None else ""
             spec = {
                 "path": str(shell),
                 "dir": str(shell.parent),
@@ -5823,15 +6023,16 @@ def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
                 spec["rebind_prior_sha256"] = hashlib.sha256(rebind_prior_args.encode("utf-8")).hexdigest()
             specs.append(spec)
         child_env["AI_COMMERCE_TASK_TRUSTED_POWERSHELLS"] = json.dumps(specs)
-    if isinstance(target, _ConfiguredDemandTarget):
+    if project:
         child_env["AI_COMMERCE_TASK_CONFIGURED_PROFILE"] = str(target.user_data_dir)
         child_env["AI_COMMERCE_TASK_CONFIGURED_SHA"] = target.config_sha256
+        child_env["AI_COMMERCE_PROJECT_DEMAND_CONFIG"] = str(target.config_path)
     return child_env
 
 
 def _clean_task_powershell(bootstrap: Path, *, configured: tuple | None = None) -> Path:
     """Read the action only after verifying the same registration used to run 9444."""
-    owner = _native_operator()
+    owner = _native_operator() if configured is None else _native_operator(protocol_only=True)
     if configured is None:
         target, candidates = _clean_target(owner)
     else:
@@ -5843,7 +6044,7 @@ def _clean_task_powershell(bootstrap: Path, *, configured: tuple | None = None) 
         [str(bootstrap), "-NoProfile", "-NonInteractive", "-Command", _CLEAN_9444_TASK_IMAGE_SCRIPT],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False,
         env=_clean_task_environment(owner, target, candidates, bootstrap,
-                                    trusted=trusted, include_legacy=True),
+                                    trusted=trusted, include_legacy=configured is None),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode or len(result.stdout) > 4096:
         raise AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
@@ -5887,11 +6088,6 @@ _CLEAN_ATTESTED_D5 = frozenset({"ABSENT", "ENABLED_ATTESTED", "DISABLED_ATTESTED
 _PROJECT_D5_ISOLATION_STATES = _CLEAN_RECONCILE_D5_VALUES - {
     "ABSENT", "UNVERIFIED_MULTIPLE", "UNVERIFIED_MOVED", "UNVERIFIED_STATE",
 }
-
-
-def _project_d5_isolated(receipt: dict[str, str]) -> bool:
-    d5 = receipt.get("d5")
-    return d5 == "ABSENT" or (d5 in _PROJECT_D5_ISOLATION_STATES and receipt.get("d5_isolation") == "VERIFIED")
 
 
 def _clean_supervisor_task_pins() -> dict[str, str]:
@@ -6012,24 +6208,27 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
     else:
         powershell = _demand_powershell(owner, target, candidates)
         trusted = None
+    project = isinstance(target, _ConfiguredDemandTarget)
     child_env = _clean_task_environment(owner, target, candidates, powershell,
-                                        trusted=trusted, include_legacy=migrate)
+                                        trusted=_trusted_powershells() if project else trusted, include_legacy=migrate)
     if action_pin is not None and action_pin != _clean_demand_action_pin(
             Path(child_env["AI_COMMERCE_TASK_GUI"]), child_env["AI_COMMERCE_TASK_ARGUMENTS"]):
         return "AUTOSTART_CONFLICT"
-    if reset:
+    if reset or project:
         child_env.update(_clean_supervisor_task_pins())
     child_env.update(AI_COMMERCE_TASK_START_SESSION=str(owner[1]) if start else "",
                      AI_COMMERCE_TASK_ATTEST_READY="1" if action_pin is not None and not start else "",
                      AI_COMMERCE_TASK_INSTALL="1" if install else "0")
-    if reset:
+    if project:
+        script = _CLEAN_9444_PROJECT_TASK_START if start else _CLEAN_9444_PROJECT_TASK_READ
+    elif reset:
         script = _CLEAN_9444_TASK_RESET
     elif migrate:
         script = _CLEAN_9444_TASK_MIGRATION
     else:
         script = _CLEAN_9444_TASK_SCRIPT if install or start else _CLEAN_9444_TASK_READ_SCRIPT
     try:
-        if migrate or reset:
+        if migrate or reset or project:
             stdin_runner = (
                 "[Console]::InputEncoding=[Text.UTF8Encoding]::new(); "
                 "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"

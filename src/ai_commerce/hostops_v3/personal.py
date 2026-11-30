@@ -3754,9 +3754,9 @@ def _deploy_protected_supervisor(event):
                 if not _complete_supervisor_start(runtime, intent, instance, pending, upgrade=raw_upgrade):
                     return "SUPERVISOR_START_UNKNOWN"
             started = "SUPERVISOR_STARTED_HEALTH_OBSERVED" if pending is not None else "SUPERVISOR_REUSED_HEALTH_OBSERVED"
-            if browser in _SUPERVISOR_CHROME_PROBE_HOLDS or (browser == "CHROME_ABSENT" and (
-                legacy_transaction() or mode == runtime._CHROME_HEALTH_ONLY
-            )):
+            if browser in _SUPERVISOR_CHROME_PROBE_HOLDS or (
+                browser == "CHROME_ABSENT" and mode == runtime._CHROME_HEALTH_ONLY
+            ):
                 code = f"{started}+{browser}"
             elif mode == runtime._CHROME_HEALTH_ONLY:
                 code = "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED"
@@ -4102,10 +4102,11 @@ def _project_activation_outcome(event, receipt, output):
 
         def verify_owner():
             if (runtime._supervisor_owner_session() != (owner, desktop)
-                    or acquisition._native_operator(protocol_only=not (allow_setup_start or allow_rebind)) != owner):
+                    or acquisition._native_operator(protocol_only=not allow_setup_start) != owner):
                 deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
 
-        verify_owner()
+        if not allow_rebind:
+            verify_owner()
 
         def verify_event():
             # This fixed dispatch independently verifies the public event's approval with GitHub.
