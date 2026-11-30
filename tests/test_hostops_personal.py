@@ -8385,7 +8385,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                          (op, "DEMAND_MIGRATED", "OBSERVED"))
         self.assertNotIn("devtools_protocol_ok", receipt)
         self.task.assert_called_once()
-        self.source.assert_called_once_with(self.acq, self.sha)
+        self.source.assert_called_once_with(self.acq, self.sha, allow_untracked_outside_src=False)
         self.inventory.assert_not_called()
         self.probe.assert_not_called()
         self.record.assert_not_called()
@@ -8448,6 +8448,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 ("UNKNOWN_EFFECT", "UNKNOWN_EFFECT", "HOLD"),
             ):
                 with self.subTest(reply=reply):
+                    self.source.reset_mock()
                     self.task.reset_mock()
                     self.task.return_value = reply
                     receipt = self.invoke(approved)
@@ -8456,6 +8457,7 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                     self.assertEqual(receipt["approval_channel"], "OWNER_GITHUB_COMMENT")
                     self.assertEqual(receipt["source_sha"], self.sha)
                     self.assertFalse(receipt["wake_sent"])
+                    self.source.assert_called_once_with(self.acq, self.sha, allow_untracked_outside_src=True)
                     self.task.assert_called_once_with(self.owner, self.target, self.candidates,
                                                       install=False, reset=True)
         install.assert_not_called()
@@ -8486,6 +8488,22 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
     def test_persistent_source_refuses_stale_dirty_reparse_and_byte_mismatch(self):
         root, workflow, source, peer, git = self._clean_source_fixture()
         real_source = self.real_source
+        self.source.side_effect = real_source
+        reset_request = event("write", "reset_clean_9444_tasks", {})
+        all_status = ("status", "--porcelain=v1", "--untracked-files=all")
+        tracked_status = ("status", "--porcelain=v1", "--untracked-files=no")
+        src_status = (*all_status, "--", "src")
+        sha_pins = ("rev-parse", "HEAD", "refs/remotes/origin/main")
+        src_drift = f" M {hostops._ACQUISITION_SOURCE.as_posix()}"
+
+        def assert_custody_rejected(code):
+            with self.assertRaisesRegex(hostops.Denied, f"^{code}$"):
+                real_source(self.acq, self.sha)
+            receipt = self.invoke(reset_request)
+            self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", code))
+            self.target_read.assert_not_called()
+            self.task.assert_not_called()
+
         with patch.dict(hostops.ROOTS, workspace=root), \
                 patch.object(hostops, "__file__", workflow / "src/ai_commerce/hostops_v3/personal.py"), \
                 patch.object(self.acq, "__file__", peer), \
@@ -8499,40 +8517,40 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
             (egg / "PKG-INFO").write_bytes(b"Metadata-Version: 2.1\n")
             self.assertEqual(real_source(self.acq, self.sha), source)
             (egg / "evil.py").write_bytes(b"print('untracked')")
-            with self.assertRaisesRegex(hostops.Denied, "^SOURCE_UNTRACKED_FILE$"):
-                real_source(self.acq, self.sha)
+            assert_custody_rejected("SOURCE_UNTRACKED_FILE")
             (egg / "evil.py").unlink()
-            for args, bad, expected in (
-                (("rev-parse", "--abbrev-ref", "HEAD"), "other", "LOCAL_MAIN_SYNC_REQUIRED"),
-                (("config", "--get", "remote.origin.url"), "https://evil.invalid/repo.git", "LOCAL_MAIN_SYNC_REQUIRED"),
-                (("rev-parse", "HEAD", "refs/remotes/origin/main"), "old\nold\n", "LOCAL_MAIN_SYNC_REQUIRED"),
-                (("status", "--porcelain=v1", "--untracked-files=all"), " M README.md", "LOCAL_MAIN_SYNC_REQUIRED"),
-                (("status", "--porcelain=v1", "--untracked-files=all"), "?? src/evil.py", "SOURCE_UNTRACKED_FILE"),
-                (("ls-files", "-v", "-z", "--", "src"), "h " + hostops._ACQUISITION_SOURCE.as_posix() + "\0",
+            other_sha = "b" * 40
+            for overrides, expected in (
+                ({("rev-parse", "--abbrev-ref", "HEAD"): "other"}, "LOCAL_MAIN_SYNC_REQUIRED"),
+                ({("config", "--get", "remote.origin.url"): "https://evil.invalid/repo.git"},
+                 "LOCAL_MAIN_SYNC_REQUIRED"),
+                ({sha_pins: f"{other_sha}\n{self.sha}\n"}, "LOCAL_MAIN_SYNC_REQUIRED"),
+                ({sha_pins: f"{self.sha}\n{other_sha}\n"}, "LOCAL_MAIN_SYNC_REQUIRED"),
+                ({all_status: " M README.md", tracked_status: " M README.md"}, "LOCAL_MAIN_SYNC_REQUIRED"),
+                ({all_status: src_drift, tracked_status: src_drift, src_status: src_drift},
+                 "LOCAL_MAIN_SYNC_REQUIRED"),
+                ({all_status: "?? src/evil.py", src_status: "?? src/evil.py"}, "SOURCE_UNTRACKED_FILE"),
+                ({("ls-files", "-v", "-z", "--", "src"): "h " + hostops._ACQUISITION_SOURCE.as_posix() + "\0"},
                  "SOURCE_INDEX_UNVERIFIED"),
             ):
-                with patch.dict(git, {args: bad}), self.assertRaisesRegex(hostops.Denied, f"^{expected}$"):
-                    real_source(self.acq, self.sha)
+                with self.subTest(overrides=overrides), patch.dict(git, overrides):
+                    assert_custody_rejected(expected)
             untracked_py = source.with_name("untracked.py")
             untracked_py.write_bytes(b"untracked executable source")
-            with self.assertRaisesRegex(hostops.Denied, "^SOURCE_UNTRACKED_FILE$"):
-                real_source(self.acq, self.sha)
+            assert_custody_rejected("SOURCE_UNTRACKED_FILE")
             untracked_py.unlink()
             with patch.object(hostops, "_is_reparse", side_effect=lambda path: path == source):
-                with self.assertRaisesRegex(hostops.Denied, "^SOURCE_PATH_UNTRUSTED$"):
-                    real_source(self.acq, self.sha)
+                assert_custody_rejected("SOURCE_PATH_UNTRUSTED")
             with patch.object(self.acq, "_no_links", side_effect=lambda path: path != root):
-                with self.assertRaisesRegex(hostops.Denied, "^SOURCE_PATH_UNTRUSTED$"):
-                    real_source(self.acq, self.sha)
+                assert_custody_rejected("SOURCE_PATH_UNTRUSTED")
             with patch.object(self.acq, "_no_links", side_effect=lambda path: path != peer):
-                with self.assertRaisesRegex(hostops.Denied, "^SOURCE_PATH_UNTRUSTED$"):
-                    real_source(self.acq, self.sha)
+                assert_custody_rejected("SOURCE_PATH_UNTRUSTED")
             with patch.object(hostops, "__file__", root / "src/ai_commerce/hostops_v3/personal.py"):
-                with self.assertRaisesRegex(hostops.Denied, "^SOURCE_WORKFLOW_PATH_MISMATCH$"):
-                    real_source(self.acq, self.sha)
+                assert_custody_rejected("SOURCE_WORKFLOW_PATH_MISMATCH")
+            with patch.object(self.acq, "__file__", source):
+                assert_custody_rejected("SOURCE_WORKFLOW_PATH_MISMATCH")
             source.write_bytes(b"index-hidden edit")
-            with self.assertRaisesRegex(hostops.Denied, "^SOURCE_BYTES_MISMATCH$"):
-                real_source(self.acq, self.sha)
+            assert_custody_rejected("SOURCE_BYTES_MISMATCH")
 
     def test_public_checkout_skips_windows_acl_while_private_handoff_remains_strict(self):
         # Unused public-checkout Windows ACL verifiers are removed.
@@ -8587,6 +8605,31 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                     self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "INSTALLED_BUT_NOT_RUNNING"))
                     self.task.assert_called_once_with(self.owner, self.target, self.candidates, install=False)
                     windows_acl.assert_not_called()
+
+            (root / "operator-notes.txt").write_text("unrelated local data", encoding="utf-8")
+            git[("status", "--porcelain=v1", "--untracked-files=all")] = "?? operator-notes.txt"
+            self.target_read.reset_mock()
+            self.task.reset_mock()
+            self.source.reset_mock()
+            op = "reset_clean_9444_tasks"
+            bad_comment = event("write", op, {}, comment="APPROVE WRITE #18")
+            no_owner = event("write", op, {})
+            no_owner["comment"]["user"]["login"] = "another-account"
+            for payload in (bad_comment, no_owner):
+                self.assertEqual(self.invoke(payload)["code"], "EXACT_WRITE_APPROVAL_REQUIRED")
+            self.source.assert_not_called()
+
+            for request in (self.event, event("write", "migrate_clean_9444_demand_task", {})):
+                receipt = self.invoke(request)
+                self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "SOURCE_UNTRACKED_FILE"))
+            self.target_read.assert_not_called()
+            self.task.assert_not_called()
+
+            self.task.return_value = "TASK_RESET_VERIFIED"
+            reset_receipt = self.invoke(event("write", op, {}))
+            self.assertEqual((reset_receipt["status"], reset_receipt["code"]), ("OBSERVED", "TASK_RESET_VERIFIED"))
+            self.task.assert_called_once_with(self.owner, self.target, self.candidates, install=False, reset=True)
+
             for expected in (
                 "LOCAL_MAIN_SYNC_REQUIRED", "SOURCE_WORKFLOW_PATH_MISMATCH", "SOURCE_PATH_UNTRUSTED",
                 "SOURCE_INDEX_UNVERIFIED", "SOURCE_UNTRACKED_FILE", "SOURCE_BYTES_MISMATCH",
