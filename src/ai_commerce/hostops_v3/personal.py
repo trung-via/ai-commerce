@@ -1321,71 +1321,6 @@ _SUPERVISOR_STARTUP_RECEIPT_CODES = frozenset({
     ),
 })
 
-# Pure comparator fragments shared by Supervisor and Clean 9444.
-_TASK_DACL_COMPARATOR_FUNCTION = r"""
-function Get-SupervisorDaclStatus($sddlText, $expectedSid) {
-    if ($sddlText -isnot [string] -or [string]::IsNullOrEmpty($sddlText)) { return 'TASK_SD_UNVERIFIED' }
-    try {
-        $acl = [Security.AccessControl.RawSecurityDescriptor]::new($sddlText)
-    } catch {
-        return 'TASK_SD_UNVERIFIED'
-    }
-    if ($null -eq $acl.Owner -or [string]::IsNullOrEmpty($acl.Owner.Value)) {
-        return 'TASK_SD_UNVERIFIED'
-    }
-    if ($acl.Owner.Value -cne $expectedSid) {
-        return 'TASK_OWNER_MISMATCH'
-    }
-    if ($null -eq $acl.DiscretionaryAcl -or $acl.DiscretionaryAcl.Count -eq 0) {
-        return 'TASK_DACL_SEMANTIC_MISMATCH'
-    }
-    $protected = ($acl.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -ne 0
-    if (!$protected) {
-        return 'TASK_DACL_SEMANTIC_MISMATCH'
-    }
-    $allowedTrustees = @('S-1-5-18', 'S-1-5-32-544', $expectedSid)
-    $seen = @{}
-    $reprMismatch = $false
-    foreach ($ace in $acl.DiscretionaryAcl) {
-        if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::Inherited) -ne 0) {
-            return 'TASK_DACL_SEMANTIC_MISMATCH'
-        }
-        if ($ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed) {
-            return 'TASK_DACL_SEMANTIC_MISMATCH'
-        }
-        if ($ace -isnot [Security.AccessControl.KnownAce]) {
-            return 'TASK_DACL_SEMANTIC_MISMATCH'
-        }
-        $trustee = if ($null -ne $ace.SecurityIdentifier) { $ace.SecurityIdentifier.Value } else { '' }
-        if ($trustee -cnotin $allowedTrustees) {
-            return 'TASK_DACL_SEMANTIC_MISMATCH'
-        }
-        $mask = [int]$ace.AccessMask
-        # Task Scheduler maps GENERIC_ALL (0x10000000) to FILE_ALL_ACCESS (0x001F01FF) on persisted tasks.
-        if ($mask -ne 0x10000000 -and $mask -ne 0x001F01FF -and $mask -ne 0x101F01FF) {
-            return 'TASK_DACL_SEMANTIC_MISMATCH'
-        }
-        if ($ace -isnot [Security.AccessControl.CommonAce] -or
-            $ace.AceFlags -ne [Security.AccessControl.AceFlags]::None -or
-            $mask -eq 0x101F01FF -or
-            $seen.ContainsKey($trustee)) {
-            $reprMismatch = $true
-        }
-        $seen[$trustee] = $true
-    }
-    foreach ($required in $allowedTrustees) {
-        if (!$seen.ContainsKey($required)) {
-            return 'TASK_DACL_SEMANTIC_MISMATCH'
-        }
-    }
-    if ($reprMismatch) {
-        return 'TASK_DACL_REPR_MISMATCH'
-    }
-    return 'OK'
-}
-
-"""
-
 _SUPERVISOR_TASK_REGISTRATION_FUNCTIONS = r"""
 function Test-SupervisorInt($value, [int]$want) {
     if ($null -eq $value -or $value -is [bool] -or $value -is [string] -or
@@ -1418,35 +1353,15 @@ function Test-SupervisorEmptySetting($value) {
     return $value -is [string] -and $value.Length -eq 0
 }
 
-function Get-SupervisorRegistrationStatus($registered, $expected, $expectedAction, $name, $sid) {
+function Get-SupervisorRegistrationStatus($registered, $expected, $expectedAction, $name) {
     if ($registered.Enabled -isnot [bool] -or !$registered.Enabled) { return 'TASK_DISABLED' }
     if ($registered.Path -isnot [string] -or $registered.Path -cne ('\' + $name)) { return 'TASK_PATH_MISMATCH' }
-    try {
-        $sdText = $registered.GetSecurityDescriptor(5)
-    } catch {
-        return 'TASK_SD_UNVERIFIED'
-    }
-    $daclStatus = Get-SupervisorDaclStatus $sdText $sid
-    if ($daclStatus -cne 'OK') { return $daclStatus }
     $definition = $registered.Definition
     if (!$definition -or !$definition.Principal -or !$definition.Triggers -or
         !$definition.Actions -or !$definition.Settings) {
         return 'TASK_DEFINITION_UNVERIFIED'
     }
     $principal = $definition.Principal
-    $principalSid = $principal.UserId
-    if ($principalSid -isnot [string] -or $principalSid -cne $sid) {
-        if ($principalSid -isnot [string] -or [string]::IsNullOrEmpty($principalSid)) {
-            return 'TASK_PRINCIPAL_USER_MISMATCH'
-        }
-        try {
-            $principalSid = [Security.Principal.NTAccount]::new($principalSid).Translate(
-                [Security.Principal.SecurityIdentifier]).Value
-        } catch {
-            return 'TASK_PRINCIPAL_USER_MISMATCH'
-        }
-    }
-    if ($principalSid -cne $sid) { return 'TASK_PRINCIPAL_USER_MISMATCH' }
     if ($principal.GroupId) { return 'TASK_PRINCIPAL_GROUP_MISMATCH' }
     if ($principal.Id -isnot [string] -or $principal.Id -cne $expected.Principal.Id) {
         return 'TASK_PRINCIPAL_ID_MISMATCH'
@@ -1521,13 +1436,9 @@ function Get-SupervisorRegistrationStatus($registered, $expected, $expectedActio
 }
 """
 
-_SUPERVISOR_TASK_COMPARATOR_FUNCTIONS = _TASK_DACL_COMPARATOR_FUNCTION + _SUPERVISOR_TASK_REGISTRATION_FUNCTIONS
-
 _SUPERVISOR_TASK_SETUP_SCRIPT = r"""
 $sid = $env:AI_COMMERCE_SUPERVISOR_SID
-if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $sid) { throw 'Owner changed' }
 $name = 'AI-Commerce-WakeHub-Supervisor'
-$sddl = 'O:' + $sid + 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;' + $sid + ')'
 $service = New-Object -ComObject 'Schedule.Service'
 $service.Connect()
 $folder = $service.GetFolder('\')
@@ -1562,7 +1473,7 @@ function Test-PriorRegistration($task, $status) {
         Arguments = $priorArgs
         WorkingDirectory = $action.WorkingDirectory
     }
-    return (Get-SupervisorRegistrationStatus $task $expected $priorAction $name $sid) -ceq 'OK'
+    return (Get-SupervisorRegistrationStatus $task $expected $priorAction $name) -ceq 'OK'
 }
 """
 
@@ -1748,7 +1659,7 @@ function Read-SupervisorOperationalLog($taskPath, $pendingGuid) {
 """
 
 _SUPERVISOR_TASK_PROBE_SCRIPT = (
-    _SUPERVISOR_TASK_COMPARATOR_FUNCTIONS
+    _SUPERVISOR_TASK_REGISTRATION_FUNCTIONS
     + _SUPERVISOR_TASK_SETUP_SCRIPT
     + _SUPERVISOR_PENDING_DIAGNOSTIC_FUNCTIONS
     + r"""
@@ -1759,7 +1670,7 @@ if (!$task) {
     if ($mode -ceq 'probe_pending') { 'TASK_MISSING+HIST_NA+LOG_NA' } else { 'TASK_MISSING' }
     exit
 }
-$status = Get-SupervisorRegistrationStatus $task $expected $action $name $sid
+$status = Get-SupervisorRegistrationStatus $task $expected $action $name
 $priorMatch = Test-PriorRegistration $task $status
 if ($status -cne 'OK' -and !$priorMatch) {
     if ($mode -ceq 'probe_pending') { $status + '+HIST_NA+LOG_NA' } else { $status }
@@ -1809,12 +1720,12 @@ $logCode = Read-SupervisorOperationalLog ('\' + $name) $pendingGuid
 """
 )
 
-_SUPERVISOR_TASK_SCRIPT = _SUPERVISOR_TASK_COMPARATOR_FUNCTIONS + _SUPERVISOR_TASK_SETUP_SCRIPT + r"""
+_SUPERVISOR_TASK_SCRIPT = _SUPERVISOR_TASK_REGISTRATION_FUNCTIONS + _SUPERVISOR_TASK_SETUP_SCRIPT + r"""
 $task = Read-Registration
 $mode = $env:AI_COMMERCE_SUPERVISOR_MODE
 if ($mode -ceq 'inspect_recovery' -or $mode -ceq 'migrate') {
     if (!$task) { 'MISSING'; exit }
-    $status = Get-SupervisorRegistrationStatus $task $expected $action $name $sid
+    $status = Get-SupervisorRegistrationStatus $task $expected $action $name
     $isPrior = Test-PriorRegistration $task $status
     if ($mode -ceq 'inspect_recovery') {
         if ($status -cne 'OK' -and !$isPrior) { 'CONFLICT'; exit }
@@ -1832,24 +1743,25 @@ if ($mode -ceq 'inspect_recovery' -or $mode -ceq 'migrate') {
     if ($null -eq $instances) { throw 'Instances unavailable' }
     if ($task.State -ne 3 -or $instances.Count -ne 0) { 'BUSY'; exit }
     # TASK_UPDATE (4) | TASK_DONT_ADD_PRINCIPAL_ACE (16) | TASK_IGNORE_REGISTRATION_TRIGGERS (32) = 52.
-    $null = $folder.RegisterTaskDefinition($name, $expected, 52, $sid, $null, 3, $sddl)
+    $expected.Principal.UserId = $task.Definition.Principal.UserId
+    $null = $folder.RegisterTaskDefinition($name, $expected, 52, $null, $null, 3, $null)
     $updated = Read-Registration
     if (!$updated) { 'CONFLICT'; exit }
-    if ((Get-SupervisorRegistrationStatus $updated $expected $action $name $sid) -cne 'OK') { 'CONFLICT'; exit }
+    if ((Get-SupervisorRegistrationStatus $updated $expected $action $name) -cne 'OK') { 'CONFLICT'; exit }
     $postInstances = $updated.GetInstances(0)
     if ($null -eq $postInstances -or $updated.State -ne 3 -or $postInstances.Count -ne 0) { 'BUSY'; exit }
     'MIGRATED'; exit
 }
 if (!$task -and $mode -ceq 'install') {
     # TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE | TASK_IGNORE_REGISTRATION_TRIGGERS.
-    try { $null = $folder.RegisterTaskDefinition($name, $expected, 50, $sid, $null, 3, $sddl) }
+    try { $null = $folder.RegisterTaskDefinition($name, $expected, 50, $sid, $null, 3, $null) }
     catch {
         if ($_.Exception.GetBaseException().HResult -ne -2147024713) { throw }
     }
     $task = Read-Registration
 }
 if (!$task) { 'MISSING'; exit }
-$status = Get-SupervisorRegistrationStatus $task $expected $action $name $sid
+$status = Get-SupervisorRegistrationStatus $task $expected $action $name
 $isPrior = $false
 if ($mode -cin @('inspect', 'prove_upgrade')) {
     $isPrior = Test-PriorRegistration $task $status

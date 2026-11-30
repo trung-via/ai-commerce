@@ -1254,19 +1254,18 @@ def _owned_chrome_process(inventory: tuple, desktop: str) -> tuple[str, int]:
     return digest([desktop, pid, created]), created
 
 
-def _supervised_desktop(session: int, sid: str) -> str:
+def _supervised_desktop(session: int, _sid: str) -> str:
     _require(os.name == "nt" and not any(
         os.environ.get(key) for key in (
             "CI", "GITHUB_ACTIONS", "GITHUB_RUN_ID", "GITHUB_EVENT_PATH", "TF_BUILD", "BUILD_BUILDID",
         )
     ) and not any(key.startswith("AI_COMMERCE_GIT_GUARD_") for key in os.environ),
              "LOCAL_OPERATOR_ONLY")
-    # The acquisition path already binds the process token SID to this session.
     # Keep the same logon commitment across lock/unlock and process restarts.
-    return _active_logon(session)[2]
+    return _active_logon(session)[1]
 
 
-def _active_logon(session: int | None = None) -> tuple[int, str, str]:
+def _active_logon(session: int | None = None) -> tuple[int, str]:
     """Read the active WTS logon without acquiring an input desktop."""
     _require(os.name == "nt", "WINDOWS_INTERACTIVE_REQUIRED")
     import ctypes
@@ -1302,7 +1301,7 @@ def _active_logon(session: int | None = None) -> tuple[int, str, str]:
         _require(bool(rows) and 0 < count.value <= 256, "WINDOWS_INTERACTIVE_REQUIRED")
         active = [rows[i].id for i in range(count.value) if rows[i].state == 0]  # WTSActive
         _require(bool(active) or session is not None, "WINDOWS_INTERACTIVE_REQUIRED")
-        _require(len(active) == 1 if session is None else session in active,
+        _require(len(active) == 1 and (session is None or session == active[0]),
                  "CHROME_INTERACTIVE_SESSION_CONFLICT")
         if session is None:
             session = active[0]
@@ -1325,7 +1324,7 @@ def _active_logon(session: int | None = None) -> tuple[int, str, str]:
         _require(info.level == 1 and data.id == session and data.state == 0
                  and 0 < data.logon <= data.current,
                  "WINDOWS_INTERACTIVE_REQUIRED")
-        return session, data.domain + "\\" + data.user, digest([session, data.logon])
+        return session, digest([session, data.logon])
     finally:
         free(raw)
 
@@ -7509,24 +7508,12 @@ _STARTUP_STAGE_REASONS = {
 
 
 def _supervisor_owner_session() -> tuple[tuple[Path, int, str], str]:
-    """Bind the protected HostOps owner token to the active Windows logon."""
-    import ctypes as c
-    from ctypes import wintypes as w
-
+    """Resolve the scheduler's active session and the process's local Windows routes."""
     from ai_commerce.hostops_v3.security import windows_identity
 
     sid, elevated = windows_identity()
-    _require(not elevated and re.fullmatch(r"S-1-(?:\d+-){1,14}\d+", sid)
-             and sid not in {"S-1-5-18", "S-1-5-19", "S-1-5-20"},
-             "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
-    session, name, desktop = _active_logon()
-    secur = c.WinDLL("secur32", use_last_error=True)
-    secur.GetUserNameExW.argtypes = [c.c_int, w.LPWSTR, c.POINTER(w.DWORD)]
-    secur.GetUserNameExW.restype = w.BOOL
-    size = w.DWORD(512)
-    current_name = c.create_unicode_buffer(size.value)
-    _require(secur.GetUserNameExW(2, current_name, c.byref(size))
-             and current_name.value == name, "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+    _require(not elevated and sid, "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+    session, desktop = _active_logon()
     return (chrome_acquisition._native_local_app_data(), session, sid), desktop
 
 

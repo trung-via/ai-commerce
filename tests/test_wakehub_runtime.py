@@ -3861,14 +3861,13 @@ def test_protected_and_local_cdp_logon_ignore_input_desktop(monkeypatch, desktop
     class SessionInfoEx(ctypes.Structure):
         _fields_ = [("level", w.DWORD), ("data", SessionData)]
 
-    session, sid = 7, "S-1-5-21-101-202-303-1001"
-    rows = (SessionRow * 1)(SessionRow(session, "Console", 0))
+    session, sid = 7, "S-1-12-1-101-202-303-1001"
+    rows = (SessionRow * 2)(SessionRow(session, "Console", 0), SessionRow(8, "RDP-Tcp", 4))
     info = SessionInfoEx(level=1)
     info.data.session_id = session
     info.data.flags = 0 if desktop_state == "wts_locked" else 1
-    info.data.username, info.data.domain = "FixtureOwner", "FixtureHost"
+    info.data.username, info.data.domain = "OtherAccountAlias", "AzureAD"
     info.data.times[0], info.data.times[4] = 1234, 2000
-    active = w.DWORD(0)
 
     def enumerate_sessions(server, reserved, version, out, count):
         assert (server, reserved, version) == (None, 0, 1)
@@ -3878,20 +3877,14 @@ def test_protected_and_local_cdp_logon_ignore_input_desktop(monkeypatch, desktop
 
     def query_session(server, session_id, info_class, out, size):
         assert (server, session_id) == (None, session)
-        value = {25: info, 8: active}[info_class]
-        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(value)
-        ctypes.cast(size, ctypes.POINTER(w.DWORD))[0] = ctypes.sizeof(value)
-        return True
-
-    def user_name(format_id, output, size):
-        assert format_id == 2
-        output.value = r"FixtureHost\FixtureOwner"
+        assert info_class == 25
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(info)
+        ctypes.cast(size, ctypes.POINTER(w.DWORD))[0] = ctypes.sizeof(info)
         return True
 
     wts = SimpleNamespace(WTSEnumerateSessionsW=enumerate_sessions, WTSQuerySessionInformationW=query_session,
                           WTSFreeMemory=Mock())
-    libraries = {"wtsapi32": wts, "secur32": SimpleNamespace(GetUserNameExW=user_name)}
-    load = Mock(side_effect=lambda name, *, use_last_error: libraries[name])
+    load = Mock(side_effect=lambda name, *, use_last_error: {"wtsapi32": wts}[name])
     actions = SimpleNamespace(name="nt", environ={"GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "123"})
     monkeypatch.setattr(r, "os", actions)
     monkeypatch.setattr(ctypes, "WinDLL", load, raising=False)
@@ -3906,7 +3899,12 @@ def test_protected_and_local_cdp_logon_ignore_input_desktop(monkeypatch, desktop
     with monkeypatch.context() as local:
         local.setattr(r, "os", SimpleNamespace(name="nt", environ={}))
         assert r._supervised_desktop(session, sid) == digest([session, 1234])
-    assert all(call.args[0] in libraries for call in load.call_args_list)
+        rows[1].state = 0
+        with pytest.raises(r.RuntimeHold, match="^CHROME_INTERACTIVE_SESSION_CONFLICT$"):
+            r._supervised_desktop(session, sid)
+    with pytest.raises(r.RuntimeHold, match="^CHROME_INTERACTIVE_SESSION_CONFLICT$"):
+        r._supervisor_owner_session()
+    assert all(call.args[0] == "wtsapi32" for call in load.call_args_list)
 
 
 @pytest.mark.parametrize("key", ["TF_BUILD", "BUILD_BUILDID", "AI_COMMERCE_GIT_GUARD_TEST"])
@@ -3965,7 +3963,7 @@ def supervisor(r3a_ingress, monkeypatch):
 
     def task_transport(args, *, env, input=None, **kwargs):
         assert args[0] == str(shell)
-        assert env["AI_COMMERCE_TASK_SID"] == owner()[2]
+        assert env["AI_COMMERCE_TASK_SESSION"] == str(owner()[1])
         assert "AI_COMMERCE_GITHUB_READ_TOKEN" not in env and "AI_COMMERCE_WAKE_HMAC_KEY_HEX" not in env
         if input == acq._CLEAN_9444_TASK_RECONCILE_SCRIPT.encode("utf-8"):
             assert "AI_COMMERCE_TASK_INSTALL" not in env
