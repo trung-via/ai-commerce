@@ -9851,7 +9851,10 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
             rebind_writes.append(snapshot)
             s.slot.task = "DEMAND_READY"
             s.slot.read_code = "ALREADY_ENROLLED"
-        return SimpleNamespace(returncode=0, stdout=(r._PROJECT_DEMAND_REBOUND if snapshot else "B" * 64).encode())
+            code = r._PROJECT_DEMAND_REBOUND
+        else:
+            code = r._PROJECT_DEMAND_ALREADY_READY if rebind_writes else "B" * 64
+        return SimpleNamespace(returncode=0, stdout=code.encode())
 
     if os.name != "nt":
         def prepare(owner, authorize):
@@ -9867,8 +9870,11 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     assert diagnostic == "LEGACY_9444_VERIFIED"
     legacy_path, legacy_pin = legacy
     assert legacy_path == f.chrome and not f.config.parent.exists() and not f.skill.parent.exists()
-    assert f.activate(allow_rebind=True) == r._PROJECT_DEMAND_REBOUND
-    assert f.activate(allow_rebind=True) == r._PROJECT_DEMAND_ALREADY_READY
+    with monkeypatch.context() as rebind:
+        rebind.setattr(r.sqlite3, "connect", lambda *args, **kwargs: pytest.fail("Rebind opened a new journal"))
+        rebind.setattr(r.NativeChrome9444, "lifecycle_snapshot", lambda *args, **kwargs: pytest.fail("Rebind probed CDP"))
+        assert f.activate(allow_rebind=True) == r._PROJECT_DEMAND_REBOUND
+        assert f.activate(allow_rebind=True) == r._PROJECT_DEMAND_ALREADY_READY
     assert len(rebind_writes) == 1 and not f.config.parent.exists() and s.requests == []
     with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
         f.activate()
@@ -10063,6 +10069,11 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     ("ABSENT", False, "PROJECT_DEMAND_ACTION_UNPROVEN", "PROJECT_DEMAND_ACTION_UNPROVEN",
      "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("ABSENT", False, "PROJECT_DEMAND_TASK_CONFLICT", None, "PROJECT_DEMAND_TASK_CONFLICT"),
+    ("ABSENT", False, "PROJECT_DEMAND_CLAIM_UNRESOLVED", None, "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("ABSENT", False, ("PROJECT_DEMAND_ACTION_UNPROVEN", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+     r._PROJECT_DEMAND_ALREADY_READY, "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("ABSENT", False, ("PROJECT_DEMAND_ACTION_UNPROVEN", "ALREADY_ENROLLED"),
+     r._PROJECT_DEMAND_ALREADY_READY, None),
     ("ABSENT", False, "UNKNOWN_EFFECT", None, r._LAUNCH_UNKNOWN),
     ("ABSENT", True, "ALREADY_ENROLLED", None, r._LAUNCH_UNKNOWN),
 ])
@@ -10093,7 +10104,8 @@ def test_project_demand_pins_active_config_and_fences_old_task(
     monkeypatch.setattr(acq, "_clean_launch_pending", lambda: launch_pending)
     monkeypatch.setattr(acq, "_clean_autostart_marker", lambda: marker)
     monkeypatch.setattr(acq, "_clean_pending", lambda name: marker != "ABSENT")
-    monkeypatch.setattr(acq, "_clean_task", lambda *args, **kwargs: read)
+    reads = iter(read if isinstance(read, tuple) else (read,))
+    monkeypatch.setattr(acq, "_clean_task", lambda *args, **kwargs: next(reads))
     monkeypatch.setattr(acq, "_demand_powershell", lambda *args: Path("fixture-pwsh.exe"))
 
     def rebind(actual_owner, target, executables, *, snapshot=None):
@@ -10117,21 +10129,31 @@ def test_project_demand_pins_active_config_and_fences_old_task(
 
 
 @pytest.mark.parametrize("synthetic_project_activation", [None, "first-setup"], indirect=True)
-@pytest.mark.parametrize("fault", [None, "marker", "changed-chrome", "completed-prior", "write", "readback",
+@pytest.mark.parametrize("fault", [None, "marker", "launch-pending", "setup-pending", "changed-chrome",
+                                  "conflict-before", "conflict-after", "completed-prior", "write", "readback",
                                   "pre-write-authority"])
 def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
         synthetic_project_activation, monkeypatch, fault):
     f = synthetic_project_activation
     acq = r.chrome_acquisition
-    owner, desktop = f.owner, f.desktop
+    owner = f.owner
     chrome_bytes = f.chrome.read_bytes()
     target, candidates = r._demand_target(owner, f.env, project_root=f.root)
-    sender = r.NativeChrome9444(f.root, f.env, supervised=True, adopted_config=json.loads(chrome_bytes),
-                                project_demand=True)
-    before = sender.lifecycle_snapshot(hostops=True)
-    assert before[0] == "OWNED"
     requested = []
     state = "old"
+    if fault == "launch-pending":
+        f.supervisor.slot.pending = True
+    if fault == "setup-pending":
+        f.deployment[r._PROJECT_SETUP_START] = "possible setup"
+    deployment_before = f.deployment.copy()
+
+    def foreign_chrome():
+        inventory = f.supervisor.i["inventory"]
+        inventory["processes"] = [dict(f.supervisor.i["process"], OwnerSid="S-1-5-18")]
+
+    if fault == "conflict-before":
+        foreign_chrome()
+    inventory_before = dict(f.supervisor.i["inventory"])
 
     def rebind(actual_owner, actual, executables, *, snapshot=None):
         nonlocal state
@@ -10139,6 +10161,8 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
         if snapshot is None:
             if state == "reserved":
                 return "UNKNOWN_EFFECT"
+            if state == "ready":
+                return r._PROJECT_DEMAND_ALREADY_READY
             if fault == "completed-prior":
                 return "PROJECT_DEMAND_TASK_UNPROVEN"
             if fault == "changed-chrome":
@@ -10146,7 +10170,9 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
             return "B" * 64
         assert snapshot == "B" * 64 and authorizations == [True]
         requested.append(snapshot)
-        state = "ready" if fault is None else "reserved"
+        if fault == "conflict-after":
+            foreign_chrome()
+        state = "reserved" if fault in ("write", "readback") else "ready"
         return "UNKNOWN_EFFECT" if state == "reserved" else r._PROJECT_DEMAND_REBOUND
 
     authorizations = []
@@ -10156,35 +10182,63 @@ def test_project_demand_rebind_preserves_chrome_and_never_repeats_unknown(
         if fault == "pre-write-authority":
             raise r.RuntimeHold("SOURCE_CUSTODY_UNVERIFIED")
 
-    def read_task(*args, install, action_pin, start=False):
-        assert not install and not start and action_pin
-        return "ALREADY_ENROLLED" if state == "ready" else "AUTOSTART_CONFLICT"
-
-    monkeypatch.setattr(acq, "_clean_task", read_task)
-    monkeypatch.setattr(acq, "_demand_powershell", lambda *args: Path("fixture-pwsh.exe"))
+    monkeypatch.setattr(acq, "_clean_task", lambda *args, **kwargs: pytest.fail("Rebind used the launch lane"))
+    monkeypatch.setattr(acq, "_probe_cdp", lambda *_: pytest.fail("Rebind required CDP health"))
     monkeypatch.setattr(acq, "_clean_autostart_marker", lambda: "PRESENT" if fault == "marker" else "ABSENT")
     monkeypatch.setattr(acq, "_clean_project_rebind", rebind)
 
     def run():
-        return r._rebind_project_demand_task(sender, owner, desktop, before, authorize)
+        return r._rebind_project_demand_task(owner, f.env, f.root, authorize)
 
     holds = {"marker": "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED",
-             "changed-chrome": "PROJECT_CHROME_UNVERIFIED", "completed-prior": "PROJECT_DEMAND_TASK_UNPROVEN",
+             "launch-pending": r._LAUNCH_UNKNOWN, "setup-pending": r._LAUNCH_UNKNOWN,
+             "conflict-before": "PROJECT_CHROME_UNVERIFIED", "completed-prior": "PROJECT_DEMAND_TASK_UNPROVEN",
              "pre-write-authority": "SOURCE_CUSTODY_UNVERIFIED"}
     if fault in holds:
         with pytest.raises(r.RuntimeHold, match=f"^{holds[fault]}$"):
             run()
         assert requested == []
-    elif fault:
+    elif fault == "conflict-after":
+        assert run() == r._PROJECT_DEMAND_REBIND_UNKNOWN
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_CHROME_UNVERIFIED$"):
+            run()
+    elif fault in ("write", "readback"):
         assert run() == run() == r._PROJECT_DEMAND_REBIND_UNKNOWN
     else:
         assert run() == r._PROJECT_DEMAND_REBOUND
         assert run() == r._PROJECT_DEMAND_ALREADY_READY
-    assert len(requested) == int(fault is None or fault in ("write", "readback"))
-    if fault != "changed-chrome":
-        assert sender.lifecycle_snapshot(hostops=True) == before
+    assert len(requested) == int(fault not in holds)
+    if fault not in ("changed-chrome", "conflict-after"):
+        assert f.supervisor.i["inventory"] == inventory_before
     assert f.chrome.read_bytes() == chrome_bytes
-    assert f.supervisor.requests == [] and f.deployment == {}
+    assert f.supervisor.requests == [] and f.deployment == deployment_before
+
+
+def test_enrolled_project_rebind_reads_only_existing_effect_state(synthetic_project_activation, monkeypatch):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root, registration_only=True)
+    assert r._compose_supervisor_chrome(runtime, lambda: False).run_once(start_after=0).code == "CHROME_OWNED"
+    monkeypatch.setattr(r.Journal, "enrolled_origin", lambda *args, **kwargs: pytest.fail("Rebind audited enrollment"))
+    probes = []
+
+    def rebind(owner, target, candidates, *, snapshot=None):
+        assert owner == f.owner and target.config_path == f.chrome and candidates == (target.executable,)
+        assert snapshot is None
+        probes.append(target)
+        return r._PROJECT_DEMAND_ALREADY_READY
+
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_project_rebind", rebind)
+    config, journal = f.config.read_bytes(), f.journal.read_bytes()
+    assert f.activate(allow_rebind=True) == r._PROJECT_DEMAND_ALREADY_READY
+    assert f.config.read_bytes() == config and f.journal.read_bytes() == journal
+
+    with runtime.journal.locked(runtime.registration) as (txn, data):
+        txn.write_chrome(dict(data["chrome"], launch="UNKNOWN"))
+    journal = f.journal.read_bytes()
+    with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
+        f.activate(allow_rebind=True)
+    assert len(probes) == 1 and f.journal.read_bytes() == journal and f.supervisor.requests == []
 
 
 @pytest.fixture

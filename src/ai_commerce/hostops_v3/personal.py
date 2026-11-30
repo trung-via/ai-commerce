@@ -3705,10 +3705,13 @@ def _project_activation_outcome(event, receipt, output):
             def verify_supervisor():
                 pins = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
                 health = _read_supervisor_health(runtime, pins, executable, owner)
+                allowed_health = runtime._OBSERVED_CHROME_HEALTH
+                if allow_rebind:
+                    allowed_health |= {"CHROME_OBSERVATION_HOLD"}
                 if (runtime._supervisor_deployment_value("Run") != raw_run
                         or any(runtime._supervisor_deployment_value(key) is not None
                                for key in ("StartPending", "UpgradePending"))
-                        or health is None or health["health"] not in runtime._OBSERVED_CHROME_HEALTH
+                        or health is None or health["health"] not in allowed_health
                         or _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]):
                     deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                 # Rebind verifies the selected Chrome config and its launch
