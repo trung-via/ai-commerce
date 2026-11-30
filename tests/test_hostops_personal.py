@@ -8067,6 +8067,14 @@ class PersonalClean9444AutostartTests(unittest.TestCase):
                 ))
                 self.assertEqual(self.pending, {"AutostartPending"})
         self.pending.clear()
+        self.reconcile.return_value = {
+            "task": "DEMAND_READY", "journal": "FRESH+RESET_COMPLETE_IMAGE_DRIFT", "d5": "UNVERIFIED_EXE_PATH",
+        }
+        receipt = self.invoke_probe()
+        self.assertEqual((receipt["status"], receipt["code"]), (
+            "HOLD", "DEMAND_READY_JOURNAL_FRESH_D5_UNVERIFIED_EXE_PATH+RESET_COMPLETE_IMAGE_DRIFT",
+        ))
+        self.assertFalse(self.pending)
         for journal, status, suffix in (
             ("COMPLETE+RESET_ABSENT", "OBSERVED", ""),
             ("COMPLETE+RESET_COMPLETE_IMAGE_MATCH_MARKER_DRIFT", "HOLD", "+RESET_COMPLETE_IMAGE_MATCH_MARKER_DRIFT"),

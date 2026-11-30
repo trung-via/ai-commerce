@@ -4102,10 +4102,13 @@ function Get-AuthenticodeSignature($LiteralPath) {
 @pytest.mark.parametrize("change, expected", [
     ("none", "DETERMINATE"), ("ran", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
     ("history", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
+    ("pending-missed", "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"),
+    ("no-pending-old-history", "DETERMINATE"), ("case-only", "DETERMINATE"),
     ("action", "PROJECT_DEMAND_TASK_UNPROVEN"), ("instance", "PROJECT_DEMAND_TASK_UNPROVEN"),
     ("workdir", "PROJECT_DEMAND_TASK_UNPROVEN"),
     ("d5", "PROJECT_DEMAND_TASK_UNPROVEN"), ("d5-isolated", "DETERMINATE"),
-    ("d5-drift", "DRIFT"), ("snapshot-drift", "DRIFT"),
+    ("d5-drift", "DRIFT"), ("snapshot-drift", "DRIFT"), ("reset-journal-drift", "DRIFT"),
+    ("target-drift", "DRIFT"), ("reset-incomplete", "UNKNOWN_EFFECT"),
 ])
 def test_project_rebind_old_disabled_task_marker_proof_offline(change, expected):
     """Execute the native snapshot functions against synthetic task and journal values."""
@@ -4118,14 +4121,25 @@ def test_project_rebind_old_disabled_task_marker_proof_offline(change, expected)
 $ErrorActionPreference = 'Stop'
 $journalState = if ($case -ceq 'history') { 'COMPLETE' } else { 'FRESH' }
 $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-$env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS = 'test-configured-action'
+$trustedPowerShellPaths = @('bootstrap-pwsh.exe', 'registered-pwsh.exe')
+$env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_0 = 'bootstrap-action'
+$env:AI_COMMERCE_PROJECT_DEMAND_ARGUMENTS_1 = 'registered-shell-action'
 function Test-ResetIdle($task) { !$task.Enabled -and $task.State -eq 1 -and $case -cne 'instance' }
 function Get-ReconcileRegistrationBaseStatus($task) { 'OK' }
-function Get-ReconcileDemandActionStatus($task) {
-    if ($case -ceq 'action') { 'CONFLICT_DEMAND_ARGS' } else { 'OK' }
+function Get-ReconcileDemandActionStatus($task, $allowProjectPrior, $shell) {
+    $actual = $task.Definition.Actions.Item(1)
+    if ($case -ceq 'action' -or $actual.Path -ine $action.Path -or $actual.WorkingDirectory -ine $action.WorkingDirectory) {
+        return 'CONFLICT_DEMAND_ARGS'
+    }
+    $shell.Value = $trustedPowerShellPaths[1]
+    'OK'
 }
-function Get-ResetSnapshot($task) { $task.Xml }
+function Get-ResetSnapshot($task, $checkD5, $readDescriptor) {
+    if (!$checkD5 -or $readDescriptor) { throw 'BAD_SCOPE' }
+    $task.Xml
+}
 function Get-ResetAutostartMarker($key) { $key.Pending }
+function Read-ResetJournal { $resetJournal }
 function Read-Registration($name) {
     if ($name -cne 'AI-Commerce-D5-CDP-AtLogon') { throw 'UNEXPECTED_READ' }
     if ($case -like 'd5*') { return $d5Task }
@@ -4136,8 +4150,12 @@ $action = [pscustomobject]@{ Path = 'C:\Python\pythonw.exe'; WorkingDirectory = 
 $actions = [pscustomobject]@{ Entry = $action.PSObject.Copy() }
 $actions | Add-Member ScriptMethod Item { param($i) $this.Entry }
 if ($case -ceq 'workdir') { $actions.Entry.WorkingDirectory = 'C:\Other' }
+if ($case -ceq 'case-only') {
+    $actions.Entry.Path = $action.Path.ToUpperInvariant()
+    $actions.Entry.WorkingDirectory = $action.WorkingDirectory.ToLowerInvariant()
+}
 $task = [pscustomobject]@{
-    Xml = 'original task XML and ACL image'; Enabled = $false; State = 1
+    Xml = 'original task XML'; Enabled = $false; State = 1
     LastRunTime = [datetime]'1999-11-30'; LastTaskResult = 0x41303; NumberOfMissedRuns = 0
     Definition = @{ Triggers = @(); Actions = $actions }
 }
@@ -4145,16 +4163,30 @@ if ($case -ceq 'ran') {
     $task.LastRunTime = [datetime]'2026-11-18'
     $task.LastTaskResult = 0
 }
-$state = [pscustomobject]@{ Pending = $true }
-$state | Add-Member ScriptMethod GetValueNames { @('AutostartPending') }
+if ($case -cin @('pending-missed', 'no-pending-old-history')) { $task.NumberOfMissedRuns = 3 }
+if ($case -ceq 'no-pending-old-history') {
+    $task.LastRunTime = [datetime]'2026-11-18'
+    $task.LastTaskResult = 1
+}
+$state = [pscustomobject]@{ Pending = $case -cne 'no-pending-old-history' }
+$state | Add-Member ScriptMethod GetValueNames { if ($this.Pending) { 'AutostartPending' } }
 $state | Add-Member ScriptMethod GetValue { param($name) return $null }
+$resetJournal = @{ State = 'RESET_COMPLETE'; Backup = 'historical reset image differs from current task' }
+if ($case -ceq 'reset-incomplete') { $resetJournal.State = 'RESET_INCOMPLETE' }
 try {
-    $snapshot = Get-RebindSnapshot $task $state
+    $arguments = $null
+    $snapshot = Get-RebindSnapshot $task $state ([ref]$arguments)
     $prior = ConvertFrom-Json -InputObject $snapshot
-    if (!$prior.pending -or !$prior.history.never -or $prior.task -cne $task.Xml) { throw 'BAD_PROOF' }
-    if ($case -cin @('snapshot-drift', 'd5-drift')) {
-        if ($case -ceq 'd5-drift') { $d5Task.Isolation += '-changed' }
-        else { $task.Xml += '-changed' }
+    if ($prior.pending -ne $state.Pending -or $prior.history.never -ne $state.Pending -or
+        $prior.task -cne $task.Xml -or $arguments -cne 'registered-shell-action' -or
+        $prior.newAction -cne (Get-RebindHash $arguments)) { throw 'BAD_PROOF' }
+    if ($case -like '*-drift') {
+        switch ($case) {
+            'd5-drift' { $d5Task.Isolation += '-changed' }
+            'reset-journal-drift' { $resetJournal.Backup += '-changed' }
+            'target-drift' { $env:AI_COMMERCE_PROJECT_DEMAND_CONFIG_SHA = 'b' * 64 }
+            'snapshot-drift' { $task.Xml += '-changed' }
+        }
         if ((Get-RebindHash (Get-RebindSnapshot $task $state)) -cne (Get-RebindHash $snapshot)) { 'DRIFT' }
     } else { 'DETERMINATE' }
 } catch { $_.Exception.Message }
@@ -4173,6 +4205,9 @@ try {
     assert native.index("$key.SetValue('ProjectDemandRebind',") < native.index(".RegisterTaskDefinition(")
     assert native.index(".RegisterTaskDefinition(") < native.index("Remove-ReconciledAutostartMarker $key")
     assert all(forbidden not in native for forbidden in (".DeleteTask(", ".RunEx(", "[Diagnostics.Process]::Start("))
+    assert all(forbidden not in native.split("function Get-RebindHash", 1)[1] for forbidden in (
+        "GetSecurityDescriptor", "Open-ResetJournal", "SetSecurityDescriptor",
+    ))
 
 
 def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444, monkeypatch):
@@ -4219,7 +4254,7 @@ def test_clean_9444_reconcile_read_is_strictly_readonly_and_sanitized(clean_9444
         SimpleNamespace(returncode=0, stdout=b'{"task":"ABSENT","journal":"FRESH","d5":"ABSENT","backup":[]}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"ABSENT","journal":"FRESH","d5":"ABSENT"}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_EXE_PATH","d5_isolation":"VERIFIED"}'),
-        SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_SCRIPT","d5_isolation":"VERIFIED"}'),
+        SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_MULTIPLE","d5_isolation":"VERIFIED"}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH","d5":"UNVERIFIED_EXE_PATH","d5_isolation":"VERIFIED"}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"CONFLICT_BASE_ACL","journal":"FRESH+RESET_INCOMPLETE_IMAGE_MATCH","d5":"UNVERIFIED_EXE_PATH"}'),
         SimpleNamespace(returncode=0, stdout=b'{"task":"DEMAND_READY","journal":"FRESH+PRIVATE","d5":"DISABLED_ATTESTED"}'),
@@ -4388,9 +4423,13 @@ def _offline_supervisor_pins():
     ("d5_pwsh_unverified_unsigned", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE"),
     ("d5_untrusted_exe_powershell51", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
     ("d5_stale_isolated", "DEMAND_READY", "FRESH", "UNVERIFIED_EXE_PATH"),
+    ("d5_stale_disabled", "DEMAND_READY", "FRESH", "UNVERIFIED_EXE_PATH"),
+    ("d5_stale_acl", "DEMAND_READY", "COMPLETE", "UNVERIFIED_ACL"),
+    ("d5_stale_principal", "DEMAND_READY", "COMPLETE", "UNVERIFIED_PRINCIPAL"),
     ("d5_stale_busy", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
     ("d5_stale_foreign", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
     ("d5_stale_project_profile", "DEMAND_READY", "COMPLETE", "UNVERIFIED_EXE_PATH"),
+    ("d5_stale_9444_claim", "MULTIPLE_CANDIDATES", "COMPLETE", "UNVERIFIED_EXE_PATH"),
     ("d5_pwsh_script_9444_contamination", "DEMAND_READY", "COMPLETE", "UNVERIFIED_SCRIPT"),
     ("d5_pwsh_script_malicious_ast", "DEMAND_READY", "COMPLETE", "UNVERIFIED_SCRIPT"),
     ("d5_pwsh_script_bad_custody", "DEMAND_READY", "COMPLETE", "UNVERIFIED_CUSTODY"),
@@ -4643,10 +4682,19 @@ if ($case -eq 'canonical_supervisor' -or $case -like 'supervisor_*' -or $case -e
 if ($case -like 'd5_stale_*') {
     $env:AI_COMMERCE_PROJECT_DEMAND_PROFILE = Join-Path $aiRoot 'ProjectChrome\UserData'
     $script:stalePath = Join-Path ([IO.Path]::GetDirectoryName($trustedPowerShellDirs[0])) '7.999999\pwsh.exe'
-    $oldPath = if ($case -eq 'd5_stale_foreign') { 'C:\Foreign\pwsh.exe' } else { $script:stalePath }
+    $oldPath = if ($case -in @('d5_stale_foreign', 'd5_stale_disabled')) { 'C:\Foreign\pwsh.exe' } else { $script:stalePath }
     $script:d5 = New-FakeD5Task -exePath $oldPath -argsOverride $pwshFileArgs `
         -instances ([int]($case -eq 'd5_stale_busy'))
     if ($case -eq 'd5_stale_isolated') { $script:values = @{ AutostartPending = 1 } }
+    if ($case -eq 'd5_stale_disabled') {
+        $script:d5.Enabled = $false
+        $script:d5.State = 1
+        $script:d5.LastTaskResult = 1
+        $script:values = @{}
+    }
+    if ($case -eq 'd5_stale_acl') { $script:d5.Sddl = '' }
+    if ($case -eq 'd5_stale_principal') { $script:d5.Definition.Principal.UserId = 'S-1-5-21-101-202-303-987654' }
+    if ($case -eq 'd5_stale_9444_claim') { $script:d5.Xml = '<Task>--remote-debugging-port=9444</Task>' }
 }
 
 switch ($case) {
@@ -5180,7 +5228,7 @@ function Open-ResetJournal {
     assert result.returncode == 0 and not result.stderr, result.stderr
     observed = json.loads(result.stdout)
     expected = {"task": expected_task, "journal": expected_journal, "d5": expected_d5}
-    if case == "d5_stale_isolated":
+    if case in {"d5_stale_isolated", "d5_stale_disabled", "d5_stale_acl", "d5_stale_principal"}:
         expected["d5_isolation"] = "VERIFIED"
     if case in forensic_backups:
         expected["backup"] = forensic_backups[case]
@@ -5557,6 +5605,7 @@ $rawBackup = if ($script:resetJournal) { $script:resetJournal.GetValue('Backup')
 @pytest.mark.skipif(os.name != "nt", reason="Windows task inspection with fake Task Scheduler")
 @pytest.mark.parametrize("case, read_code, start_code, runs", [
     ("current", "ALREADY_ENROLLED", "START_REQUESTED", 1),
+    ("current-path-case", "ALREADY_ENROLLED", "START_REQUESTED", 1),
     ("prior", "AUTOSTART_CONFLICT", "AUTOSTART_CONFLICT", 0),
     ("current-to-prior", "ALREADY_ENROLLED", "AUTOSTART_CONFLICT", 0),
     ("prior-to-current", "AUTOSTART_CONFLICT", "AUTOSTART_CONFLICT", 0),
@@ -5614,6 +5663,10 @@ $action.Arguments = $env:AI_COMMERCE_TASK_ARGUMENTS
 $actual = New-ResetDefinition 'WakeHubOwner' $action.Path $action.Arguments $action.WorkingDirectory 0 $null
 $entry = $actual.Actions.Item(1)
 switch -CaseSensitive ($case) {
+    'current-path-case' {
+        $entry.Path = $entry.Path.ToUpperInvariant()
+        $entry.WorkingDirectory = $entry.WorkingDirectory.ToLowerInvariant()
+    }
     { $_ -cin @('prior', 'prior-to-current') } { $entry.Arguments = $env:AI_COMMERCE_TASK_PRIOR_ARGUMENTS }
     'port' { $entry.Arguments = $entry.Arguments.Replace('--remote-debugging-port=9444', '--remote-debugging-port=9333') }
     'profile' { $entry.Arguments = $entry.Arguments.Replace('--profile-directory=Default', '--profile-directory=Other') }
