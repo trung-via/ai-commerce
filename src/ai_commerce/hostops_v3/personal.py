@@ -3628,6 +3628,16 @@ def _bind_project_dispatch(receipt, output):
     return dict(receipt, source_sha=sha, workflow_sha=workflow_sha, run_id=run_id, run_attempt=attempt)
 
 
+def _project_setup_source_history(root: Path, sha: str) -> tuple[str, ...]:
+    """Read exact prior first-parent commits from the authenticated workflow source."""
+    commits = _git_bytes(root, ("log", "--first-parent", "--format=%H", sha, "--"))
+    history = tuple(commits.decode("ascii").splitlines())
+    if (not history or history[0] != sha or len(set(history)) != len(history)
+            or any(re.fullmatch(r"[a-f0-9]{40}", commit) is None for commit in history)):
+        deny("SOURCE_CUSTODY_UNVERIFIED")
+    return history[1:]
+
+
 def _project_activation_outcome(event, receipt, output):
     if _bind_project_dispatch(receipt, output) != receipt:
         deny("PROTECTED_HOSTOPS_ONLY")
@@ -3750,7 +3760,9 @@ def _project_activation_outcome(event, receipt, output):
             failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
             code = runtime._activate_project_config(
                 root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start,
-                **({"allow_demand_task_rebind": True} if allow_rebind else {}))
+                **({"allow_demand_task_rebind": True} if allow_rebind else {
+                    "setup_source_history": lambda: _project_setup_source_history(root, sha),
+                }))
     except Exception as exc:
         code = str(exc) if isinstance(exc, (Denied, runtime.RuntimeHold)) else failure
         if code not in holds and code not in runtime._PROJECT_SETUP_UNCERTAIN:
@@ -4481,6 +4493,31 @@ def _cdp_9444_owned_target(acquisition, context, listeners, owners, pid):
     return None
 
 
+def _cdp_9444_selected_processes(acquisition, context, owners, pid):
+    target = context[0]
+    directory = (target[0] if isinstance(target, tuple) else target).user_data_dir
+    selected = {pid: owners[pid]}
+    names = {"--user-data-dir", "-user-data-dir", "/user-data-dir"}
+    for process_id, (row, argv) in owners.items():
+        if process_id == pid:
+            continue
+        args = argv[1:]
+        if "--" in args:
+            args = args[:args.index("--")]
+        for index, arg in enumerate(args):
+            name, equals, value = arg.partition("=")
+            if name.lower() in names:
+                if not equals and index + 1 < len(args):
+                    value = args[index + 1]
+                candidate = Path(value)
+                if (candidate.is_absolute() and not candidate.anchor.startswith("\\\\")
+                        and candidate.resolve() == directory):
+                    acquisition._observed_chrome_switch(args, "--user-data-dir")
+                    selected[process_id] = (row, argv)
+                    break
+    return selected
+
+
 def _cdp_9444_inventory(acquisition, value):
     """Validate the native snapshot without converting missing data to zero."""
     if (type(value) is not dict or set(value) != {"listeners", "processes"}
@@ -4492,15 +4529,17 @@ def _cdp_9444_inventory(acquisition, value):
         if (type(row) is not dict or set(row) != {"LocalAddress", "LocalPort", "OwningProcess"}
                 or type(row["LocalAddress"]) is not str or not 0 < len(row["LocalAddress"]) <= 64
                 or type(row["LocalPort"]) is not int or row["LocalPort"] != 9444
-                or type(row["OwningProcess"]) is not int or row["OwningProcess"] <= 0):
+                or type(row["OwningProcess"]) is not int or not 0 < row["OwningProcess"] < 2**32):
             raise ValueError("INVALID_TOPOLOGY")
+    listener_pids = {row["OwningProcess"] for row in listeners}
     owners, claimants = {}, []
     for proc in processes:
         if (type(proc) is not dict or set(proc) != {
-                "ProcessId", "ExecutablePath", "CommandLine", "SessionId", "OwnerSid", "CreationDate"}
-                or type(proc["ProcessId"]) is not int or proc["ProcessId"] <= 0
+                "ProcessId", "ParentProcessId", "ExecutablePath", "CommandLine", "SessionId", "OwnerSid", "CreationDate"}
+                or type(proc["ProcessId"]) is not int or not 0 < proc["ProcessId"] < 2**32
+                or type(proc["ParentProcessId"]) is not int or not 0 <= proc["ParentProcessId"] < 2**32
                 or proc["ProcessId"] in owners
-                or type(proc["SessionId"]) is not int or proc["SessionId"] < 0
+                or type(proc["SessionId"]) is not int or not 0 <= proc["SessionId"] < 2**32
                 or any(type(proc[key]) is not str or not 0 < len(proc[key]) <= limit for key, limit in (
                     ("ExecutablePath", 32768), ("CommandLine", 32768), ("OwnerSid", 192), ("CreationDate", 80)))):
             raise ValueError("INVALID_TOPOLOGY")
@@ -4513,18 +4552,18 @@ def _cdp_9444_inventory(acquisition, value):
         if (type(argv) is not list or not 0 < len(argv) <= 256
                 or any(type(arg) is not str for arg in argv)):
             raise ValueError("INVALID_TOPOLOGY")
-        owners[proc["ProcessId"]] = (proc, argv)
-        if any(arg.lower() == "--type" or arg.lower().startswith("--type=") for arg in argv):
-            continue
-        ports = [arg for arg in argv if arg.lower() == "--remote-debugging-port"
-                 or arg.lower().startswith("--remote-debugging-port=")]
-        if ports:
-            if (len(ports) != 1 or not ports[0].startswith("--remote-debugging-port=")
-                    or re.fullmatch(r"[0-9]{1,5}", ports[0].split("=", 1)[1]) is None
-                    or not 0 < int(ports[0].split("=", 1)[1]) <= 65535):
-                raise ValueError("INVALID_TOPOLOGY")
-            if int(ports[0].split("=", 1)[1]) == 9444:
-                claimants.append(proc["ProcessId"])
+        pid = proc["ProcessId"]
+        owners[pid] = (proc, argv)
+        args = argv[1:]
+        if "--" in args:
+            args = args[:args.index("--")]
+        port = acquisition._observed_chrome_switch(args, "--remote-debugging-port")
+        if port is not None and (re.fullmatch(r"[0-9]{1,5}", port) is None or int(port) > 65535):
+            raise ValueError("INVALID_TOPOLOGY")
+        if pid in listener_pids or (port is not None and int(port) == 9444):
+            child = acquisition._observed_chrome_switch(args, "--type") is not None
+            if not child and port is not None and int(port) == 9444:
+                claimants.append(pid)
     return listeners, owners, claimants
 
 
@@ -4596,7 +4635,8 @@ def _cdp_9444_topology():
         result["code"] = "OWNER_SESSION_UNATTESTED"
         return result
     try:
-        env = _cdp_9444_owned_target(acquisition, context, listeners, owners, pid)
+        selected = _cdp_9444_selected_processes(acquisition, context, owners, pid)
+        env = _cdp_9444_owned_target(acquisition, context, listeners, selected, pid)
         if env is None:
             raise acquisition.AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
         acquisition._verify_google_chrome(env)
@@ -4616,14 +4656,14 @@ def _cdp_9444_topology():
     except Exception:
         return {**unknown, "code": "NATIVE_RECHECK_NORMALIZATION_FAILED"}
     try:
-        # A new same-profile process need not claim 9444; compare all processes
-        # before evaluating ownership so known drift stays TOPOLOGY_CHANGED.
+        # A new same-profile process need not claim 9444.
         if (current[0] != listeners or current[2] != claimants
-                or current[1] != owners
-                or _cdp_9444_private_context(acquisition, argv) != context):
+                or pid not in current[1] or _cdp_9444_private_context(acquisition, argv) != context):
             result["code"] = "TOPOLOGY_CHANGED"
             return result
-        if _cdp_9444_owned_target(acquisition, context, current[0], current[1], pid) != env:
+        current_selected = _cdp_9444_selected_processes(acquisition, context, current[1], pid)
+        if (current_selected != selected
+                or _cdp_9444_owned_target(acquisition, context, current[0], current_selected, pid) != env):
             result["code"] = "TOPOLOGY_CHANGED"
             return result
     except Exception:

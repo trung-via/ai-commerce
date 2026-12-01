@@ -2822,6 +2822,7 @@ _CLEAN_9444_PROFILE = "WakeHub-9444-Clean"
 _CLEAN_9444_REGISTRY = r"Software\AI-Commerce\WakeHub-9444-Clean"
 _CLEAN_9444_SLOT = r"Global\AI-Commerce-WakeHub-9444-Clean-v1"
 _CLEAN_9444_PORT = 9444
+_PROJECT_DEMAND_ACTION_SECONDS = 40
 _CLEAN_TASK_PENDING = "AutostartPending"
 _PROGRAM_FILES_FOLDERS = ("905E63B6-C1BF-494E-B29C-65B732D3D21A",
                           "7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E")
@@ -3456,7 +3457,7 @@ function Open-ResetJournal([bool]$write = $false) {
     [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(($env:AI_COMMERCE_TASK_REGISTRY + '-TaskReset'), $write)
 }
 
-function Read-ResetJournal {
+function Read-ResetJournal([bool]$completionOnly = $false) {
     $key = Open-ResetJournal
     if (!$key) { return @{ State = 'RESET_ABSENT'; Backup = $null } }
     try {
@@ -3469,14 +3470,17 @@ function Read-ResetJournal {
         if ('Backup' -cnotin $names -or $key.GetValueKind('Backup') -ne [Microsoft.Win32.RegistryValueKind]::String) {
             throw 'RESET_UNVERIFIED'
         }
+        if ('Complete' -cin $names) {
+            $complete = $key.GetValue('Complete')
+            if ($key.GetValueKind('Complete') -ne [Microsoft.Win32.RegistryValueKind]::DWord -or
+                $complete -isnot [int] -or $complete -ne 1) {
+                throw 'RESET_UNVERIFIED'
+            }
+            if ($completionOnly) { return @{ State = 'RESET_COMPLETE' } }
+        }
         $backup = $key.GetValue('Backup')
         if ($backup -isnot [string] -or !$backup -or $backup.Length -gt 1048576) { throw 'RESET_UNVERIFIED' }
         if ('Complete' -cnotin $names) { return @{ State = 'RESET_INCOMPLETE'; Backup = $backup } }
-        $complete = $key.GetValue('Complete')
-        if ($key.GetValueKind('Complete') -ne [Microsoft.Win32.RegistryValueKind]::DWord -or
-            $complete -isnot [int] -or $complete -ne 1) {
-            throw 'RESET_UNVERIFIED'
-        }
         return @{ State = 'RESET_COMPLETE'; Backup = $backup }
     } finally { $key.Dispose() }
 }
@@ -3928,7 +3932,9 @@ function Test-DemandPending($key) {
     return 'LaunchPending' -in $names -or 'AutostartPending' -in $names
 }
 
-$registered = Read-Registration
+if (!$env:AI_COMMERCE_TASK_CONFIGURED_SHA -or !$env:AI_COMMERCE_TASK_START_SESSION) {
+    $registered = Read-Registration
+}
 """
 
 
@@ -3980,28 +3986,43 @@ _CLEAN_9444_TASK_BODY = r"""
 if ($env:AI_COMMERCE_TASK_START_SESSION) {
     $session = [int]$env:AI_COMMERCE_TASK_START_SESSION
     $project = [bool]$env:AI_COMMERCE_TASK_CONFIGURED_SHA
-    if ($session -le 0 -or $session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
-        !(Test-Registration $registered)) { 'AUTOSTART_CONFLICT'; exit }
-    if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
+    if ($session -le 0 -or $session -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) {
+        if ($project) { 'WINDOWS_OWNER_CONTEXT_UNVERIFIED' } else { 'AUTOSTART_CONFLICT' }
+        exit
+    }
+    if (!$project) {
+        if (!(Test-Registration $registered)) { 'AUTOSTART_CONFLICT'; exit }
+        if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
+    }
+    if ($project) { $projectStartStage = 'JOURNAL' }
     $key = Open-MigrationState $false
     try {
-        $blocked = if ($project) { !(Test-ProjectDemandJournal $key) }
+        $blocked = if ($project) { !(Test-ProjectDemandJournal $key -launch $true) }
         else { (Get-MigrationState $key) -eq 'UNRESOLVED' -or (Test-DemandPending $key) }
         if ($blocked) {
-            if ($project) { 'UNKNOWN_EFFECT' } else { 'START_NOT_ATTEMPTED' }
+            if ($project) { 'PROJECT_START_JOURNAL_UNRESOLVED' } else { 'START_NOT_ATTEMPTED' }
             exit
         }
     } finally {
         if ($key) { $key.Dispose() }
     }
     if ($project) {
+        $projectStartStage = 'BOUNDARY'
         $failure = Get-ProjectDemandBoundaryFailure
         if ($failure) { $failure; exit }
     } elseif (!(Test-DemandRuntime)) { 'AUTOSTART_RUNTIME_UNAVAILABLE'; exit }
+    if ($project) { $projectStartStage = 'TASK' }
     $registered = Read-Registration
-    if (!(Test-Registration $registered)) { 'AUTOSTART_CONFLICT'; exit }
-    if (!(Test-Ready $registered)) { 'START_NOT_ATTEMPTED'; exit }
+    if (!(Test-Registration $registered)) {
+        if ($project) { 'PROJECT_DEMAND_ACTION_UNPROVEN' } else { 'AUTOSTART_CONFLICT' }
+        exit
+    }
+    if (!(Test-Ready $registered)) {
+        if ($project) { 'CHROME_DEMAND_TASK_BUSY' } else { 'START_NOT_ATTEMPTED' }
+        exit
+    }
     # TASK_RUN_USE_SESSION_ID | TASK_RUN_USER_SID, no substituted arguments.
+    if ($project) { $projectStartStage = 'RUNEX' }
     $instance = $registered.RunEx($null, 12, $session, $sid)
     if (!$instance -or !$instance.InstanceGuid) { 'UNKNOWN_EFFECT'; exit }
     'START_REQUESTED'
@@ -6009,9 +6030,9 @@ function Get-ProjectDemandBoundaryFailure {
     catch { 'PROJECT_DEMAND_CLAIM_UNRESOLVED' }
 }
 
-function Test-ProjectDemandJournal($key, $rebindValues = $null) {
+function Test-ProjectDemandJournal($key, $rebindValues = $null, [bool]$launch = $false) {
     try {
-        if ((Read-ResetJournal).State -cnotin @('RESET_ABSENT', 'RESET_COMPLETE')) { return $false }
+        if ((Read-ResetJournal $launch).State -cnotin @('RESET_ABSENT', 'RESET_COMPLETE')) { return $false }
     } catch { return $false }
     if (!$key) { return !$rebindValues }
     $names = @($key.GetValueNames())
@@ -6027,7 +6048,8 @@ function Test-ProjectDemandJournal($key, $rebindValues = $null) {
     return $rollback -eq $complete -and (!$rollback -or (
         $key.GetValueKind('DemandMigrationRollback') -eq [Microsoft.Win32.RegistryValueKind]::String -and
         $key.GetValueKind('DemandMigrationComplete') -eq [Microsoft.Win32.RegistryValueKind]::DWord -and
-        $key.GetValue('DemandMigrationRollback') -and $key.GetValue('DemandMigrationComplete') -eq 1))
+        $key.GetValue('DemandMigrationComplete') -eq 1 -and
+        ($launch -or $key.GetValue('DemandMigrationRollback'))))
 }
 """
 
@@ -6035,16 +6057,42 @@ function Test-ProjectDemandJournal($key, $rebindValues = $null) {
 _CLEAN_9444_PROJECT_TASK_READ = _CLEAN_9444_PROJECT_TASK + r"""
 $key = Open-MigrationState $false
 try {
-    if (!(Test-ProjectDemandJournal $key)) { 'UNKNOWN_EFFECT'; exit }
+    if (!(Test-ProjectDemandJournal $key -launch $true)) { 'UNKNOWN_EFFECT'; exit }
 } finally { if ($key) { $key.Dispose() } }
 if (!(Test-ProjectDemandDefinition $registered)) { 'PROJECT_DEMAND_DEFINITION_UNPROVEN'; exit }
 if (!(Test-Registration $registered)) { 'PROJECT_DEMAND_ACTION_UNPROVEN'; exit }
 if (!(Test-Ready $registered)) { 'CHROME_DEMAND_TASK_BUSY'; exit }
+$window = $env:AI_COMMERCE_TASK_PROJECT_START_WINDOW
+if ($window) {
+    try {
+        if ($window -cnotmatch '\A[0-9]{1,19}:[0-9]{1,19}\z') { throw 'UNVERIFIED' }
+        $earliest, $latest = $window.Split(':')
+        $lastRun = $registered.LastRunTime.ToUniversalTime().ToFileTimeUtc()
+        if ($registered.LastTaskResult -isnot [int] -or $registered.LastTaskResult -ne 0 -or
+            $lastRun -lt [long]$earliest -or $lastRun -gt [long]$latest) { throw 'UNVERIFIED' }
+    } catch { 'PROJECT_DEMAND_SNAPSHOT_DRIFT'; exit }
+}
 $failure = Get-ProjectDemandBoundaryFailure
 if ($failure) { $failure; exit }
 'ALREADY_ENROLLED'
 """
-_CLEAN_9444_PROJECT_TASK_START = _CLEAN_9444_PROJECT_TASK + _CLEAN_9444_TASK_BODY
+_CLEAN_9444_PROJECT_START_PREFIX = r"""
+$projectStartStage = 'SETUP'
+try {
+"""
+_CLEAN_9444_PROJECT_START_SUFFIX = r"""
+} catch {
+    switch -CaseSensitive ($projectStartStage) {
+        'RUNEX' { 'UNKNOWN_EFFECT' }
+        'JOURNAL' { 'PROJECT_START_JOURNAL_UNRESOLVED' }
+        'BOUNDARY' { 'PROJECT_START_BOUNDARY_UNVERIFIED' }
+        'TASK' { 'PROJECT_DEMAND_DEFINITION_UNPROVEN' }
+        default { 'AUTOSTART_RUNTIME_UNAVAILABLE' }
+    }
+}
+"""
+_CLEAN_9444_PROJECT_TASK_START = (_CLEAN_9444_PROJECT_START_PREFIX + _CLEAN_9444_PROJECT_TASK
+                                  + _CLEAN_9444_TASK_BODY + _CLEAN_9444_PROJECT_START_SUFFIX)
 
 
 _CLEAN_9444_PROJECT_REBIND = _CLEAN_9444_PROJECT_TASK + r"""
@@ -6263,6 +6311,10 @@ _PROJECT_DEMAND_PREFLIGHT_HOLDS = frozenset({
     "PROJECT_DEMAND_TASK_CONFLICT", "PROJECT_DEMAND_CLAIM_UNRESOLVED",
     "PROJECT_DEMAND_SNAPSHOT_DRIFT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
 })
+_PROJECT_START_PRECALL_HOLDS = {
+    "PROJECT_START_JOURNAL_UNRESOLVED": "CHROME_LAUNCH_RECONCILE_REQUIRED",
+    "PROJECT_START_BOUNDARY_UNVERIFIED": "PROJECT_DEMAND_TASK_UNPROVEN",
+}
 
 
 _PROJECT_REBIND_NATIVE_STAGES = frozenset({
@@ -6562,7 +6614,7 @@ def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
 def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
                 candidates: tuple[Path, ...], *, install: bool, start: bool = False,
                 migrate: bool = False, reset: bool = False, action_pin: str | None = None,
-                selected_shell: Path | None = None) -> str:
+                selected_shell: Path | None = None, project_start_window: tuple[int, int] | None = None) -> str:
     """Operate on the fixed task. A pinned Project read can reuse its caller's verified shell."""
     project = isinstance(target, _ConfiguredDemandTarget)
     if selected_shell is not None and (not project or install or start or migrate or reset
@@ -6577,6 +6629,12 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if project and (install or migrate or reset):
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
+    if project_start_window is not None and (
+            not project or start or action_pin is None
+            or len(project_start_window) != 2 or any(
+                type(t) is not int or not 0 < t < 2**63 for t in project_start_window)
+            or project_start_window[0] > project_start_window[1]):
+        raise _Clean9444Hold("PROJECT_DEMAND_SNAPSHOT_DRIFT")
     if reset:
         trusted = _trusted_powershells()
         # The old registration cannot select the executable for its own reset.
@@ -6606,6 +6664,8 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
     child_env.update(AI_COMMERCE_TASK_START_SESSION=str(owner[1]) if start else "",
                      AI_COMMERCE_TASK_ATTEST_READY="1" if action_pin is not None and not start else "",
                      AI_COMMERCE_TASK_INSTALL="1" if install else "0")
+    if project_start_window is not None:
+        child_env["AI_COMMERCE_TASK_PROJECT_START_WINDOW"] = ":".join(map(str, project_start_window))
     if project:
         script = _CLEAN_9444_PROJECT_TASK_START if start else _CLEAN_9444_PROJECT_TASK_READ
     elif reset:
@@ -6645,12 +6705,14 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
                              "TASK_MIGRATION_REPLAY"))
         elif start:
             expected.update(("START_REQUESTED", "START_NOT_ATTEMPTED"))
+            if project:
+                expected.update(_PROJECT_START_PRECALL_HOLDS)
         else:
             expected.update(("ALREADY_ENROLLED", "AUTOSTART_NOT_ENROLLED"))
             if install:
                 expected.add("ENROLLED")
         if not result.returncode and code in expected:
-            if project and start and code != "START_REQUESTED":
+            if project and start:
                 print(f"PROJECT_DEMAND_NATIVE START {code}", file=sys.stderr)
             return code
     except OSError:

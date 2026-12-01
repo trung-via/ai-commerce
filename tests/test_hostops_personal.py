@@ -349,10 +349,11 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             }
 
             def activate(repo, actual_owner, actual_desktop, source_sha, authorize, *, allow_setup_chrome_start,
-                         allow_demand_task_rebind=False):
+                         allow_demand_task_rebind=False, setup_source_history=None):
                 self.assertEqual((repo, actual_owner, actual_desktop, source_sha), (root, owner, desktop, sha))
                 self.assertIs(allow_setup_chrome_start, allow_start)
                 self.assertIs(allow_demand_task_rebind, allow_rebind)
+                self.assertEqual(callable(setup_source_history), not allow_rebind)
                 if final:
                     faults[fault]()
                 authorize()
@@ -8900,7 +8901,7 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.argv = [str(self.executable), "--user-data-dir=" + str(self.directory),
                      "--profile-directory=Default", "--remote-debugging-address=127.0.0.1",
                      "--remote-debugging-port=9444"]
-        self.proc = {"ProcessId": 4100, "ExecutablePath": str(self.executable),
+        self.proc = {"ProcessId": 4100, "ParentProcessId": 410, "ExecutablePath": str(self.executable),
                      "CommandLine": json.dumps(self.argv), "SessionId": self.session, "OwnerSid": self.sid,
                      "CreationDate": "2026-11-15T08:00:00.0000000Z"}
         self.listener = {"LocalAddress": "127.0.0.1", "LocalPort": 9444, "OwningProcess": 4100}
@@ -9016,7 +9017,10 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
 
     def test_absent_and_unrelated_chrome_are_observed_zero_without_http(self):
         unrelated = {**self.proc, "CommandLine": json.dumps([str(self.executable)])}
-        for processes in ([], [unrelated]):
+        child = {**unrelated, "ProcessId": 4101, "ParentProcessId": 4100,
+                 "CommandLine": json.dumps([str(self.executable), "--type=new-chrome-helper",
+                                            "--remote-debugging-port=0"])}
+        for processes in ([], [unrelated, child]):
             result = self.observe({"listeners": [], "processes": processes})
             self.assertEqual((result["status"], result["code"]), ("OBSERVED", "NO_LISTENER"))
             for name in ("listener_count", "loopback_count", "unexpected_binding_count",
@@ -9036,7 +9040,8 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.assert_public(result)
 
     def test_child_chrome_is_neither_claimant_nor_listener_owner(self):
-        child = {**self.proc, "CommandLine": json.dumps(self.argv + ["--type=renderer"])}
+        child = {**self.proc, "ParentProcessId": 4100,
+                 "CommandLine": json.dumps(self.argv + ["--type=new-chrome-helper"])}
         result = self.observe({"listeners": [], "processes": [child]})
         self.assertEqual(result["code"], "NO_LISTENER")
         result = self.observe({"listeners": [self.listener], "processes": [child]})
@@ -9071,6 +9076,28 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             self.assert_public(result)
         self.protocol.assert_not_called()
         self.signature.assert_not_called()
+
+    def test_real_producer_rows_reach_topology_and_ignore_unrelated_process_churn(self):
+        self.native.side_effect = self.native_query
+        browser = {key: value for key, value in self.proc.items() if key != "OwnerSid"}
+        unrelated = {**browser, "ProcessId": 4102, "ParentProcessId": 0,
+                     "CommandLine": json.dumps([str(self.executable), "--remote-debugging-port=9333",
+                                                "--user-data-dir=" + str(self.root / "unrelated")])}
+
+        def attest_owners(rows):
+            for row in rows:
+                row["OwnerSid"] = self.sid
+
+        results = [SimpleNamespace(returncode=0, stdout=json.dumps({"processes": rows}).encode())
+                   for rows in ([browser], [browser, unrelated])]
+        with patch.object(self.acquisition, "_powershell", return_value=Path("PRIVATE_POWERSHELL")), \
+                patch.object(self.acquisition, "_windows_tcp_listeners", return_value=[self.listener]), \
+                patch.object(self.acquisition, "_windows_process_owners", side_effect=attest_owners), \
+                patch.object(self.acquisition.subprocess, "run", side_effect=results):
+            result = self.observe()
+        self.assertEqual((result["status"], result["code"]), ("OBSERVED", "CDP_PROTOCOL_HEALTHY"))
+        self.protocol.assert_called_once()
+        self.assert_public(result)
 
     def test_wrong_executable_profile_or_debug_switches_never_probe(self):
         variants = [self.argv + ["--user-data-dir=" + str(self.directory)],
@@ -9151,7 +9178,8 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         for field, value in (("LocalPort", 9333), ("LocalPort", True), ("OwningProcess", 0),
                              ("OwningProcess", True), ("LocalAddress", None)):
             invalid.append({"listeners": [{**self.listener, field: value}], "processes": [self.proc]})
-        for field, value in (("ProcessId", True), ("SessionId", True), ("CommandLine", None),
+        for field, value in (("ProcessId", True), ("ParentProcessId", True), ("ParentProcessId", -1),
+                             ("ParentProcessId", 2**32), ("SessionId", True), ("CommandLine", None),
                              ("CommandLine", "not JSON fixture argv"), ("OwnerSid", None), ("OwnerSid", "PRIVATE"),
                              ("CreationDate", ""), ("CreationDate", "PRIVATE"), ("CreationDate", "2026-99-99T00:00:00Z")):
             invalid.append({"listeners": [], "processes": [{**self.proc, field: value}]})

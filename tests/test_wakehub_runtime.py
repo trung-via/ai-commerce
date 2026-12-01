@@ -9610,10 +9610,11 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
     def resolve():
         return r._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
 
-    def activate(authorize=lambda: None, *, allow_start=False, allow_rebind=False):
+    def activate(authorize=lambda: None, *, allow_start=False, allow_rebind=False, setup_source_history=None):
         return r._activate_project_config(root, owner, desktop, registration.source_sha, authorize,
                                           allow_setup_chrome_start=allow_start,
-                                          allow_demand_task_rebind=allow_rebind)
+                                          allow_demand_task_rebind=allow_rebind,
+                                          setup_source_history=setup_source_history)
 
     return SimpleNamespace(activate=activate, resolve=resolve, root=root, config=config, chrome=chrome_path,
                            journal=config.with_name("journal.sqlite3"), expected=expected, row=row, context=context,
@@ -10377,8 +10378,15 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
     assert choose.call_args_list == [call(first_only=True)] * len(demand_calls)
     assert len({item.args[0][0] for item in demand_calls}) == 1
     assert len({item.kwargs["env"]["AI_COMMERCE_TASK_ARGUMENTS"] for item in demand_calls}) == 1
-    diagnostic = ("PROJECT_DEMAND_NATIVE START UNKNOWN_EFFECT\n"
-                  f"PROJECT_ACTIVATION SETUP_START {r._LAUNCH_UNKNOWN}\n") if uncertain else ""
+    diagnostic = "PROJECT_SETUP_START CALL_BOUNDARY START\n"
+    if uncertain:
+        diagnostic += ("PROJECT_DEMAND_NATIVE START UNKNOWN_EFFECT\n"
+                       "PROJECT_SETUP_START CALL_BOUNDARY UNKNOWN_EFFECT\n"
+                       f"PROJECT_ACTIVATION SETUP_START {r._LAUNCH_UNKNOWN}\n")
+    else:
+        diagnostic += ("PROJECT_DEMAND_NATIVE START START_REQUESTED\n"
+                       "PROJECT_SETUP_START CALL_BOUNDARY START_REQUESTED\n"
+                       "PROJECT_SETUP_START OBSERVATION OWNED\n")
     assert capsys.readouterr().err == diagnostic
     target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
     shell = acq._demand_powershell(f.owner, target, candidates)
@@ -10421,6 +10429,136 @@ def test_synthetic_setup_chrome_preserves_requested_marker_on_process_replacemen
     assert json.loads(marker)["phase"] == "REQUESTED"
     assert f.deployment[r._PROJECT_SETUP_START] == marker
     assert len(s.requests) == 1 and not f.config.exists() and not f.journal.exists()
+
+
+@pytest.mark.parametrize("fault", ["approval", "session", "snapshot", "changed-marker", "call-exception",
+                                  "native-precall", "uncertain-clear"])
+def test_first_project_start_retires_only_a_proven_uninvoked_reservation(
+        synthetic_project_activation, monkeypatch, fault):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    f = synthetic_project_activation
+    acq = r.chrome_acquisition
+    key = r._PROJECT_SETUP_START
+    before = ("ABSENT", (), False)
+    sender = SimpleNamespace(environment=f.env, lifecycle_snapshot=Mock(return_value=before))
+    target = object()
+    call_task = Mock(return_value="PROJECT_DEMAND_DEFINITION_UNPROVEN")
+    if fault == "call-exception":
+        call_task.side_effect = OSError("PRIVATE transport")
+    monkeypatch.setattr(acq, "_clean_task", call_task)
+    monkeypatch.setattr(acq, "_clean_supervisor_slot", nullcontext)
+    monkeypatch.setattr(acq, "_clean_launch_pending", lambda: False)
+    monkeypatch.setattr(acq, "_clean_pending", lambda _name: False)
+    monkeypatch.setattr(acq, "_native_operator", lambda: f.owner)
+    monkeypatch.setattr(r, "_supervisor_owner_session", lambda: (f.owner, f.desktop))
+    store = r._store_supervisor_deployment_value
+
+    def save(name, value):
+        if fault == "uncertain-clear" and value is None:
+            raise OSError("PRIVATE readback")
+        store(name, value)
+
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", save)
+
+    def authorize():
+        if key not in f.deployment:
+            return
+        if fault in {"approval", "uncertain-clear"}:
+            raise r.RuntimeHold("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
+        if fault == "session":
+            monkeypatch.setattr(acq, "_native_operator", lambda: None)
+        elif fault == "snapshot":
+            sender.lifecycle_snapshot.side_effect = OSError("PRIVATE native observation")
+        elif fault == "changed-marker":
+            f.deployment[key] = "changed"
+
+    expected = {
+        "approval": "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
+        "session": "PROJECT_SETUP_OWNER_SESSION_UNPROVEN",
+        "snapshot": "PROJECT_CHROME_UNVERIFIED",
+        "native-precall": "PROJECT_DEMAND_DEFINITION_UNPROVEN",
+    }.get(fault, r._LAUNCH_UNKNOWN)
+    assert r._bootstrap_project_chrome(
+        sender, f.owner, f.desktop, f.registration.source_sha, before, authorize,
+        opt_in=True, preflight=(target, (), "a" * 64), pending=None) == expected
+    assert call_task.call_count == int(fault in {"call-exception", "native-precall"})
+    if fault == "changed-marker":
+        assert f.deployment[key] == "changed"
+    elif expected == r._LAUNCH_UNKNOWN:
+        assert json.loads(f.deployment[key])["phase"] == "RESERVED"
+    else:
+        assert key not in f.deployment
+
+
+@pytest.mark.parametrize("fault", ["history-unavailable", "failed-task-history", "reserved", "chrome-absent", None])
+def test_project_setup_pending_across_source_change_requires_exact_positive_evidence(
+        synthetic_project_activation, monkeypatch, fault):
+    f = synthetic_project_activation
+    s, acq = f.supervisor, r.chrome_acquisition
+    s.set_owned(True)
+    created = acq._creation_ticks(s.i["process"]["CreationDate"])
+    target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+    task = r._ready_demand_task(f.owner, target, candidates)
+    prior_sha = "4" * 40
+    raw = r._continuity_json({
+        "pin": digest([prior_sha, r._chrome_scope(f.owner[0], f.owner[2], f.env), f.desktop, task]),
+        "phase": "RESERVED" if fault == "reserved" else "REQUESTED",
+        "after": created - 20_000_000,
+    })
+    f.deployment[r._PROJECT_SETUP_START] = raw
+    if fault == "chrome-absent":
+        s.set_owned(False)
+    clean_task = acq._clean_task
+    history_reads = []
+
+    def task_probe(*args, **kwargs):
+        assert not kwargs.get("start")
+        window = kwargs.get("project_start_window")
+        if window is not None:
+            history_reads.append(window)
+            if fault == "failed-task-history":
+                return "PROJECT_DEMAND_SNAPSHOT_DRIFT"
+        return clean_task(*args, **kwargs)
+
+    monkeypatch.setattr(acq, "_clean_task", task_probe)
+    history = ("5" * 40,) if fault == "history-unavailable" else (prior_sha,)
+    outcome = f.activate(allow_start=fault == "chrome-absent", setup_source_history=lambda: history)
+    assert not s.requests
+    if fault is None:
+        assert outcome == r._PROJECT_ACTIVATED
+        assert r._PROJECT_SETUP_START not in f.deployment
+        assert history_reads == [(created - 20_000_000, created)] * 2
+    else:
+        assert outcome == ("CHROME_ACQUISITION_NOT_READY" if fault == "chrome-absent" else r._LAUNCH_UNKNOWN)
+        assert f.deployment[r._PROJECT_SETUP_START] == raw
+        assert len(history_reads) == int(fault == "failed-task-history")
+
+
+@pytest.mark.parametrize("hold", [r.RuntimeHold, r.chrome_acquisition.AcquisitionBlocked])
+def test_project_setup_waits_through_transient_census_change(
+        synthetic_project_activation, monkeypatch, hold):
+    f = synthetic_project_activation
+    s = f.supervisor
+    s.set_owned(False)
+    s.slot.start = s.start_owned
+    lifecycle = r.NativeChrome9444.lifecycle_snapshot
+    waiting = []
+
+    def observe(sender, **options):
+        if options.get("allow_starting"):
+            waiting.append(f.deployment[r._PROJECT_SETUP_START])
+            if len(waiting) == 1:
+                raise hold("CHROME_OBSERVATION_CHANGED")
+        return lifecycle(sender, **options)
+
+    monkeypatch.setattr(r.NativeChrome9444, "lifecycle_snapshot", observe)
+    monkeypatch.setattr(r.time, "sleep", lambda seconds: setattr(s.clock, "now", s.clock.now + seconds))
+    assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
+    assert len(waiting) == 2 and waiting[0] == waiting[1]
+    assert json.loads(waiting[0])["phase"] == "REQUESTED"
+    assert len(s.requests) == 1 and r._PROJECT_SETUP_START not in f.deployment
 
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
