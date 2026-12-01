@@ -87,6 +87,9 @@ _PROJECT_ACTIVATED = "PROJECT_CONFIG_INSTALLED"
 _PROJECT_ALREADY_ACTIVATED = "PROJECT_CONFIG_ALREADY_INSTALLED"
 _PROJECT_ACTIVATION_UNKNOWN = "PROJECT_CONFIG_READBACK_UNVERIFIED"
 _PROJECT_SETUP_START = "ProjectSetupChromeStart"
+# The launcher has 15 seconds for CDP. Allow five more for scheduling and
+# initial checks, within the existing 40-second installed action timeout.
+_PROJECT_SETUP_LAUNCH_SECONDS = 20
 _PROJECT_DEMAND_REBOUND = "PROJECT_DEMAND_TASK_REBOUND"
 _PROJECT_DEMAND_ALREADY_READY = "PROJECT_DEMAND_TASK_ALREADY_READY"
 _PROJECT_DEMAND_REBIND_UNKNOWN = "PROJECT_DEMAND_REBIND_UNKNOWN"
@@ -1409,14 +1412,16 @@ class NativeChrome9444:
                 raise RuntimeHold(failure if hostops else "CHROME_OBSERVATION_HOLD") from None
             raise
 
-    def _owner_snapshot(self, *, require_launch_identity: bool = False, hostops: bool = False) -> tuple:
+    def _owner_snapshot(self, *, require_launch_identity: bool = False, hostops: bool = False,
+                        allow_starting: bool = False) -> tuple:
         # Native reads can use an installed trusted shell while the Project
         # demand task is absent, disabled or undergoing owner reconciliation.
         shell = chrome_acquisition._prefer_installed_powershell() if self.project_demand else nullcontext()
         with shell:
-            return self._read_owner_snapshot(require_launch_identity=require_launch_identity, hostops=hostops)
+            return self._read_owner_snapshot(require_launch_identity=require_launch_identity, hostops=hostops,
+                                             allow_starting=allow_starting)
 
-    def _read_owner_snapshot(self, *, require_launch_identity: bool, hostops: bool) -> tuple:
+    def _read_owner_snapshot(self, *, require_launch_identity: bool, hostops: bool, allow_starting: bool) -> tuple:
         env = self.environment
         _require(type(env) is chrome_acquisition.ChromeEnvironment
                  and env.port == 9444 and env.endpoint == "http://127.0.0.1:9444",
@@ -1431,11 +1436,22 @@ class NativeChrome9444:
         inventory = (chrome_acquisition._query_windows(9444, demand_claims=True) if self.project_demand
                      else chrome_acquisition._query_windows(9444))
         if self.adopted_config is not None:
+            strict = None
+            if allow_starting:
+                _require(self.project_demand and hostops and require_launch_identity, "CHROME_OWNER_UNPROVEN")
+                strict = chrome_acquisition._lifecycle_inventory(env, inventory, session=session, sid=sid)
+                if strict[0] in ("ABSENT", "NO_LISTENER"):
+                    current = chrome_acquisition._read_project_9444_config(env.config_path, local, self.repository_root, sid)
+                    _require(current == (env, self.adopted_config), "CHROME_ENROLLMENT_DRIFT")
+                    _require(_supervisor_owner_session() == ((local, session, sid), desktop),
+                             "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+                    state = "ABSENT" if strict[0] == "ABSENT" else "STARTING"
+                    return state, (local, session, sid, env, strict[1], desktop)
             state, identity = chrome_acquisition._observe_9444_inventory(
                 env, inventory, session=session, sid=sid)
             if state == "ABSENT" or require_launch_identity:
                 # Demand-start and request reconciliation require strict lifecycle proof.
-                strict_state, identity = chrome_acquisition._lifecycle_inventory(
+                strict_state, identity = strict or chrome_acquisition._lifecycle_inventory(
                     env, inventory, session=session, sid=sid)
                 _require(strict_state == state, "CHROME_OWNER_UNPROVEN")
         else:
@@ -1459,8 +1475,13 @@ class NativeChrome9444:
                 continue
             raise RuntimeHold("PROFILE_LOCK_HOLD")
         if state == "OWNED":
-            chrome_acquisition._probe_cdp(env)
-        _require(state in ("ABSENT", "OWNED"), "CHROME_OWNER_UNPROVEN")
+            try:
+                chrome_acquisition._probe_cdp(env)
+            except chrome_acquisition.AcquisitionBlocked as exc:
+                if not allow_starting or str(exc) != "CDP_PROTOCOL_UNAVAILABLE":
+                    raise
+                state = "STARTING"
+        _require(state in ("ABSENT", "OWNED", "STARTING"), "CHROME_OWNER_UNPROVEN")
         if self.adopted_config is not None:
             # Recheck the exact config after the native and protocol observations.
             read_config = (chrome_acquisition._read_project_9444_config if self.project_demand
@@ -1473,11 +1494,12 @@ class NativeChrome9444:
             else:
                 _require(_supervised_desktop(session, sid) == desktop, "CHROME_OBSERVATION_CHANGED")
             # Keep the same target-only receipt for adoption and strict proof.
-            pid = identity[0][0][2] if state == "OWNED" else None
+            pid = identity[0][0][2] if state != "ABSENT" else None
             identity = identity[0], tuple(row for row in identity[1] if row[0] == pid)
         return state, (local, session, sid, env, identity, desktop)
 
-    def lifecycle_snapshot(self, *, require_launch_identity: bool = False, hostops: bool = False) -> tuple:
+    def lifecycle_snapshot(self, *, require_launch_identity: bool = False, hostops: bool = False,
+                           allow_starting: bool = False) -> tuple:
         """Read the native launch marker around two independent owner observations."""
         options = {"hostops": True} if hostops else {}
         if self.legacy_health_only:
@@ -1487,11 +1509,20 @@ class NativeChrome9444:
             observed = self._owner_snapshot(**options)
             _require(self._owner_snapshot(**options) == observed, "CHROME_OBSERVATION_CHANGED")
             return (*observed, False)
+        if allow_starting:
+            options["allow_starting"] = True
         observed = self._owner_snapshot(require_launch_identity=require_launch_identity, **options)
         pending = chrome_acquisition._clean_launch_pending()
-        _require(self._owner_snapshot(require_launch_identity=require_launch_identity, **options) == observed
-                 and chrome_acquisition._clean_launch_pending() == pending,
-                 "CHROME_OBSERVATION_CHANGED")
+        latest = self._owner_snapshot(require_launch_identity=require_launch_identity, **options)
+        latest_pending = chrome_acquisition._clean_launch_pending()
+        if (latest, latest_pending) != (observed, pending):
+            previous, current = observed[1], latest[1]
+            _require(allow_starting and previous[:4] == current[:4] and previous[5] == current[5]
+                     and (observed[0] == "ABSENT" or previous[4][1] == current[4][1]),
+                     "CHROME_OBSERVATION_CHANGED")
+            # A listener or launch marker may change while these two reads run.
+            # Such a transition can only justify waiting on the same process.
+            return ("ABSENT" if latest[0] == "ABSENT" else "STARTING", current, pending or latest_pending)
         return (*observed, pending)
 
     def _exact_chat_candidate(self, registration: Registration, *, exclusive: bool = False) -> str:
@@ -5342,8 +5373,56 @@ def _agy_skill_candidates(workspace: Path, home: Path, *, project: bool) -> tupl
             home / ".gemini/skills" / skill)
 
 
-def _agy_file_digest(path: Path, root: Path, principal: str, *, executable: bool = False) -> str:
+@contextmanager
+def _project_install_read(path: Path, root: Path, principal: str):
+    """Read only the native images and exact MCP entry point selected by Project."""
     failure = "AGY_LOCAL_AUTHORITY_UNPROVEN"
+    _require(path.name.casefold() in {"agy.exe", "node.exe", "chrome-devtools-mcp.js"}, failure)
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        drive_type = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+        drive_type.argtypes = (wintypes.LPCWSTR,)
+        drive_type.restype = wintypes.UINT
+        _require(re.fullmatch(r"[A-Za-z]:\\", path.anchor) is not None and drive_type(path.anchor) == 3, failure)
+    _private_path(path, root)
+    with ExitStack() as stack:
+        if os.name == "nt":
+            for part in reversed(path.parents):
+                handle, close = _windows_handle(part, os.O_RDONLY, directory=True)
+                stack.callback(close, handle)
+            files = _Transaction(SimpleNamespace(path=path))
+        else:
+            owner, files = stack.enter_context(_private_access(path, root))
+            _require(owner == principal, failure)
+        with os.fdopen(files.open(path.name, os.O_RDONLY), "rb") as stream:
+            _require(path.resolve(strict=True) == path, failure)
+            if path.suffix.casefold() == ".exe":
+                dos = stream.read(64)
+                offset = int.from_bytes(dos[60:64], "little")
+                _require(len(dos) == 64 and dos[:2] == b"MZ" and 64 <= offset <= 1024**2, failure)
+                stream.seek(offset)
+                pe = stream.read(26)
+                flags = int.from_bytes(pe[22:24], "little")
+                _require(len(pe) == 26 and pe[:4] == b"PE\0\0" and flags & 2 and not flags & 0x2000
+                         and pe[24:26] in (b"\x0b\x01", b"\x0b\x02"), failure)
+                stream.seek(0)
+            yield stream
+
+
+def _agy_file_digest(path: Path, root: Path, principal: str, *, executable: bool = False,
+                     project: bool = False) -> str:
+    failure = "AGY_LOCAL_AUTHORITY_UNPROVEN"
+    if project:
+        try:
+            with _project_install_read(path, root, principal) as stream:
+                _require(0 < os.fstat(stream.fileno()).st_size <= 512 * 1024**2, failure)
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+        except FileNotFoundError:
+            if executable:
+                raise _AgyExecutableMissing from None
+            raise
     with _private_access(path, root) as (owner, files):
         _require(owner == principal, failure)
         try:
@@ -5374,37 +5453,71 @@ def _agy_unique_path_executable(name: str) -> Path:
     return next(iter(candidates))
 
 
+def _project_agy_executable(local: Path) -> Path:
+    installed = local / "agy/bin/agy.exe"
+    _require(chrome_acquisition._no_links(installed), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    try:
+        installed.lstat()
+    except FileNotFoundError:
+        return _agy_unique_path_executable("agy.exe")
+    return installed
+
+
 def _agy_verify_local_mcp(config: dict, server: dict, workspace: Path, root: Path, principal: str, *,
-                          derive: bool = False) -> dict:
+                          derive: bool = False, child_env: dict | None = None) -> dict:
     failure = "AGY_LOCAL_AUTHORITY_UNPROVEN"
     if derive:
         command, args = server["command"], server["args"]
         _require(args and _agy_absolute_path(args[0]) and Path(args[0]).name.casefold() == "chrome-devtools-mcp.js"
                  and (command == "node" or _agy_absolute_path(command) and Path(command).name.casefold() == "node.exe"),
                  failure)
-        node = _agy_unique_path_executable("node.exe") if command == "node" else Path(command)
+        node = None if command == "node" else Path(command)
         script = Path(args[0])
     else:
         pins = config["local_mcp"]
         node, script = Path(pins["node"]), Path(pins["script"])
-    _require(server["command"] in ("node", str(node)) and server["args"] == [
-        str(script), "--browser-url=http://127.0.0.1:9444", "--no-usage-statistics",
-    ], failure)
+    _require((server["command"] == "node" or (_agy_absolute_path(server["command"])
+              and Path(server["command"]) == node)) and len(server["args"]) == 3
+             and _agy_absolute_path(server["args"][0]) and Path(server["args"][0]) == script
+             and server["args"][1:] == ["--browser-url=http://127.0.0.1:9444", "--no-usage-statistics"],
+             failure)
     if server["command"] == "node":
         # AGY inherits this PATH. Reject substitutions in the executable,
         # working and native search directories before trusting PATH resolution.
-        env = {key.upper(): value for key, value in chrome_acquisition._child_environment().items()}
+        env = {key.upper(): value for key, value in (
+            chrome_acquisition._child_environment() if child_env is None else child_env).items()}
         system = Path(env.get("SYSTEMROOT", ""))
         _require(system.is_absolute() and bool(env.get("PATH")), failure)
+        visited = set()
+        for directory in env["PATH"].split(os.pathsep):
+            path = Path(directory) if directory else workspace
+            path = path if path.is_absolute() else workspace / path
+            _require(path.is_absolute(), failure)
+            if path in visited:
+                continue
+            visited.add(path)
+            _require(not any(os.path.lexists(path / name) for name in ("node.com", "node.cmd", "node.bat")), failure)
+            candidate = path / "node.exe"
+            try:
+                candidate.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            # An absolute which() probe cannot substitute the Supervisor CWD
+            # for the child's workspace or expand the command to a wrapper.
+            resolved = shutil.which(str(candidate), path=env["PATH"])
+            _require(resolved is not None and Path(resolved) == candidate and (node is None or node == candidate),
+                     failure)
+            node = candidate
+            break
+        else:
+            raise RuntimeHold(failure)
         search = (Path(config["executable"]).parent, workspace, system / "System32", system / "System", system)
         for directory in search:
             for name in ("node.exe", "node.com", "node.cmd", "node.bat"):
                 candidate = directory / name
                 _require(candidate == node or not os.path.lexists(candidate), failure)
-        resolved = shutil.which("node.exe", path=env["PATH"])
-        _require(resolved is not None and Path(resolved) == node, failure)
-    verified = {"node": str(node), "node_sha256": _agy_file_digest(node, root, principal),
-                "script": str(script), "script_sha256": _agy_file_digest(script, root, principal)}
+    verified = {"node": str(node), "node_sha256": _agy_file_digest(node, root, principal, project=True),
+                "script": str(script), "script_sha256": _agy_file_digest(script, root, principal, project=True)}
     _require(derive or all(verified[key] == pins[key] for key in ("node_sha256", "script_sha256")), failure)
     return verified
 
@@ -5416,7 +5529,7 @@ def _agy_workspace(config: dict, root: Path, principal: str) -> Path:
     return workspace
 
 
-def _agy_wake_browser(workspace: Path, root: Path, principal: str) -> dict:
+def _agy_wake_browser(workspace: Path, root: Path, principal: str, *, project: bool = False) -> dict:
     home = Path(os.environ.get("USERPROFILE", ""))
     _require(home.is_absolute(), "AGY_LOCAL_AUTHORITY_UNPROVEN")
     servers = []
@@ -5426,33 +5539,54 @@ def _agy_wake_browser(workspace: Path, root: Path, principal: str) -> dict:
             _require(_private_identity(path) == principal and type(enrolled) is dict,
                      "AGY_LOCAL_AUTHORITY_UNPROVEN")
             if "wake-browser" in enrolled:
-                servers.append(enrolled["wake-browser"])
-    _require(len(servers) == 1, "AGY_LOCAL_AUTHORITY_UNPROVEN")
-    server = servers[0]
-    _require(type(server) is dict and server.keys() == {"command", "args"} and type(server["args"]) is list,
-             "AGY_LOCAL_AUTHORITY_UNPROVEN")
-    return server
+                server = enrolled["wake-browser"]
+                _require(type(server) is dict and server.keys() == {"command", "args"}
+                         and type(server["command"]) is str and type(server["args"]) is list
+                         and (not project or all(type(arg) is str for arg in server["args"])),
+                         "AGY_LOCAL_AUTHORITY_UNPROVEN")
+                servers.append(server)
+    _require(bool(servers) and (project or len(servers) == 1), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    if len(servers) > 1:
+        def normalized(server):
+            command, args = server["command"], server["args"]
+            if _agy_absolute_path(command):
+                command = Path(command)
+            if args and _agy_absolute_path(args[0]):
+                args = [Path(args[0]), *args[1:]]
+            return command, args
+
+        _require(normalized(servers[0]) == normalized(servers[1]), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    return servers[0]
 
 
-def _agy_installation(config: dict, *, root: Path, principal: str) -> tuple[Path, Path]:
-    workspace = _agy_workspace(config, root, principal)
-    server = _agy_wake_browser(workspace, root, principal)
+def _agy_package_mcp(server: dict) -> bool:
     args = server["args"]
     # Permit the enrolled package's ordinary invocation and its offline form.
     endpoint_args = (["--browserUrl", "http://127.0.0.1:9444"], ["--browserUrl=http://127.0.0.1:9444"])
-    if "local_mcp" in config:
-        _agy_verify_local_mcp(config, server, workspace, root, principal)
-    else:
-        _require(server["command"] in ("npx", "npx.cmd", "npx.exe") and any(
-                 len(args) == len(options) + 1 + len(endpoint)
-                 and args[:len(options)] == options and args[len(options) + 1:] == endpoint
-                 and type(args[len(options)]) is str
-                 and re.fullmatch(r"chrome-devtools-mcp@\d+\.\d+\.\d+", args[len(options)]) is not None
-                 for options in (["-y"], ["--offline", "-y"], ["-y", "--offline"]) for endpoint in endpoint_args),
-                 "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    return server["command"] in ("npx", "npx.cmd", "npx.exe") and any(
+        len(args) == len(options) + 1 + len(endpoint)
+        and args[:len(options)] == options and args[len(options) + 1:] == endpoint
+        and type(args[len(options)]) is str
+        and re.fullmatch(r"chrome-devtools-mcp@\d+\.\d+\.\d+", args[len(options)]) is not None
+        for options in (["-y"], ["--offline", "-y"], ["-y", "--offline"]) for endpoint in endpoint_args)
 
+
+def _agy_installation(config: dict, *, root: Path, principal: str, project: bool = False,
+                      child_env: dict | None = None,
+                      on_stage: Callable[[str], None] = lambda _: None) -> tuple[Path, Path]:
+    on_stage("AGY_WORKSPACE")
+    workspace = _agy_workspace(config, root, principal)
+    on_stage("AGY_WAKE_BROWSER")
+    server = _agy_wake_browser(workspace, root, principal, project=project)
+    if "local_mcp" in config:
+        _agy_verify_local_mcp(config, server, workspace, root, principal, child_env=child_env)
+    else:
+        _require(_agy_package_mcp(server), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+
+    on_stage("AGY_EXECUTABLE")
     executable = _config_path(config["executable"], root)
-    _require(_agy_file_digest(executable, root, principal, executable=True) == config["executable_sha256"],
+    _require(_agy_file_digest(executable, root, principal, executable=True, project=project)
+             == config["executable_sha256"],
              "AGY_LOCAL_AUTHORITY_UNPROVEN")
     return executable, workspace
 
@@ -5463,23 +5597,28 @@ def _agy_local_paths(runtime: _RuntimeConfig, config: dict, *, project: bool = F
     _require(home.is_absolute(), "AGY_LOCAL_AUTHORITY_UNPROVEN")
     candidates = _agy_skill_candidates(Path(config["workspace"]), home, project=project)
     installed = [path for path in candidates if os.path.lexists(path)]
-    _require(len(installed) == 1, "AGY_LOCAL_AUTHORITY_UNPROVEN")
-    path, = installed
-    with _private_access(path, runtime.journal.repository_root) as (owner, files):
-        with os.fdopen(files.open(path.name, os.O_RDONLY), "rb") as stream:
-            _require(owner == runtime.principal and os.fstat(stream.fileno()).st_size > 0,
-                     "AGY_LOCAL_AUTHORITY_UNPROVEN")
-            prefix = stream.read(4096)
-            skill_hash = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix))
-            _require(skill_hash.hexdigest() == config["skill_sha256"], "AGY_LOCAL_AUTHORITY_UNPROVEN")
-    header = prefix.splitlines()[:6]
+    _require(bool(installed) and (project or len(installed) == 1), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    # AGY searches the workspace before its user skill directories. Prove the
+    # same exact pinned bytes in every copy, including the first supported path.
+    header = []
+    for path in installed:
+        with _private_access(path, runtime.journal.repository_root) as (owner, files):
+            with os.fdopen(files.open(path.name, os.O_RDONLY), "rb") as stream:
+                _require(owner == runtime.principal and os.fstat(stream.fileno()).st_size > 0,
+                         "AGY_LOCAL_AUTHORITY_UNPROVEN")
+                prefix = stream.read(4096)
+                skill_hash = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix))
+                _require(skill_hash.hexdigest() == config["skill_sha256"], "AGY_LOCAL_AUTHORITY_UNPROVEN")
+                if path == installed[0]:
+                    header = prefix.splitlines()[:6]
     contract = b"protocol-only-project-send-once-v2" if project else b"protocol-only-send-once"
     supports_protocol = (
-        len(header) == 6 and header[:2] == [b"---", f"name: {path.parent.name}".encode("ascii")]
+        len(header) == 6 and header[:2] == [b"---", f"name: {installed[0].parent.name}".encode("ascii")]
         and header[2].startswith(b"description: ")
         and header[3:] == [b"metadata:", b"  wakehub-contract: " + contract, b"---"]
     )
-    installation = _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal)
+    installation = _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
+                                     project=project)
     if not supports_protocol:
         raise _AgySkillIncompatible
     return installation
@@ -5524,10 +5663,12 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                 captures.put((channel, None))
 
     def run() -> str:
+        child_env = chrome_acquisition._child_environment()
         try:
             revalidate()
-            if "local_mcp" in config:
-                _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal)
+            if isinstance(request, _ProjectDoorbell) or "local_mcp" in config:
+                _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
+                                  project=isinstance(request, _ProjectDoorbell), child_env=child_env)
         except Exception:
             return "AGY_LOCAL_AUTHORITY_UNPROVEN"
         now = time.time_ns() // 1_000_000
@@ -5538,7 +5679,7 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
         prompt = _agy_prompt(request, marker_digest, surface, invocation_expiry, account_id)
         if len(prompt) > 24_000:
             return "AGY_LOCAL_AUTHORITY_UNPROVEN"
-        env = {**chrome_acquisition._child_environment(),
+        env = {**child_env,
                **{key: value for key, value in os.environ.items()
                   if key.upper().startswith(("GIT_CONFIG_", "AI_COMMERCE_GIT_GUARD_"))},
                "AI_COMMERCE_WAKE_AGY_EXE": str(executable),
@@ -6561,12 +6702,23 @@ def _selected_enrollment_chat(sender: NativeChrome9444, binding: ResolvedBinding
 
 
 _PROJECT_ACTIVATION_PAGE = "(args) => { " + cdp_doorbell._GUARD + """
+    if (args.activationBlank) return {url: location.href, clock: performance.timeOrigin,
+        blank: location.href === 'about:blank' && history.length === 1 && !window.opener &&
+          document.readyState === 'complete' && document.head && !document.head.childNodes.length &&
+          document.body && !document.body.childNodes.length};
     const canonical = [...document.querySelectorAll('link[rel="canonical"][href]')];
     const links = visible('a[href]');
     const projects = links.filter(link => link.innerText.trim() === 'AI COMMERCE');
     const selected = projectSelection(location.href, projects);
+    let fresh = false;
+    if ((args.activationHome || args.activationAlias) && document.readyState === 'complete') {
+        args.documentClock = performance.timeOrigin;
+        fresh = typeof inspect() !== 'string' && (!args.activationHome ||
+            (!turnNodes().length && !document.querySelector(
+                'main [data-message-author-role], main [data-user-message-bubble]')));
+    }
     return {url: location.href, visible: document.visibilityState === 'visible', clock: performance.timeOrigin,
-        project: projects.length === 1 ? projects[0].href : null, selected,
+        project: projects.length === 1 ? projects[0].href : null, selected, fresh,
         canonical: canonical.length === 1 ? canonical[0].href : null,
         canonicalAmbiguous: canonical.length > 1, accountMatches: accountMatches(),
         blocked: !!surfaceBlocked(), links: [...new Set(links.map(link => link.href))].slice(0, 2000)};
@@ -6575,7 +6727,7 @@ _PROJECT_ACTIVATION_PAGE = "(args) => { " + cdp_doorbell._GUARD + """
 
 def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelection | None = None, *,
                                  observe_alias: Callable[[], None] | None = None) -> tuple[ProjectSelection, float]:
-    """Read the exact owner-selected Project and, during setup, observe an existing chat route."""
+    """Read the exact Project, with guarded first-setup navigation on the dedicated tab."""
     try:
         with sender.adapter.inventory._browser(sender.environment.endpoint) as browser:
             contexts = list(browser.contexts)
@@ -6585,6 +6737,45 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
             context, = contexts
             page, = pages
             url = page.url
+            home_url = "https://chatgpt.com/"
+
+            def observe(current_url: str, args: dict) -> dict:
+                row = page.evaluate(_PROJECT_ACTIVATION_PAGE, args)
+                _require(type(row) is dict and row.get("url") == current_url
+                         and type(row.get("clock")) in (int, float) and 0 < row["clock"] < 2**53
+                         and list(browser.contexts) == contexts and list(context.pages) == pages
+                         and page.url == current_url, "PROJECT_SELECTION_UNPROVEN")
+                return row
+
+            def navigate(current_url: str, args: dict, row: dict, destination: str) -> None:
+                _require(observe_alias is not None, "PROJECT_SELECTION_UNPROVEN")
+                observe_alias()
+                _require(observe(current_url, args) == row, "PROJECT_SELECTION_UNPROVEN")
+                page.goto(destination, wait_until="load", timeout=10000)
+
+            new_document_after = None
+            if prior is None and observe_alias is not None:
+                if url == "about:blank":
+                    blank_args = {**cdp_doorbell._ARGS, "activationBlank": True}
+                    blank = observe(url, blank_args)
+                    _require(blank.get("blank") is True, "PROJECT_FRESH_SURFACE_UNVERIFIED")
+                    navigate(url, blank_args, blank, home_url)
+                    url = home_url
+                    new_document_after = blank["clock"]
+                if url == home_url:
+                    home_args = {**cdp_doorbell._ARGS, "activationHome": True, "url": url,
+                                 "project": False, "documentClock": True}
+                    home = observe(url, home_args)
+                    _require(home.get("blocked") is False and home["clock"] != new_document_after,
+                             "PROJECT_SELECTION_UNPROVEN")
+                    destination = home.get("project")
+                    linked = _PROJECT_HOME.fullmatch(destination) if type(destination) is str else None
+                    _require(linked is not None and _BARE_PROJECT_ID.fullmatch(linked[1]) is not None,
+                             "PROJECT_SELECTION_UNPROVEN")
+                    _require(home.get("fresh") is True, "PROJECT_FRESH_SURFACE_UNVERIFIED")
+                    navigate(url, home_args, home, destination)
+                    url = destination
+                    new_document_after = home["clock"]
             route = _PROJECT_HOME.fullmatch(url) if type(url) is str else None
             chat = _CHAT.fullmatch(url) if type(url) is str else None
             _require(route is not None or (chat is not None and url.split("/")[3] == "g"),
@@ -6595,15 +6786,14 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
             witness = selection.page_witness()
             args = {**cdp_doorbell._ARGS, **witness, "project": True, "documentClock": True}
 
-            def read(current_url: str, project_url: str) -> dict:
-                row = page.evaluate(_PROJECT_ACTIVATION_PAGE, args)
-                _require(type(row) is dict and row.get("url") == current_url and row.get("project") == project_url
-                         and row.get("visible") is True and row.get("blocked") is False
-                         and (current_url != project_url or row.get("selected") is True)
-                         and type(row.get("clock")) in (int, float) and 0 < row["clock"] < 2**53
-                         and list(browser.contexts) == contexts and list(context.pages) == pages
-                         and page.url == current_url, "PROJECT_SELECTION_UNPROVEN")
+            def read(current_url: str, project_url: str, *, leaving_alias: bool = False) -> dict:
+                read_args = dict(args, activationAlias=True, project=False, url=current_url) if leaving_alias else args
+                row = observe(current_url, read_args)
+                _require(row.get("project") == project_url and row.get("blocked") is False,
+                         "PROJECT_SELECTION_UNPROVEN")
                 if "account_id" in witness:
+                    _require(row.get("visible") is True and (current_url != project_url or row.get("selected") is True),
+                             "PROJECT_SELECTION_UNPROVEN")
                     _require(row.get("accountMatches") is True, "PROJECT_ACCOUNT_UNPROVEN")
                 return row
 
@@ -6612,6 +6802,7 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
                 return selection, read(url, selection.project_url)["clock"]
             _require(route[1] == project_id, "PROJECT_ALIAS_UNPROVEN")
             row = read(url, selection.project_url)
+            _require(row["clock"] != new_document_after, "PROJECT_SELECTION_UNPROVEN")
             home = row.get("canonical")
             canonical = _PROJECT_HOME.fullmatch(home) if type(home) is str else None
             _require(row.get("canonicalAmbiguous") is False and (home is None or canonical is not None),
@@ -6619,10 +6810,15 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
             _require(canonical is None or canonical[1] == project_id, "PROJECT_ALIAS_UNPROVEN")
 
             def empty_project(observation: dict) -> None:
-                guard_args = {**args, "url": url, "text": "", "documentClock": observation["clock"]}
+                guard_args = {**args, "project": "account_id" in witness, "url": url, "text": "",
+                              "documentClock": observation["clock"]}
                 _require(page.evaluate(cdp_doorbell._CHECK, guard_args) == "READY"
                          and page.evaluate(cdp_doorbell._PRE_STAGE_REFS, guard_args) == [],
                          "PROJECT_FRESH_SURFACE_UNVERIFIED")
+                if not guard_args["project"]:
+                    # Retain the complete-document and no-turn checks from Project mode.
+                    _require(observe(url, dict(guard_args, activationHome=True)) == {**observation, "fresh": True},
+                             "PROJECT_FRESH_SURFACE_UNVERIFIED")
 
             if observe_alias is None:
                 return selection, row["clock"]
@@ -6646,10 +6842,11 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
                 alias = selection if chat == link else replace(selection, chat_route_alias=chat.split("/")[4])
             except ValueError:
                 raise RuntimeHold("PROJECT_ALIAS_UNPROVEN") from None
-            observed = read(chat, url)
+            observed = read(chat, url, leaving_alias=True)
             _require(link in observed.get("links", []), "PROJECT_ALIAS_UNPROVEN")
+            _require(observed.get("fresh") is True, "PROJECT_FRESH_SURFACE_UNVERIFIED")
             observe_alias()
-            _require(read(chat, url) == observed, "PROJECT_ALIAS_UNPROVEN")
+            _require(read(chat, url, leaving_alias=True) == observed, "PROJECT_ALIAS_UNPROVEN")
             page.goto(url, wait_until="load", timeout=10000)
             fresh = read(url, url)
             _require(fresh["clock"] != row["clock"] and link in fresh.get("links", []), "PROJECT_ALIAS_UNPROVEN")
@@ -6842,11 +7039,16 @@ def _prepare_project_agy(runtime: _RuntimeConfig, agy: dict, procedure: bytes,
                          authorize: Callable[[], None]) -> None:
     """Reuse the verified wake-browser installation and publish only the pinned Project skill."""
     root, sid = runtime.journal.repository_root, runtime.principal
-    try:
-        _, workspace = _agy_installation(agy, root=root, principal=sid)
-        home = Path(os.environ["USERPROFILE"])
-    except (OSError, ValueError, HandoffBlocked, PrivateStateError):
-        raise RuntimeHold("PROJECT_AGY_PREREQUISITE_UNVERIFIED") from None
+    workspace, home = Path(agy["workspace"]), Path(os.environ.get("USERPROFILE", ""))
+    _require(home.is_absolute(), "PROJECT_AGY_PREREQUISITE_UNVERIFIED")
+
+    def authorize_skill() -> None:
+        authorize()
+        try:
+            _agy_installation(agy, root=root, principal=sid, project=True)
+        except (OSError, ValueError, HandoffBlocked, PrivateStateError):
+            raise RuntimeHold("PROJECT_AGY_PREREQUISITE_UNVERIFIED") from None
+
     candidates = _agy_skill_candidates(workspace, home, project=True)
     if not any(os.path.lexists(path) for path in candidates):
         path = candidates[0]
@@ -6865,32 +7067,59 @@ def _prepare_project_agy(runtime: _RuntimeConfig, agy: dict, procedure: bytes,
                             with suppress(FileExistsError):
                                 os.mkdir(directory.name, mode=0o700, dir_fd=files.directory_fd)
             with suppress(FileExistsError):
-                _install_project_file(path, root, sid, procedure, authorize)
+                _install_project_file(path, root, sid, procedure, authorize_skill)
         except (OSError, PrivateStateError, HandoffBlocked, chrome_acquisition._EnrollmentHold):
             raise RuntimeHold("PROJECT_AGY_SKILL_SETUP_REQUIRED") from None
 
 
 def _observe_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop: str,
                                  pin: str, task: str, target, candidates: tuple, raw: str, *,
-                                 launch_slot_held: bool = False) -> tuple | str:
+                                 launch_slot_held: bool = False, wait_for_launch: bool = False,
+                                 seen_process: tuple | None = None) -> tuple | str:
     try:
         saved = _decode_unique(raw)
         _require(type(saved) is dict and saved.keys() == {"pin", "phase", "after"}
                  and saved["pin"] == pin and saved["phase"] == "REQUESTED"
-                 and type(saved["after"]) is int and saved["after"] > 0, _LAUNCH_UNKNOWN)
-        observed = sender.lifecycle_snapshot(hostops=True, require_launch_identity=True)
-        if observed[2] or observed[1][:3] != owner or observed[1][5] != desktop:
-            return _LAUNCH_UNKNOWN
+                 and type(saved["after"]) is int and saved["after"] > 0
+                 and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
+        try:
+            observed = sender.lifecycle_snapshot(hostops=True, require_launch_identity=True,
+                                                 **({"allow_starting": True} if wait_for_launch else {}))
+        except chrome_acquisition.AcquisitionBlocked as exc:
+            # The native TCP census can change while CIM reads the launcher.
+            # A changed census is no proof of process identity or task readiness.
+            if (wait_for_launch and str(exc) == "CHROME_OBSERVATION_CHANGED"
+                    and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw):
+                return "CHROME_ACQUISITION_NOT_READY"
+            raise
+        _require(observed[1][:3] == owner and observed[1][5] == desktop
+                 and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
+        provenance = observed[1]
+        if wait_for_launch:
+            processes = provenance[4][1]
+            if observed[0] == "ABSENT":
+                _require(seen_process is None, _LAUNCH_UNKNOWN)
+                return observed
+            process, = processes
+            _require((seen_process is None or seen_process == process)
+                     and chrome_acquisition._creation_ticks(process[-1]) > saved["after"], _LAUNCH_UNKNOWN)
+            if observed[0] == "STARTING" or observed[2]:
+                return "STARTING", provenance, observed[2]
+        _require(not observed[2], _LAUNCH_UNKNOWN)
         if observed[0] != "OWNED":
             return "CHROME_ACQUISITION_NOT_READY"
-        _, created = _owned_chrome_process(observed[1][4], desktop)
-        if (created > saved["after"]
-                and _ready_demand_task(owner, target, candidates, launch_slot_held=launch_slot_held) == task
-                and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw):
-            return observed
+        _, created = _owned_chrome_process(provenance[4], desktop)
+        _require(created > saved["after"], _LAUNCH_UNKNOWN)
+        try:
+            current_task = _ready_demand_task(owner, target, candidates, launch_slot_held=launch_slot_held)
+        except (RuntimeHold, chrome_acquisition._Clean9444Hold) as exc:
+            if wait_for_launch and str(exc) in {"CHROME_DEMAND_TASK_BUSY", "SUPERVISOR_ACTIVE"}:
+                return "STARTING", provenance, observed[2]
+            raise
+        _require(current_task == task and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
+        return observed
     except Exception:
-        pass
-    return _LAUNCH_UNKNOWN
+        return _LAUNCH_UNKNOWN
 
 
 def _reconcile_project_setup_start(chrome: _SupervisorChrome, owner: tuple, desktop: str,
@@ -6940,12 +7169,9 @@ def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: s
     target, candidates, task = preflight
     pin = digest([source_sha, _chrome_scope(owner[0], owner[2], env), desktop, task])
 
-    def observe(marker: str) -> tuple[str, tuple] | str:
-        observed = _observe_project_setup_start(sender, owner, desktop, pin, task, target, candidates, marker)
-        return (marker, observed) if isinstance(observed, tuple) else observed
-
     if raw is not None:
-        return observe(raw)
+        observed = _observe_project_setup_start(sender, owner, desktop, pin, task, target, candidates, raw)
+        return (raw, observed) if isinstance(observed, tuple) else observed
     if before[0] == "OWNED":
         return _LAUNCH_UNKNOWN
     _require(opt_in is True, "PROJECT_SETUP_CHROME_GRANT_REQUIRED")
@@ -6976,6 +7202,7 @@ def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: s
         authorize()
         check_session()
         _require(sender.lifecycle_snapshot(hostops=True) == before, _LAUNCH_UNKNOWN)
+        _require(_supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
         code = acq._clean_task(owner, target, candidates, install=False, start=True, action_pin=task)
         if code in _DEMAND_NOT_ATTEMPTED and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw:
             _store_supervisor_deployment_value(_PROJECT_SETUP_START, None)
@@ -6987,7 +7214,23 @@ def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: s
         raw = _continuity_json(saved)
         _store_supervisor_deployment_value(_PROJECT_SETUP_START, raw)
         _require(_supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
-        return observe(raw)
+        deadline = monotonic() + _PROJECT_SETUP_LAUNCH_SECONDS
+        seen_process = None
+        while monotonic() < deadline:
+            observed = _observe_project_setup_start(sender, owner, desktop, pin, task, target, candidates, raw,
+                                                    wait_for_launch=True, seen_process=seen_process)
+            if isinstance(observed, str):
+                if observed != "CHROME_ACQUISITION_NOT_READY":
+                    return observed
+            else:
+                if observed[0] == "OWNED":
+                    return (raw, observed) if monotonic() < deadline else _LAUNCH_UNKNOWN
+                if observed[0] == "STARTING":
+                    seen_process, = observed[1][4][1]
+            remaining = deadline - monotonic()
+            if remaining > 0:
+                time.sleep(min(0.25, remaining))
+        return _LAUNCH_UNKNOWN
     except Exception:
         return _LAUNCH_UNKNOWN
 
@@ -7148,19 +7391,26 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         skill_digest = bytes_digest(procedure)
         owner_agy = _project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base)
     agy_stage = "AGY"
+
+    def set_agy_stage(stage: str) -> None:
+        nonlocal agy_stage
+        agy_stage = stage
+
     try:
         if "executable" in owner_agy:
-            _agy_installation(owner_agy, root=root, principal=sid)
+            _agy_installation(owner_agy, root=root, principal=sid, project=True, on_stage=set_agy_stage)
             consent = _project_agy_consent(owner_agy)
         else:
             agy_stage = "AGY_EXECUTABLE"
-            executable = _agy_unique_path_executable("agy.exe")
-            agy = dict(owner_agy, executable=str(executable), executable_sha256=_agy_file_digest(executable, root, sid))
+            executable = _project_agy_executable(local)
+            agy = dict(owner_agy, executable=str(executable),
+                       executable_sha256=_agy_file_digest(executable, root, sid, project=True))
             agy_stage = "AGY_WORKSPACE"
             workspace = _agy_workspace(agy, root, sid)
             agy_stage = "AGY_WAKE_BROWSER"
-            server = _agy_wake_browser(workspace, root, sid)
-            agy["local_mcp"] = _agy_verify_local_mcp(agy, server, workspace, root, sid, derive=True)
+            server = _agy_wake_browser(workspace, root, sid, project=True)
+            if not _agy_package_mcp(server):
+                agy["local_mcp"] = _agy_verify_local_mcp(agy, server, workspace, root, sid, derive=True)
             consent = _project_agy_consent(agy)
     except (OSError, ValueError, HandoffBlocked, PrivateStateError):
         raise RuntimeHold(report(agy_stage, "PROJECT_AGY_PREREQUISITE_UNVERIFIED")) from None
@@ -7269,12 +7519,13 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         with activation_stage("TARGET"):
             journal = prepare_parent()
     candidate = prior or _RuntimeConfig(config, raw, sid, registration, journal, "demand-start", [])
-    with activation_stage("AGY"):
+    with activation_stage("AGY_SKILL"):
         _prepare_project_agy(candidate, consent["agy"], procedure, revalidate)
 
     def authorize_config() -> None:
         revalidate()
-        _verify_project_agy(candidate, consent["agy"])
+        with activation_stage("AGY_SKILL"):
+            _verify_project_agy(candidate, consent["agy"])
 
     if setup_start is not None:
         with activation_stage("SETUP_START"):
