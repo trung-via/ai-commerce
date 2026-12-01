@@ -9573,7 +9573,8 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
             _set_windows_fixture_custody(path, principal)
     elif os.name != "nt":
         executable.chmod(0o600)
-    monkeypatch.delenv("AI_COMMERCE_WAKEHUB_PROJECT_AGY", raising=False)
+    monkeypatch.delenv(r._PROJECT_AGY_ENV, raising=False)
+    monkeypatch.setattr(r, "_project_agy_user_env", lambda: None)
     enrollment = base / r._ENROLLMENT_CONFIG_LOCATION
     setup = {
         "schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration),
@@ -9944,6 +9945,19 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     monkeypatch.setattr(r, "_deployment_health",
                         lambda _, *, health_only: (health.append, lambda _clean_exit=False: cleared.append(True)))
     monkeypatch.setattr(r, "_receive_enrollment", lambda *_: None)
+    completed = []
+    store_deployment = r._store_supervisor_deployment_value
+
+    def store(name, value):
+        if name == r._PROJECT_SETUP_START and value is None:
+            assert f.resolve() == (legacy_path, legacy_pin)
+            assert f.skill.is_file() and not f.config.exists() and not f.journal.exists()
+            raw = f.deployment[name]
+            assert json.loads(raw)["phase"] == "REQUESTED"
+            completed.append(raw)
+        store_deployment(name, value)
+
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
 
     def install_between_health_ticks(_):
         assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
@@ -9959,8 +9973,13 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     assert config == f.config
     chrome = r._project_config_transition(f.root, f.owner, legacy_path, legacy_pin, config, config_pin, source_sha)
     assert chrome.runtime.project == r.ProjectSelection(f.expected.project_id)
+    assert chrome.runtime.registration.source_sha == source_sha
     assert r._project_config_transition(f.root, f.owner, legacy_path, "0" * 64, config, config_pin, source_sha) is None
-    raw = f.deployment[r._PROJECT_SETUP_START]
+    assert r._PROJECT_SETUP_START not in f.deployment
+    raw, = completed
+    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    assert completed == [raw]
+    f.deployment[r._PROJECT_SETUP_START] = raw
     with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
         r._reconcile_project_setup_start(chrome, f.owner, f.desktop, "0" * 40, lambda: None)
     assert f.deployment[r._PROJECT_SETUP_START] == raw
@@ -9975,10 +9994,8 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
         r._reconcile_project_setup_start(chrome, f.owner, f.desktop, source_sha, lambda: None)
     assert f.deployment[r._PROJECT_SETUP_START] == historical_raw
-    f.deployment[r._PROJECT_SETUP_START] = raw
-    r._reconcile_project_setup_start(chrome, f.owner, f.desktop, source_sha, lambda: None)
-    assert r._PROJECT_SETUP_START not in f.deployment
-    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    assert f.activate() == r._LAUNCH_UNKNOWN
+    assert f.deployment[r._PROJECT_SETUP_START] == historical_raw
     assert len(s.requests) == 1 and not f.journal.exists()
     assert f.chrome.read_bytes() == chrome_bytes
 
@@ -10020,7 +10037,7 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
     start_script = acq._CLEAN_9444_PROJECT_TASK_START.encode()
     demand_calls = [item for item in transport.call_args_list if item.kwargs.get("input") in (read, start_script)]
     assert [item.kwargs["input"] for item in demand_calls] == ([read, start_script] if uncertain else
-                                                              [read, start_script, read])
+                                                              [read, start_script, read, read])
     assert choose.call_args_list == [call(first_only=True)] * len(demand_calls)
     assert len({item.args[0][0] for item in demand_calls}) == 1
     assert len({item.kwargs["env"]["AI_COMMERCE_TASK_ARGUMENTS"] for item in demand_calls}) == 1
@@ -10038,20 +10055,58 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
         assert f.deployment[r._PROJECT_SETUP_START] == reservation
         assert not f.config.exists() and not f.journal.exists()
     else:
-        assert json.loads(f.deployment[r._PROJECT_SETUP_START])["phase"] == "REQUESTED"
+        assert r._PROJECT_SETUP_START not in f.deployment
         assert s.i["native_calls"].count("protocol") > 0
         assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
         assert f.config.exists() and not f.journal.exists()
-        chrome = r._compose_supervisor_chrome(r._read_runtime_config(f.config, f.root), lambda: False)
-        r._reconcile_project_setup_start(chrome, f.owner, f.desktop, f.registration.source_sha, lambda: None)
         assert r._PROJECT_SETUP_START not in f.deployment
     assert len(s.requests) == 1
     assert f.chrome.read_bytes() == chrome_bytes
 
 
-@pytest.mark.parametrize("historical_pins", [False, True])
+def test_synthetic_setup_chrome_preserves_requested_marker_on_process_replacement(
+        synthetic_project_activation, monkeypatch):
+    f = synthetic_project_activation
+    s = f.supervisor
+    s.set_owned(False)
+    s.slot.start = s.start_owned
+    prepare = r._prepare_project_agy
+    observed = []
+
+    def replace_chrome(*args):
+        prepare(*args)
+        observed.append(f.deployment[r._PROJECT_SETUP_START])
+        s.i["process"]["CreationDate"] = "2026-11-19T00:01:00.0000000Z"
+
+    monkeypatch.setattr(r, "_prepare_project_agy", replace_chrome)
+    with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
+        f.activate(allow_start=True)
+    marker, = observed
+    assert json.loads(marker)["phase"] == "REQUESTED"
+    assert f.deployment[r._PROJECT_SETUP_START] == marker
+    assert len(s.requests) == 1 and not f.config.exists() and not f.journal.exists()
+
+
+def test_project_agy_user_environment_reads_only_owner_registry(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    value = '{"workspace":"fixture-selection"}'
+    key, hive = object(), object()
+    registry = SimpleNamespace(HKEY_CURRENT_USER=hive, KEY_QUERY_VALUE=1, REG_SZ=2, REG_EXPAND_SZ=3,
+                               OpenKey=Mock(return_value=nullcontext(key)), QueryValueEx=Mock(return_value=(value, 2)))
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(r, "os", SimpleNamespace(name="nt"))
+    assert r._project_agy_user_env() == value
+    registry.OpenKey.assert_called_once_with(hive, "Environment", access=registry.KEY_QUERY_VALUE)
+    registry.QueryValueEx.assert_called_once_with(key, r._PROJECT_AGY_ENV)
+    registry.QueryValueEx.side_effect = FileNotFoundError
+    assert r._project_agy_user_env() is None
+
+
+@pytest.mark.parametrize("selection", ["legacy-pins", "process-pins", "user-pins", "user-workspace"])
 def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
-        synthetic_project_activation, monkeypatch, historical_pins):
+        synthetic_project_activation, monkeypatch, selection):
     f = synthetic_project_activation
     base = f.supervisor.owner()[0] / "AI-Commerce"
     historical = base / "WakeHub-Enrollment-fixture" / "registration.json"
@@ -10066,7 +10121,7 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     legacy_journal = historical.with_name("legacy.sqlite3")
     setup.update(journal=str(legacy_journal), marker=f.registration.marker)
     mcp = f.workspace / ".agents/mcp_config.json"
-    if historical_pins:
+    if selection == "legacy-pins":
         # The historical enrollment retains its legacy consent and package MCP.
         # Only the explicitly selected Project setup carries local script pins.
         setup["ui_delivery"] = dict(f.setup["ui_delivery"])
@@ -10077,12 +10132,11 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         script.write_bytes(b"synthetic installed Chrome DevTools MCP pin")
         monkeypatch.setenv("PATH", str(node.parent))
         monkeypatch.setenv("SYSTEMROOT", str(base / "synthetic-OS"))
-        monkeypatch.setattr(r.shutil, "which", lambda command, *, path: str(node) if path == str(node.parent) else None)
+        monkeypatch.setattr(r.shutil, "which", lambda command, *, path: str(node) if command == "node.exe" else None)
         agy["local_mcp"] = {"node": str(node), "node_sha256": r.bytes_digest(node.read_bytes()),
                             "script": str(script), "script_sha256": r.bytes_digest(script.read_bytes())}
         selected = {"command": "node", "args": [str(script), "--browser-url=http://127.0.0.1:9444",
                                                  "--no-usage-statistics"]}
-        monkeypatch.setenv("AI_COMMERCE_WAKEHUB_PROJECT_AGY", json.dumps(agy))
         mcp.write_text(json.dumps({"mcpServers": {"wake-browser": selected}}), encoding="utf-8")
     f.supervisor.i["save"](historical, setup)
     with r.Journal(legacy_journal, f.root).locked(f.registration):
@@ -10091,6 +10145,72 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     history = (historical.read_bytes(), legacy_journal.read_bytes())
     f.skill.unlink()
     f.skill.parent.rmdir()
+
+    def hold(code):
+        with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+            f.activate()
+        assert not f.config.exists() and not f.journal.exists() and not f.skill.exists()
+        assert f.supervisor.requests == [] and f.visits == []
+
+    owner_selection_required = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
+    prerequisite_unverified = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"
+    if selection == "legacy-pins":
+        with monkeypatch.context() as explicit:
+            explicit.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(agy, model="conflicting-model")))
+            hold(owner_selection_required)
+    elif selection == "process-pins":
+        monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(agy))
+        monkeypatch.setattr(r, "_project_agy_user_env", lambda: pytest.fail("Process override read HKCU"))
+    elif selection == "user-pins":
+        monkeypatch.setattr(r, "_project_agy_user_env", lambda: json.dumps(agy))
+        with monkeypatch.context() as explicit:
+            explicit.setenv(r._PROJECT_AGY_ENV, '{"workspace":')
+            hold(owner_selection_required)
+        with monkeypatch.context() as explicit:
+            explicit.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(agy, executable_sha256="0" * 64)))
+            hold(prerequisite_unverified)
+    else:
+        hold(owner_selection_required)
+        for key in ("model", "effort"):
+            del agy[key]
+        monkeypatch.setattr(r, "_project_agy_user_env", lambda: json.dumps({"workspace": agy["workspace"]}))
+        with monkeypatch.context() as missing:
+            missing.setenv(r._PROJECT_AGY_ENV, json.dumps({"workspace": str(f.workspace / "missing")}))
+            hold(prerequisite_unverified)
+            missing.delenv(r._PROJECT_AGY_ENV)
+            missing.setenv("PATH", str(f.workspace / "missing"))
+            hold(prerequisite_unverified)
+        other = f.owner[0] / "other-bin"
+        other.mkdir(mode=0o700)
+        (other / "agy.exe").write_bytes(b"second fixture executable")
+        with monkeypatch.context() as ambiguous:
+            ambiguous.setenv("PATH", os.pathsep.join(map(str, (f.workspace, other))))
+            hold(prerequisite_unverified)
+        private_identity = r._private_identity
+        with monkeypatch.context() as foreign:
+            foreign.setattr(r, "_private_identity", lambda path: (
+                "foreign-owner" if path == Path(agy["executable"]) else private_identity(path)))
+            hold(prerequisite_unverified)
+
+        global_mcp = f.owner[0] / ".gemini/config/mcp_config.json"
+        global_mcp.parent.mkdir(mode=0o700, parents=True)
+        mcp_bytes = mcp.read_bytes()
+        f.supervisor.i["save"](global_mcp, json.loads(mcp_bytes))
+        if os.name == "nt":
+            for path in (global_mcp.parent, global_mcp):
+                _set_windows_fixture_custody(path, f.owner[2])
+        hold(prerequisite_unverified)
+        mcp.unlink()
+        global_mcp.unlink()
+        hold(prerequisite_unverified)
+        wrong_endpoint = dict(selected, args=[str(script), "--browser-url=http://127.0.0.1:9333",
+                                              "--no-usage-statistics"])
+        global_mcp.write_text(json.dumps({"mcpServers": {"wake-browser": wrong_endpoint}}), encoding="utf-8")
+        hold(prerequisite_unverified)
+        global_mcp.write_bytes(mcp_bytes)
+        mcp = global_mcp
+
+    mcp_bytes = mcp.read_bytes()
     assert f.activate() == r._PROJECT_ACTIVATED
     runtime = r._read_runtime_config(f.config, f.root)
     assert runtime.targets == [] and runtime.registration.project_only and runtime.project == f.expected
@@ -10098,14 +10218,21 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     procedure = r._PROJECT_AGY_PROCEDURE.encode("utf-8")
     assert runtime.raw["ui_delivery"]["agy"] == dict(agy, skill_sha256=r.bytes_digest(procedure))
     assert f.skill.read_bytes() == procedure
+    assert mcp.read_bytes() == mcp_bytes and f.supervisor.requests == []
     assert (historical.read_bytes(), legacy_journal.read_bytes()) == history
     assert list(empty_enrollment.iterdir()) == []
     with closing(sqlite3.connect(legacy_journal.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("SELECT count(*) FROM identity").fetchone() == (1,)
         assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
 
-    if historical_pins:
+    if selection == "legacy-pins":
         return
+    if selection == "user-workspace":
+        with monkeypatch.context() as conflict:
+            conflict.setenv(r._PROJECT_AGY_ENV, json.dumps({"workspace": agy["workspace"], "effort": "high"}))
+            with pytest.raises(r.RuntimeHold, match=f"^{owner_selection_required}$"):
+                f.activate()
+        assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
     for args in (selected["args"] + ["--allow-unsafe"],
                  [str(script), "--browser-url=http://127.0.0.1:9333", "--no-usage-statistics"]):
         mcp.write_text(json.dumps({"mcpServers": {"wake-browser": dict(selected, args=args)}}), encoding="utf-8")
