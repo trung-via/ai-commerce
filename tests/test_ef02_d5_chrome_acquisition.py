@@ -4310,7 +4310,8 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(fault, stage, expec
     ("competing-task", "PROJECT_DEMAND_TASK_CONFLICT"),
     ("opaque-legacy", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
     ("opaque-legacy-idle", "READY"), ("opaque-legacy-disabled", "READY"),
-    ("opaque-chrome-route", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("opaque-chrome-route", "REBIND"),
+    ("opaque-chrome-route-active", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
     ("selected-profile", "PROJECT_DEMAND_TASK_CONFLICT"),
     ("independent-running", "READY"), ("independent-chrome", "READY"),
     ("legacy-absent", "READY"), ("disabled-claim", "READY"),
@@ -4486,9 +4487,10 @@ switch ($case) {
         if ($_ -ceq 'opaque-legacy-disabled') { $legacy.State = 1; $legacy.Enabled = $false }
         $entry.Arguments = $action.Arguments
     }
-    'opaque-chrome-route' {
+    { $_ -cin @('opaque-chrome-route', 'opaque-chrome-route-active') } {
         $legacy.Name = 'Other-Task'
         $legacyEntry.Arguments = '-NoProfile -Command "& ''C:\Missing\Google\Chrome\Application\chrome.exe'' $env:D5_CDP_SWITCH"'
+        if ($_ -ceq 'opaque-chrome-route-active') { $legacy.State = 4; $legacy.Instances = 1 }
     }
     'competing-task' {
         $legacy.Name = 'Other-Task'; $legacyEntry.Path = 'C:\Missing\chrome.exe'
@@ -4566,6 +4568,8 @@ $registered = if ($case -cne 'missing') { $task }
     isolation_cases = {
         "opaque-legacy-idle": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
         "opaque-legacy": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+        "opaque-chrome-route": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+        "opaque-chrome-route-active": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
         "competing-task": "PROJECT_DEMAND_TASK_CONFLICT",
         "selected-profile": "PROJECT_DEMAND_TASK_CONFLICT",
         "file-conflict": "PROJECT_DEMAND_TASK_CONFLICT",
@@ -4796,7 +4800,9 @@ $task | Add-Member ScriptMethod RunEx {
     $script:runCalls++
     [pscustomobject]@{ InstanceGuid = 'synthetic-instance' }
 }
+$actionBefore = $entry.Arguments
 $rebind = Invoke-FixtureRebind
+if ($entry.Arguments -cne $actionBefore) { throw 'Rebind probe changed the registered action' }
 $entry.Arguments = $action.Arguments
 $read = Invoke-FixtureRead
 if ($script:runCalls) { throw 'Read or Rebind invoked RunEx' }
@@ -4836,13 +4842,14 @@ if ($script:legacyReads) { throw 'Rebind inspected an idle unrelated task script
     code = result.stdout.strip()
     if change in isolation_cases:
         hold = isolation_cases[change]
-        assert json.loads(code) == {
-            "rebind": "PROJECT_DEMAND_TASK_ALREADY_READY" if expected == "READY" else expected,
+        isolation = json.loads(code)
+        code = isolation.pop("rebind")
+        assert isolation == {
             "read": hold or "ALREADY_ENROLLED",
             "start": hold or "START_REQUESTED",
             "runs": 0 if hold else 1,
         }
-    elif expected == "REBIND":
+    if expected == "REBIND":
         assert len(code) == 64 and all(char in "0123456789ABCDEF" for char in code)
     elif expected == "READY":
         assert code == "PROJECT_DEMAND_TASK_ALREADY_READY"
