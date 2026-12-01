@@ -7154,7 +7154,11 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             consent = _project_agy_consent(owner_agy)
         else:
             agy_stage = "AGY_EXECUTABLE"
-            executable = _agy_unique_path_executable("agy.exe")
+            executable = local / "agy" / "bin" / "agy.exe"
+            try:
+                executable.lstat()
+            except FileNotFoundError:
+                executable = _agy_unique_path_executable("agy.exe")
             agy = dict(owner_agy, executable=str(executable), executable_sha256=_agy_file_digest(executable, root, sid))
             agy_stage = "AGY_WORKSPACE"
             workspace = _agy_workspace(agy, root, sid)

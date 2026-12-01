@@ -10111,11 +10111,27 @@ def test_project_agy_user_environment_reads_only_owner_registry(monkeypatch):
     assert r._project_agy_user_env() is None
 
 
-@pytest.mark.parametrize("selection", ["legacy-pins", "process-pins", "user-pins", "user-workspace", "default-workspace"])
+@pytest.mark.parametrize(("selection", "competing_agy_path"), [
+    pytest.param("legacy-pins", False, id="legacy-pins"),
+    pytest.param("process-pins", False, id="process-pins"),
+    pytest.param("user-pins", False, id="user-pins"),
+    pytest.param("user-workspace", False, id="user-workspace"),
+    pytest.param("default-workspace", False, id="default-workspace-no-agy-on-path"),
+    pytest.param("default-workspace", True, id="default-workspace-competing-agy-on-path"),
+])
 def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
-        synthetic_project_activation, monkeypatch, capsys, selection):
+        synthetic_project_activation, monkeypatch, capsys, selection, competing_agy_path):
     f = synthetic_project_activation
     base = f.supervisor.owner()[0] / "AI-Commerce"
+    canonical = f.owner[0] / "agy" / "bin" / "agy.exe"
+    canonical.parent.mkdir(mode=0o700, parents=True)
+    if selection != "user-workspace":
+        canonical.write_bytes(b"synthetic owner-local AGY pin")
+        if os.name == "nt":
+            for path in (canonical.parent, canonical):
+                _set_windows_fixture_custody(path, f.owner[2])
+        else:
+            canonical.chmod(0o600)
     historical = base / "WakeHub-Enrollment-fixture" / "registration.json"
     empty_enrollment = base / "WakeHub-Enrollment-empty"
     historical.parent.mkdir(mode=0o700)
@@ -10199,7 +10215,21 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
             foreign.setattr(r, "_private_identity", lambda path: (
                 "foreign-owner" if path == Path(agy["executable"]) else private_identity(path)))
             hold(prerequisite_unverified)
+        capsys.readouterr()
+        canonical.mkdir()
+        hold(prerequisite_unverified)
+        assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {prerequisite_unverified}" in capsys.readouterr().err
+        canonical.rmdir()
     else:
+        path_executable = Path(agy["executable"])
+        if competing_agy_path:
+            other = f.owner[0] / "other-bin"
+            other.mkdir(mode=0o700)
+            (other / "agy.exe").write_bytes(b"second fixture executable")
+            monkeypatch.setenv("PATH", os.pathsep.join(map(str, (path_executable.parent, other))))
+        else:
+            path_executable.unlink()
+        agy.update(executable=str(canonical), executable_sha256=r.bytes_digest(canonical.read_bytes()))
         agy["workspace"] = str(base)
         skill = base / ".agents/skills/wakehub-project-executor/SKILL.md"
         assert base.is_dir() and not skill.parent.exists()
@@ -10244,6 +10274,7 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
             r._PROJECT_ROUTE, 1, f.expected.project_url, "http://127.0.0.1:9444",
         )
         assert runtime.raw["chrome_config"] == str(f.chrome)
+        assert f.resolve()[0] == f.config
         config_bytes = f.config.read_bytes()
         visits = f.visits[:]
         assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
