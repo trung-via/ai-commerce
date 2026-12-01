@@ -5981,7 +5981,10 @@ function Get-ProjectDemandIsolationFailure([bool]$rebind = $false) {
             }
             # Rebind only edits the owned registration. An enabled task can
             # still fire after an idle read, so launch requires isolation proof.
-            if (!$rebind -or $route -or !(Test-ResetIdle $candidate)) { return 'PROJECT_DEMAND_CLAIM_UNRESOLVED' }
+            if (!$rebind -or !(Test-ResetIdle $candidate) -or
+                ($candidate.Name -ieq 'AI-Commerce-WakeHub-Supervisor' -or $supervisorAction)) {
+                return 'PROJECT_DEMAND_CLAIM_UNRESOLVED'
+            }
         }
     }
     if (!$found) { return 'PROJECT_DEMAND_DEFINITION_UNPROVEN' }
