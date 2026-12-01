@@ -3470,6 +3470,83 @@ def test_project_demand_transport_reports_only_fixed_codes(clean_9444, monkeypat
     assert capsys.readouterr().err == f"PROJECT_DEMAND_TRANSPORT {'START' if start else 'READ'} {diagnostic}\n"
 
 
+@pytest.mark.parametrize("case, expected", [
+    ("terminal-failure", "FAILED"), ("completed", "SUCCESS"), ("launch-failure", "FAILED"),
+    ("covered-empty", "NO_INVOCATION"), ("history-missing", "UNKNOWN"),
+    ("last-result-only", "AMBIGUOUS"), ("other-task", "AMBIGUOUS"),
+    ("other-action", "AMBIGUOUS"), ("multiple-instances", "AMBIGUOUS"),
+    ("no-task-completion", "AMBIGUOUS"), ("registration-changed", "AMBIGUOUS"),
+])
+def test_project_setup_operational_history_offline(case, expected):
+    shell = shutil.which("pwsh")
+    if not shell or os.name != "nt":
+        pytest.skip("Windows PowerShell 7 path semantics required")
+    task_path = r"\AI-Commerce-WakeHub-9444-Clean-S-1-5-21-1-2-3-1001"
+    instance = "{0a3d22f2-e85d-4c8f-a1f3-53fcd496b4dd}"
+    other = "{0c4e1575-c4f7-48e7-ae2d-ee245a76e6f3}"
+    action = r"C:\Synthetic Python\pythonw.exe"
+    after, second = 134200000000000000, 10_000_000
+    result = 0 if case == "completed" else 1
+    last_run = after + second
+
+    def event(event_id, ordinal, event_name, fields, *, guid=instance, task=task_path):
+        payload = {"TaskName": task, **fields}
+        data = "".join(f'<Data Name="{name}">{value}</Data>' for name, value in payload.items())
+        correlation = f' ActivityID="{guid}"' if guid else ""
+        xml = (f'<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+               f'<System><EventID>{event_id}</EventID><Correlation{correlation}/></System>'
+               f'<EventData Name="{event_name}">{data}</EventData></Event>')
+        return {"xml": xml, "ordinal": ordinal, "ticks": after + (ordinal - 99) * second // 2}
+
+    rows = [
+        event(110, 100, "TaskRunEvent", {"InstanceId": instance}),
+        event(100, 101, "TaskStartEvent", {"InstanceId": instance}),
+        event(129, 102, "CreatedTaskProcess", {"Path": action, "ProcessID": 2222, "Priority": 7}, guid=None),
+        event(200, 103, "ActionStart", {"ActionName": action, "TaskInstanceId": instance, "EnginePID": 1234}),
+        event(201, 104, "ActionSuccess", {"ActionName": action, "TaskInstanceId": instance, "ResultCode": result}),
+        event(102, 105, "TaskSuccessEvent", {"InstanceId": instance}),
+    ]
+    if case == "launch-failure":
+        rows[2:5] = [event(203, 104, "ActionLaunchFailure", {
+            "ActionName": action, "TaskInstanceId": instance, "ResultCode": result,
+        })]
+    elif case in {"covered-empty", "last-result-only", "history-missing"}:
+        rows = []
+        if case != "last-result-only":
+            last_run = after - second
+    elif case == "other-task":
+        rows = [event(110, 100, "TaskRunEvent", {"InstanceId": instance}, task=r"\Unrelated")]
+    elif case == "other-action":
+        rows[4] = event(201, 104, "ActionSuccess", {
+            "ActionName": r"C:\Other\pythonw.exe", "TaskInstanceId": instance, "ResultCode": result,
+        })
+    elif case == "multiple-instances":
+        rows.append(event(110, 106, "TaskRunEvent", {"InstanceId": other}, guid=other))
+    elif case == "no-task-completion":
+        rows.pop()
+    elif case == "registration-changed":
+        rows.append(event(140, 106, "TaskUpdatedEvent", {}, guid=None))
+
+    inspection = ca._CLEAN_9444_PROJECT_TASK
+    start = inspection.index("function Test-ProjectTaskPath(")
+    end = inspection.index("\nfunction ", start + 1)
+    script = (inspection[start:end] + "\n" + ca._hostops_personal._PROJECT_SETUP_OPERATIONAL_LOG_FUNCTIONS + r"""
+$ErrorActionPreference = 'Stop'
+$events = @(foreach ($row in $fixture.Rows) {
+    Convert-ProjectSetupEvent $row.xml $fixture.Task $row.ticks $row.ordinal
+})
+Get-ProjectSetupHistoryOutcome $events $fixture.Covered $fixture.After $fixture.WindowEnd `
+    $fixture.LastRun $fixture.LastResult $fixture.Action
+""")
+    fixture = json.dumps(dict(Rows=rows, Task=task_path, Covered=case != "history-missing", After=after,
+                              WindowEnd=after + 40 * second, LastRun=last_run, LastResult=result, Action=action))
+    invocation = "$fixture = '" + fixture.replace("'", "''") + "' | ConvertFrom-Json\n" + script
+    run = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", invocation],
+                         capture_output=True, text=True, timeout=20, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == expected
+
+
 @pytest.mark.parametrize("action", ["versioned-legacy", "versioned-demand", "unverified", "session-mismatch"])
 def test_clean_9444_mixed_install_uses_attested_action(clean_9444, monkeypatch, action):
     owner = clean_9444
@@ -3554,6 +3631,17 @@ def test_clean_9444_migrate_passes_script_via_utf8_stdin_with_historical_workdir
     assert [s["path"] for s in specs] == [str(powershell)]
 
 
+def _after_task_registration(script: str, fixture: str) -> str:
+    registration = """
+if (!$env:AI_COMMERCE_TASK_CONFIGURED_SHA -or !$env:AI_COMMERCE_TASK_START_SESSION) {
+    $registered = Read-Registration
+}
+"""
+    assert script.count(registration) == 1, "Expected one initial task registration read"
+    # Keep overrides in the calling scope, before the operation-specific checks.
+    return script.replace(registration, registration + fixture + "\n", 1)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows PowerShell 7 attestation")
 def test_clean_9444_task_image_and_trusted_powershell_native(tmp_path):
     real_pwsh = ca._powershell()
@@ -3567,7 +3655,6 @@ def test_clean_9444_task_image_and_trusted_powershell_native(tmp_path):
     cmd_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
     # Verify real Test-TrustedPowerShell + Test-HistoricalLegacyWorkDir + _CLEAN_9444_TASK_IMAGE_SCRIPT.
     funcs = ca._CLEAN_9444_TASK_IMAGE_SCRIPT.split("\nfunction Read-Registration", 1)[1]
-    seam = "\n$registered = Read-Registration"
     import hashlib
     demand_args = "demand-args-real-pwsh"
     demand_sha = hashlib.sha256(demand_args.encode("utf-8")).hexdigest()
@@ -3613,7 +3700,7 @@ function New-FakeTask($demand, $path, $dir, $argsText) {
 $folder = [pscustomobject]@{}
 $folder | Add-Member ScriptMethod GetTask { param($n) $script:current }
 """
-    body = funcs.replace(seam, "\nfunction Test-DemandRuntime { return $true }\n" + seam, 1)
+    body = _after_task_registration(funcs, "function Test-DemandRuntime { return $true }")
     cases = [
         ("legacy_real", False, str(real_pwsh), str(real_dir), "legacy-args", str(historical_dir), str(real_pwsh)),
         ("legacy_mixed_dir", False, str(real_pwsh), str(fake_77.parent), "legacy-args", str(historical_dir), str(real_pwsh)),
@@ -4135,7 +4222,6 @@ def test_clean_9444_migration_offline(case, code, writes, complete):
         d5_script.write_text(script_bodies.get(case, default_d5_script), encoding="utf-8")
 
         functions = ca._CLEAN_9444_TASK_MIGRATION.split("\nfunction Read-Registration", 1)[1]
-        seam = "\n$registered = Read-Registration"
         migration_entry = "\n$key = $null"
         # Keep real Test-TrustedPowerShell, Test-HistoricalLegacyWorkDir, AST parser, file hashing,
         # and NTFS ACL checks; only simulate synthetic non-installed 7.7 / Chrome / reparse / signature
@@ -4240,7 +4326,7 @@ function Get-AuthenticodeSignature($LiteralPath) {
     return Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $LiteralPath
 }
 """
-        functions = functions.replace(seam, overrides + seam, 1)
+        functions = _after_task_registration(functions, overrides)
         if case == "d5_ambiguous_reparse":
             functions = functions.replace(
                 migration_entry,
@@ -4362,6 +4448,9 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(fault, stage, expec
     ("launch-pending", "UNKNOWN_EFFECT"), ("install-pending", "UNKNOWN_EFFECT"),
     ("reset-incomplete", "UNKNOWN_EFFECT"), ("reset-malformed", "UNKNOWN_EFFECT"),
     ("migration-incomplete", "UNKNOWN_EFFECT"), ("rebind-incomplete", "UNKNOWN_EFFECT"),
+    ("completed-migration-metadata", "UNKNOWN_EFFECT"),
+    ("native-precheck-exception", "READY"), ("native-runex-exception", "READY"),
+    ("historical-result", "READY"),
     ("completed-current", "READY"), ("completed-rebind", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("corrupt-rebind", "UNKNOWN_EFFECT"), ("malformed-rebind", "UNKNOWN_EFFECT"),
     ("repeat-upgrades", "VERIFIED"), ("deployed-upgrades", "VERIFIED"),
@@ -4476,11 +4565,18 @@ function Get-ReconcileRelevantTasks {
         @{ Task = $legacy; Root = ($case -cin @('supervisor-metadata', 'supervisor-drift')) }
     }
 }
-function Read-ResetJournal { if ($case -ceq 'reset-malformed') { throw 'RESET_UNVERIFIED' }; $reset }
+function Read-ResetJournal([bool]$completionOnly = $false) {
+    if ($case -ceq 'reset-malformed') { throw 'RESET_UNVERIFIED' }
+    $reset
+}
 $reset = @{ State = 'RESET_COMPLETE'; Backup = 'completed reset with a different task image' }
 $state = [pscustomobject]@{ SubKeyCount = 0; Entries = @{} }
 $state | Add-Member ScriptMethod GetValueNames { @($this.Entries.Keys) }
-$state | Add-Member ScriptMethod GetValueKind { param($field) [Microsoft.Win32.RegistryValueKind]::String }
+$state | Add-Member ScriptMethod GetValueKind {
+    param($field)
+    if ($field -ceq 'DemandMigrationComplete') { [Microsoft.Win32.RegistryValueKind]::DWord }
+    else { [Microsoft.Win32.RegistryValueKind]::String }
+}
 $state | Add-Member ScriptMethod GetValue { param($field) $this.Entries[$field] }
 $state | Add-Member ScriptMethod Dispose {}
 function Open-MigrationState($write) {
@@ -4490,7 +4586,10 @@ function Open-MigrationState($write) {
     }
     $state
 }
-function Read-Registration { $task }
+function Read-Registration {
+    if ($case -ceq 'native-precheck-exception' -and $env:AI_COMMERCE_TASK_START_SESSION) { throw 'PRIVATE' }
+    $task
+}
 function Test-DemandRuntime { $case -cne 'runtime-unavailable' }
 function Test-ProjectRebindRuntime { $case -cne 'rebind-runtime-missing' }
 function Test-TrustedPowerShell($image) {
@@ -4586,6 +4685,14 @@ switch ($case) {
     'install-pending' { $state.Entries.AutostartPending = 1 }
     'reset-incomplete' { $reset.State = 'RESET_INCOMPLETE' }
     'migration-incomplete' { $state.Entries.DemandMigrationRollback = 'possible migration' }
+    'completed-migration-metadata' {
+        $state.Entries.DemandMigrationRollback = ''
+        $state.Entries.DemandMigrationComplete = 1
+        $entry.Arguments = $action.Arguments
+    }
+    { $_ -cin @('native-precheck-exception', 'native-runex-exception', 'historical-result') } {
+        $entry.Arguments = $action.Arguments
+    }
     'malformed-rebind' {
         $state.Entries.ProjectDemandRebind = '{"oldAction":"duplicate","oldAction":"duplicate"}'
         $state.Entries.ProjectDemandRebindComplete = Get-RebindHash $state.Entries.ProjectDemandRebind
@@ -4607,6 +4714,7 @@ switch ($case) {
 $registered = if ($case -cne 'missing') { $task }
 """
     isolation_cases = {
+        "instance": "CHROME_DEMAND_TASK_BUSY",
         "opaque-legacy-idle": None,
         "opaque-legacy": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
         "opaque-chrome-route": None,
@@ -4624,6 +4732,10 @@ $registered = if ($case -cne 'missing') { $task }
         "opaque-legacy-disabled": None,
         "runtime-unavailable": "AUTOSTART_RUNTIME_UNAVAILABLE",
         "migration-incomplete": "UNKNOWN_EFFECT",
+        "completed-migration-metadata": None,
+        "native-precheck-exception": None,
+        "native-runex-exception": None,
+        "historical-result": None,
     }
     if change in ("repeat-upgrades", "deployed-upgrades"):
         probe = r"""
@@ -4837,13 +4949,15 @@ foreach ($settingsOnly in @('appended', 'fresh')) {
 'VERIFIED'
 """
     elif change in isolation_cases:
-        start = ca._CLEAN_9444_PROJECT_TASK_START.removeprefix(ca._CLEAN_9444_PROJECT_TASK)
+        assert ca._CLEAN_9444_PROJECT_TASK_START.count(".RunEx(") == 1
+        start = ca._CLEAN_9444_PROJECT_TASK_START.replace(ca._CLEAN_9444_PROJECT_TASK, "", 1)
         start = re.sub(r"\bexit\b", "return", start)
         probe = "function Invoke-FixtureStart {\n" + start + "}\n" + r"""
 $legacyBefore = ConvertTo-Json -InputObject $legacy -Depth 8 -Compress
 $script:runCalls = 0
 $task | Add-Member ScriptMethod RunEx {
     $script:runCalls++
+    if ($case -ceq 'native-runex-exception') { throw 'PRIVATE' }
     [pscustomobject]@{ InstanceGuid = 'synthetic-instance' }
 }
 $actionBefore = $entry.Arguments
@@ -4851,6 +4965,19 @@ $rebind = Invoke-FixtureRebind
 if ($entry.Arguments -cne $actionBefore) { throw 'Rebind probe changed the registered action' }
 $entry.Arguments = $action.Arguments
 $read = Invoke-FixtureRead
+if ($case -ceq 'historical-result') {
+    $task.LastRunTime = [datetime]::UtcNow
+    $task | Add-Member NoteProperty LastTaskResult 0
+    $ticks = $task.LastRunTime.ToFileTimeUtc()
+    $env:AI_COMMERCE_TASK_PROJECT_START_WINDOW = "$($ticks - 1):$($ticks + 1)"
+    if ((Invoke-FixtureRead) -cne 'ALREADY_ENROLLED') { throw 'Exact task history should corroborate' }
+    $task.LastTaskResult = 1
+    if ((Invoke-FixtureRead) -cne 'PROJECT_DEMAND_SNAPSHOT_DRIFT') { throw 'Failed result was accepted' }
+    $task.LastTaskResult = 0
+    $env:AI_COMMERCE_TASK_PROJECT_START_WINDOW = "$($ticks + 1):$($ticks + 2)"
+    if ((Invoke-FixtureRead) -cne 'PROJECT_DEMAND_SNAPSHOT_DRIFT') { throw 'Out-of-window run was accepted' }
+    Remove-Item Env:AI_COMMERCE_TASK_PROJECT_START_WINDOW
+}
 if ($script:runCalls) { throw 'Read or Rebind invoked RunEx' }
 $env:AI_COMMERCE_TASK_START_SESSION = [string][Diagnostics.Process]::GetCurrentProcess().SessionId
 $start = Invoke-FixtureStart
@@ -4890,10 +5017,15 @@ if ($script:legacyReads) { throw 'Rebind inspected an idle unrelated task script
         hold = isolation_cases[change]
         isolation = json.loads(code)
         code = isolation.pop("rebind")
+        native_start = {
+            "migration-incomplete": "PROJECT_START_JOURNAL_UNRESOLVED",
+            "native-precheck-exception": "PROJECT_DEMAND_DEFINITION_UNPROVEN",
+            "native-runex-exception": "UNKNOWN_EFFECT",
+        }.get(change, hold or "START_REQUESTED")
         assert isolation == {
             "read": hold or "ALREADY_ENROLLED",
-            "start": hold or "START_REQUESTED",
-            "runs": 0 if hold else 1,
+            "start": native_start,
+            "runs": int(native_start == "START_REQUESTED" or change == "native-runex-exception"),
         }
     if expected == "REBIND":
         assert len(code) == 64 and all(char in "0123456789ABCDEF" for char in code)
@@ -5212,7 +5344,6 @@ def test_clean_9444_reconcile_script_offline(case, expected_task, expected_journ
         reset_probe = case.startswith("reset_")
         script = ca._CLEAN_9444_RESET_PROBE_SCRIPT if reset_probe else ca._CLEAN_9444_TASK_RECONCILE_SCRIPT
         functions = script.split("\nfunction Read-Registration", 1)[1]
-        seam = "\n$registered = Read-Registration"
         fixture = r"""
 $ErrorActionPreference = 'Stop'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -5866,7 +5997,7 @@ function Get-AttestedPathCustodySddl($path, $allowedOwners, $expectFile = $false
     return & $realCustody $path $allowedOwners $expectFile
 }
 """
-        functions = functions.replace(seam, overrides + seam, 1)
+        functions = _after_task_registration(functions, overrides)
         if reset_probe:
             seam = "\n$receipt['journal'] +="
             functions = functions.replace(seam, r"""
@@ -6327,7 +6458,7 @@ def test_clean_9444_current_action_required_at_read_and_runex(tmp_path, case, re
 
     def offline(native):
         script = "\nfunction Read-Registration" + native.split("\nfunction Read-Registration", 1)[1]
-        script = script.replace("\n$registered = Read-Registration", "\n" + selection, 1)
+        script = _after_task_registration(script, selection)
         script = script.replace(
             '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($env:AI_COMMERCE_TASK_REGISTRY, $write)',
             '$script:prior',
@@ -6340,7 +6471,6 @@ def test_clean_9444_current_action_required_at_read_and_runex(tmp_path, case, re
 
     selection = r"""
 function Test-DemandRuntime { return $case -cne 'unsigned' }
-$registered = Read-Registration
 if ($env:AI_COMMERCE_TASK_START_SESSION -and $case -cin @('current-to-prior', 'prior-to-current')) {
     $next = if ($case -ceq 'current-to-prior') { $env:AI_COMMERCE_TASK_PRIOR_ARGUMENTS }
         else { $action.Arguments }
