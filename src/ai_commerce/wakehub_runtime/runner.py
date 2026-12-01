@@ -15,6 +15,7 @@ import re
 from secrets import token_hex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from threading import Event as StopEvent, Thread
@@ -5264,6 +5265,12 @@ class _AgySkillIncompatible(Exception):
     pass
 
 
+class _ProjectAgyHold(RuntimeHold):
+    def __init__(self, stage: str, code: str = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"):
+        super().__init__(code)
+        self.stage = stage
+
+
 # All executable switches are fixed by source. PowerShell receives data through
 # the child environment and invokes a validated .exe with native argv handling.
 _AGY_POWERSHELL = r"""
@@ -5373,19 +5380,65 @@ def _agy_skill_candidates(workspace: Path, home: Path, *, project: bool) -> tupl
             home / ".gemini/skills" / skill)
 
 
+def _project_agy_fixed_drive(path: Path) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    drive_type = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+    drive_type.argtypes = (wintypes.LPCWSTR,)
+    drive_type.restype = wintypes.UINT
+    return re.fullmatch(r"[A-Za-z]:\\", path.anchor) is not None and drive_type(path.anchor) == 3
+
+
+@contextmanager
+def _project_agy_directory(path: Path, root: Path):
+    """Pin an ordinary local directory for the selected Project workspace and AGY files."""
+    if (not path.is_absolute() or not root.is_absolute() or ".." in path.parts
+            or any(":" in part or part.endswith((".", " ")) for part in path.parts[1:])
+            or (os.name == "nt" and not _project_agy_fixed_drive(path))):
+        raise PrivateStateError("PATH_UNSAFE")
+    if any(path == checkout or checkout in path.parents for checkout in (root.resolve(), _CODE_ROOT)):
+        raise PrivateStateError("PATH_UNSAFE")
+    with ExitStack() as stack:
+        directory_fd = None
+        for part in (*reversed(path.parents), path):
+            info = part.lstat()
+            if _linked(info):
+                raise PrivateStateError("PATH_UNSAFE")
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError
+            if os.name == "nt":
+                handle, close = _windows_handle(part, os.O_RDONLY, directory=True)
+                stack.callback(close, handle)
+            else:
+                directory_fd = os.open(part.name if directory_fd is not None else part.anchor,
+                                       os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+                stack.callback(os.close, directory_fd)
+        if path.resolve(strict=True) != path:
+            raise PrivateStateError("PATH_UNSAFE")
+        yield directory_fd
+
+
+@contextmanager
+def _project_agy_read(path: Path, root: Path):
+    # Callers enumerate only the registered MCP config paths and Project skill candidates.
+    with _project_agy_directory(path.parent, root) as directory_fd:
+        if os.name != "nt" and not _regular(path.lstat()):
+            raise PrivateStateError("PATH_UNSAFE")
+        files = _Transaction(SimpleNamespace(path=path), directory_fd)
+        with os.fdopen(files.open(path.name, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
+            if path.resolve(strict=True) != path:
+                raise PrivateStateError("PATH_UNSAFE")
+            yield stream
+
+
 @contextmanager
 def _project_install_read(path: Path, root: Path, principal: str):
     """Read only the native images and exact MCP entry point selected by Project."""
     failure = "AGY_LOCAL_AUTHORITY_UNPROVEN"
     _require(path.name.casefold() in {"agy.exe", "node.exe", "chrome-devtools-mcp.js"}, failure)
     if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        drive_type = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
-        drive_type.argtypes = (wintypes.LPCWSTR,)
-        drive_type.restype = wintypes.UINT
-        _require(re.fullmatch(r"[A-Za-z]:\\", path.anchor) is not None and drive_type(path.anchor) == 3, failure)
+        _require(_project_agy_fixed_drive(path), failure)
     _private_path(path, root)
     with ExitStack() as stack:
         if os.name == "nt":
@@ -5468,19 +5521,21 @@ def _agy_verify_local_mcp(config: dict, server: dict, workspace: Path, root: Pat
     failure = "AGY_LOCAL_AUTHORITY_UNPROVEN"
     if derive:
         command, args = server["command"], server["args"]
-        _require(args and _agy_absolute_path(args[0]) and Path(args[0]).name.casefold() == "chrome-devtools-mcp.js"
-                 and (command == "node" or _agy_absolute_path(command) and Path(command).name.casefold() == "node.exe"),
-                 failure)
+        if not (args and _agy_absolute_path(args[0]) and Path(args[0]).name.casefold() == "chrome-devtools-mcp.js"
+                and (command == "node" or _agy_absolute_path(command) and Path(command).name.casefold() == "node.exe")):
+            raise _ProjectAgyHold("AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID")
         node = None if command == "node" else Path(command)
         script = Path(args[0])
     else:
         pins = config["local_mcp"]
         node, script = Path(pins["node"]), Path(pins["script"])
-    _require((server["command"] == "node" or (_agy_absolute_path(server["command"])
-              and Path(server["command"]) == node)) and len(server["args"]) == 3
-             and _agy_absolute_path(server["args"][0]) and Path(server["args"][0]) == script
-             and server["args"][1:] == ["--browser-url=http://127.0.0.1:9444", "--no-usage-statistics"],
-             failure)
+    if not ((server["command"] == "node" or (_agy_absolute_path(server["command"])
+             and Path(server["command"]) == node)) and len(server["args"]) == 3
+            and _agy_absolute_path(server["args"][0]) and Path(server["args"][0]) == script
+            and server["args"][2] == "--no-usage-statistics"):
+        raise _ProjectAgyHold("AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID")
+    if server["args"][1] != "--browser-url=http://127.0.0.1:9444":
+        raise _ProjectAgyHold("AGY_WAKE_BROWSER_ENDPOINT_INVALID")
     if server["command"] == "node":
         # AGY inherits this PATH. Reject substitutions in the executable,
         # working and native search directories before trusting PATH resolution.
@@ -5522,11 +5577,41 @@ def _agy_verify_local_mcp(config: dict, server: dict, workspace: Path, root: Pat
     return verified
 
 
-def _agy_workspace(config: dict, root: Path, principal: str) -> Path:
+def _agy_workspace(config: dict, root: Path, principal: str, *, project: bool = False) -> Path:
     workspace = Path(config["workspace"])
-    _private_path(workspace / "AGENTS.md", root)
-    _require(_private_identity(workspace) == principal, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    if project:
+        try:
+            with _project_agy_directory(workspace, root), os.scandir(workspace):
+                pass
+        except FileNotFoundError:
+            raise _ProjectAgyHold("AGY_WORKSPACE_MISSING") from None
+        except NotADirectoryError:
+            raise _ProjectAgyHold("AGY_WORKSPACE_NOT_DIRECTORY") from None
+        except PrivateStateError:
+            raise _ProjectAgyHold("AGY_WORKSPACE_UNSAFE") from None
+        except OSError:
+            raise _ProjectAgyHold("AGY_WORKSPACE_UNREADABLE") from None
+    else:
+        _private_path(workspace / "AGENTS.md", root)
+        _require(_private_identity(workspace) == principal, "AGY_LOCAL_AUTHORITY_UNPROVEN")
     return workspace
+
+
+def _project_agy_mcp_servers(path: Path, root: Path) -> dict:
+    try:
+        with _project_agy_read(path, root) as stream:
+            raw = stream.read(131073)
+        _require(len(raw) <= 131072, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+        value = _decode_unique(raw.decode("utf-8-sig"))
+        _require(type(value) is dict and type(value.get("mcpServers", {})) is dict,
+                 "AGY_LOCAL_AUTHORITY_UNPROVEN")
+        return value.get("mcpServers", {})
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise _ProjectAgyHold("AGY_WAKE_BROWSER_UNREADABLE") from None
+    except (ValueError, RecursionError):
+        raise _ProjectAgyHold("AGY_WAKE_BROWSER_INVALID") from None
 
 
 def _agy_wake_browser(workspace: Path, root: Path, principal: str, *, project: bool = False) -> dict:
@@ -5534,17 +5619,24 @@ def _agy_wake_browser(workspace: Path, root: Path, principal: str, *, project: b
     _require(home.is_absolute(), "AGY_LOCAL_AUTHORITY_UNPROVEN")
     servers = []
     for path in (workspace / ".agents/mcp_config.json", home / ".gemini/config/mcp_config.json"):
-        if os.path.lexists(path):
+        if project:
+            enrolled = _project_agy_mcp_servers(path, root)
+        elif os.path.lexists(path):
             enrolled = _read_owned_json(path, root).get("mcpServers")
             _require(_private_identity(path) == principal and type(enrolled) is dict,
                      "AGY_LOCAL_AUTHORITY_UNPROVEN")
-            if "wake-browser" in enrolled:
-                server = enrolled["wake-browser"]
-                _require(type(server) is dict and server.keys() == {"command", "args"}
-                         and type(server["command"]) is str and type(server["args"]) is list
-                         and (not project or all(type(arg) is str for arg in server["args"])),
-                         "AGY_LOCAL_AUTHORITY_UNPROVEN")
-                servers.append(server)
+        else:
+            continue
+        if "wake-browser" in enrolled:
+            server = enrolled["wake-browser"]
+            valid = (type(server) is dict and server.keys() == {"command", "args"}
+                     and type(server["command"]) is str and type(server["args"]) is list)
+            if project and (not valid or not all(type(arg) is str for arg in server["args"])):
+                raise _ProjectAgyHold("AGY_WAKE_BROWSER_INVALID")
+            _require(valid, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+            servers.append(server)
+    if project and not servers:
+        raise _ProjectAgyHold("AGY_WAKE_BROWSER_MISSING")
     _require(bool(servers) and (project or len(servers) == 1), "AGY_LOCAL_AUTHORITY_UNPROVEN")
     if len(servers) > 1:
         def normalized(server):
@@ -5555,7 +5647,8 @@ def _agy_wake_browser(workspace: Path, root: Path, principal: str, *, project: b
                 args = [Path(args[0]), *args[1:]]
             return command, args
 
-        _require(normalized(servers[0]) == normalized(servers[1]), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+        if normalized(servers[0]) != normalized(servers[1]):
+            raise _ProjectAgyHold("AGY_WAKE_BROWSER_CONFLICT")
     return servers[0]
 
 
@@ -5575,13 +5668,16 @@ def _agy_installation(config: dict, *, root: Path, principal: str, project: bool
                       child_env: dict | None = None,
                       on_stage: Callable[[str], None] = lambda _: None) -> tuple[Path, Path]:
     on_stage("AGY_WORKSPACE")
-    workspace = _agy_workspace(config, root, principal)
+    workspace = _agy_workspace(config, root, principal, project=project)
     on_stage("AGY_WAKE_BROWSER")
     server = _agy_wake_browser(workspace, root, principal, project=project)
     if "local_mcp" in config:
         _agy_verify_local_mcp(config, server, workspace, root, principal, child_env=child_env)
     else:
-        _require(_agy_package_mcp(server), "AGY_LOCAL_AUTHORITY_UNPROVEN")
+        package = _agy_package_mcp(server)
+        if project and not package:
+            raise _ProjectAgyHold("AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID")
+        _require(package, "AGY_LOCAL_AUTHORITY_UNPROVEN")
 
     on_stage("AGY_EXECUTABLE")
     executable = _config_path(config["executable"], root)
@@ -5591,15 +5687,50 @@ def _agy_installation(config: dict, *, root: Path, principal: str, project: bool
     return executable, workspace
 
 
+def _agy_skill_header_matches(header: list[bytes], name: str, contract: bytes) -> bool:
+    return (len(header) == 6 and header[:2] == [b"---", f"name: {name}".encode("ascii")]
+            and header[2].startswith(b"description: ")
+            and header[3:] == [b"metadata:", b"  wakehub-contract: " + contract, b"---"])
+
+
+def _project_agy_skill_protocol(workspace: Path, home: Path, root: Path, pin: str) -> bool | None:
+    """Check every supported copy. A missing installation has no protocol yet."""
+    failure = "PROJECT_AGY_SKILL_SETUP_REQUIRED"
+    supported = None
+    for path in _agy_skill_candidates(workspace, home, project=True):
+        try:
+            with _project_agy_read(path, root) as stream:
+                prefix = stream.read(4096)
+                skill_hash = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix)).hexdigest()
+        except FileNotFoundError:
+            continue
+        except (OSError, PrivateStateError):
+            raise _ProjectAgyHold("AGY_SKILL_UNREADABLE", failure) from None
+        if not prefix or skill_hash != pin:
+            raise _ProjectAgyHold("AGY_SKILL_DIGEST_UNVERIFIED", failure)
+        header = prefix.splitlines()[:6]
+        matches = _agy_skill_header_matches(header, path.parent.name, b"protocol-only-project-send-once-v2")
+        supported = matches if supported is None else supported and matches
+    return supported
+
+
 def _agy_local_paths(runtime: _RuntimeConfig, config: dict, *, project: bool = False) -> tuple[Path, Path]:
     # Verify the skill before classifying a missing executable as standby-eligible.
     home = Path(os.environ.get("USERPROFILE", ""))
     _require(home.is_absolute(), "AGY_LOCAL_AUTHORITY_UNPROVEN")
-    candidates = _agy_skill_candidates(Path(config["workspace"]), home, project=project)
+    workspace, root = Path(config["workspace"]), runtime.journal.repository_root
+    if project:
+        supports_protocol = _project_agy_skill_protocol(workspace, home, root, config["skill_sha256"])
+        if supports_protocol is None:
+            raise _ProjectAgyHold("AGY_SKILL_MISSING", "PROJECT_AGY_SKILL_SETUP_REQUIRED")
+        installation = _agy_installation(config, root=root, principal=runtime.principal, project=True)
+        if not supports_protocol:
+            raise _AgySkillIncompatible
+        return installation
+
+    candidates = _agy_skill_candidates(workspace, home, project=False)
     installed = [path for path in candidates if os.path.lexists(path)]
-    _require(bool(installed) and (project or len(installed) == 1), "AGY_LOCAL_AUTHORITY_UNPROVEN")
-    # AGY searches the workspace before its user skill directories. Prove the
-    # same exact pinned bytes in every copy, including the first supported path.
+    _require(len(installed) == 1, "AGY_LOCAL_AUTHORITY_UNPROVEN")
     header = []
     for path in installed:
         with _private_access(path, runtime.journal.repository_root) as (owner, files):
@@ -5611,14 +5742,9 @@ def _agy_local_paths(runtime: _RuntimeConfig, config: dict, *, project: bool = F
                 _require(skill_hash.hexdigest() == config["skill_sha256"], "AGY_LOCAL_AUTHORITY_UNPROVEN")
                 if path == installed[0]:
                     header = prefix.splitlines()[:6]
-    contract = b"protocol-only-project-send-once-v2" if project else b"protocol-only-send-once"
-    supports_protocol = (
-        len(header) == 6 and header[:2] == [b"---", f"name: {installed[0].parent.name}".encode("ascii")]
-        and header[2].startswith(b"description: ")
-        and header[3:] == [b"metadata:", b"  wakehub-contract: " + contract, b"---"]
-    )
+    supports_protocol = _agy_skill_header_matches(header, installed[0].parent.name, b"protocol-only-send-once")
     installation = _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
-                                     project=project)
+                                     project=False)
     if not supports_protocol:
         raise _AgySkillIncompatible
     return installation
@@ -6859,30 +6985,57 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
 
 
 def _install_project_file(path: Path, root: Path, principal: str, payload: bytes,
-                          authorize: Callable[[], None]) -> None:
-    """Publish a private, flushed file with an atomic no-overwrite rename on Windows."""
-    with _private_access(path, root) as (owner, files):
-        _require(owner == principal, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
+                          authorize: Callable[[], None], *, skill_workspace: Path | None = None) -> None:
+    """Publish the private config or the fixed Project skill without overwriting."""
+    with ExitStack() as stack:
+        if skill_workspace is None:
+            owner, files = stack.enter_context(_private_access(path, root))
+            _require(owner == principal, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
+        else:
+            _require(path == skill_workspace / ".agents/skills/wakehub-project-executor/SKILL.md"
+                     and payload == _PROJECT_AGY_PROCEDURE.encode("utf-8"), "PROJECT_AGY_SKILL_SETUP_REQUIRED")
+            directory_fd = stack.enter_context(_project_agy_directory(path.parent, root))
+            files = _Transaction(SimpleNamespace(path=path), directory_fd)
+
         authorize()
         name = f"{path.name}.{token_hex(16)}.part"
+        temp = path.with_name(name)
         fd = files.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        created = None
+        renamed = False
+
+        def own_temp(*, publishing: bool = False) -> bool:
+            info = os.stat(temp if os.name == "nt" else name, dir_fd=files.directory_fd, follow_symlinks=False)
+            return (created is not None and stat.S_ISREG(info.st_mode) and not _linked(info)
+                    and os.path.samestat(created, info) and (not publishing or info.st_nlink == 1))
+
         try:
             with os.fdopen(fd, "wb") as stream:
+                if skill_workspace is not None:
+                    created = os.fstat(stream.fileno())
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            _require(_private_identity(path.with_name(name)) == owner, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
-            authorize()
+                if skill_workspace is not None:
+                    authorize()
+            if skill_workspace is None:
+                _require(_private_identity(temp) == owner, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
+                authorize()
+            elif not own_temp(publishing=True):
+                raise _ProjectAgyHold("AGY_SKILL_CREATE_UNVERIFIED", "PROJECT_AGY_SKILL_SETUP_REQUIRED")
             if os.name == "nt":
-                os.rename(path.with_name(name), path)  # Windows fails if the destination exists.
+                os.rename(temp, path)  # Windows fails if the destination exists.
+                renamed = True
             else:
-                os.link(name, path.name, src_dir_fd=files.directory_fd, dst_dir_fd=files.directory_fd)
+                os.link(name, path.name, src_dir_fd=files.directory_fd, dst_dir_fd=files.directory_fd,
+                        follow_symlinks=skill_workspace is None)
         finally:
             with suppress(FileNotFoundError):
-                if os.name == "nt":
-                    path.with_name(name).unlink()
-                else:
-                    os.unlink(name, dir_fd=files.directory_fd)
+                if skill_workspace is None or (not renamed and own_temp()):
+                    if os.name == "nt":
+                        temp.unlink()
+                    else:
+                        os.unlink(name, dir_fd=files.directory_fd)
 
 
 def _project_legacy_setup(enrollment: Path, root: Path, sid: str, account: str | None = None) -> dict:
@@ -7031,7 +7184,11 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False) ->
 def _verify_project_agy(runtime: _RuntimeConfig, agy: dict) -> None:
     try:
         _agy_local_paths(runtime, agy, project=True)
-    except (OSError, ValueError, HandoffBlocked, PrivateStateError, _AgySkillIncompatible):
+    except _ProjectAgyHold as exc:
+        raise _ProjectAgyHold(exc.stage, "PROJECT_AGY_SKILL_SETUP_REQUIRED") from None
+    except _AgySkillIncompatible:
+        raise _ProjectAgyHold("AGY_SKILL_CONTRACT_UNVERIFIED", "PROJECT_AGY_SKILL_SETUP_REQUIRED") from None
+    except (OSError, ValueError, HandoffBlocked, PrivateStateError):
         raise RuntimeHold("PROJECT_AGY_SKILL_SETUP_REQUIRED") from None
 
 
@@ -7046,30 +7203,37 @@ def _prepare_project_agy(runtime: _RuntimeConfig, agy: dict, procedure: bytes,
         authorize()
         try:
             _agy_installation(agy, root=root, principal=sid, project=True)
+        except _ProjectAgyHold:
+            raise
         except (OSError, ValueError, HandoffBlocked, PrivateStateError):
             raise RuntimeHold("PROJECT_AGY_PREREQUISITE_UNVERIFIED") from None
 
-    candidates = _agy_skill_candidates(workspace, home, project=True)
-    if not any(os.path.lexists(path) for path in candidates):
-        path = candidates[0]
+    failure = "PROJECT_AGY_SKILL_SETUP_REQUIRED"
+    pin = agy["skill_sha256"]
+    supported = _project_agy_skill_protocol(workspace, home, root, pin)
+    if supported is None:
+        path = _agy_skill_candidates(workspace, home, project=True)[0]
         try:
             # Only the fixed Project skill path below the verified workspace.
             for parent in reversed(path.relative_to(workspace).parents[:-1]):
                 directory = workspace / parent
                 if not os.path.lexists(directory):
-                    if os.name == "nt":
-                        _private_path(directory, root)
-                        chrome_acquisition._create_wakehub_private_directory(directory, sid, authorize)
-                    else:
-                        with _private_access(directory, root) as (owner, files):
-                            _require(owner == sid, "PROJECT_AGY_SKILL_SETUP_REQUIRED")
-                            authorize()
-                            with suppress(FileExistsError):
-                                os.mkdir(directory.name, mode=0o700, dir_fd=files.directory_fd)
+                    with _project_agy_directory(directory.parent, root) as directory_fd:
+                        authorize()
+                        with suppress(FileExistsError):
+                            if os.name == "nt":
+                                directory.mkdir()
+                            else:
+                                os.mkdir(directory.name, mode=0o700, dir_fd=directory_fd)
             with suppress(FileExistsError):
-                _install_project_file(path, root, sid, procedure, authorize_skill)
+                _install_project_file(path, root, sid, procedure, authorize_skill, skill_workspace=workspace)
         except (OSError, PrivateStateError, HandoffBlocked, chrome_acquisition._EnrollmentHold):
-            raise RuntimeHold("PROJECT_AGY_SKILL_SETUP_REQUIRED") from None
+            raise _ProjectAgyHold("AGY_SKILL_CREATE_UNVERIFIED", failure) from None
+        supported = _project_agy_skill_protocol(workspace, home, root, pin)
+        if supported is None:
+            raise _ProjectAgyHold("AGY_SKILL_MISSING", failure)
+    if not supported:
+        raise _ProjectAgyHold("AGY_SKILL_CONTRACT_UNVERIFIED", failure)
 
 
 def _observe_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop: str,
@@ -7260,7 +7424,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         try:
             yield
         except (RuntimeHold, Denied) as exc:
-            report(stage, str(exc))
+            report(exc.stage if isinstance(exc, _ProjectAgyHold) else stage, str(exc))
             raise
 
     def resolve():
@@ -7406,12 +7570,14 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             agy = dict(owner_agy, executable=str(executable),
                        executable_sha256=_agy_file_digest(executable, root, sid, project=True))
             agy_stage = "AGY_WORKSPACE"
-            workspace = _agy_workspace(agy, root, sid)
+            workspace = _agy_workspace(agy, root, sid, project=True)
             agy_stage = "AGY_WAKE_BROWSER"
             server = _agy_wake_browser(workspace, root, sid, project=True)
             if not _agy_package_mcp(server):
                 agy["local_mcp"] = _agy_verify_local_mcp(agy, server, workspace, root, sid, derive=True)
             consent = _project_agy_consent(agy)
+    except _ProjectAgyHold as exc:
+        raise RuntimeHold(report(exc.stage, str(exc))) from None
     except (OSError, ValueError, HandoffBlocked, PrivateStateError):
         raise RuntimeHold(report(agy_stage, "PROJECT_AGY_PREREQUISITE_UNVERIFIED")) from None
 
