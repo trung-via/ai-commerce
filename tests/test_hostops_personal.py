@@ -349,10 +349,11 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             }
 
             def activate(repo, actual_owner, actual_desktop, source_sha, authorize, *, allow_setup_chrome_start,
-                         allow_demand_task_rebind=False):
+                         allow_demand_task_rebind=False, setup_source_history=None):
                 self.assertEqual((repo, actual_owner, actual_desktop, source_sha), (root, owner, desktop, sha))
                 self.assertIs(allow_setup_chrome_start, allow_start)
                 self.assertIs(allow_demand_task_rebind, allow_rebind)
+                self.assertEqual(callable(setup_source_history), not allow_rebind)
                 if final:
                     faults[fault]()
                 authorize()
@@ -4287,6 +4288,70 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.assertEqual(self.modes, [])
         self.assert_task_probe_has_no_effects()
 
+    def test_task_probe_logs_fixed_configured_project_history_without_effects(self):
+        runtime = self.runtime
+        local, _, sid = self.owner
+        env = acquisition.ChromeEnvironment(
+            local / "PrivateChrome.exe", local / "PrivateProfile", "Default", "http://127.0.0.1:9444", 9444,
+            False, self.config,
+        )
+        target = acquisition._ConfiguredDemandTarget(
+            env.executable, env.user_data_dir, env.profile_directory, env.endpoint, env.port, env.config_path, "c" * 64,
+        )
+        shell, gui, args = local / "pwsh.exe", local / "pythonw.exe", "PrivatePinnedArgs"
+        pin = acquisition._clean_demand_action_pin(gui, args)
+        resolve_config = self.mock(runtime, "_resolve_runtime_config", return_value=(self.config, self.config_pin))
+        self.mock(acquisition, "_supervisor_9444_config", return_value=(env, {}))
+        self.mock(runtime, "_project_chrome_config_digest", return_value=target.config_sha256)
+        self.mock(acquisition, "_demand_powershell", return_value=shell)
+        self.mock(acquisition, "_clean_launcher", return_value="PrivateLauncher")
+        self.mock(acquisition, "_clean_demand_action", return_value=(gui, args))
+        self.mock(acquisition, "_clean_supervisor_task_pins", return_value={})
+        self.mock(acquisition, "_clean_launch_pending", return_value=False)
+        snapshot = Mock(return_value=("ABSENT", (*self.owner, env, ((), ()), self.desktop), False))
+        self.mock(runtime, "NativeChrome9444", return_value=SimpleNamespace(lifecycle_snapshot=snapshot))
+        first, after = "4" * 40, 134200000000000000
+        channel_stamp = self.mock(acquisition, "_project_setup_history_channel_stamp")
+        marker_pin = runtime.digest([first, runtime._chrome_scope(local, sid, env), self.desktop, pin])
+        self.mock(hostops, "_project_setup_source_history", return_value=(first,))
+        self.values[runtime._PROJECT_SETUP_START] = runtime._continuity_json(
+            {"phase": "REQUESTED", "after": after, "pin": marker_pin},
+        )
+        native_reads = []
+
+        def transport(argv, *, input=None, env, **kwargs):
+            if input != acquisition._CLEAN_9444_PROJECT_TASK_READ.encode():
+                return self.task_transport(argv, env=env, **kwargs)
+            self.assertEqual(env["AI_COMMERCE_TASK_PROJECT_SETUP_AFTER"], str(after))
+            self.assertEqual(env["AI_COMMERCE_TASK_CONFIGURED_PROFILE"], str(target.user_data_dir))
+            self.assertEqual(env["AI_COMMERCE_TASK_ARGUMENTS"], args)
+            self.assertEqual(env["AI_COMMERCE_TASK_START_SESSION"], "")
+            self.assertEqual(env["AI_COMMERCE_TASK_INSTALL"], "0")
+            native_reads.append(argv)
+            return SimpleNamespace(returncode=0, stdout=f"READY HIST_EXIT_1 {native_outcome}\n".encode())
+
+        self.mock(acquisition.subprocess, "run", side_effect=transport)
+        for native_outcome, stamps, outcome in (
+            ("FAILED", (after - 1, after - 1), "FAILED"),
+            ("UNKNOWN", (after - 1,), "UNKNOWN"),
+            ("FAILED", (None,), "UNKNOWN"),
+            ("FAILED", (after - 1, after + 1), "UNKNOWN"),
+        ):
+            channel_stamp.side_effect = stamps
+            with self.subTest(native_outcome=native_outcome, stamps=stamps), redirect_stderr(io.StringIO()) as log:
+                receipt = self.dispatch_task_probe()
+                self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "TASK_READY"))
+                self.assertEqual(log.getvalue(),
+                                 "PROJECT_SETUP_START READ PHASE=REQUESTED PIN=PIN_MATCH TASK=READY "
+                                 f"LAST_RUN=HIST_EXIT_1 OUTCOME={outcome} CHROME=ABSENT LAUNCH_PENDING=ABSENT\n")
+        self.assertEqual(len(native_reads), 4)
+        self.assertEqual(snapshot.call_count, 4)
+        self.assertEqual(resolve_config.call_args_list, [
+            call(self.workspace, owner=self.owner, observe_only=True, protected=True),
+        ] * 8)
+        self.assertEqual(self.active.call_args_list, [call()] * 4)
+        self.assert_task_probe_has_no_effects(pending_inspected=True)
+
     def test_task_probe_shares_deploy_comparator_and_emits_finite_scalar_codes(self):
         shared_prefix = hostops._SUPERVISOR_TASK_REGISTRATION_FUNCTIONS + hostops._SUPERVISOR_TASK_SETUP_SCRIPT
         self.assertTrue(hostops._SUPERVISOR_TASK_PROBE_SCRIPT.startswith(shared_prefix))
@@ -4453,15 +4518,21 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
 
         self.values.clear()
         self.probe_pending_state = None
-        with patch.object(self.runtime, "_supervisor_deployment_value",
-                          side_effect=self.runtime.RuntimeHold("SUPERVISOR_EVIDENCE_INVALID")):
-            self.probe_state = "TASK_READY"
-            receipt = self.dispatch_task_probe()
-            self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "PENDING_INTENT_UNKNOWN_TASK_READY"))
-        with patch.object(self.runtime, "_supervisor_deployment_value", side_effect=OSError("PRIVATE reg error")):
-            self.probe_state = "TASK_MISSING"
-            receipt = self.dispatch_task_probe()
-            self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "PENDING_INTENT_UNKNOWN_TASK_MISSING"))
+        for task_code, error in (
+            ("TASK_READY", self.runtime.RuntimeHold("SUPERVISOR_EVIDENCE_INVALID")),
+            ("TASK_MISSING", OSError("PRIVATE reg error")),
+        ):
+            def read_with_pending_error(name):
+                if name == "StartPending":
+                    raise error
+                return self.values.get(name)
+
+            with self.subTest(task_code=task_code), patch.object(
+                self.runtime, "_supervisor_deployment_value", side_effect=read_with_pending_error,
+            ):
+                self.probe_state = task_code
+                receipt = self.dispatch_task_probe()
+                self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "PENDING_INTENT_UNKNOWN_" + task_code))
         pending_reads = iter((None, json.dumps(self.intent(self.nonce))))
         with patch.object(self.runtime, "_supervisor_deployment_value", side_effect=(
             lambda name: next(pending_reads) if name == "StartPending" else self.values.get(name)
@@ -8900,7 +8971,7 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.argv = [str(self.executable), "--user-data-dir=" + str(self.directory),
                      "--profile-directory=Default", "--remote-debugging-address=127.0.0.1",
                      "--remote-debugging-port=9444"]
-        self.proc = {"ProcessId": 4100, "ExecutablePath": str(self.executable),
+        self.proc = {"ProcessId": 4100, "ParentProcessId": 410, "ExecutablePath": str(self.executable),
                      "CommandLine": json.dumps(self.argv), "SessionId": self.session, "OwnerSid": self.sid,
                      "CreationDate": "2026-11-15T08:00:00.0000000Z"}
         self.listener = {"LocalAddress": "127.0.0.1", "LocalPort": 9444, "OwningProcess": 4100}
@@ -9016,7 +9087,10 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
 
     def test_absent_and_unrelated_chrome_are_observed_zero_without_http(self):
         unrelated = {**self.proc, "CommandLine": json.dumps([str(self.executable)])}
-        for processes in ([], [unrelated]):
+        child = {**unrelated, "ProcessId": 4101, "ParentProcessId": 4100,
+                 "CommandLine": json.dumps([str(self.executable), "--type=new-chrome-helper",
+                                            "--remote-debugging-port=0"])}
+        for processes in ([], [unrelated, child]):
             result = self.observe({"listeners": [], "processes": processes})
             self.assertEqual((result["status"], result["code"]), ("OBSERVED", "NO_LISTENER"))
             for name in ("listener_count", "loopback_count", "unexpected_binding_count",
@@ -9036,7 +9110,8 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.assert_public(result)
 
     def test_child_chrome_is_neither_claimant_nor_listener_owner(self):
-        child = {**self.proc, "CommandLine": json.dumps(self.argv + ["--type=renderer"])}
+        child = {**self.proc, "ParentProcessId": 4100,
+                 "CommandLine": json.dumps(self.argv + ["--type=new-chrome-helper"])}
         result = self.observe({"listeners": [], "processes": [child]})
         self.assertEqual(result["code"], "NO_LISTENER")
         result = self.observe({"listeners": [self.listener], "processes": [child]})
@@ -9071,6 +9146,28 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             self.assert_public(result)
         self.protocol.assert_not_called()
         self.signature.assert_not_called()
+
+    def test_real_producer_rows_reach_topology_and_ignore_unrelated_process_churn(self):
+        self.native.side_effect = self.native_query
+        browser = {key: value for key, value in self.proc.items() if key != "OwnerSid"}
+        unrelated = {**browser, "ProcessId": 4102, "ParentProcessId": 0,
+                     "CommandLine": json.dumps([str(self.executable), "--remote-debugging-port=9333",
+                                                "--user-data-dir=" + str(self.root / "unrelated")])}
+
+        def attest_owners(rows):
+            for row in rows:
+                row["OwnerSid"] = self.sid
+
+        results = [SimpleNamespace(returncode=0, stdout=json.dumps({"processes": rows}).encode())
+                   for rows in ([browser], [browser, unrelated])]
+        with patch.object(self.acquisition, "_powershell", return_value=Path("PRIVATE_POWERSHELL")), \
+                patch.object(self.acquisition, "_windows_tcp_listeners", return_value=[self.listener]), \
+                patch.object(self.acquisition, "_windows_process_owners", side_effect=attest_owners), \
+                patch.object(self.acquisition.subprocess, "run", side_effect=results):
+            result = self.observe()
+        self.assertEqual((result["status"], result["code"]), ("OBSERVED", "CDP_PROTOCOL_HEALTHY"))
+        self.protocol.assert_called_once()
+        self.assert_public(result)
 
     def test_wrong_executable_profile_or_debug_switches_never_probe(self):
         variants = [self.argv + ["--user-data-dir=" + str(self.directory)],
@@ -9151,7 +9248,8 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         for field, value in (("LocalPort", 9333), ("LocalPort", True), ("OwningProcess", 0),
                              ("OwningProcess", True), ("LocalAddress", None)):
             invalid.append({"listeners": [{**self.listener, field: value}], "processes": [self.proc]})
-        for field, value in (("ProcessId", True), ("SessionId", True), ("CommandLine", None),
+        for field, value in (("ProcessId", True), ("ParentProcessId", True), ("ParentProcessId", -1),
+                             ("ParentProcessId", 2**32), ("SessionId", True), ("CommandLine", None),
                              ("CommandLine", "not JSON fixture argv"), ("OwnerSid", None), ("OwnerSid", "PRIVATE"),
                              ("CreationDate", ""), ("CreationDate", "PRIVATE"), ("CreationDate", "2026-99-99T00:00:00Z")):
             invalid.append({"listeners": [], "processes": [{**self.proc, field: value}]})

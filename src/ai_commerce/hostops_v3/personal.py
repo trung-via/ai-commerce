@@ -1661,6 +1661,136 @@ function Read-SupervisorOperationalLog($taskPath, $pendingGuid) {
 }
 """
 
+_PROJECT_SETUP_OPERATIONAL_LOG_FUNCTIONS = _SUPERVISOR_PENDING_DIAGNOSTIC_FUNCTIONS + r"""
+function Convert-ProjectSetupEvent($xmlText, $taskPath, $ticks, $ordinal) {
+    $xml = [System.Xml.XmlDocument]::new()
+    $xml.XmlResolver = $null
+    $xml.LoadXml($xmlText)
+    $ns = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
+    $ns.AddNamespace('e', 'http://schemas.microsoft.com/win/2004/08/events/event')
+    $data = @{}
+    foreach ($node in $xml.SelectNodes('/e:Event/e:EventData/e:Data', $ns)) {
+        $field = $node.GetAttribute('Name')
+        if (!$field -or $data.ContainsKey($field)) { throw 'EVENT_DATA_UNVERIFIED' }
+        $data[$field] = $node.InnerText
+    }
+    $system = $xml.SelectSingleNode('/e:Event/e:System', $ns)
+    $id = [int]$system.EventID
+    if (!$data.TaskName -and $id -in @(100, 101, 102, 103, 106, 110, 111, 129, 140, 141, 142,
+        200, 201, 202, 203)) { throw 'EVENT_TASK_UNVERIFIED' }
+    if ($data.TaskName -ine $taskPath) { return }
+    $correlation = $system.SelectSingleNode('e:Correlation', $ns)
+    $instance = [Guid]::Empty
+    foreach ($value in @($data.InstanceId, $data.TaskInstanceId, $correlation.ActivityID)) {
+        if (!$value) { continue }
+        $parsed = [Guid]::Parse($value)
+        if ($parsed -eq [Guid]::Empty) { continue }
+        if ($instance -ne [Guid]::Empty -and $instance -ne $parsed) { throw 'EVENT_INSTANCE_UNVERIFIED' }
+        $instance = $parsed
+    }
+    [pscustomobject]@{
+        Id = $id
+        Instance = $instance
+        Action = if ($id -eq 129) { $data.Path } else { $data.ActionName }
+        Result = Convert-SupervisorEventResult $data.ResultCode
+        Ticks = $ticks
+        Ordinal = $ordinal
+    }
+}
+
+function Get-ProjectSetupHistoryOutcome($events, [bool]$covered, $after, $windowEnd,
+                                        $lastRun, $lastResult, $actionPath) {
+    if (!$covered -or $null -eq $lastResult) { return 'UNKNOWN' }
+    if (!$events.Count) {
+        if ($lastRun -lt $after -and $lastResult -notin @(0x41301, 0x41325)) { return 'NO_INVOCATION' }
+        return 'AMBIGUOUS'
+    }
+    $trigger = @($events | Where-Object Id -eq 110)
+    if ($trigger.Count -ne 1 -or $trigger[0].Instance -eq [Guid]::Empty) { return 'AMBIGUOUS' }
+    $instance = $trigger[0].Instance
+    foreach ($event in $events) {
+        if (($event.Instance -ne $instance -and !($event.Id -eq 129 -and $event.Instance -eq [Guid]::Empty)) -or
+            $event.Id -notin @(100, 102, 110, 129, 200, 201, 203)) { return 'AMBIGUOUS' }
+        if ($event.Id -in @(129, 200, 201, 203) -and !(Test-ProjectTaskPath $event.Action $actionPath)) {
+            return 'AMBIGUOUS'
+        }
+    }
+    $started = @($events | Where-Object Id -eq 100)
+    $process = @($events | Where-Object Id -eq 129)
+    $actionStarted = @($events | Where-Object Id -eq 200)
+    $terminal = @($events | Where-Object Id -in @(201, 203))
+    $ended = @($events | Where-Object Id -eq 102)
+    if ($terminal.Count -ne 1 -or $started.Count -gt 1 -or $process.Count -gt 1 -or
+        $trigger[0].Ticks -gt $windowEnd -or $lastRun -lt $after -or $lastRun -gt $windowEnd -or
+        $null -eq $terminal[0].Result -or $terminal[0].Result -ne $lastResult -or
+        $trigger[0].Ordinal -ge $terminal[0].Ordinal -or
+        ($started.Count -eq 1 -and ($started[0].Ordinal -ge $terminal[0].Ordinal -or
+            [Math]::Abs($started[0].Ticks - $lastRun) -gt [TimeSpan]::TicksPerSecond)) -or
+        ($process.Count -eq 1 -and ($process[0].Ordinal -le $trigger[0].Ordinal -or
+            $process[0].Ordinal -ge $terminal[0].Ordinal))) {
+        return 'AMBIGUOUS'
+    }
+    if ($terminal[0].Id -eq 203) {
+        if ($lastResult -ne 0 -and !$process.Count -and !$actionStarted.Count -and $ended.Count -le 1 -and
+            (!$ended.Count -or $ended[0].Ordinal -gt $terminal[0].Ordinal)) { return 'FAILED' }
+    } elseif ($started.Count -eq 1 -and $actionStarted.Count -eq 1 -and $ended.Count -eq 1 -and
+        $started[0].Ordinal -lt $actionStarted[0].Ordinal -and
+        $actionStarted[0].Ordinal -lt $terminal[0].Ordinal -and $terminal[0].Ordinal -lt $ended[0].Ordinal) {
+        if ($lastResult -eq 0) { return 'SUCCESS' }
+        return 'FAILED'
+    }
+    return 'AMBIGUOUS'
+}
+
+function Read-ProjectSetupOperationalLog($taskPath, $actionPath, $after, $windowEnd, $lastRun, $lastResult) {
+    $logName = 'Microsoft-Windows-TaskScheduler/Operational'
+    $cfg = $null
+    $reader = $null
+    try {
+        $cfg = [System.Diagnostics.Eventing.Reader.EventLogConfiguration]::new($logName)
+        if (!$cfg.IsEnabled) { return 'UNKNOWN' }
+        $query = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new(
+            $logName, [System.Diagnostics.Eventing.Reader.PathType]::LogName
+        )
+        $query.ReverseDirection = $true
+        $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($query)
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $previousId = $null
+        $previousTicks = [DateTime]::UtcNow.ToFileTimeUtc()
+        $pastWindow = $false
+        $beforeMarker = $false
+        # Read the bounded channel, including unrelated entries, to establish
+        # coverage across the marker. A filtered empty result cannot do this.
+        for ($i = 0; $i -lt 2048; $i++) {
+            $record = $reader.ReadEvent()
+            if ($null -eq $record) { break }
+            try {
+                if ($record.ProviderName -cne 'Microsoft-Windows-TaskScheduler' -or
+                    $null -eq $record.TimeCreated -or $null -eq $record.RecordId) { return 'UNKNOWN' }
+                $ticks = $record.TimeCreated.ToUniversalTime().ToFileTimeUtc()
+                if ($ticks -gt $previousTicks -or ($null -ne $previousId -and
+                    $record.RecordId -ne $previousId - 1)) { return 'UNKNOWN' }
+                $previousTicks = $ticks
+                $previousId = $record.RecordId
+                if ($ticks -gt $windowEnd) { $pastWindow = $true }
+                if ($ticks -lt $after) { $beforeMarker = $true; break }
+                $event = Convert-ProjectSetupEvent ($record.ToXml()) $taskPath $ticks $record.RecordId
+                if ($null -ne $event) { $rows.Add($event) }
+            } finally { $record.Dispose() }
+        }
+        $cfg.Dispose()
+        $cfg = [System.Diagnostics.Eventing.Reader.EventLogConfiguration]::new($logName)
+        return (Get-ProjectSetupHistoryOutcome ($rows.ToArray()) ($beforeMarker -and $pastWindow -and $cfg.IsEnabled) `
+            $after $windowEnd $lastRun $lastResult $actionPath)
+    } catch { return 'UNKNOWN' }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $cfg) { $cfg.Dispose() }
+    }
+}
+"""
+
+
 _SUPERVISOR_TASK_PROBE_SCRIPT = (
     _SUPERVISOR_TASK_REGISTRATION_FUNCTIONS
     + _SUPERVISOR_TASK_SETUP_SCRIPT
@@ -2917,6 +3047,101 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
     return "+".join((*base, config_state, browser, source_state, custody))
 
 
+def _log_project_setup_start_read(runtime, acquisition, root, owner, desktop, sha, recheck_identity):
+    key = runtime._PROJECT_SETUP_START
+    phase, saved, raw = "UNREADABLE", None, None
+    try:
+        raw = runtime._supervisor_deployment_value(key)
+        if raw is None:
+            print("PROJECT_SETUP_START READ PHASE=ABSENT", file=sys.stderr)
+            return
+        saved = runtime._project_setup_record(raw)
+        phase = saved["phase"]
+    except Exception:
+        pass
+
+    pin, chrome, pending = "PIN_UNVERIFIED", "UNKNOWN", "UNKNOWN"
+    task = acquisition._PROJECT_SETUP_TASK_UNKNOWN
+    try:
+        has_pending = acquisition._clean_launch_pending()
+        pending = "PRESENT" if has_pending else "ABSENT"
+    except Exception:
+        pass
+
+    local, _, sid = owner
+
+    def selected_config():
+        path, checksum = runtime._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
+        if path == local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]:
+            installed = runtime._read_runtime_config(path, root, registration_only=True)
+            if (installed.principal != sid or not installed.registration.project_only or installed.project is None
+                    or installed.chrome_lifecycle != "demand-start"):
+                deny("SUPERVISOR_RUNTIME_UNAVAILABLE")
+            selected = acquisition._read_project_9444_config(Path(installed.raw["chrome_config"]), local, root, sid)
+        else:
+            selected = acquisition._supervisor_9444_config(local, root, sid)
+            if selected is None or selected[0].config_path != path:
+                deny("SUPERVISOR_RUNTIME_UNAVAILABLE")
+        return path, checksum, selected
+
+    try:
+        selection = selected_config()
+    except Exception:
+        selection = None
+    if selection is not None:
+        env, config = selection[2]
+        try:
+            target, candidates = runtime._demand_target(owner, env, project_root=root)
+            shell = acquisition._demand_powershell(owner, target, candidates)
+            launcher = acquisition._clean_launcher(owner, target, candidates)
+            gui, arguments = acquisition._clean_demand_action(shell, launcher)
+            action_pin = acquisition._clean_demand_action_pin(gui, arguments)
+            after = 0
+            if saved is not None:
+                try:
+                    runtime._project_setup_source(saved["pin"], sha, runtime._chrome_scope(local, sid, env), desktop,
+                                                  action_pin, lambda: _project_setup_source_history(root, sha))
+                    after = saved["after"]
+                except Exception:
+                    pass
+            task = acquisition._clean_task(owner, target, candidates, install=False, action_pin=action_pin,
+                                           selected_shell=shell, project_setup_after=after)
+            if after and task[0] in {"READY", "ACTIVE"}:
+                pin = "PIN_MATCH"
+        except Exception:
+            pass
+        try:
+            sender = runtime.NativeChrome9444(root, env, supervised=True, adopted_config=config, project_demand=True)
+            state, provenance, launch_pending = sender.lifecycle_snapshot(
+                hostops=True, require_launch_identity=True, allow_starting=True)
+            if provenance[:4] == (*owner, env) and provenance[5] == desktop:
+                if state in {"ABSENT", "OWNED"}:
+                    chrome = state
+                if pending != ("PRESENT" if launch_pending else "ABSENT"):
+                    pending = "UNKNOWN"
+        except Exception as exc:
+            if isinstance(exc, (ValueError, acquisition.AcquisitionBlocked)) and str(exc) in {
+                "FOREIGN_PORT_OWNER", "CDP_NOT_LOOPBACK_OWNED",
+            }:
+                chrome = "FOREIGN"
+        try:
+            recheck_identity()
+            if selected_config() != selection or runtime._supervisor_deployment_value(key) != raw:
+                deny("SUPERVISOR_RUNTIME_UNAVAILABLE")
+        except Exception:
+            pin, chrome, pending = "PIN_UNVERIFIED", "UNKNOWN", "UNKNOWN"
+            task = acquisition._PROJECT_SETUP_TASK_UNKNOWN
+    if pending != "UNKNOWN":
+        try:
+            if pending != ("PRESENT" if acquisition._clean_launch_pending() else "ABSENT"):
+                pending = "UNKNOWN"
+        except Exception:
+            pending = "UNKNOWN"
+    state, history, outcome = task
+    print(f"PROJECT_SETUP_START READ PHASE={phase} PIN={pin} TASK={state} LAST_RUN={history} "
+          f"OUTCOME={outcome} CHROME={chrome} LAUNCH_PENDING={pending}", file=sys.stderr)
+
+
 def _probe_protected_supervisor_task(event):
     def inspect(result, runtime, acquisition, root, owner, executable, arguments, recheck_identity, identity):
         sha, source, desktop = identity
@@ -2930,6 +3155,8 @@ def _probe_protected_supervisor_task(event):
                 return ("ABSENT", None)
             return ("PRESENT", value) if type(value) is str else ("UNKNOWN", None)
 
+        result["code"] = "SUPERVISOR_RUNTIME_UNAVAILABLE"
+        _log_project_setup_start_read(runtime, acquisition, root, owner, desktop, sha, recheck_identity)
         result["code"] = "SUPERVISOR_RUNTIME_UNAVAILABLE"
         _, prior_arguments = _supervisor_prior_registration(acquisition, root)
         pending_before = read_pending()
@@ -3628,6 +3855,16 @@ def _bind_project_dispatch(receipt, output):
     return dict(receipt, source_sha=sha, workflow_sha=workflow_sha, run_id=run_id, run_attempt=attempt)
 
 
+def _project_setup_source_history(root: Path, sha: str) -> tuple[str, ...]:
+    """Read exact prior first-parent commits from the authenticated workflow source."""
+    commits = _git_bytes(root, ("log", "--first-parent", "--format=%H", sha, "--"))
+    history = tuple(commits.decode("ascii").splitlines())
+    if (not history or history[0] != sha or len(set(history)) != len(history)
+            or any(re.fullmatch(r"[a-f0-9]{40}", commit) is None for commit in history)):
+        deny("SOURCE_CUSTODY_UNVERIFIED")
+    return history[1:]
+
+
 def _project_activation_outcome(event, receipt, output):
     if _bind_project_dispatch(receipt, output) != receipt:
         deny("PROTECTED_HOSTOPS_ONLY")
@@ -3750,7 +3987,9 @@ def _project_activation_outcome(event, receipt, output):
             failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
             code = runtime._activate_project_config(
                 root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start,
-                **({"allow_demand_task_rebind": True} if allow_rebind else {}))
+                **({"allow_demand_task_rebind": True} if allow_rebind else {
+                    "setup_source_history": lambda: _project_setup_source_history(root, sha),
+                }))
     except Exception as exc:
         code = str(exc) if isinstance(exc, (Denied, runtime.RuntimeHold)) else failure
         if code not in holds and code not in runtime._PROJECT_SETUP_UNCERTAIN:
@@ -4481,6 +4720,31 @@ def _cdp_9444_owned_target(acquisition, context, listeners, owners, pid):
     return None
 
 
+def _cdp_9444_selected_processes(acquisition, context, owners, pid):
+    target = context[0]
+    directory = (target[0] if isinstance(target, tuple) else target).user_data_dir
+    selected = {pid: owners[pid]}
+    names = {"--user-data-dir", "-user-data-dir", "/user-data-dir"}
+    for process_id, (row, argv) in owners.items():
+        if process_id == pid:
+            continue
+        args = argv[1:]
+        if "--" in args:
+            args = args[:args.index("--")]
+        for index, arg in enumerate(args):
+            name, equals, value = arg.partition("=")
+            if name.lower() in names:
+                if not equals and index + 1 < len(args):
+                    value = args[index + 1]
+                candidate = Path(value)
+                if (candidate.is_absolute() and not candidate.anchor.startswith("\\\\")
+                        and candidate.resolve() == directory):
+                    acquisition._observed_chrome_switch(args, "--user-data-dir")
+                    selected[process_id] = (row, argv)
+                    break
+    return selected
+
+
 def _cdp_9444_inventory(acquisition, value):
     """Validate the native snapshot without converting missing data to zero."""
     if (type(value) is not dict or set(value) != {"listeners", "processes"}
@@ -4492,15 +4756,17 @@ def _cdp_9444_inventory(acquisition, value):
         if (type(row) is not dict or set(row) != {"LocalAddress", "LocalPort", "OwningProcess"}
                 or type(row["LocalAddress"]) is not str or not 0 < len(row["LocalAddress"]) <= 64
                 or type(row["LocalPort"]) is not int or row["LocalPort"] != 9444
-                or type(row["OwningProcess"]) is not int or row["OwningProcess"] <= 0):
+                or type(row["OwningProcess"]) is not int or not 0 < row["OwningProcess"] < 2**32):
             raise ValueError("INVALID_TOPOLOGY")
+    listener_pids = {row["OwningProcess"] for row in listeners}
     owners, claimants = {}, []
     for proc in processes:
         if (type(proc) is not dict or set(proc) != {
-                "ProcessId", "ExecutablePath", "CommandLine", "SessionId", "OwnerSid", "CreationDate"}
-                or type(proc["ProcessId"]) is not int or proc["ProcessId"] <= 0
+                "ProcessId", "ParentProcessId", "ExecutablePath", "CommandLine", "SessionId", "OwnerSid", "CreationDate"}
+                or type(proc["ProcessId"]) is not int or not 0 < proc["ProcessId"] < 2**32
+                or type(proc["ParentProcessId"]) is not int or not 0 <= proc["ParentProcessId"] < 2**32
                 or proc["ProcessId"] in owners
-                or type(proc["SessionId"]) is not int or proc["SessionId"] < 0
+                or type(proc["SessionId"]) is not int or not 0 <= proc["SessionId"] < 2**32
                 or any(type(proc[key]) is not str or not 0 < len(proc[key]) <= limit for key, limit in (
                     ("ExecutablePath", 32768), ("CommandLine", 32768), ("OwnerSid", 192), ("CreationDate", 80)))):
             raise ValueError("INVALID_TOPOLOGY")
@@ -4513,18 +4779,18 @@ def _cdp_9444_inventory(acquisition, value):
         if (type(argv) is not list or not 0 < len(argv) <= 256
                 or any(type(arg) is not str for arg in argv)):
             raise ValueError("INVALID_TOPOLOGY")
-        owners[proc["ProcessId"]] = (proc, argv)
-        if any(arg.lower() == "--type" or arg.lower().startswith("--type=") for arg in argv):
-            continue
-        ports = [arg for arg in argv if arg.lower() == "--remote-debugging-port"
-                 or arg.lower().startswith("--remote-debugging-port=")]
-        if ports:
-            if (len(ports) != 1 or not ports[0].startswith("--remote-debugging-port=")
-                    or re.fullmatch(r"[0-9]{1,5}", ports[0].split("=", 1)[1]) is None
-                    or not 0 < int(ports[0].split("=", 1)[1]) <= 65535):
-                raise ValueError("INVALID_TOPOLOGY")
-            if int(ports[0].split("=", 1)[1]) == 9444:
-                claimants.append(proc["ProcessId"])
+        pid = proc["ProcessId"]
+        owners[pid] = (proc, argv)
+        args = argv[1:]
+        if "--" in args:
+            args = args[:args.index("--")]
+        port = acquisition._observed_chrome_switch(args, "--remote-debugging-port")
+        if port is not None and (re.fullmatch(r"[0-9]{1,5}", port) is None or int(port) > 65535):
+            raise ValueError("INVALID_TOPOLOGY")
+        if pid in listener_pids or (port is not None and int(port) == 9444):
+            child = acquisition._observed_chrome_switch(args, "--type") is not None
+            if not child and port is not None and int(port) == 9444:
+                claimants.append(pid)
     return listeners, owners, claimants
 
 
@@ -4596,7 +4862,8 @@ def _cdp_9444_topology():
         result["code"] = "OWNER_SESSION_UNATTESTED"
         return result
     try:
-        env = _cdp_9444_owned_target(acquisition, context, listeners, owners, pid)
+        selected = _cdp_9444_selected_processes(acquisition, context, owners, pid)
+        env = _cdp_9444_owned_target(acquisition, context, listeners, selected, pid)
         if env is None:
             raise acquisition.AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
         acquisition._verify_google_chrome(env)
@@ -4616,14 +4883,14 @@ def _cdp_9444_topology():
     except Exception:
         return {**unknown, "code": "NATIVE_RECHECK_NORMALIZATION_FAILED"}
     try:
-        # A new same-profile process need not claim 9444; compare all processes
-        # before evaluating ownership so known drift stays TOPOLOGY_CHANGED.
+        # A new same-profile process need not claim 9444.
         if (current[0] != listeners or current[2] != claimants
-                or current[1] != owners
-                or _cdp_9444_private_context(acquisition, argv) != context):
+                or pid not in current[1] or _cdp_9444_private_context(acquisition, argv) != context):
             result["code"] = "TOPOLOGY_CHANGED"
             return result
-        if _cdp_9444_owned_target(acquisition, context, current[0], current[1], pid) != env:
+        current_selected = _cdp_9444_selected_processes(acquisition, context, current[1], pid)
+        if (current_selected != selected
+                or _cdp_9444_owned_target(acquisition, context, current[0], current_selected, pid) != env):
             result["code"] = "TOPOLOGY_CHANGED"
             return result
     except Exception:
