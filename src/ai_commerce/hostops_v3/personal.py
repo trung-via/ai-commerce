@@ -3634,7 +3634,7 @@ def _project_activation_outcome(event, receipt, output):
     from ai_commerce.remote import chrome_acquisition as acquisition
     from ai_commerce.wakehub_runtime import runner as runtime
 
-    holds = runtime._PROJECT_ACTIVATION_HOLDS | {
+    holds = runtime._PROJECT_ACTIVATION_HOLDS | runtime._PROJECT_DEMAND_READ_HOLDS | {
         "PROTECTED_HOSTOPS_ONLY", "SOURCE_CUSTODY_UNVERIFIED", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
         "SUPERVISOR_ACTIVE_UNVERIFIED", "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED",
         "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
@@ -3762,11 +3762,12 @@ def _project_activation_outcome(event, receipt, output):
         return dict(receipt, status="UNKNOWN_EFFECT", code=code)
     if code in holds:
         # The protected workflow publishes one HOLD for an unproven demand lane.
-        if code in acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS - {
+        if code in (acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS | runtime._PROJECT_DEMAND_READ_HOLDS) - {
             "PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
         }:
             if allow_rebind:
                 acquisition._project_rebind_log("PUBLIC_HOLD", code)
+            print(f"PROJECT_ACTIVATION PUBLIC_HOLD {code}", file=sys.stderr)
             code = "PROJECT_DEMAND_TASK_UNPROVEN"
         return dict(receipt, code=code)
     return dict(receipt, status="UNKNOWN_EFFECT", code=runtime._PROJECT_ACTIVATION_UNKNOWN)
