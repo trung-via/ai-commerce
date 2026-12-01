@@ -77,6 +77,109 @@ def test_windows_inventory_retains_process_rows_and_checks_tcp_stability(monkeyp
         ca._query_windows(9444, demand_claims=demand_claims)
 
 
+@pytest.mark.parametrize("case, hold", [
+    ("listener", None),
+    ("no_listener", None),
+    ("missing_ancestor", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("duplicate_ancestor", "PROCESS_IDENTITY_UNKNOWN"),
+    ("invalid_parent", "PROCESS_IDENTITY_UNKNOWN"),
+    ("invalid_seed", "PROCESS_IDENTITY_UNKNOWN"),
+    ("foreign_owner", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("foreign_image", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("foreign_session", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("chronology", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("cycle", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("conflicting_listener", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("conflicting_profile", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("aliased_port", "BROWSER_OWNERSHIP_UNPROVEN"),
+])
+def test_rebind_inventory_attests_only_selected_claimants(monkeypatch, tmp_path, case, hold):
+    config, repo, home, data = fixture(tmp_path)
+    data.update(cdp_endpoint="http://127.0.0.1:9444", allow_launch=False)
+    env = ca._environment_from_value(data, config, repo, local_app_data=home)
+    profile = env.user_data_dir
+    shell = tmp_path / "pwsh.exe"
+    unrelated = tmp_path / "Unrelated"
+    argv_by_line = {}
+
+    def command_line(argv):
+        line = subprocess.list2cmdline(argv)
+        argv_by_line[line] = argv
+        return line
+
+    root = dict(owner(env, pid=100, session=7), ParentProcessId=1,
+                CreationDate="2026-11-26T01:00:00Z", CommandLine=command_line(env.command()))
+    utility = dict(root, ProcessId=101, ParentProcessId=100, CreationDate="2026-11-26T01:00:01Z",
+                   CommandLine=command_line(["chrome.exe", "--type=utility"]))
+    renderer = dict(root, ProcessId=102, ParentProcessId=101, CreationDate="2026-11-26T01:00:02Z",
+                    CommandLine=command_line(["chrome.exe", "--type=renderer",
+                                              "--remote-debugging-port=9444", f"--user-data-dir={profile}"]))
+    rows = [root, {"ProcessId": 103, "CommandLine": command_line(
+        ["chrome.exe", "--remote-debugging-port=9333", f"--user-data-dir={unrelated}"])},
+        utility, renderer, {"ProcessId": 104, "CommandLine": "chrome.exe --type=renderer"}]
+    listeners = [{"LocalAddress": "127.0.0.1", "LocalPort": 9444, "OwningProcess": 100}]
+    if case == "no_listener":
+        listeners.clear()
+    elif case == "missing_ancestor":
+        rows.remove(utility)
+    elif case == "duplicate_ancestor":
+        rows[-1].update(utility, ProcessId=104)
+        rows.append(dict(utility, ParentProcessId=104))
+    elif case == "invalid_parent":
+        utility["ParentProcessId"] = []
+    elif case == "invalid_seed":
+        renderer["ProcessId"] = []
+    elif case == "foreign_image":
+        image = env.executable.with_name("other.exe")
+        image.touch()
+        utility["ExecutablePath"] = str(image)
+    elif case == "foreign_session":
+        utility["SessionId"] = 8
+    elif case == "chronology":
+        utility["CreationDate"] = root["CreationDate"]
+    elif case == "cycle":
+        utility["ParentProcessId"] = 102
+    elif case == "conflicting_listener":
+        listeners[0]["OwningProcess"] = 102
+    elif case == "conflicting_profile":
+        rows.append(dict(root, ProcessId=105, CommandLine=command_line(
+            [str(env.executable), f"--user-data-dir={profile}"])))
+    elif case == "aliased_port":
+        line = 'chrome.exe /"remote-debugging-port" 9444'
+        argv_by_line[line] = ["chrome.exe", "/remote-debugging-port", "9444"]
+        rows.append(dict(root, ProcessId=105, CommandLine=line))
+
+    monkeypatch.setattr(ca, "_windows_tcp_listeners", Mock(return_value=listeners))
+    monkeypatch.setattr(ca, "_powershell", Mock(side_effect=AssertionError("Rebind reselected the shell")))
+    monkeypatch.setattr(ca, "_commandline_argv", argv_by_line.__getitem__)
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps({"processes": rows}).encode()))
+    monkeypatch.setattr(ca.subprocess, "run", run)
+
+    def attest_owners(processes):
+        for row in processes:
+            row["OwnerSid"] = ("S-1-5-21-1-2-3-1002"
+                               if case == "foreign_owner" and row["ProcessId"] == 101 else _OPERATOR_SID)
+
+    attest = Mock(side_effect=attest_owners)
+    monkeypatch.setattr(ca, "_windows_process_owners", attest)
+    if hold == "PROCESS_IDENTITY_UNKNOWN":
+        with pytest.raises(ca.AcquisitionBlocked, match=f"^{hold}$"):
+            ca._query_windows(9444, rebind_shell=shell, rebind_profile=profile)
+        attest.assert_not_called()
+        return
+
+    inventory = ca._query_windows(9444, rebind_shell=shell, rebind_profile=profile)
+    assert run.call_args.args[0][0] == str(shell)
+    with pytest.raises(ca.AcquisitionBlocked, match=f"^{hold}$") if hold else nullcontext():
+        state, _ = ca._observe_9444_inventory(
+            env, inventory, session=7, sid=_OPERATOR_SID, for_adoption=False, allow_no_listener=True)
+        assert state == ("OWNED" if listeners else "NO_LISTENER")
+    if hold is None:
+        expected = [dict(row, OwnerSid=_OPERATOR_SID) for row in (root, utility, renderer)]
+        assert inventory == {"listeners": listeners, "processes": expected}
+        attest.assert_called_once_with(expected)
+
+
 @pytest.mark.parametrize("switch, conflict", [
     ("--disable-background-mode", False),
     ("--remote-debugging-port=9444", True),
@@ -4145,11 +4248,17 @@ function Get-AuthenticodeSignature($LiteralPath) {
     }
 
 
-@pytest.mark.parametrize(("stage", "expected"), [
-    ("prepare", "AUTOSTART_RUNTIME_UNAVAILABLE"),
-    ("dispatch", "UNKNOWN_EFFECT"),
+@pytest.mark.parametrize(("fault", "stage", "expected"), [
+    ("prepare", "SHELL_SELECTION", "AUTOSTART_RUNTIME_UNAVAILABLE"),
+    ("env", "ENV_BUILD", "PROJECT_DEMAND_TASK_UNPROVEN"),
+    ("dispatch", "PROCESS_EXECUTION", "UNKNOWN_EFFECT"),
+    ("timeout", "PROCESS_TIMEOUT", "UNKNOWN_EFFECT"),
+    ("nonzero", "PROCESS_NONZERO", "UNKNOWN_EFFECT"),
+    ("invalid", "PROCESS_INVALID_OUTPUT", "UNKNOWN_EFFECT"),
+    ("forged", "NATIVE_RESULT", "UNKNOWN_EFFECT"),
+    ("native", "READBACK", "UNKNOWN_EFFECT"),
 ])
-def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, monkeypatch, tmp_path):
+def test_project_rebind_preserves_uncertainty_after_dispatch(fault, stage, expected, monkeypatch, tmp_path, capsys):
     owner = (tmp_path, 7, _OPERATOR_SID)
     base = tmp_path / "AI-Commerce"
     chrome = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
@@ -4158,19 +4267,34 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, mo
     )
     snapshot = "B" * 64
 
-    def choose_shell(*args):
-        if stage == "prepare":
-            raise ca.AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
+    private = b"C:\\Private\\secret SID S-1-5-21-42"
+
+    def choose_shell(*args, rebind):
+        assert rebind
+        if fault == "prepare":
+            raise ca.AcquisitionBlocked(private.decode())
         return tmp_path / "pwsh.exe"
 
-    def transport(*args, env, **kwargs):
-        assert stage == "dispatch" and env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"] == snapshot
-        raise ca.AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
+    def transport(*args, env, stderr, **kwargs):
+        assert stderr == subprocess.PIPE and env["AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT"] == snapshot
+        if fault == "dispatch":
+            raise ca.AcquisitionBlocked(private.decode())
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(private.decode(), 1, stderr=private)
+        diagnostic = b"PROJECT_REBIND READBACK UNKNOWN_EFFECT\r\n"
+        return subprocess.CompletedProcess(
+            args, int(fault == "nonzero"), private if fault == "invalid" else b"UNKNOWN_EFFECT\n",
+            diagnostic if fault == "native" else diagnostic + private,
+        )
 
     monkeypatch.setattr(ca, "_demand_powershell", choose_shell)
-    monkeypatch.setattr(ca, "_clean_supervisor_task_pins", dict)
-    monkeypatch.setattr(ca.subprocess, "run", transport)
+    pins = Mock(side_effect=ValueError(private.decode())) if fault == "env" else dict
+    monkeypatch.setattr(ca, "_clean_supervisor_task_pins", pins)
+    run = Mock(side_effect=transport)
+    monkeypatch.setattr(ca.subprocess, "run", run)
     assert ca._clean_project_rebind(owner, target, (chrome,), snapshot=snapshot) == expected
+    assert run.call_count == int(fault not in {"prepare", "env"})
+    assert capsys.readouterr() == ("", f"PROJECT_REBIND {stage} {expected}\n")
 
 
 @pytest.mark.parametrize("change, expected", [
@@ -4180,8 +4304,10 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, mo
     ("wrong-profile", "PROJECT_DEMAND_ACTION_UNPROVEN"), ("wrong-port", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("wrong-task-path", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
     ("multiple-actions", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
-    ("instance", "CHROME_DEMAND_TASK_BUSY"), ("trigger", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
-    ("owner", "PROJECT_DEMAND_DEFINITION_UNPROVEN"), ("competing-task", "PROJECT_DEMAND_TASK_CONFLICT"),
+    ("instance", "CHROME_DEMAND_TASK_BUSY"), ("queued", "CHROME_DEMAND_TASK_BUSY"),
+    ("trigger", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
+    ("owner", "PROJECT_DEMAND_DEFINITION_UNPROVEN"), ("missing", "PROJECT_DEMAND_DEFINITION_UNPROVEN"),
+    ("competing-task", "PROJECT_DEMAND_TASK_CONFLICT"),
     ("opaque-legacy", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
     ("opaque-legacy-idle", "READY"), ("opaque-legacy-disabled", "READY"),
     ("opaque-chrome-route", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
@@ -4190,10 +4316,10 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(stage, expected, mo
     ("legacy-absent", "READY"), ("disabled-claim", "READY"),
     ("file-independent", "READY"), ("file-conflict", "PROJECT_DEMAND_TASK_CONFLICT"),
     ("disabled-running-claim", "PROJECT_DEMAND_TASK_CONFLICT"), ("unrelated-metadata", "READY"),
-    ("unrelated-shell", "READY"),
+    ("unrelated-shell", "READY"), ("inactive-legacy-file", "READY"),
     ("supervisor-metadata", "READY"), ("supervisor-drift", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
     ("config-drift", "PROJECT_CONFIG_CONFLICT"),
-    ("runtime-unavailable", "AUTOSTART_RUNTIME_UNAVAILABLE"),
+    ("runtime-unavailable", "READY"), ("rebind-runtime-missing", "AUTOSTART_RUNTIME_UNAVAILABLE"),
     ("launch-pending", "UNKNOWN_EFFECT"), ("install-pending", "UNKNOWN_EFFECT"),
     ("reset-incomplete", "UNKNOWN_EFFECT"), ("reset-malformed", "UNKNOWN_EFFECT"),
     ("migration-incomplete", "UNKNOWN_EFFECT"), ("rebind-incomplete", "UNKNOWN_EFFECT"),
@@ -4244,13 +4370,14 @@ def test_project_demand_uses_current_task_and_preserves_pending_offline(change, 
     setup = assign("$env:AI_COMMERCE_TASK_CONFIGURED_PROFILE", profile)
     setup += assign("$env:AI_COMMERCE_PROJECT_DEMAND_CONFIG", config)
     setup += assign("$configPin", config_pin)
-    if change in ("file-independent", "file-conflict"):
+    if change in ("file-independent", "file-conflict", "inactive-legacy-file"):
         legacy_script = tmp_path / "legacy.ps1"
-        port = "--remote-debugging-port=9333" if change == "file-independent" else "/Remote-Debugging-Port:9444"
+        port = "/Remote-Debugging-Port:9444" if change == "file-conflict" else "--remote-debugging-port=9333"
         legacy_script.write_text(
             f"& 'C:\\Missing\\Google\\Chrome\\Application\\chrome.exe' '{port}' '--user-data-dir=C:\\Old-9333'\n",
             encoding="utf-8",
         )
+        setup += assign("$legacyFile", legacy_script)
         setup += assign("$legacyFileArguments", f'-NoProfile -File "{legacy_script}"')
     for prior, name, binding in ((False, "fixed", "PRIOR"), (True, "fixedOwner", "PRIOR_OWNER")):
         old = ca._clean_launcher(owner, fixed, old_candidates, prior=prior)
@@ -4305,7 +4432,7 @@ $legacy = [pscustomobject]@{ Name = 'Moved-D5-CDP-AtLogon'; Enabled = $true; Sta
     Xml = '<Task><Description>stale --remote-debugging-port=9444</Description></Task>' }
 $legacy | Add-Member ScriptMethod GetInstances { param($flags) [pscustomobject]@{ Count = $this.Instances } }
 function Get-ReconcileRelevantTasks {
-    @{ Task = $task; Root = $true }
+    if ($case -cne 'missing') { @{ Task = $task; Root = $true } }
     if ($case -cne 'legacy-absent') {
         @{ Task = $legacy; Root = ($case -cin @('supervisor-metadata', 'supervisor-drift')) }
     }
@@ -4326,6 +4453,7 @@ function Open-MigrationState($write) {
 }
 function Read-Registration { $task }
 function Test-DemandRuntime { $case -cne 'runtime-unavailable' }
+function Test-ProjectRebindRuntime { $case -cne 'rebind-runtime-missing' }
 function Test-TrustedPowerShell($image) {
     if ($image -cne $env:AI_COMMERCE_TASK_POWERSHELL) { throw 'historical shell was queried' }
     $true
@@ -4349,6 +4477,7 @@ switch ($case) {
     'wrong-task-path' { $task.Path = '\other\' + $name }
     'multiple-actions' { $actions.Count = 2 }
     'instance' { $task.Instances = 1 }
+    'queued' { $task.State = 2 }
     'trigger' { $task.Definition.Triggers = @(9) }
     'owner' { $principal.UserId = 'S-1-5-18' }
     { $_ -cin @('opaque-legacy', 'opaque-legacy-idle', 'opaque-legacy-disabled') } {
@@ -4373,7 +4502,8 @@ switch ($case) {
         $entry.Arguments = $action.Arguments
     }
     'disabled-claim' {
-        $legacy.Enabled = $false; $legacyEntry.Arguments = '--remote-debugging-port=9444'; $entry.Arguments = $action.Arguments
+        $legacy.Enabled = $false; $legacy.State = 1
+        $legacyEntry.Arguments = '--remote-debugging-port=9444'; $entry.Arguments = $action.Arguments
     }
     'disabled-running-claim' {
         $legacy.Enabled = $false; $legacyEntry.Arguments = '--remote-debugging-port=9444'; $legacy.Instances = 1
@@ -4400,7 +4530,12 @@ switch ($case) {
         $entry.Arguments = $action.Arguments
     }
     'legacy-absent' { $entry.Arguments = $action.Arguments }
+    'runtime-unavailable' { $entry.Arguments = $action.Arguments }
     { $_ -cin @('file-independent', 'file-conflict') } {
+        $legacyEntry.Arguments = $legacyFileArguments; $entry.Arguments = $action.Arguments
+    }
+    'inactive-legacy-file' {
+        $legacy.Definition.Triggers = @()
         $legacyEntry.Arguments = $legacyFileArguments; $entry.Arguments = $action.Arguments
     }
     'config-drift' { $env:AI_COMMERCE_TASK_CONFIGURED_SHA = '9' * 64 }
@@ -4426,16 +4561,19 @@ switch ($case) {
         if ($_ -ceq 'corrupt-rebind') { $state.Entries.ProjectDemandRebindComplete = '0' * 64 }
     }
 }
-$registered = $task
+$registered = if ($case -cne 'missing') { $task }
 """
     isolation_cases = {
         "opaque-legacy-idle": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
         "opaque-legacy": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
         "competing-task": "PROJECT_DEMAND_TASK_CONFLICT",
         "selected-profile": "PROJECT_DEMAND_TASK_CONFLICT",
+        "file-conflict": "PROJECT_DEMAND_TASK_CONFLICT",
+        "file-independent": None,
         "independent-running": None,
         "independent-chrome": None,
         "opaque-legacy-disabled": None,
+        "runtime-unavailable": "AUTOSTART_RUNTIME_UNAVAILABLE",
     }
     if change in ("repeat-upgrades", "deployed-upgrades"):
         probe = r"""
@@ -4461,6 +4599,7 @@ $folder | Add-Member ScriptMethod RegisterTaskDefinition {
         $flags -ne 52 -or $logon -ne 3 -or $user -or $password -or $sddl) { throw 'unfenced registration' }
     $script:registrations++
     if ($script:failure -ceq 'bad-readback') { $entry.Arguments = 'unexpected launcher' }
+    if ($script:failure -ceq 'settings-readback-drift') { $settings.ExecutionTimeLimit = 'PT2M' }
     if ($script:failure -ceq 'last-run-drift') { $task.LastRunTime = $task.LastRunTime.AddSeconds(1) }
     if ($script:failure -cne 'ambiguous-reply') { $task }
 }
@@ -4528,10 +4667,12 @@ if ($deployed) {
 $env:AI_COMMERCE_TASK_CONFIGURED_SHA = 'c' * 64
 $action.Arguments = $launcherc
 foreach ($failure in @('wrong-target', 'journal-full', 'before-reservation', 'competing-completion',
-    'after-reservation', 'before-completion', 'bad-readback', 'last-run-drift', 'ambiguous-reply', 'after-completion', '')) {
+    'after-reservation', 'before-completion', 'bad-readback', 'settings-readback-drift',
+    'last-run-drift', 'ambiguous-reply', 'after-completion', '')) {
     $script:writes = $script:registrations = 0
     $script:failure = $failure
     $entry.Arguments = $launcherb
+    if ($failure -ceq 'settings-readback-drift') { $settings.RunOnlyIfNetworkAvailable = $true }
     $record = switch ($failure) {
         'wrong-target' { $singleton.Replace(('b' * 64), ('d' * 64)) }
         'journal-full' { $singleton.PadRight(140000) }
@@ -4556,7 +4697,7 @@ foreach ($failure in @('wrong-target', 'journal-full', 'before-reservation', 'co
     $expectedCounts = switch ($failure) {
         { $_ -cin @('before-reservation', 'competing-completion') } { 0; 0; break }
         'after-reservation' { 1; 0 }
-        { $_ -cin @('before-completion', 'bad-readback', 'last-run-drift', 'ambiguous-reply') } { 1; 1; break }
+        { $_ -cin @('before-completion', 'bad-readback', 'settings-readback-drift', 'last-run-drift', 'ambiguous-reply') } { 1; 1; break }
         default { 2; 1 }
     }
     if ($script:writes -ne $expectedCounts[0] -or $script:registrations -ne $expectedCounts[1]) {
@@ -4666,8 +4807,18 @@ if ((ConvertTo-Json -InputObject $legacy -Depth 8 -Compress) -cne $legacyBefore)
 }
 @{ rebind = $rebind; read = $read; start = $start; runs = $script:runCalls } | ConvertTo-Json -Compress
 """
+    elif change == "inactive-legacy-file":
+        probe = r"""
+$script:legacyReads = 0
+function Get-Item($LiteralPath, [switch]$Force) {
+    if ($LiteralPath -ceq $legacyFile) { $script:legacyReads++ }
+    Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
+}
+Invoke-FixtureRebind
+if ($script:legacyReads) { throw 'Rebind inspected an idle unrelated task script' }
+"""
     else:
-        probe = "if ((Invoke-FixtureRead) -ceq 'ALREADY_ENROLLED') { 'READY' } else { Invoke-FixtureRebind }\n"
+        probe = "Invoke-FixtureRebind\n"
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-Command",
          "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"],
@@ -4676,7 +4827,12 @@ if ((ConvertTo-Json -InputObject $legacy -Depth 8 -Compress) -cne $legacyBefore)
         + "function Invoke-FixtureRebind {\n" + transaction + "}\n" + probe,
         text=True, capture_output=True, timeout=20,
     )
-    assert result.returncode == 0 and not result.stderr, result.stderr
+    assert result.returncode == 0, result.stderr
+    diagnostics = [line.split() for line in result.stderr.splitlines()]
+    assert all(len(parts) == 3 and parts[0] == "PROJECT_REBIND"
+               and parts[1] in ca._PROJECT_REBIND_NATIVE_STAGES
+               and parts[2] in ca._PROJECT_REBIND_NATIVE_HOLDS | {"NATIVE_EXCEPTION"}
+               for parts in diagnostics), result.stderr
     code = result.stdout.strip()
     if change in isolation_cases:
         hold = isolation_cases[change]
@@ -4688,8 +4844,12 @@ if ((ConvertTo-Json -InputObject $legacy -Depth 8 -Compress) -cne $legacyBefore)
         }
     elif expected == "REBIND":
         assert len(code) == 64 and all(char in "0123456789ABCDEF" for char in code)
+    elif expected == "READY":
+        assert code == "PROJECT_DEMAND_TASK_ALREADY_READY"
     else:
         assert code == expected
+    if expected in ca._PROJECT_REBIND_NATIVE_HOLDS:
+        assert len(diagnostics) == 1 and diagnostics[0][2] == expected
     register = native.index(".RegisterTaskDefinition($name, $definition, 52,")
     assert native.count(".RegisterTaskDefinition(") == 1
     assert native.index("$key.SetValue('ProjectDemandRebind',") < register
