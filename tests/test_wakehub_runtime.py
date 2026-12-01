@@ -9788,6 +9788,32 @@ def test_synthetic_activation_accepts_canonical_chat_without_alias(synthetic_pro
     assert f.visits == ([] if on_chat else [f.link, f.expected.project_url])
 
 
+def test_synthetic_activation_preserves_project_draft_without_navigation(synthetic_project_activation):
+    f = synthetic_project_activation
+    page, = f.context.pages
+    evaluate = page.evaluate
+    page.draft = "owner draft"
+
+    def read(script, args):
+        if script == r.cdp_doorbell._CHECK:
+            assert page.draft == "owner draft"
+            return "DRAFT_PRESENT"
+        assert script == r._PROJECT_ACTIVATION_PAGE
+        return evaluate(script, args)
+
+    page.evaluate = read
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_FRESH_SURFACE_UNVERIFIED$"):
+        f.activate()
+    assert f.visits == [] and not f.config.exists()
+
+    f.row["links"] = []
+    assert f.activate() == r._PROJECT_ACTIVATED
+    f.row["links"] = [f.link]
+    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    assert f.context.pages == [page] and page.draft == "owner draft"
+    assert f.visits == [] and f.supervisor.requests == []
+
+
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
 @pytest.mark.parametrize("prior_launcher", [False, True])
 def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_activation, monkeypatch, prior_launcher):
@@ -9874,6 +9900,9 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     assert diagnostic == "LEGACY_9444_VERIFIED"
     legacy_path, legacy_pin = legacy
     assert legacy_path == f.chrome and not f.config.parent.exists() and not f.skill.parent.exists()
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_DEMAND_TASK_REBIND_REQUIRED$"):
+        f.activate(allow_start=True)
+    assert not f.config.parent.exists() and s.requests == rebind_writes == []
     marker = f.env.user_data_dir / "SingletonLock"
     marker.write_bytes(b"historical marker")
     with monkeypatch.context() as rebind:
@@ -9956,7 +9985,9 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
 
 @pytest.mark.parametrize("uncertain", [False, True])
 def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
-        synthetic_project_activation, uncertain):
+        synthetic_project_activation, monkeypatch, capsys, uncertain):
+    from unittest.mock import Mock, call
+
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     chrome_bytes = f.chrome.read_bytes()
@@ -9978,8 +10009,24 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
         return "UNKNOWN_EFFECT" if uncertain else s.start_owned()
 
     s.slot.start = start
+    transport = Mock(wraps=acq.subprocess.run)
+    choose = Mock(wraps=acq._trusted_powershells)
+    monkeypatch.setattr(acq.subprocess, "run", transport)
+    monkeypatch.setattr(acq, "_trusted_powershells", choose)
+    capsys.readouterr()
     expected = r._LAUNCH_UNKNOWN if uncertain else r._PROJECT_ACTIVATED
     assert f.activate(allow_start=True) == expected
+    read = acq._CLEAN_9444_PROJECT_TASK_READ.encode()
+    start_script = acq._CLEAN_9444_PROJECT_TASK_START.encode()
+    demand_calls = [item for item in transport.call_args_list if item.kwargs.get("input") in (read, start_script)]
+    assert [item.kwargs["input"] for item in demand_calls] == ([read, start_script] if uncertain else
+                                                              [read, start_script, read])
+    assert choose.call_args_list == [call(first_only=True)] * len(demand_calls)
+    assert len({item.args[0][0] for item in demand_calls}) == 1
+    assert len({item.kwargs["env"]["AI_COMMERCE_TASK_ARGUMENTS"] for item in demand_calls}) == 1
+    diagnostic = ("PROJECT_DEMAND_NATIVE START UNKNOWN_EFFECT\n"
+                  f"PROJECT_ACTIVATION SETUP_START {r._LAUNCH_UNKNOWN}\n") if uncertain else ""
+    assert capsys.readouterr().err == diagnostic
     target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
     shell = acq._demand_powershell(f.owner, target, candidates)
     _, arguments = acq._clean_demand_action(shell, acq._clean_launcher(f.owner, target, candidates))
@@ -10083,6 +10130,9 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
      "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("ABSENT", False, "PROJECT_DEMAND_TASK_CONFLICT", None, "PROJECT_DEMAND_TASK_CONFLICT"),
     ("ABSENT", False, "PROJECT_DEMAND_CLAIM_UNRESOLVED", None, "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("ABSENT", False, "AUTOSTART_RUNTIME_UNAVAILABLE", None, "AUTOSTART_RUNTIME_UNAVAILABLE"),
+    ("ABSENT", False, "CHROME_DEMAND_TASK_BUSY", None, "CHROME_DEMAND_TASK_BUSY"),
+    ("ABSENT", False, "AUTOSTART_NOT_ENROLLED", None, "AUTOSTART_NOT_ENROLLED"),
     ("ABSENT", False, ("PROJECT_DEMAND_ACTION_UNPROVEN", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
      r._PROJECT_DEMAND_ALREADY_READY, "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
     ("ABSENT", False, ("PROJECT_DEMAND_ACTION_UNPROVEN", "ALREADY_ENROLLED"),
@@ -10128,16 +10178,16 @@ def test_project_demand_pins_active_config_and_fences_old_task(
 
     monkeypatch.setattr(acq, "_clean_project_rebind", rebind)
     if code is None:
-        r._project_demand_preflight(f.owner, env, f.root)
+        shell = acq._demand_powershell(f.owner, selected, candidates)
+        gui, arguments = acq._clean_demand_action(shell, launcher)
+        assert r._project_demand_preflight(f.owner, selected, candidates) == acq._clean_demand_action_pin(gui, arguments)
         raw = json.loads(f.chrome.read_bytes())
         f.supervisor.i["save"](f.chrome, dict(raw, allow_launch=True))
         with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
             r._demand_target(f.owner, env, project_root=f.root)
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
-            r._project_demand_preflight(f.owner, env, f.root)
     else:
         with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
-            r._project_demand_preflight(f.owner, env, f.root)
+            r._project_demand_preflight(f.owner, selected, candidates)
     assert f.supervisor.requests == [] and f.deployment == {}
 
 
@@ -10574,7 +10624,8 @@ def test_project_wake_resumes_same_pre_send_reservation_after_hold_or_restart(pr
     assert len(f.opened) == len(f.sent) == 1
 
 
-@pytest.mark.parametrize("interruption", ["opening", "before-binding", "before-staging", "draft", "after-send"])
+@pytest.mark.parametrize("interruption", ["opening", "before-binding", "before-staging", "draft", "after-send",
+                                         "owner-draft"])
 def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
         project_wake, monkeypatch, interruption):
     f = project_wake
@@ -10588,7 +10639,7 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
             self.url = "about:blank"
             self.clock = 120 + number
             self.target_id = f"{number:032x}"
-            self.draft = None
+            self.draft = "owner draft" if pending == "owner-draft" else None
             self.turn = None
 
         def goto(self, url, **_):
@@ -10661,6 +10712,13 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_ui)
     monkeypatch.setattr(d, "_is_windows", lambda: True)
     monkeypatch.setattr(d, "time", SimpleNamespace(monotonic=monotonic, sleep=lambda _: None))
+    if interruption == "owner-draft":
+        hold = f.run()
+        assert (hold.status, hold.code) == ("HOLD", "DRAFT_PRESENT")
+        saved = f.rows()[f.demand.decision_id]
+        assert saved["phase"] == "PRE_SEND" and not saved["native_staging"]
+        assert len(opened) == 1 and opened[0].draft == "owner draft" and not sent
+        return
     with pytest.raises(SimulatedWakeHubCrash):
         f.run()
     original = f.rows()[f.demand.decision_id]

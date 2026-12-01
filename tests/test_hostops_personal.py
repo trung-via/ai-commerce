@@ -198,8 +198,9 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 public = internal if internal in {"PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED"} else (
                     "PROJECT_DEMAND_TASK_UNPROVEN"
                 )
-                self.check_verified_dispatch(allow_start=False, allow_rebind=True,
-                                             preflight_hold=(internal, public))
+                for allow_rebind in (False, True):
+                    self.check_verified_dispatch(allow_start=False, allow_rebind=allow_rebind,
+                                                 preflight_hold=(internal, public))
 
     def test_verified_synthetic_dispatch_keeps_rebind_unknown(self):
         self.check_verified_dispatch(allow_start=False, allow_rebind=True,
@@ -395,8 +396,11 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                                  0 if status == "OBSERVED" else 2)
                 raw = output.read_bytes()
                 self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
-            expected_diagnostic = (f"PROJECT_REBIND PUBLIC_HOLD {preflight_hold[0]}\n"
-                                   if preflight_hold and preflight_hold[0] != preflight_hold[1] else "")
+            expected_diagnostic = ""
+            if preflight_hold and preflight_hold[0] != preflight_hold[1]:
+                if allow_rebind:
+                    expected_diagnostic += f"PROJECT_REBIND PUBLIC_HOLD {preflight_hold[0]}\n"
+                expected_diagnostic += f"PROJECT_ACTIVATION PUBLIC_HOLD {preflight_hold[0]}\n"
             self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", expected_diagnostic))
             public_code = preflight_hold[1] if preflight_hold else hold or effect_code
             self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": public_code,

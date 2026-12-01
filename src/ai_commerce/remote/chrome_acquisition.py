@@ -5979,9 +5979,9 @@ function Get-ProjectDemandIsolationFailure([bool]$rebind = $false) {
             } catch {
                 if ($_.Exception.Message -ceq 'PROJECT_DEMAND_TASK_CONFLICT') { return $_.Exception.Message }
             }
-            # Rebind only edits the owned registration. An enabled task can
-            # still fire after an idle read, so launch requires isolation proof.
-            if (!$rebind -or !(Test-ResetIdle $candidate) -or
+            # An opaque route alone is inconclusive. Require proven idle state;
+            # the launcher still checks live port and profile ownership.
+            if (!(Test-ResetIdle $candidate) -or
                 ($candidate.Name -ieq 'AI-Commerce-WakeHub-Supervisor' -or $supervisorAction)) {
                 return 'PROJECT_DEMAND_CLAIM_UNRESOLVED'
             }
@@ -6434,7 +6434,7 @@ def _clean_task_powershell(bootstrap: Path) -> Path:
 def _demand_powershell(owner: tuple[Path, int, str], target: _ChromeTarget, candidates: tuple[Path, ...], *,
                        rebind: bool = False) -> Path:
     if isinstance(target, _ConfiguredDemandTarget):
-        return (_trusted_powershells(first_only=True) if rebind else _trusted_powershells())[0]
+        return _trusted_powershells(first_only=True)[0]
     return _powershell()
 
 
@@ -6561,15 +6561,21 @@ def _clean_reconcile_read(owner: tuple[Path, int, str], target: _ChromeTarget,
 
 def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
                 candidates: tuple[Path, ...], *, install: bool, start: bool = False,
-                migrate: bool = False, reset: bool = False, action_pin: str | None = None) -> str:
-    """Operate on the fixed owner task using an exact native definition."""
+                migrate: bool = False, reset: bool = False, action_pin: str | None = None,
+                selected_shell: Path | None = None) -> str:
+    """Operate on the fixed task. A pinned Project read can reuse its caller's verified shell."""
+    project = isinstance(target, _ConfiguredDemandTarget)
+    if selected_shell is not None and (not project or install or start or migrate or reset
+                                       or action_pin is None or not isinstance(selected_shell, Path)
+                                       or not selected_shell.is_absolute()):
+        raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if sum((install, start, migrate, reset)) > 1:
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if start and action_pin is None:
         return "START_NOT_ATTEMPTED"
     if action_pin is not None and (install or migrate or reset):
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
-    if isinstance(target, _ConfiguredDemandTarget) and (install or migrate or reset):
+    if project and (install or migrate or reset):
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if reset:
         trusted = _trusted_powershells()
@@ -6586,13 +6592,14 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
         if powershell not in trusted:
             raise AcquisitionBlocked("POWERSHELL_UNAVAILABLE")
     else:
-        powershell = _demand_powershell(owner, target, candidates)
+        powershell = selected_shell if selected_shell is not None else _demand_powershell(owner, target, candidates)
         trusted = None
-    project = isinstance(target, _ConfiguredDemandTarget)
     child_env = _clean_task_environment(owner, target, candidates, powershell,
                                         trusted=(powershell,) if project else trusted, include_legacy=migrate)
     if action_pin is not None and action_pin != _clean_demand_action_pin(
             Path(child_env["AI_COMMERCE_TASK_GUI"]), child_env["AI_COMMERCE_TASK_ARGUMENTS"]):
+        if project and start:
+            print("PROJECT_DEMAND_TRANSPORT START ACTION_PIN_MISMATCH", file=sys.stderr)
         return "AUTOSTART_CONFLICT"
     if reset or project:
         child_env.update(_clean_supervisor_task_pins())
@@ -6623,7 +6630,8 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
                                      script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     timeout=15, check=False, env=child_env,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        code = result.stdout.strip().decode("ascii")
+        transport_failure = "EXIT_NONZERO" if result.returncode else "RESULT_INVALID"
+        code = "" if project and result.returncode else result.stdout.strip().decode("ascii")
         expected = {"AUTOSTART_CONFLICT", "UNKNOWN_EFFECT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
                     "AUTOSTART_RUNTIME_UNAVAILABLE"}
         if project:
@@ -6642,9 +6650,17 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
             if install:
                 expected.add("ENROLLED")
         if not result.returncode and code in expected:
+            if project and start and code != "START_REQUESTED":
+                print(f"PROJECT_DEMAND_NATIVE START {code}", file=sys.stderr)
             return code
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        pass
+    except OSError:
+        transport_failure = "PROCESS_UNAVAILABLE"
+    except subprocess.TimeoutExpired:
+        transport_failure = "TIMEOUT"
+    except UnicodeError:
+        transport_failure = "DECODE_INVALID"
+    if project:
+        print(f"PROJECT_DEMAND_TRANSPORT {'START' if start else 'READ'} {transport_failure}", file=sys.stderr)
     return "UNKNOWN_EFFECT" if install or start or migrate or reset else "AUTOSTART_RUNTIME_UNAVAILABLE"
 
 

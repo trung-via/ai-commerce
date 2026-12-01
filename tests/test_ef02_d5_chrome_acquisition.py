@@ -3434,6 +3434,42 @@ def test_clean_9444_runex_rejects_a_pin_for_a_different_runtime(clean_9444, monk
     assert calls == [ca._CLEAN_9444_TASK_READ_SCRIPT, ca._CLEAN_9444_TASK_SCRIPT]
 
 
+@pytest.mark.parametrize(("failure", "diagnostic"), [
+    (SimpleNamespace(returncode=1, stdout=b"private output"), "EXIT_NONZERO"),
+    (SimpleNamespace(returncode=0, stdout=b"\xffprivate output"), "DECODE_INVALID"),
+    (SimpleNamespace(returncode=0, stdout=b"private output"), "RESULT_INVALID"),
+    (subprocess.TimeoutExpired("private command", 25), "TIMEOUT"),
+])
+@pytest.mark.parametrize("start", [False, True])
+def test_project_demand_transport_reports_only_fixed_codes(clean_9444, monkeypatch, capsys,
+                                                           start, failure, diagnostic):
+    owner = clean_9444
+    clean, candidates = ca._clean_target(owner)
+    target = ca._ConfiguredDemandTarget(clean.executable, clean.user_data_dir, clean.profile_directory,
+                                        clean.endpoint, clean.port, owner[0] / "config.json", "a" * 64)
+    shell = owner[0] / "PowerShell" / "7" / "pwsh.exe"
+    gui, arguments = ca._clean_demand_action(shell, ca._clean_launcher(owner, target, candidates))
+    pin = ca._clean_demand_action_pin(gui, arguments)
+    choose = Mock(return_value=(shell,))
+    monkeypatch.setattr(ca, "_trusted_powershells", choose)
+    monkeypatch.setattr(ca, "_clean_supervisor_task_pins", dict)
+    transport = Mock(side_effect=failure) if isinstance(failure, Exception) else Mock(return_value=failure)
+    monkeypatch.setattr(subprocess, "run", transport)
+    with pytest.raises(ca._Clean9444Hold, match="^AUTOSTART_RUNTIME_UNAVAILABLE$"):
+        ca._clean_task(owner, target, candidates, install=False, start=start, selected_shell=shell)
+    assert ca._clean_task(owner, target, candidates, install=False, action_pin="f" * 64,
+                          selected_shell=shell) == "AUTOSTART_CONFLICT"
+    transport.assert_not_called()
+
+    options = {} if start else {"selected_shell": shell}
+    assert ca._clean_task(owner, target, candidates, install=False, start=start, action_pin=pin, **options) == (
+        "UNKNOWN_EFFECT" if start else "AUTOSTART_RUNTIME_UNAVAILABLE")
+    assert choose.call_args_list == ([call(first_only=True)] if start else [])
+    assert transport.call_args.args[0][0] == str(shell)
+    assert transport.call_args.kwargs["env"]["AI_COMMERCE_TASK_ARGUMENTS"] == arguments
+    assert capsys.readouterr().err == f"PROJECT_DEMAND_TRANSPORT {'START' if start else 'READ'} {diagnostic}\n"
+
+
 @pytest.mark.parametrize("action", ["versioned-legacy", "versioned-demand", "unverified", "session-mismatch"])
 def test_clean_9444_mixed_install_uses_attested_action(clean_9444, monkeypatch, action):
     owner = clean_9444
@@ -4312,6 +4348,8 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(fault, stage, expec
     ("opaque-legacy-idle", "READY"), ("opaque-legacy-disabled", "READY"),
     ("opaque-chrome-route", "REBIND"),
     ("opaque-chrome-route-active", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("opaque-chrome-route-queued", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
+    ("opaque-chrome-route-unverifiable", "PROJECT_DEMAND_CLAIM_UNRESOLVED"),
     ("selected-profile", "PROJECT_DEMAND_TASK_CONFLICT"),
     ("independent-running", "READY"), ("independent-chrome", "READY"),
     ("legacy-absent", "READY"), ("disabled-claim", "READY"),
@@ -4487,10 +4525,13 @@ switch ($case) {
         if ($_ -ceq 'opaque-legacy-disabled') { $legacy.State = 1; $legacy.Enabled = $false }
         $entry.Arguments = $action.Arguments
     }
-    { $_ -cin @('opaque-chrome-route', 'opaque-chrome-route-active') } {
+    { $_ -cin @('opaque-chrome-route', 'opaque-chrome-route-active', 'opaque-chrome-route-queued',
+        'opaque-chrome-route-unverifiable') } {
         $legacy.Name = 'Other-Task'
         $legacyEntry.Arguments = '-NoProfile -Command "& ''C:\Missing\Google\Chrome\Application\chrome.exe'' $env:D5_CDP_SWITCH"'
         if ($_ -ceq 'opaque-chrome-route-active') { $legacy.State = 4; $legacy.Instances = 1 }
+        if ($_ -ceq 'opaque-chrome-route-queued') { $legacy.State = 2 }
+        if ($_ -ceq 'opaque-chrome-route-unverifiable') { $legacy.Instances = 'unverified' }
     }
     'competing-task' {
         $legacy.Name = 'Other-Task'; $legacyEntry.Path = 'C:\Missing\chrome.exe'
@@ -4566,18 +4607,23 @@ switch ($case) {
 $registered = if ($case -cne 'missing') { $task }
 """
     isolation_cases = {
-        "opaque-legacy-idle": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+        "opaque-legacy-idle": None,
         "opaque-legacy": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
-        "opaque-chrome-route": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+        "opaque-chrome-route": None,
         "opaque-chrome-route-active": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+        "opaque-chrome-route-queued": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
+        "opaque-chrome-route-unverifiable": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
         "competing-task": "PROJECT_DEMAND_TASK_CONFLICT",
         "selected-profile": "PROJECT_DEMAND_TASK_CONFLICT",
         "file-conflict": "PROJECT_DEMAND_TASK_CONFLICT",
+        "disabled-running-claim": "PROJECT_DEMAND_TASK_CONFLICT",
+        "supervisor-drift": "PROJECT_DEMAND_CLAIM_UNRESOLVED",
         "file-independent": None,
         "independent-running": None,
         "independent-chrome": None,
         "opaque-legacy-disabled": None,
         "runtime-unavailable": "AUTOSTART_RUNTIME_UNAVAILABLE",
+        "migration-incomplete": "UNKNOWN_EFFECT",
     }
     if change in ("repeat-upgrades", "deployed-upgrades"):
         probe = r"""
