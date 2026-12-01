@@ -9691,13 +9691,15 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synt
 @pytest.mark.parametrize(("fault", "code"), [
     ("login", "PROJECT_SELECTION_UNPROVEN"),
     ("ambiguous-pages", "PROJECT_SELECTION_UNPROVEN"), ("wrong-project", "PROJECT_SELECTION_UNPROVEN"),
-    ("invalid-alias", "PROJECT_ALIAS_UNPROVEN"), ("missing-owner-agy", "PROJECT_AGY_OWNER_SELECTION_REQUIRED"),
+    ("invalid-alias", "PROJECT_ALIAS_UNPROVEN"),
+    ("missing-agy-executable", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
     ("different-agy-bytes", "PROJECT_AGY_SKILL_SETUP_REQUIRED"),
     ("ambiguous-canonical", "PROJECT_ALIAS_UNPROVEN"), ("near-project", "PROJECT_ALIAS_UNPROVEN"),
     ("journal", "PROJECT_JOURNAL_CONFLICT"), ("legacy-config", "PROJECT_CONFIG_CONFLICT"),
     ("selection-drift", "PROJECT_SELECTION_UNPROVEN"),
 ])
-def test_synthetic_activation_holds_and_preserves_existing_state(synthetic_project_activation, fault, code):
+def test_synthetic_activation_holds_and_preserves_existing_state(
+        synthetic_project_activation, monkeypatch, capsys, fault, code):
     fixture = synthetic_project_activation
     authorize = lambda: None
     if fault == "login":
@@ -9714,11 +9716,12 @@ def test_synthetic_activation_holds_and_preserves_existing_state(synthetic_proje
         url = fixture.expected.project_url.replace("/project", "1-ai-commerce/project")
         fixture.context.pages[0].url = url
         fixture.row.update(url=url, project=url, canonical=fixture.expected.project_url)
-    elif fault == "missing-owner-agy":
+    elif fault == "missing-agy-executable":
         setup = json.loads(fixture.enrollment.read_text(encoding="utf-8"))
         del setup["ui_delivery"]
         setup["marker"] = fixture.registration.marker
         fixture.supervisor.i["save"](fixture.enrollment, setup)
+        monkeypatch.setenv("PATH", str(fixture.workspace / "missing"))
     elif fault == "different-agy-bytes":
         fixture.skill.write_bytes(fixture.skill.read_bytes() + b"\n")
     elif fault == "journal":
@@ -9761,6 +9764,8 @@ def test_synthetic_activation_holds_and_preserves_existing_state(synthetic_proje
     with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
         fixture.activate(authorize)
     assert snapshot() == before
+    if fault == "missing-agy-executable":
+        assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {code}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("redirect", ["different_conversation", "prefix_collision"])
@@ -9921,8 +9926,10 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     assert len(rebind_writes) == 1 and not f.config.parent.exists() and s.requests == []
     with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
         f.activate()
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
-        f.activate(allow_start=True)
+    with monkeypatch.context() as explicit:
+        explicit.setenv(r._PROJECT_AGY_ENV, '{"workspace":')
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
+            f.activate(allow_start=True)
     assert not f.config.parent.exists() and s.requests == []
 
     selected = dict(f.setup["ui_delivery"]["agy"])
@@ -10104,9 +10111,9 @@ def test_project_agy_user_environment_reads_only_owner_registry(monkeypatch):
     assert r._project_agy_user_env() is None
 
 
-@pytest.mark.parametrize("selection", ["legacy-pins", "process-pins", "user-pins", "user-workspace"])
+@pytest.mark.parametrize("selection", ["legacy-pins", "process-pins", "user-pins", "user-workspace", "default-workspace"])
 def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
-        synthetic_project_activation, monkeypatch, selection):
+        synthetic_project_activation, monkeypatch, capsys, selection):
     f = synthetic_project_activation
     base = f.supervisor.owner()[0] / "AI-Commerce"
     historical = base / "WakeHub-Enrollment-fixture" / "registration.json"
@@ -10145,15 +10152,18 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     history = (historical.read_bytes(), legacy_journal.read_bytes())
     f.skill.unlink()
     f.skill.parent.rmdir()
+    skill = f.skill
 
     def hold(code):
         with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
             f.activate()
-        assert not f.config.exists() and not f.journal.exists() and not f.skill.exists()
+        assert not f.config.exists() and not f.journal.exists() and not skill.exists()
         assert f.supervisor.requests == [] and f.visits == []
 
     owner_selection_required = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
     prerequisite_unverified = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"
+    if selection in ("user-workspace", "default-workspace"):
+        del agy["model"], agy["effort"]
     if selection == "legacy-pins":
         with monkeypatch.context() as explicit:
             explicit.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(agy, model="conflicting-model")))
@@ -10169,14 +10179,12 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         with monkeypatch.context() as explicit:
             explicit.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(agy, executable_sha256="0" * 64)))
             hold(prerequisite_unverified)
-    else:
-        hold(owner_selection_required)
-        for key in ("model", "effort"):
-            del agy[key]
+    elif selection == "user-workspace":
         monkeypatch.setattr(r, "_project_agy_user_env", lambda: json.dumps({"workspace": agy["workspace"]}))
         with monkeypatch.context() as missing:
             missing.setenv(r._PROJECT_AGY_ENV, json.dumps({"workspace": str(f.workspace / "missing")}))
             hold(prerequisite_unverified)
+            assert f"PROJECT_ACTIVATION AGY_WORKSPACE {prerequisite_unverified}" in capsys.readouterr().err
             missing.delenv(r._PROJECT_AGY_ENV)
             missing.setenv("PATH", str(f.workspace / "missing"))
             hold(prerequisite_unverified)
@@ -10191,7 +10199,14 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
             foreign.setattr(r, "_private_identity", lambda path: (
                 "foreign-owner" if path == Path(agy["executable"]) else private_identity(path)))
             hold(prerequisite_unverified)
+    else:
+        agy["workspace"] = str(base)
+        skill = base / ".agents/skills/wakehub-project-executor/SKILL.md"
+        assert base.is_dir() and not skill.parent.exists()
+        if os.name == "nt":
+            _set_windows_fixture_custody(base, f.owner[2])
 
+    if selection in ("user-workspace", "default-workspace"):
         global_mcp = f.owner[0] / ".gemini/config/mcp_config.json"
         global_mcp.parent.mkdir(mode=0o700, parents=True)
         mcp_bytes = mcp.read_bytes()
@@ -10199,10 +10214,12 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         if os.name == "nt":
             for path in (global_mcp.parent, global_mcp):
                 _set_windows_fixture_custody(path, f.owner[2])
-        hold(prerequisite_unverified)
+        if selection == "user-workspace":
+            hold(prerequisite_unverified)
         mcp.unlink()
         global_mcp.unlink()
         hold(prerequisite_unverified)
+        assert f"PROJECT_ACTIVATION AGY_WAKE_BROWSER {prerequisite_unverified}" in capsys.readouterr().err
         wrong_endpoint = dict(selected, args=[str(script), "--browser-url=http://127.0.0.1:9333",
                                               "--no-usage-statistics"])
         global_mcp.write_text(json.dumps({"mcpServers": {"wake-browser": wrong_endpoint}}), encoding="utf-8")
@@ -10211,13 +10228,30 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         mcp = global_mcp
 
     mcp_bytes = mcp.read_bytes()
+    if selection == "default-workspace":
+        chrome_bytes = f.chrome.read_bytes()
+        owner_entries = set(f.owner[0].iterdir())
+        base_entries = set(base.iterdir())
     assert f.activate() == r._PROJECT_ACTIVATED
     runtime = r._read_runtime_config(f.config, f.root)
     assert runtime.targets == [] and runtime.registration.project_only and runtime.project == f.expected
     assert runtime.journal.path == f.journal and not f.journal.exists()
     procedure = r._PROJECT_AGY_PROCEDURE.encode("utf-8")
     assert runtime.raw["ui_delivery"]["agy"] == dict(agy, skill_sha256=r.bytes_digest(procedure))
-    assert f.skill.read_bytes() == procedure
+    assert skill.read_bytes() == procedure
+    if selection == "default-workspace":
+        assert runtime.registration.binding == r.ResolvedBinding(
+            r._PROJECT_ROUTE, 1, f.expected.project_url, "http://127.0.0.1:9444",
+        )
+        assert runtime.raw["chrome_config"] == str(f.chrome)
+        config_bytes = f.config.read_bytes()
+        visits = f.visits[:]
+        assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+        assert f.visits == visits and not f.deployment and not f.journal.exists()
+        assert f.config.read_bytes() == config_bytes and skill.read_bytes() == procedure
+        assert f.chrome.read_bytes() == chrome_bytes
+        assert set(f.owner[0].iterdir()) == owner_entries
+        assert set(base.iterdir()) == base_entries | {base / ".agents"}
     assert mcp.read_bytes() == mcp_bytes and f.supervisor.requests == []
     assert (historical.read_bytes(), legacy_journal.read_bytes()) == history
     assert list(empty_enrollment.iterdir()) == []

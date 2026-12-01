@@ -6743,7 +6743,7 @@ def _project_agy_consent(agy: dict) -> dict:
 
 
 def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _RuntimeConfig | None,
-                         skill_digest: str) -> dict:
+                         skill_digest: str, *, default_workspace: Path) -> dict:
     consent = _project_legacy_setup(enrollment, root, sid, prior.project.account_id if prior else None)
     legacy = (dict(consent["agy"], skill_sha256=skill_digest)
               if consent.get("schema") == _UI_DELIVERY_SCHEMA and consent.get("transport", _AGY) == _AGY else None)
@@ -6760,9 +6760,7 @@ def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _Runtime
         if value is None:
             value = _project_agy_user_env()
         if value is None:
-            # A global MCP entry identifies a server, never the selected workspace.
-            _require(agy is not None, failure)
-            return agy
+            return agy if agy is not None else {"workspace": str(default_workspace), "skill_sha256": skill_digest}
 
         selected = _decode_unique(value)
         _require(type(selected) is dict and "skill_sha256" not in selected, failure)
@@ -7148,7 +7146,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
     with activation_stage("AGY"):
         procedure = _PROJECT_AGY_PROCEDURE.encode("utf-8")
         skill_digest = bytes_digest(procedure)
-        owner_agy = _project_owner_setup(enrollment, root, sid, prior, skill_digest)
+        owner_agy = _project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base)
     agy_stage = "AGY"
     try:
         if "executable" in owner_agy:
@@ -7171,7 +7169,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         authorize()
         _require(resolve() == resolved, "PROJECT_CONFIG_CONFLICT")
         _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
-        _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest) == owner_agy,
+        _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base) == owner_agy,
                  "PROJECT_CONFIG_CONFLICT")
         _require(chrome_acquisition._read_project_9444_config(env.config_path, local, root, sid) == selected,
                  "PROJECT_CHROME_UNVERIFIED")
