@@ -119,6 +119,8 @@ _AGY_UNCERTAIN = frozenset({
     "AGY_TIMEOUT", "AGY_PROCESS_UNPROVEN", "AGY_OUTPUT_LIMIT", "AGY_INTERRUPTED",
 })
 _AGY_TIMEOUT_SECONDS = 180
+_AGY_DEFAULT_OPTIONS = {"model": "gemini-4-hydrogen-low", "effort": "low", "timeout_seconds": _AGY_TIMEOUT_SECONDS}
+_PROJECT_AGY_ENV = "AI_COMMERCE_WAKEHUB_PROJECT_AGY"
 _AGY_OUTPUT_LIMIT = 64 * 1024
 _CHROME_READY = {"CHROME_OWNED", "CHROME_OWNED_LAUNCH_UNRESOLVED"}
 # These returns from the fixed task script precede RunEx.
@@ -5055,6 +5057,19 @@ def _direct_chat_url(target: object) -> str:
     return url
 
 
+def _agy_absolute_path(value: object) -> bool:
+    return (type(value) is str and 0 < len(value) <= 1024 and "\x00" not in value
+            and Path(value).is_absolute())
+
+
+def _agy_options_valid(agy: dict) -> bool:
+    options = _AGY_DEFAULT_OPTIONS | agy
+    return (type(options["model"]) is str
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", options["model"]) is not None
+            and options["effort"] in ("low", "medium", "high")
+            and type(options["timeout_seconds"]) is int and 10 <= options["timeout_seconds"] <= 600)
+
+
 def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> None:
     """Validate private owner opt-in and exact event scopes, independently of source JSON."""
     common = {"schema", "grants"}
@@ -5091,20 +5106,14 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
         required = {
             "executable", "executable_sha256", "workspace", "skill_sha256",
         }
-        optional = {"model", "effort", "timeout_seconds"}
+        optional = set(_AGY_DEFAULT_OPTIONS)
         if project_only:
             optional.add("local_mcp")
         _require(type(agy) is dict and required <= agy.keys() <= required | optional
             and all(_chrome_digest(agy[key]) for key in ("executable_sha256", "skill_sha256"))
-            and all(type(agy[key]) is str and 0 < len(agy[key]) <= 1024 and "\x00" not in agy[key]
-                    and Path(agy[key]).is_absolute() for key in ("executable", "workspace"))
+            and all(_agy_absolute_path(agy[key]) for key in ("executable", "workspace"))
             and Path(agy["executable"]).name.casefold() == "agy.exe"
-            and type(agy.get("model", "gemini-4-hydrogen-low")) is str
-            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}",
-                             agy.get("model", "gemini-4-hydrogen-low")) is not None
-            and agy.get("effort", "low") in ("low", "medium", "high")
-            and type(agy.get("timeout_seconds", _AGY_TIMEOUT_SECONDS)) is int
-            and 10 <= agy.get("timeout_seconds", _AGY_TIMEOUT_SECONDS) <= 600, "LOCAL_UI_DELIVERY_CONFIG_INVALID")
+            and _agy_options_valid(agy), "LOCAL_UI_DELIVERY_CONFIG_INVALID")
         if "local_mcp" in agy:
             pins = agy["local_mcp"]
             _require(type(pins) is dict and pins.keys() == {"node", "node_sha256", "script", "script_sha256"}
@@ -5333,10 +5342,51 @@ def _agy_skill_candidates(workspace: Path, home: Path, *, project: bool) -> tupl
             home / ".gemini/skills" / skill)
 
 
-def _agy_verify_local_mcp(config: dict, server: dict, workspace: Path, root: Path, principal: str) -> None:
+def _agy_file_digest(path: Path, root: Path, principal: str, *, executable: bool = False) -> str:
     failure = "AGY_LOCAL_AUTHORITY_UNPROVEN"
-    pins = config["local_mcp"]
-    node, script = Path(pins["node"]), Path(pins["script"])
+    with _private_access(path, root) as (owner, files):
+        _require(owner == principal, failure)
+        try:
+            fd = files.open(path.name, os.O_RDONLY)
+        except FileNotFoundError:
+            if executable:
+                raise _AgyExecutableMissing from None
+            raise
+        with os.fdopen(fd, "rb") as stream:
+            _require((executable or path.resolve(strict=True) == path)
+                     and 0 < os.fstat(stream.fileno()).st_size <= 512 * 1024**2, failure)
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _agy_unique_path_executable(name: str) -> Path:
+    # Use only explicit absolute directories in the owner process's PATH.
+    # Never use the working directory, shell wrappers or an engineering workspace.
+    candidates = set()
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        path = Path(directory) / name
+        if path.is_absolute():
+            try:
+                path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            candidates.add(path)
+    _require(len(candidates) == 1, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    return next(iter(candidates))
+
+
+def _agy_verify_local_mcp(config: dict, server: dict, workspace: Path, root: Path, principal: str, *,
+                          derive: bool = False) -> dict:
+    failure = "AGY_LOCAL_AUTHORITY_UNPROVEN"
+    if derive:
+        command, args = server["command"], server["args"]
+        _require(args and _agy_absolute_path(args[0]) and Path(args[0]).name.casefold() == "chrome-devtools-mcp.js"
+                 and (command == "node" or _agy_absolute_path(command) and Path(command).name.casefold() == "node.exe"),
+                 failure)
+        node = _agy_unique_path_executable("node.exe") if command == "node" else Path(command)
+        script = Path(args[0])
+    else:
+        pins = config["local_mcp"]
+        node, script = Path(pins["node"]), Path(pins["script"])
     _require(server["command"] in ("node", str(node)) and server["args"] == [
         str(script), "--browser-url=http://127.0.0.1:9444", "--no-usage-statistics",
     ], failure)
@@ -5353,18 +5403,20 @@ def _agy_verify_local_mcp(config: dict, server: dict, workspace: Path, root: Pat
                 _require(candidate == node or not os.path.lexists(candidate), failure)
         resolved = shutil.which("node.exe", path=env["PATH"])
         _require(resolved is not None and Path(resolved) == node, failure)
-    for path, key in ((node, "node_sha256"), (script, "script_sha256")):
-        with _private_access(path, root) as (owner, files):
-            _require(owner == principal and path.resolve(strict=True) == path, failure)
-            with os.fdopen(files.open(path.name, os.O_RDONLY), "rb") as stream:
-                _require(0 < os.fstat(stream.fileno()).st_size <= 512 * 1024**2
-                         and hashlib.file_digest(stream, "sha256").hexdigest() == pins[key], failure)
+    verified = {"node": str(node), "node_sha256": _agy_file_digest(node, root, principal),
+                "script": str(script), "script_sha256": _agy_file_digest(script, root, principal)}
+    _require(derive or all(verified[key] == pins[key] for key in ("node_sha256", "script_sha256")), failure)
+    return verified
 
 
-def _agy_installation(config: dict, *, root: Path, principal: str) -> tuple[Path, Path]:
+def _agy_workspace(config: dict, root: Path, principal: str) -> Path:
     workspace = Path(config["workspace"])
     _private_path(workspace / "AGENTS.md", root)
     _require(_private_identity(workspace) == principal, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    return workspace
+
+
+def _agy_wake_browser(workspace: Path, root: Path, principal: str) -> dict:
     home = Path(os.environ.get("USERPROFILE", ""))
     _require(home.is_absolute(), "AGY_LOCAL_AUTHORITY_UNPROVEN")
     servers = []
@@ -5377,11 +5429,17 @@ def _agy_installation(config: dict, *, root: Path, principal: str) -> tuple[Path
                 servers.append(enrolled["wake-browser"])
     _require(len(servers) == 1, "AGY_LOCAL_AUTHORITY_UNPROVEN")
     server = servers[0]
-    args = server.get("args") if type(server) is dict else None
+    _require(type(server) is dict and server.keys() == {"command", "args"} and type(server["args"]) is list,
+             "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    return server
+
+
+def _agy_installation(config: dict, *, root: Path, principal: str) -> tuple[Path, Path]:
+    workspace = _agy_workspace(config, root, principal)
+    server = _agy_wake_browser(workspace, root, principal)
+    args = server["args"]
     # Permit the enrolled package's ordinary invocation and its offline form.
     endpoint_args = (["--browserUrl", "http://127.0.0.1:9444"], ["--browserUrl=http://127.0.0.1:9444"])
-    _require(type(server) is dict and server.keys() == {"command", "args"} and type(args) is list,
-             "AGY_LOCAL_AUTHORITY_UNPROVEN")
     if "local_mcp" in config:
         _agy_verify_local_mcp(config, server, workspace, root, principal)
     else:
@@ -5394,16 +5452,8 @@ def _agy_installation(config: dict, *, root: Path, principal: str) -> tuple[Path
                  "AGY_LOCAL_AUTHORITY_UNPROVEN")
 
     executable = _config_path(config["executable"], root)
-    with _private_access(executable, root) as (owner, files):
-        _require(owner == principal, "AGY_LOCAL_AUTHORITY_UNPROVEN")
-        try:
-            fd = files.open(executable.name, os.O_RDONLY)
-        except FileNotFoundError:
-            raise _AgyExecutableMissing from None
-        with os.fdopen(fd, "rb") as stream:
-            _require(0 < os.fstat(stream.fileno()).st_size <= 512 * 1024**2, "AGY_LOCAL_AUTHORITY_UNPROVEN")
-            _require(hashlib.file_digest(stream, "sha256").hexdigest() == config["executable_sha256"],
-                     "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    _require(_agy_file_digest(executable, root, principal, executable=True) == config["executable_sha256"],
+             "AGY_LOCAL_AUTHORITY_UNPROVEN")
     return executable, workspace
 
 
@@ -6668,27 +6718,68 @@ def _project_legacy_setup(enrollment: Path, root: Path, sid: str, account: str |
         raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
 
 
+def _project_agy_user_env() -> str | None:
+    if os.name != "nt":
+        return None
+    import winreg
+
+    failure = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", access=winreg.KEY_QUERY_VALUE) as key:
+            value, kind = winreg.QueryValueEx(key, _PROJECT_AGY_ENV)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RuntimeHold(failure) from None
+    _require(type(value) is str and (kind == winreg.REG_SZ or kind == winreg.REG_EXPAND_SZ and "%" not in value),
+             failure)
+    return value
+
+
+def _project_agy_consent(agy: dict) -> dict:
+    consent = {"schema": _UI_DELIVERY_SCHEMA, "transport": _AGY, "agy": agy}
+    _validate_ui_delivery(consent, project_only=True)
+    return consent
+
+
 def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _RuntimeConfig | None,
                          skill_digest: str) -> dict:
     consent = _project_legacy_setup(enrollment, root, sid, prior.project.account_id if prior else None)
-    agy = None
+    legacy = (dict(consent["agy"], skill_sha256=skill_digest)
+              if consent.get("schema") == _UI_DELIVERY_SCHEMA and consent.get("transport", _AGY) == _AGY else None)
+    agy = legacy
     if prior is not None:
         agy = prior.raw["ui_delivery"]["agy"]
         _require(agy["skill_sha256"] == skill_digest, "PROJECT_AGY_SKILL_SETUP_REQUIRED")
-    elif consent.get("schema") == _UI_DELIVERY_SCHEMA and consent.get("transport", _AGY) == _AGY:
-        agy = dict(consent["agy"], skill_sha256=skill_digest)
+    failure = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
     try:
+        if agy is not None:
+            _project_agy_consent(agy)
+            _require(legacy is None or (_AGY_DEFAULT_OPTIONS | agy) == (_AGY_DEFAULT_OPTIONS | legacy), failure)
+        value = os.environ.get(_PROJECT_AGY_ENV)
+        if value is None:
+            value = _project_agy_user_env()
+        if value is None:
+            # A global MCP entry identifies a server, never the selected workspace.
+            _require(agy is not None, failure)
+            return agy
+
+        selected = _decode_unique(value)
+        _require(type(selected) is dict and "skill_sha256" not in selected, failure)
+        workspace_only = selected.keys() <= {"workspace", *_AGY_DEFAULT_OPTIONS}
+        selected = dict(selected, skill_sha256=skill_digest)
+        if workspace_only:
+            _require(_agy_absolute_path(selected.get("workspace")) and _agy_options_valid(selected), failure)
+        else:
+            _project_agy_consent(selected)
         if agy is None:
-            # A one-time owner selection is needed only when no existing setup pins are available.
-            selected = _decode_unique(os.environ.get("AI_COMMERCE_WAKEHUB_PROJECT_AGY", ""))
-            _require(type(selected) is dict and "skill_sha256" not in selected,
-                     "PROJECT_AGY_OWNER_SELECTION_REQUIRED")
-            agy = dict(selected, skill_sha256=skill_digest)
-        consent = {"schema": _UI_DELIVERY_SCHEMA, "transport": _AGY, "agy": agy}
-        _validate_ui_delivery(consent, project_only=True)
+            return selected
+        pinned = _AGY_DEFAULT_OPTIONS | agy
+        _require(all(pinned.get(key) == selected_value for key, selected_value in selected.items())
+                 and (workspace_only or ("local_mcp" in pinned) == ("local_mcp" in selected)), failure)
+        return agy
     except (BindingError, ValueError, TypeError, RecursionError):
-        raise RuntimeHold("PROJECT_AGY_OWNER_SELECTION_REQUIRED") from None
-    return consent
+        raise RuntimeHold(failure) from None
 
 
 def _selected_project_enrollment(base: Path) -> Path:
@@ -6805,19 +6896,26 @@ def _observe_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop
 
 
 def _reconcile_project_setup_start(chrome: _SupervisorChrome, owner: tuple, desktop: str,
-                                   source_sha: str, authorize: Callable[[], None]) -> None:
-    raw = _supervisor_deployment_value(_PROJECT_SETUP_START)
-    if raw is None:
-        return
+                                   source_sha: str, authorize: Callable[[], None], *,
+                                   setup_start: tuple[str, tuple] | None = None,
+                                   preflight: tuple | None = None) -> None:
+    """Clear a requested setup start only after exact process and task readback."""
     sender = chrome.sender
     env = sender.environment
     try:
-        target, candidates = _demand_target(owner, env, project_root=sender.repository_root)
+        raw = _supervisor_deployment_value(_PROJECT_SETUP_START)
+        if setup_start is None and raw is None:
+            return
+        _require(setup_start is None or raw == setup_start[0], _LAUNCH_UNKNOWN)
         with chrome_acquisition._clean_supervisor_slot():
-            task = _ready_demand_task(owner, target, candidates, launch_slot_held=True)
+            if preflight is None:
+                target, candidates = _demand_target(owner, env, project_root=sender.repository_root)
+                task = _ready_demand_task(owner, target, candidates, launch_slot_held=True)
+            else:
+                target, candidates, task = preflight
             pin = digest([source_sha, _chrome_scope(owner[0], owner[2], env), desktop, task])
-            observed = _observe_project_setup_start(
-                sender, owner, desktop, pin, task, target, candidates, raw, launch_slot_held=True)
+            observed = (setup_start[1] if setup_start is not None else _observe_project_setup_start(
+                sender, owner, desktop, pin, task, target, candidates, raw, launch_slot_held=True))
             _require(type(observed) is tuple, _LAUNCH_UNKNOWN)
             authorize()
             _require(_observe_project_setup_start(
@@ -6831,22 +6929,27 @@ def _reconcile_project_setup_start(chrome: _SupervisorChrome, owner: tuple, desk
 
 def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: str, source_sha: str,
                               before: tuple, authorize: Callable[[], None], *, opt_in: bool,
-                              preflight: tuple | None) -> tuple | str:
+                              preflight: tuple, pending: str | None) -> tuple[str, tuple] | str:
     """Reserve the first setup start in existing Supervisor custody before any RunEx."""
     acq = chrome_acquisition
     env = sender.environment
-    raw = _supervisor_deployment_value(_PROJECT_SETUP_START) if preflight is not None else None
-    if raw is not None or preflight is None:
-        target, candidates = _demand_target(owner, env, project_root=sender.repository_root)
-        task = _ready_demand_task(owner, target, candidates)
+    try:
         raw = _supervisor_deployment_value(_PROJECT_SETUP_START)
-    else:
-        target, candidates, task = preflight
+    except (OSError, ValueError):
+        return _LAUNCH_UNKNOWN
+    if raw != pending:
+        return _LAUNCH_UNKNOWN
+    target, candidates, task = preflight
     pin = digest([source_sha, _chrome_scope(owner[0], owner[2], env), desktop, task])
+
+    def observe(marker: str) -> tuple[str, tuple] | str:
+        observed = _observe_project_setup_start(sender, owner, desktop, pin, task, target, candidates, marker)
+        return (marker, observed) if isinstance(observed, tuple) else observed
+
     if raw is not None:
-        return _observe_project_setup_start(sender, owner, desktop, pin, task, target, candidates, raw)
+        return observe(raw)
     if before[0] == "OWNED":
-        return before
+        return _LAUNCH_UNKNOWN
     _require(opt_in is True, "PROJECT_SETUP_CHROME_GRANT_REQUIRED")
 
     def check_session() -> None:
@@ -6886,7 +6989,7 @@ def _bootstrap_project_chrome(sender: NativeChrome9444, owner: tuple, desktop: s
         raw = _continuity_json(saved)
         _store_supervisor_deployment_value(_PROJECT_SETUP_START, raw)
         _require(_supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
-        return _observe_project_setup_start(sender, owner, desktop, pin, task, target, candidates, raw)
+        return observe(raw)
     except Exception:
         return _LAUNCH_UNKNOWN
 
@@ -7045,17 +7148,30 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
     with activation_stage("AGY"):
         procedure = _PROJECT_AGY_PROCEDURE.encode("utf-8")
         skill_digest = bytes_digest(procedure)
-        consent = _project_owner_setup(enrollment, root, sid, prior, skill_digest)
-        try:
-            _agy_installation(consent["agy"], root=root, principal=sid)
-        except (OSError, ValueError, HandoffBlocked, PrivateStateError):
-            raise RuntimeHold("PROJECT_AGY_PREREQUISITE_UNVERIFIED") from None
+        owner_agy = _project_owner_setup(enrollment, root, sid, prior, skill_digest)
+    agy_stage = "AGY"
+    try:
+        if "executable" in owner_agy:
+            _agy_installation(owner_agy, root=root, principal=sid)
+            consent = _project_agy_consent(owner_agy)
+        else:
+            agy_stage = "AGY_EXECUTABLE"
+            executable = _agy_unique_path_executable("agy.exe")
+            agy = dict(owner_agy, executable=str(executable), executable_sha256=_agy_file_digest(executable, root, sid))
+            agy_stage = "AGY_WORKSPACE"
+            workspace = _agy_workspace(agy, root, sid)
+            agy_stage = "AGY_WAKE_BROWSER"
+            server = _agy_wake_browser(workspace, root, sid)
+            agy["local_mcp"] = _agy_verify_local_mcp(agy, server, workspace, root, sid, derive=True)
+            consent = _project_agy_consent(agy)
+    except (OSError, ValueError, HandoffBlocked, PrivateStateError):
+        raise RuntimeHold(report(agy_stage, "PROJECT_AGY_PREREQUISITE_UNVERIFIED")) from None
 
     def recheck_authority() -> None:
         authorize()
         _require(resolve() == resolved, "PROJECT_CONFIG_CONFLICT")
         _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
-        _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest) == consent,
+        _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest) == owner_agy,
                  "PROJECT_CONFIG_CONFLICT")
         _require(chrome_acquisition._read_project_9444_config(env.config_path, local, root, sid) == selected,
                  "PROJECT_CHROME_UNVERIFIED")
@@ -7090,19 +7206,28 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
 
     with activation_stage("SETUP_START"):
         journal = prior.journal if prior else None
-        pending_setup = _supervisor_deployment_value(_PROJECT_SETUP_START)
+        setup_start = None
+        try:
+            pending_setup = _supervisor_deployment_value(_PROJECT_SETUP_START)
+        except (OSError, ValueError):
+            return report("SETUP_START", _LAUNCH_UNKNOWN)
         if pending_setup is not None or (prior is None and before[0] == "ABSENT"):
             if pending_setup is None:
                 journal = prepare_parent()
-            observed = _bootstrap_project_chrome(
+            started = _bootstrap_project_chrome(
                 sender, owner, desktop, source_sha, before, recheck_setup, opt_in=allow_setup_chrome_start,
-                preflight=(target, candidates, task) if pending_setup is None else None)
-            if isinstance(observed, str):
-                if observed in _PROJECT_SETUP_UNCERTAIN:
-                    return report("SETUP_START", observed)
-                raise RuntimeHold(observed)
-            before = sender.lifecycle_snapshot(hostops=True)
-            _require(before == observed, "PROJECT_CHROME_UNVERIFIED")
+                preflight=(target, candidates, task), pending=pending_setup)
+            if isinstance(started, str):
+                if started in _PROJECT_SETUP_UNCERTAIN:
+                    return report("SETUP_START", started)
+                raise RuntimeHold(started)
+            try:
+                before = sender.lifecycle_snapshot(hostops=True)
+            except (OSError, ValueError, HandoffBlocked):
+                return report("SETUP_START", _LAUNCH_UNKNOWN)
+            if before != started[1]:
+                return report("SETUP_START", _LAUNCH_UNKNOWN)
+            setup_start = started
         elif before[0] == "ABSENT":
             recheck_authority()
             chrome = _SupervisorChrome(prior, sender, chrome_config, lambda: False, hostops=True)
@@ -7153,9 +7278,16 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         revalidate()
         _verify_project_agy(candidate, consent["agy"])
 
+    if setup_start is not None:
+        with activation_stage("SETUP_START"):
+            chrome = _SupervisorChrome(candidate, sender, chrome_config, lambda: False, hostops=True)
+            _reconcile_project_setup_start(chrome, owner, desktop, source_sha, authorize_config,
+                                           setup_start=setup_start, preflight=(target, candidates, task))
+
     with activation_stage("CONFIG_READBACK"):
         if prior is not None:
-            authorize_config()
+            if setup_start is None:
+                authorize_config()
             return _PROJECT_ALREADY_ACTIVATED
         try:
             payload = (json.dumps(raw, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
