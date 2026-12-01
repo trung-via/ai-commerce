@@ -7373,22 +7373,51 @@ def _retire_absent_project_setup_start(sender: NativeChrome9444, owner: tuple, d
         return acq._clean_task(owner, target, candidates, install=False, action_pin=task,
                                project_setup_after=after)
 
+    stage = None
     try:
         with acq._clean_supervisor_slot():
             check_absence()
             observed = task_history()
-            if not (type(observed) is tuple and observed[0] == "READY"
-                    and observed[2] in closed_outcomes):
+            if type(observed) is not tuple or observed[0] != "READY":
                 return False
+            retirement = observed[2]
+            window = None
+            if retirement not in closed_outcomes:
+                if phase != "REQUESTED" or observed[1] != "HIST_EXIT_0" or retirement not in {"UNKNOWN", "SUCCESS"}:
+                    return False
+                stage = "QUIESCENCE_CLOCK"
+                now = time_ns() // 100 + 116444736000000000
+                _require(after < now < 2**63, _LAUNCH_UNKNOWN)
+                # The native window is inclusive. Require a run strictly after the marker
+                # and use the same upper bound for the final proof.
+                window = (after + 1, now)
+                stage = "QUIESCENCE_READ"
+                _require(_ready_demand_task(owner, target, candidates, launch_slot_held=True,
+                                            project_start_window=window) == task, _LAUNCH_UNKNOWN)
+                retirement = f"QUIESCENT_REQUESTED_HISTORY_{observed[2]}"
+                stage = "QUIESCENCE_AUTHORITY"
             authorize()
             _require(_supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
+            if window is not None:
+                stage = "QUIESCENCE_OBSERVATION"
             _require(task_history() == observed, _LAUNCH_UNKNOWN)
+            if window is not None:
+                stage = "QUIESCENCE_READBACK"
+                _require(_ready_demand_task(owner, target, candidates, launch_slot_held=True,
+                                            project_start_window=window) == task, _LAUNCH_UNKNOWN)
+                stage = "QUIESCENCE_ABSENCE"
             check_absence()
+            if window is not None:
+                stage = "QUIESCENCE_CLOCK"
+                _require(window[1] <= time_ns() // 100 + 116444736000000000 < 2**63, _LAUNCH_UNKNOWN)
+                stage = "QUIESCENCE_MARKER"
             _store_supervisor_deployment_value(_PROJECT_SETUP_START, None)
             _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
-            print(f"PROJECT_SETUP_START RETIRED {observed[2]}", file=sys.stderr)
+            print(f"PROJECT_SETUP_START RETIRED {retirement}", file=sys.stderr)
             return True
     except Exception:
+        if stage is not None:
+            print(f"PROJECT_SETUP_START {stage} UNVERIFIED", file=sys.stderr)
         return False
 
 

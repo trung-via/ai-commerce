@@ -10543,7 +10543,26 @@ def test_project_setup_pending_across_source_change_requires_exact_positive_evid
     ("REQUESTED", "FAILED", False, None),
     ("RESERVED", "UNKNOWN", True, None),
     ("REQUESTED", "AMBIGUOUS", True, None),
+    ("REQUESTED", "UNKNOWN", True, None),
+    ("REQUESTED", "UNKNOWN", False, None),
     ("REQUESTED", "SUCCESS", True, None),
+    ("REQUESTED", "UNKNOWN", True, "stale-time"),
+    ("REQUESTED", "UNKNOWN", True, "marker-time"),
+    ("REQUESTED", "SUCCESS", True, "future-time"),
+    ("REQUESTED", "UNKNOWN", True, "no-history"),
+    ("REQUESTED", "UNKNOWN", True, "nonzero-result"),
+    ("REQUESTED", "UNKNOWN", True, "invalid-readiness"),
+    ("REQUESTED", "UNKNOWN", True, "clock-rollback"),
+    ("REQUESTED", "UNKNOWN", True, "changed-task"),
+    ("REQUESTED", "UNKNOWN", True, "changed-authority"),
+    ("REQUESTED", "UNKNOWN", True, "changed-marker"),
+    ("REQUESTED", "UNKNOWN", True, "unreadable-marker"),
+    ("REQUESTED", "UNKNOWN", True, "changed-history"),
+    ("REQUESTED", "UNKNOWN", True, "active-recheck"),
+    ("REQUESTED", "UNKNOWN", True, "foreign-recheck"),
+    ("REQUESTED", "UNKNOWN", True, "launch-pending-recheck"),
+    ("REQUESTED", "UNKNOWN", True, "autostart-pending-recheck"),
+    ("REQUESTED", "UNKNOWN", True, "launch-mutex"),
     ("REQUESTED", "FAILED", True, "active"),
     ("REQUESTED", "FAILED", True, "foreign"),
     ("RESERVED", "FAILED", True, "launch-pending"),
@@ -10552,30 +10571,55 @@ def test_project_setup_pending_across_source_change_requires_exact_positive_evid
     ("RESERVED", "FAILED", True, "changed-authority"),
 ])
 def test_project_setup_retires_only_exact_closed_absent_attempt(
-        synthetic_project_activation, monkeypatch, phase, proof, grant, fault):
+        synthetic_project_activation, monkeypatch, capsys, phase, proof, grant, fault):
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+    shell = acq._demand_powershell(f.owner, target, candidates)
+    gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(f.owner, target, candidates))
     task = r._ready_demand_task(f.owner, target, candidates)
+    assert task == acq._clean_demand_action_pin(gui, arguments)
     prior_sha = "4" * 40
     after = acq._creation_ticks("2026-11-17T00:00:00Z")
+    now = r.time_ns() // 100 + 116444736000000000
+    last_run = {"stale-time": after - 1, "marker-time": after, "future-time": now + 1}.get(
+        fault, acq._creation_ticks("2026-11-17T00:00:14Z"))
     key = r._PROJECT_SETUP_START
     record = {"pin": digest([prior_sha, r._chrome_scope(f.owner[0], f.owner[2], f.env), f.desktop, task]),
               "phase": phase, "after": after}
     original = f.deployment[key] = r._continuity_json(record)
     f.deployment["UnrelatedEvidence"] = "preserved"
-    writes, history_reads = [], []
-    if fault == "foreign":
+    writes, history_reads, window_reads = [], [], []
+
+    def foreign_listener():
         s.set_owned(True)
         s.i["inventory"]["listeners"][0] = dict(s.i["inventory"]["listeners"][0], LocalAddress="0.0.0.0")
-    else:
-        s.set_owned(False)
+
+    s.set_owned(False)
+    if fault == "foreign":
+        foreign_listener()
     if fault == "active":
         s.slot.read_code = "CHROME_DEMAND_TASK_BUSY"
     if fault == "launch-pending":
         s.slot.pending = True
+    if fault == "launch-mutex":
+        s.slot.launch_busy = True
 
-    clean_task, store = acq._clean_task, r._store_supervisor_deployment_value
+    @contextmanager
+    def open_key(hive, path, *, access):
+        if (hive, path, access) == (2, "Environment", 1):
+            raise FileNotFoundError
+        assert (hive, path, access) == (
+            1, r"SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Microsoft-Windows-TaskScheduler/Operational",
+            257,
+        )
+        yield path
+
+    # Supply the channel configuration timestamp while retaining native result parsing and stamp checks.
+    monkeypatch.setitem(sys.modules, "winreg", SimpleNamespace(
+        OpenKey=open_key, QueryInfoKey=lambda _: (0, 0, after - 1), HKEY_LOCAL_MACHINE=1,
+        HKEY_CURRENT_USER=2, KEY_QUERY_VALUE=1, KEY_WOW64_64KEY=256))
+    native_transport, store = acq.subprocess.run, r._store_supervisor_deployment_value
     native_slot = acq._clean_supervisor_slot
     launch_slot_held = False
 
@@ -10590,35 +10634,87 @@ def test_project_setup_retires_only_exact_closed_absent_attempt(
             finally:
                 launch_slot_held = False
 
-    def probe(actual_owner, actual_target, actual_candidates, **kwargs):
-        if "project_setup_after" not in kwargs:
-            return clean_task(actual_owner, actual_target, actual_candidates, **kwargs)
-        assert (actual_owner, actual_target, actual_candidates) == (f.owner, target, candidates)
-        assert kwargs == {"install": False, "action_pin": task, "project_setup_after": after}
+    def transport(args, *, input=None, env, **kwargs):
+        history_after = env.get("AI_COMMERCE_TASK_PROJECT_SETUP_AFTER")
+        window = env.get("AI_COMMERCE_TASK_PROJECT_START_WINDOW")
+        if history_after is None and window is None:
+            return native_transport(args, input=input, env=env, **kwargs)
+
         assert launch_slot_held and f.deployment[key] == original
-        history_reads.append(after)
-        outcome = "AMBIGUOUS" if fault == "changed-history" and len(history_reads) == 2 else proof
-        return "READY", "HIST_EXIT_1", outcome
+        assert input == acq._CLEAN_9444_PROJECT_TASK_READ.encode("utf-8") and args[0] == str(shell)
+        assert env["AI_COMMERCE_TASK_SESSION"] == str(f.owner[1])
+        assert env["AI_COMMERCE_TASK_ATTEST_READY"] == "1"
+        assert env["AI_COMMERCE_TASK_INSTALL"] == "0" and env["AI_COMMERCE_TASK_START_SESSION"] == ""
+        assert env["AI_COMMERCE_TASK_GUI"] == str(gui) and env["AI_COMMERCE_TASK_ARGUMENTS"] == arguments
+        assert env["AI_COMMERCE_PROJECT_DEMAND_CONFIG"] == str(f.chrome)
+        assert env["AI_COMMERCE_TASK_CONFIGURED_SHA"] == target.config_sha256
+        if history_after is not None:
+            assert history_after == str(after) and window is None
+            history_reads.append(after)
+            outcome = "AMBIGUOUS" if fault == "changed-history" and len(history_reads) == 2 else proof
+            history = "HIST_EXIT_0"
+            if proof == "NO_INVOCATION" or fault == "no-history":
+                history = "HIST_NEVER_RAN"
+            elif proof == "FAILED" or fault == "nonzero-result":
+                history = "HIST_EXIT_1"
+            code = f"READY {history} {outcome}"
+        else:
+            lower, upper = map(int, window.split(":"))
+            assert (lower, upper) == (after + 1, now)
+            window_reads.append((lower, upper))
+            if fault == "invalid-readiness":
+                code = "PROJECT_DEMAND_DEFINITION_UNPROVEN"
+            elif fault == "changed-task" and len(window_reads) == 2:
+                code = "PROJECT_DEMAND_ACTION_UNPROVEN"
+            elif fault == "active-recheck" and len(window_reads) == 2:
+                code = "CHROME_DEMAND_TASK_BUSY"
+            elif not lower <= last_run <= upper:
+                code = "PROJECT_DEMAND_SNAPSHOT_DRIFT"
+            else:
+                code = "ALREADY_ENROLLED"
+            if len(window_reads) == 2:
+                if fault == "foreign-recheck":
+                    foreign_listener()
+                elif fault == "launch-pending-recheck":
+                    s.slot.pending = True
+                elif fault == "autostart-pending-recheck":
+                    s.slot.task_pending = True
+        return SimpleNamespace(returncode=0, stdout=code.encode("ascii"))
+
+    changed = r._continuity_json(dict(record, after=after + 1))
+    unreadable = "PRIVATE unreadable marker"
 
     def authorize():
-        if history_reads and fault == "changed-marker":
-            f.deployment[key] = r._continuity_json(dict(record, after=after + 1))
-        if history_reads and fault == "changed-authority":
+        if not history_reads or f.deployment.get(key) != original:
+            return
+        if fault == "changed-marker":
+            f.deployment[key] = changed
+        if fault == "unreadable-marker":
+            f.deployment[key] = unreadable
+        if fault == "changed-authority":
             raise r.RuntimeHold("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
+        if fault == "clock-rollback":
+            monkeypatch.setattr(r, "time_ns", lambda: (now - 1 - 116444736000000000) * 100)
 
     def save(name, value):
+        if name == key and f.deployment.get(key) == original:
+            assert launch_slot_held and value is None
         writes.append((name, value, f.deployment.get(name)))
         store(name, value)
 
     def start():
-        assert len(s.requests) == 1 and f.deployment[key] != original
+        assert not launch_slot_held and s.requests == [(f.owner, arguments)]
+        fresh = json.loads(f.deployment[key])
+        assert fresh == {"pin": digest([f.registration.source_sha, r._chrome_scope(f.owner[0], f.owner[2], f.env),
+                                       f.desktop, task]), "phase": "RESERVED", "after": now}
         return s.start_owned()
 
     monkeypatch.setattr(acq, "_clean_supervisor_slot", launch_slot)
-    monkeypatch.setattr(acq, "_clean_task", probe)
+    monkeypatch.setattr(acq.subprocess, "run", transport)
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", save)
     s.slot.start = start
-    closed = fault is None and (proof == "FAILED" or (phase == "RESERVED" and proof == "NO_INVOCATION"))
+    quiescent = phase == "REQUESTED" and proof in {"UNKNOWN", "SUCCESS"}
+    closed = fault is None and (quiescent or proof == "FAILED" or (phase == "RESERVED" and proof == "NO_INVOCATION"))
     if closed and not grant:
         with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
             f.activate(authorize, setup_source_history=lambda: (prior_sha,))
@@ -10627,16 +10723,30 @@ def test_project_setup_retires_only_exact_closed_absent_attempt(
             r._PROJECT_ACTIVATED if closed else r._LAUNCH_UNKNOWN)
     assert f.deployment["UnrelatedEvidence"] == "preserved" and not f.journal.exists()
     assert len(s.requests) == int(closed and grant)
+    diagnostic = capsys.readouterr().err
     if closed:
         assert history_reads == [after, after]
+        assert window_reads == ([(after + 1, now)] * 2 if quiescent else [])
         assert writes[0] == (key, None, original) and key not in f.deployment
         assert len(writes) == (4 if grant else 1)
+        outcome = f"QUIESCENT_REQUESTED_HISTORY_{proof}" if quiescent else proof
+        assert diagnostic.count(f"PROJECT_SETUP_START RETIRED {outcome}\n") == 1
     else:
-        assert not writes
-        if fault == "changed-marker" or proof == "NO_INVOCATION":
-            assert history_reads == [after]
-        assert f.deployment[key] == (r._continuity_json(dict(record, after=after + 1))
-                                     if fault == "changed-marker" else original)
+        assert not writes and "PROJECT_SETUP_START RETIRED" not in diagnostic and "PRIVATE" not in diagnostic
+        assert f.deployment[key] == {"changed-marker": changed, "unreadable-marker": unreadable}.get(fault, original)
+        if fault in {"active", "foreign", "launch-pending", "launch-mutex"}:
+            assert not history_reads and not window_reads
+        elif fault in {"changed-task", "active-recheck", "foreign-recheck", "launch-pending-recheck",
+                       "autostart-pending-recheck", "clock-rollback"}:
+            assert history_reads == [after, after] and window_reads == [(after + 1, now)] * 2
+        elif fault == "changed-history":
+            assert history_reads == [after, after] and window_reads == ([(after + 1, now)] if quiescent else [])
+        elif quiescent and fault not in {"no-history", "nonzero-result"}:
+            assert history_reads == [after] and window_reads == [(after + 1, now)]
+        else:
+            assert history_reads == [after] and not window_reads
+        if fault in {"stale-time", "marker-time", "future-time", "invalid-readiness"}:
+            assert "PROJECT_SETUP_START QUIESCENCE_READ UNVERIFIED" in diagnostic
 
 
 @pytest.mark.parametrize("hold", [r.RuntimeHold, r.chrome_acquisition.AcquisitionBlocked])
