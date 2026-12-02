@@ -5692,8 +5692,13 @@ $out | ConvertTo-Json -Compress
     def test_upgrades_one_proven_legacy_instance_after_main_sync(self):
         self.stale_supervisor()
         self.config.write_bytes(b"existing Chrome config")
-        self.values.pop("Health")  # The running task and native process identify the old action.
+        health = self.values.pop("Health")
         self.values["RetiredPending_old"] = "original historical UNKNOWN"
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        self.values["Health"] = health
+        self.stop.reset_mock()
         receipt = self.dispatch()
         self.assertEqual((receipt["status"], receipt["code"], receipt["source_sha"]),
                          ("OBSERVED", "SUPERVISOR_STARTED_HEALTH_OBSERVED", self.sha))
@@ -5715,6 +5720,27 @@ $out | ConvertTo-Json -Compress
         self.launch.assert_called_once()
         self.assertNotIn("install", self.modes)
         self.spawn.assert_not_called()
+
+    def test_observer_replacement_preserves_resolved_old_enrollment_and_holds_unknown(self):
+        from ai_commerce.production_orchestration.contracts import digest
+
+        self.stale_supervisor()
+        runtime = self.runtime
+        intent = {key: self.prior[key] for key in runtime._ENROLLMENT_PINS}
+        intent.update(schema=runtime._ENROLLMENT_SCHEMA, nonce="9" * 32, issue_number=16, comment_id=1000,
+                      selection_id="1" * 64, issued_ms=0, expires_ms=runtime._ENROLLMENT_LEASE_MS)
+        raw = self.values[runtime._ENROLLMENT_INTENT] = json.dumps(intent)
+        receipt = {"intent": digest(intent), "pid": 700, "code": runtime._ENROLLMENT_UNKNOWN}
+        self.values[runtime._ENROLLMENT_RECEIPT] = json.dumps(receipt)
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ENROLLMENT_UNRESOLVED")
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        receipt["code"] = "LOCAL_CHAT_REGISTERED_UI_EVIDENCE"
+        terminal = self.values[runtime._ENROLLMENT_RECEIPT] = json.dumps(receipt)
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        self.assertEqual(self.values[runtime._ENROLLMENT_INTENT], raw)
+        self.assertEqual(self.values[runtime._ENROLLMENT_RECEIPT], terminal)
+        self.stop_effect.assert_called_once()
 
     def mock_owned_legacy_chrome(self, env):
         marker = env.user_data_dir / "lockfile"
@@ -5828,16 +5854,21 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_native_task_process_proof_does_not_require_historical_mode_or_custody(self):
+    def test_native_task_process_proof_requires_correlated_health_mode_for_replacement(self):
         self.stale_supervisor()
-        self.history.return_value = None
-        self.retirement_custody.side_effect = self.runtime.RuntimeHold("SUPERVISOR_RETIREMENT_MODE_UNVERIFIED")
-        self.values.pop("Health")
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        foreign_health = json.loads(self.values["Health"])
+        foreign_health["nonce"] = "f" * 32
+        for health in (None, json.dumps(foreign_health)):
+            with self.subTest(health_present=health is not None):
+                self.values["Health"] = health
+                before = dict(self.values)
+                self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+                self.assertEqual(self.values, before)
         self.history.assert_not_called()
         self.retirement_custody.assert_not_called()
-        self.stop_effect.assert_called_once()
-        self.launch.assert_called_once()
+        self.store.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
 
     def test_retirement_with_lost_reservation_starts_nothing(self):
         self.stale_supervisor()
@@ -7162,15 +7193,24 @@ $results | ConvertTo-Json -Compress -Depth 4
             self.store.assert_not_called()
             self.approval = approval
             self.env["GITHUB_EVENT_NAME"] = "issue_comment"
-            # An old source with a different Windows newline layout can be
-            # replaced from task/process proof without reading its Git history.
             self.values["StartupReceipt"] = json.dumps({**startup, "pid": 999})
-            old_health = json.loads(self.values["Health"])
+            observer_health = self.values["Health"]
+            old_health = json.loads(observer_health)
             old_health.update(mode=self.runtime._OPERATIONAL_TICK_V1, health="CHROME_OBSERVATION_HOLD")
             self.values["Health"] = json.dumps(old_health)
             prior_source = self.mock(hostops, "_verify_prior_supervisor_source",
                                      side_effect=AssertionError("Historical source was consulted by Deploy"))
             holder.reset_mock()
+            before = dict(self.values)
+            receipt = self.dispatch()
+            self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "SUPERVISOR_RETIREMENT_MODE_UNVERIFIED"))
+            self.assertEqual(self.values, before)
+            self.store.assert_not_called()
+            self.stop_effect.assert_not_called()
+            self.launch.assert_not_called()
+
+            # A correlated health-only receiver can be replaced without rehashing its old source.
+            self.values["Health"] = observer_health
             receipt = self.dispatch()
             self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "SUPERVISOR_STARTED_HEALTH_OBSERVED"))
             prior_source.assert_not_called()
