@@ -2515,6 +2515,46 @@ def _read_supervisor_health(runtime, expected, executable, owner, *, require_fre
     return None
 
 
+def _read_project_supervisor_health(runtime, expected, executable, owner, previous):
+    # The observer can publish while HostOps holds both effect slots. Sample
+    # twice and use the latest status if the live process and its pins agree.
+    identity = (*expected, "mode", "pid", "created")
+    for _ in range(2):
+        try:
+            raw = runtime._supervisor_deployment_value("Health")
+            value = _parse_supervisor_health(runtime, raw)
+        except Exception:
+            return None, "HEALTH_UNREADABLE"
+        if raw is None:
+            return None, "HEALTH_ABSENT"
+        if value is None:
+            return None, "HEALTH_MALFORMED"
+        if (any(value[key] != pin for key, pin in expected.items())
+                or (previous is not None and any(value.get(key) != previous.get(key) for key in identity))):
+            return None, "HEALTH_IDENTITY_MISMATCH"
+        if previous is not None:
+            if value["observed_ns"] < previous["observed_ns"]:
+                return None, "HEALTH_TIME_REGRESSED"
+            if value["observed_ns"] == previous["observed_ns"] and value["health"] != previous["health"]:
+                return None, "HEALTH_TIME_INCOHERENT"
+        age = runtime.monotonic_ns() - value["observed_ns"]
+        if age < 0:
+            return None, "HEALTH_TIME_FUTURE"
+        if age > runtime._SUPERVISOR_HEALTH_MAX_AGE_NS:
+            return None, "HEALTH_STALE"
+        try:
+            if runtime._supervisor_process(value["pid"], executable, owner) != value["created"]:
+                return None, "HEALTH_PROCESS_UNVERIFIED"
+        except Exception:
+            return None, "HEALTH_PROCESS_UNVERIFIED"
+        if (mutex := _probe_supervisor_mutex(runtime)) != "MUTEX_ACTIVE":
+            return None, mutex
+        if runtime.monotonic_ns() - value["observed_ns"] > runtime._SUPERVISOR_HEALTH_MAX_AGE_NS:
+            return None, "HEALTH_STALE"
+        previous = value
+    return value, None
+
+
 def _supervisor_source(runtime, acquisition, sha, *, runtime_commitment=None):
     workflow_runtime = Path(os.environ["GITHUB_WORKSPACE"]) / "src/ai_commerce/wakehub_runtime/runner.py"
     if Path(runtime.__file__).absolute() != workflow_runtime:
@@ -3248,24 +3288,37 @@ def _supervisor_upgrade_health_matches(health, latest, *, identity_only):
     return latest is not None and all(latest.get(key) == health.get(key) for key in keys)
 
 
-def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, prior_mode=None):
+def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, prior_mode=None, project=None):
     try:
-        if _supervisor_upgrade_enrollment_pending(runtime, prior, pid):
-            return "SUPERVISOR_ENROLLMENT_UNRESOLVED"
+        if project is None:
+            unresolved = _supervisor_upgrade_enrollment_pending(runtime, prior, pid)
+        else:
+            unresolved = runtime._project_enrollment_mailbox_hold(prior, pid)
     except (Denied, OSError, ValueError, TypeError, RecursionError):
+        unresolved = "ENROLLMENT_MAILBOX_UNREADABLE"
+    if unresolved:
+        if project is not None:
+            print(f"SUPERVISOR_PROJECT_CUSTODY SUPERVISOR_ENROLLMENT_UNRESOLVED {unresolved}", file=sys.stderr)
         return "SUPERVISOR_ENROLLMENT_UNRESOLVED"
     try:
-        runtime._supervisor_retirement_custody(
-            root, owner, Path(prior["config"]), config, prior_pin=prior["config_digest"],
-            prior_mode=prior_mode or runtime._CHROME_HEALTH_ONLY,
-            **({"deployment_bound": True} if "comment" in prior else {}),
-        )
+        if project is None:
+            runtime._supervisor_retirement_custody(
+                root, owner, Path(prior["config"]), config, prior_pin=prior["config_digest"],
+                prior_mode=prior_mode or runtime._CHROME_HEALTH_ONLY,
+                **({"deployment_bound": True} if "comment" in prior else {}),
+            )
+        else:
+            runtime._project_supervisor_custody(root, owner, *project)
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             return "JOURNAL_BUSY"
         return "JOURNAL_CORRUPT"
     except Exception as exc:
         code = str(exc) if isinstance(exc, runtime.RuntimeHold) else None
+        if project is not None and code in runtime._PROJECT_ACTIVATION_HOLDS | {
+                "DECISION_OPERATION_CUSTODY_UNRESOLVED", "PROJECT_RESERVATION_INVALID",
+        }:
+            print(f"SUPERVISOR_PROJECT_CUSTODY {code}", file=sys.stderr)
         return code if code in _SUPERVISOR_RETIREMENT_HOLDS else "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"
     return None
 
@@ -3464,6 +3517,7 @@ def _deploy_protected_supervisor(event):
                 raise
             pins = {"source_sha": sha, "source_digest": source, "config_digest": config_pin,
                     "config": str(config), "desktop": desktop, "session": owner[1], "sid": owner[2]}
+            project_config_path = owner[0] / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
 
             def target(intent):
                 return hashlib.sha256(json.dumps({key: intent[key] for key in pins},
@@ -3503,11 +3557,30 @@ def _deploy_protected_supervisor(event):
                 if unresolved:
                     deny("SUPERVISOR_ENROLLMENT_UNRESOLVED")
 
+            def check_project_custody(intent, pid, mode):
+                if (intent["session"], intent["sid"], intent["desktop"]) != (owner[1], owner[2], desktop):
+                    return False
+                if intent["source_sha"] == sha and intent["source_digest"] != source:
+                    return False
+                chrome = runtime._project_supervisor_target(root, owner, intent, config, config_pin, sha, mode)
+                if chrome is None:
+                    return False
+                if (intent["source_sha"] != sha and _supervisor_upgrade_source(
+                        runtime, root, intent, sha, source, runtime._OPERATIONAL_TICK_V1) is None):
+                    return False
+                custody = _supervisor_retirement_custody(
+                    runtime, root, owner, intent, pid, config, project=(desktop, chrome))
+                if custody:
+                    deny(custody)
+                recheck()
+                return True
+
             failure = "SUPERVISOR_START_UNKNOWN" if pending is not None else "SUPERVISOR_ACTIVE_UNVERIFIED"
             run = _parse_supervisor_intent(raw_run, require_instance=True)
             if raw_run is not None and run is None:
                 deny(failure)
             upgrade = _parse_supervisor_upgrade(runtime, raw_upgrade) if raw_upgrade is not None else None
+            resuming_upgrade = upgrade is not None
             prior = _parse_supervisor_intent(upgrade["run"], require_instance=True) if upgrade else None
             state = task()
             if state == "CONFLICT":
@@ -3609,17 +3682,18 @@ def _deploy_protected_supervisor(event):
                         if health is None or (health["pid"], health["created"]) != (pid, created):
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                         mode = health.get("mode")
-                        if mode == runtime._OPERATIONAL_TICK_V1:
-                            custody = _supervisor_retirement_custody(
-                                runtime, root, old_owner, run, pid, config, prior_mode=mode)
-                            if custody:
-                                deny(custody)
-                        elif mode == runtime._CHROME_HEALTH_ONLY:
-                            # The pinned observer has no operational tick. Keep
-                            # Chrome and its pending request in the same custody.
-                            check_enrollment(run, pid)
-                        else:
+                        if mode not in (runtime._OPERATIONAL_TICK_V1, runtime._CHROME_HEALTH_ONLY):
                             deny("SUPERVISOR_RETIREMENT_MODE_UNVERIFIED")
+                        if not check_project_custody(run, pid, mode):
+                            if mode == runtime._OPERATIONAL_TICK_V1:
+                                custody = _supervisor_retirement_custody(
+                                    runtime, root, old_owner, run, pid, config, prior_mode=mode)
+                                if custody:
+                                    deny(custody)
+                            else:
+                                # The pinned observer has no operational tick. Keep
+                                # Chrome and its pending request in the same custody.
+                                check_enrollment(run, pid)
                         upgrade = {"issue": issue_number, "comment": approval, "start_comment": approval,
                                    "run": raw_run, "pid": pid, "created": created,
                                    "target": target(pins), "target_sha": sha}
@@ -3656,18 +3730,33 @@ def _deploy_protected_supervisor(event):
             if (read("StartPending") is not None or read("Run") != raw_run
                     or read("UpgradePending") != raw_upgrade):
                 deny(failure)
-            if run is not None:
+            stopped_run = run
+            if resuming_upgrade and config == project_config_path:
+                stopped_run = prior
+            if stopped_run is not None:
                 with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
                     if task() != state or state not in {"READY", "PRIOR_READY"} or runtime._supervisor_active():
                         deny(failure)
-                    if upgrade is None:
-                        check_enrollment(run)
-                    health = _parse_supervisor_health(runtime, read("Health"))
-                    if health is not None and health["nonce"] == run["nonce"]:
+                    if config != project_config_path and upgrade is None:
+                        check_enrollment(stopped_run)
+                    health = _parse_supervisor_health(runtime, read("Health")) if run is not None else None
+                    if health is not None and health["nonce"] != stopped_run["nonce"]:
+                        health = None
+                    if health is not None:
                         if not runtime._supervisor_process_exited(health["pid"], health["created"]):
                             deny(failure)
+                    if config == project_config_path and (upgrade is None or resuming_upgrade):
+                        pins_match = health is not None and all(
+                            health[key] == stopped_run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest"))
+                        pid = upgrade["pid"] if resuming_upgrade else health["pid"] if pins_match else None
+                        mode = health.get("mode") if pins_match else upgrade.get("mode") if resuming_upgrade else None
+                        project_checked = (health is None or pins_match) and check_project_custody(stopped_run, pid, mode)
+                        if not project_checked and upgrade is None:
+                            check_enrollment(stopped_run)
+                    if health is not None:
                         store("Health", None)
-                    store("Run", None)
+                    if run is not None:
+                        store("Run", None)
 
             if state in {"MISSING", "PRIOR_READY"}:
                 failure = "SUPERVISOR_TASK_CONFLICT"
@@ -3963,37 +4052,91 @@ def _project_activation_outcome(event, receipt, output):
         verify_event()
 
         failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
-        executable, arguments = _supervisor_expected_registration(acquisition, root)
-        with runtime._supervisor_slot(runtime._SUPERVISOR_DEPLOY_MUTEX), \
-             runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
-            raw_run = runtime._supervisor_deployment_value("Run")
-            run = _parse_supervisor_intent(raw_run, require_instance=True)
-            if run is None or (run["source_sha"], run["source_digest"], run["desktop"], run["session"], run["sid"]) != (
-                    sha, source, desktop, owner[1], owner[2]):
-                deny(failure)
+        def supervisor_diagnostic(stage, reason):
+            print(f"PROJECT_ACTIVATION {stage} SUPERVISOR_ACTIVE_UNVERIFIED {reason}", file=sys.stderr)
 
-            def verify_supervisor():
-                pins = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
-                health = _read_supervisor_health(runtime, pins, executable, owner)
-                allowed_health = runtime._OBSERVED_CHROME_HEALTH
-                if allow_rebind:
-                    allowed_health |= {"CHROME_OBSERVATION_HOLD"}
-                if (runtime._supervisor_deployment_value("Run") != raw_run
-                        or any(runtime._supervisor_deployment_value(key) is not None
-                               for key in ("StartPending", "UpgradePending"))
-                        or health is None or health["health"] not in allowed_health
-                        or _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]):
-                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
-                # Rebind verifies the selected Chrome config and its launch
-                # fences in the task owner. It has no enrollment effect.
-                if not allow_rebind and (
-                    _supervisor_upgrade_enrollment_pending(runtime, run, health["pid"])
-                    or runtime._resolve_runtime_config(
-                        root, owner=owner, observe_only=True, protected=True,
-                        **({"deployment_only": True} if "comment" in run else {}))
-                    != (Path(run["config"]), run["config_digest"])
-                ):
-                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+        try:
+            executable, arguments = _supervisor_expected_registration(acquisition, root)
+        except Exception:
+            supervisor_diagnostic("SUPERVISOR_INITIAL", "TASK_REGISTRATION_UNVERIFIED")
+            raise
+        with ExitStack() as slots:
+            for name, label in ((runtime._SUPERVISOR_DEPLOY_MUTEX, "DEPLOY_SLOT"),
+                                (runtime._SUPERVISOR_TICK_MUTEX, "TICK_SLOT")):
+                try:
+                    slots.enter_context(runtime._supervisor_slot(name))
+                except Exception as exc:
+                    busy = isinstance(exc, runtime.RuntimeHold) and str(exc) == "SUPERVISOR_ACTIVE"
+                    supervisor_diagnostic("SUPERVISOR_SLOT", f"{label}_{'BUSY' if busy else 'UNAVAILABLE'}")
+                    raise
+
+            raw_run = None
+            health = None
+
+            def verify_supervisor(stage):
+                nonlocal raw_run, health
+                reason = "RUN_UNREADABLE"
+                try:
+                    current = runtime._supervisor_deployment_value("Run")
+                    reason = "RUN_DRIFT"
+                    if raw_run is not None and current != raw_run:
+                        deny(failure)
+                    reason = "RUN_ABSENT" if current is None else "RUN_MALFORMED"
+                    run = _parse_supervisor_intent(current, require_instance=True)
+                    if run is None:
+                        deny(failure)
+                    raw_run = current
+                    reason = "RUN_PIN_MISMATCH"
+                    if (run["source_sha"], run["source_digest"], run["desktop"], run["session"], run["sid"]) != (
+                            sha, source, desktop, owner[1], owner[2]):
+                        deny(failure)
+
+                    for key, pending in (("StartPending", "START_PENDING"), ("UpgradePending", "UPGRADE_PENDING")):
+                        reason = f"{pending}_UNREADABLE"
+                        if runtime._supervisor_deployment_value(key) is not None:
+                            reason = pending
+                            deny(failure)
+                    reason = "TASK_INSTANCE_UNVERIFIED"
+                    if _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]:
+                        reason = "TASK_INSTANCE_MISMATCH"
+                        deny(failure)
+
+                    # Rebind proves its own selected Chrome config and launch fences.
+                    if not allow_rebind:
+                        reason = "CONFIG_UNREADABLE"
+                        config = runtime._resolve_runtime_config(
+                            root, owner=owner, observe_only=True, protected=True,
+                            **({"deployment_only": True} if "comment" in run else {}))
+                        reason = "CONFIG_DRIFT"
+                        if config != (Path(run["config"]), run["config_digest"]):
+                            deny(failure)
+
+                    reason = "HEALTH_UNREADABLE"
+                    pins = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
+                    latest, health_hold = _read_project_supervisor_health(runtime, pins, executable, owner, health)
+                    if health_hold is not None:
+                        reason = health_hold
+                        deny(failure)
+                    # A live observer can still be checking Chrome. The runtime
+                    # proves actual Chrome state before using or starting it.
+                    reason = "HEALTH_STATUS_UNVERIFIED"
+                    if latest["health"] not in runtime._OBSERVED_CHROME_HEALTH | {"CHROME_OBSERVATION_HOLD"}:
+                        deny(failure)
+                    if not allow_rebind:
+                        reason = "ENROLLMENT_MAILBOX_UNREADABLE"
+                        enrollment_hold = runtime._project_enrollment_mailbox_hold(run, latest["pid"])
+                        if enrollment_hold is not None:
+                            reason = enrollment_hold
+                            deny(failure)
+                    reason = "RUN_UNREADABLE"
+                    current = runtime._supervisor_deployment_value("Run")
+                    reason = "RUN_DRIFT"
+                    if current != raw_run:
+                        deny(failure)
+                    health = latest
+                except Exception:
+                    supervisor_diagnostic(stage, reason)
+                    raise
 
             def authorize():
                 # The runtime calls this again at effect boundaries. Keep the
@@ -4008,14 +4151,14 @@ def _project_activation_outcome(event, receipt, output):
                 failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
                 verify_owner()
                 failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
-                verify_supervisor()
+                verify_supervisor("SUPERVISOR_AUTHORIZE")
                 failure = "SOURCE_CUSTODY_UNVERIFIED"
                 verify_event()
                 failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
                 verify_approval()
                 failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
 
-            verify_supervisor()
+            verify_supervisor("SUPERVISOR_INITIAL")
             failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
             code = runtime._activate_project_config(
                 root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start,
