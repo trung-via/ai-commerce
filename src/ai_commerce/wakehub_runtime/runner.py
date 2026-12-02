@@ -6970,174 +6970,238 @@ def _selected_enrollment_chat(sender: NativeChrome9444, binding: ResolvedBinding
         raise RuntimeHold("WAKEHUB_ENROLLMENT_SELECTION_UNPROVEN") from None
 
 
-_PROJECT_ACTIVATION_PAGE = "(args) => { " + cdp_doorbell._GUARD + """
+_PROJECT_ACTIVATION_PAGE = "(args) => { " + cdp_doorbell._GUARD + cdp_doorbell._PROJECT_LINK_EVIDENCE + """
     if (args.activationBlank) return {url: location.href, clock: performance.timeOrigin,
         blank: location.href === 'about:blank' && history.length === 1 && !window.opener &&
           document.readyState === 'complete' && document.head && !document.head.childNodes.length &&
           document.body && !document.body.childNodes.length};
-    const canonical = [...document.querySelectorAll('link[rel="canonical"][href]')];
-    const links = visible('a[href]');
-    const projects = links.filter(link => link.innerText.trim() === 'AI COMMERCE');
-    const selected = projectSelection(location.href, projects);
-    let fresh = false;
-    if ((args.activationHome || args.activationAlias) && document.readyState === 'complete') {
-        args.documentClock = performance.timeOrigin;
-        fresh = typeof inspect() !== 'string' && (!args.activationHome ||
-            (!turnNodes().length && !document.querySelector(
-                'main [data-message-author-role], main [data-user-message-bubble]')));
-    }
-    return {url: location.href, visible: document.visibilityState === 'visible', clock: performance.timeOrigin,
-        project: projects.length === 1 ? projects[0].href : null, selected, fresh,
-        canonical: canonical.length === 1 ? canonical[0].href : null,
-        canonicalAmbiguous: canonical.length > 1, accountMatches: accountMatches(),
-        blocked: !!surfaceBlocked(), links: [...new Set(links.map(link => link.href))].slice(0, 2000)};
+    const current = normalizeProjectLocation(location.href, true);
+    const home = /^https:\\/\\/chatgpt\\.com\\/g\\/(g-p-[A-Za-z0-9_]{1,128})\\/project$/;
+    const sidebar = projectNavigationLinks().filter(node => node.getClientRects().length &&
+        getComputedStyle(node).visibility === 'visible');
+    const projects = sidebar.filter(node => node.innerText?.trim() === 'AI COMMERCE');
+    const hrefs = [...new Set(projects.map(node => normalizeProjectLocation(exactLinkHref(node), true)))];
+    const matched = hrefs.length === 1 ? home.exec(hrefs[0]) : null;
+    const project = matched ? matched[0] : null;
+    const canonical = canonicalLocations(true);
+    const conversation = /^https:\\/\\/chatgpt\\.com\\/g\\/[^/]+\\/c\\/([a-f0-9-]{36})$/.exec(current);
+    const blocked = visible(args.login).length || visible(args.work).length || visible(
+        'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"]').length;
+    const otherProject = sidebar.some(node => {
+        const label = node.innerText?.trim();
+        const named = home.exec(normalizeProjectLocation(exactLinkHref(node), true));
+        if (!named || !label || label === 'AI COMMERCE') return false;
+        if (named[0] === current && current !== project) {
+            return canonical.length <= 1 && canonical.every(href => href === current) &&
+                ['page', 'true'].includes(node.getAttribute('aria-current'));
+        }
+        if (!conversation || named[0] === project) return false;
+        const chat = 'https://chatgpt.com/g/' + named[1] + '/c/' + conversation[1];
+        return (current === chat && canonical.length <= 1 && canonical.every(href => href === chat)) ||
+            (current.split('/')[4].startsWith(named[1] + '-') &&
+                exactProjectConversation(chat, location.href, true));
+    });
+    return {url: location.href, clock: performance.timeOrigin, project,
+        ambiguousProject: hrefs.filter(href => home.test(href)).length > 1,
+        invalidProject: hrefs.some(href => !home.test(href)),
+        canonical: canonical.length === 1 ? canonical[0] : null,
+        canonicalAmbiguous: canonical.length > 1, otherProject, blocked: !!blocked,
+        accountMatches: accountMatches(),
+        selected: projects.some(node => ['page', 'true'].includes(node.getAttribute('aria-current'))),
+        associated: !!(matched && conversation && exactProjectConversation(
+            'https://chatgpt.com/g/' + matched[1] + '/c/' + conversation[1], location.href, true))};
 }"""
 
 
-def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelection | None = None, *,
-                                 observe_alias: Callable[[], None] | None = None) -> tuple[ProjectSelection, float]:
-    """Read one unambiguous Project page, with guarded navigation during first setup."""
+class _ActivationReason(Enum):
+    CONTEXT_AMBIGUOUS = auto()
+    CONTEXT_CHANGED = auto()
+    TARGET_ABSENT = auto()
+    TARGET_AMBIGUOUS = auto()
+    LINK_INVALID = auto()
+    ROUTE_MISMATCH = auto()
+    CANONICAL_CONFLICT = auto()
+    ALIAS_UNPROVEN = auto()
+    ALIAS_CONFLICT = auto()
+    AUTH_SURFACE = auto()
+    ACCOUNT_UNPROVEN = auto()
+    PROJECT_LINK_NOT_SELECTED = auto()
+    DOCUMENT_DRIFT = auto()
+    BLANK_UNSAFE = auto()
+    NAVIGATION_UNPROVEN = auto()
+    CDP_EXCEPTION = auto()
+
+
+class _ProjectActivationHold(RuntimeHold):
+    def __init__(self, reason: _ActivationReason, code: str = "PROJECT_SELECTION_UNPROVEN"):
+        super().__init__(code)
+        self.reason = reason
+
+
+@dataclass(frozen=True, repr=False)
+class _ProjectActivationWitness:
+    url: str
+    document: str
+
+
+def _selected_activation_project(
+        sender: NativeChrome9444, prior: ProjectSelection | None = None, *,
+        authorize_blank: Callable[[], None] | None = None,
+        expected: _ProjectActivationWitness | None = None) -> tuple[ProjectSelection, _ProjectActivationWitness]:
+    """Read Project identity from one stable document in the existing owned context."""
+    home_url = "https://chatgpt.com/"
+    args = {**cdp_doorbell._ARGS, **(prior.page_witness() if prior else {})}
+
+    def route(url: str) -> str:
+        # Keep the observed spelling for CDP and document checks.
+        return home_url if url == home_url else url.removesuffix("/")
+
+    def readable(url: str) -> bool:
+        return (type(url) is str and (url == home_url or _PROJECT_HOME.fullmatch(route(url)) is not None
+                                     or _CHAT.fullmatch(route(url)) is not None))
+
     try:
         with sender.adapter.inventory._browser(sender.environment.endpoint) as browser:
             contexts = list(browser.contexts)
-            _require(len(contexts) == 1, "PROJECT_SELECTION_UNPROVEN")
+            if len(contexts) != 1:
+                raise _ProjectActivationHold(_ActivationReason.CONTEXT_AMBIGUOUS)
             context, = contexts
+
+            def same_context() -> None:
+                if list(browser.contexts) != contexts:
+                    raise _ProjectActivationHold(_ActivationReason.CONTEXT_CHANGED)
+
+            def read(page, url: str, read_args: dict) -> dict:
+                row = page.evaluate(_PROJECT_ACTIVATION_PAGE, read_args)
+                if (type(row) is not dict or row.get("url") != url or page.url != url
+                        or type(row.get("clock")) not in (int, float) or not 0 < row["clock"] < 2**53):
+                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+                return row
+
+            def scan(witness_page=None):
+                same_context()
+                pages = list(context.pages)
+                if witness_page in pages:
+                    pages.remove(witness_page)
+                    pages.append(witness_page)
+                routes = {}
+                candidates = []
+                project_ids = set()
+                blocked = False
+                if len({id(page) for page in pages}) != len(pages):
+                    raise _ProjectActivationHold(_ActivationReason.CONTEXT_AMBIGUOUS)
+                for page in pages:
+                    url = page.url
+                    routes[id(page)] = url
+                    if not readable(url):
+                        continue
+                    current = route(url)
+                    row = read(page, url, args)
+                    if row.get("ambiguousProject"):
+                        raise _ProjectActivationHold(_ActivationReason.TARGET_AMBIGUOUS)
+                    if row.get("invalidProject"):
+                        raise _ProjectActivationHold(_ActivationReason.LINK_INVALID)
+                    project = row.get("project")
+                    if row.get("blocked") is not False:
+                        if project is not None and not row.get("otherProject"):
+                            raise _ProjectActivationHold(_ActivationReason.AUTH_SURFACE)
+                        blocked = True
+                        continue
+                    if project is None:
+                        continue
+                    link = _PROJECT_HOME.fullmatch(project) if type(project) is str else None
+                    if link is None or not _BARE_PROJECT_ID.fullmatch(link[1]):
+                        raise _ProjectActivationHold(_ActivationReason.LINK_INVALID)
+                    project_ids.add(link[1])
+                    if len(project_ids) > 1:
+                        raise _ProjectActivationHold(_ActivationReason.TARGET_AMBIGUOUS)
+                    if row.get("otherProject"):
+                        continue
+                    selection = prior if prior is not None and prior.project_id == link[1] else ProjectSelection(link[1])
+                    canonical = row.get("canonical")
+                    if row.get("canonicalAmbiguous") is not False:
+                        raise _ProjectActivationHold(_ActivationReason.CANONICAL_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
+                    actual_home = _PROJECT_HOME.fullmatch(current)
+                    chat = _CHAT.fullmatch(current)
+                    scoped_chat = chat is not None and current.split("/")[3] == "g"
+                    rank = 2
+                    if actual_home:
+                        if current != selection.project_url or canonical not in (None, selection.project_url):
+                            raise _ProjectActivationHold(_ActivationReason.ROUTE_MISMATCH, "PROJECT_ALIAS_UNPROVEN")
+                        rank = 0
+                    elif scoped_chat:
+                        canonical_chat = f"https://chatgpt.com/g/{selection.project_id}/c/{chat[1]}"
+                        if canonical not in (None, current, canonical_chat):
+                            raise _ProjectActivationHold(_ActivationReason.CANONICAL_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
+                        if current != canonical_chat:
+                            alias = current.split("/")[4]
+                            if (selection._alias_candidate(current) != chat[1] or row.get("associated") is not True
+                                    or selection.chat_route_alias not in (None, alias)):
+                                raise _ProjectActivationHold(_ActivationReason.ALIAS_UNPROVEN, "PROJECT_ALIAS_UNPROVEN")
+                            selection = replace(selection, chat_route_alias=alias)
+                        rank = 1
+                    elif canonical not in (None, current):
+                        raise _ProjectActivationHold(_ActivationReason.CANONICAL_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
+                    if "account_id" in args:
+                        if row.get("accountMatches") is not True:
+                            raise _ProjectActivationHold(_ActivationReason.ACCOUNT_UNPROVEN, "PROJECT_ACCOUNT_UNPROVEN")
+                        if actual_home and row.get("selected") is not True:
+                            raise _ProjectActivationHold(_ActivationReason.PROJECT_LINK_NOT_SELECTED)
+                    document = LocalChromeDoorbellAdapter._surface_commitment(
+                        context, page, row["clock"], expected_url=url)
+                    candidates.append((rank, selection, _ProjectActivationWitness(url, document), page, row["clock"]))
+                same_context()
+                if prior is not None and project_ids and project_ids != {prior.project_id}:
+                    raise _ProjectActivationHold(_ActivationReason.ROUTE_MISMATCH, "PROJECT_ALIAS_UNPROVEN")
+                if len({candidate[1].chat_route_alias for candidate in candidates
+                        if candidate[1].chat_route_alias is not None}) > 1:
+                    raise _ProjectActivationHold(_ActivationReason.ALIAS_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
+                return routes, candidates, blocked
+
+            _, candidates, blocked = scan()
             pages = list(context.pages)
-
-            def project_route(url):
-                if prior is not None:
-                    return url == prior.project_url or prior.chat_id(url) is not None
-                return type(url) is str and (
-                    _PROJECT_HOME.fullmatch(url) is not None
-                    or (_CHAT.fullmatch(url) is not None and url.split("/")[3] == "g"))
-
-            if len(pages) == 1:
+            if not candidates and len(pages) == 1 and pages[0].url == "about:blank" and authorize_blank:
                 page, = pages
+                blank_args = {**args, "activationBlank": True}
+                blank = read(page, "about:blank", blank_args)
+                if blank.get("blank") is not True:
+                    raise _ProjectActivationHold(_ActivationReason.BLANK_UNSAFE, "PROJECT_FRESH_SURFACE_UNVERIFIED")
+                authorize_blank()
+                same_context()
+                if (list(context.pages) != pages or read(page, "about:blank", blank_args) != blank
+                        or list(context.pages) != pages):
+                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+                same_context()
+                page.goto(home_url, wait_until="load", timeout=10000)
+                _, candidates, blocked = scan()
+                if page.url != home_url or not any(row[3] is page and row[4] != blank["clock"] for row in candidates):
+                    raise _ProjectActivationHold(_ActivationReason.NAVIGATION_UNPROVEN)
+            if not candidates:
+                raise _ProjectActivationHold(_ActivationReason.AUTH_SURFACE if blocked else _ActivationReason.TARGET_ABSENT)
+            if expected is None:
+                chosen = min(candidates, key=lambda candidate: (candidate[0], candidate[2].document))
             else:
-                candidates = [candidate for candidate in pages if project_route(candidate.url)]
-                _require(len(candidates) == 1, "PROJECT_SELECTION_UNPROVEN")
-                page, = candidates
-            url = page.url
-            home_url = "https://chatgpt.com/"
-
-            def observe(current_url: str, args: dict) -> dict:
-                row = page.evaluate(_PROJECT_ACTIVATION_PAGE, args)
-                _require(type(row) is dict and row.get("url") == current_url
-                         and type(row.get("clock")) in (int, float) and 0 < row["clock"] < 2**53
-                         and list(browser.contexts) == contexts and list(context.pages) == pages
-                         and not any(project_route(other.url) for other in pages if other is not page)
-                         and page.url == current_url, "PROJECT_SELECTION_UNPROVEN")
-                return row
-
-            def navigate(current_url: str, args: dict, row: dict, destination: str) -> None:
-                _require(observe_alias is not None, "PROJECT_SELECTION_UNPROVEN")
-                observe_alias()
-                _require(observe(current_url, args) == row, "PROJECT_SELECTION_UNPROVEN")
-                page.goto(destination, wait_until="load", timeout=10000)
-
-            new_document_after = None
-            if prior is None and observe_alias is not None:
-                if url == "about:blank":
-                    blank_args = {**cdp_doorbell._ARGS, "activationBlank": True}
-                    blank = observe(url, blank_args)
-                    _require(blank.get("blank") is True, "PROJECT_FRESH_SURFACE_UNVERIFIED")
-                    navigate(url, blank_args, blank, home_url)
-                    url = home_url
-                    new_document_after = blank["clock"]
-                if url == home_url:
-                    home_args = {**cdp_doorbell._ARGS, "activationHome": True, "url": url,
-                                 "project": False, "documentClock": True}
-                    home = observe(url, home_args)
-                    _require(home.get("blocked") is False and home["clock"] != new_document_after,
-                             "PROJECT_SELECTION_UNPROVEN")
-                    destination = home.get("project")
-                    linked = _PROJECT_HOME.fullmatch(destination) if type(destination) is str else None
-                    _require(linked is not None and _BARE_PROJECT_ID.fullmatch(linked[1]) is not None,
-                             "PROJECT_SELECTION_UNPROVEN")
-                    _require(home.get("fresh") is True, "PROJECT_FRESH_SURFACE_UNVERIFIED")
-                    navigate(url, home_args, home, destination)
-                    url = destination
-                    new_document_after = home["clock"]
-            route = _PROJECT_HOME.fullmatch(url) if type(url) is str else None
-            chat = _CHAT.fullmatch(url) if type(url) is str else None
-            _require(route is not None or (chat is not None and url.split("/")[3] == "g"),
-                     "PROJECT_SELECTION_UNPROVEN")
-            project_id = prior.project_id if prior else url.split("/")[4]
-            _require(_BARE_PROJECT_ID.fullmatch(project_id) is not None, "PROJECT_ALIAS_UNPROVEN")
-            selection = prior or ProjectSelection(project_id)
-            witness = selection.page_witness()
-            args = {**cdp_doorbell._ARGS, **witness, "project": True, "documentClock": True}
-
-            def read(current_url: str, project_url: str, *, leaving_alias: bool = False) -> dict:
-                read_args = dict(args, activationAlias=True, project=False, url=current_url) if leaving_alias else args
-                row = observe(current_url, read_args)
-                _require(row.get("project") == project_url and row.get("blocked") is False,
-                         "PROJECT_SELECTION_UNPROVEN")
-                if "account_id" in witness:
-                    _require(row.get("visible") is True and (current_url != project_url or row.get("selected") is True),
-                             "PROJECT_SELECTION_UNPROVEN")
-                    _require(row.get("accountMatches") is True, "PROJECT_ACCOUNT_UNPROVEN")
-                return row
-
-            if route is None:
-                _require(selection.chat_id(url) is not None, "PROJECT_ALIAS_UNPROVEN")
-                return selection, read(url, selection.project_url)["clock"]
-            _require(route[1] == project_id, "PROJECT_ALIAS_UNPROVEN")
-            row = read(url, selection.project_url)
-            _require(row["clock"] != new_document_after, "PROJECT_SELECTION_UNPROVEN")
-            home = row.get("canonical")
-            canonical = _PROJECT_HOME.fullmatch(home) if type(home) is str else None
-            _require(row.get("canonicalAmbiguous") is False and (home is None or canonical is not None),
-                     "PROJECT_ALIAS_UNPROVEN")
-            _require(canonical is None or canonical[1] == project_id, "PROJECT_ALIAS_UNPROVEN")
-
-            def empty_project(observation: dict) -> None:
-                guard_args = {**args, "project": "account_id" in witness, "url": url, "text": "",
-                              "documentClock": observation["clock"]}
-                _require(page.evaluate(cdp_doorbell._CHECK, guard_args) == "READY"
-                         and page.evaluate(cdp_doorbell._PRE_STAGE_REFS, guard_args) == [],
-                         "PROJECT_FRESH_SURFACE_UNVERIFIED")
-                if not guard_args["project"]:
-                    # Retain the complete-document and no-turn checks from Project mode.
-                    _require(observe(url, dict(guard_args, activationHome=True)) == {**observation, "fresh": True},
-                             "PROJECT_FRESH_SURFACE_UNVERIFIED")
-
-            if observe_alias is None:
-                return selection, row["clock"]
-
-            links = row.get("links")
-            _require(type(links) is list, "PROJECT_ALIAS_UNPROVEN")
-            link = next((value for value in links if selection.chat_id(value) is not None
-                         and value.split("/")[4] == project_id), None)
-            if link is None:
-                return selection, row["clock"]
-
-            observe_alias()
-            _require(read(url, url) == row, "PROJECT_SELECTION_UNPROVEN")
-            empty_project(row)
-            page.goto(link, wait_until="load", timeout=10000)
-            chat = page.url
-            match = _CHAT.fullmatch(chat) if type(chat) is str else None
-            _require(match is not None and match[1] == selection.chat_id(link)
-                     and chat.split("/")[3] == "g", "PROJECT_ALIAS_UNPROVEN")
-            try:
-                alias = selection if chat == link else replace(selection, chat_route_alias=chat.split("/")[4])
-            except ValueError:
-                raise RuntimeHold("PROJECT_ALIAS_UNPROVEN") from None
-            observed = read(chat, url, leaving_alias=True)
-            _require(link in observed.get("links", []), "PROJECT_ALIAS_UNPROVEN")
-            _require(observed.get("fresh") is True, "PROJECT_FRESH_SURFACE_UNVERIFIED")
-            observe_alias()
-            _require(read(chat, url, leaving_alias=True) == observed, "PROJECT_ALIAS_UNPROVEN")
-            page.goto(url, wait_until="load", timeout=10000)
-            fresh = read(url, url)
-            _require(fresh["clock"] != row["clock"] and link in fresh.get("links", []), "PROJECT_ALIAS_UNPROVEN")
-            empty_project(fresh)
-            return alias, fresh["clock"]
+                chosen = next((candidate for candidate in candidates if candidate[2] == expected), None)
+                if chosen is None:
+                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+            _, selection, witness, page, clock = chosen
+            for _ in range(2):
+                checked, confirmed, _ = scan(page)
+                if not any(row[1:3] == (selection, witness) and row[3] is page for row in confirmed):
+                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+                if (page not in context.pages or page.url != witness.url
+                        or page.evaluate(cdp_doorbell._DOCUMENT_CLOCK, None) != clock
+                        or LocalChromeDoorbellAdapter._surface_commitment(
+                            context, page, clock, expected_url=witness.url) != witness.document):
+                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+                same_context()
+                if all(checked.get(id(other)) == other.url or not readable(other.url) for other in context.pages):
+                    return prior or selection, witness
+            raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
     except RuntimeHold:
         raise
     except Exception:
-        raise RuntimeHold("PROJECT_SELECTION_UNPROVEN") from None
+        raise _ProjectActivationHold(_ActivationReason.CDP_EXCEPTION) from None
 
 
 def _install_project_file(path: Path, root: Path, principal: str, payload: bytes,
@@ -7767,13 +7831,13 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
     config = base / _RUNTIME_CONFIG_LOCATIONS[0]
     journal_path = config.with_name("journal.sqlite3")
 
-    def report(stage: str, code: str) -> str:
+    def report(stage: str, code: str, *, reason: str | None = None) -> str:
         if code in _PROJECT_ACTIVATION_HOLDS | _PROJECT_DEMAND_READ_HOLDS | _PROJECT_SETUP_UNCERTAIN | {
             _PROJECT_ACTIVATION_UNKNOWN, "PROTECTED_HOSTOPS_ONLY", "SOURCE_CUSTODY_UNVERIFIED",
             "SUPERVISOR_ACTIVE_UNVERIFIED", "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED",
             "WAKEHUB_PROJECT_APPROVAL_EXPIRED",
         }:
-            print(f"PROJECT_ACTIVATION {stage} {code}", file=sys.stderr)
+            print(f"PROJECT_ACTIVATION {stage} {code}" + (f" {reason}" if reason else ""), file=sys.stderr)
         return code
 
     @contextmanager
@@ -7781,7 +7845,10 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         try:
             yield
         except (RuntimeHold, Denied) as exc:
-            report(exc.stage if isinstance(exc, _ProjectAgyHold) else stage, str(exc))
+            if isinstance(exc, _ProjectActivationHold):
+                report("PROJECT_SELECTION", str(exc), reason=exc.reason.name)
+            else:
+                report(exc.stage if isinstance(exc, _ProjectAgyHold) else stage, str(exc))
             raise
 
     def resolve():
@@ -7985,10 +8052,13 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         recheck_authority()
         verify_journal()
 
-    def prepare_parent() -> Journal:
+    def prepare_parent(*, check_selection: Callable[[], None] | None = None) -> Journal:
         def authorize_directory() -> None:
-            recheck_setup()
-            _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
+            if check_selection is not None:
+                check_selection()
+            else:
+                recheck_setup()
+                _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
 
         try:
             if not os.path.lexists(config.parent):
@@ -7996,6 +8066,8 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             with _private_access(config, root) as (principal, _):
                 _require(principal == sid, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
             journal = Journal(journal_path, root)
+        except _ProjectActivationHold:
+            raise
         except (OSError, RuntimeHold, HandoffBlocked, PrivateStateError, chrome_acquisition._EnrollmentHold):
             raise RuntimeHold("PROJECT_CONFIG_CUSTODY_UNVERIFIED") from None
         return journal
@@ -8047,14 +8119,14 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             _require(before[0] == "OWNED" and before[1][:3] == owner and before[1][5] == desktop and not before[2],
                      "PROJECT_CHROME_UNVERIFIED")
 
-    def authorize_alias() -> None:
+    def authorize_blank() -> None:
         recheck_setup()
         _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
         _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
 
     with activation_stage("PROJECT_SELECTION"):
-        selection, clock = _selected_activation_project(
-            sender, prior.project if prior else None, observe_alias=authorize_alias if prior is None else None)
+        selection, witness = _selected_activation_project(
+            sender, prior.project if prior else None, authorize_blank=authorize_blank if prior is None else None)
         _require(prior is None or prior.project == selection, "PROJECT_CONFIG_CONFLICT")
     registration = prior.registration if prior else Registration(
         ResolvedBinding(_PROJECT_ROUTE, 1, selection.project_url, env.endpoint), source_sha, "GITHUB_AUTHENTICATED")
@@ -8068,12 +8140,11 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         recheck_setup()
         _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
         _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
-        _require(_selected_activation_project(sender, selection) == (selection, clock),
-                 "PROJECT_SELECTION_UNPROVEN")
+        _selected_activation_project(sender, selection, expected=witness)
 
     if journal is None:
         with activation_stage("TARGET"):
-            journal = prepare_parent()
+            journal = prepare_parent(check_selection=revalidate)
     candidate = prior or _RuntimeConfig(config, raw, sid, registration, journal, "demand-start", [])
     with activation_stage("AGY_SKILL"):
         _prepare_project_agy(candidate, consent["agy"], procedure, revalidate)

@@ -9531,41 +9531,51 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
 
     project_id = "g-p-" + "a" * 32
-    expected = r.ProjectSelection(project_id, chat_route_alias=project_id + "-ai-commerce")
+    expected = r.ProjectSelection(project_id)
+    alias_selection = replace(expected, chat_route_alias=project_id + "-ai-commerce")
     url = expected.project_url
     chat = "ba7f841f-a0b9-4acc-b168-0602e2404e21"
     link = f"https://chatgpt.com/g/{expected.project_id}/c/{chat}"
-    slugged = f"https://chatgpt.com/g/{expected.chat_route_alias}/c/{chat}"
+    slugged = f"https://chatgpt.com/g/{alias_selection.chat_route_alias}/c/{chat}"
     home_url = "https://chatgpt.com/"
-    row = dict(url=url, visible=True, clock=1800, project=url, fresh=True, blank=True,
+    row = dict(url=url, clock=1800, project=url, blank=True, associated=False,
                blocked=False, selected=True, canonical=None, canonicalAmbiguous=False,
-               links=[] if first_setup else [link])
+               accountMatches=True)
     visits = []
 
-    def evaluate(script, args):
-        assert "account_id" not in args
-        if script == r._PROJECT_ACTIVATION_PAGE:
-            if not (args.get("activationBlank") or args.get("activationHome")):
-                assert args["projectHome"] in (url, page.url)
-            return row.copy()
-        assert args["projectHome"] == url
-        assert args["url"] == url and args["documentClock"] == row["clock"]
-        assert page.url == url
-        if script == r.cdp_doorbell._CHECK:
-            return "READY"
-        assert script == r.cdp_doorbell._PRE_STAGE_REFS
-        return []
+    def evaluate(script, args=None):
+        if script == r.cdp_doorbell._DOCUMENT_CLOCK:
+            return row["clock"]
+        assert script == r._PROJECT_ACTIVATION_PAGE
+        return row.copy()
 
     def goto(target, *, wait_until, timeout):
-        assert wait_until == "load" and timeout == 10000 and target in (home_url, link, url)
+        assert wait_until == "load" and timeout == 10000 and target == home_url
         visits.append(target)
-        current = redirect[0] if target == link else target
-        page.url = current
-        row.update(url=current, clock=row["clock"] + 1, selected=current == url)
+        page.url = target
+        row.update(url=target, clock=row["clock"] + 1, selected=False)
 
-    redirect = [slugged]
-    page = SimpleNamespace(url=url, evaluate=evaluate, goto=goto)
-    context = SimpleNamespace(pages=[page])
+    page = SimpleNamespace(url=url, evaluate=evaluate, goto=goto, target_id="a" * 32)
+
+    def session(candidate):
+        info = {"type": "page", "targetId": candidate.target_id, "browserContextId": "b" * 32,
+                "url": candidate.url}
+        return SimpleNamespace(send=lambda method: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[page], new_cdp_session=session)
+
+    def add_page(target, target_id, **updates):
+        evidence = dict(row, **updates, url=target)
+
+        def read(script, args):
+            if script == r.cdp_doorbell._DOCUMENT_CLOCK:
+                return evidence["clock"]
+            assert script == r._PROJECT_ACTIVATION_PAGE
+            return dict(evidence, url=tab.url)
+
+        tab = SimpleNamespace(url=target, evaluate=read, target_id=target_id, goto=forbidden)
+        context.pages.append(tab)
+        return tab
 
     @contextmanager
     def browser(endpoint):
@@ -9576,6 +9586,7 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
         pytest.fail("activation attempted a legacy source, provider launch or Send")
 
     monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=browser))
+    monkeypatch.setattr(r, "_selected_enrollment_chat", forbidden)
     monkeypatch.setattr(r, "_compose_target", forbidden)
     monkeypatch.setattr(r, "_launch_agy", forbidden)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
@@ -9628,7 +9639,8 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
     return SimpleNamespace(activate=activate, resolve=resolve, root=root, config=config, chrome=chrome_path,
                            journal=config.with_name("journal.sqlite3"), expected=expected, row=row, context=context,
                            skill=skill, registration=registration, supervisor=supervisor, enrollment=enrollment,
-                           workspace=workspace, deployment=deployment, visits=visits, redirect=redirect, link=link,
+                           workspace=workspace, deployment=deployment, visits=visits, link=link, slugged=slugged,
+                           alias_selection=alias_selection, add_page=add_page,
                            setup=setup, env=env, owner=owner, desktop=desktop)
 
 
@@ -9670,8 +9682,8 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
     page.evaluate = unrelated_navigation
     approval_checks = []
     assert fixture.activate(lambda: approval_checks.append(True)) == "PROJECT_CONFIG_INSTALLED"
-    assert len(approval_checks) == 7
-    assert fixture.visits == [fixture.link, fixture.expected.project_url]
+    assert len(approval_checks) == 5  # Identity reads need no separate navigation grants.
+    assert fixture.visits == []
     assert fixture.context.pages == [page, other] and other.url != "https://example.test/before"
     assert fixture.skill.read_bytes() == procedure
     config, _ = fixture.resolve()
@@ -9688,7 +9700,7 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
     assert runtime.raw["ui_delivery"]["agy"]["model"] == "pinned-model"
     assert runtime.raw["ui_delivery"]["agy"]["effort"] == "medium"
     assert runtime.raw[r._PROJECT_WAKE].keys() == {
-        "schema", "project_id", "agy_skill_sha256", "chat_route_alias",
+        "schema", "project_id", "agy_skill_sha256",
     }
     request = r._ProjectDoorbell(runtime.registration.binding, runtime.project, "d" * 64,
                                  b"[AI COMMERCE PROJECT DECISION WAKE]\nfixture")
@@ -9730,7 +9742,7 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
         assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
         assert fixture.chrome.read_bytes() == legacy_bytes and fixture.enrollment.read_bytes() == enrollment_bytes
 
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_SELECTION_UNPROVEN$"):
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_ALIAS_UNPROVEN$"):
         fixture.activate()
     assert fixture.context.pages == [page, other]
     assert_unchanged()
@@ -9763,12 +9775,12 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
         fixture.context.pages.append(fixture.context.pages[0])
     elif fault == "competing-page-during-read":
         page, = fixture.context.pages
-        other = SimpleNamespace(url="https://example.test/idle")
-        fixture.context.pages.append(other)
+        conflict = fixture.expected.project_url.replace("a" * 32, "b" * 32)
+        other = fixture.add_page("https://example.test/idle", "c" * 32, project=conflict, canonical=conflict)
         evaluate = page.evaluate
 
         def competing_navigation(script, args):
-            other.url = fixture.expected.project_url
+            other.url = conflict
             return evaluate(script, args)
 
         page.evaluate = competing_navigation
@@ -9781,7 +9793,7 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
     elif fault == "near-project":
         url = fixture.expected.project_url.replace("/project", "1-ai-commerce/project")
         fixture.context.pages[0].url = url
-        fixture.row.update(url=url, project=url, canonical=fixture.expected.project_url)
+        fixture.row.update(url=url, canonical=fixture.expected.project_url)
     elif fault == "missing-agy-executable":
         setup = json.loads(fixture.enrollment.read_text(encoding="utf-8"))
         del setup["ui_delivery"]
@@ -9844,107 +9856,164 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
         assert f"PROJECT_ACTIVATION AGY_SKILL_DIGEST_UNVERIFIED {code}" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("redirect", ["different_conversation", "prefix_collision"])
-def test_synthetic_activation_holds_without_the_same_canonical_conversation(synthetic_project_activation, redirect):
-    f = synthetic_project_activation
-    if redirect == "different_conversation":
-        f.redirect[0] = f.redirect[0].rsplit("/", 1)[0] + "/38f5b358-ebe8-4de5-b21b-8a89d7ea2130"
-    else:
-        f.redirect[0] = f.redirect[0].replace(f.expected.project_id + "-", f.expected.project_id + "2-")
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_ALIAS_UNPROVEN$"):
-        f.activate()
-    assert f.visits == [f.link]
-    assert not f.config.exists() and not f.journal.exists() and f.supervisor.requests == []
-
-
-@pytest.mark.parametrize("on_chat", [False, True])
-def test_synthetic_activation_accepts_canonical_chat_without_alias(synthetic_project_activation, on_chat):
-    f = synthetic_project_activation
-    if on_chat:
-        f.context.pages[0].url = f.link
-        f.row.update(url=f.link, selected=False)
-    else:
-        f.redirect[0] = f.link
-    assert f.activate() == r._PROJECT_ACTIVATED
-    assert r._read_runtime_config(f.config, f.root).project.chat_route_alias is None
-    assert f.visits == ([] if on_chat else [f.link, f.expected.project_url])
-
-
-@pytest.mark.parametrize("unkeyed_turn_after_return", [False, True])
-def test_synthetic_activation_proves_alias_without_aria_current(
-        synthetic_project_activation, unkeyed_turn_after_return):
+@pytest.mark.parametrize("fault", ["different_conversation", "prefix_collision", "different_pin"])
+def test_synthetic_activation_holds_without_the_same_canonical_conversation(
+        synthetic_project_activation, fault):
     f = synthetic_project_activation
     page, = f.context.pages
-    url = f.expected.project_url
-    anchors = [SimpleNamespace(href=url, text="AI COMMERCE", aria_current=None),
-               SimpleNamespace(href=f.link, text="Existing conversation", aria_current=None)]
-    evaluate = page.evaluate
-    guard_calls = []
-
-    def read(script, args):
-        result = evaluate(script, args)
-        exact, = [anchor for anchor in anchors if anchor.text == "AI COMMERCE"]
-        selected = page.url == exact.href and exact.aria_current in ("page", "true")
-        returned = f.visits == [f.link, url]
-        unkeyed_turn = returned and unkeyed_turn_after_return
-        if script == r._PROJECT_ACTIVATION_PAGE:
-            result.update(project=exact.href, selected=selected, links=[a.href for a in anchors])
-            if args.get("activationHome"):
-                assert page.url == url and args["url"] == url and args["documentClock"] == f.row["clock"]
-                result["fresh"] = not unkeyed_turn and (not args["project"] or selected)
-            return result
-        assert args["text"] == ""
-        guard_calls.append((returned, script, args["project"]))
-        if script == r.cdp_doorbell._CHECK:
-            return "SURFACE_UNPROVEN" if args["project"] and not selected else result
-        return False if args["project"] and (not selected or unkeyed_turn) else result
-
-    page.evaluate = read
-    if unkeyed_turn_after_return:
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_FRESH_SURFACE_UNVERIFIED$"):
-            f.activate()
-        assert not f.config.exists() and not f.journal.exists()
-    else:
+    if fault == "different_pin":
+        page.url = f.slugged
+        f.row.update(url=page.url, associated=True)
         assert f.activate() == r._PROJECT_ACTIVATED
-        assert r._read_runtime_config(f.config, f.root).project == f.expected
-    assert f.visits == [f.link, url]
-    assert f.context.pages == [page] and page.url == url and f.supervisor.requests == []
-    scripts = (r.cdp_doorbell._CHECK, r.cdp_doorbell._PRE_STAGE_REFS)
-    assert guard_calls == [(returned, script, False) for returned in (False, True) for script in scripts]
+        page.url = f.slugged.replace("-ai-commerce/c/", "-different/c/")
+    elif fault == "prefix_collision":
+        page.url = f.slugged.replace(f.expected.project_id + "-", f.expected.project_id + "2-")
+    else:
+        page.url = f.slugged.rsplit("/", 1)[0] + "/38f5b358-ebe8-4de5-b21b-8a89d7ea2130"
+    f.row.update(url=page.url, associated=fault != "different_conversation")
+    before = f.config.read_bytes() if f.config.exists() else None
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_ALIAS_UNPROVEN$"):
+        f.activate()
+    assert (f.config.read_bytes() if f.config.exists() else None) == before
+    assert not f.visits and not f.journal.exists() and not f.supervisor.requests
 
 
-def test_synthetic_activation_preserves_project_draft_without_navigation(synthetic_project_activation):
+@pytest.mark.parametrize("surface", ["project", "project-slash", "home", "chat", "canonical-chat", "alias"])
+def test_synthetic_activation_reads_exact_identity_without_navigation(synthetic_project_activation, surface):
+    f = synthetic_project_activation
+    page, = f.context.pages
+    home = f.expected.project_url
+    page.url = {"project": home, "project-slash": home + "/", "home": "https://chatgpt.com/",
+                "chat": "https://chatgpt.com/c/" + f.link.rsplit("/", 1)[1],
+                "canonical-chat": f.link, "alias": f.slugged}[surface]
+    f.row.update(url=page.url, selected=False, associated=surface == "alias")
+    assert f.activate() == r._PROJECT_ACTIVATED
+    expected = f.alias_selection if surface == "alias" else f.expected
+    assert r._read_runtime_config(f.config, f.root).project == expected
+    first_config = f.config.read_bytes()
+    if surface == "alias":
+        # A later sidebar read preserves the existing configured pin.
+        page.url = f.row["url"] = "https://chatgpt.com/"
+        f.row["associated"] = False
+    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    assert f.config.read_bytes() == first_config and not f.visits and not f.supervisor.requests
+
+
+@pytest.mark.parametrize("ordinary_chat", [False, True])
+def test_synthetic_activation_preserves_project_draft_without_navigation(synthetic_project_activation, ordinary_chat):
     f = synthetic_project_activation
     page, = f.context.pages
     evaluate = page.evaluate
     page.draft = "owner draft"
 
+    if ordinary_chat:
+        page.url = f.row["url"] = "https://chatgpt.com/c/" + f.link.rsplit("/", 1)[1]
+
     def read(script, args):
-        if script == r.cdp_doorbell._CHECK:
-            assert page.draft == "owner draft"
-            return "DRAFT_PRESENT"
-        assert script == r._PROJECT_ACTIVATION_PAGE
+        assert script in (r._PROJECT_ACTIVATION_PAGE, r.cdp_doorbell._DOCUMENT_CLOCK)
         return evaluate(script, args)
 
     page.evaluate = read
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_FRESH_SURFACE_UNVERIFIED$"):
-        f.activate()
-    assert f.visits == [] and not f.config.exists()
-
-    f.row["links"] = []
     assert f.activate() == r._PROJECT_ACTIVATED
-    f.row["links"] = [f.link]
     assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
     assert f.context.pages == [page] and page.draft == "owner draft"
     assert f.visits == [] and f.supervisor.requests == []
 
 
+def test_synthetic_activation_deduplicates_project_pages_and_ignores_unrelated_tabs(synthetic_project_activation):
+    f = synthetic_project_activation
+    page, = f.context.pages
+    f.add_page(page.url + "/", "c" * 32, clock=1810)
+    unrelated_project = "https://chatgpt.com/g/g-p-other/project"
+    f.add_page(unrelated_project, "d" * 32, otherProject=True, canonical=unrelated_project)
+    other = f.add_page("https://example.test/idle", "e" * 32, project=None)
+    read = page.evaluate
+
+    def changing_inventory(script, args):
+        if other not in f.context.pages:
+            f.context.pages.append(other)
+        else:
+            other.url = "https://example.test/new-location"
+        return read(script, args)
+
+    page.evaluate = changing_inventory
+    f.context.pages.remove(other)
+    assert f.activate() == r._PROJECT_ACTIVATED
+    assert r._read_runtime_config(f.config, f.root).project == f.expected
+    assert not f.visits and not f.supervisor.requests
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("document", "DOCUMENT_DRIFT"), ("route", "DOCUMENT_DRIFT"),
+    ("second-id", "TARGET_AMBIGUOUS"),
+])
+def test_synthetic_activation_revalidates_chosen_document_before_write(
+        synthetic_project_activation, capsys, change, reason):
+    f = synthetic_project_activation
+    page, = f.context.pages
+    read = page.evaluate
+    observed = False
+
+    def observe(script, args):
+        nonlocal observed
+        observed = True
+        return read(script, args)
+
+    def authorize():
+        nonlocal observed
+        if not observed:
+            return
+        observed = False
+        if change == "document":
+            page.target_id = "e" * 32
+        elif change == "route":
+            page.url = f.row["url"] = f.link
+        else:
+            conflict = "https://chatgpt.com/g/g-p-conflicting/project"
+            f.add_page(conflict, "e" * 32, project=conflict, canonical=conflict)
+
+    page.evaluate = observe
+    with pytest.raises(r.RuntimeHold):
+        f.activate(authorize)
+    diagnostic = capsys.readouterr().err
+    assert any(line.startswith("PROJECT_ACTIVATION PROJECT_SELECTION PROJECT_") and line.endswith(" " + reason)
+               for line in diagnostic.splitlines())
+    assert f.expected.project_url not in diagnostic and "g-p-conflicting" not in diagnostic
+    assert not f.config.exists() and not f.journal.exists() and not f.visits and not f.supervisor.requests
+
+
+@pytest.mark.parametrize(("account", "selected", "code"), [
+    (False, True, "PROJECT_ACCOUNT_UNPROVEN"), (True, False, "PROJECT_SELECTION_UNPROVEN"),
+])
+def test_synthetic_activation_preserves_account_pin_and_current_selection(
+        synthetic_project_activation, account, selected, code):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    config = json.loads(f.config.read_bytes())
+    config[r._PROJECT_WAKE]["account_id"] = "pinned-owner"
+    f.supervisor.i["save"](f.config, config)
+    f.row.update(accountMatches=account, selected=selected)
+    page, = f.context.pages
+    read = page.evaluate
+
+    def check_pin(script, args):
+        if script == r._PROJECT_ACTIVATION_PAGE:
+            assert args["account_id"] == "pinned-owner"
+        return read(script, args)
+
+    page.evaluate = check_pin
+    before = f.config.read_bytes()
+    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+        f.activate()
+    assert f.config.read_bytes() == before and not f.visits and not f.supervisor.requests
+
+
 @pytest.mark.parametrize(("fault", "code"), [
     ("nonblank", "PROJECT_FRESH_SURFACE_UNVERIFIED"),
-    ("duplicate-link", "PROJECT_SELECTION_UNPROVEN"),
+    ("conflicting-links", "PROJECT_SELECTION_UNPROVEN"),
     ("wrong-link", "PROJECT_SELECTION_UNPROVEN"),
     ("login", "PROJECT_SELECTION_UNPROVEN"),
-    ("draft", "PROJECT_FRESH_SURFACE_UNVERIFIED"),
+    ("no-link", "PROJECT_SELECTION_UNPROVEN"),
     ("foreign", "PROJECT_SELECTION_UNPROVEN"),
     ("wrong-readback", "PROJECT_SELECTION_UNPROVEN"),
 ])
@@ -9952,21 +10021,22 @@ def test_project_setup_home_navigation_fences(fault, code, synthetic_project_act
     f = synthetic_project_activation
     page, = f.context.pages
     page.url = "https://chatgpt.com/"
-    f.row.update(url=page.url, links=[])
+    f.row.update(url=page.url)
     if fault == "nonblank":
         page.url = f.row["url"] = "about:blank"
         f.row["blank"] = False
-    elif fault == "duplicate-link":
-        f.row["project"] = None  # The page guard observed multiple exact-name links.
+    elif fault == "conflicting-links":
+        f.row.update(project=None, ambiguousProject=True)
     elif fault == "wrong-link":
         f.row["project"] = "https://chatgpt.com/g/ai-commerce/project"
     elif fault == "login":
         f.row["blocked"] = True
-    elif fault == "draft":
-        f.row["fresh"] = False
+    elif fault == "no-link":
+        f.row["project"] = None
     elif fault == "foreign":
         page.url = f.row["url"] = "https://example.invalid/"
     else:
+        page.url = f.row["url"] = "about:blank"
         goto = page.goto
 
         def redirected(target, **options):
@@ -9976,7 +10046,7 @@ def test_project_setup_home_navigation_fences(fault, code, synthetic_project_act
         page.goto = redirected
     with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
         f.activate()
-    assert f.visits == ([f.expected.project_url] if fault == "wrong-readback" else [])
+    assert f.visits == (["https://chatgpt.com/"] if fault == "wrong-readback" else [])
     assert f.context.pages == [page] and f.supervisor.requests == []
     assert not f.config.exists() and not f.journal.exists()
 
@@ -10229,7 +10299,7 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     assert skills[1].read_bytes() == procedure + b"\n"
     skills[1].write_bytes(procedure)
     assert (config.read_bytes(), f.journal.read_bytes()) == (config_bytes, journal_bytes)
-    assert f.visits == (["https://chatgpt.com/"] if deployment_bound else []) + [f.expected.project_url]
+    assert f.visits == (["https://chatgpt.com/"] if deployment_bound else [])
     assert f.context.pages == [page] and len(s.requests) == 1 and len(completed) == 1
     assert {path: path.read_bytes() for path in pinned} == pinned
 
@@ -10785,10 +10855,13 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
             assert chrome.run_once(start_after=float("-inf")).code == "CHROME_OWNED"
 
     monkeypatch.setattr(r, "_install_project_file", install_and_observe)
+    page, = f.context.pages
+    page.url = f.row["url"] = "https://chatgpt.com/c/" + f.link.rsplit("/", 1)[1]
+    page.draft = "owner draft"
     assert f.activate(setup_source_history=lambda: personal._project_setup_source_history(f.root, source)) == (
         r._PROJECT_ACTIVATED)
     assert clears == ["LaunchPending", key] and key not in f.deployment and not s.requests
-    assert f.visits == [f.link, f.expected.project_url]
+    assert not f.visits and page.draft == "owner draft"
     assert f.skill.read_bytes() == r._PROJECT_AGY_PROCEDURE.encode("utf-8")
     assert r._read_runtime_config(f.config, f.root).project == f.expected
     assert f.journal.exists()
@@ -10814,6 +10887,116 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
     assert s.i["process"] == process and not s.requests
     assert f.enrollment.read_bytes() == enrollment_bytes and not enrolled.journal.path.exists()
     assert f.deployment["HistoricalReceipt"] == "CHROME_LAUNCH_RECONCILE_REQUIRED"
+
+
+@pytest.mark.parametrize("association", ["verified", "ambiguous", "configured"])
+def test_activated_project_operational_wake_observes_first_send_without_replay(
+        project_wake, request, monkeypatch, association):
+    from itertools import count
+
+    f = request.getfixturevalue("synthetic_project_activation")
+    doorbell = r.cdp_doorbell
+    old, = f.context.pages
+    old.draft = "owner draft"
+    old.url = f.row["url"] = f.slugged if association == "configured" else (
+        "https://chatgpt.com/c/" + f.link.rsplit("/", 1)[1])
+    f.row["associated"] = association == "configured"
+    assert f.activate() == r._PROJECT_ACTIVATED
+    config_bytes = f.config.read_bytes()
+    runtime = r._read_runtime_config(f.config, f.root)
+    selection = f.alias_selection if association == "configured" else f.expected
+    assert runtime.project == selection
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED"
+    assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+    demand = _seed_offline_project_demand(runtime, project_wake)
+    runtime.journal.record_decision_demand(runtime.registration, demand, principal=runtime.principal)
+
+    uuid = "00000000-0000-0000-0000-000000000099"
+    server = f.slugged.rsplit("/", 1)[0] + "/" + uuid
+    canonical = f.link.rsplit("/", 1)[0] + "/" + uuid
+    events = []
+    original_read = old.evaluate
+
+    def read_old(script, args=None):
+        if script == doorbell._PROJECT_COMPETING_TURN:
+            assert association == "configured" and args["url"] == old.url
+            return False
+        return original_read(script, args)
+
+    old.evaluate = read_old
+
+    class FreshPage:
+        url = "about:blank"
+        target_id = "c" * 32
+        text = None
+
+        def goto(self, url, *, wait_until, timeout):
+            assert (url, wait_until, timeout) == (selection.project_url, "load", 10000)
+            self.url = url
+            events.append("load")
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return 1900
+            assert self.url == args["url"] and args["documentClock"] == 1900
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                assert self.text is None
+                self.text = args["text"]
+                events.append("stage")
+                return True
+            if script == doorbell._CLICK:
+                assert self.text == args["text"]
+                events.append("send")
+                self.url = server
+                return []
+            assert args["canonicalChatUrl"] == canonical and self.text == args["text"]
+            if script == doorbell._PROJECT_ALIAS_ASSOCIATION:
+                return association == "verified"
+            assert script == doorbell._EXISTING_USER_TURN
+            return "first-project-turn"
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 3000, 100)
+
+    def new_page():
+        assert events == []
+        fresh = FreshPage()
+        f.context.pages.append(fresh)
+        return fresh
+
+    f.context.new_page = new_page
+    ticks = count(step=6)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_wake.project_ui)
+    monkeypatch.setattr(r, "_launch_agy", lambda *_args, **_kwargs: r._AgyOutcome("AGY_LAUNCH_NOT_ATTEMPTED", 0))
+
+    def saved_wake():
+        with closing(sqlite3.connect(runtime.journal.path)) as db:
+            row, = db.execute("SELECT record FROM project_wakes").fetchone()
+        return json.loads(row)
+
+    result = r._run_project_wake(chrome, health)
+    saved = saved_wake()
+    if association == "ambiguous":
+        assert (result.status, result.code) == ("UNKNOWN_EFFECT", "PROJECT_ALIAS_RECONCILE_REQUIRED")
+        assert saved["phase"] == "SEND_RESERVED" and saved["chat_url"] is None
+        retry = r._run_project_wake(chrome, health)
+        assert (retry.status, retry.code, retry.replayed) == (result.status, result.code, True)
+    else:
+        assert (result.status, result.code) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED)
+        assert saved["phase"] == "UI_TURN_OBSERVED" and saved["turn_ref"] == "first-project-turn"
+        assert saved["chat_url"] == (server if association == "configured" else canonical)
+        assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+    assert saved_wake() == saved and events == ["load", "stage", "send"]
+    assert f.config.read_bytes() == config_bytes and old.draft == "owner draft"
+    assert not f.visits and not f.supervisor.requests
 
 
 @pytest.mark.parametrize("fault", ["stale-browser", "future-browser", "wrong-pin", "reserved", "active-task",
@@ -11938,6 +12121,31 @@ def project_wake(ingress, monkeypatch):
                            restart_browser=restart_browser, owned_chrome_process=owned_chrome_process)
 
 
+def _seed_offline_project_demand(runtime, work):
+    """Copy the independently verified offline EF02 fixture into the Project journal."""
+    journal, registration, principal = runtime.journal, runtime.registration, runtime.principal
+    identity = work.demand.coverage[0].identity
+    with closing(sqlite3.connect(work.journal.path.as_uri() + "?mode=ro", uri=True)) as db:
+        source, raw_record = db.execute(
+            "SELECT source_event, record FROM execution_source_events JOIN source_identities USING(source_key) "
+            "JOIN events USING(event_key) WHERE source_key=?", (identity.key,)).fetchone()
+    record = json.loads(raw_record)
+    event = r.Event(**record["event"])
+    key = event.key(registration)
+    with journal.locked(registration) as (txn, data):
+        data["events"][key] = record
+        data["source_identities"][identity.key] = (key, asdict(identity))
+        assert txn.stage_execution_source(data, r.SourceEvent(identity, event.payload_sha256, event), json.loads(source))
+        txn.write(data)
+    execution = journal.admit_execution(registration, execution_request(), principal=principal)
+    journal.record_execution_attempt(registration, execution_attempt(execution, attempt="attempt-17"),
+                                     principal=principal)
+    evidence = journal.decision_source_evidence(registration, identity, principal=principal)
+    coverage, = (item.coverage for item in evidence if item.lineage.execution_id == execution)
+    assert coverage.selector == work.demand.coverage[0].selector
+    return replace(work.demand, execution_id=execution, coverage=(coverage,))
+
+
 @pytest.mark.parametrize(("policy", "uncertain"), [
     ("demand-start", False), ("demand-start", True), ("observe", False), ("paused", False),
 ])
@@ -11963,27 +12171,7 @@ def test_project_demand_starts_only_for_eligible_persisted_work(
     assert r._run_project_wake(chrome, health).code == waiting
     assert s.requests == []
 
-    # Seed the Project journal with the independently verified offline EF02 fixture.
-    identity = work.demand.coverage[0].identity
-    with closing(sqlite3.connect(work.journal.path.as_uri() + "?mode=ro", uri=True)) as db:
-        source, raw_record = db.execute(
-            "SELECT source_event, record FROM execution_source_events JOIN source_identities USING(source_key) "
-            "JOIN events USING(event_key) WHERE source_key=?", (identity.key,)).fetchone()
-    record = json.loads(raw_record)
-    event = r.Event(**record["event"])
-    key = event.key(registration)
-    with journal.locked(registration) as (txn, data):
-        data["events"][key] = record
-        data["source_identities"][identity.key] = (key, asdict(identity))
-        assert txn.stage_execution_source(data, r.SourceEvent(identity, event.payload_sha256, event), json.loads(source))
-        txn.write(data)
-    execution = journal.admit_execution(registration, execution_request(), principal=principal)
-    journal.record_execution_attempt(registration, execution_attempt(execution, attempt="attempt-17"),
-                                     principal=principal)
-    evidence = journal.decision_source_evidence(registration, identity, principal=principal)
-    coverage, = (item.coverage for item in evidence if item.lineage.execution_id == execution)
-    assert coverage.selector == work.demand.coverage[0].selector
-    demand = replace(work.demand, execution_id=execution, coverage=(coverage,))
+    demand = _seed_offline_project_demand(runtime, work)
     journal.record_decision_demand(registration, replace(demand, revision="record-only", classification="RECORD_ONLY"),
                                    principal=principal)
     assert r._run_project_wake(chrome, health).code == waiting

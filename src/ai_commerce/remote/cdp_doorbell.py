@@ -54,7 +54,17 @@ _WORK = '[data-workspace-type="team"], [data-workspace-type="enterprise"], [data
 
 # All page-side scripts return bounded status codes, never transcript contents,
 # cookies, account data or ChatGPT response text.
-_GUARD = """
+_PROJECT_LINK_NORMALIZATION = """
+const normalizeProjectLocation = (url, activation) =>
+  activation && url !== 'https://chatgpt.com/' ? url.replace(/\\/$/, '') : url;
+const exactLinkHref = node => {
+  const raw = node.getAttribute('href');
+  if (!raw) return '';
+  const expected = raw.startsWith('/') && !raw.startsWith('//') ? 'https://chatgpt.com' + raw : raw;
+  return node.href === expected ? expected : '';
+};
+"""
+_GUARD = _PROJECT_LINK_NORMALIZATION + """
 const visible = sel => [...document.querySelectorAll(sel)].filter(
  e => e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible');
 const composerSel = args.composer, sendSel = args.send;
@@ -114,9 +124,10 @@ const sameDocument = () => !args.documentClock || performance.timeOrigin === arg
 const sameRoute = () => args.documentClock ? location.href === args.url :
   location.href.replace(/\\/$/,'') === args.url;
 const projectLinks = () => visible('a[href]').filter(link => link.innerText.trim() === 'AI COMMERCE');
+// home is the canonical URL from the validated Project selection.
 const projectSelection = (home, links = projectLinks()) =>
- links.length === 1 && links[0].href === home &&
- (location.href !== home || ['page', 'true'].includes(links[0].getAttribute('aria-current')));
+ links.length > 0 && links.every(link => normalizeProjectLocation(exactLinkHref(link), true) === home) &&
+ (location.href !== home || links.some(link => ['page', 'true'].includes(link.getAttribute('aria-current'))));
 const projectMatches = () => !args.project || (args.projectHome ?
  projectSelection(args.projectHome) : !!args.account_id);
 const accountMatches = () => {
@@ -199,6 +210,31 @@ _ARGS = {
     "composer": _COMPOSER, "send": _SEND, "stop": _STOP,
     "login": _LOGIN, "work": _WORK,
 }
+
+_PROJECT_LINK_EVIDENCE = """
+const canonicalLocations = activation => [...new Set(
+  [...document.querySelectorAll('link[rel="canonical"][href]')].map(
+    node => normalizeProjectLocation(exactLinkHref(node), activation)))];
+const projectNavigationLinks = () => [...document.querySelectorAll('nav a[href], aside a[href]')].filter(
+  node => !node.closest('main [data-message-author-role], main [data-user-message-bubble]'));
+const exactProjectConversation = (canonical, observed, activation = false) => {
+  const current = normalizeProjectLocation(observed, activation);
+  const uuid = canonical.split('/').pop();
+  const links = projectNavigationLinks().filter(
+    node => typeof node.href === 'string' &&
+      node.href.split(/[?#]/, 1)[0].replace(/\\/$/, '').endsWith('/c/' + uuid));
+  const hrefs = links.map(node => normalizeProjectLocation(exactLinkHref(node), activation));
+  const locations = canonicalLocations(activation);
+  return hrefs.includes(canonical) && hrefs.every(href => href === canonical || href === current) &&
+    locations.length <= 1 && locations.every(href => href === canonical || href === current);
+};
+"""
+_PROJECT_ALIAS_ASSOCIATION = "(args) => { " + _GUARD + _PROJECT_LINK_EVIDENCE + """
+  return sameDocument() && sameRoute() && projectMatches() && accountMatches() && !surfaceBlocked() &&
+    projectNavigationLinks().some(node => node.innerText?.trim() === 'AI COMMERCE' &&
+      exactLinkHref(node) === args.projectHome) &&
+    exactProjectConversation(args.canonicalChatUrl, args.url);
+}"""
 
 _CHECK = "(args) => { " + _GUARD + """
  const result = inspect();
@@ -1196,6 +1232,16 @@ class ProjectSelection:
                 return match[1]
         return None
 
+    def _alias_candidate(self, url: str) -> str | None:
+        """Return a syntactic candidate. Callers still need exact conversation evidence."""
+        match = _CHAT.fullmatch(url) if type(url) is str else None
+        if match is not None:
+            route, segment = url.split("/")[3:5]
+            if route == "g" and len(segment) <= 256 and re.fullmatch(
+                    re.escape(self.project_id) + r"-[a-z0-9]+(?:-[a-z0-9]+)*", segment):
+                return match[1]
+        return None
+
 
 class LocalChromeDoorbellAdapter:
     """UI-only exact-chat doorbell, explicitly opt-in, without semantic authority."""
@@ -1340,8 +1386,23 @@ class LocalChromeDoorbellAdapter:
                     unverified_alias = False
                     server_pages = [(page, url, chat_id) for page, url in pages
                                     if (chat_id := selection.chat_id(url)) is not None]
-                    if len(server_pages) > 64:
+                    alias_pages = [(page, url, chat_id) for page, url in pages
+                                   if selection.chat_route_alias is None and known_url is None
+                                   and (chat_id := selection._alias_candidate(url)) is not None]
+                    if len(server_pages) + len(alias_pages) > 64:
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                    for page, url, chat_id in alias_pages:
+                        identity, clock = witness(page, url)
+                        canonical = f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"
+                        read_args = {**args, "url": url, "documentClock": clock, "canonicalChatUrl": canonical}
+                        if page.evaluate(_PROJECT_ALIAS_ASSOCIATION, {**read_args, "projectHome": start_url}) is True:
+                            server_pages.append((page, url, chat_id))
+                        elif identity == document:
+                            ref = page.evaluate(_EXISTING_USER_TURN, read_args)
+                            if ref == "AMBIGUOUS PROJECT TURN":
+                                raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                            unverified_alias |= (type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
+                                                 and ref not in prior_refs and witness(page, url) == (identity, clock))
                     for page, url, chat_id in server_pages:
                         identity, clock = witness(page, url)
                         read_args = {**args, "url": url, "documentClock": clock,
@@ -1357,23 +1418,15 @@ class LocalChromeDoorbellAdapter:
                             raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
                         if (type(ref) is str and _UI_TURN_REF.fullmatch(ref) and ref not in prior_refs and
                                 witness(page, url) == (identity, clock)):
-                            matches.append((url, ref))
-                    if selection.chat_route_alias is None and known_url is None:
-                        for page, url in pages:
-                            if type(url) is not str or not _CHAT.fullmatch(url):
-                                continue
-                            route, segment = url.split("/")[3:5]
-                            if route != "g" or re.fullmatch(
-                                    re.escape(selection.project_id) + r"-[a-z0-9]+(?:-[a-z0-9]+)*", segment) is None:
-                                continue
-                            identity, clock = witness(page, url)
-                            if identity != document:
-                                continue
-                            # This route is only a reconciliation lead. An exact turn on the
-                            # original document cannot itself establish the Project alias.
-                            ref = page.evaluate(_EXISTING_USER_TURN, {**args, "url": url, "documentClock": clock})
-                            unverified_alias |= (type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
-                                                 and ref not in prior_refs and witness(page, url) == (identity, clock))
+                            if selection.chat_id(url) is not None:
+                                matches.append((page, url, identity, url, ref))
+                            elif page.evaluate(_PROJECT_ALIAS_ASSOCIATION,
+                                               {**read_args, "projectHome": start_url}) is True:
+                                # Persist the proven canonical conversation. The observed slug
+                                # is scoped to this document and grants no reusable route pin.
+                                matches.append((page, url, identity, read_args["canonicalChatUrl"], ref))
+                            else:
+                                unverified_alias = True
                     revalidate()
                     if pages != [(page, page.url) for page in context.pages] or browser.contexts != [context]:
                         return None, False
@@ -1394,7 +1447,8 @@ class LocalChromeDoorbellAdapter:
                                 time.sleep(0.1)
                             confirmed, _ = correlate()
                             if confirmed == result:
-                                return LocalUISendResult(code, staged=possible_send, chat_url=result[0], turn_ref=result[1])
+                                _, _, _, chat_url, ref = result
+                                return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
                             if confirmed is not None:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                         if time.monotonic() >= deadline:
