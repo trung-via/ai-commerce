@@ -3943,7 +3943,7 @@ def supervisor(r3a_ingress, monkeypatch):
         active=False, slots=0, pending=False, task_pending=False, session=7, logon=1,
         task="DEMAND_READY", journal="FRESH", read_code="ALREADY_ENROLLED", d5="ABSENT", d5_isolation=None,
         launch_busy=False,
-        start=None, on_read=None,
+        start=None, on_read=None, launch_marker=None, owned_history="READY HIST_EXIT_0 SUCCESS",
     )
     stops, ticks = [], []
     clock = SimpleNamespace(now=0.0, on_wait=None)
@@ -3970,8 +3970,11 @@ def supervisor(r3a_ingress, monkeypatch):
         i["save"](i["config_path"], i["config"])
 
     def start_owned():
+        nonlocal filetime
         # Reuse the PID with a different creation timestamp each time.
-        i["process"]["CreationDate"] = f"2026-11-19T00:00:{len(requests):02d}.0000000Z"
+        created = f"2026-11-18T00:00:{len(requests) + 1:02d}.0000000Z"
+        i["process"]["CreationDate"] = created
+        filetime = acq._creation_ticks(created) + 1
         set_owned(True)
         return "START_REQUESTED"
 
@@ -3990,7 +3993,7 @@ def supervisor(r3a_ingress, monkeypatch):
         elif (args[-1] == acq._CLEAN_9444_TASK_READ_SCRIPT or
               input == acq._CLEAN_9444_PROJECT_TASK_READ.encode("utf-8")):
             assert env["AI_COMMERCE_TASK_INSTALL"] == "0" and env["AI_COMMERCE_TASK_START_SESSION"] == ""
-            code = state.read_code
+            code = state.owned_history if env.get("AI_COMMERCE_TASK_PROJECT_OWNED_RECONCILE") else state.read_code
         else:
             assert (args[-1] == acq._CLEAN_9444_TASK_SCRIPT or
                     input == acq._CLEAN_9444_PROJECT_TASK_START.encode("utf-8"))
@@ -4049,6 +4052,9 @@ def supervisor(r3a_ingress, monkeypatch):
     monkeypatch.setattr(acq, "_clean_pending", lambda name: state.task_pending)
     monkeypatch.setattr(acq, "_clean_autostart_marker", lambda: "PRESENT" if state.task_pending else "ABSENT")
     monkeypatch.setattr(acq, "_clean_launch_pending", lambda: state.pending)
+    monkeypatch.setattr(acq, "_clean_pending_marker", lambda name: (
+        state.launch_marker or ("PRESENT" if state.pending else "ABSENT")) if name == "LaunchPending"
+        else ("PRESENT" if state.task_pending else "ABSENT"))
     monkeypatch.setattr(acq.subprocess, "run", task_transport)
     monkeypatch.setattr(r, "time_ns", lambda: (filetime - 116444736000000000) * 100)
     monkeypatch.setattr(r, "monotonic", lambda: clock.now)
@@ -6655,6 +6661,9 @@ def test_protected_enrollment_from_absent_state_to_same_journal_runtime(autonomo
     operational, observed = r._observe_only_config(path, root, owner, lambda: False, protected=True)
     assert isinstance(operational, r._SupervisorChrome) and observed == pin
     assert path == e.path and operational.runtime.journal.path == e.journal and e.origin() == origin
+    assert r._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True, deployment_only=True) == (
+        path, r._deployment_config(path, root, owner)[0],
+    )
 
 
 def test_autonomous_enrollment_resumes_pre_effect_on_original_marker(autonomous_enrollment):
@@ -9638,7 +9647,8 @@ def test_synthetic_activation_stops_when_verified_9444_profile_drifts(synthetic_
     assert not f.config.exists() and not f.journal.exists() and not f.visits and not f.supervisor.requests
 
 
-def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synthetic_project_activation, capsysbinary):
+def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
+        synthetic_project_activation, capsysbinary, monkeypatch):
     fixture = synthetic_project_activation
     assert main(["project-agy-procedure"]) == 0
     procedure = capsysbinary.readouterr().out
@@ -9648,10 +9658,21 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synt
     legacy_bytes = fixture.chrome.read_bytes()
     enrollment_bytes = fixture.enrollment.read_bytes()
     assert fixture.resolve()[0] == fixture.chrome
+    page, = fixture.context.pages
+    other = SimpleNamespace(url="https://example.test/before")
+    fixture.context.pages.append(other)
+    evaluate = page.evaluate
+
+    def unrelated_navigation(script, args):
+        other.url = f"https://example.test/{fixture.row['clock']}"
+        return evaluate(script, args)
+
+    page.evaluate = unrelated_navigation
     approval_checks = []
     assert fixture.activate(lambda: approval_checks.append(True)) == "PROJECT_CONFIG_INSTALLED"
     assert len(approval_checks) == 7
     assert fixture.visits == [fixture.link, fixture.expected.project_url]
+    assert fixture.context.pages == [page, other] and other.url != "https://example.test/before"
     assert fixture.skill.read_bytes() == procedure
     config, _ = fixture.resolve()
     assert config == fixture.config
@@ -9693,18 +9714,37 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(synt
     config_bytes, journal_bytes = fixture.config.read_bytes(), fixture.journal.read_bytes()
     assert fixture.activate() == "PROJECT_CONFIG_ALREADY_INSTALLED"
     other_route = "https://chatgpt.com/g/g-p-" + "b" * 32 + "/project"
-    fixture.context.pages[0].url = other_route
+    page.url = other_route
     fixture.row.update(url=other_route, project=other_route, canonical=other_route)
+    visits, deployment = list(fixture.visits), dict(fixture.deployment)
+
+    def forbidden_write(*args, **kwargs):
+        pytest.fail("wrong Project attempted a write")
+
+    monkeypatch.setattr(r, "_install_project_file", forbidden_write)
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", forbidden_write)
+
+    def assert_unchanged():
+        assert fixture.visits == visits and fixture.supervisor.requests == []
+        assert fixture.deployment == deployment and fixture.skill.read_bytes() == procedure
+        assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
+        assert fixture.chrome.read_bytes() == legacy_bytes and fixture.enrollment.read_bytes() == enrollment_bytes
+
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_SELECTION_UNPROVEN$"):
+        fixture.activate()
+    assert fixture.context.pages == [page, other]
+    assert_unchanged()
+    fixture.context.pages.remove(other)
+    page.evaluate = evaluate
     with pytest.raises(r.RuntimeHold, match="^PROJECT_ALIAS_UNPROVEN$"):
         fixture.activate()
-    assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
-    assert fixture.chrome.read_bytes() == legacy_bytes
-    assert fixture.enrollment.read_bytes() == enrollment_bytes and fixture.supervisor.requests == []
+    assert_unchanged()
 
 
 @pytest.mark.parametrize(("fault", "code"), [
     ("login", "PROJECT_SELECTION_UNPROVEN"),
     ("ambiguous-pages", "PROJECT_SELECTION_UNPROVEN"), ("wrong-project", "PROJECT_SELECTION_UNPROVEN"),
+    ("competing-page-during-read", "PROJECT_SELECTION_UNPROVEN"),
     ("invalid-alias", "PROJECT_ALIAS_UNPROVEN"),
     ("missing-agy-executable", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
     ("different-agy-bytes", "PROJECT_AGY_SKILL_SETUP_REQUIRED"),
@@ -9721,6 +9761,17 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
         fixture.row["blocked"] = True
     elif fault == "ambiguous-pages":
         fixture.context.pages.append(fixture.context.pages[0])
+    elif fault == "competing-page-during-read":
+        page, = fixture.context.pages
+        other = SimpleNamespace(url="https://example.test/idle")
+        fixture.context.pages.append(other)
+        evaluate = page.evaluate
+
+        def competing_navigation(script, args):
+            other.url = fixture.expected.project_url
+            return evaluate(script, args)
+
+        page.evaluate = competing_navigation
     elif fault == "wrong-project":
         fixture.row["project"] = None
     elif fault == "invalid-alias":
@@ -10010,7 +10061,16 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     def track_task(owner, target, candidates, **kwargs):
         nonlocal preflight
         scope = (owner, target, candidates, kwargs["action_pin"])
-        if kwargs.get("project_launcher_result_only") is True:
+        if kwargs.get("project_owned_reconcile"):
+            assert scope == preflight and s.i["inventory"]["listeners"]
+            assert kwargs["install"] is False and not kwargs.get("start")
+            assert len(waits) in (3, 4)
+            task_calls.append("active-read" if s.slot.pending else "reconciliation-read")
+            with monkeypatch.context() as reading:
+                if s.slot.pending:
+                    reading.setattr(s.slot, "owned_history", "ACTIVE HIST_RUNNING UNKNOWN")
+                return task(owner, target, candidates, **kwargs)
+        if kwargs.get("project_launcher_result_only"):
             assert task_calls == ["preflight-read", "start"] and not waits
             assert not s.i["inventory"]["processes"] and not s.i["inventory"]["listeners"]
             requested = json.loads(f.deployment[r._PROJECT_SETUP_START])
@@ -10027,10 +10087,6 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
         if kwargs.get("start"):
             assert scope == preflight
             task_calls.append("start")
-        elif r._PROJECT_SETUP_START in f.deployment:
-            assert scope == preflight
-            assert len(waits) == 4 and s.i["inventory"]["listeners"] and not s.slot.pending
-            task_calls.append("reconciliation-read")
         else:
             assert owner == f.owner
             preflight = scope
@@ -10050,7 +10106,8 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     def delay(seconds):
         waits.append(seconds)
         s.clock.now += seconds
-        assert len(s.requests) == 1 and task_calls == ["preflight-read", "start", "launcher-result-read"]
+        assert len(s.requests) == 1 and task_calls == ["preflight-read", "start", "launcher-result-read"] + (
+            ["active-read"] if len(waits) == 4 else [])
         assert json.loads(f.deployment[r._PROJECT_SETUP_START])["phase"] == "REQUESTED"
         if len(waits) == 1:
             s.start_owned()
@@ -10107,12 +10164,12 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
 
     s.clock.on_wait = activate_between_ticks
     old = r.run_supervisor(legacy, f.root, _deployment=deployment, max_ticks=2, idle_seconds=1)
-    assert old.code == "LOCAL_CONFIG_CHANGED"
+    assert old.code == ("CHROME_OWNED" if deployment_bound else "LOCAL_CONFIG_CHANGED")
     assert any(row["mode"] == r._CHROME_HEALTH_ONLY and row["health"] == "CHROME_ABSENT" for row in health)
     assert (f.deployment.get("Health") is None) == deployment_bound
     assert len(waits) == 4 and churn == [True]
-    assert task_calls == ["preflight-read", "start", "launcher-result-read",
-                          "reconciliation-read", "reconciliation-read"]
+    assert task_calls == ["preflight-read", "start", "launcher-result-read", "active-read",
+                          "reconciliation-read", "reconciliation-read", "reconciliation-read"]
     assert len(completed) == 1 and r._PROJECT_SETUP_START not in f.deployment
     assert not f.journal.exists()
 
@@ -10317,7 +10374,7 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     def store(name, value):
         if name == r._PROJECT_SETUP_START and value is None:
             assert f.resolve() == (legacy_path, legacy_pin)
-            assert f.skill.is_file() and not f.config.exists() and not f.journal.exists()
+            assert not f.skill.exists() and not f.config.exists() and not f.journal.exists()
             raw = f.deployment[name]
             assert json.loads(raw)["phase"] == "REQUESTED"
             completed.append(raw)
@@ -10347,7 +10404,9 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     assert completed == [raw]
     f.deployment[r._PROJECT_SETUP_START] = raw
     with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
-        r._reconcile_project_setup_start(chrome, f.owner, f.desktop, "0" * 40, lambda: None)
+        r._reconcile_project_setup_start(
+            chrome.sender, f.owner, f.desktop, "0" * 40, lambda: None,
+            raw=raw, snapshot=chrome.sender.lifecycle_snapshot(hostops=True))
     assert f.deployment[r._PROJECT_SETUP_START] == raw
     target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
     shell = acq._demand_powershell(f.owner, target, candidates)
@@ -10358,7 +10417,9 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     historical_raw = r._continuity_json(historical)
     f.deployment[r._PROJECT_SETUP_START] = historical_raw
     with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
-        r._reconcile_project_setup_start(chrome, f.owner, f.desktop, source_sha, lambda: None)
+        r._reconcile_project_setup_start(
+            chrome.sender, f.owner, f.desktop, source_sha, lambda: None,
+            raw=historical_raw, snapshot=chrome.sender.lifecycle_snapshot(hostops=True))
     assert f.deployment[r._PROJECT_SETUP_START] == historical_raw
     assert f.activate() == r._LAUNCH_UNKNOWN
     assert f.deployment[r._PROJECT_SETUP_START] == historical_raw
@@ -10403,8 +10464,8 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
     start_script = acq._CLEAN_9444_PROJECT_TASK_START.encode()
     demand_calls = [item for item in transport.call_args_list if item.kwargs.get("input") in (read, start_script)]
     assert [item.kwargs["input"] for item in demand_calls] == ([read, start_script] if uncertain else
-                                                              [read, start_script, read, read])
-    assert choose.call_args_list == [call(first_only=True)] * len(demand_calls)
+                                                              [read, start_script, read, read, read])
+    assert choose.call_args_list == [call(first_only=True)] * (2 if uncertain else 4)
     assert len({item.args[0][0] for item in demand_calls}) == 1
     assert len({item.kwargs["env"]["AI_COMMERCE_TASK_ARGUMENTS"] for item in demand_calls}) == 1
     diagnostic = "PROJECT_SETUP_START CALL_BOUNDARY START\n"
@@ -10415,7 +10476,8 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
     else:
         diagnostic += ("PROJECT_DEMAND_NATIVE START START_REQUESTED\n"
                        "PROJECT_SETUP_START CALL_BOUNDARY START_REQUESTED\n"
-                       "PROJECT_SETUP_START OBSERVATION OWNED\n")
+                       "PROJECT_SETUP_START OBSERVATION OWNED\n"
+                       "PROJECT_CHROME_RECONCILE OWNED SUCCESS\n")
     assert capsys.readouterr().err == diagnostic
     target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
     shell = acq._demand_powershell(f.owner, target, candidates)
@@ -10443,17 +10505,19 @@ def test_synthetic_setup_chrome_preserves_requested_marker_on_process_replacemen
     s = f.supervisor
     s.set_owned(False)
     s.slot.start = s.start_owned
-    prepare = r._prepare_project_agy
     observed = []
 
-    def replace_chrome(*args):
-        prepare(*args)
-        observed.append(f.deployment[r._PROJECT_SETUP_START])
-        s.i["process"]["CreationDate"] = "2026-11-19T00:01:00.0000000Z"
+    def replace_chrome():
+        if r._PROJECT_SETUP_START in f.deployment:
+            marker = f.deployment[r._PROJECT_SETUP_START]
+            if json.loads(marker)["phase"] == "REQUESTED":
+                observed.append(marker)
+                pid = s.i["process"]["ProcessId"] + 1
+                s.i["inventory"].update(
+                    listeners=[dict(s.i["inventory"]["listeners"][0], OwningProcess=pid)],
+                    processes=[dict(s.i["process"], ProcessId=pid)])
 
-    monkeypatch.setattr(r, "_prepare_project_agy", replace_chrome)
-    with pytest.raises(r.RuntimeHold, match=f"^{r._LAUNCH_UNKNOWN}$"):
-        f.activate(allow_start=True)
+    assert f.activate(replace_chrome, allow_start=True) == r._LAUNCH_UNKNOWN
     marker, = observed
     assert json.loads(marker)["phase"] == "REQUESTED"
     assert f.deployment[r._PROJECT_SETUP_START] == marker
@@ -10544,11 +10608,10 @@ def test_project_setup_pending_across_source_change_requires_exact_positive_evid
 
     def task_probe(*args, **kwargs):
         assert not kwargs.get("start")
-        window = kwargs.get("project_start_window")
-        if window is not None:
-            history_reads.append(window)
+        if kwargs.get("project_owned_reconcile"):
+            history_reads.append(kwargs["project_setup_after"])
             if fault == "failed-task-history":
-                return "PROJECT_DEMAND_SNAPSHOT_DRIFT"
+                return "READY", "HIST_EXIT_OTHER", "UNKNOWN"
         return clean_task(*args, **kwargs)
 
     monkeypatch.setattr(acq, "_clean_task", task_probe)
@@ -10558,11 +10621,323 @@ def test_project_setup_pending_across_source_change_requires_exact_positive_evid
     if fault is None:
         assert outcome == r._PROJECT_ACTIVATED
         assert r._PROJECT_SETUP_START not in f.deployment
-        assert history_reads == [(created - 20_000_000, created)] * 2
+        assert history_reads == [created - 20_000_000] * 2
     else:
         assert outcome == r._LAUNCH_UNKNOWN
         assert f.deployment[r._PROJECT_SETUP_START] == raw
         assert len(history_reads) == int(fault == "failed-task-history")
+
+
+def test_owned_project_request_survives_supervisor_source_replacement_and_enters_operational_tick(
+        synthetic_project_activation, monkeypatch):
+    from ai_commerce.hostops_v3 import personal
+
+    f = synthetic_project_activation
+    s, acq = f.supervisor, r.chrome_acquisition
+    source, previous = f.registration.source_sha, "4" * 40
+    source_digest = "b" * 64
+    enrollment_bytes = f.enrollment.read_bytes()
+    enrolled = r._read_runtime_config(f.enrollment, f.root, registration_only=True)
+    assert enrolled.direct and enrolled.targets == [] and enrolled.project is None
+    assert len(enrolled.raw["ui_delivery"]["grants"]) == 1
+    enrollment_pin, is_runtime = r._deployment_config(f.enrollment, f.root, f.owner)
+    assert is_runtime
+    enrollment_sender, _ = r._observe_only_config(f.enrollment, f.root, f.owner, lambda: False, protected=True)
+    assert isinstance(enrollment_sender, r.NativeChrome9444) and not enrollment_sender.legacy_health_only
+
+    old_config, old_pin = r._resolve_runtime_config(
+        f.root, owner=f.owner, observe_only=True, protected=True, deployment_only=True)
+    assert (old_config, old_pin) == f.resolve() == (f.chrome, old_pin)
+    assert r._deployment_config(old_config, f.root, f.owner) == (old_pin, False)
+    legacy_sender, observation_pin = r._observe_only_config(old_config, f.root, f.owner, lambda: False, protected=True)
+    assert isinstance(legacy_sender, r.NativeChrome9444) and legacy_sender.legacy_health_only
+    assert legacy_sender.adapter is None and observation_pin == old_pin
+    target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+    task = r._ready_demand_task(f.owner, target, candidates)
+    scope = r._chrome_scope(f.owner[0], f.owner[2], f.env)
+    s.i["process"]["CommandLine"] = json.dumps([*f.env.command(), "--start-maximized"])
+    process = s.i["process"].copy()
+    after = acq._creation_ticks(process["CreationDate"]) - 20_000_000
+    setup = r._continuity_json(dict(pin=digest([previous, scope, f.desktop, task]),
+                                    phase="REQUESTED", after=after))
+    key = r._PROJECT_SETUP_START
+    s.slot.pending = True
+    s.slot.owned_history = "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
+    f.deployment.update({key: setup, "HistoricalReceipt": "CHROME_LAUNCH_RECONCILE_REQUIRED"})
+    f.skill.unlink()
+
+    def history(root, args):
+        assert root == f.root and args == ("log", "--first-parent", "--format=%H", source, "--")
+        return f"{source}\n{'5' * 40}\n{previous}\n".encode("ascii")
+
+    monkeypatch.setattr(personal, "_git_bytes", history)
+    state = SimpleNamespace(instance="00000000-0000-4000-8000-000000000001", created=101)
+    starts, stops, health, clears = [], [], [], []
+    pid = os.getpid()
+    store = r._store_supervisor_deployment_value
+
+    def publish(name, value):
+        if name == "Health" and value is not None:
+            health.append(json.loads(value))
+        if name == key and value is None:
+            assert f.deployment[key] == setup and not s.slot.pending and not f.config.exists()
+            clears.append(name)
+        store(name, value)
+
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", publish)
+
+    def mark_pending(name, value):
+        assert (name, value) == ("LaunchPending", False) and s.slot.pending and f.deployment[key] == setup
+        clears.append(name)
+        s.slot.pending = False
+
+    monkeypatch.setattr(acq, "_clean_record_pending", mark_pending)
+    old = dict(source_sha=previous, source_digest="1" * 64, config_digest=old_pin, config=str(old_config),
+               desktop=f.desktop, session=f.owner[1], sid=f.owner[2], nonce="c" * 32, comment=100)
+
+    def publish_native_health(intent, mode, code):
+        pins = {field: intent[field] for field in (*r._ENROLLMENT_PINS, "config_digest")}
+        publish("Health", json.dumps(dict(pins, mode=mode, health=code, pid=pid, created=state.created,
+                                          observed_ns=r.monotonic_ns())))
+
+    slots = set()
+
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        assert name not in slots
+        slots.add(name)
+        try:
+            yield
+        finally:
+            slots.remove(name)
+
+    def supervisor_task(acquisition, executable, arguments, root, owner, *, mode, nonce, prior_arguments):
+        assert (root, owner) == (f.root, f.owner)
+        if mode == "inspect":
+            return state.instance
+        assert mode == "start" and state.instance == "READY"
+        intent = json.loads(f.deployment["StartPending"])
+        assert intent["nonce"] == nonce
+        starts.append(intent["config"])
+        state.created += 1
+        state.instance = f"00000000-0000-4000-8000-{state.created:012d}"
+        mode = r._CHROME_HEALTH_ONLY if Path(intent["config"]) == old_config else r._OPERATIONAL_TICK_V1
+        publish_native_health(intent, mode, "CHROME_OBSERVATION_HOLD")
+        return state.instance
+
+    def stop(actual_pid, created, executable, owner, reserve):
+        assert (actual_pid, created, owner) == (pid, state.created, f.owner)
+        assert r._SUPERVISOR_DEPLOY_MUTEX in slots and r._SUPERVISOR_TICK_MUTEX in slots
+        reserve()
+        stops.append(created)
+        state.instance = "READY"
+
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setattr(personal, "ROOTS", {"workspace": f.root})
+    monkeypatch.setattr(personal, "parse_event", lambda event, _: {
+        "operation": personal._SUPERVISOR_DEPLOY, "issue_number": 17})
+    monkeypatch.setattr(personal, "_require_protected_clean_runner", lambda *args, **kwargs: None)
+    monkeypatch.setattr(personal, "_protected_clean_workflow_sha", lambda **_: source)
+    monkeypatch.setattr(personal, "_supervisor_source", lambda *_: source_digest)
+    monkeypatch.setattr(personal, "_persistent_clean_source", lambda *args, **kwargs: source_digest)
+    monkeypatch.setattr(personal, "_supervisor_expected_registration", lambda *_: (Path(sys.executable), "current"))
+    monkeypatch.setattr(personal, "_supervisor_prior_registration", lambda *_: (Path(sys.executable), "prior"))
+    monkeypatch.setattr(personal, "_supervisor_task", supervisor_task)
+    monkeypatch.setattr(personal, "_supervisor_upgrade_task_process",
+                        lambda *args, **kwargs: pid if args[5]["instance"] == state.instance else 0)
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r, "_supervisor_active", lambda: state.instance != "READY")
+    monkeypatch.setattr(r, "_supervisor_process", lambda actual, *_: state.created if actual == pid else 0)
+    monkeypatch.setattr(r, "_supervisor_process_exited",
+                        lambda actual, created: actual == pid and (state.instance == "READY" or state.created != created))
+    monkeypatch.setattr(r, "_stop_verified_supervisor", stop)
+
+    pinned_enrollment = dict(old, config=str(f.enrollment), config_digest=enrollment_pin, instance=state.instance)
+    f.deployment["Run"] = json.dumps(pinned_enrollment)
+    browser_state, _, pending = enrollment_sender.lifecycle_snapshot()
+    assert (browser_state, pending) == ("OWNED", True)
+    blocked = r.run_supervisor(f.enrollment, f.root, _deployment=pinned_enrollment, max_ticks=1, idle_seconds=1)
+    assert blocked == r.Result("HOLD", r._LAUNCH_UNKNOWN, "GITHUB_AUTHENTICATED")
+    assert f.deployment[key] == setup and s.slot.pending and not clears and not s.requests
+    assert f.enrollment.read_bytes() == enrollment_bytes and not enrolled.journal.path.exists()
+    assert not f.config.exists() and not f.journal.exists() and not f.visits
+    f.deployment["Run"] = json.dumps(dict(old, instance=state.instance))
+    publish_native_health(old, r._CHROME_HEALTH_ONLY, "CHROME_OWNED")
+
+    started = personal._deploy_protected_supervisor({"comment": {"id": 101}})
+    assert started["code"] == "SUPERVISOR_STARTED_HEALTH_OBSERVED"
+    assert f.deployment[key] == setup and s.slot.pending and not clears and not s.requests
+    observer = json.loads(f.deployment["Run"])
+    assert (observer["config"], observer["config_digest"]) == (str(old_config), old_pin)
+    outcome = r.run_supervisor(old_config, f.root, _deployment=observer, max_ticks=1, idle_seconds=1)
+    assert outcome.code == "CHROME_OWNED" and s.slot.pending
+    assert (health[-1]["mode"], health[-1]["health"]) == (r._CHROME_HEALTH_ONLY, "CHROME_OWNED")
+    assert f.deployment[key] == setup and not clears and not s.requests
+    # Restore the actual receipt after the bounded observer exits, for the live replacement path.
+    store("Health", json.dumps(health[-1]))
+    install_file = r._install_project_file
+
+    def install_and_observe(path, *args, **kwargs):
+        install_file(path, *args, **kwargs)
+        if path == f.config:
+            runtime = r._read_runtime_config(path, f.root)
+            chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+            assert chrome.run_once(start_after=float("-inf")).code == "CHROME_OWNED"
+
+    monkeypatch.setattr(r, "_install_project_file", install_and_observe)
+    assert f.activate(setup_source_history=lambda: personal._project_setup_source_history(f.root, source)) == (
+        r._PROJECT_ACTIVATED)
+    assert clears == ["LaunchPending", key] and key not in f.deployment and not s.requests
+    assert f.visits == [f.link, f.expected.project_url]
+    assert f.skill.read_bytes() == r._PROJECT_AGY_PROCEDURE.encode("utf-8")
+    assert r._read_runtime_config(f.config, f.root).project == f.expected
+    assert f.journal.exists()
+
+    project_config, project_pin = f.resolve()
+    assert project_config == f.config
+    project_launch_pin, is_runtime = r._deployment_config(project_config, f.root, f.owner)
+    assert is_runtime and project_launch_pin != project_pin
+    assert r._deployment_config(old_config, f.root, f.owner) != (old_pin, False)
+    transition = r._project_config_transition(f.root, f.owner, old_config, old_pin, project_config, project_pin, source)
+    assert isinstance(transition, r._SupervisorChrome) and transition.runtime.project == f.expected
+    assert r._project_config_transition(
+        f.root, f.owner, old_config, old_pin, project_config, project_launch_pin, source) is None
+
+    started = personal._deploy_protected_supervisor({"comment": {"id": 102}})
+    assert started["code"] == "SUPERVISOR_STARTED_HEALTH_OBSERVED"
+    operational = json.loads(f.deployment["Run"])
+    assert (operational["config"], operational["config_digest"]) == (str(project_config), project_launch_pin)
+    result = r.run_supervisor(f.config, f.root, _deployment=operational, max_ticks=1, idle_seconds=1)
+    assert (result.code, result.chrome_health) == ("PROJECT_DECISION_WAITING", "CHROME_OWNED")
+    assert (health[-1]["mode"], health[-1]["health"]) == (r._OPERATIONAL_TICK_V1, "CHROME_OWNED")
+    assert starts == [str(old_config), str(f.config)] and stops == [101, 102]
+    assert s.i["process"] == process and not s.requests
+    assert f.enrollment.read_bytes() == enrollment_bytes and not enrolled.journal.path.exists()
+    assert f.deployment["HistoricalReceipt"] == "CHROME_LAUNCH_RECONCILE_REQUIRED"
+
+
+@pytest.mark.parametrize("fault", ["stale-browser", "future-browser", "wrong-pin", "reserved", "active-task",
+                                  "contradictory-result", "autostart-pending", "bad-pending-type",
+                                  "marker-changed", "authority-changed", "launch-readback", "between-markers",
+                                  "later-agy-hold"])
+def test_owned_setup_request_retires_only_with_exact_proof(synthetic_project_activation, monkeypatch, fault):
+    f = synthetic_project_activation
+    s, acq = f.supervisor, r.chrome_acquisition
+    source = f.registration.source_sha
+    target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+    task = r._ready_demand_task(f.owner, target, candidates)
+    scope = r._chrome_scope(f.owner[0], f.owner[2], f.env)
+    created = acq._creation_ticks(s.i["process"]["CreationDate"])
+    key = r._PROJECT_SETUP_START
+    record = dict(pin=digest([source, scope, f.desktop, task]), phase="REQUESTED", after=created - 10_000_000)
+    if fault == "wrong-pin":
+        record["pin"] = "0" * 64
+    if fault == "reserved":
+        record["phase"] = "RESERVED"
+    if fault == "stale-browser":
+        record["after"] = created
+    if fault == "future-browser":
+        monkeypatch.setattr(r, "time_ns", lambda: (created - 116444736000000001) * 100)
+    if fault == "later-agy-hold":
+        f.skill.write_bytes(b"existing invalid skill")
+    raw = f.deployment[key] = r._continuity_json(record)
+    changed = r._continuity_json(dict(record, after=record["after"] - 1))
+    s.slot.pending = True
+    s.slot.task_pending = fault == "autostart-pending"
+    s.slot.launch_marker = "UNVERIFIED" if fault == "bad-pending-type" else None
+    s.slot.owned_history = {
+        "active-task": "ACTIVE HIST_RUNNING UNKNOWN",
+        "contradictory-result": "READY HIST_EXIT_1 PROJECT_LAUNCHER_UNKNOWN_EFFECT",
+    }.get(fault, "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT")
+    writes = []
+    store = r._store_supervisor_deployment_value
+
+    def authorize():
+        if fault == "marker-changed":
+            f.deployment[key] = changed
+        if fault == "authority-changed":
+            raise r.RuntimeHold("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
+
+    def pending(name, value):
+        assert (name, value) == ("LaunchPending", False) and f.deployment[key] == raw and s.slot.pending
+        writes.append(name)
+        if fault != "launch-readback":
+            s.slot.pending = False
+
+    def save(name, value):
+        assert (name, value) == (key, None) and not s.slot.pending and f.deployment[key] == raw
+        writes.append(name)
+        if fault != "between-markers" or writes.count(key) > 1:
+            store(name, value)
+
+    monkeypatch.setattr(acq, "_clean_record_pending", pending)
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", save)
+    if fault == "later-agy-hold":
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_SKILL_SETUP_REQUIRED$"):
+            f.activate(authorize)
+        assert writes == ["LaunchPending", key] and key not in f.deployment
+        f.skill.write_bytes(r._PROJECT_AGY_PROCEDURE.encode("utf-8"))
+        assert f.activate() == r._PROJECT_ACTIVATED and writes == ["LaunchPending", key]
+    else:
+        assert f.activate(authorize) == r._LAUNCH_UNKNOWN
+        assert f.deployment[key] == (changed if fault == "marker-changed" else raw)
+        assert not f.config.exists() and not f.visits
+        if fault == "between-markers":
+            assert writes == ["LaunchPending", key] and not s.slot.pending
+            assert f.activate() == r._PROJECT_ACTIVATED
+            assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+            assert writes == ["LaunchPending", key, key] and key not in f.deployment
+        else:
+            assert s.slot.pending and writes == (["LaunchPending"] if fault == "launch-readback" else [])
+    assert not s.requests and not f.journal.exists()
+
+
+@pytest.mark.parametrize("launch, conflicting_setup", [
+    ("REQUESTED", False), ("REQUESTED", True), ("UNKNOWN", False),
+])
+def test_project_journal_closes_only_correlated_request(
+        synthetic_project_activation, monkeypatch, launch, conflicting_setup):
+    f = synthetic_project_activation
+    s, acq = f.supervisor, r.chrome_acquisition
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+    task = r._ready_demand_task(f.owner, target, candidates)
+    scope = r._chrome_scope(f.owner[0], f.owner[2], f.env)
+    created = acq._creation_ticks(s.i["process"]["CreationDate"])
+    request = dict(desktop=f.desktop, task=task, after=created - 10_000_000) if launch == "REQUESTED" else None
+    saved = dict(scope=scope, process=None, launch=launch, request=request)
+    with runtime.journal.locked(runtime.registration) as (txn, _):
+        txn.write_chrome(saved, migrate=True)
+    if conflicting_setup:
+        f.deployment[r._PROJECT_SETUP_START] = r._continuity_json(
+            dict(pin=digest([f.registration.source_sha, scope, f.desktop, task]),
+                 phase="REQUESTED", after=request["after"]))
+    s.slot.pending = True
+    s.slot.owned_history = "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
+    clears = []
+
+    def pending(name, value):
+        assert (name, value) == ("LaunchPending", False) and s.slot.pending
+        clears.append(name)
+        s.slot.pending = False
+
+    monkeypatch.setattr(acq, "_clean_record_pending", pending)
+    outcome = chrome.run_once(start_after=float("-inf"))
+    with closing(sqlite3.connect(f.journal.as_uri() + "?mode=ro", uri=True)) as db:
+        latest = json.loads(db.execute("SELECT record FROM chrome_lifecycle").fetchone()[0])
+    if conflicting_setup:
+        assert outcome.code == r._LAUNCH_UNKNOWN and latest == saved
+    elif launch == "UNKNOWN":
+        assert outcome.code == "CHROME_OWNED_LAUNCH_UNRESOLVED"
+        assert latest["launch"] == launch and latest["request"] is None
+    else:
+        assert outcome.code == "CHROME_OWNED" and latest["process"]
+        assert latest["launch"] is latest["request"] is None
+    assert clears == ([] if conflicting_setup or launch == "UNKNOWN" else ["LaunchPending"])
+    assert s.slot.pending is (conflicting_setup or launch == "UNKNOWN")
+    assert not s.requests
 
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
@@ -10797,7 +11172,7 @@ def test_project_setup_retires_only_exact_closed_absent_attempt(
     def transport(args, *, input=None, env, **kwargs):
         history_after = env.get("AI_COMMERCE_TASK_PROJECT_SETUP_AFTER")
         window = env.get("AI_COMMERCE_TASK_PROJECT_START_WINDOW")
-        if history_after is None and window is None:
+        if env.get("AI_COMMERCE_TASK_PROJECT_OWNED_RECONCILE") or (history_after is None and window is None):
             return native_transport(args, input=input, env=env, **kwargs)
 
         assert launch_slot_held and f.deployment[key] == original
@@ -10909,9 +11284,10 @@ def test_project_setup_retires_only_exact_closed_absent_attempt(
             assert "PROJECT_SETUP_START QUIESCENCE_READ UNVERIFIED" in diagnostic
 
 
-@pytest.mark.parametrize("hold", [r.RuntimeHold, r.chrome_acquisition.AcquisitionBlocked])
+@pytest.mark.parametrize("hold, code", [(r.RuntimeHold, "CHROME_OBSERVATION_CHANGED"),
+                                       (r.chrome_acquisition.AcquisitionBlocked, "PROCESS_IDENTITY_UNKNOWN")])
 def test_project_setup_waits_through_transient_census_change(
-        synthetic_project_activation, monkeypatch, hold):
+        synthetic_project_activation, monkeypatch, hold, code):
     f = synthetic_project_activation
     s = f.supervisor
     s.set_owned(False)
@@ -10923,7 +11299,7 @@ def test_project_setup_waits_through_transient_census_change(
         if options.get("allow_starting"):
             waiting.append(f.deployment[r._PROJECT_SETUP_START])
             if len(waiting) == 1:
-                raise hold("CHROME_OBSERVATION_CHANGED")
+                raise hold(code)
         return lifecycle(sender, **options)
 
     monkeypatch.setattr(r.NativeChrome9444, "lifecycle_snapshot", observe)
@@ -11101,9 +11477,8 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     if selection in ("user-workspace", "default-workspace"):
         del agy["model"], agy["effort"]
     if selection == "legacy-pins":
-        with monkeypatch.context() as explicit:
-            explicit.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(agy, model="conflicting-model")))
-            hold(owner_selection_required)
+        agy["model"] = "project-selected-model"
+        monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(agy))
     elif selection == "process-pins":
         monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(agy))
         monkeypatch.setattr(r, "_project_agy_user_env", lambda: pytest.fail("Process override read HKCU"))
@@ -11640,12 +12015,34 @@ def test_project_demand_starts_only_for_eligible_persisted_work(
         assert result.code == "PROJECT_SURFACE_UNVERIFIED"
     target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
     shell = acq._demand_powershell(f.owner, target, candidates)
-    _, arguments = acq._clean_demand_action(shell, acq._clean_launcher(f.owner, target, candidates))
+    gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(f.owner, target, candidates))
     assert s.requests == [(f.owner, arguments)]
     health = chrome.run_once(start_after=0)
     assert health.code == (r._LAUNCH_UNKNOWN if uncertain else "CHROME_OWNED")
     r._run_project_wake(chrome, health)
     assert s.requests == [(f.owner, arguments)] and f.chrome.read_bytes() == chrome_bytes
+    if uncertain:
+        return
+
+    packet = journal.build_continuity_packet(registration, demand.execution_id, demand.decision_id, principal=principal)
+    with journal.locked(registration, execution_owner=principal) as (txn, data):
+        raw, = txn.connection.execute(
+            "SELECT record FROM project_wakes WHERE decision_id=?", (demand.decision_id,)).fetchone()
+        reserved = replace(r._ProjectReservation.read(raw, None), phase="SEND_RESERVED", document="b" * 64)
+        r._write_project_wake(txn, packet, reserved)
+        created = acq._creation_ticks(s.i["process"]["CreationDate"])
+        request = dict(data["chrome"], launch="REQUESTED", request={
+            "after": created - 1, "desktop": f.desktop, "task": acq._clean_demand_action_pin(gui, arguments),
+        })
+        txn.write_chrome(request)
+    s.slot.pending = True
+    s.slot.owned_history = "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
+    monkeypatch.setattr(acq, "_clean_record_pending", lambda *_: pytest.fail("Unresolved Send lost its launch fence"))
+    assert chrome.run_once(start_after=0).code == r._LAUNCH_UNKNOWN
+    with journal.locked(registration, execution_owner=principal) as (txn, data):
+        assert data["chrome"] == request
+        assert txn.connection.execute("SELECT record FROM project_wakes").fetchall() == [(reserved.record(),)]
+    assert s.slot.pending and s.requests == [(f.owner, arguments)]
 
 
 @pytest.mark.parametrize("phase", ["PRE_SEND", "SEND_RESERVED"])

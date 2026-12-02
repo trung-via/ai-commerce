@@ -4551,7 +4551,10 @@ def test_project_demand_uses_current_task_and_preserves_pending_offline(change, 
     )
     assert "CreateSubKey" not in transaction
     transaction = re.sub(r"\bexit\b", "return", transaction)
-    read = ca._CLEAN_9444_PROJECT_TASK_READ.removeprefix(ca._CLEAN_9444_PROJECT_TASK)
+    read = ca._CLEAN_9444_PROJECT_TASK_READ
+    # Use the read image's journal guard in its own scope. The rebind and start
+    # fixtures above keep the shared, unmodified guard.
+    read = read[read.index("function Test-ProjectDemandJournal"):]
     read = re.sub(r"\bexit\b", "return", read)
     def assign(name, value):
         return f"{name} = '{str(value).replace(chr(39), chr(39) * 2)}'\n"
@@ -4649,7 +4652,8 @@ $state = [pscustomobject]@{ SubKeyCount = 0; Entries = @{} }
 $state | Add-Member ScriptMethod GetValueNames { @($this.Entries.Keys) }
 $state | Add-Member ScriptMethod GetValueKind {
     param($field)
-    if ($field -ceq 'DemandMigrationComplete') { [Microsoft.Win32.RegistryValueKind]::DWord }
+    if ($field -ceq 'DemandMigrationComplete' -or ($field -ceq 'LaunchPending' -and
+        $this.Entries[$field] -is [int])) { [Microsoft.Win32.RegistryValueKind]::DWord }
     else { [Microsoft.Win32.RegistryValueKind]::String }
 }
 $state | Add-Member ScriptMethod GetValue { param($field) $this.Entries[$field] }
@@ -5070,6 +5074,40 @@ if ($case -ceq 'historical-result') {
     $task.LastTaskResult = 44164
     $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER = [string]$ticks
     if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Stale result was attributed' }
+    $env:AI_COMMERCE_TASK_PROJECT_OWNED_RECONCILE = '1'
+    $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER = [string]($ticks - 1)
+    $state.Entries.LaunchPending = 1
+    $task.LastTaskResult = 44175
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT' -or
+        $state.Entries.LaunchPending -cne 1) { throw 'Owned history did not preserve pending' }
+    $task.LastTaskResult = 0
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_0 SUCCESS') { throw 'Owned history lost exit-zero proof' }
+    $task.LastTaskResult = 44164
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Pre-spawn failure was accepted' }
+    $task.LastTaskResult = 44175
+    $state.Entries.LaunchPending = '1'
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Invalid pending type accepted' }
+    $state.Entries.LaunchPending = 1
+    $state.Entries.AutostartPending = 1
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Autostart conflict accepted' }
+    $state.Entries.Remove('AutostartPending')
+    $state.Entries.ProjectDemandRebind = 'unresolved'
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Unresolved journal accepted' }
+    $state.Entries.Remove('ProjectDemandRebind')
+    $task.LastRunTime = [datetime]::UtcNow.AddSeconds(10)
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Future history accepted' }
+    $task.LastRunTime = [datetime]::FromFileTimeUtc($ticks)
+    $task.Instances = 1
+    if ((Invoke-FixtureRead) -cne 'ACTIVE HIST_EXIT_OTHER UNKNOWN') { throw 'Active task accepted' }
+    $task.Instances = 0
+    $entry.Arguments += ' '
+    if ((Invoke-FixtureRead) -cne 'UNKNOWN HIST_UNAVAILABLE UNKNOWN') { throw 'Changed action accepted' }
+    $entry.Arguments = $action.Arguments
+    $state.Entries.Remove('LaunchPending')
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT') {
+        throw 'Interrupted marker cleanup lost the correlated result'
+    }
+    Remove-Item Env:AI_COMMERCE_TASK_PROJECT_OWNED_RECONCILE
     Remove-Item Env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER, Env:AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY
 }
 if ($script:runCalls) { throw 'Read or Rebind invoked RunEx' }

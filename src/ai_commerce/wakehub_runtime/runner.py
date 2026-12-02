@@ -1440,7 +1440,8 @@ class NativeChrome9444:
             strict = None
             if allow_starting:
                 _require(self.project_demand and hostops and require_launch_identity, "CHROME_OWNER_UNPROVEN")
-                strict = chrome_acquisition._lifecycle_inventory(env, inventory, session=session, sid=sid)
+                strict = chrome_acquisition._lifecycle_inventory(
+                    env, inventory, session=session, sid=sid, configured_owned=True)
                 if strict[0] in ("ABSENT", "NO_LISTENER"):
                     current = chrome_acquisition._read_project_9444_config(env.config_path, local, self.repository_root, sid)
                     _require(current == (env, self.adopted_config), "CHROME_ENROLLMENT_DRIFT")
@@ -1448,13 +1449,16 @@ class NativeChrome9444:
                              "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
                     state = "ABSENT" if strict[0] == "ABSENT" else "STARTING"
                     return state, (local, session, sid, env, strict[1], desktop)
-            state, identity = chrome_acquisition._observe_9444_inventory(
-                env, inventory, session=session, sid=sid)
-            if state == "ABSENT" or require_launch_identity:
-                # Demand-start and request reconciliation require strict lifecycle proof.
-                strict_state, identity = strict or chrome_acquisition._lifecycle_inventory(
+            if self.project_demand and require_launch_identity:
+                state, identity = strict or chrome_acquisition._lifecycle_inventory(
+                    env, inventory, session=session, sid=sid, configured_owned=True)
+            else:
+                state, identity = chrome_acquisition._observe_9444_inventory(
                     env, inventory, session=session, sid=sid)
-                _require(strict_state == state, "CHROME_OWNER_UNPROVEN")
+                if state == "ABSENT" or require_launch_identity:
+                    strict_state, identity = chrome_acquisition._lifecycle_inventory(
+                        env, inventory, session=session, sid=sid)
+                    _require(strict_state == state, "CHROME_OWNER_UNPROVEN")
         else:
             # Keep the exact launch command and full lifecycle checks for D5-style ownership.
             state, _ = chrome_acquisition.evaluate(
@@ -2249,6 +2253,64 @@ def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_h
         print(f"PROJECT_DEMAND_READY {stage} {diagnostic}", file=sys.stderr)
         raise RuntimeHold(reason) from None
     return pin
+
+
+_REQUESTED_PROJECT_TASK_RESULTS = frozenset({
+    ("READY", "HIST_EXIT_0", "SUCCESS"),
+    ("READY", "HIST_EXIT_OTHER", "PROJECT_LAUNCHER_UNKNOWN_EFFECT"),
+})
+
+
+def _read_requested_project_task(owner: tuple, target, candidates: tuple, task: str, after: int,
+                                 *, shell: Path | None = None) -> tuple:
+    acq = chrome_acquisition
+    _require(isinstance(target, acq._ConfiguredDemandTarget), _LAUNCH_UNKNOWN)
+    result = acq._clean_task(owner, target, candidates, install=False, action_pin=task, selected_shell=shell,
+                             project_setup_after=after, project_launcher_result_only=True,
+                             project_owned_reconcile=True)
+    _require(type(result) is tuple, _LAUNCH_UNKNOWN)
+    return result
+
+
+def _reconcile_requested_project_chrome(observe, snapshot: tuple, owner: tuple, desktop: str,
+                                       target, candidates: tuple, task: str, after: int,
+                                       verify: Callable[[], None], check_record: Callable[[], None], *,
+                                       shell: Path | None = None) -> tuple:
+    """Reconcile current ownership under the caller's existing launch slot."""
+    acq = chrome_acquisition
+    _require(snapshot[0] == "OWNED" and snapshot[1][:3] == owner
+             and snapshot[1][5] == desktop, _LAUNCH_UNKNOWN)
+    _, created = _owned_chrome_process(snapshot[1][4], desktop)
+    marker = "PRESENT" if snapshot[2] else "ABSENT"
+
+    def check(expected: tuple, pending: str) -> None:
+        _require(observe(require_launch_identity=True) == expected
+                 and acq._clean_pending_marker("LaunchPending") == pending
+                 and not acq._clean_pending(acq._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
+        check_record()
+        _require(after < created <= time_ns() // 100 + 116444736000000000, _LAUNCH_UNKNOWN)
+
+    def task_proof() -> tuple:
+        result = _read_requested_project_task(owner, target, candidates, task, after, shell=shell)
+        if result not in _REQUESTED_PROJECT_TASK_RESULTS:
+            print(f"PROJECT_CHROME_RECONCILE TASK_{result[0]} {result[1]} {result[2]}", file=sys.stderr)
+        _require(result in _REQUESTED_PROJECT_TASK_RESULTS, _LAUNCH_UNKNOWN)
+        return result
+
+    check(snapshot, marker)
+    result = task_proof()
+    verify()
+    _require(task_proof() == result, _LAUNCH_UNKNOWN)
+    check(snapshot, marker)
+    if snapshot[2]:
+        acq._clean_record_pending("LaunchPending", False)
+        snapshot = (*snapshot[:2], False)
+        check(snapshot, "ABSENT")
+        verify()
+        _require(task_proof() == result, _LAUNCH_UNKNOWN)
+        check(snapshot, "ABSENT")
+    print(f"PROJECT_CHROME_RECONCILE OWNED {result[2]}", file=sys.stderr)
+    return snapshot
 
 
 def _project_demand_preflight(owner: tuple, target, candidates: tuple) -> str:
@@ -3778,8 +3840,11 @@ class Journal:
                    "lifetime": observation.lifetime, "state": "PENDING_AUTHORITY", "supersedes": observation.supersedes}
 
     def enrolled_origin(self, registration: Registration, principal: str, *, for_upgrade: bool = False,
-                        for_retirement: bool = False) -> dict | None:
+                        for_retirement: bool = False, requested_chrome: dict | None = None) -> dict | None:
         """Read the exact existing enrollment without creating, migrating or recovering state."""
+        if requested_chrome is not None:
+            _require(for_retirement and registration.project_only
+                     and requested_chrome["launch"] == "REQUESTED", _LAUNCH_UNKNOWN)
         with _private_access(self.path, self.repository_root) as (owner, _):
             _require(owner == principal, "JOURNAL_OWNER_DRIFT")
             self._owner(owner)
@@ -3827,7 +3892,10 @@ class Journal:
                         _require(len(rows) == 1 and rows[0][0] == 1, "CHROME_JOURNAL_INVALID")
                         chrome = _decode_unique(rows[0][1])
                         _validate_chrome(chrome)
-                        _require(chrome["launch"] is None, _LAUNCH_UNKNOWN)
+                        _require(chrome == requested_chrome if requested_chrome is not None
+                                 else chrome["launch"] is None, _LAUNCH_UNKNOWN)
+                    elif requested_chrome is not None:
+                        raise RuntimeHold(_LAUNCH_UNKNOWN)
                     navigation = origin["navigation"] if origin is not None else None
                     _require(navigation is None or navigation["phase"] != "RESERVED",
                              "EXACT_CHAT_PRELOAD_RECONCILE_REQUIRED")
@@ -6268,7 +6336,7 @@ class _SupervisorChrome:
             authorize()
             saved = data["chrome"]
             snapshot = self._lifecycle_snapshot()
-            code = self._reconcile_chrome(txn, saved, snapshot)
+            code = self._reconcile_chrome(txn, saved, snapshot, authorize=authorize)
             if code is None:
                 code = self._acquire_chrome(txn, saved, snapshot, self.start_after, authorize)
             return Result("UNKNOWN_EFFECT" if code == _LAUNCH_UNKNOWN else "HOLD", code,
@@ -6277,7 +6345,8 @@ class _SupervisorChrome:
         self.demand_health = _registered_result(run)
         return self.demand_health
 
-    def _reconcile_chrome(self, txn, saved: dict, snapshot: tuple) -> str | None:
+    def _reconcile_chrome(self, txn, saved: dict, snapshot: tuple, *,
+                          authorize: Callable[[], None] | None = None) -> str | None:
         state, (local, session, sid, env, inventory, desktop), pending = snapshot
         scope = _chrome_scope(local, sid, env)
         if "request" not in saved:
@@ -6295,6 +6364,39 @@ class _SupervisorChrome:
             launch = "UNKNOWN"
         if state == "OWNED":
             process, created = _owned_chrome_process(inventory, desktop)
+            if launch == "REQUESTED" and self.runtime.registration.project_only:
+                acq = chrome_acquisition
+                owner = local, session, sid
+                runtime = self.runtime
+
+                def check_request() -> None:
+                    rows = txn.connection.execute("SELECT singleton, record FROM chrome_lifecycle").fetchall()
+                    _require(len(rows) == 1 and rows[0][0] == 1 and _decode_unique(rows[0][1]) == saved
+                             and _supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
+
+                def verify() -> None:
+                    _require(not self.stop(), "SUPERVISOR_STOPPED")
+                    if authorize is not None:
+                        authorize()
+                    _revalidate_owned(_snapshots((runtime.path, runtime.raw)), runtime.journal.repository_root,
+                                      runtime.path, runtime.principal)
+                    _require(txn.owner == runtime.principal == sid, "JOURNAL_OWNER_DRIFT")
+                    _verify_project_journal(runtime, requested_chrome=saved)
+
+                try:
+                    with acq._clean_supervisor_slot():
+                        target, candidates = self._demand_target(owner, env)
+                        _require(request["desktop"] == desktop and saved["scope"] == scope, _LAUNCH_UNKNOWN)
+                        _reconcile_requested_project_chrome(
+                            self._lifecycle_snapshot, snapshot, owner, desktop, target, candidates,
+                            request["task"], request["after"], verify, check_request)
+                        current = dict(scope=scope, process=process, launch=None, request=None)
+                        txn.write_chrome(current)
+                        saved.update(current)
+                except (OSError, ValueError, HandoffBlocked, PrivateStateError, sqlite3.Error):
+                    print(f"PROJECT_CHROME_RECONCILE JOURNAL {_LAUNCH_UNKNOWN}", file=sys.stderr)
+                    return _LAUNCH_UNKNOWN
+                return "CHROME_OWNED"
             if (launch == "REQUESTED" and not pending and request["desktop"] == desktop
                     and created > request["after"]):
                 owner = local, session, sid
@@ -6385,7 +6487,7 @@ class _SupervisorChrome:
             txn.write_chrome(reserved)
             saved.update(reserved)
             try:
-                return self._reconcile_chrome(txn, saved, self._lifecycle_snapshot())
+                return self._reconcile_chrome(txn, saved, self._lifecycle_snapshot(), authorize=authorize)
             except (chrome_acquisition.AcquisitionBlocked, chrome_acquisition._Lifecycle9444Hold) as exc:
                 if str(exc) in ("PROFILE_ALREADY_ACTIVE_NO_CDP", "CDP_PROTOCOL_UNAVAILABLE",
                                 "PROCESS_IDENTITY_UNKNOWN"):
@@ -6901,20 +7003,20 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
             _require(len(contexts) == 1, "PROJECT_SELECTION_UNPROVEN")
             context, = contexts
             pages = list(context.pages)
+
+            def project_route(url):
+                if prior is not None:
+                    return url == prior.project_url or prior.chat_id(url) is not None
+                return type(url) is str and (
+                    _PROJECT_HOME.fullmatch(url) is not None
+                    or (_CHAT.fullmatch(url) is not None and url.split("/")[3] == "g"))
+
             if len(pages) == 1:
                 page, = pages
             else:
-                def project_route(url):
-                    if prior is not None:
-                        return url == prior.project_url or prior.chat_id(url) is not None
-                    return type(url) is str and (
-                        _PROJECT_HOME.fullmatch(url) is not None
-                        or (_CHAT.fullmatch(url) is not None and url.split("/")[3] == "g"))
-
                 candidates = [candidate for candidate in pages if project_route(candidate.url)]
                 _require(len(candidates) == 1, "PROJECT_SELECTION_UNPROVEN")
                 page, = candidates
-            other_routes = [(other, other.url) for other in pages if other is not page]
             url = page.url
             home_url = "https://chatgpt.com/"
 
@@ -6923,7 +7025,7 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
                 _require(type(row) is dict and row.get("url") == current_url
                          and type(row.get("clock")) in (int, float) and 0 < row["clock"] < 2**53
                          and list(browser.contexts) == contexts and list(context.pages) == pages
-                         and all(other.url == prior_url for other, prior_url in other_routes)
+                         and not any(project_route(other.url) for other in pages if other is not page)
                          and page.url == current_url, "PROJECT_SELECTION_UNPROVEN")
                 return row
 
@@ -7039,7 +7141,8 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
 
 
 def _install_project_file(path: Path, root: Path, principal: str, payload: bytes,
-                          authorize: Callable[[], None], *, skill_workspace: Path | None = None) -> None:
+                          authorize: Callable[[], None], *, skill_workspace: Path | None = None,
+                          authorize_prepare: Callable[[], None] | None = None) -> None:
     """Publish the private config or the fixed Project skill without overwriting."""
     with ExitStack() as stack:
         if skill_workspace is None:
@@ -7051,7 +7154,7 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
             directory_fd = stack.enter_context(_project_agy_directory(path.parent, root))
             files = _Transaction(SimpleNamespace(path=path), directory_fd)
 
-        authorize()
+        (authorize_prepare or authorize)()
         name = f"{path.name}.{token_hex(16)}.part"
         temp = path.with_name(name)
         fd = files.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
@@ -7065,34 +7168,33 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
 
         try:
             with os.fdopen(fd, "wb") as stream:
-                if skill_workspace is not None:
-                    created = os.fstat(stream.fileno())
+                created = os.fstat(stream.fileno())
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-                if skill_workspace is not None:
-                    authorize()
             if skill_workspace is None:
                 _require(_private_identity(temp) == owner, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
-                authorize()
-            elif not own_temp(publishing=True):
+            authorize()
+            if not own_temp(publishing=True):
+                if skill_workspace is None:
+                    raise RuntimeHold("PROJECT_CONFIG_CUSTODY_UNVERIFIED")
                 raise _ProjectAgyHold("AGY_SKILL_CREATE_UNVERIFIED", "PROJECT_AGY_SKILL_SETUP_REQUIRED")
             if os.name == "nt":
                 os.rename(temp, path)  # Windows fails if the destination exists.
                 renamed = True
             else:
                 os.link(name, path.name, src_dir_fd=files.directory_fd, dst_dir_fd=files.directory_fd,
-                        follow_symlinks=skill_workspace is None)
+                        follow_symlinks=False)
         finally:
             with suppress(FileNotFoundError):
-                if skill_workspace is None or (not renamed and own_temp()):
+                if not renamed and own_temp():
                     if os.name == "nt":
                         temp.unlink()
                     else:
                         os.unlink(name, dir_fd=files.directory_fd)
 
 
-def _project_legacy_setup(enrollment: Path, root: Path, sid: str, account: str | None = None) -> dict:
+def _project_legacy_setup(enrollment: Path, root: Path, sid: str) -> dict:
     """Read any existing legacy enrollment without changing its consent or journal."""
     try:
         if os.path.lexists(enrollment):
@@ -7104,11 +7206,11 @@ def _project_legacy_setup(enrollment: Path, root: Path, sid: str, account: str |
                           else journal == enrollment.with_name("enrollment.sqlite3")), "PROJECT_CONFIG_CONFLICT")
             enrolled.journal.enrolled_origin(enrolled.registration, sid, for_retirement=True)
             approval = enrolled.raw.get("enrollment_approval")
+            account = None
             if approval is not None:
                 _require(type(approval) is dict and approval.keys() == {"nonce", "account_id"}
                          and type(approval["nonce"]) is str and re.fullmatch(r"[a-f0-9]{32}", approval["nonce"])
                          and _reference(approval["account_id"]), "PROJECT_OWNER_SELECTION_REQUIRED")
-                _require(account is None or account == approval["account_id"], "PROJECT_ACCOUNT_UNPROVEN")
                 account = approval["account_id"]
             consent = enrolled.raw.get("ui_delivery", {})
             accounts = {entry["account_id"] for entry in consent.get("grants", []) if "account_id" in entry}
@@ -7148,7 +7250,7 @@ def _project_agy_consent(agy: dict) -> dict:
 
 def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _RuntimeConfig | None,
                          skill_digest: str, *, default_workspace: Path) -> dict:
-    consent = _project_legacy_setup(enrollment, root, sid, prior.project.account_id if prior else None)
+    consent = _project_legacy_setup(enrollment, root, sid)
     legacy = (dict(consent["agy"], skill_sha256=skill_digest)
               if consent.get("schema") == _UI_DELIVERY_SCHEMA and consent.get("transport", _AGY) == _AGY else None)
     agy = legacy
@@ -7157,13 +7259,12 @@ def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _Runtime
         _require(agy["skill_sha256"] == skill_digest, "PROJECT_AGY_SKILL_SETUP_REQUIRED")
     failure = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
     try:
-        if agy is not None:
-            _project_agy_consent(agy)
-            _require(legacy is None or (_AGY_DEFAULT_OPTIONS | agy) == (_AGY_DEFAULT_OPTIONS | legacy), failure)
         value = os.environ.get(_PROJECT_AGY_ENV)
         if value is None:
             value = _project_agy_user_env()
         if value is None:
+            if agy is not None:
+                _project_agy_consent(agy)
             return agy if agy is not None else {"workspace": str(default_workspace), "skill_sha256": skill_digest}
 
         selected = _decode_unique(value)
@@ -7174,7 +7275,7 @@ def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _Runtime
             _require(_agy_absolute_path(selected.get("workspace")) and _agy_options_valid(selected), failure)
         else:
             _project_agy_consent(selected)
-        if agy is None:
+        if prior is None:
             return selected
         pinned = _AGY_DEFAULT_OPTIONS | agy
         _require(all(pinned.get(key) == selected_value for key, selected_value in selected.items())
@@ -7199,10 +7300,12 @@ def _selected_project_enrollment(base: Path) -> Path:
     return selected
 
 
-def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False) -> None:
+def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
+                            requested_chrome: dict | None = None) -> None:
     journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
     if not rebind:
-        journal.enrolled_origin(registration, sid, for_retirement=True)
+        journal.enrolled_origin(registration, sid, for_retirement=True,
+                                **({"requested_chrome": requested_chrome} if requested_chrome is not None else {}))
     with journal._registered_snapshot(registration, sid) as (db, _, decisions, _):
         if db is None:
             return
@@ -7280,7 +7383,8 @@ def _prepare_project_agy(runtime: _RuntimeConfig, agy: dict, procedure: bytes,
                             else:
                                 os.mkdir(directory.name, mode=0o700, dir_fd=directory_fd)
             with suppress(FileExistsError):
-                _install_project_file(path, root, sid, procedure, authorize_skill, skill_workspace=workspace)
+                _install_project_file(path, root, sid, procedure, authorize_skill, skill_workspace=workspace,
+                                      authorize_prepare=authorize)
         except (OSError, PrivateStateError, HandoffBlocked, chrome_acquisition._EnrollmentHold):
             raise _ProjectAgyHold("AGY_SKILL_CREATE_UNVERIFIED", failure) from None
         supported = _project_agy_skill_protocol(workspace, home, root, pin)
@@ -7332,54 +7436,41 @@ def _project_setup_action(owner: tuple, target, candidates: tuple, shell: Path, 
 
 def _observe_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop: str,
                                  pin: str, task: str, target, candidates: tuple, raw: str, *,
-                                 launch_slot_held: bool = False, deadline: float | None = None,
-                                 seen_process: tuple | None = None, historical: bool = False) -> tuple | str:
-    wait_for_launch = deadline is not None
+                                 deadline: float, seen_process: tuple | None = None) -> tuple | str:
     try:
         saved = _project_setup_record(raw)
         _require(saved["pin"] == pin and saved["phase"] == "REQUESTED"
                  and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
         try:
             observed = sender.lifecycle_snapshot(hostops=True, require_launch_identity=True,
-                                                 **({"allow_starting": True} if wait_for_launch else {}))
-        except (RuntimeHold, chrome_acquisition.AcquisitionBlocked) as exc:
-            # The native TCP census can change while CIM reads the launcher.
-            # A changed census is no proof of process identity or task readiness.
-            if (wait_for_launch and str(exc) == "CHROME_OBSERVATION_CHANGED"
+                                                 allow_starting=True)
+        except (RuntimeHold, chrome_acquisition.AcquisitionBlocked, chrome_acquisition._Lifecycle9444Hold) as exc:
+            # A transient census failure cannot attest identity. Contradictory
+            # ownership evidence still ends this attempt immediately.
+            if (str(exc) in {"CHROME_OBSERVATION_CHANGED", "PROCESS_IDENTITY_UNKNOWN"}
                     and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw):
+                print(f"PROJECT_SETUP_START WAIT {exc}", file=sys.stderr)
                 return "CHROME_ACQUISITION_NOT_READY"
             raise
         _require(observed[1][:4] == (*owner, sender.environment) and observed[1][5] == desktop
                  and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
         provenance = observed[1]
-        if wait_for_launch:
-            processes = provenance[4][1]
-            if observed[0] == "ABSENT":
-                _require(seen_process is None, _LAUNCH_UNKNOWN)
-                return observed
-            process, = processes
-            _require((seen_process is None or seen_process == process)
-                     and chrome_acquisition._creation_ticks(process[-1]) > saved["after"], _LAUNCH_UNKNOWN)
-            if observed[0] == "STARTING" or observed[2]:
-                return "STARTING", provenance, observed[2]
-        _require(not observed[2], _LAUNCH_UNKNOWN)
-        if observed[0] != "OWNED":
+        if observed[0] == "ABSENT":
+            _require(seen_process is None, _LAUNCH_UNKNOWN)
+            return observed
+        process, = provenance[4][1]
+        created = chrome_acquisition._creation_ticks(process[-1])
+        _require((seen_process is None or seen_process == process)
+                 and saved["after"] < created <= time_ns() // 100 + 116444736000000000, _LAUNCH_UNKNOWN)
+        if observed[0] == "STARTING":
+            return observed
+        if monotonic() >= deadline:
             return "CHROME_ACQUISITION_NOT_READY"
-        if deadline is not None and monotonic() >= deadline:
-            return "CHROME_ACQUISITION_NOT_READY"
-        _, created = _owned_chrome_process(provenance[4], desktop)
-        _require(created > saved["after"], _LAUNCH_UNKNOWN)
-        try:
-            options = {}
-            if historical:
-                earliest = max(saved["after"], created - _PROJECT_SETUP_LAUNCH_SECONDS * 10_000_000)
-                options["project_start_window"] = (earliest, created)
-            current_task = _ready_demand_task(owner, target, candidates, launch_slot_held=launch_slot_held, **options)
-        except (RuntimeHold, chrome_acquisition._Clean9444Hold) as exc:
-            if wait_for_launch and str(exc) in {"CHROME_DEMAND_TASK_BUSY", "SUPERVISOR_ACTIVE"}:
-                return "STARTING", provenance, observed[2]
-            raise
-        _require(current_task == task and _supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
+        result = _read_requested_project_task(owner, target, candidates, task, saved["after"])
+        _require(_supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
+        if result[0] == "ACTIVE":
+            return "STARTING", provenance, observed[2]
+        _require(result in _REQUESTED_PROJECT_TASK_RESULTS, _LAUNCH_UNKNOWN)
         return observed
     except Exception as exc:
         known = chrome_acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS | {
@@ -7393,37 +7484,41 @@ def _observe_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop
         return _LAUNCH_UNKNOWN
 
 
-def _reconcile_project_setup_start(chrome: _SupervisorChrome, owner: tuple, desktop: str,
+def _reconcile_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop: str,
                                    source_sha: str, authorize: Callable[[], None], *,
-                                   setup_start: tuple[str, tuple, str] | None = None,
-                                   preflight: tuple | None = None) -> None:
-    """Clear a requested setup start only after exact process and task readback."""
-    sender = chrome.sender
+                                   raw: str, snapshot: tuple,
+                                   source_history: Callable[[], tuple[str, ...]] | None = None) -> tuple:
+    """Close the exact setup request using the same proof as regular demand."""
+    from ai_commerce.hostops_v3.personal import Denied
+
+    acq = chrome_acquisition
     env = sender.environment
+
+    def check_record() -> None:
+        _require(_supervisor_deployment_value(_PROJECT_SETUP_START) == raw, _LAUNCH_UNKNOWN)
+
+    def observe(**options) -> tuple:
+        return sender.lifecycle_snapshot(hostops=True, **options)
+
     try:
-        raw = _supervisor_deployment_value(_PROJECT_SETUP_START)
-        if setup_start is None and raw is None:
-            return
-        _require(setup_start is None or raw == setup_start[0], _LAUNCH_UNKNOWN)
-        with chrome_acquisition._clean_supervisor_slot():
-            if preflight is None:
-                target, candidates = _demand_target(owner, env, project_root=sender.repository_root)
-                task = _ready_demand_task(owner, target, candidates, launch_slot_held=True)
-            else:
-                target, candidates, task = preflight
-            pinned_source = setup_start[2] if setup_start is not None else source_sha
-            pin = digest([pinned_source, _chrome_scope(owner[0], owner[2], env), desktop, task])
-            observed = (setup_start[1] if setup_start is not None else _observe_project_setup_start(
-                sender, owner, desktop, pin, task, target, candidates, raw, launch_slot_held=True))
-            _require(type(observed) is tuple, _LAUNCH_UNKNOWN)
-            authorize()
-            _require(_observe_project_setup_start(
-                sender, owner, desktop, pin, task, target, candidates, raw, launch_slot_held=True,
-                historical=pinned_source != source_sha,
-            ) == observed, _LAUNCH_UNKNOWN)
+        with acq._clean_supervisor_slot():
+            check_record()
+            saved = _project_setup_record(raw)
+            _require(saved["phase"] == "REQUESTED", _LAUNCH_UNKNOWN)
+            target, candidates = _demand_target(owner, env, project_root=sender.repository_root)
+            shell = acq._demand_powershell(owner, target, candidates)
+            task = acq._clean_demand_action_pin(*acq._clean_demand_action(
+                shell, acq._clean_launcher(owner, target, candidates)))
+            _project_setup_source(saved["pin"], source_sha, _chrome_scope(owner[0], owner[2], env),
+                                  desktop, task, source_history)
+            settled = _reconcile_requested_project_chrome(
+                observe, snapshot, owner, desktop, target, candidates, task, saved["after"],
+                authorize, check_record, shell=shell)
             _store_supervisor_deployment_value(_PROJECT_SETUP_START, None)
             _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
-    except (OSError, ValueError, HandoffBlocked, PrivateStateError):
+            return settled
+    except (OSError, ValueError, HandoffBlocked, PrivateStateError, Denied, sqlite3.Error, RecursionError):
+        print(f"PROJECT_SETUP_START RECONCILE {_LAUNCH_UNKNOWN}", file=sys.stderr)
         raise RuntimeHold(_LAUNCH_UNKNOWN) from None
 
 
@@ -7508,7 +7603,7 @@ def _bootstrap_project_chrome(
     sender: NativeChrome9444, owner: tuple, desktop: str, source_sha: str,
     before: tuple, authorize: Callable[[], None], *, opt_in: bool, preflight: tuple, pending: str | None,
     source_history: Callable[[], tuple[str, ...]] | None = None,
-) -> tuple[str, tuple, str] | str | None:
+) -> tuple[str, tuple] | str | None:
     """Reserve the first setup start in existing Supervisor custody before any RunEx."""
     from ai_commerce.hostops_v3.personal import Denied
 
@@ -7530,7 +7625,7 @@ def _bootstrap_project_chrome(
             print("PROJECT_SETUP_START PENDING UNREADABLE", file=sys.stderr)
             return _LAUNCH_UNKNOWN
         try:
-            pinned_source = _project_setup_source(saved["pin"], source_sha, scope, desktop, task, source_history)
+            _project_setup_source(saved["pin"], source_sha, scope, desktop, task, source_history)
         except Exception:
             print("PROJECT_SETUP_START PENDING BINDING_UNVERIFIED", file=sys.stderr)
             return _LAUNCH_UNKNOWN
@@ -7541,15 +7636,7 @@ def _bootstrap_project_chrome(
                 return retired if retired in acq._PROJECT_LAUNCHER_PRESPAWN else None
             print("PROJECT_SETUP_START PENDING NATIVE_OUTCOME_UNVERIFIED", file=sys.stderr)
             return _LAUNCH_UNKNOWN
-        if saved["phase"] == "RESERVED":
-            print("PROJECT_SETUP_START PENDING RESERVED", file=sys.stderr)
-            return _LAUNCH_UNKNOWN
-        pin = digest([pinned_source, scope, desktop, task])
-        observed = _observe_project_setup_start(
-            sender, owner, desktop, pin, task, target, candidates, raw, historical=pinned_source != source_sha)
-        print(f"PROJECT_SETUP_START PENDING {observed if isinstance(observed, str) else observed[0]}",
-              file=sys.stderr)
-        return (raw, observed, pinned_source) if isinstance(observed, tuple) else observed
+        return _LAUNCH_UNKNOWN
     if before[0] == "OWNED":
         return _LAUNCH_UNKNOWN
     _require(opt_in is True, "PROJECT_SETUP_CHROME_GRANT_REQUIRED")
@@ -7637,7 +7724,7 @@ def _bootstrap_project_chrome(
                 if observed[0] == "OWNED":
                     if monotonic() < deadline:
                         print("PROJECT_SETUP_START OBSERVATION OWNED", file=sys.stderr)
-                        return raw, observed, source_sha
+                        return raw, observed
                     break
                 if observed[0] == "STARTING":
                     seen_process, = observed[1][4][1]
@@ -7755,8 +7842,6 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         _require((current.raw if current else None) == (prior.raw if prior else None), "PROJECT_CONFIG_CONFLICT")
 
     def verify_journal(*, rebind: bool = False) -> None:
-        if not rebind:
-            verify_selection()
         try:
             if prior is None or (rebind and not os.path.lexists(journal_path)):
                 _require(not any(os.path.lexists(journal_path.with_name(journal_path.name + suffix))
@@ -7801,7 +7886,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             sender = NativeChrome9444(root, env, supervised=True, adopted_config=chrome_config, project_demand=True)
             before = sender.lifecycle_snapshot(hostops=True)
             _require(before[1][:3] == owner and before[1][5] == desktop, "PROJECT_CHROME_UNVERIFIED")
-            if before[2]:
+            if before[2] and (prior_setup is None or before[0] != "OWNED"):
                 return report("CHROME", _LAUNCH_UNKNOWN)
         except RuntimeHold:
             if prior_setup is not None:
@@ -7813,27 +7898,51 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
 
     with activation_stage("JOURNAL"):
+        verify_selection()
         verify_journal()
     with activation_stage("TARGET"):
         resolved = resolve()
         _require(resolved[0] == (env.config_path if prior is None else config), "PROJECT_CONFIG_CONFLICT")
         enrollment = _selected_project_enrollment(base)
+
+    def recheck_chrome_authority() -> None:
+        authorize()
+        _require(resolve() == resolved, "PROJECT_CONFIG_CONFLICT")
+        _require(chrome_acquisition._read_project_9444_config(env.config_path, local, root, sid) == selected,
+                 "PROJECT_CHROME_UNVERIFIED")
+
+    def recheck_reconciliation() -> None:
+        recheck_chrome_authority()
+        verify_journal()
+        _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
+        _project_legacy_setup(enrollment, root, sid)
+
+    reconciled_setup = prior_setup is not None and before[0] == "OWNED"
     with activation_stage("SETUP_START"):
+        if reconciled_setup:
+            try:
+                before = _reconcile_project_setup_start(
+                    sender, owner, desktop, source_sha, recheck_reconciliation,
+                    raw=prior_setup, snapshot=before, source_history=setup_source_history)
+            except RuntimeHold:
+                return report("SETUP_START", _LAUNCH_UNKNOWN)
+            prior_setup = None
         if before[0] == "ABSENT" and prior_setup is None:
             _require(allow_setup_chrome_start is True, "PROJECT_SETUP_CHROME_GRANT_REQUIRED")
 
-    with activation_stage("DEMAND_PREFLIGHT"):
-        try:
-            target, candidates = _demand_target(owner, env, project_root=root)
-            task = _project_demand_preflight(owner, target, candidates)
-        except RuntimeHold:
-            if prior_setup is not None:
-                return report("DEMAND_PREFLIGHT", _LAUNCH_UNKNOWN)
-            raise
-        except (OSError, ValueError, HandoffBlocked):
-            if prior_setup is not None:
-                return report("DEMAND_PREFLIGHT", _LAUNCH_UNKNOWN)
-            raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from None
+    if not reconciled_setup:
+        with activation_stage("DEMAND_PREFLIGHT"):
+            try:
+                target, candidates = _demand_target(owner, env, project_root=root)
+                task = _project_demand_preflight(owner, target, candidates)
+            except RuntimeHold:
+                if prior_setup is not None:
+                    return report("DEMAND_PREFLIGHT", _LAUNCH_UNKNOWN)
+                raise
+            except (OSError, ValueError, HandoffBlocked):
+                if prior_setup is not None:
+                    return report("DEMAND_PREFLIGHT", _LAUNCH_UNKNOWN)
+                raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from None
 
     with activation_stage("AGY"):
         procedure = _PROJECT_AGY_PROCEDURE.encode("utf-8")
@@ -7867,22 +7976,14 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         raise RuntimeHold(report(agy_stage, "PROJECT_AGY_PREREQUISITE_UNVERIFIED")) from None
 
     def recheck_authority() -> None:
-        authorize()
-        _require(resolve() == resolved, "PROJECT_CONFIG_CONFLICT")
+        recheck_chrome_authority()
         _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
         _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base) == owner_agy,
                  "PROJECT_CONFIG_CONFLICT")
-        _require(chrome_acquisition._read_project_9444_config(env.config_path, local, root, sid) == selected,
-                 "PROJECT_CHROME_UNVERIFIED")
 
     def recheck_setup() -> None:
         recheck_authority()
         verify_journal()
-
-    def recheck_pending_setup() -> None:
-        recheck_setup()
-        if prior is not None and before[0] == "ABSENT":
-            verify_journal(rebind=True)
 
     def prepare_parent() -> Journal:
         def authorize_directory() -> None:
@@ -7890,27 +7991,17 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
 
         try:
-            _private_path(config, root)
-            private = _private_identity(config.parent) == sid
-        except (OSError, RuntimeHold, HandoffBlocked, PrivateStateError):
-            private = False
-        if not private:
-            try:
+            if not os.path.lexists(config.parent):
                 chrome_acquisition._prepare_wakehub_runtime_parent(owner, authorize_directory)
-            except (OSError, chrome_acquisition._EnrollmentHold):
-                raise RuntimeHold("PROJECT_CONFIG_CUSTODY_UNVERIFIED") from None
-        try:
             with _private_access(config, root) as (principal, _):
                 _require(principal == sid, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
             journal = Journal(journal_path, root)
-            journal._owner(sid)
-        except (OSError, RuntimeHold, HandoffBlocked, PrivateStateError):
+        except (OSError, RuntimeHold, HandoffBlocked, PrivateStateError, chrome_acquisition._EnrollmentHold):
             raise RuntimeHold("PROJECT_CONFIG_CUSTODY_UNVERIFIED") from None
         return journal
 
     with activation_stage("SETUP_START"):
         journal = prior.journal if prior else None
-        setup_start = None
         try:
             _require(_supervisor_deployment_value(_PROJECT_SETUP_START) == prior_setup, _LAUNCH_UNKNOWN)
         except (OSError, ValueError):
@@ -7918,7 +8009,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         started = None
         if prior_setup is not None:
             started = _bootstrap_project_chrome(
-                sender, owner, desktop, source_sha, before, recheck_pending_setup, opt_in=allow_setup_chrome_start,
+                sender, owner, desktop, source_sha, before, recheck_setup, opt_in=allow_setup_chrome_start,
                 preflight=(target, candidates, task), pending=prior_setup, source_history=setup_source_history)
         if started is None and before[0] == "ABSENT":
             _require(allow_setup_chrome_start is True, "PROJECT_SETUP_CHROME_GRANT_REQUIRED")
@@ -7932,13 +8023,13 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
                 if started in _PROJECT_SETUP_UNCERTAIN:
                     return report("SETUP_START", started)
                 raise RuntimeHold(started)
+            raw_start, observed = started
             try:
-                before = sender.lifecycle_snapshot(hostops=True)
-            except (OSError, ValueError, HandoffBlocked):
+                before = _reconcile_project_setup_start(
+                    sender, owner, desktop, source_sha, recheck_reconciliation,
+                    raw=raw_start, snapshot=observed)
+            except RuntimeHold:
                 return report("SETUP_START", _LAUNCH_UNKNOWN)
-            if before != started[1]:
-                return report("SETUP_START", _LAUNCH_UNKNOWN)
-            setup_start = started
         elif before[0] == "ABSENT":
             recheck_authority()
             chrome = _SupervisorChrome(prior, sender, chrome_config, lambda: False, hostops=True)
@@ -7958,6 +8049,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
 
     def authorize_alias() -> None:
         recheck_setup()
+        _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
         _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
 
     with activation_stage("PROJECT_SELECTION"):
@@ -7974,6 +8066,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
            _PROJECT_WAKE: project}
     def revalidate() -> None:
         recheck_setup()
+        _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
         _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
         _require(_selected_activation_project(sender, selection) == (selection, clock),
                  "PROJECT_SELECTION_UNPROVEN")
@@ -7990,27 +8083,19 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         with activation_stage("AGY_SKILL"):
             _verify_project_agy(candidate, consent["agy"])
 
-    if setup_start is not None:
-        with activation_stage("SETUP_START"):
-            chrome = _SupervisorChrome(candidate, sender, chrome_config, lambda: False, hostops=True)
-            _reconcile_project_setup_start(chrome, owner, desktop, source_sha, authorize_config,
-                                           setup_start=setup_start, preflight=(target, candidates, task))
-
     with activation_stage("CONFIG_READBACK"):
         if prior is not None:
-            if setup_start is None:
-                authorize_config()
+            authorize_config()
             return _PROJECT_ALREADY_ACTIVATED
         try:
             payload = (json.dumps(raw, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
-            _install_project_file(config, root, sid, payload, authorize_config)
+            _install_project_file(config, root, sid, payload, authorize_config, authorize_prepare=revalidate)
         except FileExistsError:
             raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
     try:
-        _require(resolve()[0] == config and _read_runtime_config(config, root).raw == raw,
-                 _PROJECT_ACTIVATION_UNKNOWN)
-        _require(not any(os.path.lexists(journal_path.with_name(journal_path.name + suffix))
-                         for suffix in ("", ".lock", "-journal", "-wal", "-shm")), _PROJECT_ACTIVATION_UNKNOWN)
+        current = _read_runtime_config(config, root)
+        _require(resolve()[0] == config and current.raw == raw, _PROJECT_ACTIVATION_UNKNOWN)
+        _verify_project_journal(current)
     except Exception:
         return report("CONFIG_READBACK", _PROJECT_ACTIVATION_UNKNOWN)
     return _PROJECT_ACTIVATED
@@ -9243,6 +9328,11 @@ def _operational_enrollment_config(root: Path, owner: tuple[Path, int, str], *,
     if deployment_only:
         pin, _ = _deployment_config(config, root, owner)
         _require(Path(raw["journal"]) == config.with_name("enrollment.sqlite3"), "LOCAL_CONFIG_INVALID")
+        _require(pin == digest([str(config), raw]), "LOCAL_CONFIG_CHANGED")
+        _, _, targets = _runtime_config_contents(raw, registration_only=True)
+        # A historical chat target and grant can exist without a source to run.
+        if not targets and _PROJECT_WAKE not in raw:
+            return None
         return config, pin
     chrome, pin = _observe_only_config(config, root, owner, lambda: False, protected=True)
     if isinstance(chrome, _SupervisorChrome):
@@ -9276,7 +9366,8 @@ def _project_config_transition(root: Path, owner: tuple[Path, int, str], prior_c
 
 def _supervisor_retirement_custody(root: Path, owner: tuple[Path, int, str], prior_config: Path,
                                   current_config: Path, *, prior_pin: str,
-                                  prior_mode: str = _CHROME_HEALTH_ONLY) -> None:
+                                  prior_mode: str = _CHROME_HEALTH_ONLY,
+                                  deployment_bound: bool = False) -> None:
     """Read the selected and enrollment journals while HostOps holds the effect fences."""
     if chrome_acquisition._clean_launch_pending():
         raise RuntimeHold(_LAUNCH_UNKNOWN)
@@ -9303,6 +9394,8 @@ def _supervisor_retirement_custody(root: Path, owner: tuple[Path, int, str], pri
                              if relative not in _RUNTIME_CONFIG_LOCATIONS)
                          and isinstance(chrome, NativeChrome9444) and chrome.legacy_health_only)
             if prior_mode == _OPERATIONAL_TICK_V1:
+                if deployment_bound:
+                    pin = _deployment_config(config, root, owner)[0]
                 valid = isinstance(chrome, _SupervisorChrome) and pin == prior_pin
             else:
                 valid = isinstance(chrome, NativeChrome9444) and (pin == prior_pin or dedicated)
@@ -9431,6 +9524,7 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
     def observe() -> Result:
         nonlocal config_pin, desktop_pin, legacy_browser_phase, liveness_published
         legacy_browser_phase = False
+        transitioning = False
         _require(config_path is not None, "LOCAL_CONFIG_REQUIRED")
         owner = chrome_acquisition._enrollment_operator(attended=False, protocol_only=True)
         _require(deployment is None or (owner[1], owner[2]) == (deployment["session"], deployment["sid"]),
@@ -9440,19 +9534,28 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
         desktop_pin = desktop
         if deployment_bound:
             _require(not stop.is_set(), "SUPERVISOR_STOPPED")
-            _require(_deployment_config(config_path, repository_root, owner)[0] == deployment["config_digest"],
-                     "LOCAL_CONFIG_CHANGED")
-            publish("CHROME_OBSERVATION_HOLD")
-            liveness_published = True
-            _receive_enrollment(repository_root, deployment, stop)
+            deployment_pin, is_runtime = _deployment_config(config_path, repository_root, owner)
+            if deployment_pin != deployment["config_digest"]:
+                _require(not is_runtime, "LOCAL_CONFIG_CHANGED")
+                selected, selected_pin = _resolve_runtime_config(
+                    repository_root, owner=owner, observe_only=True, protected=True)
+                transitioning = _project_config_transition(
+                    repository_root, owner, config_path, deployment["config_digest"],
+                    selected, selected_pin, source_sha) is not None
+                _require(transitioning, "LOCAL_CONFIG_CHANGED")
+            if not transitioning:
+                publish("CHROME_OBSERVATION_HOLD")
+                liveness_published = True
+                _receive_enrollment(repository_root, deployment, stop)
         chrome, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=protected)
-        _require(config_pin is None or config_pin == pin, "LOCAL_CONFIG_CHANGED")
-        config_pin = pin
+        if not transitioning:
+            _require(config_pin is None or config_pin == pin, "LOCAL_CONFIG_CHANGED")
+            config_pin = pin
         # Use only the native health reader, even for a configured environment.
         sender = chrome.sender if isinstance(chrome, _SupervisorChrome) else chrome
         is_legacy_health = protected and isinstance(sender, NativeChrome9444) and sender.legacy_health_only
         legacy_browser_phase = is_legacy_health
-        if is_legacy_health and (owner[0] / "AI-Commerce" / _ENROLLMENT_CONFIG_LOCATION).exists():
+        if is_legacy_health and not transitioning and (owner[0] / "AI-Commerce" / _ENROLLMENT_CONFIG_LOCATION).exists():
             selected, _ = _resolve_runtime_config(repository_root, owner=owner, observe_only=True, protected=True)
             _require(selected == config_path, "LOCAL_CONFIG_CHANGED")
         state, provenance, pending = sender.lifecycle_snapshot()

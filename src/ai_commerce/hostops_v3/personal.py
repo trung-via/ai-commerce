@@ -3258,6 +3258,7 @@ def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, 
         runtime._supervisor_retirement_custody(
             root, owner, Path(prior["config"]), config, prior_pin=prior["config_digest"],
             prior_mode=prior_mode or runtime._CHROME_HEALTH_ONLY,
+            **({"deployment_bound": True} if "comment" in prior else {}),
         )
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
@@ -3488,13 +3489,18 @@ def _deploy_protected_supervisor(event):
             def check_enrollment(intent, pid=None):
                 # Preparation alone cannot Send. A correlated selection can
                 # have crossed its effect boundary before writing its receipt.
-                mail = runtime._parse_enrollment_intent(read(runtime._ENROLLMENT_INTENT), intent)
-                if mail is None or mail["selection_id"] is None:
-                    return
-                raw = read(runtime._ENROLLMENT_RECEIPT)
-                row = json.loads(raw, object_pairs_hook=_object_unique) if raw is not None else {}
-                observed = runtime._enrollment_receipt(raw, mail, pid or row.get("pid"))
-                if observed is None or observed["code"] == runtime._ENROLLMENT_UNKNOWN:
+                try:
+                    mail = runtime._parse_enrollment_intent(read(runtime._ENROLLMENT_INTENT), intent)
+                    if mail is not None and mail["selection_id"] is None:
+                        return
+                    if pid is None and mail is not None:
+                        raw = read(runtime._ENROLLMENT_RECEIPT)
+                        row = json.loads(raw, object_pairs_hook=_object_unique) if raw is not None else {}
+                        pid = row.get("pid")
+                    unresolved = _supervisor_upgrade_enrollment_pending(runtime, intent, pid)
+                except (Denied, OSError, ValueError, TypeError, RecursionError):
+                    unresolved = True
+                if unresolved:
                     deny("SUPERVISOR_ENROLLMENT_UNRESOLVED")
 
             failure = "SUPERVISOR_START_UNKNOWN" if pending is not None else "SUPERVISOR_ACTIVE_UNVERIFIED"
@@ -3590,7 +3596,7 @@ def _deploy_protected_supervisor(event):
                         deny(failure)
                     old_owner = (owner[0], run["session"], owner[2])
                     created = runtime._supervisor_process(pid, executable, old_owner)
-                    check_enrollment(run, pid)
+                    expected = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
 
                     def reserve_stop():
                         nonlocal prior, upgrade
@@ -3599,6 +3605,21 @@ def _deploy_protected_supervisor(event):
                                 or read("UpgradePending") is not None
                                 or not prove_process(run, state, pid, allow_prior=True)):
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                        health = _read_supervisor_health(runtime, expected, executable, old_owner, require_fresh=False)
+                        if health is None or (health["pid"], health["created"]) != (pid, created):
+                            deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                        mode = health.get("mode")
+                        if mode == runtime._OPERATIONAL_TICK_V1:
+                            custody = _supervisor_retirement_custody(
+                                runtime, root, old_owner, run, pid, config, prior_mode=mode)
+                            if custody:
+                                deny(custody)
+                        elif mode == runtime._CHROME_HEALTH_ONLY:
+                            # The pinned observer has no operational tick. Keep
+                            # Chrome and its pending request in the same custody.
+                            check_enrollment(run, pid)
+                        else:
+                            deny("SUPERVISOR_RETIREMENT_MODE_UNVERIFIED")
                         upgrade = {"issue": issue_number, "comment": approval, "start_comment": approval,
                                    "run": raw_run, "pid": pid, "created": created,
                                    "target": target(pins), "target_sha": sha}
