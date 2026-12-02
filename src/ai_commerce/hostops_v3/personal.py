@@ -2515,6 +2515,46 @@ def _read_supervisor_health(runtime, expected, executable, owner, *, require_fre
     return None
 
 
+def _read_project_supervisor_health(runtime, expected, executable, owner, previous):
+    # The observer can publish while HostOps holds both effect slots. Sample
+    # twice and use the latest status if the live process and its pins agree.
+    identity = (*expected, "mode", "pid", "created")
+    for _ in range(2):
+        try:
+            raw = runtime._supervisor_deployment_value("Health")
+            value = _parse_supervisor_health(runtime, raw)
+        except Exception:
+            return None, "HEALTH_UNREADABLE"
+        if raw is None:
+            return None, "HEALTH_ABSENT"
+        if value is None:
+            return None, "HEALTH_MALFORMED"
+        if (any(value[key] != pin for key, pin in expected.items())
+                or (previous is not None and any(value.get(key) != previous.get(key) for key in identity))):
+            return None, "HEALTH_IDENTITY_MISMATCH"
+        if previous is not None:
+            if value["observed_ns"] < previous["observed_ns"]:
+                return None, "HEALTH_TIME_REGRESSED"
+            if value["observed_ns"] == previous["observed_ns"] and value["health"] != previous["health"]:
+                return None, "HEALTH_TIME_INCOHERENT"
+        age = runtime.monotonic_ns() - value["observed_ns"]
+        if age < 0:
+            return None, "HEALTH_TIME_FUTURE"
+        if age > runtime._SUPERVISOR_HEALTH_MAX_AGE_NS:
+            return None, "HEALTH_STALE"
+        try:
+            if runtime._supervisor_process(value["pid"], executable, owner) != value["created"]:
+                return None, "HEALTH_PROCESS_UNVERIFIED"
+        except Exception:
+            return None, "HEALTH_PROCESS_UNVERIFIED"
+        if (mutex := _probe_supervisor_mutex(runtime)) != "MUTEX_ACTIVE":
+            return None, mutex
+        if runtime.monotonic_ns() - value["observed_ns"] > runtime._SUPERVISOR_HEALTH_MAX_AGE_NS:
+            return None, "HEALTH_STALE"
+        previous = value
+    return value, None
+
+
 def _supervisor_source(runtime, acquisition, sha, *, runtime_commitment=None):
     workflow_runtime = Path(os.environ["GITHUB_WORKSPACE"]) / "src/ai_commerce/wakehub_runtime/runner.py"
     if Path(runtime.__file__).absolute() != workflow_runtime:
@@ -3963,37 +4003,91 @@ def _project_activation_outcome(event, receipt, output):
         verify_event()
 
         failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
-        executable, arguments = _supervisor_expected_registration(acquisition, root)
-        with runtime._supervisor_slot(runtime._SUPERVISOR_DEPLOY_MUTEX), \
-             runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
-            raw_run = runtime._supervisor_deployment_value("Run")
-            run = _parse_supervisor_intent(raw_run, require_instance=True)
-            if run is None or (run["source_sha"], run["source_digest"], run["desktop"], run["session"], run["sid"]) != (
-                    sha, source, desktop, owner[1], owner[2]):
-                deny(failure)
+        def supervisor_diagnostic(stage, reason):
+            print(f"PROJECT_ACTIVATION {stage} SUPERVISOR_ACTIVE_UNVERIFIED {reason}", file=sys.stderr)
 
-            def verify_supervisor():
-                pins = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
-                health = _read_supervisor_health(runtime, pins, executable, owner)
-                allowed_health = runtime._OBSERVED_CHROME_HEALTH
-                if allow_rebind:
-                    allowed_health |= {"CHROME_OBSERVATION_HOLD"}
-                if (runtime._supervisor_deployment_value("Run") != raw_run
-                        or any(runtime._supervisor_deployment_value(key) is not None
-                               for key in ("StartPending", "UpgradePending"))
-                        or health is None or health["health"] not in allowed_health
-                        or _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]):
-                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
-                # Rebind verifies the selected Chrome config and its launch
-                # fences in the task owner. It has no enrollment effect.
-                if not allow_rebind and (
-                    _supervisor_upgrade_enrollment_pending(runtime, run, health["pid"])
-                    or runtime._resolve_runtime_config(
-                        root, owner=owner, observe_only=True, protected=True,
-                        **({"deployment_only": True} if "comment" in run else {}))
-                    != (Path(run["config"]), run["config_digest"])
-                ):
-                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+        try:
+            executable, arguments = _supervisor_expected_registration(acquisition, root)
+        except Exception:
+            supervisor_diagnostic("SUPERVISOR_INITIAL", "TASK_REGISTRATION_UNVERIFIED")
+            raise
+        with ExitStack() as slots:
+            for name, label in ((runtime._SUPERVISOR_DEPLOY_MUTEX, "DEPLOY_SLOT"),
+                                (runtime._SUPERVISOR_TICK_MUTEX, "TICK_SLOT")):
+                try:
+                    slots.enter_context(runtime._supervisor_slot(name))
+                except Exception as exc:
+                    busy = isinstance(exc, runtime.RuntimeHold) and str(exc) == "SUPERVISOR_ACTIVE"
+                    supervisor_diagnostic("SUPERVISOR_SLOT", f"{label}_{'BUSY' if busy else 'UNAVAILABLE'}")
+                    raise
+
+            raw_run = None
+            health = None
+
+            def verify_supervisor(stage):
+                nonlocal raw_run, health
+                reason = "RUN_UNREADABLE"
+                try:
+                    current = runtime._supervisor_deployment_value("Run")
+                    reason = "RUN_DRIFT"
+                    if raw_run is not None and current != raw_run:
+                        deny(failure)
+                    reason = "RUN_ABSENT" if current is None else "RUN_MALFORMED"
+                    run = _parse_supervisor_intent(current, require_instance=True)
+                    if run is None:
+                        deny(failure)
+                    raw_run = current
+                    reason = "RUN_PIN_MISMATCH"
+                    if (run["source_sha"], run["source_digest"], run["desktop"], run["session"], run["sid"]) != (
+                            sha, source, desktop, owner[1], owner[2]):
+                        deny(failure)
+
+                    for key, pending in (("StartPending", "START_PENDING"), ("UpgradePending", "UPGRADE_PENDING")):
+                        reason = f"{pending}_UNREADABLE"
+                        if runtime._supervisor_deployment_value(key) is not None:
+                            reason = pending
+                            deny(failure)
+                    reason = "TASK_INSTANCE_UNVERIFIED"
+                    if _supervisor_task(acquisition, executable, arguments, root, owner) != run["instance"]:
+                        reason = "TASK_INSTANCE_MISMATCH"
+                        deny(failure)
+
+                    # Rebind proves its own selected Chrome config and launch fences.
+                    if not allow_rebind:
+                        reason = "CONFIG_UNREADABLE"
+                        config = runtime._resolve_runtime_config(
+                            root, owner=owner, observe_only=True, protected=True,
+                            **({"deployment_only": True} if "comment" in run else {}))
+                        reason = "CONFIG_DRIFT"
+                        if config != (Path(run["config"]), run["config_digest"]):
+                            deny(failure)
+
+                    reason = "HEALTH_UNREADABLE"
+                    pins = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
+                    latest, health_hold = _read_project_supervisor_health(runtime, pins, executable, owner, health)
+                    if health_hold is not None:
+                        reason = health_hold
+                        deny(failure)
+                    # A live observer can still be checking Chrome. The runtime
+                    # proves actual Chrome state before using or starting it.
+                    reason = "HEALTH_STATUS_UNVERIFIED"
+                    if latest["health"] not in runtime._OBSERVED_CHROME_HEALTH | {"CHROME_OBSERVATION_HOLD"}:
+                        deny(failure)
+                    if not allow_rebind:
+                        reason = "ENROLLMENT_MAILBOX_UNREADABLE"
+                        enrollment_hold = runtime._project_enrollment_mailbox_hold(run, latest["pid"])
+                        if enrollment_hold is not None:
+                            reason = enrollment_hold
+                            deny(failure)
+                    reason = "RUN_UNREADABLE"
+                    current = runtime._supervisor_deployment_value("Run")
+                    reason = "RUN_DRIFT"
+                    if current != raw_run:
+                        deny(failure)
+                    health = latest
+                except Exception:
+                    supervisor_diagnostic(stage, reason)
+                    raise
 
             def authorize():
                 # The runtime calls this again at effect boundaries. Keep the
@@ -4008,14 +4102,14 @@ def _project_activation_outcome(event, receipt, output):
                 failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
                 verify_owner()
                 failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
-                verify_supervisor()
+                verify_supervisor("SUPERVISOR_AUTHORIZE")
                 failure = "SOURCE_CUSTODY_UNVERIFIED"
                 verify_event()
                 failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
                 verify_approval()
                 failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
 
-            verify_supervisor()
+            verify_supervisor("SUPERVISOR_INITIAL")
             failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
             code = runtime._activate_project_config(
                 root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start,

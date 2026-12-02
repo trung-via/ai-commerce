@@ -6701,6 +6701,24 @@ def test_autonomous_enrollment_unknown_effect_reconciles_without_another_send(au
     assert (e.ui.inserts, e.ui.clicks, e.ui.reads) == (1, 1, 3)
 
 
+@pytest.mark.parametrize("readback", [True, False])
+def test_project_legacy_custody_reads_original_enrollment_journal(autonomous_enrollment, capsys, readback):
+    e = autonomous_enrollment
+    e.ui.readback = readback
+    assert e.enroll() == ("LOCAL_CHAT_REGISTERED_UI_EVIDENCE" if readback else r._ENROLLMENT_UNKNOWN)
+    config, journal = e.path.read_bytes(), e.journal.read_bytes()
+    args = (e.path, e.f.i["root"], e.owner[2])
+    if readback:
+        assert r._project_legacy_setup(*args) == {}
+    else:
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
+            r._project_legacy_setup(*args)
+        assert "PROJECT_ACTIVATION LEGACY_ENROLLMENT PROJECT_CONFIG_CONFLICT LEGACY_EFFECT_UNRESOLVED" in (
+            capsys.readouterr().err)
+    assert (e.path.read_bytes(), e.journal.read_bytes()) == (config, journal)
+    assert e.ui.clicks == 1
+
+
 def test_supervisor_enrollment_mailbox_is_explicit_and_bound_to_current_instance(autonomous_enrollment, monkeypatch):
     e = autonomous_enrollment
     deployment = {"source_sha": "a" * 40, "source_digest": "b" * 64, "desktop": e.desktop,
@@ -9662,16 +9680,31 @@ def test_synthetic_activation_stops_when_verified_9444_profile_drifts(synthetic_
     assert not f.config.exists() and not f.journal.exists() and not f.visits and not f.supervisor.requests
 
 
+@pytest.mark.parametrize("legacy", ["settings", "preparation-only", "absent"])
 def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
-        synthetic_project_activation, capsysbinary, monkeypatch):
+        synthetic_project_activation, capsysbinary, monkeypatch, legacy):
     fixture = synthetic_project_activation
+    if legacy == "settings":
+        fixture.supervisor.i["save"](fixture.enrollment, dict(
+            fixture.setup, enrollment_approval={"nonce": "a" * 32, "account_id": "historical-other-account"}))
+    else:
+        agy = dict(fixture.setup["ui_delivery"]["agy"])
+        del agy["skill_sha256"]
+        monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(agy))
+        if legacy == "preparation-only":
+            fixture.supervisor.i["save"](fixture.enrollment, {
+                "schema": fixture.setup["schema"], "journal": fixture.setup["journal"],
+                "enrollment_approval": {"nonce": "retired preparation"},
+            })
+        else:
+            fixture.enrollment.unlink()
+    enrollment_bytes = fixture.enrollment.read_bytes() if fixture.enrollment.exists() else None
     assert main(["project-agy-procedure"]) == 0
     procedure = capsysbinary.readouterr().out
     assert procedure == fixture.skill.read_bytes()
     fixture.skill.unlink()
     fixture.skill.parent.rmdir()
     legacy_bytes = fixture.chrome.read_bytes()
-    enrollment_bytes = fixture.enrollment.read_bytes()
     assert fixture.resolve()[0] == fixture.chrome
     page, = fixture.context.pages
     other = SimpleNamespace(url="https://example.test/before")
@@ -9746,7 +9779,8 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
         assert fixture.visits == visits and fixture.supervisor.requests == []
         assert fixture.deployment == deployment and fixture.skill.read_bytes() == procedure
         assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
-        assert fixture.chrome.read_bytes() == legacy_bytes and fixture.enrollment.read_bytes() == enrollment_bytes
+        assert fixture.chrome.read_bytes() == legacy_bytes
+        assert (fixture.enrollment.read_bytes() if fixture.enrollment.exists() else None) == enrollment_bytes
 
     with pytest.raises(r.RuntimeHold, match="^WAKEHUB_PROJECT_APPROVAL_UNVERIFIED$"):
         fixture.activate(deny_navigation)
@@ -9757,6 +9791,17 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
     with pytest.raises(r.RuntimeHold, match="^WAKEHUB_PROJECT_APPROVAL_UNVERIFIED$"):
         fixture.activate(deny_navigation)
     assert_unchanged()
+
+
+def test_synthetic_activation_holds_orphan_legacy_journal(synthetic_project_activation):
+    f = synthetic_project_activation
+    f.enrollment.unlink()
+    orphan = f.enrollment.with_name("enrollment.sqlite3-wal")
+    orphan.write_bytes(b"unresolved legacy state")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
+        f.activate()
+    assert orphan.read_bytes() == b"unresolved legacy state"
+    assert not f.config.exists() and not f.journal.exists() and not f.visits and not f.supervisor.requests
 
 
 @pytest.mark.parametrize(("fault", "code"), [
