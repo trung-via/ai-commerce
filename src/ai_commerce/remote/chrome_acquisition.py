@@ -6253,7 +6253,11 @@ if ($setupAfter) {
                         }
                     }
                     $latest = Read-Registration
-                    $latestInstances = if ($latest) { $latest.GetInstances(0) }
+                    $latestInstances = $null
+                    if ($latest) {
+                        # Assign directly so PowerShell preserves an empty instance collection.
+                        $latestInstances = $latest.GetInstances(0)
+                    }
                     if ((Test-ProjectDemandDefinition $latest) -and (Test-Registration $latest) -and
                         $latest.State -eq 3 -and $null -ne $latestInstances -and
                         $latestInstances.Count -is [int] -and $latestInstances.Count -eq 0 -and
