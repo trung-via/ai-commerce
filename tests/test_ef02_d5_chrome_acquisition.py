@@ -4668,6 +4668,13 @@ function Open-MigrationState($write) {
 }
 function Read-Registration {
     if ($case -ceq 'native-precheck-exception' -and $env:AI_COMMERCE_TASK_START_SESSION) { throw 'PRIVATE' }
+    switch ($readDrift) {
+        'time' { $task.LastRunTime = $task.LastRunTime.AddTicks(1) }
+        'result' { $task.LastTaskResult = 0 }
+        'definition' { $task.Definition.Triggers = @(9) }
+        'pin' { $entry.Arguments += ' ' }
+        'instances' { $task.InstanceCollection = $readbackInstances }
+    }
     $task
 }
 function Test-DemandRuntime { $case -cne 'runtime-unavailable' }
@@ -5063,12 +5070,26 @@ if ($case -ceq 'historical-result') {
     $env:AI_COMMERCE_TASK_PROJECT_START_WINDOW = "$($ticks + 1):$($ticks + 2)"
     if ((Invoke-FixtureRead) -cne 'PROJECT_DEMAND_SNAPSHOT_DRIFT') { throw 'Out-of-window run was accepted' }
     Remove-Item Env:AI_COMMERCE_TASK_PROJECT_START_WINDOW
+    # Model a method returning an enumerable object without emitting its items.
+    $emptyInstances = [Collections.Generic.List[object]]::new()
+    $activeInstances = [Collections.Generic.List[object]]::new()
+    $activeInstances.Add([pscustomobject]@{ InstanceGuid = 'synthetic-instance' })
+    $task | Add-Member NoteProperty InstanceCollection $emptyInstances
+    $task | Add-Member -Force ScriptMethod GetInstances { param($flags) return ,$this.InstanceCollection }
+    $direct = $task.GetInstances(0)
+    $conditional = if ($task) { $task.GetInstances(0) }
+    if (![object]::ReferenceEquals($direct, $emptyInstances) -or $direct.Count -isnot [int] -or
+        $direct.Count -ne 0 -or $null -ne $conditional) { throw 'Fixture lost collection enumeration semantics' }
+
     $env:AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY = '1'
     $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER = [string]($ticks - 1)
+    $task.LastTaskResult = 44175
+    $ordinary = Invoke-FixtureRead
+    if ($ordinary -cne 'READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT') {
+        throw "Ordinary history lost the launcher result: $ordinary"
+    }
     $task.LastTaskResult = 44164
     if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER PROFILE_LOCKED') { throw 'Missing launcher code' }
-    $task.LastTaskResult = 44175
-    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT') { throw 'Lost uncertainty' }
     $task.LastTaskResult = 49999
     if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Unknown code leaked' }
     $task.LastTaskResult = 44164
@@ -5084,7 +5105,14 @@ if ($case -ceq 'historical-result') {
     if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_0 SUCCESS') { throw 'Owned history lost exit-zero proof' }
     $task.LastTaskResult = 44164
     if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Pre-spawn failure was accepted' }
+    $task.LastTaskResult = 49999
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Unrecognized owned result was accepted' }
     $task.LastTaskResult = 44175
+    foreach ($staleStart in @($ticks, ($ticks - [TimeSpan]::FromSeconds(40).Ticks - 1))) {
+        $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER = [string]$staleStart
+        if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Owned history outside reservation' }
+    }
+    $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER = [string]($ticks - 1)
     $state.Entries.LaunchPending = '1'
     if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Invalid pending type accepted' }
     $state.Entries.LaunchPending = 1
@@ -5097,9 +5125,36 @@ if ($case -ceq 'historical-result') {
     $task.LastRunTime = [datetime]::UtcNow.AddSeconds(10)
     if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Future history accepted' }
     $task.LastRunTime = [datetime]::FromFileTimeUtc($ticks)
-    $task.Instances = 1
+    $task.InstanceCollection = $activeInstances
     if ((Invoke-FixtureRead) -cne 'ACTIVE HIST_EXIT_OTHER UNKNOWN') { throw 'Active task accepted' }
-    $task.Instances = 0
+    $task.InstanceCollection = $emptyInstances
+
+    function Invoke-FixtureDriftingRead($readDrift, $readbackInstances) {
+        try { Invoke-FixtureRead }
+        finally {
+            $task.LastRunTime = [datetime]::FromFileTimeUtc($ticks)
+            $task.LastTaskResult = 44175
+            $task.Definition.Triggers = @()
+            $entry.Arguments = $action.Arguments
+            $task.InstanceCollection = $emptyInstances
+        }
+    }
+    foreach ($drift in @('time', 'result', 'definition', 'pin')) {
+        if ((Invoke-FixtureDriftingRead $drift) -cne 'UNKNOWN HIST_EXIT_OTHER UNKNOWN') {
+            throw "Changed $drift accepted at readback"
+        }
+    }
+    if ((Invoke-FixtureDriftingRead 'instances' $activeInstances) -cne 'UNKNOWN HIST_EXIT_OTHER UNKNOWN') {
+        throw 'Active task accepted at readback'
+    }
+    foreach ($unproven in @($null, [pscustomobject]@{ Count = $null }, [pscustomobject]@{ Count = '0' })) {
+        $task.InstanceCollection = $unproven
+        if ((Invoke-FixtureRead) -cne 'UNKNOWN HIST_EXIT_OTHER UNKNOWN') { throw 'Unproven initial count accepted' }
+        $task.InstanceCollection = $emptyInstances
+        if ((Invoke-FixtureDriftingRead 'instances' $unproven) -cne 'UNKNOWN HIST_EXIT_OTHER UNKNOWN') {
+            throw 'Unproven readback count accepted'
+        }
+    }
     $entry.Arguments += ' '
     if ((Invoke-FixtureRead) -cne 'UNKNOWN HIST_UNAVAILABLE UNKNOWN') { throw 'Changed action accepted' }
     $entry.Arguments = $action.Arguments
