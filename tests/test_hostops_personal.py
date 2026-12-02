@@ -5,7 +5,8 @@ import builtins
 import importlib.util
 import copy
 import ctypes
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import hashlib
 from http.client import IncompleteRead
@@ -16,6 +17,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import sqlite3
 import stat
 import subprocess
 from types import SimpleNamespace
@@ -26,6 +28,7 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 from ai_commerce.remote import chrome_acquisition as acquisition
+from ai_commerce.remote.completion_event import build_completion_event
 
 MODULE = Path(__file__).resolve().parents[1] / "src" / "ai_commerce" / "hostops_v3" / "personal.py"
 TEST_PWSH = r"C:\Program Files\PowerShell\7.7\pwsh.exe"
@@ -181,11 +184,69 @@ class WakeHubProjectActivationTests(unittest.TestCase):
     def test_verified_synthetic_dispatch_binds_rebind_only(self):
         self.check_verified_dispatch(allow_start=False, allow_rebind=True)
 
-    def test_browser_observation_hold_only_permits_registration_rebind(self):
+    def test_browser_observation_hold_allows_project_validation_and_rebind(self):
         health = "CHROME_OBSERVATION_HOLD"
         self.check_verified_dispatch(allow_start=False, allow_rebind=True, supervisor_health=health)
-        self.check_verified_dispatch(allow_start=False, supervisor_health=health,
-                                     hold="SUPERVISOR_ACTIVE_UNVERIFIED", reads=2)
+        self.check_verified_dispatch(allow_start=False, health_refresh={"health": health})
+
+    def test_activation_uses_latest_coherent_heartbeat(self):
+        for refresh, reason in (
+            ({"health": "PROFILE_LOCK_HOLD"}, "HEALTH_STATUS_UNVERIFIED"),
+            ({"pid": 6}, "HEALTH_IDENTITY_MISMATCH"),
+            ({"created": 2}, "HEALTH_IDENTITY_MISMATCH"),
+            ({"mode": "OPERATIONAL_TICK_V1"}, "HEALTH_IDENTITY_MISMATCH"),
+            ({"nonce": "f" * 32}, "HEALTH_IDENTITY_MISMATCH"),
+            ({"observed_ns": 99_999_999_899}, "HEALTH_TIME_REGRESSED"),
+            ({"observed_ns": 100_000_000_001}, "HEALTH_TIME_FUTURE"),
+        ):
+            with self.subTest(reason=reason, refresh=refresh):
+                self.check_verified_dispatch(allow_start=False, health_refresh=refresh,
+                    hold="SUPERVISOR_ACTIVE_UNVERIFIED", reads=2, diagnostic=("SUPERVISOR_INITIAL", reason))
+
+    def test_supervisor_predicates_fail_closed_with_fixed_diagnostics(self):
+        for fault, reason in (
+            ("run-absent", "RUN_ABSENT"), ("run-foreign", "RUN_PIN_MISMATCH"),
+            ("health-absent", "HEALTH_ABSENT"), ("health-malformed", "HEALTH_MALFORMED"),
+            ("health-stale", "HEALTH_STALE"), ("health-process", "HEALTH_PROCESS_UNVERIFIED"),
+            ("health-process-exited", "HEALTH_PROCESS_UNVERIFIED"),
+            ("mutex", "MUTEX_INACTIVE"), ("start-pending", "START_PENDING"),
+            ("upgrade-pending", "UPGRADE_PENDING"), ("wrong-task", "TASK_INSTANCE_MISMATCH"),
+            ("config-drift", "CONFIG_DRIFT"), ("config-error", "CONFIG_UNREADABLE"),
+        ):
+            with self.subTest(fault=fault):
+                self.check_verified_dispatch(allow_start=False, fault=fault, hold="SUPERVISOR_ACTIVE_UNVERIFIED",
+                                             reads=2, diagnostic=("SUPERVISOR_INITIAL", reason))
+        for fault, reason in (("run-foreign", "RUN_DRIFT"), ("health-process", "HEALTH_PROCESS_UNVERIFIED"),
+                              ("health-regressed", "HEALTH_TIME_REGRESSED"), ("config-drift", "CONFIG_DRIFT"),
+                              ("upgrade-pending", "UPGRADE_PENDING")):
+            with self.subTest(revalidation=fault):
+                self.check_verified_dispatch(allow_start=False, fault=fault, final=True,
+                    hold="SUPERVISOR_ACTIVE_UNVERIFIED", reads=2, diagnostic=("SUPERVISOR_AUTHORIZE", reason))
+
+    def test_supervisor_slots_preserve_busy_and_preflight_holds(self):
+        self.check_verified_dispatch(allow_start=False, fault="deploy-busy",
+            preflight_hold=("SUPERVISOR_ACTIVE", "PROJECT_DEMAND_TASK_UNPROVEN"), reads=2,
+            diagnostic=("SUPERVISOR_SLOT", "DEPLOY_SLOT_BUSY"))
+        self.check_verified_dispatch(allow_start=False, fault="tick-unavailable", hold="SUPERVISOR_ACTIVE_UNVERIFIED",
+                                     reads=2, diagnostic=("SUPERVISOR_SLOT", "TICK_SLOT_UNAVAILABLE"))
+
+    def test_project_dispatch_distinguishes_enrollment_history_from_possible_send(self):
+        for fault in ("enrollment-prepare", "enrollment-retired-prepare", "enrollment-orphan-terminal",
+                      "enrollment-current-terminal", "enrollment-retired-verified"):
+            with self.subTest(fault=fault):
+                self.check_verified_dispatch(allow_start=False, fault=fault)
+        for fault, reason in (
+            ("enrollment-pending", "ENROLLMENT_SEND_PENDING"), ("enrollment-expired", "ENROLLMENT_SEND_UNRESOLVED"),
+            ("enrollment-retired-pending", "ENROLLMENT_SEND_UNRESOLVED"),
+            ("enrollment-wrong-pid", "ENROLLMENT_SEND_PENDING"),
+            ("enrollment-orphan-unknown", "ENROLLMENT_UNKNOWN_EFFECT"),
+            ("enrollment-malformed-intent", "ENROLLMENT_INTENT_MALFORMED"),
+            ("enrollment-malformed-receipt", "ENROLLMENT_RECEIPT_MALFORMED"),
+            ("enrollment-read-error", "ENROLLMENT_MAILBOX_UNREADABLE"),
+        ):
+            with self.subTest(fault=fault):
+                self.check_verified_dispatch(allow_start=False, fault=fault, hold="SUPERVISOR_ACTIVE_UNVERIFIED",
+                                             reads=2, diagnostic=("SUPERVISOR_INITIAL", reason))
 
     def test_verified_synthetic_dispatch_projects_preflight_holds(self):
         for internal in (
@@ -268,7 +329,8 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                                              final=final, hold=code, reads=reads)
 
     def check_verified_dispatch(self, *, allow_start, allow_rebind=False, fault=None, final=False,
-                                hold=None, reads=4, preflight_hold=None, uncertain_code=None, supervisor_health=None):
+                                hold=None, reads=4, preflight_hold=None, uncertain_code=None, supervisor_health=None,
+                                health_refresh=None, diagnostic=None):
         from ai_commerce.hostops_v3 import contract, security
         from ai_commerce.wakehub_runtime import runner as runtime
 
@@ -304,6 +366,53 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             owner_session = Mock(return_value=(owner, desktop))
             issued = int(runtime._timestamp(payload["comment"]["created_at"])) * 1000
             clock = Mock(return_value=issued * 1_000_000)
+            now = 100_000_000_000
+            health = supervisor_health or ("CHROME_ABSENT" if allow_start or allow_rebind else "CHROME_OWNED")
+            health_row = {**{key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")},
+                          "pid": 5, "created": 1, "mode": runtime._CHROME_HEALTH_ONLY,
+                          "health": health, "observed_ns": now - 100}
+            deployment = {"Run": json.dumps(run), "Health": json.dumps(health_row)}
+            health_reads = count()
+            active = Mock(return_value=True)
+            process = Mock(return_value=health_row["created"])
+            task = Mock(return_value=run["instance"])
+            resolved = Mock(return_value=(config, pin))
+            entered, released = [], []
+
+            @contextmanager
+            def slot(name):
+                entered.append(name)
+                if fault == "deploy-busy" and name == runtime._SUPERVISOR_DEPLOY_MUTEX:
+                    raise runtime.RuntimeHold("SUPERVISOR_ACTIVE")
+                if fault == "tick-unavailable" and name == runtime._SUPERVISOR_TICK_MUTEX:
+                    raise OSError("private slot details")
+                try:
+                    yield
+                finally:
+                    released.append(name)
+
+            def registry(name):
+                if name == "Health" and health_refresh is not None and next(health_reads) == 1:
+                    deployment[name] = json.dumps(health_row | {"observed_ns": now - 1} | health_refresh)
+                if name in (runtime._ENROLLMENT_INTENT, runtime._ENROLLMENT_RECEIPT):
+                    self.assertFalse(allow_rebind, "task-only rebind read legacy enrollment")
+                    if fault == "enrollment-read-error":
+                        raise OSError("private enrollment details")
+                return deployment.get(name)
+
+            def enrollment(*, prepare=False, retired=False, expired=False, orphan=False, code=None, pid=5):
+                start = issued - runtime._ENROLLMENT_LEASE_MS if expired else issued
+                intent = {**{key: run[key] for key in runtime._ENROLLMENT_PINS},
+                          "schema": runtime._ENROLLMENT_SCHEMA, "issue_number": 1, "comment_id": 2,
+                          "selection_id": None if prepare else "f" * 64, "issued_ms": start,
+                          "expires_ms": start + runtime._ENROLLMENT_LEASE_MS}
+                if retired:
+                    intent["nonce"] = "a" * 32
+                if not orphan:
+                    deployment[runtime._ENROLLMENT_INTENT] = json.dumps(intent)
+                if code is not None:
+                    deployment[runtime._ENROLLMENT_RECEIPT] = json.dumps(
+                        {"intent": runtime.digest(intent), "pid": pid, "code": code})
 
             real_lstat = type(event_path).lstat
 
@@ -346,6 +455,32 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 "rest-grant-number": lambda: github[issue_url].update(body=json.dumps(numeric_grant)),
                 "rest-edited-comment": lambda: github[comment_url].update(updated_at="2026-11-29T01:02:04Z"),
                 "expired": lambda: setattr(clock, "return_value", (issued + runtime._ENROLLMENT_LEASE_MS) * 1_000_000),
+                "run-absent": lambda: deployment.pop("Run"),
+                "run-foreign": lambda: deployment.update(Run=json.dumps(dict(run, source_sha="0" * 40))),
+                "health-absent": lambda: deployment.pop("Health"),
+                "health-malformed": lambda: deployment.update(Health="private malformed health"),
+                "health-stale": lambda: deployment.update(Health=json.dumps(dict(health_row, observed_ns=0))),
+                "health-regressed": lambda: deployment.update(Health=json.dumps(dict(health_row, observed_ns=now - 101))),
+                "health-process": lambda: setattr(process, "side_effect", OSError("private process details")),
+                "health-process-exited": lambda: setattr(process, "side_effect", [1, OSError("private exit details")]),
+                "mutex": lambda: setattr(active, "return_value", False),
+                "start-pending": lambda: deployment.update(StartPending="private pending record"),
+                "upgrade-pending": lambda: deployment.update(UpgradePending="private pending record"),
+                "wrong-task": lambda: setattr(task, "return_value", "READY"),
+                "config-drift": lambda: setattr(resolved, "return_value", (config, "f" * 64)),
+                "config-error": lambda: setattr(resolved, "side_effect", OSError("private config details")),
+                "enrollment-prepare": lambda: enrollment(prepare=True),
+                "enrollment-retired-prepare": lambda: enrollment(prepare=True, retired=True, expired=True),
+                "enrollment-current-terminal": lambda: enrollment(code="DRAFT_PRESENT"),
+                "enrollment-orphan-terminal": lambda: enrollment(orphan=True, code="DRAFT_PRESENT"),
+                "enrollment-retired-verified": lambda: enrollment(retired=True, pid=4, code="WAKEHUB_CHAT_ALREADY_ENROLLED"),
+                "enrollment-pending": enrollment,
+                "enrollment-expired": lambda: enrollment(expired=True),
+                "enrollment-retired-pending": lambda: enrollment(retired=True),
+                "enrollment-wrong-pid": lambda: enrollment(pid=4, code="WAKEHUB_CHAT_ALREADY_ENROLLED"),
+                "enrollment-orphan-unknown": lambda: enrollment(orphan=True, code=runtime._ENROLLMENT_UNKNOWN),
+                "enrollment-malformed-intent": lambda: deployment.update({runtime._ENROLLMENT_INTENT: "private"}),
+                "enrollment-malformed-receipt": lambda: deployment.update({runtime._ENROLLMENT_RECEIPT: "private"}),
             }
 
             def activate(repo, actual_owner, actual_desktop, source_sha, authorize, *, allow_setup_chrome_start,
@@ -367,37 +502,40 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 status = "HOLD"
             if uncertain_code:
                 status, effect_code = "UNKNOWN_EFFECT", uncertain_code
-            health = supervisor_health or ("CHROME_ABSENT" if allow_start or allow_rebind else "CHROME_OWNED")
             effect = Mock(return_value=effect_code)
             native = Mock(side_effect=activate)
             for module, attribute, fake in (
                 (hostops, "_supervisor_source", source_pin),
                 (hostops, "_supervisor_expected_registration", Mock(return_value=(temp / "pythonw.exe", "args"))),
-                (hostops, "_supervisor_task", Mock(return_value=run["instance"])),
-                (hostops, "_read_supervisor_health", Mock(return_value={"pid": 5, "health": health})),
+                (hostops, "_supervisor_task", task),
                 (hostops, "_supervisor_upgrade_enrollment_pending",
-                 Mock(side_effect=AssertionError("task-only Rebind read legacy enrollment")) if allow_rebind
-                 else Mock(return_value=False)),
+                 Mock(side_effect=AssertionError("activation called the upgrade mailbox policy"))),
                 (security, "windows_acl", acl),
                 (acquisition, "_native_operator", native_owner),
                 (runtime, "_supervisor_owner_session", owner_session),
-                (runtime, "_supervisor_slot", lambda name: nullcontext()),
-                (runtime, "_supervisor_deployment_value", lambda name: json.dumps(run) if name == "Run" else None),
-                (runtime, "_resolve_runtime_config", Mock(return_value=(config, pin))),
+                (runtime, "_supervisor_slot", slot),
+                (runtime, "_supervisor_deployment_value", registry),
+                (runtime, "_supervisor_process", process),
+                (runtime, "_supervisor_active", active),
+                (runtime, "monotonic_ns", Mock(return_value=now)),
+                (runtime, "_resolve_runtime_config", resolved),
                 (runtime, "_activate_project_config", native),
                 (runtime, "time", SimpleNamespace(time_ns=clock)),
                 (runtime, "build_opener", Mock(return_value=SimpleNamespace(open=rest_open))),
             ):
                 stack.enter_context(patch.object(module, attribute, fake))
-            if fault and not final:
+            if fault in faults and not final:
                 faults[fault]()
+            before = {key: deployment.get(key) for key in (runtime._ENROLLMENT_INTENT, runtime._ENROLLMENT_RECEIPT)}
             stdout, stderr = io.StringIO(), io.StringIO()
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 self.assertEqual(hostops._write_project_activation(payload, receipt, output),
                                  0 if status == "OBSERVED" else 2)
                 raw = output.read_bytes()
                 self.assertEqual(hostops._write_project_activation(payload, receipt, output), 2)
-            expected_diagnostic = ""
+            expected_diagnostic = (
+                f"PROJECT_ACTIVATION {diagnostic[0]} SUPERVISOR_ACTIVE_UNVERIFIED {diagnostic[1]}\n"
+                if diagnostic else "")
             if preflight_hold and preflight_hold[0] != preflight_hold[1]:
                 if allow_rebind:
                     expected_diagnostic += f"PROJECT_REBIND PUBLIC_HOLD {preflight_hold[0]}\n"
@@ -407,6 +545,12 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             self.assertEqual(json.loads(raw), {**receipt, "status": status, "code": public_code,
                 "source_sha": sha, "workflow_sha": sha, "run_id": "937", "run_attempt": "1"})
             self.assertEqual(output.read_bytes(), raw)
+            self.assertEqual({key: deployment.get(key) for key in before}, before)
+            if fault == "deploy-busy":
+                self.assertEqual((entered, released), ([runtime._SUPERVISOR_DEPLOY_MUTEX], []))
+            if fault == "tick-unavailable":
+                self.assertEqual((entered, released), (
+                    [runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX], [runtime._SUPERVISOR_DEPLOY_MUTEX]))
             self.assertEqual([item.args[0].full_url for item in rest_open.call_args_list],
                              ([issue_url, comment_url] * 2)[:reads])
             if hold or preflight_hold:
@@ -414,7 +558,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
             else:
                 effect.assert_called_once_with()
             acl.assert_not_called()
-            if hold and not final:
+            if (hold and not final) or fault == "deploy-busy":
                 native.assert_not_called()
             else:
                 native.assert_called_once()
@@ -4004,6 +4148,7 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.mock(acquisition, "_native_operator", side_effect=AssertionError("HostOps has no desktop"))
         self.owner_session = self.mock(runner, "_supervisor_owner_session", return_value=(self.owner, self.desktop))
         self.user_config = self.mock(runner, "_user_runtime_config", return_value=None)
+        self.read_observe_config = runner._observe_only_config
         self.config_read = self.mock(runner, "_observe_only_config", return_value=(None, self.config_pin))
         self.read_deployment_config = runner._deployment_config
         self.deploy_config = self.mock(runner, "_deployment_config", side_effect=lambda *_: (self.config_pin, True))
@@ -5426,19 +5571,40 @@ $out | ConvertTo-Json -Compress
         self.publish_health(nonce=nonce, pid=124, created=999, mode=self.supervisor_mode, health="CHROME_OWNED")
         return self.state
 
-    def stage_project_config_observation(self, env, chrome_config, legacy_pin):
-        selected = self.runtime.ProjectSelection("g-p-" + "a" * 32)
+    def stage_project_config_observation(self, env, *, browser_absent):
+        runtime = self.runtime
+        selected = runtime.ProjectSelection(runtime.cdp_doorbell._OWNER_PROJECT_ID)
         journal = self.config.with_name("journal.sqlite3")
-        registration = SimpleNamespace(project_only=True, source_sha=self.sha)
-        project_runtime = SimpleNamespace(project=selected, registration=registration, chrome_lifecycle="demand-start",
-                                          journal=SimpleNamespace(path=journal))
-        sender = self.runtime.NativeChrome9444(self.workspace, env, supervised=True, adopted_config=chrome_config,
-                                               project_demand=True)
-        project = self.runtime._SupervisorChrome(project_runtime, sender, chrome_config, lambda: False)
-        self.config_read.side_effect = lambda path, *_args, **_kwargs: (
-            (project, self.config_pin) if path == self.config else (None, legacy_pin))
+        self.project_registration = runtime.Registration(
+            runtime.ResolvedBinding(runtime._PROJECT_ROUTE, 1, selected.project_url, env.endpoint),
+            self.sha, "GITHUB_AUTHENTICATED")
+        agy = {"executable": str(self.root / "agy.exe"), "workspace": str(self.root),
+               "executable_sha256": "1" * 64, "skill_sha256": "2" * 64}
+        raw = {"schema": "WakeHubRuntimeR1.v1", "registration": asdict(self.project_registration),
+               "journal": str(journal), "chrome_config": str(env.config_path),
+               "chrome_lifecycle": "demand-start", "ui_delivery": runtime._project_agy_consent(agy),
+               runtime._PROJECT_WAKE: {"schema": runtime._PROJECT_WAKE_SCHEMA, **selected.identity(),
+                                       "agy_skill_sha256": agy["skill_sha256"]}}
+        self.config.write_text(json.dumps(raw), encoding="utf-8")
+        self.env["LOCALAPPDATA"] = str(self.owner[0])
+        self.mock(runtime, "_read_owned_json", side_effect=lambda path, *_a, **_k: json.loads(path.read_bytes()))
+        self.mock(runtime, "_private_path")
+        self.mock(runtime, "_private_identity", return_value=self.owner[2])
+        self.mock(runtime, "_private_access", side_effect=lambda *_: nullcontext((self.owner[2], None)))
+        self.deploy_config.side_effect = self.read_deployment_config
+        self.config_read.side_effect = self.read_observe_config
+        self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+
+        def selected_chrome(path, local, root, sid):
+            self.assertEqual((path, local, root, sid), (env.config_path, self.root, self.workspace, self.owner[2]))
+            return env, json.loads(path.read_bytes())
+
+        self.mock(acquisition, "_read_project_9444_config", side_effect=selected_chrome)
+        self.mock(acquisition, "_clean_launch_pending", return_value=False)
+        self.mock(acquisition, "_clean_pending", return_value=False)
         self.mock(acquisition, "_configured_9444_listener", return_value=(700, 800))
-        self.mock(sender, "lifecycle_snapshot", return_value=("OWNED", (*self.owner, env, (), self.desktop), False))
+        self.mock(runtime.NativeChrome9444, "lifecycle_snapshot", return_value=(
+            "ABSENT" if browser_absent else "OWNED", (*self.owner, env, ((), ()), self.desktop), False))
         return journal
 
     def run_supervisor_to_normal_stop(self, *, interrupt_cleanup=False):
@@ -5620,10 +5786,9 @@ $out | ConvertTo-Json -Compress
         self.launch.assert_not_called()
         self.stop.assert_not_called()
 
-    def check_same_source_project_transition(self, *, idle=False, archived=False, stale=False, clean=False,
+    def stage_same_source_project_transition(self, *, idle=False, archived=False, stale=False, clean=False,
                                              browser_absent=False):
-        env, chrome_config = self.setup_legacy_health_only_config()
-        legacy_pin = self.config_pin
+        env, _ = self.setup_legacy_health_only_config()
         self.stale_supervisor(mock_browser=False, mock_history=False)
         self.prior.update(source_sha=self.sha, source_digest=self.source)
         if stale:
@@ -5644,10 +5809,7 @@ $out | ConvertTo-Json -Compress
         historical_archive = self.values.get(history_key)
         self.config = self.owner[0] / "AI-Commerce/WakeHub/runtime-config.json"
         self.config.parent.mkdir()
-        self.config.write_text('{"schema":"WakeHubRuntimeR1.v1"}', encoding="utf-8")
-        self.config_pin = "c" * 64
-        journal = self.stage_project_config_observation(env, chrome_config, legacy_pin)
-        self.mock(self.runtime, "_read_owned_json", return_value={"schema": "WakeHubRuntimeR1.v1"})
+        journal = self.stage_project_config_observation(env, browser_absent=browser_absent)
 
         def start(nonce):
             self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
@@ -5656,6 +5818,10 @@ $out | ConvertTo-Json -Compress
             return self.state
 
         self.launch.side_effect = start
+        return journal, history_key, historical_archive
+
+    def check_same_source_project_transition(self, *, idle=False, **options):
+        journal, history_key, historical_archive = self.stage_same_source_project_transition(idle=idle, **options)
         receipt = self.dispatch()
         self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "SUPERVISOR_STARTED_HEALTH_OBSERVED"))
         self.assertFalse(receipt["wake_sent"])
@@ -5688,6 +5854,256 @@ $out | ConvertTo-Json -Compress
 
     def test_project_transition_restarts_idle_run_with_stale_config_pin(self):
         self.check_same_source_project_transition(idle=True, stale=True)
+
+    def stage_project_transition_journals(self, journal):
+        runtime = self.runtime
+        # The explicit historical registration must be inspected at its original path.
+        enrollment = self.config.parent.parent / "WakeHub-Enrollment-original/registration.json"
+        enrollment.parent.mkdir()
+        legacy = enrollment.with_name("original.sqlite3")
+        registration = runtime.Registration(
+            runtime.ResolvedBinding("legacy-exact", 1, "https://chatgpt.com/c/11111111-1111-1111-1111-111111111111",
+                                    self.project_registration.binding.cdp_endpoint),
+            self.sha, "GITHUB_AUTHENTICATED")
+        enrollment.write_text(json.dumps({"schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration),
+                                          "journal": str(legacy), "marker": registration.marker}), encoding="utf-8")
+        self.env["AI_COMMERCE_WAKEHUB_PROJECT_LEGACY_REGISTRATION"] = str(enrollment)
+        for path, registered in ((legacy, registration), (journal, self.project_registration)):
+            with closing(sqlite3.connect(path)) as db, db:
+                for sql in runtime._TABLES.values():
+                    db.execute(sql)
+                db.execute("INSERT INTO identity VALUES (1, ?, ?)",
+                           (self.owner[2], json.dumps(asdict(registered), sort_keys=True)))
+                db.execute("PRAGMA user_version=2")
+                db.execute(f"PRAGMA application_id={runtime._APP_ID}")
+        return enrollment, legacy
+
+    def stage_project_transition_packet(self, config, db):
+        runtime = self.runtime
+        journal, registration = config.journal, config.registration
+        db.execute("PRAGMA foreign_keys=ON")
+        txn = runtime._SQLiteTransaction(
+            db, journal, registration, config.principal, source_table=False, execution_tables=False,
+            decision_tables=False, continuity_tables=False, owner_decision_tables=False)
+
+        action = {"action_id": "fixture-action", "attempt_id": "fixture-attempt", "status": "EXECUTOR_FAILED"}
+        source = build_completion_event({
+            "kind": "AI_COMMERCE_REMOTE_BATCH_RESULT", "version": 1, "batch_id": "fixture-batch",
+            "source_sha": registration.source_sha, "status": "PARTIAL_OR_FAILED",
+            "actions": [action], "total": 1, "succeeded": 0,
+        }, repository=runtime.REPOSITORY, run_id=17, run_attempt=1, issue_number=23)
+        identity = runtime.SourceIdentity("ef02-completion", source["repository"],
+                                          source["run_id"], source["run_attempt"])
+        event = runtime.Event(source["event_id"], source["source_sha"], identity.attempt,
+                              runtime.digest(source), registration.evidence_type)
+        key = event.key(registration)
+        data = {
+            "events": {key: {"event": asdict(event), "status": "PENDING", "code": "EVENT_PENDING",
+                             "history": ["PENDING"], "evidence": {}}},
+            "source_identities": {identity.key: (key, asdict(identity))},
+        }
+        txn.stage_execution_source(data, runtime.SourceEvent(identity, event.payload_sha256, event), source)
+        txn.write(data)
+
+        request = runtime.ExecutionRequest("fixture-request", "Review fixture evidence", "ef02", "verify")
+        with txn.execution_write(decisions=True, continuity=True):
+            execution_id = journal._insert_execution(db, request)
+            db.execute("INSERT INTO execution_attempts VALUES (?, 1, ?, ?, ?, ?, ?, ?)",
+                       (execution_id, identity.repository, source["batch_id"], action["action_id"],
+                        action["attempt_id"], identity.object_id, identity.attempt))
+            evidence, = journal._decision_evidence(db, identity, registration)
+            demand = runtime.DecisionDemand(execution_id, request.consumer, "review-evidence", "rev-1",
+                                            (evidence.coverage,), "DECISION_NEEDED")
+            db.execute("INSERT INTO decision_demands VALUES (?, ?, ?)",
+                       (demand.decision_id, demand.obligation_key, json.dumps(asdict(demand), sort_keys=True)))
+            packet, _ = journal._continuity_projection(db, registration, execution_id, demand.decision_id, True)
+            journal._save_continuity_packet(db, packet)
+            db.execute(runtime._PROJECT_WAKE_TABLE)
+        return txn, packet
+
+    def project_transition_mailbox(self, case):
+        runtime = self.runtime
+        pins = {key: self.prior[key] for key in runtime._ENROLLMENT_PINS}
+        issued = runtime.time.time_ns() // 1_000_000 if case == "pending" else 0
+        intent = {**pins, "schema": runtime._ENROLLMENT_SCHEMA, "issue_number": 16, "comment_id": 1000,
+                  "selection_id": "1" * 64, "issued_ms": issued,
+                  "expires_ms": issued + runtime._ENROLLMENT_LEASE_MS}
+        if case == "retired-preparation":
+            intent.update(nonce="9" * 32, selection_id=None)
+        receipt = {"intent": runtime.digest(intent), "pid": 123, "code": "LOCAL_CHAT_REGISTERED_UI_EVIDENCE"}
+        if case == "orphan-unknown":
+            receipt["code"] = runtime._ENROLLMENT_UNKNOWN
+        raw_receipt = json.dumps(receipt) if case in ("orphan-terminal", "orphan-unknown", "matched-terminal") else None
+        return {
+            runtime._ENROLLMENT_INTENT: (
+                None if case.startswith("orphan-") else "malformed" if case == "malformed" else json.dumps(intent)),
+            runtime._ENROLLMENT_RECEIPT: "malformed" if case == "malformed-receipt" else raw_receipt,
+        }
+
+    def check_project_transition_enrollment_history(self, *, idle):
+        journal, _, _ = self.stage_same_source_project_transition(idle=idle)
+        self.prior["comment"] = 1000
+        self.values["Run"] = json.dumps(self.prior)
+        enrollment, legacy = self.stage_project_transition_journals(journal)
+        runtime = self.runtime
+        protected = {path: path.read_bytes() for path in (self.config, Path(self.prior["config"]),
+                                                         enrollment, legacy, journal)}
+        send = self.mock(runtime.LocalChromeDoorbellAdapter, "send_wake")
+        project_send = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui")
+        chrome_start = self.mock(runtime._SupervisorChrome, "_acquire_chrome")
+        effects = Mock()
+        effects.attach_mock(self.stop_effect, "stop")
+        effects.attach_mock(self.launch, "start")
+        before = dict(self.values)
+
+        for case in ("retired-preparation", "orphan-terminal", "matched-terminal"):
+            with self.subTest(case=case, idle=idle):
+                self.values.clear()
+                self.values.update(before)
+                self.state = "READY" if idle else self.instance
+                self.active.return_value = not idle
+                if idle and case == "matched-terminal":
+                    self.values.pop("Health")
+                self.modes.clear()
+                effects.reset_mock()
+                mailbox = self.project_transition_mailbox(case)
+                self.values.update(mailbox)
+                receipt = self.dispatch()
+                self.assertEqual(receipt["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+                self.assertFalse(receipt["wake_sent"])
+                run = json.loads(self.values["Run"])
+                self.assertEqual((run["config"], run["config_digest"]), (str(self.config), self.config_pin))
+                self.assertEqual(json.loads(self.values["Health"])["mode"], runtime._OPERATIONAL_TICK_V1)
+                self.assertEqual(effects.mock_calls, ([] if idle else [call.stop(123, 456)]) + [call.start(run["nonce"])])
+                self.assertEqual([mode for mode in self.modes if mode in {"install", "migrate", "start"}], ["start"])
+                self.assertEqual({key: self.values[key] for key in mailbox}, mailbox)
+                self.assertEqual({path: path.read_bytes() for path in protected}, protected)
+        send.assert_not_called()
+        project_send.assert_not_called()
+        chrome_start.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_project_transition_deploys_past_resolved_enrollment_with_active_observer(self):
+        self.check_project_transition_enrollment_history(idle=False)
+
+    def test_project_transition_deploys_past_resolved_enrollment_with_stopped_observer(self):
+        self.check_project_transition_enrollment_history(idle=True)
+
+    def test_project_transition_deploy_preserves_enrollment_and_journal_holds(self):
+        journal, _, _ = self.stage_same_source_project_transition()
+        _, legacy = self.stage_project_transition_journals(journal)
+        runtime = self.runtime
+        before = dict(self.values)
+        for case, reason in (
+            ("pending", "ENROLLMENT_SEND_PENDING"), ("expired", "ENROLLMENT_SEND_UNRESOLVED"),
+            ("orphan-unknown", "ENROLLMENT_UNKNOWN_EFFECT"), ("malformed", "ENROLLMENT_INTENT_MALFORMED"),
+            ("malformed-receipt", "ENROLLMENT_RECEIPT_MALFORMED"),
+        ):
+            with self.subTest(case=case), redirect_stderr(io.StringIO()) as log:
+                mailbox = self.project_transition_mailbox(case)
+                self.values.update(mailbox)
+                self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ENROLLMENT_UNRESOLVED")
+                self.assertIn(reason, log.getvalue())
+                self.assertEqual(self.values, before | mailbox)
+
+        def unreadable(key):
+            if key == runtime._ENROLLMENT_RECEIPT:
+                raise OSError("Unreadable offline fixture")
+            return self.values.get(key)
+
+        with (patch.object(runtime, "_supervisor_deployment_value", side_effect=unreadable),
+              redirect_stderr(io.StringIO()) as log):
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ENROLLMENT_UNRESOLVED")
+        self.assertIn("ENROLLMENT_MAILBOX_UNREADABLE", log.getvalue())
+
+        mailbox = self.project_transition_mailbox("orphan-terminal")
+        self.values.update(mailbox)
+        legacy_bytes, project_bytes = legacy.read_bytes(), journal.read_bytes()
+        with closing(sqlite3.connect(legacy)) as db, db:
+            db.execute(runtime._CHROME_TABLE)
+            db.execute("PRAGMA user_version=3")
+            db.execute("INSERT INTO chrome_lifecycle VALUES (1, ?)",
+                       (json.dumps({"scope": None, "process": None, "launch": "UNKNOWN"}),))
+        unresolved = legacy.read_bytes()
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(self.dispatch()["code"], runtime._LAUNCH_UNKNOWN)
+        self.assertIn("LEGACY_ENROLLMENT", log.getvalue())
+        self.assertEqual((legacy.read_bytes(), journal.read_bytes()), (unresolved, project_bytes))
+        legacy.write_bytes(legacy_bytes)
+
+        config = runtime._read_runtime_config(self.config, self.workspace)
+        with closing(sqlite3.connect(journal)) as db:
+            txn, packet = self.stage_project_transition_packet(config, db)
+            baseline = journal.read_bytes()
+            runtime._verify_project_journal(config)
+            self.assertEqual(journal.read_bytes(), baseline)
+
+            reservation = runtime._ProjectReservation(config.project, "CREATE_RESERVED")
+            runtime._write_project_wake(txn, packet, reservation, start=True)
+        unresolved = journal.read_bytes()
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+        self.assertIn("SUPERVISOR_PROJECT_CUSTODY PROJECT_JOURNAL_CONFLICT", log.getvalue().splitlines())
+        self.assertEqual((legacy.read_bytes(), journal.read_bytes()), (legacy_bytes, unresolved))
+        self.assertEqual(self.values, before | mailbox)
+        self.store.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_project_upgrade_retires_operational_run_with_verified_enrollment_history(self):
+        journal, _, _ = self.stage_same_source_project_transition()
+        _, legacy = self.stage_project_transition_journals(journal)
+        runtime = self.runtime
+        self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000)
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        self.sha = self.env["GITHUB_SHA"] = "f" * 40
+        self.source = hostops._persistent_clean_source.return_value = "f" * 64
+        history = self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
+        mailbox = self.project_transition_mailbox("orphan-terminal")
+        self.values.update(mailbox)
+        before = journal.read_bytes(), legacy.read_bytes()
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        history.assert_called_once_with(self.workspace, self.prior["source_sha"], self.prior["source_digest"],
+                                        self.sha, self.source, require_rehashed=True, require_tick=True)
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.launch.assert_called_once()
+        self.retirement_custody.assert_not_called()
+        self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
+        self.assertEqual({key: self.values[key] for key in mailbox}, mailbox)
+
+    def test_project_transition_deploy_requires_project_config_source_and_chrome_pins(self):
+        self.stage_same_source_project_transition()
+        runtime = self.runtime
+        mailbox = self.project_transition_mailbox("orphan-terminal")
+        self.values.update(mailbox)
+        before, config = dict(self.values), self.config.read_bytes()
+        for case in ("project", "source", "chrome", "legacy-only", "config-pin"):
+            with self.subTest(case=case), ExitStack() as stack:
+                raw = json.loads(config)
+                if case == "project":
+                    selection = runtime.ProjectSelection("g-p-" + "a" * 32)
+                    raw[runtime._PROJECT_WAKE]["project_id"] = selection.project_id
+                    raw["registration"]["binding"]["chat_url"] = selection.project_url
+                elif case == "source":
+                    raw["registration"]["source_sha"] = "f" * 40
+                elif case == "chrome":
+                    env, value = acquisition._supervisor_9444_config.return_value
+                    stack.enter_context(patch.object(acquisition._supervisor_9444_config, "return_value",
+                                                     (env, {**value, "allow_launch": False})))
+                elif case == "legacy-only":
+                    stack.enter_context(patch.dict(self.env, {
+                        "AI_COMMERCE_WAKEHUB_CONFIG": self.prior["config"]}))
+                    stack.enter_context(patch.object(acquisition, "_read_pinned_legacy_json",
+                                                     return_value=json.loads(Path(self.prior["config"]).read_bytes())))
+                else:
+                    stack.enter_context(patch.object(self.deploy_config, "side_effect", lambda *_: ("f" * 64, True)))
+                self.config.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ENROLLMENT_UNRESOLVED")
+                self.assertEqual(self.values, before)
+        self.store.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
 
     def test_upgrades_one_proven_legacy_instance_after_main_sync(self):
         self.stale_supervisor()
