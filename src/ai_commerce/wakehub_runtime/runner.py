@@ -7257,34 +7257,55 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
                         os.unlink(name, dir_fd=files.directory_fd)
 
 
-def _project_legacy_setup(enrollment: Path, root: Path, sid: str) -> dict:
-    """Read any existing legacy enrollment without changing its consent or journal."""
+def _project_enrollment_exists(path: Path) -> bool:
     try:
-        if os.path.lexists(enrollment):
-            enrolled = _read_runtime_config(enrollment, root, registration_only=True)
-            historical = enrollment.name == "registration.json"
-            journal = enrolled.journal.path
-            _require(enrolled.principal == sid and not enrolled.registration.project_only
-                     and (journal.parent == enrollment.parent and journal.suffix == ".sqlite3" if historical
-                          else journal == enrollment.with_name("enrollment.sqlite3")), "PROJECT_CONFIG_CONFLICT")
-            enrolled.journal.enrolled_origin(enrolled.registration, sid, for_retirement=True)
-            approval = enrolled.raw.get("enrollment_approval")
-            account = None
-            if approval is not None:
-                _require(type(approval) is dict and approval.keys() == {"nonce", "account_id"}
-                         and type(approval["nonce"]) is str and re.fullmatch(r"[a-f0-9]{32}", approval["nonce"])
-                         and _reference(approval["account_id"]), "PROJECT_OWNER_SELECTION_REQUIRED")
-                account = approval["account_id"]
-            consent = enrolled.raw.get("ui_delivery", {})
-            accounts = {entry["account_id"] for entry in consent.get("grants", []) if "account_id" in entry}
-            accounts.update(consent[kind]["account_id"] for kind in _STANDING_SOURCES if kind in consent)
-            _require(account is None or not accounts or accounts == {account}, "PROJECT_ACCOUNT_UNPROVEN")
-            return consent
-        return {}
-    except (OSError, ValueError, HandoffBlocked, PrivateStateError, sqlite3.Error) as exc:
-        if isinstance(exc, RuntimeHold) and str(exc) in _PROJECT_ACTIVATION_HOLDS | _PROJECT_SETUP_UNCERTAIN:
-            raise
-        raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _project_legacy_journal_exists(journal: Path) -> bool:
+    return any(_project_enrollment_exists(journal.with_name(journal.name + suffix))
+               for suffix in ("", ".lock", "-journal", "-wal", "-shm"))
+
+
+def _project_legacy_setup(enrollment: Path, root: Path, sid: str) -> dict:
+    """Verify legacy effect custody and return only optional AGY settings."""
+    reason = "LEGACY_CONFIG_UNREADABLE"
+    try:
+        if not _project_enrollment_exists(enrollment):
+            return {}
+        raw = _read_owned_json(enrollment, root)
+        historical = enrollment.name == "registration.json"
+        journal = _config_path(raw.get("journal"), root)
+        _require(_private_identity(enrollment) == sid and raw.get("schema") == "WakeHubRuntimeR1.v1"
+                 and {"token", "hmac_key", "native_authority"}.isdisjoint(raw)
+                 and (journal.parent == enrollment.parent and journal.suffix == ".sqlite3" if historical
+                      else journal == enrollment.with_name("enrollment.sqlite3")), "PROJECT_CONFIG_CONFLICT")
+        reason = "LEGACY_JOURNAL_UNVERIFIED"
+        has_journal = _project_legacy_journal_exists(journal)
+        if not (has_journal or historical or "ui_delivery" in raw):
+            return {}  # A canonical preparation alone has no effect or AGY settings to import.
+        registration, _, _ = _runtime_config_contents(raw, registration_only=True)
+        _require(not registration.project_only, "PROJECT_CONFIG_CONFLICT")
+        Journal(journal, root).enrolled_origin(registration, sid, for_retirement=True)
+        consent = raw.get("ui_delivery", {})
+        return consent["agy"] if consent.get("schema") == _UI_DELIVERY_SCHEMA and (
+            consent.get("transport", _AGY) == _AGY) else {}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, HandoffBlocked, PrivateStateError,
+            sqlite3.Error) as exc:
+        if isinstance(exc, RuntimeHold):
+            if str(exc) in {_ENROLLMENT_UNKNOWN, "SUPERVISOR_DELIVERY_UNRESOLVED",
+                            "DECISION_OPERATION_CUSTODY_UNRESOLVED", "EXACT_CHAT_PRELOAD_RECONCILE_REQUIRED"}:
+                reason = "LEGACY_EFFECT_UNRESOLVED"
+            code = str(exc)
+        else:
+            code = "PROJECT_CONFIG_CONFLICT"
+        if code not in _PROJECT_ACTIVATION_HOLDS | _PROJECT_SETUP_UNCERTAIN:
+            code = "PROJECT_CONFIG_CONFLICT"
+        print(f"PROJECT_ACTIVATION LEGACY_ENROLLMENT {code} {reason}", file=sys.stderr)
+        raise RuntimeHold(code) from None
 
 
 def _project_agy_user_env() -> str | None:
@@ -7313,10 +7334,8 @@ def _project_agy_consent(agy: dict) -> dict:
 
 def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _RuntimeConfig | None,
                          skill_digest: str, *, default_workspace: Path) -> dict:
-    consent = _project_legacy_setup(enrollment, root, sid)
-    legacy = (dict(consent["agy"], skill_sha256=skill_digest)
-              if consent.get("schema") == _UI_DELIVERY_SCHEMA and consent.get("transport", _AGY) == _AGY else None)
-    agy = legacy
+    legacy = _project_legacy_setup(enrollment, root, sid)
+    agy = dict(legacy, skill_sha256=skill_digest) if legacy else None
     if prior is not None:
         agy = prior.raw["ui_delivery"]["agy"]
         _require(agy["skill_sha256"] == skill_digest, "PROJECT_AGY_SKILL_SETUP_REQUIRED")
@@ -7349,18 +7368,23 @@ def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _Runtime
 
 
 def _selected_project_enrollment(base: Path) -> Path:
-    canonical = base / _ENROLLMENT_CONFIG_LOCATION
-    if not os.path.lexists(canonical):
-        _require(not any(os.path.lexists(canonical.with_name("enrollment.sqlite3" + suffix))
-                         for suffix in ("", ".lock", "-journal", "-wal", "-shm")), "PROJECT_CONFIG_CONFLICT")
-    value = os.environ.get("AI_COMMERCE_WAKEHUB_PROJECT_LEGACY_REGISTRATION")
-    if value is None:
-        return canonical
-    selected = Path(value)
-    _require(selected.parent.parent == base and selected.name == "registration.json"
-             and re.fullmatch(r"WakeHub-Enrollment-[A-Za-z0-9_-]{1,96}", selected.parent.name)
-             and os.path.lexists(selected) and not os.path.lexists(canonical), "PROJECT_CONFIG_CONFLICT")
-    return selected
+    try:
+        canonical = base / _ENROLLMENT_CONFIG_LOCATION
+        _require(chrome_acquisition._no_links(canonical), "PROJECT_CONFIG_CONFLICT")
+        canonical_exists = _project_enrollment_exists(canonical)
+        if not canonical_exists:
+            _require(not _project_legacy_journal_exists(canonical.with_name("enrollment.sqlite3")),
+                     "PROJECT_CONFIG_CONFLICT")
+        value = os.environ.get("AI_COMMERCE_WAKEHUB_PROJECT_LEGACY_REGISTRATION")
+        if value is None:
+            return canonical
+        selected = Path(value)
+        _require(selected.parent.parent == base and selected.name == "registration.json"
+                 and re.fullmatch(r"WakeHub-Enrollment-[A-Za-z0-9_-]{1,96}", selected.parent.name)
+                 and _project_enrollment_exists(selected) and not canonical_exists, "PROJECT_CONFIG_CONFLICT")
+        return selected
+    except OSError:
+        raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
 
 
 def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
@@ -8802,21 +8826,66 @@ def _parse_enrollment_intent(raw: str | None, deployment: dict) -> dict | None:
     return row if all(row[key] == deployment[key] for key in _ENROLLMENT_PINS) else None
 
 
-def _enrollment_receipt(raw: str | None, intent: dict, pid: int) -> dict | None:
+def _parse_enrollment_receipt(raw: str | None) -> dict | None:
     if raw is None:
         return None
     row = _decode_unique(raw)
     if (type(row) is not dict or not {"intent", "pid", "code"} <= row.keys()
-            or row["intent"] != digest(intent) or type(row["pid"]) is not int or row["pid"] != pid
+            or not _chrome_digest(row["intent"]) or type(row["pid"]) is not int
             or type(row["code"]) is not str or row["code"] not in _ENROLLMENT_OUTCOMES):
         return None
     if row["code"] == _ENROLLMENT_PREPARED:
-        return row if (intent["selection_id"] is None and row.keys() == {"intent", "pid", "code", "selection_id"}
+        return row if (row.keys() == {"intent", "pid", "code", "selection_id"}
                        and _chrome_digest(row["selection_id"])) else None
-    if row.keys() == {"intent", "pid", "code"} and (
-            row["code"] not in _ENROLLMENT_VERIFIED or intent["selection_id"] is not None):
-        return row
-    return None
+    return row if row.keys() == {"intent", "pid", "code"} else None
+
+
+def _enrollment_receipt(raw: str | None, intent: dict, pid: int) -> dict | None:
+    row = _parse_enrollment_receipt(raw)
+    if row is None or row["intent"] != digest(intent) or row["pid"] != pid:
+        return None
+    if ((row["code"] == _ENROLLMENT_PREPARED and intent["selection_id"] is not None)
+            or (row["code"] in _ENROLLMENT_VERIFIED and intent["selection_id"] is None)):
+        return None
+    return row
+
+
+def _project_enrollment_mailbox_hold(deployment: dict, pid: int | None) -> str | None:
+    """Read under the deploy slot. Only a proven stopped deployment may omit its PID."""
+    raw = _supervisor_deployment_value(_ENROLLMENT_INTENT)
+    receipt_raw = _supervisor_deployment_value(_ENROLLMENT_RECEIPT)
+    try:
+        receipt = _parse_enrollment_receipt(receipt_raw)
+    except (ValueError, TypeError, RecursionError):
+        return "ENROLLMENT_RECEIPT_MALFORMED"
+    if receipt_raw is not None and (receipt is None or not 0 < receipt["pid"] < 2**32):
+        return "ENROLLMENT_RECEIPT_MALFORMED"
+    if receipt is not None and receipt["code"] == _ENROLLMENT_UNKNOWN:
+        # An older receipt can outlive its intent. Its UNKNOWN still fences effects.
+        return "ENROLLMENT_UNKNOWN_EFFECT"
+    if raw is None:
+        return None
+    try:
+        row = _decode_unique(raw)
+        intent = _parse_enrollment_intent(raw, row)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return "ENROLLMENT_INTENT_MALFORMED"
+    if (type(intent["source_sha"]) is not str or re.fullmatch(r"[a-f0-9]{40}", intent["source_sha"]) is None
+            or not all(_chrome_digest(intent[key]) for key in ("source_digest", "desktop"))
+            or type(intent["session"]) is not int or intent["session"] <= 0
+            or type(intent["nonce"]) is not str or re.fullmatch(r"[a-f0-9]{32}", intent["nonce"]) is None):
+        return "ENROLLMENT_INTENT_MALFORMED"
+    current = all(intent[key] == deployment[key] for key in _ENROLLMENT_PINS)
+    if not current and intent["nonce"] == deployment["nonce"]:
+        return "ENROLLMENT_INTENT_PIN_MISMATCH"
+    if intent["selection_id"] is None:
+        return None  # Preparation does not enter the Send path.
+    if receipt is not None and _enrollment_receipt(
+            receipt_raw, intent, pid if current and pid is not None else receipt["pid"]) is not None:
+        return None  # The matching terminal receipt excludes a competing receiver attempt.
+    if current and _enrollment_intent_fresh(intent):
+        return "ENROLLMENT_SEND_PENDING"
+    return "ENROLLMENT_SEND_UNRESOLVED"  # Lease expiry alone cannot disprove Send.
 
 
 def _verify_enrollment_issue(intent: dict) -> None:
@@ -9415,7 +9484,8 @@ def _operational_enrollment_config(root: Path, owner: tuple[Path, int, str], *,
 
 
 def _project_config_transition(root: Path, owner: tuple[Path, int, str], prior_config: Path, prior_pin: str,
-                               config: Path, config_pin: str, source_sha: str) -> _SupervisorChrome | None:
+                               config: Path, config_pin: str, source_sha: str, *,
+                               deployment_bound: bool = False) -> _SupervisorChrome | None:
     """Prove the old legacy pin and the new operational Project pin on the same Chrome config."""
     local, _, sid = owner
     if (config != local / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0] or config == prior_config
@@ -9428,6 +9498,9 @@ def _project_config_transition(root: Path, owner: tuple[Path, int, str], prior_c
     if digest([str(prior_config), raw, False]) != prior_pin:
         return None
     chrome, pin = _observe_only_config(config, root, owner, lambda: False, protected=True)
+    if deployment_bound and isinstance(chrome, _SupervisorChrome):
+        # Deploy pins the runtime JSON. Observation also pins its references.
+        pin = digest([str(config), chrome.runtime.raw])
     if (pin != config_pin or not isinstance(chrome, _SupervisorChrome) or chrome.runtime.project is None
             or not chrome.runtime.registration.project_only or chrome.runtime.registration.source_sha != source_sha
             or chrome.runtime.chrome_lifecycle != "demand-start"
@@ -9435,6 +9508,62 @@ def _project_config_transition(root: Path, owner: tuple[Path, int, str], prior_c
             or (chrome.sender.environment, chrome.config) != (env, raw)):
         return None
     return chrome
+
+
+def _project_supervisor_target(root: Path, owner: tuple[Path, int, str], prior: dict, config: Path,
+                               config_pin: str, source_sha: str, mode: str | None) -> _SupervisorChrome | None:
+    """Bind Project custody to the selected deployment and its proven predecessor config."""
+    if config != owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0]:
+        return None
+    if _PROJECT_WAKE not in _read_owned_json(config, root):
+        return None
+    prior_config, prior_pin = Path(prior["config"]), prior["config_digest"]
+    if prior_config != config and mode in (None, _CHROME_HEALTH_ONLY):
+        if prior["source_sha"] != source_sha:
+            return None
+        chrome = _project_config_transition(root, owner, prior_config, prior_pin, config, config_pin, source_sha,
+                                            deployment_bound=True)
+    elif prior_config == config and mode in (None, _OPERATIONAL_TICK_V1):
+        chrome, observe_pin = _observe_only_config(config, root, owner, lambda: False, protected=True)
+        if (not isinstance(chrome, _SupervisorChrome)
+                or digest([str(config), chrome.runtime.raw]) != config_pin
+                or prior_pin != (config_pin if "comment" in prior else observe_pin)
+                or chrome.runtime.registration.source_sha not in (source_sha, prior["source_sha"])):
+            return None
+    else:
+        return None
+    if chrome is None:
+        return None
+    project = chrome.runtime
+    if (not project.registration.project_only or project.project is None
+            or project.project.project_id != cdp_doorbell._OWNER_PROJECT_ID
+            or project.chrome_lifecycle != "demand-start"
+            or project.journal.path != config.with_name("journal.sqlite3")):
+        return None
+    return chrome
+
+
+def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], desktop: str,
+                                chrome: _SupervisorChrome) -> None:
+    """Read the same Project and legacy effect custody used by activation."""
+    acquisition = chrome_acquisition
+    local, _, sid = owner
+    with acquisition._prefer_installed_powershell():
+        state, provenance, pending = chrome.sender.lifecycle_snapshot(hostops=True)
+    _require(not pending and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
+             and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
+    _require(state in ("OWNED", "ABSENT") and provenance[:4] == (*owner, chrome.sender.environment)
+             and provenance[5] == desktop, "PROJECT_CHROME_UNVERIFIED")
+    base = local / "AI-Commerce"
+    enrollment = _selected_project_enrollment(base)
+    _project_legacy_setup(enrollment, root, sid)
+    _verify_project_journal(chrome.runtime)
+    _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
+    _require(acquisition._read_project_9444_config(chrome.sender.environment.config_path, local, root, sid)
+             == (chrome.sender.environment, chrome.config), "PROJECT_CHROME_UNVERIFIED")
+    _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None
+             and not acquisition._clean_launch_pending()
+             and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
 
 
 def _supervisor_retirement_custody(root: Path, owner: tuple[Path, int, str], prior_config: Path,
