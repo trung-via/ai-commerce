@@ -1699,7 +1699,7 @@ function Convert-ProjectSetupEvent($xmlText, $taskPath, $ticks, $ordinal) {
 }
 
 function Get-ProjectSetupHistoryOutcome($events, [bool]$covered, $after, $windowEnd,
-                                        $lastRun, $lastResult, $actionPath) {
+                                        $lastRun, $lastResult, $actionPath, [bool]$preActionFailureOnly = $false) {
     if (!$covered -or $null -eq $lastResult) { return 'UNKNOWN' }
     if (!$events.Count) {
         if ($lastRun -lt $after -and $lastResult -notin @(0x41301, 0x41325)) { return 'NO_INVOCATION' }
@@ -1737,12 +1737,13 @@ function Get-ProjectSetupHistoryOutcome($events, [bool]$covered, $after, $window
         $started[0].Ordinal -lt $actionStarted[0].Ordinal -and
         $actionStarted[0].Ordinal -lt $terminal[0].Ordinal -and $terminal[0].Ordinal -lt $ended[0].Ordinal) {
         if ($lastResult -eq 0) { return 'SUCCESS' }
-        return 'FAILED'
+        if (!$preActionFailureOnly) { return 'FAILED' }
     }
     return 'AMBIGUOUS'
 }
 
-function Read-ProjectSetupOperationalLog($taskPath, $actionPath, $after, $windowEnd, $lastRun, $lastResult) {
+function Read-ProjectSetupOperationalLog($taskPath, $actionPath, $after, $windowEnd, $lastRun, $lastResult,
+                                         [bool]$preActionFailureOnly = $false) {
     $logName = 'Microsoft-Windows-TaskScheduler/Operational'
     $cfg = $null
     $reader = $null
@@ -1781,7 +1782,7 @@ function Read-ProjectSetupOperationalLog($taskPath, $actionPath, $after, $window
         $cfg.Dispose()
         $cfg = [System.Diagnostics.Eventing.Reader.EventLogConfiguration]::new($logName)
         return (Get-ProjectSetupHistoryOutcome ($rows.ToArray()) ($beforeMarker -and $pastWindow -and $cfg.IsEnabled) `
-            $after $windowEnd $lastRun $lastResult $actionPath)
+            $after $windowEnd $lastRun $lastResult $actionPath $preActionFailureOnly)
     } catch { return 'UNKNOWN' }
     finally {
         if ($null -ne $reader) { $reader.Dispose() }
@@ -3097,17 +3098,27 @@ def _log_project_setup_start_read(runtime, acquisition, root, owner, desktop, sh
             gui, arguments = acquisition._clean_demand_action(shell, launcher)
             action_pin = acquisition._clean_demand_action_pin(gui, arguments)
             after = 0
+            previous = False
             if saved is not None:
                 try:
-                    runtime._project_setup_source(saved["pin"], sha, runtime._chrome_scope(local, sid, env), desktop,
-                                                  action_pin, lambda: _project_setup_source_history(root, sha))
+                    action_pin, previous = runtime._project_setup_action(
+                        owner, target, candidates, shell, saved["pin"], sha,
+                        runtime._chrome_scope(local, sid, env), desktop,
+                        lambda: _project_setup_source_history(root, sha))
                     after = saved["after"]
                 except Exception:
                     pass
             task = acquisition._clean_task(owner, target, candidates, install=False, action_pin=action_pin,
-                                           selected_shell=shell, project_setup_after=after)
+                                           selected_shell=shell, project_setup_after=after,
+                                           **({"previous_configured": True} if previous else {}))
             if after and task[0] in {"READY", "ACTIVE"}:
-                pin = "PIN_MATCH"
+                pin = "PIN_PREVIOUS_MATCH" if previous else "PIN_MATCH"
+            elif previous:
+                current_pin = acquisition._clean_demand_action_pin(gui, arguments)
+                task = acquisition._clean_task(owner, target, candidates, install=False, action_pin=current_pin,
+                                               selected_shell=shell, project_setup_after=0)
+                if task[0] in {"READY", "ACTIVE"}:
+                    pin = "PIN_PREVIOUS_ACTION_MISMATCH"
         except Exception:
             pass
         try:
@@ -3987,9 +3998,8 @@ def _project_activation_outcome(event, receipt, output):
             failure = "PROJECT_CONFIG_CUSTODY_UNVERIFIED"
             code = runtime._activate_project_config(
                 root, owner, desktop, sha, authorize, allow_setup_chrome_start=allow_setup_start,
-                **({"allow_demand_task_rebind": True} if allow_rebind else {
-                    "setup_source_history": lambda: _project_setup_source_history(root, sha),
-                }))
+                setup_source_history=lambda: _project_setup_source_history(root, sha),
+                **({"allow_demand_task_rebind": True} if allow_rebind else {}))
     except Exception as exc:
         code = str(exc) if isinstance(exc, (Denied, runtime.RuntimeHold)) else failure
         if code not in holds and code not in runtime._PROJECT_SETUP_UNCERTAIN:
@@ -4001,7 +4011,11 @@ def _project_activation_outcome(event, receipt, output):
         return dict(receipt, status="UNKNOWN_EFFECT", code=code)
     if code in holds:
         # The protected workflow publishes one HOLD for an unproven demand lane.
-        if code in (acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS | runtime._PROJECT_DEMAND_READ_HOLDS) - {
+        internal_demand_holds = {
+            "PROJECT_DEMAND_SETUP_RECONCILIATION_REQUIRED", "PROJECT_DEMAND_PRIOR_SETUP_UNVERIFIED",
+        } | acquisition._PROJECT_LAUNCHER_PRESPAWN.keys()
+        if code in internal_demand_holds or code in (
+                acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS | runtime._PROJECT_DEMAND_READ_HOLDS) - {
             "PROJECT_CONFIG_CONFLICT", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
         }:
             if allow_rebind:

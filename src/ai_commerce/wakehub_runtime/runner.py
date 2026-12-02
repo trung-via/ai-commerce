@@ -107,8 +107,10 @@ _PROJECT_ACTIVATION_HOLDS = frozenset({
     "PROJECT_SETUP_CHROME_GRANT_REQUIRED", "PROJECT_SETUP_OWNER_SESSION_UNPROVEN",
     "PROJECT_DEMAND_POLICY_UNPROVEN", "PROJECT_DEMAND_TASK_UNPROVEN", "PROJECT_DEMAND_TASK_REBIND_REQUIRED",
     "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED",
+    "PROJECT_DEMAND_SETUP_RECONCILIATION_REQUIRED",
+    "PROJECT_DEMAND_PRIOR_SETUP_UNVERIFIED",
     "PROJECT_OWNER_SELECTION_REQUIRED",
-}) | chrome_acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS
+}) | chrome_acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS | frozenset(chrome_acquisition._PROJECT_LAUNCHER_PRESPAWN)
 _AGY = "agy"
 _PLAYWRIGHT = "playwright"
 _AGY_NOT_INVOKED = frozenset({
@@ -2194,7 +2196,8 @@ def _project_chrome_config_digest(owner: tuple, env: chrome_acquisition.ChromeEn
 
 
 def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_held: bool = False,
-                       project_start_window: tuple[int, int] | None = None) -> str:
+                       project_start_window: tuple[int, int] | None = None,
+                       previous_shell: Path | None = None) -> str:
     """Check an idle native demand task and return its attested current action pin."""
     acq = chrome_acquisition
     project = isinstance(target, acq._ConfiguredDemandTarget)
@@ -2207,9 +2210,10 @@ def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_h
                  and receipt.get("d5") in acq._CLEAN_ATTESTED_D5, "CHROME_DEMAND_TASK_UNPROVEN")
     stage = "SHELL_SELECTION"
     try:
-        shell = acq._demand_powershell(owner, target, candidates)
+        shell = previous_shell if previous_shell is not None else acq._demand_powershell(owner, target, candidates)
         stage = "ACTION_PIN"
-        gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(owner, target, candidates))
+        previous = {"previous_configured": True} if previous_shell is not None else {}
+        gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(owner, target, candidates, **previous))
         pin = acq._clean_demand_action_pin(gui, arguments)
         # Release the launch lane before RunEx so the launcher can take its own mutex.
         stage = "PENDING"
@@ -2220,6 +2224,7 @@ def _ready_demand_task(owner: tuple, target, candidates: tuple, *, launch_slot_h
             stage = "READ_TRANSPORT"
             code = acq._clean_task(owner, target, candidates, install=False, action_pin=pin,
                                    **({"selected_shell": shell} if project else {}),
+                                   **previous,
                                    **({"project_start_window": project_start_window}
                                       if project_start_window is not None else {}))
             stage = "NATIVE_RESULT"
@@ -2273,7 +2278,10 @@ def _project_demand_preflight(owner: tuple, target, candidates: tuple) -> str:
 
 
 def _rebind_project_demand_task(owner: tuple, env: chrome_acquisition.ChromeEnvironment, root: Path,
-                                authorize: Callable[[], None], *, config_sha: str | None = None) -> str:
+                                authorize: Callable[[], None], *, config_sha: str | None = None,
+                                desktop: str | None = None, source_sha: str | None = None,
+                                chrome_config: dict | None = None,
+                                source_history: Callable[[], tuple[str, ...]] | None = None) -> str:
     """Update the selected task while excluding competing native effects."""
     acq = chrome_acquisition
     try:
@@ -2282,9 +2290,10 @@ def _rebind_project_demand_task(owner: tuple, env: chrome_acquisition.ChromeEnvi
         acq._project_rebind_log("TARGET", str(exc))
         raise
 
-    def check_pending():
+    def check_pending(*, allow_setup_marker=False):
         try:
-            pending = acq._clean_launch_pending() or _supervisor_deployment_value(_PROJECT_SETUP_START) is not None
+            setup = _supervisor_deployment_value(_PROJECT_SETUP_START)
+            pending = acq._clean_launch_pending() or (setup is not None and not allow_setup_marker)
             marker = None if pending else acq._clean_autostart_marker()
         except (OSError, ValueError):
             acq._project_rebind_log("EFFECT_FENCE", "MARKER_UNVERIFIED")
@@ -2296,6 +2305,7 @@ def _rebind_project_demand_task(owner: tuple, env: chrome_acquisition.ChromeEnvi
             code = "PROJECT_DEMAND_AUTOSTART_RECONCILIATION_REQUIRED"
             acq._project_rebind_log("EFFECT_FENCE", code)
             raise RuntimeHold(code)
+        return setup
 
     def check_live_claims():
         try:
@@ -2307,23 +2317,51 @@ def _rebind_project_demand_task(owner: tuple, env: chrome_acquisition.ChromeEnvi
             raise RuntimeHold("PROJECT_CHROME_UNVERIFIED") from None
 
     with acq._clean_supervisor_slot():
-        check_pending()
+        raw = check_pending(allow_setup_marker=desktop is not None and source_sha is not None)
         try:
             shell = acq._demand_powershell(owner, target, candidates, rebind=True)
         except (OSError, ValueError):
             acq._project_rebind_log("SHELL_SELECTION", "AUTOSTART_RUNTIME_UNAVAILABLE")
             raise RuntimeHold("AUTOSTART_RUNTIME_UNAVAILABLE") from None
-        snapshot = acq._clean_project_rebind(owner, target, candidates, shell=shell)
+        previous_option = {}
+        if raw is not None:
+            hold = "PROJECT_DEMAND_PRIOR_SETUP_UNVERIFIED"
+            try:
+                saved = _project_setup_record(raw)
+                scope = _chrome_scope(owner[0], owner[2], env)
+                task, previous = _project_setup_action(owner, target, candidates, shell, saved["pin"],
+                                                       source_sha, scope, desktop, source_history)
+            except (OSError, ValueError, TypeError, RecursionError):
+                acq._project_rebind_log("EFFECT_FENCE", hold)
+                raise RuntimeHold(hold) from None
+            if not previous:
+                # A current pin belongs to the existing activation reconciliation.
+                raise RuntimeHold("PROJECT_DEMAND_SETUP_RECONCILIATION_REQUIRED")
+            _require(saved["phase"] == "REQUESTED", hold)
+            previous_option = {"require_previous_configured": True}
+        snapshot = acq._clean_project_rebind(owner, target, candidates, shell=shell, **previous_option)
         if snapshot == "UNKNOWN_EFFECT":
             return _PROJECT_DEMAND_REBIND_UNKNOWN
         if snapshot == _PROJECT_DEMAND_ALREADY_READY:
             check_live_claims()
             return snapshot
         _require(re.fullmatch(r"[A-F0-9]{64}", snapshot) is not None, snapshot)
-        authorize()
+        if raw is not None:
+            sender = NativeChrome9444(root, env, supervised=True, adopted_config=chrome_config, project_demand=True)
+            try:
+                before = sender.lifecycle_snapshot(hostops=True, require_launch_identity=True)
+            except (OSError, ValueError, HandoffBlocked):
+                raise RuntimeHold(hold) from None
+            if not _retire_absent_project_setup_start(
+                    sender, owner, desktop, before, raw, saved["after"], saved["phase"],
+                    (target, candidates, task), authorize, launch_slot_held=True, previous_shell=shell):
+                acq._project_rebind_log("EFFECT_FENCE", hold)
+                raise RuntimeHold(hold)
+        else:
+            authorize()
         check_pending()
         check_live_claims()
-        code = acq._clean_project_rebind(owner, target, candidates, snapshot=snapshot, shell=shell)
+        code = acq._clean_project_rebind(owner, target, candidates, snapshot=snapshot, shell=shell, **previous_option)
         if code == "UNKNOWN_EFFECT":
             return _PROJECT_DEMAND_REBIND_UNKNOWN
         _require(code == _PROJECT_DEMAND_REBOUND, code)
@@ -6856,15 +6894,27 @@ _PROJECT_ACTIVATION_PAGE = "(args) => { " + cdp_doorbell._GUARD + """
 
 def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelection | None = None, *,
                                  observe_alias: Callable[[], None] | None = None) -> tuple[ProjectSelection, float]:
-    """Read the exact Project, with guarded first-setup navigation on the dedicated tab."""
+    """Read one unambiguous Project page, with guarded navigation during first setup."""
     try:
         with sender.adapter.inventory._browser(sender.environment.endpoint) as browser:
             contexts = list(browser.contexts)
             _require(len(contexts) == 1, "PROJECT_SELECTION_UNPROVEN")
-            pages = list(contexts[0].pages)
-            _require(len(pages) == 1, "PROJECT_SELECTION_UNPROVEN")
             context, = contexts
-            page, = pages
+            pages = list(context.pages)
+            if len(pages) == 1:
+                page, = pages
+            else:
+                def project_route(url):
+                    if prior is not None:
+                        return url == prior.project_url or prior.chat_id(url) is not None
+                    return type(url) is str and (
+                        _PROJECT_HOME.fullmatch(url) is not None
+                        or (_CHAT.fullmatch(url) is not None and url.split("/")[3] == "g"))
+
+                candidates = [candidate for candidate in pages if project_route(candidate.url)]
+                _require(len(candidates) == 1, "PROJECT_SELECTION_UNPROVEN")
+                page, = candidates
+            other_routes = [(other, other.url) for other in pages if other is not page]
             url = page.url
             home_url = "https://chatgpt.com/"
 
@@ -6873,6 +6923,7 @@ def _selected_activation_project(sender: NativeChrome9444, prior: ProjectSelecti
                 _require(type(row) is dict and row.get("url") == current_url
                          and type(row.get("clock")) in (int, float) and 0 < row["clock"] < 2**53
                          and list(browser.contexts) == contexts and list(context.pages) == pages
+                         and all(other.url == prior_url for other, prior_url in other_routes)
                          and page.url == current_url, "PROJECT_SELECTION_UNPROVEN")
                 return row
 
@@ -7257,6 +7308,28 @@ def _project_setup_source(pin: str, source_sha: str, scope: str, desktop: str, t
     return matched
 
 
+def _project_setup_action(owner: tuple, target, candidates: tuple, shell: Path, pin: str,
+                          source_sha: str, scope: str, desktop: str,
+                          source_history: Callable[[], tuple[str, ...]] | None) -> tuple[str, bool]:
+    """Resolve a marker against the current image or the one exact prior configured image."""
+    acq = chrome_acquisition
+    current = acq._clean_demand_action_pin(*acq._clean_demand_action(
+        shell, acq._clean_launcher(owner, target, candidates)))
+    if pin == digest([source_sha, scope, desktop, current]):
+        return current, False
+    _require(source_history is not None, _LAUNCH_UNKNOWN)
+    history = source_history()
+    try:
+        _project_setup_source(pin, source_sha, scope, desktop, current, lambda: history)
+        return current, False
+    except RuntimeHold:
+        previous = acq._clean_demand_action_pin(*acq._clean_demand_action(
+            shell, acq._clean_launcher(owner, target, candidates, previous_configured=True)))
+        _require(_project_setup_source(pin, source_sha, scope, desktop, previous, lambda: history) != source_sha,
+                 _LAUNCH_UNKNOWN)
+        return previous, True
+
+
 def _observe_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop: str,
                                  pin: str, task: str, target, candidates: tuple, raw: str, *,
                                  launch_slot_held: bool = False, deadline: float | None = None,
@@ -7356,7 +7429,8 @@ def _reconcile_project_setup_start(chrome: _SupervisorChrome, owner: tuple, desk
 
 def _retire_absent_project_setup_start(sender: NativeChrome9444, owner: tuple, desktop: str,
                                        before: tuple, raw: str, after: int, phase: str, preflight: tuple,
-                                       authorize: Callable[[], None]) -> bool:
+                                       authorize: Callable[[], None], *, launch_slot_held: bool = False,
+                                       previous_shell: Path | None = None, launcher_only: bool = False) -> str | None:
     acq = chrome_acquisition
     target, candidates, task = preflight
     # REQUESTED records acknowledge RunEx, so NO_INVOCATION contradicts the marker.
@@ -7371,20 +7445,31 @@ def _retire_absent_project_setup_start(sender: NativeChrome9444, owner: tuple, d
 
     def task_history():
         return acq._clean_task(owner, target, candidates, install=False, action_pin=task,
-                               project_setup_after=after)
+                               project_setup_after=after,
+                               **({"selected_shell": previous_shell, "previous_configured": True}
+                                  if previous_shell is not None else {}),
+                               **({"project_launcher_result_only": True} if launcher_only else {}))
+
+    def check_window(window):
+        _require(_ready_demand_task(
+            owner, target, candidates, launch_slot_held=True, project_start_window=window,
+            **({"previous_shell": previous_shell} if previous_shell is not None else {})) == task, _LAUNCH_UNKNOWN)
 
     stage = None
     try:
-        with acq._clean_supervisor_slot():
+        with nullcontext() if launch_slot_held else acq._clean_supervisor_slot():
             check_absence()
             observed = task_history()
             if type(observed) is not tuple or observed[0] != "READY":
-                return False
+                return None
             retirement = observed[2]
+            launcher_failure = phase == "REQUESTED" and retirement in acq._PROJECT_LAUNCHER_PRESPAWN
+            if launcher_only and not launcher_failure:
+                return None
             window = None
-            if retirement not in closed_outcomes:
+            if not launcher_failure and retirement not in closed_outcomes:
                 if phase != "REQUESTED" or observed[1] != "HIST_EXIT_0" or retirement not in {"UNKNOWN", "SUCCESS"}:
-                    return False
+                    return None
                 stage = "QUIESCENCE_CLOCK"
                 now = time_ns() // 100 + 116444736000000000
                 _require(after < now < 2**63, _LAUNCH_UNKNOWN)
@@ -7392,8 +7477,7 @@ def _retire_absent_project_setup_start(sender: NativeChrome9444, owner: tuple, d
                 # and use the same upper bound for the final proof.
                 window = (after + 1, now)
                 stage = "QUIESCENCE_READ"
-                _require(_ready_demand_task(owner, target, candidates, launch_slot_held=True,
-                                            project_start_window=window) == task, _LAUNCH_UNKNOWN)
+                check_window(window)
                 retirement = f"QUIESCENT_REQUESTED_HISTORY_{observed[2]}"
                 stage = "QUIESCENCE_AUTHORITY"
             authorize()
@@ -7403,8 +7487,7 @@ def _retire_absent_project_setup_start(sender: NativeChrome9444, owner: tuple, d
             _require(task_history() == observed, _LAUNCH_UNKNOWN)
             if window is not None:
                 stage = "QUIESCENCE_READBACK"
-                _require(_ready_demand_task(owner, target, candidates, launch_slot_held=True,
-                                            project_start_window=window) == task, _LAUNCH_UNKNOWN)
+                check_window(window)
                 stage = "QUIESCENCE_ABSENCE"
             check_absence()
             if window is not None:
@@ -7414,11 +7497,11 @@ def _retire_absent_project_setup_start(sender: NativeChrome9444, owner: tuple, d
             _store_supervisor_deployment_value(_PROJECT_SETUP_START, None)
             _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
             print(f"PROJECT_SETUP_START RETIRED {retirement}", file=sys.stderr)
-            return True
+            return retirement
     except Exception:
         if stage is not None:
             print(f"PROJECT_SETUP_START {stage} UNVERIFIED", file=sys.stderr)
-        return False
+        return None
 
 
 def _bootstrap_project_chrome(
@@ -7452,9 +7535,10 @@ def _bootstrap_project_chrome(
             print("PROJECT_SETUP_START PENDING BINDING_UNVERIFIED", file=sys.stderr)
             return _LAUNCH_UNKNOWN
         if before[0] == "ABSENT":
-            if _retire_absent_project_setup_start(sender, owner, desktop, before, raw, saved["after"],
-                                                  saved["phase"], preflight, authorize):
-                return None
+            retired = _retire_absent_project_setup_start(sender, owner, desktop, before, raw, saved["after"],
+                                                        saved["phase"], preflight, authorize)
+            if retired:
+                return retired if retired in acq._PROJECT_LAUNCHER_PRESPAWN else None
             print("PROJECT_SETUP_START PENDING NATIVE_OUTCOME_UNVERIFIED", file=sys.stderr)
             return _LAUNCH_UNKNOWN
         if saved["phase"] == "RESERVED":
@@ -7557,6 +7641,23 @@ def _bootstrap_project_chrome(
                     break
                 if observed[0] == "STARTING":
                     seen_process, = observed[1][4][1]
+                elif observed[0] == "ABSENT":
+                    # Read without taking the launch slot while the native action
+                    # may still be acquiring it.
+                    history = acq._clean_task(owner, target, candidates, install=False, action_pin=task,
+                                              project_setup_after=saved["after"], project_launcher_result_only=True)
+                    if type(history) is tuple and history[0] == "READY":
+                        terminal = history[2]
+                        if terminal in acq._PROJECT_LAUNCHER_UNCERTAIN:
+                            print(f"PROJECT_SETUP_START OBSERVATION {terminal}", file=sys.stderr)
+                            return _LAUNCH_UNKNOWN
+                        if terminal in acq._PROJECT_LAUNCHER_PRESPAWN:
+                            retired = _retire_absent_project_setup_start(
+                                sender, owner, desktop, observed, raw, saved["after"], saved["phase"],
+                                preflight, authorize, launcher_only=True)
+                            if retired == terminal:
+                                print(f"PROJECT_SETUP_START OBSERVATION {terminal}", file=sys.stderr)
+                                return terminal
             remaining = deadline - monotonic()
             if remaining > 0:
                 time.sleep(min(0.25, remaining))
@@ -7679,7 +7780,10 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             authorize()
             verify_selection()
 
-        code = _rebind_project_demand_task(owner, env, root, authorize_rebind, config_sha=config_pin[0])
+        with activation_stage("DEMAND_REBIND"):
+            code = _rebind_project_demand_task(
+                owner, env, root, authorize_rebind, config_sha=config_pin[0], desktop=desktop, source_sha=source_sha,
+                chrome_config=chrome_config, source_history=setup_source_history)
         if code == _PROJECT_DEMAND_REBOUND:
             try:
                 verify_selection()

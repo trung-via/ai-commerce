@@ -353,7 +353,7 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 self.assertEqual((repo, actual_owner, actual_desktop, source_sha), (root, owner, desktop, sha))
                 self.assertIs(allow_setup_chrome_start, allow_start)
                 self.assertIs(allow_demand_task_rebind, allow_rebind)
-                self.assertEqual(callable(setup_source_history), not allow_rebind)
+                self.assertTrue(callable(setup_source_history))
                 if final:
                     faults[fault]()
                 authorize()
@@ -4304,8 +4304,10 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.mock(acquisition, "_supervisor_9444_config", return_value=(env, {}))
         self.mock(runtime, "_project_chrome_config_digest", return_value=target.config_sha256)
         self.mock(acquisition, "_demand_powershell", return_value=shell)
-        self.mock(acquisition, "_clean_launcher", return_value="PrivateLauncher")
-        self.mock(acquisition, "_clean_demand_action", return_value=(gui, args))
+        self.mock(acquisition, "_clean_launcher", side_effect=lambda *_, previous_configured=False:
+                  "PrivatePriorLauncher" if previous_configured else "PrivateLauncher")
+        self.mock(acquisition, "_clean_demand_action", side_effect=lambda _, launcher:
+                  (gui, args + "Prior") if launcher == "PrivatePriorLauncher" else (gui, args))
         self.mock(acquisition, "_clean_supervisor_task_pins", return_value={})
         self.mock(acquisition, "_clean_launch_pending", return_value=False)
         snapshot = Mock(return_value=("ABSENT", (*self.owner, env, ((), ()), self.desktop), False))
@@ -4324,32 +4326,43 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
                 return self.task_transport(argv, env=env, **kwargs)
             self.assertEqual(env["AI_COMMERCE_TASK_PROJECT_SETUP_AFTER"], str(after))
             self.assertEqual(env["AI_COMMERCE_TASK_CONFIGURED_PROFILE"], str(target.user_data_dir))
-            self.assertEqual(env["AI_COMMERCE_TASK_ARGUMENTS"], args)
+            self.assertEqual(env["AI_COMMERCE_TASK_ARGUMENTS"], args + "Prior" if previous else args)
+            self.assertEqual(env.get("AI_COMMERCE_TASK_PREVIOUS_CONFIGURED_READ"), "1" if previous else None)
             self.assertEqual(env["AI_COMMERCE_TASK_START_SESSION"], "")
             self.assertEqual(env["AI_COMMERCE_TASK_INSTALL"], "0")
             native_reads.append(argv)
-            return SimpleNamespace(returncode=0, stdout=f"READY HIST_EXIT_1 {native_outcome}\n".encode())
+            return SimpleNamespace(returncode=0, stdout=f"READY {history} {native_outcome}\n".encode())
 
         self.mock(acquisition.subprocess, "run", side_effect=transport)
-        for native_outcome, stamps, outcome in (
-            ("FAILED", (after - 1, after - 1), "FAILED"),
-            ("UNKNOWN", (after - 1,), "UNKNOWN"),
-            ("FAILED", (None,), "UNKNOWN"),
-            ("FAILED", (after - 1, after + 1), "UNKNOWN"),
+        for native_outcome, stamps, outcome, previous in (
+            ("FAILED", (after - 1, after - 1), "FAILED", False),
+            ("UNKNOWN", (after - 1,), "UNKNOWN", False),
+            ("FAILED", (None,), "UNKNOWN", False),
+            ("FAILED", (after - 1, after + 1), "UNKNOWN", False),
+            ("PROFILE_LOCKED", (None,), "PROFILE_LOCKED", False),
+            ("UNKNOWN", (after - 1,), "UNKNOWN", True),
         ):
             channel_stamp.side_effect = stamps
+            history = "HIST_EXIT_0" if previous else "HIST_EXIT_OTHER" if native_outcome == "PROFILE_LOCKED" else "HIST_EXIT_1"
+            shown_pin = "PIN_PREVIOUS_MATCH" if previous else "PIN_MATCH"
+            if previous:
+                previous_pin = acquisition._clean_demand_action_pin(gui, args + "Prior")
+                marker_pin = runtime.digest([first, runtime._chrome_scope(local, sid, env), self.desktop, previous_pin])
+                self.values[runtime._PROJECT_SETUP_START] = runtime._continuity_json(
+                    {"phase": "REQUESTED", "after": after, "pin": marker_pin},
+                )
             with self.subTest(native_outcome=native_outcome, stamps=stamps), redirect_stderr(io.StringIO()) as log:
                 receipt = self.dispatch_task_probe()
                 self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "TASK_READY"))
                 self.assertEqual(log.getvalue(),
-                                 "PROJECT_SETUP_START READ PHASE=REQUESTED PIN=PIN_MATCH TASK=READY "
-                                 f"LAST_RUN=HIST_EXIT_1 OUTCOME={outcome} CHROME=ABSENT LAUNCH_PENDING=ABSENT\n")
-        self.assertEqual(len(native_reads), 4)
-        self.assertEqual(snapshot.call_count, 4)
+                                 f"PROJECT_SETUP_START READ PHASE=REQUESTED PIN={shown_pin} TASK=READY "
+                                 f"LAST_RUN={history} OUTCOME={outcome} CHROME=ABSENT LAUNCH_PENDING=ABSENT\n")
+        self.assertEqual(len(native_reads), 6)
+        self.assertEqual(snapshot.call_count, 6)
         self.assertEqual(resolve_config.call_args_list, [
             call(self.workspace, owner=self.owner, observe_only=True, protected=True),
-        ] * 8)
-        self.assertEqual(self.active.call_args_list, [call()] * 4)
+        ] * 12)
+        self.assertEqual(self.active.call_args_list, [call()] * 6)
         self.assert_task_probe_has_no_effects(pending_inspected=True)
 
     def test_task_probe_shares_deploy_comparator_and_emits_finite_scalar_codes(self):
