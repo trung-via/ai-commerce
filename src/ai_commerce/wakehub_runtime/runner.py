@@ -20,7 +20,7 @@ import subprocess
 import sys
 from threading import Event as StopEvent, Thread
 import time
-from time import monotonic, monotonic_ns, time_ns
+from time import monotonic, monotonic_ns, sleep, time_ns
 from types import SimpleNamespace
 from typing import Callable, Literal, Protocol
 from urllib.parse import urlencode
@@ -6545,7 +6545,7 @@ class _ProjectReservation:
     chat_url: str | None = None
     document: str | None = None
     prior_refs: tuple[str, ...] = ()
-    turn_ref: str | None = None
+    turn_ref: str | None = None  # Project UI evidence, including localui commitments.
     payload_sha256: str | None = None
     opening: bool = False
     native_staging: bool = False
@@ -6764,10 +6764,43 @@ def _project_request(txn: _SQLiteTransaction, packet: ContinuityPacket,
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
                            observed: cdp_doorbell.LocalUISendResult) -> None:
-    _require(saved.phase == "SEND_RESERVED" and saved.selection.chat_id(observed.chat_url) is not None,
+    chat_id = saved.selection.chat_id(observed.chat_url)
+    _require(saved.phase == "SEND_RESERVED" and chat_id is not None,
              "PROJECT_USER_TURN_UNVERIFIED")
+    direct_reservation = saved.selection.direct_project and saved.payload_sha256 is not None
+    canonical = f"https://chatgpt.com/g/{saved.selection.project_id}/c/{chat_id}"
+    _require(not direct_reservation or observed.chat_url == canonical, "PROJECT_USER_TURN_UNVERIFIED")
+    if type(observed.turn_ref) is str and cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(observed.turn_ref):
+        _require(direct_reservation and saved.document is not None and not saved.prior_refs
+                 and observed.turn_ref == cdp_doorbell._local_project_turn_ref(
+                     saved.document, canonical, saved.payload_sha256), "PROJECT_USER_TURN_UNVERIFIED")
     _write_project_wake(txn, packet, replace(saved, phase="UI_TURN_OBSERVED", chat_url=observed.chat_url,
                                            turn_ref=observed.turn_ref))
+
+
+@contextmanager
+def _project_wake_timing(event_key: str, phase: str):
+    started = monotonic_ns()
+    elapsed = dict.fromkeys((
+        "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
+        "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
+        "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
+        "T08_SEND_DISPATCH_WITNESSED",
+        "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_FINISHED",
+    ))
+
+    def record(step: str) -> None:
+        if elapsed[step] is None:
+            elapsed[step] = (monotonic_ns() - started) // 1_000_000
+
+    try:
+        yield record
+    finally:
+        steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items())
+        try:
+            print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
+        except (OSError, ValueError):
+            pass  # Diagnostics cannot change the disposition of a reserved Send.
 
 
 def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, adapter: LocalChromeDoorbellAdapter,
@@ -6787,6 +6820,17 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
     _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
     args = dict(binding=request.binding, selection=selection, message=request.canonical_bytes.decode("ascii"),
                 revalidate=guard)
+    if selection.direct_project:
+        args["reserved_payload_sha256"] = saved.payload_sha256
+
+    def timing(phase: str):
+        return _project_wake_timing(request.event_key, phase) if selection.direct_project else nullcontext(None)
+
+    def inspect_ui(phase: str, **options):
+        with timing(phase) as note_step:
+            if note_step is not None:
+                options["note_step"] = note_step
+            return adapter.project_decision_ui(**args, **options)
 
     def update(**changes) -> None:
         nonlocal saved
@@ -6813,8 +6857,9 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
             update(opening=True, browser=browser, document=None)
 
         surfaces = []
-        result = adapter.project_decision_ui(
-            **args, capture=surfaces.append, document=document, unavailable_documents=unavailable,
+        result = inspect_ui(
+            "PREFLIGHT" if first else "STANDBY", capture=surfaces.append, document=document,
+            unavailable_documents=unavailable,
             resume_draft=saved.native_staging,
             before_open=before_open if allow_open else None)
         if first and result.code == "PROJECT_SURFACE_UNVERIFIED" and replayed:
@@ -6862,12 +6907,16 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
                         return replace(reconciled, replayed=replayed)
                 return Result("UNKNOWN_EFFECT", agy.code, evidence, replayed=replayed)
 
-        outcome = adapter.project_decision_ui(**args, before_stage=lambda: update(native_staging=True),
-                                              before_send=before_send, document=surface.document,
-                                              resume_draft=saved.native_staging, unavailable_documents=documents)
-        if outcome.code == _UI_TURN_OBSERVED:
-            _complete_project_wake(txn, packet, saved, outcome)
-            return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=replayed)
+        with timing("NATIVE_SEND") as note_step:
+            timed = {"note_step": note_step} if note_step is not None else {}
+            outcome = adapter.project_decision_ui(**args, **timed, before_stage=lambda: update(native_staging=True),
+                                                  before_send=before_send, document=surface.document,
+                                                  resume_draft=saved.native_staging, unavailable_documents=documents)
+            if outcome.code == _UI_TURN_OBSERVED:
+                _complete_project_wake(txn, packet, saved, outcome)
+                if note_step is not None:
+                    note_step("T12_FINISHED")
+                return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=replayed)
         if saved.phase == "SEND_RESERVED" and not outcome.staged:
             update(phase="PRE_SEND")  # The native call proved it did not invoke Send.
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
@@ -6894,13 +6943,20 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
                 and selection.identity() == saved.selection.identity() and selection.chat_route_alias is not None):
             # A later owner-pinned alias expands only the read of the already reserved document.
             saved = replace(saved, selection=selection)
-        outcome = adapter.project_decision_ui(
-            binding=replace(request.binding, chat_url=saved.selection.project_url), selection=saved.selection,
-            message=request.canonical_bytes.decode("ascii"), revalidate=guard, observe=True,
-            document=saved.document, known_url=saved.chat_url, prior_refs=saved.prior_refs)
-        if outcome.code == _UI_TURN_RECONCILED:
-            _complete_project_wake(txn, packet, saved, outcome)
-            return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=True)
+        timing = (_project_wake_timing(request.event_key, "READBACK") if saved.selection.direct_project
+                  else nullcontext(None))
+        with timing as note_step:
+            timed = ({"reserved_payload_sha256": saved.payload_sha256, "note_step": note_step}
+                     if note_step is not None else {})
+            outcome = adapter.project_decision_ui(
+                binding=replace(request.binding, chat_url=saved.selection.project_url), selection=saved.selection,
+                message=request.canonical_bytes.decode("ascii"), revalidate=guard, observe=True,
+                document=saved.document, known_url=saved.chat_url, prior_refs=saved.prior_refs, **timed)
+            if outcome.code == _UI_TURN_RECONCILED:
+                _complete_project_wake(txn, packet, saved, outcome)
+                if note_step is not None:
+                    note_step("T12_FINISHED")
+                return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=True)
         return Result("UNKNOWN_EFFECT", outcome.code, evidence, replayed=True)
     except Exception as exc:
         return Result("UNKNOWN_EFFECT", _safe_code(exc, "PROJECT_RECONCILIATION_UNVERIFIED"), evidence, replayed=True)
@@ -6970,46 +7026,17 @@ def _selected_enrollment_chat(sender: NativeChrome9444, binding: ResolvedBinding
         raise RuntimeHold("WAKEHUB_ENROLLMENT_SELECTION_UNPROVEN") from None
 
 
-_PROJECT_ACTIVATION_PAGE = "(args) => { " + cdp_doorbell._GUARD + cdp_doorbell._PROJECT_LINK_EVIDENCE + """
-    if (args.activationBlank) return {url: location.href, clock: performance.timeOrigin,
-        blank: location.href === 'about:blank' && history.length === 1 && !window.opener &&
+_PROJECT_ACTIVATION_PAGE = "(args) => { " + cdp_doorbell._GUARD + """
+    const url = location.href, clock = performance.timeOrigin;
+    if (args.activationBlank) return {url, clock,
+        blank: url === 'about:blank' && history.length === 1 && !window.opener &&
           document.readyState === 'complete' && document.head && !document.head.childNodes.length &&
           document.body && !document.body.childNodes.length};
-    const current = normalizeProjectLocation(location.href, true);
-    const home = /^https:\\/\\/chatgpt\\.com\\/g\\/(g-p-[A-Za-z0-9_]{1,128})\\/project$/;
-    const sidebar = projectNavigationLinks().filter(node => node.getClientRects().length &&
-        getComputedStyle(node).visibility === 'visible');
-    const projects = sidebar.filter(node => node.innerText?.trim() === 'AI COMMERCE');
-    const hrefs = [...new Set(projects.map(node => normalizeProjectLocation(exactLinkHref(node), true)))];
-    const matched = hrefs.length === 1 ? home.exec(hrefs[0]) : null;
-    const project = matched ? matched[0] : null;
-    const canonical = canonicalLocations(true);
-    const conversation = /^https:\\/\\/chatgpt\\.com\\/g\\/[^/]+\\/c\\/([a-f0-9-]{36})$/.exec(current);
-    const blocked = visible(args.login).length || visible(args.work).length || visible(
-        'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"]').length;
-    const otherProject = sidebar.some(node => {
-        const label = node.innerText?.trim();
-        const named = home.exec(normalizeProjectLocation(exactLinkHref(node), true));
-        if (!named || !label || label === 'AI COMMERCE') return false;
-        if (named[0] === current && current !== project) {
-            return canonical.length <= 1 && canonical.every(href => href === current) &&
-                ['page', 'true'].includes(node.getAttribute('aria-current'));
-        }
-        if (!conversation || named[0] === project) return false;
-        const chat = 'https://chatgpt.com/g/' + named[1] + '/c/' + conversation[1];
-        return (current === chat && canonical.length <= 1 && canonical.every(href => href === chat)) ||
-            (current.split('/')[4].startsWith(named[1] + '-') &&
-                exactProjectConversation(chat, location.href, true));
-    });
-    return {url: location.href, clock: performance.timeOrigin, project,
-        ambiguousProject: hrefs.filter(href => home.test(href)).length > 1,
-        invalidProject: hrefs.some(href => !home.test(href)),
-        canonical: canonical.length === 1 ? canonical[0] : null,
-        canonicalAmbiguous: canonical.length > 1, otherProject, blocked: !!blocked,
-        accountMatches: accountMatches(),
-        selected: projects.some(node => ['page', 'true'].includes(node.getAttribute('aria-current'))),
-        associated: !!(matched && conversation && exactProjectConversation(
-            'https://chatgpt.com/g/' + matched[1] + '/c/' + conversation[1], location.href, true))};
+    const blocked = !!authBlocked();
+    const boxes = visible(composerSel);
+    return {url, clock, blocked, accountMatches: accountMatches(),
+        ready: sameRoute() && sameDocument() && document.readyState === 'complete' &&
+            !surfaceBlocked() && boxes.length === 1 && editableComposer(boxes[0])};
 }"""
 
 
@@ -7018,14 +7045,9 @@ class _ActivationReason(Enum):
     CONTEXT_CHANGED = auto()
     TARGET_ABSENT = auto()
     TARGET_AMBIGUOUS = auto()
-    LINK_INVALID = auto()
-    ROUTE_MISMATCH = auto()
-    CANONICAL_CONFLICT = auto()
-    ALIAS_UNPROVEN = auto()
-    ALIAS_CONFLICT = auto()
     AUTH_SURFACE = auto()
     ACCOUNT_UNPROVEN = auto()
-    PROJECT_LINK_NOT_SELECTED = auto()
+    COMPOSER_UNPROVEN = auto()
     DOCUMENT_DRIFT = auto()
     BLANK_UNSAFE = auto()
     NAVIGATION_UNPROVEN = auto()
@@ -7048,17 +7070,13 @@ def _selected_activation_project(
         sender: NativeChrome9444, prior: ProjectSelection | None = None, *,
         authorize_blank: Callable[[], None] | None = None,
         expected: _ProjectActivationWitness | None = None) -> tuple[ProjectSelection, _ProjectActivationWitness]:
-    """Read Project identity from one stable document in the existing owned context."""
-    home_url = "https://chatgpt.com/"
-    args = {**cdp_doorbell._ARGS, **(prior.page_witness() if prior else {})}
-
-    def route(url: str) -> str:
-        # Keep the observed spelling for CDP and document checks.
-        return home_url if url == home_url else url.removesuffix("/")
-
-    def readable(url: str) -> bool:
-        return (type(url) is str and (url == home_url or _PROJECT_HOME.fullmatch(route(url)) is not None
-                                     or _CHAT.fullmatch(route(url)) is not None))
+    """Read or directly load the owner-selected Project in the existing owned context."""
+    _require(prior is None or prior.project_id == cdp_doorbell._OWNER_PROJECT_ID, "PROJECT_CONFIG_CONFLICT")
+    selection = prior or ProjectSelection(cdp_doorbell._OWNER_PROJECT_ID)
+    url = selection.project_url
+    args = {**cdp_doorbell._ARGS, **selection.page_witness(), "url": url}
+    if expected is not None and expected.url != url:
+        raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
 
     try:
         with sender.adapter.inventory._browser(sender.environment.endpoint) as browser:
@@ -7071,133 +7089,83 @@ def _selected_activation_project(
                 if list(browser.contexts) != contexts:
                     raise _ProjectActivationHold(_ActivationReason.CONTEXT_CHANGED)
 
-            def read(page, url: str, read_args: dict) -> dict:
+            def commitment(page, route: str, clock: float) -> str:
+                same_context()
+                if (page not in context.pages or page.url != route or type(clock) not in (int, float)
+                        or not 0 < clock < 2**53):
+                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+                return LocalChromeDoorbellAdapter._surface_commitment(context, page, clock, expected_url=route)
+
+            def read(page, route: str, read_args: dict) -> dict:
                 row = page.evaluate(_PROJECT_ACTIVATION_PAGE, read_args)
-                if (type(row) is not dict or row.get("url") != url or page.url != url
-                        or type(row.get("clock")) not in (int, float) or not 0 < row["clock"] < 2**53):
+                if type(row) is not dict or row.get("url") != route or page.url != route:
                     raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
                 return row
 
-            def scan(witness_page=None):
-                same_context()
-                pages = list(context.pages)
-                if witness_page in pages:
-                    pages.remove(witness_page)
-                    pages.append(witness_page)
-                routes = {}
-                candidates = []
-                project_ids = set()
-                blocked = False
-                if len({id(page) for page in pages}) != len(pages):
-                    raise _ProjectActivationHold(_ActivationReason.CONTEXT_AMBIGUOUS)
-                for page in pages:
-                    url = page.url
-                    routes[id(page)] = url
-                    if not readable(url):
-                        continue
-                    current = route(url)
-                    row = read(page, url, args)
-                    if row.get("ambiguousProject"):
-                        raise _ProjectActivationHold(_ActivationReason.TARGET_AMBIGUOUS)
-                    if row.get("invalidProject"):
-                        raise _ProjectActivationHold(_ActivationReason.LINK_INVALID)
-                    project = row.get("project")
-                    if row.get("blocked") is not False:
-                        if project is not None and not row.get("otherProject"):
-                            raise _ProjectActivationHold(_ActivationReason.AUTH_SURFACE)
-                        blocked = True
-                        continue
-                    if project is None:
-                        continue
-                    link = _PROJECT_HOME.fullmatch(project) if type(project) is str else None
-                    if link is None or not _BARE_PROJECT_ID.fullmatch(link[1]):
-                        raise _ProjectActivationHold(_ActivationReason.LINK_INVALID)
-                    project_ids.add(link[1])
-                    if len(project_ids) > 1:
-                        raise _ProjectActivationHold(_ActivationReason.TARGET_AMBIGUOUS)
-                    if row.get("otherProject"):
-                        continue
-                    selection = prior if prior is not None and prior.project_id == link[1] else ProjectSelection(link[1])
-                    canonical = row.get("canonical")
-                    if row.get("canonicalAmbiguous") is not False:
-                        raise _ProjectActivationHold(_ActivationReason.CANONICAL_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
-                    actual_home = _PROJECT_HOME.fullmatch(current)
-                    chat = _CHAT.fullmatch(current)
-                    scoped_chat = chat is not None and current.split("/")[3] == "g"
-                    rank = 2
-                    if actual_home:
-                        if current != selection.project_url or canonical not in (None, selection.project_url):
-                            raise _ProjectActivationHold(_ActivationReason.ROUTE_MISMATCH, "PROJECT_ALIAS_UNPROVEN")
-                        rank = 0
-                    elif scoped_chat:
-                        canonical_chat = f"https://chatgpt.com/g/{selection.project_id}/c/{chat[1]}"
-                        if canonical not in (None, current, canonical_chat):
-                            raise _ProjectActivationHold(_ActivationReason.CANONICAL_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
-                        if current != canonical_chat:
-                            alias = current.split("/")[4]
-                            if (selection._alias_candidate(current) != chat[1] or row.get("associated") is not True
-                                    or selection.chat_route_alias not in (None, alias)):
-                                raise _ProjectActivationHold(_ActivationReason.ALIAS_UNPROVEN, "PROJECT_ALIAS_UNPROVEN")
-                            selection = replace(selection, chat_route_alias=alias)
-                        rank = 1
-                    elif canonical not in (None, current):
-                        raise _ProjectActivationHold(_ActivationReason.CANONICAL_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
-                    if "account_id" in args:
-                        if row.get("accountMatches") is not True:
-                            raise _ProjectActivationHold(_ActivationReason.ACCOUNT_UNPROVEN, "PROJECT_ACCOUNT_UNPROVEN")
-                        if actual_home and row.get("selected") is not True:
-                            raise _ProjectActivationHold(_ActivationReason.PROJECT_LINK_NOT_SELECTED)
-                    document = LocalChromeDoorbellAdapter._surface_commitment(
-                        context, page, row["clock"], expected_url=url)
-                    candidates.append((rank, selection, _ProjectActivationWitness(url, document), page, row["clock"]))
-                same_context()
-                if prior is not None and project_ids and project_ids != {prior.project_id}:
-                    raise _ProjectActivationHold(_ActivationReason.ROUTE_MISMATCH, "PROJECT_ALIAS_UNPROVEN")
-                if len({candidate[1].chat_route_alias for candidate in candidates
-                        if candidate[1].chat_route_alias is not None}) > 1:
-                    raise _ProjectActivationHold(_ActivationReason.ALIAS_CONFLICT, "PROJECT_ALIAS_UNPROVEN")
-                return routes, candidates, blocked
+            pages = [page for page in context.pages if page.url == url]
+            if expected is not None:
+                pages = [page for page in pages if commitment(
+                    page, url, page.evaluate(cdp_doorbell._DOCUMENT_CLOCK, None)) == expected.document]
+                if len(pages) != 1:
+                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+            elif len(pages) > 1:
+                raise _ProjectActivationHold(_ActivationReason.TARGET_AMBIGUOUS)
 
-            _, candidates, blocked = scan()
-            pages = list(context.pages)
-            if not candidates and len(pages) == 1 and pages[0].url == "about:blank" and authorize_blank:
-                page, = pages
+            opened = not pages
+            if opened:
+                if authorize_blank is None:
+                    raise _ProjectActivationHold(_ActivationReason.TARGET_ABSENT)
+                blanks = [page for page in context.pages if page.url == "about:blank"]
                 blank_args = {**args, "activationBlank": True}
+                if len(blanks) == 1:
+                    page, = blanks
+                else:
+                    authorize_blank()
+                    same_context()
+                    existing = list(context.pages)
+                    page = context.new_page()
+                    if page in existing:
+                        raise _ProjectActivationHold(_ActivationReason.BLANK_UNSAFE)
                 blank = read(page, "about:blank", blank_args)
                 if blank.get("blank") is not True:
                     raise _ProjectActivationHold(_ActivationReason.BLANK_UNSAFE, "PROJECT_FRESH_SURFACE_UNVERIFIED")
+                blank_document = commitment(page, "about:blank", blank["clock"])
                 authorize_blank()
-                same_context()
-                if (list(context.pages) != pages or read(page, "about:blank", blank_args) != blank
-                        or list(context.pages) != pages):
+                if (read(page, "about:blank", blank_args) != blank or
+                        commitment(page, "about:blank", blank["clock"]) != blank_document):
                     raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
-                same_context()
-                page.goto(home_url, wait_until="load", timeout=10000)
-                _, candidates, blocked = scan()
-                if page.url != home_url or not any(row[3] is page and row[4] != blank["clock"] for row in candidates):
+                if any(candidate.url == url for candidate in context.pages):
+                    raise _ProjectActivationHold(_ActivationReason.TARGET_AMBIGUOUS)
+                page.goto(url, wait_until="domcontentloaded", timeout=cdp_doorbell._PROJECT_NAVIGATION_MS)
+                if page.url != url:
                     raise _ProjectActivationHold(_ActivationReason.NAVIGATION_UNPROVEN)
-            if not candidates:
-                raise _ProjectActivationHold(_ActivationReason.AUTH_SURFACE if blocked else _ActivationReason.TARGET_ABSENT)
-            if expected is None:
-                chosen = min(candidates, key=lambda candidate: (candidate[0], candidate[2].document))
             else:
-                chosen = next((candidate for candidate in candidates if candidate[2] == expected), None)
-                if chosen is None:
+                page, = pages
+
+            clock = page.evaluate(cdp_doorbell._DOCUMENT_CLOCK, None)
+            document = commitment(page, url, clock)
+            witness = _ProjectActivationWitness(url, document)
+            if (expected is not None and witness != expected) or (opened and clock == blank["clock"]):
+                raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+            read_args = {**args, "documentClock": clock}
+            if opened:
+                sleep(cdp_doorbell._PROJECT_SETTLE_SECONDS)
+            deadline = monotonic() + cdp_doorbell._PROJECT_READY_SECONDS if opened else None
+            while True:
+                row = read(page, url, read_args)
+                if row.get("clock") != clock or commitment(page, url, clock) != document:
                     raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
-            _, selection, witness, page, clock = chosen
-            for _ in range(2):
-                checked, confirmed, _ = scan(page)
-                if not any(row[1:3] == (selection, witness) and row[3] is page for row in confirmed):
-                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
-                if (page not in context.pages or page.url != witness.url
-                        or page.evaluate(cdp_doorbell._DOCUMENT_CLOCK, None) != clock
-                        or LocalChromeDoorbellAdapter._surface_commitment(
-                            context, page, clock, expected_url=witness.url) != witness.document):
-                    raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
-                same_context()
-                if all(checked.get(id(other)) == other.url or not readable(other.url) for other in context.pages):
-                    return prior or selection, witness
-            raise _ProjectActivationHold(_ActivationReason.DOCUMENT_DRIFT)
+                if row.get("blocked") is not False:
+                    raise _ProjectActivationHold(_ActivationReason.AUTH_SURFACE)
+                if row.get("accountMatches") is not True:
+                    raise _ProjectActivationHold(_ActivationReason.ACCOUNT_UNPROVEN, "PROJECT_ACCOUNT_UNPROVEN")
+                if row.get("ready") is True:
+                    if expected is None and [p for p in context.pages if p.url == url] != [page]:
+                        raise _ProjectActivationHold(_ActivationReason.TARGET_AMBIGUOUS)
+                    return selection, witness
+                if deadline is None or monotonic() >= deadline:
+                    raise _ProjectActivationHold(_ActivationReason.COMPOSER_UNPROVEN)
+                sleep(cdp_doorbell._PROJECT_POLL_SECONDS)
     except RuntimeHold:
         raise
     except Exception:
@@ -7883,6 +7851,8 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
     rebind_only = allow_demand_task_rebind is True
     try:
         prior = read_project()
+        if prior is not None and not rebind_only:
+            _require(prior.project.project_id == cdp_doorbell._OWNER_PROJECT_ID, "PROJECT_CONFIG_CONFLICT")
         digest_option = {"with_digest": True} if rebind_only else {}
         selected = (chrome_acquisition._read_project_9444_config(
             Path(prior.raw["chrome_config"]), local, root, sid, **digest_option) if prior is not None
