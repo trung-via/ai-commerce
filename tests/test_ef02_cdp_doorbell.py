@@ -326,6 +326,20 @@ def test_project_selection_rejects_configured_alias_for_another_project():
             doorbell.ProjectSelection("g-p-fixture", "fixture-account", alias)
 
 
+def test_direct_project_readback_rejects_changed_reserved_payload_before_cdp(monkeypatch):
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    adapter = LocalChromeDoorbellAdapter(inventory=SimpleNamespace(
+        _browser=lambda _: pytest.fail("wrong payload reached CDP")))
+    result = adapter.project_decision_ui(
+        binding=replace(BIND, chat_url=selection.project_url), selection=selection,
+        message="[AI COMMERCE PROJECT DECISION WAKE]\nmodified fixture",
+        revalidate=lambda: pytest.fail("wrong payload reached revalidation"),
+        document="a" * 64, observe=True, reserved_payload_sha256="b" * 64,
+    )
+    assert result.code == "PROJECT_PAYLOAD_CHANGED" and not result.staged and result.turn_ref is None
+
+
 @pytest.mark.parametrize("alias", [None, "g-p-fixture-ai-commerce"])
 def test_project_first_binding_direct_loads_without_reusing_existing_project_tabs(monkeypatch, alias):
     selection = doorbell.ProjectSelection("g-p-fixture", chat_route_alias=alias)
@@ -408,6 +422,8 @@ globalThis.getComputedStyle = el => ({visibility:el.hidden ? 'hidden' : 'visible
 const node = (text = '', attrs = {}) => ({
   textContent:text, innerText:text, childNodes:[], getClientRects:() => [1],
   getAttribute:name => attrs[name] ?? null, closest:() => null, matches:() => false,
+  querySelectorAll:() => [],
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
 });
 const editor = node();
 editor.isContentEditable = true;
@@ -420,7 +436,7 @@ let roles = [], ids = [old], clicks = 0;
 let login = [], workspace = [], prompts = [], attachments = [], buttons = [], busy = [], covered = null;
 let verification = [], totalNodes = [], accounts = [], projectLinks = [], bubbles = [], namedLinks = [];
 let canonicalNodes = [], progressbars = [];
-let forbidAccountLookup = false;
+let forbidAccountLookup = false, forbidSidebar = false;
 let mains = [node()], composers = [editor];
 const prompt = node();
 prompt.getBoundingClientRect = () => ({width:20, height:20});
@@ -446,14 +462,17 @@ globalThis.document = {
       if (forbidAccountLookup) throw Error('new Project inspected the legacy marker');
       return accounts;
     }
-    if (selector === 'nav a[href], aside a[href]') return projectLinks;
-    if (selector === 'link[rel="canonical"][href]') return canonicalNodes;
-    if (selector === 'a[href]') return namedLinks;
+    if (['nav a[href], aside a[href]', 'link[rel="canonical"][href]', 'a[href]'].includes(selector)) {
+      if (forbidSidebar) throw Error('direct Project inspected navigation or canonical links');
+      if (selector.startsWith('nav')) return projectLinks;
+      return selector === 'a[href]' ? namedLinks : canonicalNodes;
+    }
     if (selector.includes('[role="alertdialog"]')) return prompts;
     if (selector.includes('one-time-code')) return selector.includes('progressbar') ?
       [...verification, ...progressbars] : verification;
     if (selector === '*') return totalNodes;
     if (selector === 'main [data-message-author-role="user"]') return roles;
+    if (selector === 'main [data-user-message-bubble]') return bubbles;
     if (selector === 'main [data-message-author-role], main [data-user-message-bubble]') return [...roles, ...bubbles];
     if (selector === '[data-message-id], [data-turn-id]') return ids;
     return [];
@@ -527,15 +546,16 @@ const main = node();
 const candidate = (ref, alias) => {
   const turn = node(args.text, {'data-message-id':ref, 'data-turn-id':alias});
   turn.role = 'user';
-  turn.matches = selector => selector === `[data-message-author-role="${turn.role}"]`;
+  turn.matches = selector => selector === '[data-message-author-role]' ||
+    selector === `[data-message-author-role="${turn.role}"]`;
   turn.closest = selector => {
     if (selector === 'main') return main;
-    if (selector.startsWith('[data-message-id]')) return turn;
+    if (selector === '[data-message-author-role]') return turn;
+    if (selector.startsWith('[data-message-id]')) return ref != null || alias != null ? turn : null;
     if (selector.startsWith('form,')) return turn.draft ? editor : null;
     return null;
   };
   turn.querySelectorAll = selector => selector === '*' && turn.hiddenChild ? [turn.hiddenChild] : [];
-  turn.querySelector = () => null;
   return turn;
 };
 const texts = [args.text, input.issueText];
@@ -675,9 +695,6 @@ namedLinks = [home];
 projectLinks = [home];
 accounts = [];
 forbidAccountLookup = true;
-const selected = activation(args);
-if (!selected.selected || selected.project !== args.projectHome || selected.blocked)
-  throw Error('owner-selected Project without account markup');
 if (check(args) !== 'READY' || JSON.stringify(refs(args)) !== '[]') throw Error('fresh Project without account markup');
 editor.textContent = editor.innerText = 'owner draft';
 if (check(args) !== 'DRAFT_PRESENT') throw Error('account-free Project has a draft');
@@ -696,15 +713,11 @@ if (check(args) !== 'READY' || JSON.stringify(refs(args)) !== '[]')
   throw Error('a selected trailing-slash link witnesses the same Project');
 const equivalentLinks = [exactDuplicate, slashDuplicate, home];
 projectLinks = equivalentLinks;
-const duplicate = activation(args);
-if (duplicate.project !== args.projectHome || duplicate.invalidProject || duplicate.ambiguousProject)
-  throw Error('equivalent exact-name anchors should count once during activation');
 const rejectProjectLinks = context => {
   if (check(args) !== 'SURFACE_UNPROVEN' || refs(args) !== false) throw Error(context);
 };
 const conflicting = anchor('AI COMMERCE', 'https://chatgpt.com/g/g-p-other/project');
 namedLinks = projectLinks = [...equivalentLinks, conflicting];
-if (!activation(args).ambiguousProject) throw Error('different exact-name Project IDs');
 rejectProjectLinks('conflicting Project ID');
 namedLinks = [...equivalentLinks, anchor('AI COMMERCE', 'https://chatgpt.com/g/g-p-fixture-other/project', 'page')];
 rejectProjectLinks('conflicting Project ID with the target ID as a prefix');
@@ -718,7 +731,6 @@ const invalidLinks = [
 ];
 for (const invalid of invalidLinks) {
   namedLinks = projectLinks = [...equivalentLinks, invalid];
-  if (!activation(args).invalidProject) throw Error('invalid exact-name Project anchor accepted');
   rejectProjectLinks('invalid exact-name Project anchor accepted by the doorbell');
 }
 namedLinks = [exactDuplicate, anchor('AI COMMERCE', slashDuplicate.href)];
@@ -726,40 +738,12 @@ rejectProjectLinks('Project home requires an aria-current witness');
 namedLinks = [];
 rejectProjectLinks('missing exact-name Project links');
 projectLinks = [home];
-canonicalNodes = [anchor('', home.href), anchor('', 'https://chatgpt.com/g/g-p-other/project')];
-if (!activation(args).canonicalAmbiguous) throw Error('conflicting canonical locations');
-canonicalNodes = [];
-const otherHome = 'https://chatgpt.com/g/g-p-other/project';
-location.href = otherHome;
-projectLinks = [home, anchor('Another Project', otherHome, 'page')];
-if (!activation(args).otherProject) throw Error('a separately named Project is not a target tab');
-projectLinks = [home];
-const ordinary = args.canonicalChatUrl.replace('/g/g-p-fixture/c/', '/c/');
-location.href = ordinary;
-editor.textContent = editor.innerText = 'owner draft';
-document.visibilityState = 'hidden';
-prompts = [prompt];
-progressbars = [prompt];
-if (activation(args).blocked || activation(args).project !== home.href ||
-    editor.textContent !== 'owner draft')
-  throw Error('ordinary chat with modal/progress must still prove sidebar identity');
-workspace = [prompt];
-if (!activation(args).blocked) throw Error('wrong workspace must block identity');
-workspace = [];
-verification = [prompt];
-if (!activation(args).blocked) throw Error('credential challenge must block identity');
-verification = [];
-prompts = [];
-progressbars = [];
-document.visibilityState = 'visible';
-location.href = args.url;
-editor.textContent = editor.innerText = '';
 namedLinks = [home];
 home.href += '-wrong';
 if (check(args) !== 'SURFACE_UNPROVEN') throw Error('wrong Project');
 home.href = args.projectHome;
 login = [prompt];
-if (!activation(args).blocked || check(args) !== 'SURFACE_UNPROVEN') throw Error('signed-out Project');
+if (check(args) !== 'SURFACE_UNPROVEN') throw Error('signed-out Project');
 login = [];
 editor.focus = () => { document.activeElement = editor; };
 editor.dispatchEvent = () => {};
@@ -807,7 +791,7 @@ ids = roles;
 const conversation = anchor('Existing conversation', args.canonicalChatUrl);
 projectLinks = [...equivalentLinks, conversation];
 if (existing(args) !== 'account-free-turn') throw Error('slugged readback with equivalent Project links');
-if (!activation(args).associated || !aliasAssociation(args))
+if (!aliasAssociation(args))
   throw Error('exact conversation link and Project home are required for unpinned slug');
 if (competing(args) !== true) throw Error('competing turn with equivalent Project links');
 roles = [...roles, candidate('account-free-copy')];
@@ -821,19 +805,130 @@ if (aliasAssociation(args) || competing(args) !== true) throw Error('document dr
 performance.timeOrigin--;
 const wrongUUID = anchor('Another conversation', args.canonicalChatUrl.slice(0, -1) + '2');
 projectLinks = [home, wrongUUID];
-if (activation(args).associated || aliasAssociation(args))
+if (aliasAssociation(args))
   throw Error('wrong conversation UUID cannot establish association');
 projectLinks = [home, conversation];
 canonicalNodes = [wrongUUID];
-if (activation(args).associated || aliasAssociation(args)) throw Error('wrong canonical conversation');
+if (aliasAssociation(args)) throw Error('wrong canonical conversation');
 canonicalNodes = [];
 projectLinks.push(anchor('Competing conversation', args.canonicalChatUrl.replace('g-p-fixture', 'g-p-other')));
-if (activation(args).associated || aliasAssociation(args)) throw Error('competing same-UUID Project');
+if (aliasAssociation(args)) throw Error('competing same-UUID Project');
 projectLinks = [home, conversation];
 namedLinks = [];
 roles = [candidate('account-free-turn')];
 ids = roles;
 if (existing(args) !== false || aliasAssociation(args)) throw Error('Project drift before readback');
+
+// DIRECT_PROJECT_WAKE_01_R2_READBACK shape. The unrelated response marker has no role.
+Object.assign(args, input.directProject);
+args.url = location.href = args.projectHome;
+args.priorRefs = [];
+forbidSidebar = true;
+roles = [];
+ids = [];
+editor.textContent = editor.innerText = '';
+button.disabled = true;
+if (!activation(args).ready || check(args) !== 'READY' || JSON.stringify(refs(args)) !== '[]')
+  throw Error('exact owner home and live editable composer require no links or enabled Send');
+editor.isContentEditable = false;
+if (activation(args).ready || check(args) !== 'SURFACE_UNPROVEN') throw Error('noneditable composer');
+editor.isContentEditable = true;
+editor.textContent = editor.innerText = 'owner draft';
+if (!activation(args).ready || check(args) !== 'DRAFT_PRESENT') throw Error('read-only activation with draft');
+editor.textContent = editor.innerText = '';
+location.href = args.url + '?other=1';
+if (activation(args).ready || check(args) !== 'TARGET_PAGE_CHANGED') throw Error('exact route required');
+location.href = args.url;
+login = [prompt];
+if (!activation(args).blocked || activation(args).ready || check(args) !== 'PROJECT_AUTH_SURFACE')
+  throw Error('blocked authenticator');
+login = [];
+args.action = 'stage';
+if (agy(args) !== true || editor.textContent !== args.text) throw Error('direct Project shared AGY staging');
+args.action = 'send';
+if (JSON.stringify(agy(args)) !== '[]' || clicks !== 4 || agy(args) !== false)
+  throw Error('direct Project shared AGY one Send');
+
+args.reservedNewChat = true;
+args.canonicalChatUrl = args.projectHome.replace('/project', '/c/ba7f841f-a0b9-4acc-b168-0602e2404e21');
+const directChat = args.canonicalChatUrl.replace('/c/', '-ai-commerce/c/');
+args.url = location.href = directChat;
+roles = [];
+ids = [];
+editor.textContent = editor.innerText = '';
+const userBubble = node(args.text);
+userBubble.matches = selector => selector === '[data-user-message-bubble]';
+const marker = node('unrelated response marker');
+marker.tagName = 'SPAN';
+marker.parentElement = {tagName:'P'};
+totalNodes = [main, marker.parentElement, marker, userBubble];
+bubbles = [userBubble];
+const withoutRef = 'EXACT PROJECT BUBBLE WITHOUT REF';
+if (existing(args) !== withoutRef || !competing(args)) throw Error('visible exact bubble with no role or IDs');
+bubbles = [];
+if (existing(args) !== false || competing(args)) throw Error('unattributed response alone cannot prove USER');
+const roleOnly = candidate(undefined, 'direct-turn-id');
+roles = [roleOnly];
+ids = roles;
+if (existing(args) !== 'direct-turn-id' || !competing(args)) throw Error('exact role-only USER with genuine ID');
+roleOnly.hidden = true;
+if (existing(args) !== false) throw Error('hidden role-only USER');
+roleOnly.hidden = false;
+args.priorRefs = ['direct-turn-id'];
+if (existing(args) !== false) throw Error('previous role-only reference');
+args.priorRefs = [];
+for (const ref of [undefined, '', 'malformed/turn', 'localui-' + 'a'.repeat(56)]) {
+  roles = [candidate(ref)];
+  ids = ref === undefined ? [] : roles;
+  if (existing(args) !== false || !competing(args)) throw Error('role-only USER without a genuine ID');
+}
+roles = [roleOnly];
+ids = [roleOnly, node('', {'data-message-id':'direct-turn-id'})];
+if (existing(args) !== 'AMBIGUOUS PROJECT TURN') throw Error('role-only USER reference with two owners');
+roles = [];
+ids = [];
+bubbles = [userBubble];
+userBubble.hidden = true;
+if (existing(args) !== false) throw Error('hidden bubble');
+userBubble.hidden = false;
+userBubble.textContent = userBubble.innerText = args.text + ' extra';
+if (existing(args) !== false) throw Error('partial bubble');
+userBubble.textContent = userBubble.innerText = args.text;
+bubbles = [userBubble, userBubble];
+if (existing(args) !== 'AMBIGUOUS PROJECT TURN') throw Error('duplicate exact bubble');
+bubbles = [userBubble];
+userBubble.closest = selector => selector.startsWith('form,') ? editor : null;
+if (existing(args) !== false) throw Error('composer outside of transcript');
+const assistant = node();
+userBubble.closest = selector => selector === '[data-message-author-role]' ? assistant : null;
+if (existing(args) !== false) throw Error('assistant cannot own a USER bubble');
+userBubble.closest = () => null;
+const owner = candidate('genuine-project-turn');
+userBubble.closest = selector => selector.startsWith('[data-message-id]') ? owner :
+  selector === '[data-message-author-role]' ? owner : null;
+ids = [owner];
+if (existing(args) !== 'genuine-project-turn') throw Error('genuine reference is preferred');
+owner.querySelectorAll = selector => selector === '[data-user-message-bubble]' ? [userBubble] : [];
+userBubble.parentElement = owner;
+roles = [owner];
+if (existing(args) !== 'genuine-project-turn') throw Error('wrapper and bubble are the same logical USER turn');
+const separateTurn = candidate('separate-user-turn');
+roles.push(separateTurn);
+ids.push(separateTurn);
+if (existing(args) !== 'AMBIGUOUS PROJECT TURN') throw Error('wrapper and a separate exact role-only USER turn');
+roles = [];
+delete userBubble.parentElement;
+userBubble.closest = () => null;
+ids = [];
+for (const url of [directChat + '?x=1', directChat + '#x', directChat.replace('-ai-commerce', '-other'),
+                   directChat.replace('chatgpt.com', 'other.test'), directChat.replace('/g/g-p-', '/g/g-p-other')]) {
+  args.url = location.href = url;
+  if (existing(args) !== false) throw Error('wrong direct post-Send route');
+}
+args.url = location.href = args.canonicalChatUrl;
+if (existing(args) !== withoutRef) throw Error('canonical exact route');
+performance.timeOrigin++;
+if (existing(args) !== false) throw Error('wrong reserved document');
 """
     result = subprocess.run(
         [node, "-e", program],
@@ -843,6 +938,7 @@ if (existing(args) !== false || aliasAssociation(args)) throw Error('Project dri
             "existing": doorbell._EXISTING_USER_TURN,
             "refs": doorbell._PRE_STAGE_REFS, "agy": doorbell._PROJECT_AGY_ACTION,
             "activation": runner._PROJECT_ACTIVATION_PAGE,
+            "directProject": doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID).page_witness(),
             "aliasAssociation": doorbell._PROJECT_ALIAS_ASSOCIATION, "competing": doorbell._PROJECT_COMPETING_TURN,
             "issueText": doorbell._doorbell_text("github-issue-created-v1:" + "b" * 64,
                                                  "trung-via/ai-commerce", send_only=True),
