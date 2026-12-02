@@ -3470,6 +3470,76 @@ def test_project_demand_transport_reports_only_fixed_codes(clean_9444, monkeypat
     assert capsys.readouterr().err == f"PROJECT_DEMAND_TRANSPORT {'START' if start else 'READ'} {diagnostic}\n"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Uses the selected native PowerShell and pythonw")
+def test_configured_demand_pythonw_terminal_results_and_module_resolution(monkeypatch):
+    shell, = ca._trusted_powershells(first_only=True)
+    monkeypatch.setenv("AI_COMMERCE_FIXTURE_SECRET", "test-only")
+    monkeypatch.setenv("PSModulePath", r"C:\UserModuleFixture")
+    monkeypatch.setattr(ca, "_PROJECT_LAUNCHER_CHILD_SECONDS", 12)
+    # A benign child exercises the generated Task Scheduler argv and the exact
+    # configured module assignment without touching a task, profile or registry.
+    commands = ", ".join("'" + name + "'" for name in ca._PROJECT_LAUNCHER_COMMANDS)
+    preflight = r"""
+$ErrorActionPreference = 'Stop'
+$names = @(Get-Command -CommandType Cmdlet, Function -ErrorAction Stop -Name (@(""" + commands + r""")))
+if ($names.Count -ne 5 -or $env:AI_COMMERCE_FIXTURE_SECRET -or
+    $env:PSModulePath.Contains('UserModuleFixture') -or
+    ('single''quote and "double" and C:\path with spaces\quoted' -cne
+     ('single' + [char]39 + 'quote and ' + [char]34 + 'double' + [char]34 + ' and C:\path with spaces\quoted'))) {
+    exit 9
+}
+"""
+    prespawn = ca._PROJECT_LAUNCHER_PRESPAWN
+    uncertain = ca._PROJECT_LAUNCHER_UNCERTAIN
+
+    def run(child, body):
+        gui, arguments = ca._clean_demand_action(child, ca._PROJECT_LAUNCHER_MODULE_PATH + "\n" + body)
+        assert gui.name == "pythonw.exe"
+        action = subprocess.list2cmdline([str(gui)]) + " " + arguments
+        assert len(action.encode("utf-16-le")) // 2 < 32767
+        result = subprocess.run(action, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                                timeout=20, check=False)
+        assert (result.stdout, result.stderr) == (b"", b"")
+        return result.returncode
+
+    for body, expected in (
+        (preflight + "'STARTED'", 0),
+        ("'REUSE'", 0),
+        ("'PROFILE_LOCKED'", prespawn["PROFILE_LOCKED"]),
+        ("'STARTED'; exit 7", uncertain["PROJECT_LAUNCHER_CHILD_FAILED"]),
+        ("'UNKNOWN_EFFECT'", uncertain["PROJECT_LAUNCHER_UNKNOWN_EFFECT"]),
+        ("'STARTED'; 'private fixture output'", uncertain["PROJECT_LAUNCHER_RESULT_INVALID"]),
+        ("'x' * 200; [Console]::Error.WriteLine('private fixture error')",
+         uncertain["PROJECT_LAUNCHER_RESULT_INVALID"]),
+        ("$null", uncertain["PROJECT_LAUNCHER_RESULT_INVALID"]),
+        ("Start-Sleep -Seconds 60", uncertain["PROJECT_LAUNCHER_TIMEOUT"]),
+    ):
+        assert run(shell, body) == expected
+    missing = shell.with_name("AI-Commerce-Fixture-Does-Not-Exist.exe")
+    assert not missing.exists()
+    assert run(missing, "'STARTED'") == prespawn["PROJECT_LAUNCHER_TRANSPORT_UNAVAILABLE"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Hashes the Windows task argument image")
+def test_previous_configured_and_legacy_demand_action_arguments_remain_exact():
+    owner = (Path(r"C:\Owner"), 7, "S-1-5-21-41")
+    chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    shell = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
+    profile = owner[0] / "AI-Commerce" / "Selected-9444"
+    fixed = ca._ChromeTarget(chrome, profile, "Default", "http://127.0.0.1:9444", 9444)
+    configured = ca._ConfiguredDemandTarget(chrome, profile, "Default", fixed.endpoint, fixed.port,
+                                            profile.parent / "chrome.json", "a" * 64)
+    _, previous = ca._clean_demand_action(
+        shell, ca._clean_launcher(owner, configured, (chrome,), previous_configured=True))
+    _, legacy = ca._clean_demand_action(shell, ca._clean_launcher(owner, fixed, (chrome,)))
+    gui, current = ca._clean_demand_action(shell, ca._clean_launcher(owner, configured, (chrome,)))
+    assert hashlib.sha256(previous.encode()).hexdigest() == (
+        "76bdabd2365b34ec0f72c5ad0d3bdf4699d21a2a678d2fa6a20522561181a045")
+    assert hashlib.sha256(legacy.encode()).hexdigest() == (
+        "5dc6cf193058b28247ce5d74135e230a836e73e90dfa554b210c8e06890d4033")
+    assert ca._clean_demand_action_pin(gui, current) != ca._clean_demand_action_pin(gui, previous)
+
+
 @pytest.mark.parametrize("case, expected", [
     ("terminal-failure", "FAILED"), ("completed", "SUCCESS"), ("launch-failure", "FAILED"),
     ("covered-empty", "NO_INVOCATION"), ("history-missing", "UNKNOWN"),
@@ -4451,6 +4521,7 @@ def test_project_rebind_preserves_uncertainty_after_dispatch(fault, stage, expec
     ("completed-migration-metadata", "UNKNOWN_EFFECT"),
     ("native-precheck-exception", "READY"), ("native-runex-exception", "READY"),
     ("historical-result", "READY"),
+    ("previous-configured", "REBIND"), ("unknown-configured", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("completed-current", "READY"), ("completed-rebind", "PROJECT_DEMAND_ACTION_UNPROVEN"),
     ("corrupt-rebind", "UNKNOWN_EFFECT"), ("malformed-rebind", "UNKNOWN_EFFECT"),
     ("repeat-upgrades", "VERIFIED"), ("deployed-upgrades", "VERIFIED"),
@@ -4469,6 +4540,7 @@ def test_project_demand_uses_current_task_and_preserves_pending_offline(change, 
         functions(native, "function Test-RegistrationBase", "function Test-SignedExecutable")
         + functions(native, "function Test-Registration(", "function Test-LegacyRegistration")
         + functions(native, "function Test-Ready(", "function Get-MigrationState")
+        + functions(native, "function Test-DemandPending(", "\nif (!$env:AI_COMMERCE_TASK_CONFIGURED_SHA")
         + functions(native, "function Split-TaskArguments", "function Get-AttestedD5PowerShellActionResult")
         + functions(native, "function Test-9444TaskClaim", "$key = $null\n$reserved")
     )
@@ -4521,6 +4593,9 @@ def test_project_demand_uses_current_task_and_preserves_pending_offline(change, 
         )
         launcher = ca._clean_launcher(owner, target, (chrome,))
         setup += assign(f"$launcher{revision}", ca._clean_demand_action(Path(shell), launcher)[1])
+        if revision == "a":
+            previous = ca._clean_launcher(owner, target, (chrome,), previous_configured=True)
+            setup += assign("$previousConfiguredAction", ca._clean_demand_action(Path(shell), previous)[1])
     harness = r"""
 $ErrorActionPreference = 'Stop'
 $name = 'AI-Commerce-WakeHub-9444-Clean-S-1-5-21-42'
@@ -4579,12 +4654,13 @@ $state | Add-Member ScriptMethod GetValueKind {
 }
 $state | Add-Member ScriptMethod GetValue { param($field) $this.Entries[$field] }
 $state | Add-Member ScriptMethod Dispose {}
+$fixtureMigrationKey = $state # The read script has its own $state in the calling scope.
 function Open-MigrationState($write) {
     if ($write -and $case -cnotin @('repeat-upgrades', 'deployed-upgrades')) { throw 'UNEXPECTED_WRITE' }
     if ($write -and $script:failure -ceq 'competing-completion') {
-        $state.Entries.ProjectDemandRebindComplete = '0' * 64
+        $fixtureMigrationKey.Entries.ProjectDemandRebindComplete = '0' * 64
     }
-    $state
+    $fixtureMigrationKey
 }
 function Read-Registration {
     if ($case -ceq 'native-precheck-exception' -and $env:AI_COMMERCE_TASK_START_SESSION) { throw 'PRIVATE' }
@@ -4603,6 +4679,12 @@ switch ($case) {
     'metadata' { $task.Enabled = $false; $task.State = 1; $settings.Enabled = $false }
     'case-only' { $entry.Path = $action.Path.ToUpperInvariant(); $entry.WorkingDirectory += '\' }
     'current' { $entry.Arguments = $action.Arguments }
+    { $_ -cin @('previous-configured', 'unknown-configured') } {
+        $env:AI_COMMERCE_PROJECT_DEMAND_PREVIOUS_CONFIGURED = $previousConfiguredAction
+        $env:AI_COMMERCE_PROJECT_DEMAND_REQUIRE_PREVIOUS = '1'
+        $entry.Arguments = if ($_ -ceq 'previous-configured') { $previousConfiguredAction }
+                           else { $previousConfiguredAction + ' ' }
+    }
     'current-blocked' { $entry.Arguments = $action.Arguments; $settings.RunOnlyIfNetworkAvailable = $true }
     'current-old-gui' {
         $entry.Path = 'C:\Removed Python\pythonw.exe'; $entry.WorkingDirectory = 'C:\Removed Python'
@@ -4977,6 +5059,18 @@ if ($case -ceq 'historical-result') {
     $env:AI_COMMERCE_TASK_PROJECT_START_WINDOW = "$($ticks + 1):$($ticks + 2)"
     if ((Invoke-FixtureRead) -cne 'PROJECT_DEMAND_SNAPSHOT_DRIFT') { throw 'Out-of-window run was accepted' }
     Remove-Item Env:AI_COMMERCE_TASK_PROJECT_START_WINDOW
+    $env:AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY = '1'
+    $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER = [string]($ticks - 1)
+    $task.LastTaskResult = 44164
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER PROFILE_LOCKED') { throw 'Missing launcher code' }
+    $task.LastTaskResult = 44175
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT') { throw 'Lost uncertainty' }
+    $task.LastTaskResult = 49999
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Unknown code leaked' }
+    $task.LastTaskResult = 44164
+    $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER = [string]$ticks
+    if ((Invoke-FixtureRead) -cne 'READY HIST_EXIT_OTHER UNKNOWN') { throw 'Stale result was attributed' }
+    Remove-Item Env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER, Env:AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY
 }
 if ($script:runCalls) { throw 'Read or Rebind invoked RunEx' }
 $env:AI_COMMERCE_TASK_START_SESSION = [string][Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -6712,6 +6806,8 @@ def test_clean_9444_inline_launcher_offline(tmp_path, case, code, starts, probes
     ("start", '--remote-debugging-port=" "', "BROWSER_OWNERSHIP_UNPROVEN"),
     ("start", '--remote-"debugging-port=9444', "BROWSER_OWNERSHIP_UNPROVEN"),
     ("start", "--remote-debugging-port=bad", "BROWSER_OWNERSHIP_UNPROVEN"),
+    ("late_child_port_claim", "", "UNKNOWN_EFFECT"),
+    ("command_unavailable", "", "PROJECT_LAUNCHER_COMMAND_UNAVAILABLE"),
 ])
 def test_configured_9444_launcher_checks_claims_offline(tmp_path, case, claim, code):
     shell = shutil.which("pwsh")
@@ -6723,9 +6819,19 @@ def test_configured_9444_launcher_checks_claims_offline(tmp_path, case, claim, c
         "Default", "http://127.0.0.1:9444", 9444, owner[0] / "AI-Commerce" / "project.json", "a" * 64,
     )
     launcher = ca._clean_launcher(owner, target, (target.executable,))
+    # Route only the synthetic census through its stubs. The separate pythonw
+    # fixture checks actual module-qualified command discovery.
+    for command in ca._PROJECT_LAUNCHER_COMMANDS[:2]:
+        _, name = command.split("\\", 1)
+        launcher = launcher.replace(f"({command} ", f"({name} ")
+    preflight = r"""
+function Get-Command($CommandType, $ErrorAction, $Name) {
+    if ($case -eq 'command_unavailable' -or @($Name).Count -ne 5) { throw 'not available' }
+}
+"""
     boundary = "\n$slot = $null"
     assert launcher.count(boundary) == 1
-    launcher = launcher.replace(boundary, _CLEAN_9444_OFFLINE_WINDOWS + boundary)
+    launcher = launcher.replace(boundary, _CLEAN_9444_OFFLINE_WINDOWS + preflight + boundary)
     claim = ("chrome.exe " + claim.format(profile=target.user_data_dir)).replace("'", "''") if claim else ""
     command = (
         f"$case = '{case}'\n$extraCommand = '{claim}'\n"
@@ -6741,7 +6847,8 @@ def test_configured_9444_launcher_checks_claims_offline(tmp_path, case, claim, c
     )
     assert result.returncode == 0 and not result.stderr, result.stderr
     assert json.loads(result.stdout) == {
-        "code": code, "starts": int(code == "STARTED"), "probes": int(code in {"STARTED", "REUSE"}), "pending": False,
+        "code": code, "starts": int(code == "STARTED"), "probes": int(code in {"STARTED", "REUSE"}),
+        "pending": case == "late_child_port_claim",
     }
 
 

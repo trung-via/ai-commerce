@@ -2823,6 +2823,7 @@ _CLEAN_9444_REGISTRY = r"Software\AI-Commerce\WakeHub-9444-Clean"
 _CLEAN_9444_SLOT = r"Global\AI-Commerce-WakeHub-9444-Clean-v1"
 _CLEAN_9444_PORT = 9444
 _PROJECT_DEMAND_ACTION_SECONDS = 40
+_PROJECT_LAUNCHER_CHILD_SECONDS = 35
 _CLEAN_TASK_PENDING = "AutostartPending"
 _PROGRAM_FILES_FOLDERS = ("905E63B6-C1BF-494E-B29C-65B732D3D21A",
                           "7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E")
@@ -3308,8 +3309,17 @@ class _ConfiguredDemandTarget(_ChromeTarget):
     config_sha256: str
 
 
+_PROJECT_LAUNCHER_MODULE_PATH = r"""$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules') + ';' +
+    [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\Modules')"""
+_PROJECT_LAUNCHER_COMMANDS = (
+    r"NetTCPIP\Get-NetTCPConnection", r"CimCmdlets\Get-CimInstance", r"CimCmdlets\Invoke-CimMethod",
+    r"Microsoft.PowerShell.Security\Get-AuthenticodeSignature", r"Microsoft.PowerShell.Utility\Get-FileHash",
+)
+
+
 def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
-                    candidates: tuple[Path, ...], *, prior: bool = False) -> str:
+                    candidates: tuple[Path, ...], *, prior: bool = False,
+                    previous_configured: bool = False) -> str:
     def literal(value: str) -> str:
         # Task Scheduler may expand percent-delimited text in exec arguments.
         if re.search(r"[%\r\n\x00\u2018\u2019\u201a\u201b]", value):
@@ -3375,6 +3385,46 @@ def _clean_launcher(owner: tuple[Path, int, str], target: _ChromeTarget,
             if script.count(original) != 1:
                 raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
             script = script.replace(original, configured)
+        # Keep the a98f4cd configured image available for exact, read-only
+        # attestation. The older owner-session variant is a different image.
+        if not prior and not previous_configured:
+            substitutions = (
+                ("$env:PSModulePath = Join-Path $PSHOME 'Modules'", _PROJECT_LAUNCHER_MODULE_PATH),
+                ("""    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($session -le 0 -or
+        ![Environment]::UserInteractive -or
+        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {""",
+                 """    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    if ($session -le 0 -or ![Environment]::UserInteractive) {"""),
+                ("    $session = Assert-InteractiveSession\n", r"""    try {
+        $null = Get-Command -CommandType Cmdlet, Function -ErrorAction Stop -Name (
+            @(""" + ", ".join(map(literal, _PROJECT_LAUNCHER_COMMANDS)) + r"""))
+    } catch { return 'PROJECT_LAUNCHER_COMMAND_UNAVAILABLE' }
+    $session = Assert-InteractiveSession
+"""),
+                ("    $slot = Open-LauncherSlot\n    Assert-CleanProfile\n", "    $slot = Open-LauncherSlot\n"),
+                ("    if ($browser.Listening) {\n        Assert-SignedChrome $browser.Path",
+                 "    if ($browser.Listening) {\n        Assert-CleanProfile\n        Assert-SignedChrome $browser.Path"),
+                ("    Assert-UnlockedProfile\n    Assert-SignedChrome $executables[0]",
+                 """    Assert-SignedChrome $executables[0]
+    Assert-CleanProfile
+    Assert-UnlockedProfile"""),
+                ("""    if ((Read-Chrome) -or (Assert-InteractiveSession) -ne $session) { throw 'UNKNOWN_EFFECT' }
+    Assert-CleanProfile
+    Assert-UnlockedProfile
+""", "    if (Read-Chrome) { throw 'UNKNOWN_EFFECT' }\n"),
+            )
+            for original, configured in substitutions:
+                if script.count(original) != 1:
+                    raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
+                script = script.replace(original, configured)
+            # Resolve the same module-qualified commands that the launcher
+            # invokes, so a missing native module cannot fall through to PATH.
+            for command in _PROJECT_LAUNCHER_COMMANDS:
+                name = command.split("\\", 1)[1]
+                script = script.replace(f"({name} ", f"({command} ").replace(f"= {name} ", f"= {command} ")
     bindings = "\n".join(f"${name} = {value}" for name, value in values.items())
     return "& {\n" + bindings + script + "\n}"
 
@@ -3430,6 +3480,29 @@ def ensure_clean_9444(*, opt_in: bool = False) -> dict:
         return _clean_hold("UNKNOWN_EFFECT")
 
 
+_PROJECT_LAUNCHER_PRESPAWN = {
+    "PROJECT_LAUNCHER_COMMAND_UNAVAILABLE": 44160,
+    "WINDOWS_INTERACTIVE_REQUIRED": 44161,
+    "SUPERVISOR_ACTIVE": 44162,
+    "PROFILE_UNAVAILABLE": 44163,
+    "PROFILE_LOCKED": 44164,
+    "CHROME_EXECUTABLE_UNTRUSTED": 44165,
+    "FOREIGN_PORT_OWNER": 44166,
+    "BROWSER_OWNERSHIP_UNPROVEN": 44167,
+    "PROFILE_ALREADY_ACTIVE_NO_CDP": 44168,
+    "CDP_PROTOCOL_UNAVAILABLE": 44169,
+    "WINDOWS_PROBE_UNAVAILABLE": 44170,
+    "PROJECT_LAUNCHER_TRANSPORT_UNAVAILABLE": 44171,
+}
+_PROJECT_LAUNCHER_UNCERTAIN = {
+    "PROJECT_LAUNCHER_RESULT_INVALID": 44172,
+    "PROJECT_LAUNCHER_TIMEOUT": 44173,
+    "PROJECT_LAUNCHER_CHILD_FAILED": 44174,
+    "PROJECT_LAUNCHER_UNKNOWN_EFFECT": 44175,
+}
+_PROJECT_LAUNCHER_RESULTS = _PROJECT_LAUNCHER_PRESPAWN | _PROJECT_LAUNCHER_UNCERTAIN
+
+
 def _clean_demand_action(powershell: Path, launcher: str) -> tuple[Path, str]:
     # A GUI-subsystem entry point prevents a console before PowerShell starts.
     gui = Path(sys._base_executable).with_name("pythonw.exe")
@@ -3442,6 +3515,47 @@ def _clean_demand_action(powershell: Path, launcher: str) -> tuple[Path, str]:
         f"subprocess.run({command!r}, env=env, timeout=40, creationflags=subprocess.CREATE_NO_WINDOW,"
         " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
     )
+    if _PROJECT_LAUNCHER_MODULE_PATH in launcher:
+        terminal = {name.encode("ascii"): code for name, code in _PROJECT_LAUNCHER_PRESPAWN.items()
+                    if name != "PROJECT_LAUNCHER_TRANSPORT_UNAVAILABLE"}
+        terminal[b"UNKNOWN_EFFECT"] = _PROJECT_LAUNCHER_UNCERTAIN["PROJECT_LAUNCHER_UNKNOWN_EFFECT"]
+        script = (
+            "import ctypes, msvcrt, os, subprocess\n"
+            f"env = {{k: v for k, v in os.environ.items() if k.upper() in {sorted(_CHILD_ENV_KEYS)!r}}}\n"
+            "try:\n"
+            f"    child = subprocess.Popen({command!r}, env=env, creationflags=subprocess.CREATE_NO_WINDOW,\n"
+            "                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n"
+            "except OSError:\n"
+            f"    raise SystemExit({_PROJECT_LAUNCHER_PRESPAWN['PROJECT_LAUNCHER_TRANSPORT_UNAVAILABLE']})\n"
+            "with child.stdout as output:\n"
+            "    try:\n"
+            f"        result = child.wait(timeout={_PROJECT_LAUNCHER_CHILD_SECONDS})\n"
+            "    except subprocess.TimeoutExpired:\n"
+            "        try:\n"
+            "            child.kill()\n"
+            "        except OSError:\n"
+            "            pass\n"
+            f"        raise SystemExit({_PROJECT_LAUNCHER_UNCERTAIN['PROJECT_LAUNCHER_TIMEOUT']})\n"
+            "    if result != 0:\n"
+            f"        raise SystemExit({_PROJECT_LAUNCHER_UNCERTAIN['PROJECT_LAUNCHER_CHILD_FAILED']})\n"
+            "    available = ctypes.c_ulong()\n"
+            "    handle = ctypes.c_void_p(msvcrt.get_osfhandle(output.fileno()))\n"
+            # A browser may still hold an inherited writer. Never read past
+            # the bytes waiting after PowerShell exits, or buffer arbitrary output.
+            "    if (ctypes.windll.kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None)\n"
+            "        and 0 < available.value <= 64):\n"
+            "        code = output.read(available.value)\n"
+            "        code = code[:-2] if code.endswith(b'\\r\\n') else code.removesuffix(b'\\n')\n"
+            "    else:\n"
+            "        code = b''\n"
+            "if code in (b'STARTED', b'REUSE'):\n"
+            "    raise SystemExit(0)\n"
+            f"raise SystemExit({terminal!r}.get(code, {_PROJECT_LAUNCHER_UNCERTAIN['PROJECT_LAUNCHER_RESULT_INVALID']}))\n"
+        )
+        wrapper = subprocess.list2cmdline([str(gui), "-I", "-B", "-S", "-c", script])
+        if any(len(line.encode("utf-16-le")) // 2 >= 32767
+               for line in (wrapper, subprocess.list2cmdline(command))):
+            raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     return gui, subprocess.list2cmdline(["-I", "-B", "-S", "-c", script])
 
 
@@ -6055,7 +6169,10 @@ function Test-ProjectDemandJournal($key, $rebindValues = $null, [bool]$launch = 
 
 
 _CLEAN_9444_PROJECT_TASK_READ = (
-    _CLEAN_9444_PROJECT_TASK + _hostops_personal._PROJECT_SETUP_OPERATIONAL_LOG_FUNCTIONS + r"""
+    _CLEAN_9444_PROJECT_TASK + _hostops_personal._PROJECT_SETUP_OPERATIONAL_LOG_FUNCTIONS
+    + "\n$launcherResults = @{\n"
+    + "".join(f"    {value} = '{code}'\n" for code, value in _PROJECT_LAUNCHER_RESULTS.items())
+    + r"""}
 $setupAfter = $env:AI_COMMERCE_TASK_PROJECT_SETUP_AFTER
 if ($setupAfter) {
     $state = 'UNKNOWN'
@@ -6076,14 +6193,31 @@ if ($setupAfter) {
                 $key = Open-MigrationState $false
                 try { $clear = !(Test-DemandPending $key) -and (Test-ProjectDemandJournal $key -launch $true) }
                 finally { if ($key) { $key.Dispose() } }
-                if ($clear -and [long]$setupAfter -gt 0 -and
-                    $history -cnotin @('HIST_UNAVAILABLE', 'HIST_RUNNING', 'HIST_QUEUED') -and
-                    !(Get-ProjectDemandBoundaryFailure)) {
+                if ([long]$setupAfter -gt 0 -and
+                    $history -cnotin @('HIST_UNAVAILABLE', 'HIST_RUNNING', 'HIST_QUEUED')) {
                     $lastTicks = if ($history -ceq 'HIST_NEVER_RAN') { 0 }
                                  else { $lastTime.ToUniversalTime().ToFileTimeUtc() }
                     $windowEnd = [long]$setupAfter + [TimeSpan]::FromSeconds(40).Ticks
-                    $observed = Read-ProjectSetupOperationalLog $registered.Path $action.Path ([long]$setupAfter) `
-                        $windowEnd $lastTicks (Convert-SupervisorEventResult $lastResult)
+                    $previous = $env:AI_COMMERCE_TASK_PREVIOUS_CONFIGURED_READ -ceq '1'
+                    $resultOnly = $env:AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY -ceq '1'
+                    $known = !$previous -and $lastResult -is [int] -and $launcherResults.ContainsKey($lastResult)
+                    $correlated = $known -and $lastTicks -gt [long]$setupAfter -and $lastTicks -le $windowEnd -and
+                        $lastTicks -le [DateTime]::UtcNow.ToFileTimeUtc()
+                    $readHistory = !$known -and !$resultOnly -and $clear
+                    if (!($correlated -or $readHistory) -or (Get-ProjectDemandBoundaryFailure)) {
+                        "$state $history $outcome"
+                        exit
+                    }
+                    if ($correlated) {
+                        $observed = $launcherResults[$lastResult]
+                    } else {
+                        $observed = Read-ProjectSetupOperationalLog $registered.Path $action.Path ([long]$setupAfter) `
+                            $windowEnd $lastTicks (Convert-SupervisorEventResult $lastResult) (!$previous)
+                        if ($previous -and $observed -ceq 'FAILED' -and
+                            ($lastTicks -le [long]$setupAfter -or $lastTicks -gt [DateTime]::UtcNow.ToFileTimeUtc())) {
+                            $observed = 'UNKNOWN'
+                        }
+                    }
                     $latest = Read-Registration
                     if ((Test-ProjectDemandDefinition $latest) -and (Test-Registration $latest) -and
                         (Test-Ready $latest) -and $latest.LastRunTime -ceq $lastTime -and
@@ -6170,6 +6304,11 @@ function Get-RebindSnapshot($task, $journal) {
         (Test-ProjectTaskPath $oldAction.WorkingDirectory $action.WorkingDirectory)
     if (!$oldAction.Arguments -or $oldAction.Arguments.Length -gt 32767) { throw 'PROJECT_DEMAND_ACTION_UNPROVEN' }
     $oldHash = Get-RebindHash $oldAction.Arguments
+    $previousConfigured = $sameImage -and $env:AI_COMMERCE_PROJECT_DEMAND_PREVIOUS_CONFIGURED -and
+        $oldAction.Arguments -ceq $env:AI_COMMERCE_PROJECT_DEMAND_PREVIOUS_CONFIGURED
+    if ($env:AI_COMMERCE_PROJECT_DEMAND_REQUIRE_PREVIOUS -and !$previousConfigured) {
+        throw 'PROJECT_DEMAND_ACTION_UNPROVEN'
+    }
     $known = $false
     if ($journal.State -ceq 'COMPLETE') {
         $proof = $journal.Attempt
@@ -6181,8 +6320,8 @@ function Get-RebindSnapshot($task, $journal) {
         $known = $oldHash -ceq $proof.newAction -and (Test-ProjectRebindTarget $oldAction.Arguments $proof.target) -and
             $knownGui
     } elseif ($journal.State -ceq 'ABSENT') {
-        $known = (Test-PriorDemandGui $oldAction) -and ($oldAction.Arguments -ceq $action.Arguments -or
-            (Test-PriorFixedDemandArguments $oldAction.Arguments))
+        $known = $previousConfigured -or ((Test-PriorDemandGui $oldAction) -and
+            ($oldAction.Arguments -ceq $action.Arguments -or (Test-PriorFixedDemandArguments $oldAction.Arguments)))
     }
     if (!$known) { throw 'PROJECT_DEMAND_ACTION_UNPROVEN' }
     $fields = [ordered]@{
@@ -6200,8 +6339,9 @@ function Get-RebindSnapshot($task, $journal) {
     $xml = $task.Xml
     if (!$xml) { throw 'PROJECT_DEMAND_DEFINITION_UNPROVEN' }
     $lastRun = $task.LastRunTime
-    return @{ Record = $record; LastRun = $lastRun; Xml = $xml; Enabled = [bool]$task.Enabled;
-        Pin = Get-RebindHash "$lastRun`n$xml`n$record" }
+    $lastResult = $task.LastTaskResult
+    return @{ Record = $record; LastRun = $lastRun; LastResult = $lastResult; Xml = $xml; Enabled = [bool]$task.Enabled;
+        Pin = Get-RebindHash "$lastRun`n$lastResult`n$xml`n$record" }
 }
 
 function Test-ProjectRebindRuntime {
@@ -6235,6 +6375,9 @@ try {
     if ($failure) { Write-RebindFailure $stage $failure; exit }
     $stage = 'DEFINITION'
     if (Test-Registration $registered) {
+        if ($env:AI_COMMERCE_PROJECT_DEMAND_REQUIRE_PREVIOUS) {
+            Write-RebindFailure $stage 'PROJECT_DEMAND_ACTION_UNPROVEN'; exit
+        }
         $stage = 'IDLE'
         if (!(Test-ResetIdle $registered)) { Write-RebindFailure 'IDLE' 'CHROME_DEMAND_TASK_BUSY'; exit }
         if ($env:AI_COMMERCE_PROJECT_DEMAND_SNAPSHOT) {
@@ -6272,6 +6415,7 @@ try {
     $stage = 'SNAPSHOT'
     $current = Read-Registration
     if (!$current -or $current.Xml -cne $snapshot.Xml -or $current.LastRunTime -ne $snapshot.LastRun -or
+        $current.LastTaskResult -cne $snapshot.LastResult -or
         $current.Enabled -ne $snapshot.Enabled) {
         Write-RebindFailure $stage 'PROJECT_DEMAND_SNAPSHOT_DRIFT' 'UNKNOWN_EFFECT'; exit
     }
@@ -6371,7 +6515,7 @@ def _project_rebind_log(stage: str, code: str) -> None:
 
 def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDemandTarget,
                           candidates: tuple[Path, ...], *, snapshot: str | None = None,
-                          shell: Path | None = None) -> str:
+                          shell: Path | None = None, require_previous_configured: bool = False) -> str:
     """Read or update the owned demand registration for the selected Project target."""
     fallback = "UNKNOWN_EFFECT" if snapshot is not None else "PROJECT_DEMAND_TASK_UNPROVEN"
     if (type(target) is not _ConfiguredDemandTarget
@@ -6390,6 +6534,10 @@ def _clean_project_rebind(owner: tuple[Path, int, str], target: _ConfiguredDeman
     try:
         env = _clean_task_environment(owner, target, candidates, shell)
         env.update(_clean_supervisor_task_pins())
+        previous = _clean_launcher(owner, target, candidates, previous_configured=True)
+        env["AI_COMMERCE_PROJECT_DEMAND_PREVIOUS_CONFIGURED"] = _clean_demand_action(shell, previous)[1]
+        if require_previous_configured:
+            env["AI_COMMERCE_PROJECT_DEMAND_REQUIRE_PREVIOUS"] = "1"
         # Describe the old fixed action structurally. These data slots are
         # matched against the registered action, not the installed executables.
         historical_shell = Path(r"C:\__SHELL_SLOT__")
@@ -6460,9 +6608,11 @@ def _clean_task_environment(owner: tuple[Path, int, str], target: _ChromeTarget,
                             candidates: tuple[Path, ...], powershell: Path, *,
                             trusted: tuple[Path, ...] | None = None,
                             include_legacy: bool = False,
-                            rebind_target: _ConfiguredDemandTarget | None = None) -> dict[str, str]:
+                            rebind_target: _ConfiguredDemandTarget | None = None,
+                            previous_configured: bool = False) -> dict[str, str]:
     _, session, _ = owner
-    launcher = _clean_launcher(owner, target, candidates)
+    launcher = _clean_launcher(owner, target, candidates, previous_configured=True) if previous_configured else (
+        _clean_launcher(owner, target, candidates))
     project = isinstance(target, _ConfiguredDemandTarget)
     prior_launcher = _clean_launcher(owner, target, candidates, prior=True) if not project else None
     gui, arguments = _clean_demand_action(powershell, launcher)
@@ -6674,7 +6824,8 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
                 candidates: tuple[Path, ...], *, install: bool, start: bool = False,
                 migrate: bool = False, reset: bool = False, action_pin: str | None = None,
                 selected_shell: Path | None = None, project_start_window: tuple[int, int] | None = None,
-                project_setup_after: int | None = None) -> str | tuple[str, str, str]:
+                project_setup_after: int | None = None, previous_configured: bool = False,
+                project_launcher_result_only: bool = False) -> str | tuple[str, str, str]:
     """Operate on the fixed task. A pinned Project read can reuse its caller's verified shell."""
     project = isinstance(target, _ConfiguredDemandTarget)
     if selected_shell is not None and (not project or install or start or migrate or reset
@@ -6688,6 +6839,11 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
     if action_pin is not None and (install or migrate or reset):
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if project and (install or migrate or reset):
+        raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
+    if previous_configured and (not project or start or selected_shell is None or
+                                (project_setup_after is None and project_start_window is None)):
+        raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
+    if project_launcher_result_only and (previous_configured or not project_setup_after):
         raise _Clean9444Hold("AUTOSTART_RUNTIME_UNAVAILABLE")
     if project_start_window is not None and (
             not project or start or action_pin is None
@@ -6716,8 +6872,9 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
     else:
         powershell = selected_shell if selected_shell is not None else _demand_powershell(owner, target, candidates)
         trusted = None
-    child_env = _clean_task_environment(owner, target, candidates, powershell,
-                                        trusted=(powershell,) if project else trusted, include_legacy=migrate)
+    child_env = _clean_task_environment(
+        owner, target, candidates, powershell, trusted=(powershell,) if project else trusted, include_legacy=migrate,
+        **({"previous_configured": True} if previous_configured else {}))
     if action_pin is not None and action_pin != _clean_demand_action_pin(
             Path(child_env["AI_COMMERCE_TASK_GUI"]), child_env["AI_COMMERCE_TASK_ARGUMENTS"]):
         if project_setup_after is not None:
@@ -6735,7 +6892,11 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
     channel_stamp = None
     if project_setup_after is not None:
         child_env["AI_COMMERCE_TASK_PROJECT_SETUP_AFTER"] = str(project_setup_after)
-        if project_setup_after > 0:
+        if previous_configured:
+            child_env["AI_COMMERCE_TASK_PREVIOUS_CONFIGURED_READ"] = "1"
+        if project_launcher_result_only:
+            child_env["AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY"] = "1"
+        elif project_setup_after > 0:
             channel_stamp = _project_setup_history_channel_stamp()
     if project:
         script = _CLEAN_9444_PROJECT_TASK_START if start else _CLEAN_9444_PROJECT_TASK_READ
@@ -6767,8 +6928,11 @@ def _clean_task(owner: tuple[Path, int, str], target: _ChromeTarget,
             fields = tuple(code.split(" "))
             if (len(fields) == 3 and fields[0] in {"READY", "ACTIVE", "UNKNOWN"}
                     and fields[1] in _hostops_personal._SUPERVISOR_PENDING_HISTORY_CODES - {"HIST_NA"}
-                    and fields[2] in {"SUCCESS", "FAILED", "NO_INVOCATION", "AMBIGUOUS", "UNKNOWN"}
+                    and fields[2] in ({"SUCCESS", "FAILED", "NO_INVOCATION", "AMBIGUOUS", "UNKNOWN"}
+                                      | (set() if previous_configured else _PROJECT_LAUNCHER_RESULTS.keys()))
                     and (fields[2] == "UNKNOWN" or (fields[0] == "READY" and project_setup_after > 0))):
+                if fields[2] in _PROJECT_LAUNCHER_RESULTS:
+                    return fields if fields[1] == "HIST_EXIT_OTHER" else _PROJECT_SETUP_TASK_UNKNOWN
                 if fields[2] != "UNKNOWN" and (
                         channel_stamp is None or not 0 < channel_stamp < project_setup_after
                         or _project_setup_history_channel_stamp() != channel_stamp):
