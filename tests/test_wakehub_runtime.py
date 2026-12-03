@@ -17,6 +17,7 @@ import io
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import socket
 import sqlite3
@@ -42,6 +43,201 @@ from ai_commerce.remote.local_wake_trigger import PinnedRun
 from ai_commerce.remote.wake_adapter import ProvenanceError
 from ai_commerce.wakehub_runtime import runner as r
 from ai_commerce.wakehub_runtime.__main__ import main
+
+
+@pytest.mark.parametrize("fault, expected, requested", [
+    (None, "TWO_TURNS_VERIFIED", 2),
+    ("absent", "CDP_ABSENT", 0),
+    ("busy", "LANE_UNAVAILABLE", 0),
+    ("old_log", "PRIOR_TRIAL_PRESENT", 0),
+    ("old_raw", "PRIOR_TRIAL_PRESENT", 0),
+    ("old_stderr", "PRIOR_TRIAL_PRESENT", 0),
+    ("temp_unverified", "OWNER_TEMP_UNVERIFIED", 0),
+    ("old_dom_marker", "PRIOR_TRIAL_PRESENT", 0),
+    ("no_assistant", "TRIAL_UNCERTAIN", 1),
+    ("timeout", "TRIAL_UNCERTAIN", 1),
+    ("different_session", "TRIAL_UNCERTAIN", 2),
+])
+def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch, fault, expected, requested):
+    owner = (tmp_path, 4, "owner-sid")
+    desktop = "interactive-session"
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    path = tmp_path / "registration.json"
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    runtime = SimpleNamespace(path=path, principal=owner[2], project=selection, chrome_lifecycle="observe",
+                              registration=SimpleNamespace(project_only=True), raw={"ui_delivery": {"agy": {}}},
+                              journal=SimpleNamespace(path=path.with_name("enrollment.sqlite3")))
+    proof_a = ("private-target-a", "private-chat-a", 100)
+    proof_b = ("private-target-b", "private-chat-b", 200)
+    sender = SimpleNamespace(lifecycle_snapshot=lambda **_: (
+        "ABSENT" if fault == "absent" else "OWNED", (*owner, None, None, desktop), False))
+    starts, requests, proofs, help_calls = [], [], [], []
+
+    @contextmanager
+    def slot(*_):
+        if fault == "busy":
+            raise r.RuntimeHold("SUPERVISOR_ACTIVE")
+        yield
+
+    def observe(_sender, selected, *, turn=None, before=None, **_):
+        assert selected == selection
+        if turn is None:
+            if fault == "old_dom_marker":
+                raise r.RuntimeHold("PRIOR_TRIAL_PRESENT")
+            return (frozenset(), frozenset()), None
+        if fault == "no_assistant":
+            raise r.RuntimeHold("CDP_UNVERIFIED")
+        proof = proof_a if turn == "A" else proof_b
+        assert proof[0] not in before[0] and proof[1] not in before[1]
+        proofs.append(turn)
+        return (before[0] | {proof[0]}, before[1] | {proof[1]}), proof
+
+    @contextmanager
+    def child(argv, workspace, _env):
+        log = temp / r._PERSISTENT_WAKE_LOG
+        metadata = json.loads(log.read_bytes())
+        assert metadata["trial"] == "AGY_PERSISTENT_WAKE_01"
+        assert metadata["source_ref"] == "b" * 40
+        output = Queue()
+        alive = True
+        pid = 431
+        starts.append((argv, workspace, pid))
+
+        def write(wire):
+            message = json.loads(wire)
+            assert message.keys() == {"event", "message"} and message["event"] == "user"
+            part, = message["message"]["content"]
+            assert part["type"] == "text"
+            data = json.loads(part["text"].splitlines()[-1])
+            if requests:
+                assert proofs == ["A", "A"]
+            requests.append((pid, data))
+            if fault != "timeout":
+                conversation = "private-conversation" if len(requests) == 1 or fault != "different_session" else "other"
+                for row in ({"event": "init"}, {"event": "step_update", "tool_name": "private-tool"},
+                            {"event": "result", "result": {"status": "success", "conversation_id": conversation,
+                             "response": "private-provider-text", "usage": {"input_tokens": 91,
+                             "output_tokens": True, "total_tokens": 100, "private": "SECRET"}}}):
+                    output.put(json.dumps(row).encode() + b"\n")
+            return len(wire)
+
+        try:
+            yield SimpleNamespace(pid=pid, poll=lambda: None if alive else 0,
+                                  stdin=SimpleNamespace(write=write, flush=lambda: None, close=lambda: None),
+                                  stdout=SimpleNamespace(readline=lambda _: output.get()), stderr=io.BytesIO())
+        finally:
+            alive = False
+            output.put(b"")
+
+    def owner_temp(_):
+        if fault == "temp_unverified":
+            raise PermissionError
+        return temp
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("production launch or delivery used by the trial")
+
+    exe, workspace = tmp_path / "agy.exe", tmp_path / "existing-workspace"
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
+    monkeypatch.setattr(r, "_persistent_wake_journal_slot", slot)
+    monkeypatch.setattr(r, "_persistent_wake_temp", owner_temp)
+    monkeypatch.setattr(r, "_selected_project_enrollment", lambda _: path)
+    monkeypatch.setattr(r, "_read_runtime_config", lambda *_args, **_kwargs: runtime)
+    monkeypatch.setattr(r, "_compose_supervisor_chrome", lambda *_: SimpleNamespace(sender=sender))
+    monkeypatch.setattr(r, "_persistent_wake_observe", observe)
+    monkeypatch.setattr(r, "_revalidate_owned", lambda *_: None)
+    monkeypatch.setattr(r, "_private_identity", lambda _: owner[2])
+    monkeypatch.setattr(r, "_agy_local_paths", lambda *_args, **_kwargs: (exe, workspace))
+    monkeypatch.setattr(r, "_agy_installation", lambda *_args, **_kwargs: (exe, workspace))
+    monkeypatch.setattr(r, "_persistent_wake_help", lambda *args: help_calls.append(args))
+    monkeypatch.setattr(r, "_persistent_wake_child", child)
+    monkeypatch.setattr(r, "_launch_agy", forbidden)
+    monkeypatch.setattr(r, "_deliver_project_wake", forbidden)
+    monkeypatch.setattr(r, "_PERSISTENT_WAKE_TURN_SECONDS", 1)
+
+    artifacts = dict(zip(("old_log", "old_raw", "old_stderr"), r._PERSISTENT_WAKE_ARTIFACTS))
+    if fault in artifacts:
+        (temp / artifacts[fault]).write_bytes(b"prior private evidence")
+
+    def run(source):
+        approval_expires_ms = int(datetime.now(timezone.utc).timestamp() * 1000) + 300_000
+        return r._validate_persistent_wake_result(
+            r._run_persistent_wake_trial(tmp_path, owner, desktop, source * 40, approval_expires_ms, lambda: None))
+
+    row = run("b")
+    assert row["code"] == expected and row["request_count"] == requested
+    assert len(requests) == requested and len(starts) == int(requested > 0)
+    if fault in artifacts:
+        assert (temp / artifacts[fault]).read_bytes() == b"prior private evidence"
+    if not requested:
+        assert not help_calls
+        if fault not in artifacts:
+            assert not (temp / r._PERSISTENT_WAKE_LOG).exists()
+        return
+    assert starts == [([str(exe), "--model", "gemini-4-hydrogen-low", "--effort", "low", "--sandbox",
+                       "--print=", "--input-format", "stream-json", "--output-format", "stream-json"], workspace, 431)]
+    assert all(item[0] == starts[0][2] for item in requests)
+    for name, (_, data) in zip(("A", "B"), requests):
+        marker = f"AGY_PERSISTENT_WAKE_01_{name}_SUCCESS"
+        assert data["project_url"] == selection.project_url
+        assert data["user_text"] == "Chỉ phản hồi đúng chuỗi " + marker
+        assert data["assistant_text"] == marker
+    if fault != "timeout":
+        assert row["turns"][0]["input_tokens"] == 91
+        assert row["turns"][0]["output_tokens"] is None
+        assert row["turns"][0]["usage_scope"] == "UNKNOWN"
+        assert row["turns"][0]["first_tool_event_ms"] <= row["turns"][0]["terminal_ms"]
+    if fault is None:
+        assert row["same_session"] is True and proofs == ["A", "A", "B"]
+        assert all(turn["status"] == "VERIFIED" and turn["assistant_witness_count"] == 1 for turn in row["turns"])
+    else:
+        assert row["status"] == "UNKNOWN_EFFECT" and row["same_session"] is False
+    public = json.dumps(row)
+    assert all(value not in public for value in ("private", "SECRET", "https://", "SUCCESS", '"pid"'))
+    assert run("c")["code"] == "PRIOR_TRIAL_PRESENT"
+    assert len(starts) == 1 and len(requests) == requested
+
+
+@pytest.mark.parametrize("user,assistant", [(False, True), (True, False), (True, True)])
+def test_persistent_wake_observer_requires_both_roles_and_fresh_target(user, assistant):
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000001"
+    info = {"type": "page", "targetId": "fresh-target", "url": url}
+
+    def evaluate(script, args=None):
+        if script == r.cdp_doorbell._DOCUMENT_CLOCK:
+            return 567
+        assert script == r._PERSISTENT_WAKE_READ_DOM
+        if args["text"] is None:
+            assert args["answer"] is None
+            return {"ready": True, "seen": [True, False], "userExact": False, "assistantExact": False}
+        marker, prompt = r._persistent_wake_identifiers("A")
+        assert (args["text"], args["answer"]) == (prompt, marker)
+        return {"ready": True, "seen": [True, False], "userExact": user, "assistantExact": assistant}
+
+    page = SimpleNamespace(url=url, evaluate=evaluate)
+    target_session = SimpleNamespace(send=lambda _: {"targetInfo": info}, detach=lambda: None)
+    inventory_session = SimpleNamespace(send=lambda _: {"targetInfos": [info]}, detach=lambda: None)
+    context = SimpleNamespace(pages=[page], new_cdp_session=lambda _: target_session)
+    browser = SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: inventory_session)
+
+    @contextmanager
+    def attach(_):
+        yield browser
+
+    sender = SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace(_browser=attach)),
+                             environment=SimpleNamespace(endpoint="http://127.0.0.1:9444"))
+    before = frozenset(), frozenset()
+    if user and assistant:
+        _, proof = r._persistent_wake_observe(sender, selection, turn="A", before=before, deadline=monotonic() + 5)
+        assert proof == ("fresh-target", "00000000-0000-0000-0000-000000000001", 567)
+        before = frozenset({"fresh-target"}), frozenset()
+    with pytest.raises(r.RuntimeHold, match="CDP_UNVERIFIED"):
+        r._persistent_wake_observe(sender, selection, turn="A", before=before, deadline=monotonic() + 5)
+    with pytest.raises(r.RuntimeHold, match="PRIOR_TRIAL_PRESENT"):
+        r._persistent_wake_observe(sender, selection, deadline=monotonic() + 5)
 
 
 _EXTERNAL_EFFECTS = frozenset({
