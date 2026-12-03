@@ -5185,13 +5185,16 @@ if ($script:legacyReads) { throw 'Rebind inspected an idle unrelated task script
 """
     else:
         probe = "Invoke-FixtureRebind\n"
+    # Synthetic multi-upgrade fixtures repeat native script branches and need
+    # a larger subprocess budget. Ordinary cases retain 20 seconds.
+    process_timeout = 60 if change in ("repeat-upgrades", "deployed-upgrades") else 20
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-Command",
          "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"],
         input=f"$case = '{change}'\n" + logic + setup + harness
         + "function Invoke-FixtureRead {\n" + read + "}\n"
         + "function Invoke-FixtureRebind {\n" + transaction + "}\n" + probe,
-        text=True, capture_output=True, timeout=20,
+        text=True, capture_output=True, timeout=process_timeout,
     )
     assert result.returncode == 0, result.stderr
     diagnostics = [line.split() for line in result.stderr.splitlines()]
