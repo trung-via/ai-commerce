@@ -4594,6 +4594,118 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.assertEqual(browser.call_count, 2)
         self.assert_task_probe_has_no_effects(config_inspected=True)
 
+    def stage_active_project_task_probe(self):
+        env, chrome_config = self.setup_legacy_health_only_config()
+        self.config = self.owner[0] / "AI-Commerce/WakeHub/runtime-config.json"
+        self.config.parent.mkdir()
+        self.env["AI_COMMERCE_WAKEHUB_CONFIG"] = str(self.config)
+        self.stage_project_config_observation(env, browser_absent=False)
+        self.probe_state = "TASK_INSTANCE_PRESENT"
+        self.state = self.instance
+        self.values["Run"] = json.dumps({**self.deployment_intent(self.nonce), "instance": self.instance})
+        self.publish_health(mode=self.runtime._OPERATIONAL_TICK_V1, health="CHROME_OWNED")
+        return env, chrome_config
+
+    def assert_active_task_probe_browser(self, browser):
+        before = dict(self.values)
+        receipt = self.dispatch_task_probe()
+        self.assertEqual((receipt["status"], receipt["code"]), (
+            "OBSERVED", self.active_probe_code("ACTIVE_READ_CHECKS_COMPLETE", browser, "CURRENT_SOURCE_EXACT",
+                                               custody="ACTIVE_CUSTODY_CHECK_SKIPPED"),
+        ))
+        self.assertEqual(self.values, before)
+        self.assertEqual(set(self.modes), {"probe", "inspect"})
+        self.assert_task_probe_has_no_effects(config_inspected=True)
+
+    def test_task_probe_comment_bound_run_uses_separate_deployment_and_observation_pins(self):
+        env, _ = self.stage_active_project_task_probe()
+        _, observation_pin = self.read_observe_config(
+            self.config, self.workspace, self.owner, lambda: False, protected=True,
+        )
+        self.assertNotEqual(observation_pin, self.config_pin)
+        snapshot = self.runtime.NativeChrome9444.lifecycle_snapshot
+        provenance = (*self.owner, env, ((), ()), self.desktop)
+        foreign = (self.owner[0], self.owner[1] + 1, *provenance[2:])
+        for state, identity, pending, browser in (
+            ("OWNED", provenance, False, "CHROME_OWNED"),
+            ("ABSENT", provenance, False, "CHROME_ABSENT"),
+            ("OWNED", provenance, True, "CHROME_OWNER_UNPROVEN"),
+            ("OWNED", foreign, False, "CHROME_OWNER_UNPROVEN"),
+            ("UNPROVEN", provenance, False, "CHROME_OWNER_UNPROVEN"),
+        ):
+            with self.subTest(state=state, foreign=identity is foreign, pending=pending):
+                snapshot.reset_mock()
+                snapshot.return_value = (state, identity, pending)
+                self.assert_active_task_probe_browser(browser)
+                snapshot.assert_called_once_with(hostops=True)
+
+    def test_task_probe_comment_bound_run_detects_runtime_and_chrome_config_drift(self):
+        env, chrome_config = self.stage_active_project_task_probe()
+        snapshot = self.runtime.NativeChrome9444.lifecycle_snapshot
+        runtime_before = self.config.read_bytes()
+        chrome_before = env.config_path.read_bytes()
+        changed_runtime = {**json.loads(runtime_before), "chrome_lifecycle": "paused"}
+        changed_chrome = {**chrome_config, "allow_launch": not chrome_config["allow_launch"]}
+        provenance = (*self.owner, env, ((), ()), self.desktop)
+
+        def change_before_observation(path, root, owner):
+            result = self.read_deployment_config(path, root, owner)
+            if self.deploy_config.call_count == 1:
+                path.write_text(json.dumps(changed_runtime), encoding="utf-8")
+            return result
+
+        def change_during_observation(path, config):
+            path.write_text(json.dumps(config), encoding="utf-8")
+            return "OWNED", provenance, False
+
+        self.deploy_config.reset_mock()
+        self.deploy_config.side_effect = change_before_observation
+        self.assert_active_task_probe_browser("LOCAL_CONFIG_CHANGED")
+        self.assertEqual(self.deploy_config.call_count, 2)
+        snapshot.assert_not_called()
+
+        self.deploy_config.side_effect = self.read_deployment_config
+        for path, changed in ((self.config, changed_runtime), (env.config_path, changed_chrome)):
+            with self.subTest(path=path):
+                self.config.write_bytes(runtime_before)
+                env.config_path.write_bytes(chrome_before)
+                self.deploy_config.reset_mock()
+                snapshot.reset_mock()
+                snapshot.side_effect = lambda **_: change_during_observation(path, changed)
+                self.assert_active_task_probe_browser("LOCAL_CONFIG_CHANGED")
+                snapshot.assert_called_once_with(hostops=True)
+                self.assertEqual(self.deploy_config.call_count, 3)
+                pin, _ = self.read_deployment_config(self.config, self.workspace, self.owner)
+                self.assertEqual(pin == self.config_pin, path == env.config_path)
+
+    def test_task_probe_observation_only_legacy_run_detects_real_pin_drift(self):
+        runtime = self.runtime
+        env, _ = self.setup_legacy_health_only_config()
+        self.env["AI_COMMERCE_WAKEHUB_CONFIG"] = str(self.config)
+        self.mock(acquisition, "_read_pinned_legacy_json", side_effect=lambda path, *_: json.loads(path.read_bytes()))
+        self.config_read.side_effect = self.read_observe_config
+        self.probe_state = "TASK_INSTANCE_PRESENT"
+        self.state = self.instance
+        self.values["Run"] = json.dumps({**self.intent(self.nonce), "instance": self.instance})
+        self.publish_health(mode=runtime._CHROME_HEALTH_ONLY)
+        owned = ("OWNED", (*self.owner, env, ((), ()), self.desktop), False)
+        snapshot = self.mock(runtime.NativeChrome9444, "lifecycle_snapshot", return_value=owned)
+        self.assert_active_task_probe_browser("CHROME_OWNED")
+        snapshot.assert_called_once_with(hostops=True)
+
+        canonical = self.owner[0] / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+
+        def install_canonical_during_observation(**_):
+            canonical.touch()
+            return owned
+
+        snapshot.reset_mock()
+        snapshot.side_effect = install_canonical_during_observation
+        self.assert_active_task_probe_browser("LOCAL_CONFIG_CHANGED")
+        snapshot.assert_called_once_with(hostops=True)
+        self.deploy_config.assert_not_called()
+
     def test_task_probe_reports_source_failures_alongside_browser_hold(self):
         self.probe_state = "TASK_INSTANCE_PRESENT"
         self.state = self.instance
