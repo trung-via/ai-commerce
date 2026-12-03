@@ -5370,6 +5370,10 @@ class _AgyExecutableMissing(FileNotFoundError):
     pass
 
 
+class _AgyExecutableDigestMismatch(RuntimeHold):
+    pass
+
+
 class _AgySkillIncompatible(Exception):
     pass
 
@@ -5790,9 +5794,8 @@ def _agy_installation(config: dict, *, root: Path, principal: str, project: bool
 
     on_stage("AGY_EXECUTABLE")
     executable = _config_path(config["executable"], root)
-    _require(_agy_file_digest(executable, root, principal, executable=True, project=project)
-             == config["executable_sha256"],
-             "AGY_LOCAL_AUTHORITY_UNPROVEN")
+    if _agy_file_digest(executable, root, principal, executable=True, project=project) != config["executable_sha256"]:
+        raise _AgyExecutableDigestMismatch("AGY_LOCAL_AUTHORITY_UNPROVEN")
     return executable, workspace
 
 
@@ -8003,11 +8006,14 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         _require(chrome_acquisition._read_project_9444_config(env.config_path, local, root, sid) == selected,
                  "PROJECT_CHROME_UNVERIFIED")
 
-    def recheck_reconciliation() -> None:
+    def recheck_chrome_enrollment() -> None:
         recheck_chrome_authority()
-        verify_journal()
         _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
         _project_legacy_setup(enrollment, root, sid)
+
+    def recheck_reconciliation() -> None:
+        recheck_chrome_enrollment()
+        verify_journal()
 
     reconciled_setup = prior_setup is not None and before[0] == "OWNED"
     with activation_stage("SETUP_START"):
@@ -8037,35 +8043,10 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
                 raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from None
 
     with activation_stage("AGY"):
+        # Read the owner selection before any new start. Installation checks follow Chrome setup.
         procedure = _PROJECT_AGY_PROCEDURE.encode("utf-8")
         skill_digest = bytes_digest(procedure)
         owner_agy = _project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base)
-    agy_stage = "AGY"
-
-    def set_agy_stage(stage: str) -> None:
-        nonlocal agy_stage
-        agy_stage = stage
-
-    try:
-        if "executable" in owner_agy:
-            _agy_installation(owner_agy, root=root, principal=sid, project=True, on_stage=set_agy_stage)
-            consent = _project_agy_consent(owner_agy)
-        else:
-            agy_stage = "AGY_EXECUTABLE"
-            executable = _project_agy_executable(local)
-            agy = dict(owner_agy, executable=str(executable),
-                       executable_sha256=_agy_file_digest(executable, root, sid, project=True))
-            agy_stage = "AGY_WORKSPACE"
-            workspace = _agy_workspace(agy, root, sid, project=True)
-            agy_stage = "AGY_WAKE_BROWSER"
-            server = _agy_wake_browser(workspace, root, sid, project=True)
-            if not _agy_package_mcp(server):
-                agy["local_mcp"] = _agy_verify_local_mcp(agy, server, workspace, root, sid, derive=True)
-            consent = _project_agy_consent(agy)
-    except _ProjectAgyHold as exc:
-        raise RuntimeHold(report(exc.stage, str(exc))) from None
-    except (OSError, ValueError, HandoffBlocked, PrivateStateError):
-        raise RuntimeHold(report(agy_stage, "PROJECT_AGY_PREREQUISITE_UNVERIFIED")) from None
 
     def recheck_authority() -> None:
         recheck_chrome_authority()
@@ -8082,7 +8063,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             if check_selection is not None:
                 check_selection()
             else:
-                recheck_setup()
+                recheck_reconciliation()
                 _require(sender.lifecycle_snapshot(hostops=True) == before, "PROJECT_CHROME_UNVERIFIED")
 
         try:
@@ -8106,14 +8087,14 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         started = None
         if prior_setup is not None:
             started = _bootstrap_project_chrome(
-                sender, owner, desktop, source_sha, before, recheck_setup, opt_in=allow_setup_chrome_start,
+                sender, owner, desktop, source_sha, before, recheck_reconciliation, opt_in=allow_setup_chrome_start,
                 preflight=(target, candidates, task), pending=prior_setup, source_history=setup_source_history)
         if started is None and before[0] == "ABSENT":
             _require(allow_setup_chrome_start is True, "PROJECT_SETUP_CHROME_GRANT_REQUIRED")
             if prior is None:
                 journal = prepare_parent()
                 started = _bootstrap_project_chrome(
-                    sender, owner, desktop, source_sha, before, recheck_setup, opt_in=allow_setup_chrome_start,
+                    sender, owner, desktop, source_sha, before, recheck_reconciliation, opt_in=allow_setup_chrome_start,
                     preflight=(target, candidates, task), pending=None)
         if started is not None:
             if isinstance(started, str):
@@ -8128,12 +8109,13 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             except RuntimeHold:
                 return report("SETUP_START", _LAUNCH_UNKNOWN)
         elif before[0] == "ABSENT":
-            recheck_authority()
+            recheck_reconciliation()
             chrome = _SupervisorChrome(prior, sender, chrome_config, lambda: False, hostops=True)
             health = chrome.run_once(start_after=float("-inf"))
             if health.code == "CHROME_ABSENT":
+                # Demand owns the Project journal checks while it holds the transaction.
                 with prior.journal.locked(prior.registration) as (txn, data):
-                    health = chrome.demand(txn, data, recheck_authority)
+                    health = chrome.demand(txn, data, recheck_chrome_enrollment)
             if health.code in _PROJECT_SETUP_UNCERTAIN:
                 return report("SETUP_START", health.code)
             if health.code != "CHROME_OWNED":
@@ -8141,8 +8123,45 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             _require(health.code == "CHROME_OWNED", health.code if health.code in
                      chrome_acquisition._PROJECT_DEMAND_PREFLIGHT_HOLDS else "PROJECT_DEMAND_TASK_UNPROVEN")
             before = sender.lifecycle_snapshot(hostops=True)
-            _require(before[0] == "OWNED" and before[1][:3] == owner and before[1][5] == desktop and not before[2],
-                     "PROJECT_CHROME_UNVERIFIED")
+        _require(before[0] == "OWNED" and before[1][:3] == owner and before[1][5] == desktop and not before[2],
+                 "PROJECT_CHROME_UNVERIFIED")
+
+    with activation_stage("AGY"):
+        recheck_authority()
+    agy_stage = "AGY"
+
+    def set_agy_stage(stage: str) -> None:
+        nonlocal agy_stage
+        agy_stage = stage
+
+    prerequisite_hold = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"
+    try:
+        if "executable" in owner_agy:
+            _agy_installation(owner_agy, root=root, principal=sid, project=True, on_stage=set_agy_stage)
+            consent = _project_agy_consent(owner_agy)
+        else:
+            agy_stage = "AGY_EXECUTABLE"
+            executable = _project_agy_executable(local)
+            agy = dict(owner_agy, executable=str(executable),
+                       executable_sha256=_agy_file_digest(executable, root, sid, executable=True, project=True))
+            agy_stage = "AGY_WORKSPACE"
+            workspace = _agy_workspace(agy, root, sid, project=True)
+            agy_stage = "AGY_WAKE_BROWSER"
+            server = _agy_wake_browser(workspace, root, sid, project=True)
+            if not _agy_package_mcp(server):
+                agy["local_mcp"] = _agy_verify_local_mcp(agy, server, workspace, root, sid, derive=True)
+            consent = _project_agy_consent(agy)
+    except _ProjectAgyHold as exc:
+        raise RuntimeHold(report(exc.stage, str(exc))) from None
+    except _AgyExecutableMissing:
+        raise RuntimeHold(report(agy_stage, prerequisite_hold, reason="IMAGE_MISSING")) from None
+    except _AgyExecutableDigestMismatch:
+        raise RuntimeHold(report(agy_stage, prerequisite_hold, reason="IMAGE_DIGEST_MISMATCH")) from None
+    except OSError:
+        reason = "IMAGE_IO_UNVERIFIED" if agy_stage == "AGY_EXECUTABLE" else None
+        raise RuntimeHold(report(agy_stage, prerequisite_hold, reason=reason)) from None
+    except (ValueError, HandoffBlocked, PrivateStateError):
+        raise RuntimeHold(report(agy_stage, prerequisite_hold)) from None
 
     def authorize_blank() -> None:
         recheck_setup()
