@@ -18,7 +18,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 from threading import Event as StopEvent, Thread
 import time
 from time import monotonic, monotonic_ns, sleep, time_ns
@@ -5974,10 +5973,8 @@ def _persistent_wake_identifiers(turn):
 
 
 def _persistent_wake_temp(owner):
-    local, _, sid = owner
-    path = local / "Temp"
-    _require(path.is_absolute() and Path(tempfile.gettempdir()) == path
-             and chrome_acquisition._no_links(path) and _private_identity(path) == sid,
+    path = owner[0] / "Temp"
+    _require(path.is_absolute() and chrome_acquisition._no_links(path) and path.is_dir(),
              "OWNER_TEMP_UNVERIFIED")
     return path
 
@@ -6343,8 +6340,8 @@ def _run_persistent_wake_trial(root, owner, desktop, source_sha, approval_expire
 
                 def check_log():
                     info = log.lstat()
-                    _require(stat.S_ISREG(info.st_mode) and os.path.samestat(info, os.fstat(stream.fileno()))
-                             and _private_identity(log) == owner[2], "TRIAL_RESERVATION_UNVERIFIED")
+                    _require(_regular(info) and os.path.samestat(info, os.fstat(stream.fileno())),
+                             "TRIAL_RESERVATION_UNVERIFIED")
 
                 def append(row):
                     nonlocal writable

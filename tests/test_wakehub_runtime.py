@@ -21,8 +21,10 @@ from queue import Queue
 import re
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 from tempfile import TemporaryFile
 from threading import Barrier, local
 from time import monotonic
@@ -57,7 +59,14 @@ from ai_commerce.wakehub_runtime.__main__ import main
     ("old_log", "PRIOR_TRIAL_PRESENT", 0),
     ("old_raw", "PRIOR_TRIAL_PRESENT", 0),
     ("old_stderr", "PRIOR_TRIAL_PRESENT", 0),
+    ("old_link", "PRIOR_TRIAL_PRESENT", 0),
+    ("old_denied", "OWNER_TEMP_UNVERIFIED", 0),
+    ("old_io_error", "OWNER_TEMP_UNVERIFIED", 0),
     ("temp_unverified", "OWNER_TEMP_UNVERIFIED", 0),
+    ("temp_missing", "OWNER_TEMP_UNVERIFIED", 0),
+    ("temp_file", "OWNER_TEMP_UNVERIFIED", 0),
+    ("temp_link", "OWNER_TEMP_UNVERIFIED", 0),
+    ("temp_ancestor_reparse", "OWNER_TEMP_UNVERIFIED", 0),
     ("old_dom_marker", "PRIOR_TRIAL_PRESENT", 0),
     ("no_assistant", "TRIAL_UNCERTAIN", 1),
     ("timeout", "TRIAL_UNCERTAIN", 1),
@@ -69,6 +78,9 @@ from ai_commerce.wakehub_runtime.__main__ import main
     ("dom_only", "TWO_TURNS_VERIFIED", 2),
     ("malformed_update", "TWO_TURNS_VERIFIED", 2),
     ("short_approval", "TRIAL_UNCERTAIN", 1),
+    ("log_nonregular", "TRIAL_RESERVATION_UNVERIFIED", 0),
+    ("log_replaced", "TRIAL_RESERVATION_UNVERIFIED", 0),
+    ("log_reparse", "TRIAL_RESERVATION_UNVERIFIED", 0),
     ("boundary_fsync", "TRIAL_RESERVATION_UNVERIFIED", 0),
     ("turn_fsync", "TRIAL_UNCERTAIN", 1),
     ("different_session", "TRIAL_UNCERTAIN", 2),
@@ -79,7 +91,16 @@ def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch,
     owner = (tmp_path / "LocalAppData", 4, "owner-sid")
     desktop = "interactive-session"
     temp = owner[0] / "Temp"
-    temp.mkdir(parents=True)
+    owner[0].mkdir()
+    if fault == "temp_file":
+        temp.touch()
+    elif fault != "temp_missing":
+        temp.mkdir()
+    log_path = temp / r._PERSISTENT_WAKE_LOG
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    runner_log = runner_temp / log_path.name
+    runner_log.write_bytes(b"runner-local artifact")
     base = owner[0] / "AI-Commerce"
     path = base / r._RUNTIME_CONFIG_LOCATIONS[0]
     journal = path.with_name("journal.sqlite3")
@@ -209,10 +230,31 @@ def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch,
             alive = False
             output.put(b"")
 
-    def owner_temp(_):
-        if fault == "temp_unverified":
+    real_lstat = Path.lstat
+    raw_path, stderr_path = (temp / name for name in r._PERSISTENT_WAKE_ARTIFACTS[1:])
+
+    def lstat(file):
+        if (file, fault) in ((temp, "temp_unverified"), (raw_path, "old_denied")):
             raise PermissionError
-        return temp
+        if (file, fault) == (stderr_path, "old_io_error"):
+            raise OSError
+        # Supply link metadata directly so the fixtures need no Windows symlink privilege.
+        if (file, fault) in ((temp, "temp_link"), (raw_path, "old_link")):
+            return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        info = real_lstat(file)
+        if (file, fault) == (log_path, "log_nonregular"):
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=info.st_dev, st_ino=info.st_ino)
+        if (file, fault) in ((owner[0], "temp_ancestor_reparse"), (log_path, "log_reparse")):
+            return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_dev=info.st_dev,
+                                   st_ino=info.st_ino, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        if (file, fault) == (log_path, "log_replaced"):
+            return real_lstat(enrollment)
+        return info
+
+    def private_identity(file):
+        if file in (temp, log_path):
+            raise r.HandoffBlocked("HANDOFF_PERMISSIONS_INVALID")
+        return owner[2]
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("production launch or delivery used by the trial")
@@ -238,7 +280,8 @@ def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch,
     monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
     monkeypatch.setattr(r, "_persistent_wake_journal_slot", journal_slot)
     monkeypatch.setattr(r, "_verify_project_journal", verify_journal)
-    monkeypatch.setattr(r, "_persistent_wake_temp", owner_temp)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(runner_temp))
+    monkeypatch.setattr(Path, "lstat", lstat)
     monkeypatch.setattr(r, "_selected_project_enrollment", forbidden)
     monkeypatch.setattr(r, "_read_owned_json", read_owned)
     monkeypatch.setattr(r, "_read_runtime_config", read_runtime)
@@ -246,7 +289,7 @@ def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch,
                         lambda runtime, stop: r._SupervisorChrome(runtime, sender, {}, stop))
     monkeypatch.setattr(r, "_persistent_wake_observe", observe)
     monkeypatch.setattr(r, "_revalidate_owned", lambda *_: None)
-    monkeypatch.setattr(r, "_private_identity", lambda _: owner[2])
+    monkeypatch.setattr(r, "_private_identity", private_identity)
     monkeypatch.setattr(r, "_agy_local_paths", lambda *_args, **_kwargs: (exe, workspace))
     monkeypatch.setattr(r, "_agy_installation", lambda *_args, **_kwargs: (exe, workspace))
     monkeypatch.setattr(r, "_persistent_wake_help", lambda *args: help_calls.append(args))
@@ -271,8 +314,11 @@ def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch,
     row = run("b")
     assert row["code"] == expected and row["request_count"] == requested
     assert len(requests) == requested and len(starts) == int(requested > 0 or fault == "boundary_fsync")
+    assert list(runner_temp.iterdir()) == [runner_log] and runner_log.read_bytes() == b"runner-local artifact"
     assert {file: file.read_bytes() for file in before_files} == before_files
     assert journal.exists() == (fault != "missing_journal")
+    if fault == "temp_missing":
+        assert not temp.exists()
     if fault in artifacts:
         assert (temp / artifacts[fault]).read_bytes() == (
             b'{"kind":"request_boundary"' if fault == "old_log" else b"prior private evidence")
@@ -281,6 +327,11 @@ def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch,
         assert [record["kind"] for record in records] == ["metadata", "request_boundary"]
         assert run("c")["code"] == "PRIOR_TRIAL_PRESENT"
         assert len(flushed) == 2 and len(starts) == 1 and not requests
+        return
+    if fault in ("log_nonregular", "log_replaced", "log_reparse"):
+        assert log_path.read_bytes() == b"" and not flushed and len(help_calls) == 1
+        assert run("c")["code"] == "PRIOR_TRIAL_PRESENT"
+        assert not starts and not requests and len(help_calls) == 1
         return
     if not requested:
         assert not help_calls
