@@ -2985,8 +2985,9 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
 
     if run_state == "RUN_MATCH" and owner_drift is None:
         config = None
+        deployment_only = "comment" in run
         try:
-            options = {"deployment_only": True} if "comment" in run else {}
+            options = {"deployment_only": True} if deployment_only else {}
             config, config_pin = runtime._resolve_runtime_config(
                 root, owner=owner, observe_only=True, protected=True, **options)
             config_state = ("ACTIVE_CONFIG_PATH_MISMATCH" if run["config"] != str(config) else
@@ -2996,7 +2997,9 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
             config_state = "ACTIVE_CONFIG_UNVERIFIED"
         if config is not None:
             try:
-                browser = _supervisor_upgrade_chrome_pin(runtime, acquisition, root, owner, config, config_pin)
+                browser = _supervisor_upgrade_chrome_pin(
+                    runtime, acquisition, root, owner, config, config_pin, deployment_only=deployment_only,
+                )
                 if browser not in _SUPERVISOR_BROWSER_RESULTS:
                     browser = "CHROME_OWNER_UNPROVEN"
             except Exception as exc:
@@ -3332,15 +3335,25 @@ def _supervisor_upgrade_chrome_hold(runtime, acquisition, error, *, fallback="CH
     return fallback
 
 
-def _supervisor_upgrade_chrome_pin(runtime, acquisition, root, owner, config, config_pin):
+def _supervisor_upgrade_chrome_pin(runtime, acquisition, root, owner, config, config_pin, *, deployment_only=False):
     def read_config():
         try:
             return runtime._observe_only_config(config, root, owner, lambda: False, protected=True)
         except Exception as exc:
             deny(_supervisor_upgrade_chrome_hold(runtime, acquisition, exc, fallback="ACTIVE_CONFIG_UNVERIFIED"))
 
-    chrome, pin = read_config()
-    if pin != config_pin:
+    def check_deployment_pin():
+        try:
+            pin = runtime._deployment_config(config, root, owner)[0]
+        except Exception as exc:
+            deny(_supervisor_upgrade_chrome_hold(runtime, acquisition, exc, fallback="ACTIVE_CONFIG_UNVERIFIED"))
+        if pin != config_pin:
+            deny("LOCAL_CONFIG_CHANGED")
+
+    if deployment_only:
+        check_deployment_pin()
+    chrome, observation_pin = read_config()
+    if not deployment_only and observation_pin != config_pin:
         deny("LOCAL_CONFIG_CHANGED")
     if isinstance(chrome, runtime._SupervisorChrome):
         with acquisition._prefer_installed_powershell():
@@ -3355,7 +3368,10 @@ def _supervisor_upgrade_chrome_pin(runtime, acquisition, root, owner, config, co
             deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
         if pending or state not in ("OWNED", "ABSENT"):
             deny("CHROME_OWNER_UNPROVEN")
-    if read_config()[1] != pin:
+    _, latest_observation_pin = read_config()
+    if deployment_only:
+        check_deployment_pin()
+    if latest_observation_pin != observation_pin:
         deny("LOCAL_CONFIG_CHANGED")
     return f"CHROME_{state}"
 
