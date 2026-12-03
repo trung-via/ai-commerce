@@ -8413,7 +8413,7 @@ def test_dual_route_unknown_reconciles_only_with_independent_user_turn(dual_rout
     assert len(f.agy.calls) == 1 and f.ui.clicks == 0
 
 
-@pytest.mark.parametrize("fault", [None, "legacy", "body-only", "changed-bytes", "bad-mcp"])
+@pytest.mark.parametrize("fault", [None, "legacy", "body-only", "changed-bytes", "changed-image", "bad-mcp"])
 def test_agy_local_skill_contract_is_checked_on_owner_pinned_bytes(tmp_path, monkeypatch, fault):
     approved = b"""---
 name: wakehub-executor
@@ -8492,6 +8492,8 @@ A receipt never authorizes a retry, another Send, or downstream work.
     config = {"workspace": str(workspace), "executable": str(executable),
               "skill_sha256": hashlib.sha256(installed).hexdigest(),
               "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest()}
+    if fault == "changed-image":
+        executable.write_bytes(b"updated exact-chat executable")
 
     @contextmanager
     def access(path, root):
@@ -9609,6 +9611,7 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
     monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=browser))
     monkeypatch.setattr(r, "_selected_enrollment_chat", forbidden)
     monkeypatch.setattr(r, "_compose_target", forbidden)
+    launch_agy = r._launch_agy
     monkeypatch.setattr(r, "_launch_agy", forbidden)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "send_wake", forbidden)
@@ -9662,7 +9665,7 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
                            skill=skill, registration=registration, supervisor=supervisor, enrollment=enrollment,
                            workspace=workspace, deployment=deployment, visits=visits, link=link, slugged=slugged,
                            alias_selection=alias_selection, add_page=add_page,
-                           setup=setup, env=env, owner=owner, desktop=desktop)
+                           setup=setup, env=env, owner=owner, desktop=desktop, launch_agy=launch_agy)
 
 
 def test_synthetic_activation_stops_when_verified_9444_profile_drifts(synthetic_project_activation):
@@ -9718,11 +9721,10 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
     page.evaluate = unrelated_navigation
     approval_checks = []
     assert fixture.activate(lambda: approval_checks.append(True)) == "PROJECT_CONFIG_INSTALLED"
-    # Includes the post-setup AGY authority check. Identity reads need no separate navigation grants.
-    assert len(approval_checks) == 6
+    assert len(approval_checks) == 3
     assert fixture.visits == []
     assert fixture.context.pages == [page, other] and other.url != "https://example.test/before"
-    assert fixture.skill.read_bytes() == procedure
+    assert not fixture.skill.parent.exists()
     config, _ = fixture.resolve()
     assert config == fixture.config
     assert r._resolve_runtime_config(fixture.root, owner=fixture.owner, observe_only=True, protected=True,
@@ -9739,11 +9741,17 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
     assert runtime.raw[r._PROJECT_WAKE].keys() == {
         "schema", "project_id", "agy_skill_sha256",
     }
-    request = r._ProjectDoorbell(runtime.registration.binding, runtime.project, "d" * 64,
-                                 b"[AI COMMERCE PROJECT DECISION WAKE]\nfixture")
+    mismatched = {**runtime.raw, r._PROJECT_WAKE: {**runtime.raw[r._PROJECT_WAKE], "agy_skill_sha256": "0" * 64}}
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_SELECTION_INVALID$"):
+        r._runtime_config_contents(mismatched, registration_only=True)
+    prefix = b"[AI COMMERCE PROJECT DECISION WAKE]\n"
+    payload = prefix + b"x" * (8192 - len(prefix))
+    request = r._ProjectDoorbell(runtime.registration.binding, runtime.project, "d" * 64, payload)
     surface = r.cdp_doorbell.LocalUISurface("e" * 64, 1800, ())
-    prompt = r._agy_prompt(request, None, surface, 2**48, None)
-    envelope = json.loads(prompt.split("\n", 1)[1])
+    prompt = r._agy_prompt(request, None, surface, 2**48, None, project_only=True)
+    assert len(prompt) <= 24_000 and not prompt.startswith("/")
+    assert "pageId" in prompt and "once" in prompt
+    envelope = json.loads(prompt.splitlines()[-1])
     action = envelope["action_args"]
     assert "account_id" not in envelope and "account_id" not in action
     assert action["projectHome"] == action["url"] == runtime.project.project_url
@@ -9778,7 +9786,7 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
 
     def assert_unchanged():
         assert fixture.visits == visits and fixture.supervisor.requests == []
-        assert fixture.deployment == deployment and fixture.skill.read_bytes() == procedure
+        assert fixture.deployment == deployment and not fixture.skill.exists()
         assert fixture.config.read_bytes() == config_bytes and fixture.journal.read_bytes() == journal_bytes
         assert fixture.chrome.read_bytes() == legacy_bytes
         assert (fixture.enrollment.read_bytes() if fixture.enrollment.exists() else None) == enrollment_bytes
@@ -9809,14 +9817,15 @@ def test_synthetic_activation_holds_orphan_legacy_journal(synthetic_project_acti
     ("login", "PROJECT_SELECTION_UNPROVEN"),
     ("ambiguous-document", "PROJECT_SELECTION_UNPROVEN"), ("composer-absent", "PROJECT_SELECTION_UNPROVEN"),
     ("missing-agy-executable", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
-    ("different-agy-bytes", "PROJECT_AGY_SKILL_SETUP_REQUIRED"),
-    ("skill-appears-during-install", "PROJECT_AGY_SKILL_SETUP_REQUIRED"),
+    ("invalid-agy-image", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
+    ("agy-changes-before-config-publish", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
     ("journal", "PROJECT_JOURNAL_CONFLICT"), ("legacy-config", "PROJECT_CONFIG_CONFLICT"),
     ("selection-drift", "PROJECT_SELECTION_UNPROVEN"),
 ])
 def test_synthetic_activation_holds_and_preserves_existing_state(
         synthetic_project_activation, monkeypatch, capsys, fault, code):
     fixture = synthetic_project_activation
+    executable = Path(fixture.setup["ui_delivery"]["agy"]["executable"])
     authorize = lambda: None
     if fault == "login":
         fixture.row["blocked"] = True
@@ -9832,14 +9841,12 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
         setup["marker"] = fixture.registration.marker
         fixture.supervisor.i["save"](fixture.enrollment, setup)
         monkeypatch.setenv("PATH", str(fixture.workspace / "missing"))
-    elif fault == "different-agy-bytes":
-        fixture.skill.write_bytes(fixture.skill.read_bytes() + b"\n")
-    elif fault == "skill-appears-during-install":
-        fixture.skill.unlink()
-
+    elif fault == "invalid-agy-image":
+        executable.write_bytes(b"invalid PE")
+    elif fault == "agy-changes-before-config-publish":
         def authorize():
-            if list(fixture.skill.parent.glob("SKILL.md.*.part")) and not fixture.skill.exists():
-                fixture.skill.write_bytes(b"existing owner skill")
+            if list(fixture.config.parent.glob(f"{fixture.config.name}.*.part")):
+                executable.write_bytes(_synthetic_project_exe(b"updated during activation"))
     elif fault == "journal":
         fixture.journal.write_bytes(b"prior journal custody")
     elif fault == "legacy-config":
@@ -9882,10 +9889,9 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
     assert snapshot() == before
     if fault == "missing-agy-executable":
         assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {code}" in capsys.readouterr().err
-    if fault == "skill-appears-during-install":
-        assert fixture.skill.read_bytes() == b"existing owner skill"
-        assert list(fixture.skill.parent.iterdir()) == [fixture.skill]
-        assert f"PROJECT_ACTIVATION AGY_SKILL_DIGEST_UNVERIFIED {code}" in capsys.readouterr().err
+    if fault in ("invalid-agy-image", "agy-changes-before-config-publish"):
+        reason = "IMAGE_INVALID" if fault == "invalid-agy-image" else "IMAGE_CHANGED_DURING_ATTEMPT"
+        assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {code} {reason}" in capsys.readouterr().err
 
 
 def test_synthetic_activation_preserves_a_prior_same_project_pin_and_rejects_conflict(
@@ -10359,16 +10365,13 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     assert pins["executable_sha256"] == r.bytes_digest(pinned[agy])
     assert pins["local_mcp"] == {"node": str(node), "node_sha256": r.bytes_digest(pinned[node]),
                                  "script": str(script), "script_sha256": r.bytes_digest(pinned[script])}
-    assert skills[0].read_bytes() == procedure and not skills[1].exists()
+    assert not any(path.exists() for path in skills)
     skills[1].parent.mkdir(mode=0o700, parents=True)
-    skills[1].write_bytes(procedure)
+    stale_skill = procedure + b"\n"
+    skills[1].write_bytes(stale_skill)
     if os.name == "nt":
-        for path in (*(path.parent for path in skills), *skills):
-            with pytest.raises(r.HandoffBlocked, match="^HANDOFF_PERMISSIONS_INVALID$"):
-                r._private_identity(path)
         assert r._private_identity(config.parent) == r._private_identity(config) == sid
-    pinned.update(dict.fromkeys(skills, procedure))
-    assert r._agy_local_paths(proof.runtime, pins, project=True) == (agy, base)
+    pinned[skills[1]] = stale_skill
 
     # Exercise the deployed entry point with the new config pin and an idle source journal.
     s.clock.on_wait = None
@@ -10384,10 +10387,24 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     config_bytes, journal_bytes = config.read_bytes(), f.journal.read_bytes()
     assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
     agy.write_bytes(_synthetic_project_exe(b"different image"))
-    with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_hold}$"):
-        f.activate(allow_start=True)
-    assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {prerequisite_hold} IMAGE_DIGEST_MISMATCH" in capsys.readouterr().err
+    node.write_bytes(_synthetic_project_exe(b"updated node"))
+    script.write_bytes(b"updated MCP entry point")
+    override = {key: value for key, value in pins.items() if key != "skill_sha256"}
+    override["executable_sha256"] = r.bytes_digest(agy.read_bytes())
+    override["local_mcp"] = {**pins["local_mcp"], "node_sha256": r.bytes_digest(node.read_bytes()),
+                             "script_sha256": r.bytes_digest(script.read_bytes())}
+    with monkeypatch.context() as selected:
+        selected.setenv(r._PROJECT_AGY_ENV, json.dumps(override))
+        assert f.activate(allow_start=True) == r._PROJECT_ALREADY_ACTIVATED
+        selected.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(override, effort="high")))
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
+            f.activate()
+        selected.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(override, executable=str(stale / "agy.exe"))))
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
+            f.activate()
     agy.write_bytes(pinned[agy])
+    node.write_bytes(pinned[node])
+    script.write_bytes(pinned[script])
     with monkeypatch.context() as changed:
         changed.setenv(r._RUNTIME_CONFIG_ENV, str(config.with_name("stale-runtime.json")))
         with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
@@ -10405,11 +10422,6 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
         f.activate()
     shadow.unlink()
-    skills[1].write_bytes(procedure + b"\n")
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_SKILL_SETUP_REQUIRED$"):
-        f.activate()
-    assert skills[1].read_bytes() == procedure + b"\n"
-    skills[1].write_bytes(procedure)
     assert (config.read_bytes(), f.journal.read_bytes()) == (config_bytes, journal_bytes)
     assert f.visits == ([f.expected.project_url] if deployment_bound else [])
     assert f.context.pages == [page] and len(s.requests) == 1 and len(completed) == 1
@@ -10574,7 +10586,7 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
                   "sid": f.owner[2], "session": f.owner[1]}
     outcome = r.run_supervisor(f.chrome, f.root, _deployment=deployment, max_ticks=2, idle_seconds=1)
     assert outcome.code == "LOCAL_CONFIG_CHANGED" and health == ["CHROME_ABSENT"] and not cleared
-    assert (f.config.parent.is_dir() and f.skill.is_file() and not f.journal.exists()
+    assert (f.config.parent.is_dir() and not f.skill.exists() and not f.journal.exists()
             and not f.enrollment.exists() and len(s.requests) == 1 and f.visits == [])
     config, config_pin = f.resolve()
     assert config == f.config
@@ -10926,7 +10938,13 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
         "operation": personal._SUPERVISOR_DEPLOY, "issue_number": 17})
     monkeypatch.setattr(personal, "_require_protected_clean_runner", lambda *args, **kwargs: None)
     monkeypatch.setattr(personal, "_protected_clean_workflow_sha", lambda **_: source)
-    monkeypatch.setattr(personal, "_supervisor_source", lambda *_: source_digest)
+
+    def supervisor_source(runtime, acquisition, sha, *, runtime_commitment):
+        assert (runtime, acquisition, sha) == (r, acq, source)
+        runtime_commitment["source_eols"] = "CQ"
+        return source_digest
+
+    monkeypatch.setattr(personal, "_supervisor_source", supervisor_source)
     monkeypatch.setattr(personal, "_persistent_clean_source", lambda *args, **kwargs: source_digest)
     monkeypatch.setattr(personal, "_supervisor_expected_registration", lambda *_: (Path(sys.executable), "current"))
     monkeypatch.setattr(personal, "_supervisor_prior_registration", lambda *_: (Path(sys.executable), "prior"))
@@ -10957,6 +10975,7 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
     assert f.deployment[key] == setup and s.slot.pending and not clears and not s.requests
     observer = json.loads(f.deployment["Run"])
     assert (observer["config"], observer["config_digest"]) == (str(old_config), old_pin)
+    assert (observer["source_eols"], observer["comment"]) == ("CQ", 101)
     outcome = r.run_supervisor(old_config, f.root, _deployment=observer, max_ticks=1, idle_seconds=1)
     assert outcome.code == "CHROME_OWNED" and s.slot.pending
     assert (health[-1]["mode"], health[-1]["health"]) == (r._CHROME_HEALTH_ONLY, "CHROME_OWNED")
@@ -10980,7 +10999,7 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
         r._PROJECT_ACTIVATED)
     assert clears == ["LaunchPending", key] and key not in f.deployment and not s.requests
     assert f.visits == [f.expected.project_url] and page.draft == "owner draft"
-    assert f.skill.read_bytes() == r._PROJECT_AGY_PROCEDURE.encode("utf-8")
+    assert not f.skill.exists()
     assert r._read_runtime_config(f.config, f.root).project == f.expected
     assert f.journal.exists()
 
@@ -10998,6 +11017,7 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
     assert started["code"] == "SUPERVISOR_STARTED_HEALTH_OBSERVED"
     operational = json.loads(f.deployment["Run"])
     assert (operational["config"], operational["config_digest"]) == (str(project_config), project_launch_pin)
+    assert (operational["source_eols"], operational["comment"]) == ("CQ", 102)
     result = r.run_supervisor(f.config, f.root, _deployment=operational, max_ticks=1, idle_seconds=1)
     assert (result.code, result.chrome_health) == ("PROJECT_DECISION_WAITING", "CHROME_OWNED")
     assert (health[-1]["mode"], health[-1]["health"]) == (r._OPERATIONAL_TICK_V1, "CHROME_OWNED")
@@ -11007,17 +11027,34 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
     assert f.deployment["HistoricalReceipt"] == "CHROME_LAUNCH_RECONCILE_REQUIRED"
 
 
-@pytest.mark.parametrize("readback", ["local", "late", "ambiguous", "genuine", "wrong-document", "competing"])
+@pytest.mark.parametrize(("transport", "readback"), [
+    *[("standby", mode) for mode in ("local", "late", "ambiguous", "genuine", "wrong-document", "competing")],
+    ("agy", "local"), ("agy", "wrong-document"),
+])
 def test_activated_project_operational_wake_observes_first_send_without_replay(
-        project_wake, request, monkeypatch, capsys, readback):
+        project_wake, request, monkeypatch, capsys, transport, readback):
     from itertools import count
+    from ai_commerce.remote import worker
 
     f = request.getfixturevalue("synthetic_project_activation")
     doorbell = r.cdp_doorbell
     old = f.add_page("https://chatgpt.com/c/" + f.link.rsplit("/", 1)[1], "d" * 32)
     old.draft = "owner draft"
     assert f.activate() == r._PROJECT_ACTIVATED
+    if transport == "agy":
+        historical = json.loads(f.config.read_bytes())
+        pins = historical["ui_delivery"]["agy"]
+        pins.pop("model")
+        pins.pop("effort")
+        pins["skill_sha256"] = historical[r._PROJECT_WAKE]["agy_skill_sha256"] = "a" * 64
+        f.supervisor.i["save"](f.config, historical)
+        executable = Path(pins["executable"])
+        executable.write_bytes(_synthetic_project_exe(b"AGY updated after activation"))
+        f.skill.write_bytes(b"stale installed instructions")
     config_bytes = f.config.read_bytes()
+    if transport == "agy":
+        assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+        assert f.config.read_bytes() == config_bytes
     runtime = r._read_runtime_config(f.config, f.root)
     selection = f.expected
     assert runtime.project == selection
@@ -11032,6 +11069,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
     server = f.slugged.rsplit("/", 1)[0] + "/" + uuid
     canonical = f.link.rsplit("/", 1)[0] + "/" + uuid
     events = []
+    invocations = []
     late_visible = False
     checks = 0
 
@@ -11110,22 +11148,61 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleep_for))
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_wake.project_ui)
-    monkeypatch.setattr(r, "_launch_agy", lambda *_args, **_kwargs: r._AgyOutcome("AGY_LAUNCH_NOT_ATTEMPTED", 0))
 
     def saved_wake():
         with closing(sqlite3.connect(runtime.journal.path)) as db:
             row, = db.execute("SELECT record FROM project_wakes").fetchone()
         return json.loads(row)
 
-    result = r._run_project_wake(chrome, health)
+    if transport == "agy":
+        def popen(argv, *, cwd, env, **kwargs):
+            assert argv[-1] == r._AGY_POWERSHELL and "--sandbox" in argv[-1]
+            assert cwd == f.workspace and env["AI_COMMERCE_WAKE_AGY_EXE"] == str(executable)
+            assert env["AI_COMMERCE_WAKE_AGY_MODEL"] == "gemini-4-hydrogen-low"
+            assert env["AI_COMMERCE_WAKE_AGY_EFFORT"] == "low"
+            prompt = env["AI_COMMERCE_WAKE_AGY_PROMPT"]
+            assert not prompt.startswith("/") and "Never open" in prompt
+            envelope = json.loads(prompt.splitlines()[-1])
+            saved = saved_wake()
+            assert saved["phase"] == "SEND_RESERVED" and saved["document"]
+            action = envelope["action_args"]
+            assert envelope["action_script"] == doorbell._PROJECT_AGY_ACTION
+            assert action["url"] == selection.project_url and action["documentClock"] == 1900
+            assert r.bytes_digest(action["text"].encode("ascii")) == saved["payload_sha256"]
+            invocations.append(envelope["event_key"])
+            fresh = f.context.pages[-1]
+            assert fresh.text is None and fresh.url == selection.project_url
+            fresh.text = action["text"]
+            fresh.url = server
+            events.extend(("stage", "send"))
+            if readback == "wrong-document":
+                fresh.clock += 1
+            report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
+                      "response": {"event_key": envelope["event_key"], "outcome": "HOLD"}}
+            return SimpleNamespace(stdout=io.BytesIO(json.dumps(report).encode()), stderr=io.BytesIO(),
+                                   poll=lambda: 0, returncode=0)
+
+        monkeypatch.setattr(r, "subprocess", SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE,
+                                                            DEVNULL=subprocess.DEVNULL))
+        monkeypatch.setattr(r.chrome_acquisition, "_powershell", lambda: f.workspace / "pwsh.exe")
+        monkeypatch.setattr(worker, "_windows_diagnostic_job",
+                            lambda: SimpleNamespace(attach=lambda _: None, close=lambda: None))
+        monkeypatch.setattr(r, "time", SimpleNamespace(time_ns=r.time_ns))
+        monkeypatch.setattr(r, "_launch_agy", f.launch_agy)
+        result = r.run_supervisor(f.config, f.root, max_ticks=1)
+        assert result.chrome_health == "CHROME_OWNED"
+    else:
+        monkeypatch.setattr(r, "_launch_agy", lambda *_args, **_kwargs: r._AgyOutcome("AGY_LAUNCH_NOT_ATTEMPTED", 0))
+        result = r._run_project_wake(chrome, health)
+
     saved = saved_wake()
     if readback not in ("local", "genuine"):
         code = ("PROJECT_USER_TURN_UNVERIFIED" if readback == "late" else
                 "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
-        assert (result.status, result.code) == ("UNKNOWN_EFFECT", code)
+        assert (result.status, result.code) == ("UNKNOWN_EFFECT", "AGY_REPORTED_HOLD" if transport == "agy" else code)
         assert saved["phase"] == "SEND_RESERVED" and saved["chat_url"] is None
         retry = r._run_project_wake(chrome, health)
-        assert (retry.status, retry.code, retry.replayed) == (result.status, result.code, True)
+        assert (retry.status, retry.code, retry.replayed) == (result.status, code, True)
         assert saved_wake() == saved
         if readback == "late":
             late_visible = True
@@ -11142,6 +11219,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         assert saved["turn_ref"] == expected_ref
         assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
     assert saved_wake() == saved and events == ["load", "settled", "stage", "send"]
+    assert len(invocations) == (1 if transport == "agy" else 0)
     assert f.config.read_bytes() == config_bytes and old.draft == "owner draft"
     assert not f.visits and not f.supervisor.requests
     log = capsys.readouterr().err
@@ -11173,8 +11251,10 @@ def test_owned_setup_request_retires_only_with_exact_proof(synthetic_project_act
         record["after"] = created
     if fault == "future-browser":
         monkeypatch.setattr(r, "time_ns", lambda: (created - 116444736000000001) * 100)
+    executable = Path(f.setup["ui_delivery"]["agy"]["executable"])
+    image = executable.read_bytes()
     if fault == "later-agy-hold":
-        f.skill.write_bytes(b"existing invalid skill")
+        executable.write_bytes(b"invalid PE")
     raw = f.deployment[key] = r._continuity_json(record)
     changed = r._continuity_json(dict(record, after=record["after"] - 1))
     s.slot.pending = True
@@ -11208,10 +11288,10 @@ def test_owned_setup_request_retires_only_with_exact_proof(synthetic_project_act
     monkeypatch.setattr(acq, "_clean_record_pending", pending)
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", save)
     if fault == "later-agy-hold":
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_SKILL_SETUP_REQUIRED$"):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
             f.activate(authorize)
         assert writes == ["LaunchPending", key] and key not in f.deployment
-        f.skill.write_bytes(r._PROJECT_AGY_PROCEDURE.encode("utf-8"))
+        executable.write_bytes(image)
         assert f.activate() == r._PROJECT_ACTIVATED and writes == ["LaunchPending", key]
     else:
         assert f.activate(authorize) == r._LAUNCH_UNKNOWN
@@ -11373,7 +11453,7 @@ def test_rebind_retires_only_attested_previous_configured_setup(synthetic_projec
     assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
     assert len(s.requests) == 1 and key not in f.deployment and f.visits == []
     assert f.context.pages[-1] is other and other.url == "https://example.test/unrelated"
-    assert f.skill.read_bytes() == r._PROJECT_AGY_PROCEDURE.encode("utf-8")
+    assert not f.skill.exists()
     path, config_pin = r._resolve_runtime_config(f.root, owner=f.owner, observe_only=True, protected=True,
                                                  deployment_only=True)
     assert path == f.config and r._deployment_config(path, f.root, f.owner)[0] == config_pin
@@ -11818,13 +11898,11 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(agy))
         monkeypatch.setattr(r, "_project_agy_user_env", lambda: pytest.fail("Process override read HKCU"))
     elif selection == "user-pins":
-        monkeypatch.setattr(r, "_project_agy_user_env", lambda: json.dumps(agy))
+        monkeypatch.setattr(r, "_project_agy_user_env",
+                            lambda: json.dumps(dict(agy, executable_sha256="0" * 64)))
         with monkeypatch.context() as explicit:
             explicit.setenv(r._PROJECT_AGY_ENV, '{"workspace":')
             hold(owner_selection_required)
-        with monkeypatch.context() as explicit:
-            explicit.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(agy, executable_sha256="0" * 64)))
-            hold(prerequisite_unverified)
     elif selection == "user-workspace":
         monkeypatch.setattr(r, "_project_agy_user_env", lambda: json.dumps({"workspace": agy["workspace"]}))
         for invalid, stage in ((f.workspace / "missing", "MISSING"),
@@ -11920,12 +11998,9 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     assert runtime.journal.path == f.journal and not f.journal.exists()
     procedure = r._PROJECT_AGY_PROCEDURE.encode("utf-8")
     assert runtime.raw["ui_delivery"]["agy"] == dict(agy, skill_sha256=r.bytes_digest(procedure))
-    assert skill.read_bytes() == procedure
-    assert r._agy_local_paths(runtime, runtime.raw["ui_delivery"]["agy"], project=True) == (
-        Path(agy["executable"]), Path(agy["workspace"]),
-    )
+    assert not skill.exists()
     if os.name == "nt":
-        for path in (skill.parent, skill, mcp.parent, mcp):
+        for path in (mcp.parent, mcp):
             with pytest.raises(r.HandoffBlocked, match="^HANDOFF_PERMISSIONS_INVALID$"):
                 r._private_identity(path)
     if selection == "default-workspace":
@@ -11937,10 +12012,10 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         visits = f.visits[:]
         assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
         assert f.visits == visits and not f.deployment and not f.journal.exists()
-        assert f.config.read_bytes() == config_bytes and skill.read_bytes() == procedure
+        assert f.config.read_bytes() == config_bytes and not skill.exists()
         assert f.chrome.read_bytes() == chrome_bytes
         assert set(f.owner[0].iterdir()) == owner_entries
-        assert set(base.iterdir()) == base_entries | {base / ".agents"}
+        assert set(base.iterdir()) == base_entries
     assert mcp.read_bytes() == mcp_bytes and f.supervisor.requests == []
     assert (historical.read_bytes(), legacy_journal.read_bytes()) == history
     assert list(empty_enrollment.iterdir()) == []
@@ -11964,9 +12039,17 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
         with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
             f.activate()
     mcp.write_text(json.dumps({"mcpServers": {"wake-browser": selected}}), encoding="utf-8")
-    script.write_bytes(b"changed script")
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
+    config_bytes = f.config.read_bytes()
+    node.write_bytes(_synthetic_project_exe(b"updated Node at the selected path"))
+    script.write_bytes(b"updated MCP script at the selected path")
+    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    assert f.config.read_bytes() == config_bytes
+
+    script.unlink()
+    with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_unverified}$"):
         f.activate()
+    assert f"PROJECT_ACTIVATION AGY_LOCAL_MCP_MISSING {prerequisite_unverified}" in capsys.readouterr().err
+    assert f.config.read_bytes() == config_bytes and not f.journal.exists() and not skill.exists()
 
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
@@ -12721,12 +12804,11 @@ def test_project_wake_duplicate_server_association_remains_unknown(project_wake)
 
 
 @pytest.mark.parametrize(("agy_code", "fault", "expected"), [
-    ("AGY_REPORTED_SEND", None, r._UI_TURN_RECONCILED),
     ("AGY_LAUNCH_NOT_ATTEMPTED", None, r._UI_TURN_OBSERVED),
     ("AGY_WINDOWS_PROCESS_QUOTA", "TARGET_PAGE_CHANGED", "TARGET_PAGE_CHANGED"),
     ("AGY_PERMISSION_REQUIRED", None, "AGY_PERMISSION_REQUIRED"),
-    ("AGY_REPORTED_HOLD", None, "AGY_REPORTED_HOLD"),
-    ("AGY_TIMEOUT", None, "AGY_TIMEOUT"),
+    *[(code, None, result) for code in sorted(r._AGY_UNCERTAIN)
+      for result in (code, r._UI_TURN_RECONCILED)],
 ])
 def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payload(
         project_wake, monkeypatch, agy_code, fault, expected):
@@ -12739,6 +12821,15 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
     alias = f.selection.project_id + "-ai-commerce"
     f.config[r._PROJECT_WAKE]["chat_route_alias"] = alias
     messages = []
+    observations = []
+    project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
+
+    def observe(adapter, **kwargs):
+        if kwargs.get("observe"):
+            observations.append(kwargs["message"])
+        return project_ui(adapter, **kwargs)
+
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
 
     def launch(runtime, config, request, marker, surface, expiry, stop, revalidate, **kwargs):
         revalidate()
@@ -12751,7 +12842,7 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
         assert envelope["action_args"]["url"] == f.selection.project_url
         message = envelope["action_args"]["text"]
         assert r.bytes_digest(message.encode("ascii")) == row["payload_sha256"]
-        if agy_code == "AGY_REPORTED_SEND":
+        if expected == r._UI_TURN_RECONCILED:
             f.turns[message] = (f"https://chatgpt.com/g/{alias}/c/00000000-0000-0000-0000-000000000099",
                                 "fixture-agy-turn")
         messages.append(message)
@@ -12759,7 +12850,8 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
         return r._AgyOutcome(agy_code, 0)
 
     monkeypatch.setattr(r, "_launch_agy", launch)
-    assert f.run().code == expected
+    result = f.run()
+    assert result.code == expected
     assert len(f.opened) == len(messages) == 1
     assert f.sent == (messages if agy_code == "AGY_LAUNCH_NOT_ATTEMPTED" else [])
     if expected in (r._UI_TURN_OBSERVED, r._UI_TURN_RECONCILED):
@@ -12768,5 +12860,105 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
         assert row["selection"]["chat_route_alias"] == alias
         manifest = json.loads(messages[0].splitlines()[1])
         assert manifest["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
-    if agy_code in ("AGY_REPORTED_HOLD", "AGY_TIMEOUT"):
+    assert observations == (messages if agy_code in r._AGY_UNCERTAIN else [])
+    if expected in r._AGY_UNCERTAIN:
+        assert result.status == "UNKNOWN_EFFECT"
+        saved = f.rows()
         assert f.run().status == "UNKNOWN_EFFECT" and len(messages) == 1 and not f.sent
+        assert f.rows() == saved
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    (None, "AGY_REPORTED_SEND"),
+    ("agy-update", "AGY_EXECUTABLE_CHANGED_DURING_ATTEMPT"),
+    ("node-update", "AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT"),
+    ("script-update", "AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT"),
+    ("command-update", "AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT"),
+    ("missing", "AGY_EXECUTABLE_MISSING"),
+    ("invalid", "AGY_EXECUTABLE_INVALID"),
+    ("other-path", "AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID"),
+    ("other-endpoint", "AGY_WAKE_BROWSER_ENDPOINT_INVALID"),
+    ("prompt-limit", "AGY_PROMPT_LIMIT"),
+])
+def test_project_agy_launch_pins_current_installation_for_one_attempt(
+        synthetic_project_activation, monkeypatch, fault, code):
+    from ai_commerce.remote import worker
+
+    f = synthetic_project_activation
+    selected = {key: value for key, value in f.setup["ui_delivery"]["agy"].items() if key != "skill_sha256"}
+    agy = Path(selected["executable"])
+    node = f.workspace / "node.exe"
+    script = f.workspace / "chrome-devtools-mcp.js"
+    node.write_bytes(_synthetic_project_exe(b"original Node"))
+    script.write_bytes(b"original MCP")
+    selected["local_mcp"] = {"node": str(node), "node_sha256": r.bytes_digest(node.read_bytes()),
+                             "script": str(script), "script_sha256": r.bytes_digest(script.read_bytes())}
+    monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(selected))
+    server = {"command": str(node), "args": [str(script), "--browser-url=http://127.0.0.1:9444",
+                                             "--no-usage-statistics"]}
+    mcp = f.workspace / ".agents/mcp_config.json"
+
+    def save_server():
+        f.supervisor.i["save"](mcp, {"mcpServers": {"wake-browser": server}})
+
+    save_server()
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    config = runtime.raw["ui_delivery"]["agy"]
+    assert config["local_mcp"] == selected["local_mcp"]
+    config_bytes = f.config.read_bytes()
+    f.skill.unlink()
+    agy.write_bytes(_synthetic_project_exe(b"updated AGY"))
+    node.write_bytes(_synthetic_project_exe(b"updated Node"))
+    script.write_bytes(b"updated MCP")
+    if fault == "missing":
+        agy.unlink()
+    elif fault == "invalid":
+        agy.write_bytes(b"not a PE")
+    elif fault == "other-path":
+        other = f.workspace.parent / script.name
+        other.write_bytes(script.read_bytes())
+        server["args"][0] = str(other)
+        save_server()
+    elif fault == "other-endpoint":
+        server["args"][1] = "--browser-url=http://127.0.0.1:9333"
+        save_server()
+
+    def revalidate():
+        if fault == "agy-update":
+            agy.write_bytes(_synthetic_project_exe(b"AGY changed during attempt"))
+        elif fault == "node-update":
+            node.write_bytes(_synthetic_project_exe(b"Node changed during attempt"))
+        elif fault == "script-update":
+            script.write_bytes(b"MCP changed during attempt")
+        elif fault == "command-update":
+            server["command"] = "node"
+            save_server()
+
+    prefix = b"[AI COMMERCE PROJECT DECISION WAKE]\n"
+    # Dense escaping can exceed the independent launch bound even at the adapter's byte limit.
+    payload = prefix + (b"\\" if fault == "prompt-limit" else b"x") * (8192 - len(prefix))
+    request = r._ProjectDoorbell(runtime.registration.binding, runtime.project, "a" * 64, payload)
+    surface = r.cdp_doorbell.LocalUISurface("b" * 64, 1900, ())
+    invocations = []
+
+    def popen(*args, **kwargs):
+        child_env = kwargs["env"]
+        invocations.append(child_env["AI_COMMERCE_WAKE_AGY_EXE"])
+        prompt = child_env["AI_COMMERCE_WAKE_AGY_PROMPT"]
+        assert len(prompt) <= 24_000
+        assert json.loads(prompt.splitlines()[-1])["action_args"]["text"].encode("ascii") == payload
+        report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
+                  "response": {"event_key": request.event_key, "outcome": "SEND_ATTEMPTED"}}
+        return SimpleNamespace(stdout=io.BytesIO(json.dumps(report).encode()), stderr=io.BytesIO(),
+                               poll=lambda: 0, returncode=0)
+
+    monkeypatch.setattr(r, "subprocess", SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL))
+    monkeypatch.setattr(r.chrome_acquisition, "_powershell", lambda: f.workspace / "pwsh.exe")
+    monkeypatch.setattr(worker, "_windows_diagnostic_job",
+                        lambda: SimpleNamespace(attach=lambda _: None, close=lambda: None))
+    expiry = r.time.time_ns() // 1_000_000 + 60_000
+    outcome = f.launch_agy(runtime, config, request, None, surface, expiry, lambda: False,
+                           revalidate, account_id=None, revalidate_running=lambda: None)
+    assert outcome.code == code and invocations == ([str(agy)] if fault is None else [])
+    assert f.config.read_bytes() == config_bytes and not f.journal.exists() and not f.skill.exists()

@@ -4258,9 +4258,7 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
                 "config": str(self.config), "nonce": nonce, **self.source_commitment}
 
     def deployment_intent(self, nonce):
-        intent = self.intent(nonce)
-        intent.pop("source_eols", None)
-        return {**intent, "comment": self.approval["comment"]["id"]}
+        return {**self.intent(nonce), "comment": self.approval["comment"]["id"]}
 
     def start_healthy(self, nonce):
         self.state = self.instance
@@ -6874,6 +6872,30 @@ $out | ConvertTo-Json -Compress
         self.state = "READY"
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
         self.assertNotIn("install", self.modes)
+
+    def test_standard_deploy_preserves_source_layout_and_comment_across_start_and_reuse(self):
+        # Two sorted runtime files, the first LF and the second CRLF.
+        self.source_commitment = {"source_eols": "CQ"}
+
+        def source_probe(acq, sha, *, pin_runtime, runtime_commitment=None):
+            self.assertEqual((acq, sha, pin_runtime), (acquisition, self.sha, True))
+            if runtime_commitment is not None:
+                runtime_commitment.update(self.source_commitment)
+            return self.source
+
+        self.mock(hostops, "_persistent_clean_source", side_effect=source_probe)
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        pending = [raw for name, raw in (entry.args for entry in self.store.call_args_list)
+                   if name == "StartPending" and raw is not None]
+        start, settled = map(hostops._parse_supervisor_intent, pending)
+        self.assertEqual(start, self.deployment_intent(start["nonce"]))
+        self.assertEqual(settled, {**start, "instance": self.instance})
+        raw_run = self.values["Run"]
+        self.assertEqual(hostops._parse_supervisor_intent(raw_run, require_instance=True), settled)
+        self.assertEqual(hostops._decode_supervisor_eols(settled["source_eols"]), b"\x09")
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        self.assertEqual(self.values["Run"], raw_run)
+        self.launch.assert_called_once()
 
     def test_protected_rerun_reconciles_live_task_and_preserves_a_stopped_run(self):
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
