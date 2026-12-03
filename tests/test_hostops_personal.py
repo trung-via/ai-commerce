@@ -11870,5 +11870,131 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
     assert result.returncode == 0, result.stderr
 
 
+
+def test_persistent_wake_protected_workflow_sanitizer_offline(tmp_path):
+    """Exercise PE06's real consumer, with Python-generated closed receipts and no native effects."""
+    import os
+    import shutil
+    import subprocess
+    from ai_commerce.wakehub_runtime import runner as runtime
+
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node and os.name == "nt" and os.environ.get("RUNNER_TEMP"):
+        runner_root = Path(os.environ["RUNNER_TEMP"]).parents[1]
+        for version in ("node24", "node20"):
+            candidate = runner_root / "externals" / version / "bin" / "node.exe"
+            if candidate.is_file():
+                node = str(candidate)
+                break
+    assert node, "Node required for protected workflow sanitizer proof"
+    workflow = (MODULE.parents[3] / ".github/workflows/issue-ingress.yml").read_text(encoding="utf-8")
+    host = workflow.split("  hostops-d5-carrier:", 1)[0]
+    assert host.count("          script: |") == 1
+    assert "HOSTOPS_AGY_PERSISTENT_WAKE_TRIAL_DISPATCH: ''" in host
+    assert "$env:HOSTOPS_AGY_PERSISTENT_WAKE_TRIAL_DISPATCH = 'AgyPersistentWakeTrial.v1'" in host
+    assert "$operation -ceq 'agy_persistent_wake_trial' -and $env:GITHUB_RUN_ATTEMPT -ceq '1'" in host
+    assert "_SUPERVISOR_ACTIVATE_PROJECT, _PERSISTENT_WAKE_TRIAL" in host
+    assert "personal-hostops-persistent-wake-trial-{0}-1.json" in host
+    script = "\n".join(line[12:] if line.startswith("            ") else line
+                       for line in host.split("          script: |\n", 1)[1].splitlines())
+    encode = lambda value: json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+    owner = {"login": "trung-via", "id": 17, "type": "User"}
+    sha = "a" * 40
+    operation = hostops._PERSISTENT_WAKE_TRIAL
+    ctx = {"eventName": "issue_comment", "ref": "refs/heads/main", "actor": owner["login"],
+           "repo": {"owner": owner["login"], "repo": "ai-commerce"}, "sha": sha,
+           "issue": {"number": 19}, "payload": {"action": "created", "sender": owner,
+           "repository": {"full_name": "trung-via/ai-commerce", "private": False, "owner": owner},
+           "issue": {"number": 19, "user": owner, "state": "open", "title": "[HOSTOPS WRITE] test",
+                     "body": encode({"schema": hostops.SCHEMA, "operation": operation, "parameters": {}})},
+           "comment": {"id": 23, "user": owner, "body": "APPROVE WRITE #19",
+                       "created_at": "2026-12-03T00:00:00Z", "updated_at": "2026-12-03T00:00:00Z"}}}
+    binding = {"schema": "AgyPersistentWakeTrial.v1", "operation": operation,
+               "issue_number": 19, "approval_comment_id": 23, "source_sha": sha,
+               "workflow_sha": sha, "run_id": "42", "run_attempt": "1"}
+    turns = [runtime._persistent_wake_turn(name) for name in ("A", "B")]
+    for turn in turns:
+        turn.update(status="VERIFIED", elapsed_ms=70000, first_event_ms=20, terminal_ms=70000,
+                    first_tool_event_ms=40000, tool_update_count=6, total_tokens=20000,
+                    usage_scope="UNKNOWN", **dict.fromkeys(runtime._PERSISTENT_WAKE_PROOFS, 1))
+    observed = {**binding, **runtime._validate_persistent_wake_result(
+        runtime._persistent_wake_result("TWO_TURNS_VERIFIED", turns))}
+    cases = []
+    def add(row, accepted=True, context=None, raw=None, generic=False, **env):
+        cases.append({"row": copy.deepcopy(row), "accepted": accepted,
+                      "ctx": copy.deepcopy(ctx if context is None else context),
+                      "raw": raw, "generic": generic, "env": env})
+    add(observed)
+    exact_count = copy.deepcopy(observed)
+    exact_count["turns"][0]["send_attempt_count"] = 1
+    add(exact_count)
+    for code in runtime._PERSISTENT_WAKE_HOLDS:
+        add({**binding, **runtime._validate_persistent_wake_result(runtime._persistent_wake_result(code))})
+    uncertain = copy.deepcopy(turns)
+    uncertain[0]["status"] = "UNKNOWN"
+    uncertain[1] = runtime._persistent_wake_turn("B")
+    add({**binding, **runtime._validate_persistent_wake_result(
+        runtime._persistent_wake_result("TRIAL_UNCERTAIN", uncertain))})
+    for mutation in ({"schema": "OTHER"}, {"trial": "OTHER"}, {"status": "HOLD"}, {"request_count": 1},
+                     {"same_session": False}, {"run_id": "43"}, {"run_attempt": "2"}, {"workflow_sha": "b"*40},
+                     {"source_sha": "b"*40}, {"approval_comment_id": 24}, {"issue_number": 20},
+                     {"code": "PRIVATE"}, {"private_path": "SECRET"}):
+        add(dict(observed, **mutation), False)
+    for mutation in ({"send_attempt_count": 2}, {"send_attempt_count": 0}, {"send_attempt_count": True},
+                     {"assistant_witness_count": 0}, {"terminal_ms": None}, {"elapsed_ms": 120001},
+                     {"tool_update_count": None}, {"usage_scope": "KNOWN"}, {"private": "SECRET"}):
+        invalid = copy.deepcopy(observed)
+        invalid["turns"][0].update(mutation)
+        add(invalid, False)
+    add(dict(observed, turns=[runtime._persistent_wake_turn("A"), observed["turns"][1]]), False)
+    add(None, False)
+    add(observed, False, GITHUB_RUN_ATTEMPT="2")
+    add(observed, False, HOSTOPS_NATIVE_WORKFLOW_SHA="b"*40)
+    add(observed, False, raw=encode(observed).replace('"request_count":2', '"request_count":2,"request_count":2'))
+    add(observed, False, generic=True)
+    invalid_context = copy.deepcopy(ctx)
+    invalid_context["payload"]["comment"]["body"] = "APPROVE WRITE #20"
+    add(observed, False, context=invalid_context)
+    invalid_context = copy.deepcopy(ctx)
+    invalid_context["payload"]["issue"]["body"] = encode(
+        {"schema": hostops.SCHEMA, "operation": operation, "parameters": {"unexpected": True}})
+    add(observed, False, context=invalid_context)
+    invalid_context = copy.deepcopy(ctx)
+    invalid_context["payload"]["sender"] = {"login": owner["login"], "id": 99, "type": "User"}
+    add(observed, False, context=invalid_context)
+    harness = r"""
+const fs = require('fs'), path = require('path');
+const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+(async () => {
+  const run = new AsyncFunction('context','github','core','require',data.script);
+  const dir = process.argv[3], file = path.join(dir,'personal-hostops-persistent-wake-trial-42-1.json');
+  const generic = path.join(dir,'personal-hostops-result.json');
+  for (const [i,c] of data.cases.entries()) {
+    Object.assign(process.env, {RUNNER_TEMP:dir,GITHUB_RUN_ID:'42',GITHUB_RUN_ATTEMPT:'1',
+      GITHUB_TRIGGERING_ACTOR:'trung-via',HOSTOPS_NATIVE_WORKFLOW_SHA:'a'.repeat(40)},c.env);
+    for (const p of [file,generic]) if (fs.existsSync(p)) fs.unlinkSync(p);
+    if (c.row !== null) fs.writeFileSync(c.generic ? generic : file,c.raw ?? JSON.stringify(c.row)+'\n');
+    const comments = [], failures = [];
+    await run(c.ctx,{rest:{issues:{createComment:async x=>comments.push(x)}}},
+      {setFailed:x=>failures.push(x)},require);
+    if (c.accepted) {
+      if (failures.length || comments.length !== 1 || comments[0].issue_number !== 19 ||
+          comments[0].body !== 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n'+JSON.stringify(c.row))
+        throw new Error('accepted case '+i+' failed');
+    } else if (comments.length || failures.length !== 1 ||
+               failures[0] !== 'INVALID_PUBLIC_AGY_PERSISTENT_WAKE_TRIAL_RECEIPT')
+      throw new Error('negative case '+i+' failed');
+  }
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    js = tmp_path / "verify.cjs"
+    data = tmp_path / "cases.json"
+    js.write_text(harness, encoding="utf-8")
+    data.write_text(encode({"script": script, "cases": cases}), encoding="utf-8")
+    result = subprocess.run([node, str(js), str(data), str(tmp_path)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
 if __name__ == "__main__":
     unittest.main()
