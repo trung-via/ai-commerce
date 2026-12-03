@@ -3500,7 +3500,8 @@ def _deploy_protected_supervisor(event):
         fresh = (os.environ["GITHUB_RUN_ATTEMPT"] == "1" and runtime._github_id(approval)
                  and approval <= 2**53 - 1)
         failure = "SOURCE_CUSTODY_UNVERIFIED"
-        source = _supervisor_source(runtime, acquisition, sha)
+        commitment = {}
+        source = _supervisor_source(runtime, acquisition, sha, runtime_commitment=commitment)
 
         failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
         with runtime._supervisor_slot(runtime._SUPERVISOR_DEPLOY_MUTEX):
@@ -3660,6 +3661,7 @@ def _deploy_protected_supervisor(event):
                 deny("SUPERVISOR_START_NOT_ATTEMPTED")
             if state == "BUSY":
                 deny(failure)
+            start_pins = _supervisor_start_pins(runtime, {**pins, "comment": approval}, commitment)
 
             def stopped(state):
                 return (state in {"READY", "PRIOR_READY"} and not runtime._supervisor_active()
@@ -3801,9 +3803,8 @@ def _deploy_protected_supervisor(event):
             if upgrade is not None:
                 upgrade.update(nonce=nonce, start_comment=approval, target=target(pins), target_sha=sha)
                 remember_upgrade()
-            intent = _supervisor_start_pins(runtime, {**pins, "comment": approval}, {})
-            pending = json.dumps({**intent, "nonce": nonce})
-            intent["nonce"] = nonce
+            intent = {**start_pins, "nonce": nonce}
+            pending = json.dumps(intent)
             store("StartPending", pending)
             if read("StartPending") != pending:
                 deny(failure)
