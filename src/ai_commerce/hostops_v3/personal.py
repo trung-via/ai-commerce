@@ -62,9 +62,6 @@ _SUPERVISOR_CHAT_WRITES = (_SUPERVISOR_PREPARE_CHAT, _SUPERVISOR_ENROLL_CHAT)
 _SUPERVISOR_ACTIVATE_PROJECT = "activate_wakehub_project"
 _PROJECT_DISPATCH_ENV = "HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH"
 _PROJECT_DISPATCH = "WakeHubProjectActivation.v1"
-_PERSISTENT_WAKE_TRIAL = "agy_persistent_wake_trial"
-_PERSISTENT_WAKE_DISPATCH_ENV = "HOSTOPS_AGY_PERSISTENT_WAKE_TRIAL_DISPATCH"
-_PERSISTENT_WAKE_SCHEMA = "AgyPersistentWakeTrial.v1"
 # Bound the full GitHub webhook envelope, including runner indentation, at 25 MiB.
 _PROJECT_ACTIVATION_MAX_EVENT_BYTES = 26_214_400
 _SUPERVISOR_CONFIG_PROBE = "wakehub_supervisor_config_probe"
@@ -268,8 +265,7 @@ def parse_event(event, mode):
                 deny("INVALID_PARAMETERS")
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
-        elif operation in (*_CLEAN_TASK_WRITES, _SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY,
-                           _PERSISTENT_WAKE_TRIAL):
+        elif operation in (*_CLEAN_TASK_WRITES, _SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY):
             if params:
                 deny("INVALID_PARAMETERS")
             if operation not in _CLEAN_TASK_WRITES and number > 2**53 - 1:
@@ -4205,104 +4201,6 @@ def _write_project_activation(event, receipt, output):
             stream.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
         return 0 if result["status"] == "OBSERVED" else 2
     except (Denied, OSError):
-        return 2
-
-
-def _persistent_wake_dispatch(event, output):
-    if os.environ.get(_PERSISTENT_WAKE_DISPATCH_ENV) != _PERSISTENT_WAKE_SCHEMA:
-        deny("PROTECTED_HOSTOPS_ONLY")
-    _require_protected_clean_runner("issue_comment")
-    sha = _protected_clean_workflow_sha()
-    run_id = os.environ.get("GITHUB_RUN_ID", "")
-    temp = _exec_v1_runner_temp()
-    if (os.environ.get("HOSTOPS_NATIVE_WORKFLOW_SHA") != sha
-            or re.fullmatch(r"[1-9][0-9]{0,19}", run_id) is None
-            or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
-            or Path(os.environ.get("RUNNER_TEMP", "")) != temp
-            or output != temp / f"personal-hostops-persistent-wake-trial-{run_id}-1.json"
-            or not _exec_v1_no_reparse(output.parent)):
-        deny("PROTECTED_HOSTOPS_ONLY")
-    event_path = _fixed_runner_event_path(os.environ["GITHUB_EVENT_PATH"], os.environ)
-    if _exec_v1_read_event(event_path, max_bytes=_PROJECT_ACTIVATION_MAX_EVENT_BYTES) != event:
-        deny("PROTECTED_HOSTOPS_ONLY")
-    request = parse_event(event, "write")
-    comment_id = event["comment"].get("id")
-    if (request["operation"] != _PERSISTENT_WAKE_TRIAL or type(comment_id) is not int
-            or not 0 < comment_id <= 2**53 - 1):
-        deny("PROTECTED_HOSTOPS_ONLY")
-    return {"schema": _PERSISTENT_WAKE_SCHEMA, "operation": _PERSISTENT_WAKE_TRIAL,
-            "issue_number": request["issue_number"], "approval_comment_id": comment_id,
-            "source_sha": sha, "workflow_sha": sha, "run_id": run_id, "run_attempt": "1"}
-
-
-def _persistent_wake_outcome(event, output, binding):
-    from ai_commerce.remote import chrome_acquisition as acquisition
-    from ai_commerce.wakehub_runtime import runner as runtime
-
-    failure = "APPROVAL_UNVERIFIED"
-    try:
-        comment, issue = event["comment"], event["issue"]
-        owner_id = event["repository"]["owner"].get("id")
-        if (not runtime._github_id(owner_id) or not runtime._github_id(issue.get("id"))
-                or comment.get("created_at") != comment.get("updated_at")
-                or any(user.get("id") != owner_id or user.get("type") != "User"
-                       for user in (issue["user"], comment["user"], event["sender"]))):
-            deny(failure)
-        issued = int(runtime._timestamp(comment.get("created_at"))) * 1000
-        approval = {"issue_number": binding["issue_number"], "issue_id": issue["id"], "owner_id": owner_id,
-                    "comment_id": binding["approval_comment_id"], "issued_ms": issued,
-                    "expires_ms": issued + runtime._ENROLLMENT_LEASE_MS}
-
-        def verify_approval():
-            if not runtime._enrollment_intent_fresh(approval):
-                deny("APPROVAL_EXPIRED")
-            runtime._verify_owner_write_issue(approval, _PERSISTENT_WAKE_TRIAL, {}, "APPROVAL_UNVERIFIED")
-            if not runtime._enrollment_intent_fresh(approval):
-                deny("APPROVAL_EXPIRED")
-
-        verify_approval()
-        failure = "SOURCE_CUSTODY_UNVERIFIED"
-        sha = binding["source_sha"]
-        source = _supervisor_source(runtime, acquisition, sha)
-        failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
-        owner, desktop = runtime._supervisor_owner_session()
-        if acquisition._native_operator(protocol_only=True) != owner:
-            deny(failure)
-    except Exception as exc:
-        code = "APPROVAL_EXPIRED" if isinstance(exc, Denied) and str(exc) == "APPROVAL_EXPIRED" else failure
-        return runtime._persistent_wake_result(code)
-
-    def authorize_request():
-        verify_approval()
-        try:
-            if (_persistent_wake_dispatch(event, output) != binding
-                    or _supervisor_source(runtime, acquisition, sha) != source):
-                deny("SOURCE_CUSTODY_UNVERIFIED")
-        except Exception:
-            deny("SOURCE_CUSTODY_UNVERIFIED")
-        try:
-            if (runtime._supervisor_owner_session() != (owner, desktop)
-                    or acquisition._native_operator(protocol_only=True) != owner):
-                deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
-        except Exception:
-            deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
-
-    return runtime._run_persistent_wake_trial(ROOTS["workspace"], owner, desktop, sha,
-                                             approval["expires_ms"], authorize_request)
-
-
-def _write_persistent_wake_trial(event, output):
-    try:
-        binding = _persistent_wake_dispatch(event, output)
-        from ai_commerce.wakehub_runtime import runner as runtime
-
-        # A duplicate runner invocation must not reach even the owner preflight.
-        with output.open("x", encoding="utf-8", newline="\n") as stream:
-            outcome = _persistent_wake_outcome(event, output, binding)
-            result = {**binding, **runtime._validate_persistent_wake_result(outcome)}
-            stream.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
-        return 0 if result["status"] == "OBSERVED" else 2
-    except (Denied, OSError, KeyError, ValueError):
         return 2
 
 
@@ -8989,7 +8887,7 @@ def perform(request):
         if type(params) is not dict or params:
             deny("INVALID_PARAMETERS")
         return _clean_autostart_receipt("PROTECTED_HOSTOPS_ONLY", operation=op)
-    if op in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, _PERSISTENT_WAKE_TRIAL):
+    if op in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
         deny("PROTECTED_HOSTOPS_ONLY")
     if op in (_SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY, _SUPERVISOR_CONFIG_PROBE, _SUPERVISOR_TASK_PROBE):
         if type(params) is not dict or params:
@@ -9139,8 +9037,6 @@ def main():
             result = _recover_protected_supervisor_health_only(event)
         elif request["operation"] in _SUPERVISOR_CHAT_WRITES:
             result = _enroll_protected_supervisor_chat(event)
-        elif request["operation"] == _PERSISTENT_WAKE_TRIAL:
-            return _write_persistent_wake_trial(event, Path(args.output))
         elif request["operation"] == _SUPERVISOR_ACTIVATE_PROJECT:
             result = _project_activation_receipt(request, event)
             output = Path(args.output)
