@@ -71,7 +71,6 @@ jobs:
           HOSTOPS_NATIVE_WORKFLOW_SHA: ${{ github.workflow_sha }}
           HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH: ''
           HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH: ''
-          HOSTOPS_AGY_PERSISTENT_WAKE_TRIAL_DISPATCH: ''
         run: |
           $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE "src"
           $receipt = Join-Path $env:RUNNER_TEMP 'personal-hostops-result.json'
@@ -81,11 +80,11 @@ jobs:
             $operation = @'
           import json
           import os
-          from ai_commerce.hostops_v3.personal import _SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, _PERSISTENT_WAKE_TRIAL, parse_event
+          from ai_commerce.hostops_v3.personal import _SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, parse_event
           try:
               with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
                   request = parse_event(json.load(stream), "write")
-              if request["operation"] in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, _PERSISTENT_WAKE_TRIAL):
+              if request["operation"] in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
                   print(request["operation"])
           except Exception:
               pass
@@ -98,10 +97,6 @@ jobs:
               $env:HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH = 'WakeHubProjectActivation.v1'
               $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
               $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-project-activation-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
-            } elseif ($LASTEXITCODE -eq 0 -and $operation -ceq 'agy_persistent_wake_trial' -and $env:GITHUB_RUN_ATTEMPT -ceq '1') {
-              $env:HOSTOPS_AGY_PERSISTENT_WAKE_TRIAL_DISPATCH = 'AgyPersistentWakeTrial.v1'
-              $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
-              $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-persistent-wake-trial-{0}-1.json' -f $env:GITHUB_RUN_ID)
             }
           }
           python -m ai_commerce.hostops_v3.personal --mode "$env:HOSTOPS_PERSONAL_MODE" --output "$receipt"
@@ -283,108 +278,6 @@ jobs:
               });
               return;
             }
-            if (enrollmentOperation === 'agy_persistent_wake_trial') {
-              const owner = context.repo.owner;
-              const reject = () => core.setFailed('INVALID_PUBLIC_AGY_PERSISTENT_WAKE_TRIAL_RECEIPT');
-              const run = process.env.GITHUB_RUN_ID, attempt = process.env.GITHUB_RUN_ATTEMPT;
-              if (context.eventName !== 'issue_comment' || action !== 'created' ||
-                  context.ref !== 'refs/heads/main' || context.actor !== owner ||
-                  process.env.GITHUB_TRIGGERING_ACTOR !== owner || sender?.login !== owner ||
-                  repository?.full_name !== 'trung-via/ai-commerce' || repository.private !== false ||
-                  repository.owner?.login !== owner || issue?.user?.login !== owner ||
-                  issue.state !== 'open' || Object.prototype.hasOwnProperty.call(issue, 'pull_request') ||
-                  typeof issue.title !== 'string' || !issue.title.startsWith('[HOSTOPS WRITE] ') ||
-                  !enrollmentId(issue.number) || issue.number !== context.issue.number ||
-                  comment?.user?.login !== owner || !enrollmentId(comment.id) ||
-                  !enrollmentId(repository.owner?.id) ||
-                  [issue.user, comment.user, sender].some(user => user?.id !== repository.owner.id || user?.type !== 'User') ||
-                  typeof comment.created_at !== 'string' || comment.created_at !== comment.updated_at ||
-                  comment.body !== 'APPROVE WRITE #' + issue.number ||
-                  !enrollmentHex(context.sha, 40) || process.env.HOSTOPS_NATIVE_WORKFLOW_SHA !== context.sha ||
-                  !/^[1-9][0-9]{0,19}$/.test(run) || attempt !== '1' ||
-                  Buffer.byteLength(issue.body, 'utf8') > 12000 ||
-                  !exactEnrollmentKeys(enrollmentRequest, ['schema','operation','parameters']) ||
-                  enrollmentRequest.schema !== 'ai-commerce.personal-hostops.v1' ||
-                  !exactEnrollmentKeys(enrollmentRequest.parameters, [])) {
-                reject();
-                return;
-              }
-              const keys = ['schema','operation','issue_number','approval_comment_id','source_sha','workflow_sha',
-                'run_id','run_attempt','trial','code','status','request_count','same_session','turns'];
-              const holds = ['APPROVAL_EXPIRED','APPROVAL_UNVERIFIED','SOURCE_CUSTODY_UNVERIFIED',
-                'WINDOWS_OWNER_CONTEXT_UNVERIFIED','LANE_UNAVAILABLE','PROJECT_CONFIG_UNVERIFIED',
-                'OWNER_TEMP_UNVERIFIED','PRIOR_TRIAL_PRESENT','CDP_ABSENT','CDP_UNVERIFIED',
-                'CLI_PREFLIGHT_UNVERIFIED','TRIAL_RESERVATION_UNVERIFIED','TRIAL_PROCESS_UNAVAILABLE','TRIAL_DEADLINE'];
-              const metrics = {elapsed_ms:120000,first_event_ms:120000,init_event_ms:120000,
-                first_tool_event_ms:120000,terminal_ms:120000,tool_update_count:2048,send_attempt_count:2048,
-                input_tokens:2147483647,output_tokens:2147483647,total_tokens:2147483647};
-              const proofKeys = ['project_chat_count','user_witness_count','assistant_witness_count'];
-              const turnKeys = ['turn','status',...Object.keys(metrics),'usage_scope',...proofKeys];
-              const validTurn = (turn, name) => {
-                if (!exactEnrollmentKeys(turn, turnKeys) || turn.turn !== name ||
-                    !['NOT_REQUESTED','UNKNOWN','VERIFIED'].includes(turn.status) ||
-                    !Object.entries(metrics).every(([key,max]) => turn[key] === null ||
-                      (Number.isSafeInteger(turn[key]) && turn[key] >= 0 && turn[key] <= max))) return false;
-                const first = turn.first_event_ms, terminal = turn.terminal_ms, elapsed = turn.elapsed_ms;
-                if (!['init_event_ms','first_tool_event_ms','terminal_ms'].every(key => turn[key] === null ||
-                    (first !== null && first <= turn[key] && (elapsed === null || turn[key] <= elapsed)))) return false;
-                if (!(turn.tool_update_count === null && turn.first_tool_event_ms === null ||
-                    turn.tool_update_count !== null && turn.tool_update_count > 0 && turn.first_tool_event_ms !== null)) return false;
-                const hasUsage = ['input_tokens','output_tokens','total_tokens'].some(key => turn[key] !== null);
-                const proofs = proofKeys.map(key => turn[key]);
-                const proved = proofs.every(value => value === 1);
-                const emptyProofs = proofs.every(value => value === 0);
-                if (turn.usage_scope !== (hasUsage ? 'UNKNOWN' : null) || !(proved || emptyProofs) ||
-                    (first !== null && elapsed !== null && first > elapsed) ||
-                    (terminal !== null && elapsed !== terminal) ||
-                    (terminal === null && (hasUsage || !emptyProofs))) return false;
-                if (turn.status === 'NOT_REQUESTED')
-                  return Object.keys(metrics).every(key => turn[key] === null) && emptyProofs;
-                if (turn.status === 'VERIFIED')
-                  return terminal !== null && proved && (turn.send_attempt_count === null || turn.send_attempt_count === 1);
-                return true;
-              };
-              let raw, row;
-              try {
-                const receipt = path.join(process.env.RUNNER_TEMP, 'personal-hostops-persistent-wake-trial-' + run + '-1.json');
-                if (fs.statSync(receipt).size > 4096) throw new Error('OVERSIZE');
-                raw = fs.readFileSync(receipt, 'utf8');
-                row = JSON.parse(raw);
-              } catch (_) {
-                reject();
-                return;
-              }
-              if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
-                  row.schema !== 'AgyPersistentWakeTrial.v1' || row.operation !== enrollmentOperation ||
-                  row.issue_number !== issue.number || row.approval_comment_id !== comment.id ||
-                  row.source_sha !== context.sha || row.workflow_sha !== context.sha ||
-                  row.run_id !== run || row.run_attempt !== attempt ||
-                  row.trial !== 'AGY_PERSISTENT_WAKE_01' ||
-                  !Array.isArray(row.turns) || row.turns.length !== 2 ||
-                  !validTurn(row.turns[0], 'A') || !validTurn(row.turns[1], 'B')) {
-                reject();
-                return;
-              }
-              const [a,b] = row.turns.map(turn => turn.status);
-              const observed = row.code === 'TWO_TURNS_VERIFIED' && a === 'VERIFIED' && b === 'VERIFIED';
-              const uncertain = row.code === 'TRIAL_UNCERTAIN' && a !== 'NOT_REQUESTED';
-              const held = holds.includes(row.code) && a === 'NOT_REQUESTED' && b === 'NOT_REQUESTED';
-              if (!(observed || uncertain || held) ||
-                  row.status !== (observed ? 'OBSERVED' : uncertain ? 'UNKNOWN_EFFECT' : 'HOLD') ||
-                  (b !== 'NOT_REQUESTED' && a !== 'VERIFIED') ||
-                  row.request_count !== row.turns.filter(turn => turn.status !== 'NOT_REQUESTED').length ||
-                  row.same_session !== (b === 'VERIFIED')) {
-                reject();
-                return;
-              }
-              const sanitized = Object.fromEntries(keys.map(key => [key,
-                key === 'turns' ? row.turns.map(turn => Object.fromEntries(turnKeys.map(k => [k,turn[k]]))) : row[key]]));
-              await github.rest.issues.createComment({
-                ...context.repo, issue_number: issue.number,
-                body: 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n' + JSON.stringify(sanitized),
-              });
-              return;
-            }
             const file = path.join(process.env.RUNNER_TEMP, 'personal-hostops-result.json');
             let record = {status:'BLOCKED',code:'NO_NATIVE_RECEIPT'};
             let rawNativeText = null;
@@ -398,10 +291,6 @@ jobs:
                 record = {status:'BLOCKED',code:'INVALID_NATIVE_RECEIPT'};
                 rawNativeText = null;
               }
-            }
-            if (record.operation === 'agy_persistent_wake_trial') {
-              core.setFailed('INVALID_PUBLIC_AGY_PERSISTENT_WAKE_TRIAL_RECEIPT');
-              return;
             }
             if (record.operation === 'activate_wakehub_project') {
               core.setFailed('INVALID_PUBLIC_WAKEHUB_PROJECT_ACTIVATION_RECEIPT');
