@@ -17,6 +17,7 @@ import io
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import socket
 import sqlite3
@@ -42,6 +43,391 @@ from ai_commerce.remote.local_wake_trigger import PinnedRun
 from ai_commerce.remote.wake_adapter import ProvenanceError
 from ai_commerce.wakehub_runtime import runner as r
 from ai_commerce.wakehub_runtime.__main__ import main
+
+
+@pytest.mark.parametrize("fault, expected, requested", [
+    (None, "TWO_TURNS_VERIFIED", 2),
+    ("absent", "CDP_ABSENT", 0),
+    ("busy", "LANE_UNAVAILABLE", 0),
+    ("enrollment_only", "PROJECT_CONFIG_UNVERIFIED", 0),
+    ("alternate_config", "PROJECT_CONFIG_UNVERIFIED", 0),
+    ("wrong_journal", "PROJECT_CONFIG_UNVERIFIED", 0),
+    ("missing_journal", "LANE_UNAVAILABLE", 0),
+    ("wrong_journal_identity", "LANE_UNAVAILABLE", 0),
+    ("old_log", "PRIOR_TRIAL_PRESENT", 0),
+    ("old_raw", "PRIOR_TRIAL_PRESENT", 0),
+    ("old_stderr", "PRIOR_TRIAL_PRESENT", 0),
+    ("temp_unverified", "OWNER_TEMP_UNVERIFIED", 0),
+    ("old_dom_marker", "PRIOR_TRIAL_PRESENT", 0),
+    ("no_assistant", "TRIAL_UNCERTAIN", 1),
+    ("timeout", "TRIAL_UNCERTAIN", 1),
+    ("terminal_error", "TRIAL_UNCERTAIN", 1),
+    ("missing_action", "TRIAL_UNCERTAIN", 1),
+    ("duplicate_updates", "TRIAL_UNCERTAIN", 1),
+    ("multiple_sends", "TRIAL_UNCERTAIN", 1),
+    ("dom_only", "TRIAL_UNCERTAIN", 1),
+    ("malformed_update", "TRIAL_UNCERTAIN", 1),
+    ("short_approval", "TRIAL_UNCERTAIN", 1),
+    ("boundary_fsync", "TRIAL_RESERVATION_UNVERIFIED", 0),
+    ("turn_fsync", "TRIAL_UNCERTAIN", 1),
+    ("different_session", "TRIAL_UNCERTAIN", 2),
+])
+def test_persistent_wake_serial_requests_and_replay_fence(tmp_path, monkeypatch, fault, expected, requested):
+    root = tmp_path / "repo"
+    root.mkdir()
+    owner = (tmp_path / "LocalAppData", 4, "owner-sid")
+    desktop = "interactive-session"
+    temp = owner[0] / "Temp"
+    temp.mkdir(parents=True)
+    base = owner[0] / "AI-Commerce"
+    path = base / r._RUNTIME_CONFIG_LOCATIONS[0]
+    journal = path.with_name("journal.sqlite3")
+    enrollment = base / r._ENROLLMENT_CONFIG_LOCATION
+    legacy_journal = enrollment.with_name("enrollment.sqlite3")
+    path.parent.mkdir(parents=True)
+    enrollment.parent.mkdir(parents=True, exist_ok=True)
+    enrollment.write_bytes(b"legacy enrollment must be untouched")
+    legacy_journal.write_bytes(b"legacy journal must be untouched")
+    if fault != "enrollment_only":
+        path.write_text(json.dumps({"ui_delivery": {"agy": {}}, "journal": str(
+            legacy_journal if fault == "wrong_journal" else journal)}), encoding="utf-8")
+    if fault != "missing_journal":
+        journal.write_bytes(b"wrong registration" if fault == "wrong_journal_identity" else b"project journal")
+    journal_lock = journal.with_name(journal.name + ".lock")
+    journal_lock.write_bytes(b"existing lock file")
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+
+    def read_owned(config, repository):
+        assert config == path and repository == root
+        return json.loads(config.read_bytes())
+
+    def read_runtime(config, repository, *, registration_only):
+        assert registration_only is True
+        raw = read_owned(config, repository)
+        return SimpleNamespace(path=config, principal=owner[2], project=selection, chrome_lifecycle="observe",
+                               direct=False, targets=(), registration=SimpleNamespace(project_only=True), raw=raw,
+                               journal=SimpleNamespace(path=Path(raw["journal"]), _owner=lambda _: None))
+
+    proof_a = ("private-target-a", "private-chat-a", 100)
+    proof_b = ("private-target-b", "private-chat-b", 200)
+    sender = SimpleNamespace(lifecycle_snapshot=lambda **_: (
+        "ABSENT" if fault == "absent" else "OWNED", (*owner, None, None, desktop), False))
+    starts, requests, proofs, help_calls = [], [], [], []
+    flushed = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        flushed.append(fd)
+        if len(flushed) == {"boundary_fsync": 2, "turn_fsync": 4}.get(fault):
+            raise OSError("private disk error")
+        real_fsync(fd)
+
+    @contextmanager
+    def slot(*_):
+        if fault == "busy":
+            raise r.RuntimeHold("SUPERVISOR_ACTIVE")
+        yield
+
+    @contextmanager
+    def journal_slot(lane, principal):
+        assert lane.path == journal and principal == owner[2]
+        if not journal.is_file():
+            raise r.RuntimeHold("LANE_UNAVAILABLE")
+        yield
+
+    def verify_journal(runtime):
+        assert runtime.journal.path == journal
+        if journal.read_bytes() != b"project journal":
+            raise r.RuntimeHold("REGISTRATION_DRIFT")
+
+    def observe(_sender, selected, *, turn=None, before=None, **_):
+        assert selected == selection
+        if turn is None:
+            if fault == "old_dom_marker":
+                raise r.RuntimeHold("PRIOR_TRIAL_PRESENT")
+            return (frozenset(), frozenset()), None
+        if fault == "no_assistant":
+            raise r.RuntimeHold("CDP_UNVERIFIED")
+        proof = proof_a if turn == "A" else proof_b
+        assert proof[0] not in before[0] and proof[1] not in before[1]
+        proofs.append(turn)
+        return (before[0] | {proof[0]}, before[1] | {proof[1]}), proof
+
+    @contextmanager
+    def child(argv, workspace, _env):
+        log = temp / r._PERSISTENT_WAKE_LOG
+        metadata = json.loads(log.read_bytes())
+        assert metadata["trial"] == "AGY_PERSISTENT_WAKE_01"
+        assert metadata["source_ref"] == "b" * 40
+        output = Queue()
+        alive = True
+        pid = 431
+        starts.append((argv, workspace, pid))
+
+        def write(wire):
+            records = [json.loads(line) for line in log.read_bytes().splitlines()]
+            name = ("A", "B")[len(requests)]
+            assert records[-1] == {"kind": "request_boundary", "turn": name}
+            assert len(flushed) == len(records)
+            message = json.loads(wire)
+            assert message.keys() == {"event", "message"} and message["event"] == "user"
+            part, = message["message"]["content"]
+            assert part["type"] == "text"
+            data = json.loads(part["text"].splitlines()[-1])
+            if requests:
+                assert proofs == ["A", "A"]
+                first = next(row for row in records if row["kind"] == "turn_result")
+                assert first["status"] == "VERIFIED" and first["send_attempt_count"] == 1
+            requests.append((pid, data))
+            if fault != "timeout":
+                conversation = "private-conversation" if len(requests) == 1 or fault != "different_session" else "other"
+                nested = {"event": "step_update", "step_update": {"tool_name": "press_key"}}
+                updates = {
+                    "dom_only": [],
+                    "malformed_update": [
+                        {"event": "step_update", "tool_name": "press_key", "step_update": "private malformed update"},
+                        {"event": "step_update", "step_update": {"tool_name": " "}},
+                    ],
+                    "duplicate_updates": [nested, nested],
+                }.get(fault, [nested])
+                terminal = {"event": "result", "result": {
+                    "status": "error" if fault == "terminal_error" else "success", "conversation_id": conversation,
+                    "response": "private-provider-text", "usage": {"input_tokens": 91, "output_tokens": True,
+                                                                   "total_tokens": 100, "private": "SECRET"}}}
+                for row in ({"event": "init"}, *updates, terminal):
+                    output.put(json.dumps(row).encode() + b"\n")
+            return len(wire)
+
+        try:
+            yield SimpleNamespace(pid=pid, poll=lambda: None if alive else 0,
+                                  stdin=SimpleNamespace(write=write, flush=lambda: None, close=lambda: None),
+                                  stdout=SimpleNamespace(readline=lambda _: output.get()), stderr=io.BytesIO())
+        finally:
+            alive = False
+            output.put(b"")
+
+    def owner_temp(_):
+        if fault == "temp_unverified":
+            raise PermissionError
+        return temp
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("production launch or delivery used by the trial")
+
+    request = r._PersistentWakeSession.request
+
+    def request_with_count(self, selected, turn, metrics, deadline, approval_expires_ms):
+        conversation = request(self, selected, turn, metrics, deadline, approval_expires_ms)
+        assert metrics["send_attempt_count"] is None
+        # Exercise the gate with a trusted scalar at its boundary. The native
+        # fixture above only supplies tool updates and cannot prove this value.
+        if fault in (None, "different_session", "short_approval", "turn_fsync"):
+            metrics["send_attempt_count"] = 1
+        if fault == "multiple_sends":
+            metrics["send_attempt_count"] = 2
+        return conversation
+
+    exe, workspace = tmp_path / "agy.exe", tmp_path / "existing-workspace"
+    monkeypatch.setenv("LOCALAPPDATA", str(owner[0]))
+    monkeypatch.delenv(r._RUNTIME_CONFIG_ENV, raising=False)
+    monkeypatch.setattr(r, "_user_runtime_config", lambda _: str(enrollment) if fault == "alternate_config" else None)
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
+    monkeypatch.setattr(r, "_persistent_wake_journal_slot", journal_slot)
+    monkeypatch.setattr(r, "_verify_project_journal", verify_journal)
+    monkeypatch.setattr(r, "_persistent_wake_temp", owner_temp)
+    monkeypatch.setattr(r, "_selected_project_enrollment", forbidden)
+    monkeypatch.setattr(r, "_read_owned_json", read_owned)
+    monkeypatch.setattr(r, "_read_runtime_config", read_runtime)
+    monkeypatch.setattr(r, "_compose_supervisor_chrome",
+                        lambda runtime, stop: r._SupervisorChrome(runtime, sender, {}, stop))
+    monkeypatch.setattr(r, "_persistent_wake_observe", observe)
+    monkeypatch.setattr(r, "_revalidate_owned", lambda *_: None)
+    monkeypatch.setattr(r, "_private_identity", lambda _: owner[2])
+    monkeypatch.setattr(r, "_agy_local_paths", lambda *_args, **_kwargs: (exe, workspace))
+    monkeypatch.setattr(r, "_agy_installation", lambda *_args, **_kwargs: (exe, workspace))
+    monkeypatch.setattr(r, "_persistent_wake_help", lambda *args: help_calls.append(args))
+    monkeypatch.setattr(r, "_persistent_wake_child", child)
+    monkeypatch.setattr(r._PersistentWakeSession, "request", request_with_count)
+    monkeypatch.setattr(r.os, "fsync", fsync)
+    monkeypatch.setattr(r, "_launch_agy", forbidden)
+    monkeypatch.setattr(r, "_deliver_project_wake", forbidden)
+    monkeypatch.setattr(r, "_PERSISTENT_WAKE_TURN_SECONDS", 1)
+
+    artifacts = dict(zip(("old_log", "old_raw", "old_stderr"), r._PERSISTENT_WAKE_ARTIFACTS))
+    if fault in artifacts:
+        (temp / artifacts[fault]).write_bytes(b'{"kind":"request_boundary"' if fault == "old_log"
+                                             else b"prior private evidence")
+    before_files = {file: file.read_bytes() for file in (path, journal, journal_lock, enrollment, legacy_journal)
+                    if file.exists()}
+
+    def run(source):
+        approval_expires_ms = r.time.time_ns() // 1_000_000 + (20_000 if fault == "short_approval" else 300_000)
+        return r._validate_persistent_wake_result(
+            r._run_persistent_wake_trial(root, owner, desktop, source * 40, approval_expires_ms, lambda: None))
+
+    row = run("b")
+    assert row["code"] == expected and row["request_count"] == requested
+    assert len(requests) == requested and len(starts) == int(requested > 0 or fault == "boundary_fsync")
+    assert {file: file.read_bytes() for file in before_files} == before_files
+    assert journal.exists() == (fault != "missing_journal")
+    if fault in artifacts:
+        assert (temp / artifacts[fault]).read_bytes() == (
+            b'{"kind":"request_boundary"' if fault == "old_log" else b"prior private evidence")
+    if fault == "boundary_fsync":
+        records = [json.loads(line) for line in (temp / r._PERSISTENT_WAKE_LOG).read_bytes().splitlines()]
+        assert [record["kind"] for record in records] == ["metadata", "request_boundary"]
+        assert run("c")["code"] == "PRIOR_TRIAL_PRESENT"
+        assert len(flushed) == 2 and len(starts) == 1 and not requests
+        return
+    if not requested:
+        assert not help_calls
+        if fault not in artifacts:
+            assert not (temp / r._PERSISTENT_WAKE_LOG).exists()
+        return
+    assert starts == [([str(exe), "--model", "gemini-4-hydrogen-low", "--effort", "low", "--sandbox",
+                       "--print=", "--input-format", "stream-json", "--output-format", "stream-json"], workspace, 431)]
+    assert all(item[0] == starts[0][2] for item in requests)
+    for name, (_, data) in zip(("A", "B"), requests):
+        marker = f"AGY_PERSISTENT_WAKE_01_{name}_SUCCESS"
+        assert data["project_url"] == selection.project_url
+        assert data["user_text"] == "Chỉ phản hồi đúng chuỗi " + marker
+        assert data["assistant_text"] == marker
+        assert data["expires_unix_ms"] <= r.time.time_ns() // 1_000_000 + 1000
+    if fault != "timeout":
+        assert row["turns"][0]["input_tokens"] == 91
+        assert row["turns"][0]["output_tokens"] is None
+        assert row["turns"][0]["usage_scope"] == "UNKNOWN"
+        if fault in ("dom_only", "malformed_update"):
+            assert row["turns"][0]["tool_update_count"] is None and row["turns"][0]["first_tool_event_ms"] is None
+        else:
+            assert row["turns"][0]["tool_update_count"] == (2 if fault == "duplicate_updates" else 1)
+            assert row["turns"][0]["first_tool_event_ms"] <= row["turns"][0]["terminal_ms"]
+    if fault in ("missing_action", "duplicate_updates", "dom_only", "malformed_update", "multiple_sends"):
+        first, second = row["turns"]
+        assert first["send_attempt_count"] == (2 if fault == "multiple_sends" else None)
+        assert first["status"] == "UNKNOWN" and all(first[key] == 1 for key in r._PERSISTENT_WAKE_PROOFS)
+        assert second == r._persistent_wake_turn("B")
+    if fault is None:
+        assert row["same_session"] is True and proofs == ["A", "A", "B"]
+        assert all(turn["status"] == "VERIFIED" and turn["assistant_witness_count"] == 1 for turn in row["turns"])
+    else:
+        assert row["status"] == "UNKNOWN_EFFECT" and row["same_session"] is False
+    log = (temp / r._PERSISTENT_WAKE_LOG).read_text(encoding="utf-8")
+    assert {file.name for file in temp.iterdir()} == {r._PERSISTENT_WAKE_LOG}
+    records = [json.loads(line) for line in log.splitlines()]
+    kinds = [record["kind"] for record in records]
+    if fault in ("timeout", "terminal_error"):
+        assert kinds == ["metadata", "request_boundary", "turn_result", "summary"]
+        assert records[-2]["status"] == "UNKNOWN" and records[-2]["send_attempt_count"] is None
+    elif fault == "turn_fsync":
+        assert kinds == ["metadata", "request_boundary", "terminal", "turn_result"]
+        assert len(flushed) == 4
+    else:
+        assert kinds == ["metadata", *(["request_boundary", "terminal", "turn_result"] * requested), "summary"]
+    if fault != "turn_fsync":
+        assert records[-1] == {"kind": "summary", **row}
+    public = json.dumps(row) + log
+    assert all(value not in public for value in ("private", "SECRET", "https://", "SUCCESS", '"pid"'))
+    assert run("c")["code"] == "PRIOR_TRIAL_PRESENT"
+    assert len(starts) == 1 and len(requests) == requested
+
+
+@pytest.mark.parametrize("mode, admitted", [("delete", True), ("wal", False)])
+def test_persistent_wake_journal_slot_preserves_existing_rollback_lane(tmp_path, monkeypatch, mode, admitted):
+    path = tmp_path / "journal.sqlite3"
+    lock = path.with_name(path.name + ".lock")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(f"PRAGMA journal_mode={mode}").fetchone() == (mode,)
+        db.execute("CREATE TABLE fixture (value INTEGER)")
+    lock.write_bytes(b"existing lock")
+    original = {item.name: item.read_bytes() for item in tmp_path.iterdir()}
+    lock_actions = []
+
+    def open_existing(name, flags):
+        assert (name, flags) in ((lock.name, os.O_RDWR), (path.name, os.O_RDONLY))
+        return os.open(tmp_path / name, flags | getattr(os, "O_BINARY", 0))
+
+    @contextmanager
+    def access(candidate, root):
+        assert candidate == path and root == tmp_path
+        yield "owner-sid", SimpleNamespace(open=open_existing)
+
+    monkeypatch.setattr(r, "_private_access", access)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(
+        LK_NBLCK=2, LK_UNLCK=0, locking=lambda fd, operation, count: lock_actions.append((operation, count))))
+    journal = SimpleNamespace(path=path, repository_root=tmp_path, _owner=lambda _: None)
+    if admitted:
+        with r._persistent_wake_journal_slot(journal, "owner-sid"):
+            assert lock_actions == [(2, 1)]
+    else:
+        with pytest.raises(r.RuntimeHold, match="LANE_UNAVAILABLE"):
+            with r._persistent_wake_journal_slot(journal, "owner-sid"):
+                pytest.fail("WAL journal admitted before the read-only SQLite check")
+    assert lock_actions == [(2, 1), (0, 1)]
+    assert {item.name: item.read_bytes() for item in tmp_path.iterdir()} == original
+
+
+@pytest.mark.parametrize("send_count", [None, True, -1, 0, 2, 2049, 1])
+def test_persistent_wake_closed_receipt_requires_exact_send(send_count):
+    turns = [r._persistent_wake_turn(name) for name in ("A", "B")]
+    turn = turns[0]
+    turn.update(status="VERIFIED", first_event_ms=30, terminal_ms=79_786, elapsed_ms=79_786,
+                first_tool_event_ms=1200, tool_update_count=3, send_attempt_count=send_count,
+                total_tokens=38_884, usage_scope="UNKNOWN", **dict.fromkeys(r._PERSISTENT_WAKE_PROOFS, 1))
+    row = r._persistent_wake_result("TRIAL_UNCERTAIN", turns)
+    if type(send_count) is int and send_count == 1:
+        assert r._validate_persistent_wake_result(row) == row
+        for elapsed in (120_000, 120_001):
+            turn.update(terminal_ms=elapsed, elapsed_ms=elapsed)
+            if elapsed == 120_000:
+                assert r._validate_persistent_wake_result(row) == row
+            else:
+                with pytest.raises(r.RuntimeHold, match="TRIAL_RECEIPT_INVALID"):
+                    r._validate_persistent_wake_result(row)
+    else:
+        with pytest.raises(r.RuntimeHold, match="TRIAL_RECEIPT_INVALID"):
+            r._validate_persistent_wake_result(row)
+
+
+@pytest.mark.parametrize("user,assistant", [(False, True), (True, False), (True, True)])
+def test_persistent_wake_observer_requires_both_roles_and_fresh_target(user, assistant):
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000001"
+    info = {"type": "page", "targetId": "fresh-target", "url": url}
+
+    def evaluate(script, args=None):
+        if script == r.cdp_doorbell._DOCUMENT_CLOCK:
+            return 567
+        assert script == r._PERSISTENT_WAKE_READ_DOM
+        if args["text"] is None:
+            assert args["answer"] is None
+            return {"ready": True, "seen": [True, False], "userExact": False, "assistantExact": False}
+        marker, prompt = r._persistent_wake_identifiers("A")
+        assert (args["text"], args["answer"]) == (prompt, marker)
+        return {"ready": True, "seen": [True, False], "userExact": user, "assistantExact": assistant}
+
+    page = SimpleNamespace(url=url, evaluate=evaluate)
+    target_session = SimpleNamespace(send=lambda _: {"targetInfo": info}, detach=lambda: None)
+    inventory_session = SimpleNamespace(send=lambda _: {"targetInfos": [info]}, detach=lambda: None)
+    context = SimpleNamespace(pages=[page], new_cdp_session=lambda _: target_session)
+    browser = SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: inventory_session)
+
+    @contextmanager
+    def attach(_):
+        yield browser
+
+    sender = SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace(_browser=attach)),
+                             environment=SimpleNamespace(endpoint="http://127.0.0.1:9444"))
+    before = frozenset(), frozenset()
+    if user and assistant:
+        _, proof = r._persistent_wake_observe(sender, selection, turn="A", before=before, deadline=monotonic() + 5)
+        assert proof == ("fresh-target", "00000000-0000-0000-0000-000000000001", 567)
+        before = frozenset({"fresh-target"}), frozenset()
+    with pytest.raises(r.RuntimeHold, match="CDP_UNVERIFIED"):
+        r._persistent_wake_observe(sender, selection, turn="A", before=before, deadline=monotonic() + 5)
+    with pytest.raises(r.RuntimeHold, match="PRIOR_TRIAL_PRESENT"):
+        r._persistent_wake_observe(sender, selection, deadline=monotonic() + 5)
 
 
 _EXTERNAL_EFFECTS = frozenset({

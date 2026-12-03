@@ -70,6 +70,109 @@ def event(mode, operation, parameters, *, comment=None):
     return result
 
 
+def test_persistent_wake_parser_requires_exact_owner_write():
+    operation = hostops._PERSISTENT_WAKE_TRIAL
+    accepted = hostops.parse_event(event("write", operation, {}), "write")
+    assert accepted == {"operation": operation, "parameters": {}, "issue_number": 17}
+    for payload, mode, reason in (
+        (event("read", operation, {}), "read", "READ_OPERATION_DENIED"),
+        (event("write", operation, {"project_url": "untrusted"}), "write", "INVALID_PARAMETERS"),
+        (event("write", operation, {}, comment="APPROVE WRITE #18"), "write", "EXACT_WRITE_APPROVAL_REQUIRED"),
+    ):
+        with unittest.TestCase().assertRaisesRegex(hostops.Denied, reason):
+            hostops.parse_event(payload, mode)
+    with unittest.TestCase().assertRaisesRegex(hostops.Denied, "PROTECTED_HOSTOPS_ONLY"):
+        hostops.perform(accepted)
+
+
+def test_persistent_wake_protected_receipt_and_approval(tmp_path):
+    from ai_commerce.wakehub_runtime import runner as runtime
+
+    payload = event("write", hostops._PERSISTENT_WAKE_TRIAL, {})
+    payload["issue"]["id"] = 170
+    payload["comment"].update(id=25, created_at="2026-12-03T00:00:00Z", updated_at="2026-12-03T00:00:00Z")
+    for user in (payload["repository"]["owner"], payload["issue"]["user"], payload["comment"]["user"],
+                 payload["sender"]):
+        user.update(id=8, type="User")
+    temp = tmp_path / "_work/_temp"
+    workspace = tmp_path / "_work/ai-commerce/ai-commerce"
+    event_path = temp / "_github_workflow/event.json"
+    event_path.parent.mkdir(parents=True)
+    event_path.write_text(json.dumps(payload), encoding="utf-8")
+    sha = "a" * 40
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_REPOSITORY": hostops.REPO,
+           "GITHUB_REPOSITORY_OWNER": hostops.OWNER, "GITHUB_ACTOR": hostops.OWNER,
+           "GITHUB_TRIGGERING_ACTOR": hostops.OWNER, "GITHUB_REF": "refs/heads/main",
+           "GITHUB_WORKFLOW_REF": hostops.REPO + "/.github/workflows/issue-ingress.yml@refs/heads/main",
+           "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "AI-COMMERCE-HOSTOPS-01",
+           "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": "937", "GITHUB_SHA": sha,
+           "GITHUB_WORKFLOW_SHA": sha, "HOSTOPS_NATIVE_WORKFLOW_SHA": sha,
+           "GITHUB_EVENT_PATH": str(event_path), "RUNNER_TEMP": str(temp), "GITHUB_WORKSPACE": str(workspace)}
+    output = temp / "personal-hostops-persistent-wake-trial-937-1.json"
+    with (patch.object(hostops, "os", SimpleNamespace(name="nt", environ=env, path=os.path)),
+          patch.object(hostops, "__file__", str(workspace / hostops._EXEC_V1_SOURCE_PATH)),
+          patch.object(hostops, "_EXEC_V1_RUNNER_ROOT", tmp_path),
+          patch.object(runtime, "_run_persistent_wake_trial", return_value=runtime._persistent_wake_result("CDP_ABSENT"))
+          as run,
+          patch.object(runtime, "_enrollment_intent_fresh", return_value=False) as fresh,
+          patch.object(runtime, "_verify_owner_write_issue") as verify,
+          patch.object(hostops, "_supervisor_source", return_value="source-pin") as source,
+          patch.object(acquisition, "_native_operator", return_value=(tmp_path, 1, "SID")),
+          patch.object(runtime, "_supervisor_owner_session", return_value=((tmp_path, 1, "SID"), "desktop"))):
+        assert hostops._write_persistent_wake_trial(payload, output) == 2
+        assert not output.exists()
+        env[hostops._PERSISTENT_WAKE_DISPATCH_ENV] = hostops._PERSISTENT_WAKE_SCHEMA
+        for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("HOSTOPS_NATIVE_WORKFLOW_SHA", "b" * 40)):
+            with patch.dict(env, {key: value}):
+                assert hostops._write_persistent_wake_trial(payload, output) == 2
+        assert hostops._write_persistent_wake_trial(payload, temp / "personal-hostops-result.json") == 2
+        assert hostops._write_persistent_wake_trial(payload, output) == 2
+        assert json.loads(output.read_bytes())["code"] == "APPROVAL_EXPIRED"
+        fresh.return_value = True
+        assert hostops._write_persistent_wake_trial(payload, output) == 2  # Same-run entry exists.
+        run.assert_not_called()
+        verify.assert_not_called()
+
+        env["GITHUB_RUN_ID"] = "938"
+        source.side_effect = hostops.Denied("SOURCE_BYTES_MISMATCH")
+        drift = temp / "personal-hostops-persistent-wake-trial-938-1.json"
+        assert hostops._write_persistent_wake_trial(payload, drift) == 2
+        assert json.loads(drift.read_bytes())["code"] == "SOURCE_CUSTODY_UNVERIFIED"
+        run.assert_not_called()
+
+        env["GITHUB_RUN_ID"] = "939"
+        source.side_effect = None
+        bound = temp / "personal-hostops-persistent-wake-trial-939-1.json"
+        with patch.object(hostops.sys, "argv", ["personal", "--mode", "write", "--output", str(bound)]):
+            assert hostops.main() == 2
+        run.assert_called_once()
+        row = json.loads(bound.read_bytes())
+        assert row == {"schema": "AgyPersistentWakeTrial.v1", "operation": hostops._PERSISTENT_WAKE_TRIAL,
+                       "issue_number": 17, "approval_comment_id": 25, "source_sha": sha, "workflow_sha": sha,
+                       "run_id": "939", "run_attempt": "1", **runtime._persistent_wake_result("CDP_ABSENT")}
+
+        env["GITHUB_RUN_ID"] = "940"
+        uncertain = temp / "personal-hostops-persistent-wake-trial-940-1.json"
+        turns = [runtime._persistent_wake_turn(name) for name in ("A", "B")]
+        turns[0].update(status="UNKNOWN", elapsed_ms=79_786, first_event_ms=40, terminal_ms=79_786,
+                        first_tool_event_ms=100, tool_update_count=2, total_tokens=38_884, usage_scope="UNKNOWN",
+                        **dict.fromkeys(runtime._PERSISTENT_WAKE_PROOFS, 1))
+        run.return_value = runtime._persistent_wake_result("TRIAL_UNCERTAIN", turns)
+        assert hostops._write_persistent_wake_trial(payload, uncertain) == 2
+        received = json.loads(uncertain.read_bytes())
+        assert received == {**row, "run_id": "940", **run.return_value}
+        assert received["turns"][0]["send_attempt_count"] is None
+        assert received["turns"][1] == runtime._persistent_wake_turn("B")
+
+        env["GITHUB_RUN_ID"] = "941"
+        malformed = temp / "personal-hostops-persistent-wake-trial-941-1.json"
+        turns[0]["status"] = "VERIFIED"
+        turns[1].update(turns[0], turn="B")
+        run.return_value = runtime._persistent_wake_result("TWO_TURNS_VERIFIED", turns)
+        assert hostops._write_persistent_wake_trial(payload, malformed) == 2
+        assert malformed.read_bytes() == b""
+
+
 class WakeHubProjectActivationTests(unittest.TestCase):
     """Offline project dispatch using the protected workflow's event and receipt paths."""
 
