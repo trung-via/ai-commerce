@@ -9718,7 +9718,8 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
     page.evaluate = unrelated_navigation
     approval_checks = []
     assert fixture.activate(lambda: approval_checks.append(True)) == "PROJECT_CONFIG_INSTALLED"
-    assert len(approval_checks) == 5  # Identity reads need no separate navigation grants.
+    # Includes the post-setup AGY authority check. Identity reads need no separate navigation grants.
+    assert len(approval_checks) == 6
     assert fixture.visits == []
     assert fixture.context.pages == [page, other] and other.url != "https://example.test/before"
     assert fixture.skill.read_bytes() == procedure
@@ -10133,8 +10134,9 @@ def test_project_setup_home_navigation_fences(fault, code, synthetic_project_act
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
 @pytest.mark.parametrize("ingress", ["ordinary-agy-root"], indirect=True)
 @pytest.mark.parametrize("deployment_bound", [False, True])
+@pytest.mark.parametrize("invalid_executable", [False, True])
 def test_project_setup_default_install_through_supervisor_tick(synthetic_project_activation, monkeypatch, capsys,
-                                                              deployment_bound):
+                                                              deployment_bound, invalid_executable):
     """Synthetic installation and native transport through production config, B09 and Supervisor code."""
     from ai_commerce.hostops_v3 import personal
 
@@ -10301,19 +10303,52 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     if deployment_bound:
         deployment["comment"] = 100
 
+    executable_checks = []
+    if invalid_executable:
+        agy.write_bytes(b"not a Windows executable")
+        file_digest = r._agy_file_digest
+
+        def check_digest(path, *args, **kwargs):
+            if path == agy:
+                assert len(s.requests) == len(completed) == 1
+                assert s.i["inventory"]["listeners"] and not s.slot.pending
+                assert r._PROJECT_SETUP_START not in f.deployment
+                executable_checks.append(path)
+            return file_digest(path, *args, **kwargs)
+
+        monkeypatch.setattr(r, "_agy_file_digest", check_digest)
+
+    prerequisite_hold = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"
+
     def activate_between_ticks(_):
-        assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
+        if invalid_executable:
+            with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_hold}$"):
+                f.activate(allow_start=True)
+        else:
+            assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
 
     s.clock.on_wait = activate_between_ticks
     old = r.run_supervisor(legacy, f.root, _deployment=deployment, max_ticks=2, idle_seconds=1)
-    assert old.code == ("CHROME_OWNED" if deployment_bound else "LOCAL_CONFIG_CHANGED")
+    assert old.code == ("CHROME_OWNED" if deployment_bound or invalid_executable else "LOCAL_CONFIG_CHANGED")
     assert any(row["mode"] == r._CHROME_HEALTH_ONLY and row["health"] == "CHROME_ABSENT" for row in health)
-    assert (f.deployment.get("Health") is None) == deployment_bound
+    assert (f.deployment.get("Health") is None) == (deployment_bound or invalid_executable)
     assert len(waits) == 4 and churn == [True]
     assert task_calls == ["preflight-read", "start", "launcher-result-read", "active-read",
                           "reconciliation-read", "reconciliation-read", "reconciliation-read"]
     assert len(completed) == 1 and r._PROJECT_SETUP_START not in f.deployment
     assert not f.journal.exists()
+    if invalid_executable:
+        assert executable_checks == [agy]
+        diagnostic = f"PROJECT_ACTIVATION AGY_EXECUTABLE {prerequisite_hold}"
+        stderr = capsys.readouterr().err
+        assert "PROJECT_SETUP_START OBSERVATION OWNED" in stderr and diagnostic in stderr
+        with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_hold}$"):
+            f.activate(allow_start=True)
+        assert executable_checks == [agy, agy] and len(s.requests) == len(completed) == 1
+        assert f.resolve() == (legacy, old_pin) and not f.config.exists() and not f.journal.exists()
+        assert not any(path.exists() for path in skills) and f.visits == []
+        assert f.context.pages == [page] and diagnostic in capsys.readouterr().err
+        return
 
     config, pin = f.resolve()
     proof = r._project_config_transition(f.root, f.owner, legacy, old_pin, config, pin, source)
@@ -10348,6 +10383,11 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     assert receipt and receipt["mode"] == r._OPERATIONAL_TICK_V1 and receipt["health"] == "CHROME_OWNED"
     config_bytes, journal_bytes = config.read_bytes(), f.journal.read_bytes()
     assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    agy.write_bytes(_synthetic_project_exe(b"different image"))
+    with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_hold}$"):
+        f.activate(allow_start=True)
+    assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {prerequisite_hold} IMAGE_DIGEST_MISMATCH" in capsys.readouterr().err
+    agy.write_bytes(pinned[agy])
     with monkeypatch.context() as changed:
         changed.setenv(r._RUNTIME_CONFIG_ENV, str(config.with_name("stale-runtime.json")))
         with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
@@ -10501,10 +10541,6 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     if os.name == "nt":
         for path in (duplicate.parent, duplicate):
             _set_windows_fixture_custody(path, f.owner[2])
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-        f.activate(allow_start=True)
-    assert not f.config.parent.exists() and s.requests == []
-    duplicate.unlink()
     s.slot.start = s.start_owned
     health, cleared = [], []
     monkeypatch.setattr(r, "_deployment_health",
@@ -10525,7 +10561,13 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
 
     def install_between_health_ticks(_):
-        assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
+            f.activate(allow_start=True)
+        assert f.resolve() == (legacy_path, legacy_pin)
+        assert not f.skill.exists() and not f.config.exists() and not f.journal.exists()
+        assert len(s.requests) == len(completed) == 1
+        duplicate.unlink()
+        assert f.activate() == r._PROJECT_ACTIVATED
 
     s.clock.on_wait = install_between_health_ticks
     deployment = {"source_sha": source_sha, "config_digest": legacy_pin, "desktop": f.desktop,
@@ -10577,9 +10619,12 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     chrome_bytes = f.chrome.read_bytes()
+    installation = Mock(wraps=r._agy_installation)
+    monkeypatch.setattr(r, "_agy_installation", installation)
     s.set_owned(False)
     with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
         f.activate()
+    installation.assert_not_called()
 
     def deny_start():
         raise r.RuntimeHold("WAKEHUB_PROJECT_APPROVAL_EXPIRED")
@@ -10631,6 +10676,7 @@ def test_synthetic_setup_chrome_requires_separate_grant_and_reuses_durable_task(
         assert f.activate(allow_start=True) == r._LAUNCH_UNKNOWN
         assert f.deployment[r._PROJECT_SETUP_START] == reservation
         assert not f.config.exists() and not f.journal.exists()
+        installation.assert_not_called()
     else:
         assert r._PROJECT_SETUP_START not in f.deployment
         assert s.i["native_calls"].count("protocol") > 0
