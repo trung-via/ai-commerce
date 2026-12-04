@@ -4604,16 +4604,28 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.publish_health(mode=self.runtime._OPERATIONAL_TICK_V1, health="CHROME_OWNED")
         return env, chrome_config
 
-    def assert_active_task_probe_browser(self, browser):
+    def assert_active_task_probe_browser(self, browser, *, stage="ACTIVE_READ_CHECKS_COMPLETE"):
         before = dict(self.values)
         receipt = self.dispatch_task_probe()
         self.assertEqual((receipt["status"], receipt["code"]), (
-            "OBSERVED", self.active_probe_code("ACTIVE_READ_CHECKS_COMPLETE", browser, "CURRENT_SOURCE_EXACT",
+            "OBSERVED", self.active_probe_code(stage, browser, "CURRENT_SOURCE_EXACT",
                                                custody="ACTIVE_CUSTODY_CHECK_SKIPPED"),
         ))
         self.assertEqual(self.values, before)
         self.assertEqual(set(self.modes), {"probe", "inspect"})
         self.assert_task_probe_has_no_effects(config_inspected=True)
+
+    def test_task_probe_comment_bound_run_reports_heartbeat_mode_and_hold(self):
+        self.stage_active_project_task_probe()
+        runtime = self.runtime
+        for mode, health, stage in (
+            (runtime._CHROME_HEALTH_ONLY, "CHROME_OWNED", "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED"),
+            (None, "CHROME_OWNED", "ACTIVE_HEALTH_MODE_UNVERIFIED"),
+            (runtime._OPERATIONAL_TICK_V1, "CHROME_OBSERVATION_HOLD", "CHROME_OBSERVATION_HOLD"),
+        ):
+            with self.subTest(stage=stage):
+                self.publish_health(health=health, **({"mode": mode} if mode is not None else {}))
+                self.assert_active_task_probe_browser("CHROME_OWNED", stage=stage)
 
     def test_task_probe_comment_bound_run_uses_separate_deployment_and_observation_pins(self):
         env, _ = self.stage_active_project_task_probe()
@@ -6193,6 +6205,79 @@ $out | ConvertTo-Json -Compress
         self.retirement_custody.assert_not_called()
         self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
         self.assertEqual({key: self.values[key] for key in mailbox}, mailbox)
+
+    def test_project_next_source_preserves_native_reservation_and_unrelated_unknown_history(self):
+        journal, _, _ = self.stage_same_source_project_transition()
+        _, legacy = self.stage_project_transition_journals(journal)
+        runtime = self.runtime
+        current = runtime._read_runtime_config(self.config, self.workspace)
+        prior_sha = "d" * 40  # The installed registration predates the running source.
+        self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000,
+                          source_sha=prior_sha, source_digest="d" * 64)
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, source_sha=prior_sha, source_digest="d" * 64)
+        self.sha = self.env["GITHUB_SHA"] = "f" * 40
+        self.source = hostops._persistent_clean_source.return_value = "f" * 64
+        history = self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
+        self.mock(runtime, "_owned_chrome_process", return_value=("b" * 64, 125))
+        chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
+                                                 protected=True)
+        scope = runtime._chrome_scope(self.owner[0], self.owner[2], chrome.sender.environment)
+        browser = runtime.digest([scope, self.desktop]), "b" * 64, 125
+        with closing(sqlite3.connect(journal)) as db:
+            txn, packet = self.stage_project_transition_packet(current, db)
+            request = runtime._ProjectDoorbell.for_packet(
+                current.registration.binding, current.project, runtime._ProjectReservation.id_for(packet, current.project),
+                packet)
+            row = runtime._ProjectReservation(
+                current.project, "SEND_RESERVED", document="d" * 64,
+                payload_sha256=runtime.bytes_digest(request.canonical_bytes), opening=True, browser=browser)
+            runtime._write_project_wake(txn, packet, row, start=True)
+            before = dict(self.values)
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+            self.assertEqual(self.values, before)  # AGY's cleanup cannot be inferred from SEND_RESERVED.
+            self.stop_effect.assert_not_called()
+            self.launch.assert_not_called()
+            runtime._write_project_wake(txn, packet, replace(row, native_staging=True))
+        with closing(sqlite3.connect(legacy)) as db, db:
+            db.execute(runtime._CHROME_TABLE)
+            db.execute("PRAGMA user_version=3")
+            db.execute("INSERT INTO chrome_lifecycle VALUES (1, ?)",
+                       (json.dumps({"scope": None, "process": None, "launch": "UNKNOWN"}),))
+        before = journal.read_bytes(), legacy.read_bytes()
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        history.assert_called_with(self.workspace, prior_sha, "d" * 64, self.sha, self.source,
+                                   require_rehashed=True, require_tick=True)
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.launch.assert_called_once()
+        self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
+
+    def test_operational_prior_source_checks_tick_fence_independent_of_legacy_dispatch(self):
+        source = Path(self.runtime.__file__).read_bytes()
+        self.assertTrue(hostops._prior_operational_tick_fence(source))
+        self.assertFalse(hostops._prior_legacy_retirement_guards(source))
+        self.assertFalse(hostops._prior_operational_tick_fence(source.replace(
+            b"stack.enter_context(_supervisor_slot(_SUPERVISOR_TICK_MUTEX))", b"pass")))
+        self.assertFalse(hostops._prior_operational_tick_fence(source.replace(
+            b"return observe() if pending else tick()", b"return tick()")))
+
+        prior, current, blob = "a" * 40, "b" * 40, "c" * 40
+        name = "ai_commerce/wakehub_runtime/runner.py"
+        manifest = [[name, hashlib.sha256(source).hexdigest()]]
+        pin = hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode("ascii")).hexdigest()
+        output = {
+            ("rev-parse", "--verify", f"{prior}^{{commit}}"): f"{prior}\n".encode("ascii"),
+            ("merge-base", "--is-ancestor", prior, current): b"",
+            ("ls-tree", "-r", "-z", prior, "--", "src/ai_commerce"):
+                f"100644 blob {blob}\tsrc/{name}\0".encode("ascii"),
+            ("cat-file", "--batch"): f"{blob} blob {len(source)}\n".encode("ascii") + source + b"\n",
+        }
+        self.mock(hostops, "_git_bytes", side_effect=lambda _root, args, **_options: output[args])
+        self.assertEqual(hostops._verify_prior_supervisor_source(
+            self.workspace, prior, pin, current, "f" * 64, require_tick=True), "GIT_HISTORY_REHASHED")
+        self.assertEqual(hostops._verify_prior_supervisor_source(
+            self.workspace, prior, "0" * 64, current, "f" * 64, require_tick=True, report_failure=True),
+            "ACTIVE_SOURCE_DIGEST_MISMATCH")
 
     def test_project_transition_deploy_requires_project_config_source_and_chrome_pins(self):
         self.stage_same_source_project_transition()
