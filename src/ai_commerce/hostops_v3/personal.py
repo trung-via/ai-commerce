@@ -2998,7 +2998,8 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
         if config is not None:
             try:
                 browser = _supervisor_upgrade_chrome_pin(
-                    runtime, acquisition, root, owner, config, config_pin, deployment_only=deployment_only,
+                    runtime, acquisition, root, owner, config, config_pin, desktop=desktop,
+                    deployment_only=deployment_only,
                 )
                 if browser not in _SUPERVISOR_BROWSER_RESULTS:
                     browser = "CHROME_OWNER_UNPROVEN"
@@ -3335,7 +3336,8 @@ def _supervisor_upgrade_chrome_hold(runtime, acquisition, error, *, fallback="CH
     return fallback
 
 
-def _supervisor_upgrade_chrome_pin(runtime, acquisition, root, owner, config, config_pin, *, deployment_only=False):
+def _supervisor_upgrade_chrome_pin(runtime, acquisition, root, owner, config, config_pin, *,
+                                   desktop, deployment_only=False):
     def read_config():
         try:
             return runtime._observe_only_config(config, root, owner, lambda: False, protected=True)
@@ -3356,9 +3358,14 @@ def _supervisor_upgrade_chrome_pin(runtime, acquisition, root, owner, config, co
     if not deployment_only and observation_pin != config_pin:
         deny("LOCAL_CONFIG_CHANGED")
     if isinstance(chrome, runtime._SupervisorChrome):
+        if chrome.runtime.registration.project_only:
+            chrome.sender.project_context = (owner, desktop)
         with acquisition._prefer_installed_powershell():
-            state, provenance, pending = chrome.sender.lifecycle_snapshot(hostops=True)
-        if pending or provenance[:3] != owner or state not in ("OWNED", "ABSENT"):
+            snapshot = chrome.sender.lifecycle_snapshot(hostops=True)
+        state, provenance, pending = snapshot
+        owner_match = (chrome.sender._matches_owner(snapshot, owner, desktop)
+                       if chrome.runtime.registration.project_only else provenance[:3] == owner)
+        if pending or not owner_match or state not in ("OWNED", "ABSENT"):
             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
     else:
         if not isinstance(chrome, runtime.NativeChrome9444) or not chrome.legacy_health_only:
@@ -4046,18 +4053,11 @@ def _project_activation_outcome(event, receipt, output):
         sha = receipt["source_sha"]
         source = _supervisor_source(runtime, acquisition, sha)
         root = ROOTS["workspace"]
-        failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
-        owner, desktop = runtime._supervisor_owner_session()
         allow_setup_start = parameters.get("allow_setup_chrome_start") is True
         allow_rebind = parameters.get("allow_demand_task_rebind") is True
-
-        def verify_owner():
-            if (runtime._supervisor_owner_session() != (owner, desktop)
-                    or (not allow_rebind and acquisition._native_operator(protocol_only=not allow_setup_start) != owner)):
-                deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
-
-        if not allow_rebind and acquisition._native_operator(protocol_only=not allow_setup_start) != owner:
-            deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+        if allow_rebind:
+            failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
+            owner, desktop = runtime._supervisor_owner_session()
 
         def verify_event():
             # This fixed dispatch independently verifies the public event's approval with GitHub.
@@ -4091,7 +4091,7 @@ def _project_activation_outcome(event, receipt, output):
             health = None
 
             def verify_supervisor(stage):
-                nonlocal raw_run, health
+                nonlocal raw_run, health, owner, desktop, failure
                 reason = "RUN_UNREADABLE"
                 try:
                     current = runtime._supervisor_deployment_value("Run")
@@ -4102,11 +4102,18 @@ def _project_activation_outcome(event, receipt, output):
                     run = _parse_supervisor_intent(current, require_instance=True)
                     if run is None:
                         deny(failure)
-                    raw_run = current
+                    if raw_run is None and not allow_rebind:
+                        try:
+                            owner, desktop = runtime._supervisor_owner_session(project_run=run)
+                        except Exception:
+                            failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
+                            reason = "RUN_OWNER_UNVERIFIED"
+                            raise
                     reason = "RUN_PIN_MISMATCH"
                     if (run["source_sha"], run["source_digest"], run["desktop"], run["session"], run["sid"]) != (
                             sha, source, desktop, owner[1], owner[2]):
                         deny(failure)
+                    raw_run = current
 
                     for key, pending in (("StartPending", "START_PENDING"), ("UpgradePending", "UPGRADE_PENDING")):
                         reason = f"{pending}_UNREADABLE"
@@ -4165,8 +4172,10 @@ def _project_activation_outcome(event, receipt, output):
                 failure = "SOURCE_CUSTODY_UNVERIFIED"
                 if _supervisor_source(runtime, acquisition, sha) != source:
                     deny(failure)
-                failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
-                verify_owner()
+                if allow_rebind:
+                    failure = "WINDOWS_OWNER_CONTEXT_UNVERIFIED"
+                    if runtime._supervisor_owner_session() != (owner, desktop):
+                        deny(failure)
                 failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
                 verify_supervisor("SUPERVISOR_AUTHORIZE")
                 failure = "SOURCE_CUSTODY_UNVERIFIED"
@@ -4849,6 +4858,11 @@ foreach ($item in $items) {
     }
 
 
+def _cdp_9444_config_pin(path: Path) -> tuple:
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _cdp_9444_private_context(acquisition, argv=()):
     """Read the fixed clean target or attest an independent legacy config.
 
@@ -4858,55 +4872,76 @@ def _cdp_9444_private_context(acquisition, argv=()):
     from ai_commerce.remote.local_wake_entry import _windows_process_sid
 
     local = acquisition._native_local_app_data()
-    session, sid = acquisition._interactive_session(), _windows_process_sid()
-    if (type(session) is not int or session <= 0 or type(sid) is not str
-            or not re.fullmatch(r"S-1-(?:\d+-){1,14}\d+", sid)
+    try:
+        session = acquisition._current_process_session()
+    except (OSError, acquisition.AcquisitionBlocked):
+        session = None
+    try:
+        sid = _windows_process_sid()
+    except (OSError, ValueError):
+        sid = None
+    if (type(sid) is not str or not re.fullmatch(r"S-1-(?:\d+-){1,14}\d+", sid)
             or sid in {"S-1-5-18", "S-1-5-19", "S-1-5-20"}):
-        deny("OWNER_SESSION_UNATTESTED")
+        sid = None
     root = local / "AI-Commerce"
     directory = acquisition._clean_switch(argv, "--user-data-dir")
     clean = root / acquisition._CLEAN_9444_PROFILE
     if directory is not None and Path(normpath(directory)) == clean:
-        return acquisition._clean_target((local, session, sid)), session, sid
+        return acquisition._clean_target((local, session, sid)), session, sid, None
 
-    from ai_commerce.remote.local_completion_handoff import _private_identity
-
-    if (not local.is_absolute() or _fixed_private_metadata_kind(root, directory=True) != "PRESENT"
-            or _private_identity(root) != sid):
+    if sid is None:
         deny("OWNER_SESSION_UNATTESTED")
-    candidates = (root / "Chrome-Acquisition" / "config.json",
-                  root / "chrome.json", root / "chrome-acquisition.json")
+
+    from ai_commerce.remote.local_completion_handoff import HandoffBlocked, _private_identity
+
+    def require_private(path):
+        try:
+            if _private_identity(path) == sid:
+                return
+        except (HandoffBlocked, OSError):
+            pass
+        deny("OWNER_SESSION_UNATTESTED")
+
+    if not local.is_absolute() or _fixed_private_metadata_kind(root, directory=True) != "PRESENT":
+        deny("OWNER_SESSION_UNATTESTED")
+    require_private(root)
+    candidates = tuple(root / name for name in acquisition._CONFIG_9444_RELATIVE_PATHS)
     states = [_fixed_private_metadata_kind(path) for path in candidates]
     if "UNAVAILABLE" in states or states.count("PRESENT") != 1:
-        deny("OWNER_SESSION_UNATTESTED")
+        deny("UNTRUSTED_OWNER")
     config = candidates[states.index("PRESENT")]
     # Check custody BEFORE reading even the bounded private config bytes.
-    for path in (config.parent, config):
-        if _private_identity(path) != sid:
-            deny("OWNER_SESSION_UNATTESTED")
+    if config.parent != root:
+        require_private(config.parent)
+    require_private(config)
+    config_pin = _cdp_9444_config_pin(config)
     env = acquisition.load_environment(config, Path(__file__).resolve().parents[3], local_app_data=local)
     if env.port != 9444 or env.endpoint.rstrip("/") != "http://127.0.0.1:9444":
-        deny("OWNER_SESSION_UNATTESTED")
+        deny("UNTRUSTED_OWNER")
     for path in (env.user_data_dir, *env.user_data_dir.parents, env.user_data_dir / env.profile_directory):
-        if (path == root or root in path.parents) and _private_identity(path) != sid:
-            deny("OWNER_SESSION_UNATTESTED")
-    return env, session, sid
+        if root in path.parents:
+            require_private(path)
+    return env, session, sid, config_pin
 
 
 def _cdp_9444_owned_target(acquisition, context, listeners, owners, pid):
-    target, session, sid = context
+    target, _, sid, _ = context
+    proc, argv = owners[pid]
+    if proc["OwnerSid"] != sid:
+        return None
+    session = proc["SessionId"]
     inventory = {"listeners": listeners, "processes": [row for row, _ in owners.values()]}
     if isinstance(target, tuple):
         clean, candidates = target
         try:
-            state, identity = acquisition._clean_inventory(clean, candidates, session, sid, inventory=inventory)
+            state, identity = acquisition._clean_inventory(
+                clean, candidates, session, sid, inventory=inventory)
         except acquisition._Clean9444Hold:
             raise acquisition.AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN") from None
         if state == "OWNED" and identity[0] == pid:
             return replace(clean, executable=identity[1])
     else:
         # The legacy config continues to require both explicit switches.
-        argv = owners[pid][1]
         if (acquisition._clean_switch(argv, "--profile-directory") is not None
                 and acquisition._clean_switch(argv, "--remote-debugging-address") is not None
                 and acquisition.evaluate(target, inventory, session_id=session, expected_sid=sid,
@@ -4992,9 +5027,8 @@ def _cdp_9444_inventory(acquisition, value):
 def _cdp_9444_topology():
     """Fixed read-only topology; public output contains counts and closed codes.
 
-    Signed Chrome, profile custody, native SID and interactive session
-    must independently agree before the strict version GET. This proves neither
-    enrollment nor Chat A, and never attaches a websocket or sends anything.
+    Probe only a proven signed browser and configured profile. Measure the
+    caller's session separately from the bounded version GET.
     """
     fields = {"status", "code", "operation", "cdp_port", "listener_count", "loopback_count",
               "unexpected_binding_count", "chrome_owned_loopback_count", "same_session_chrome_count",
@@ -5053,7 +5087,16 @@ def _cdp_9444_topology():
             return result
     try:
         context = _cdp_9444_private_context(acquisition, argv)
-    except Exception:
+    except Denied as exc:
+        result["code"] = str(exc)
+        return result
+    except (acquisition.AcquisitionBlocked, acquisition._Clean9444Hold):
+        result["code"] = "UNTRUSTED_OWNER"
+        return result
+    except (OSError, ValueError):
+        result["code"] = "NATIVE_NORMALIZATION_FAILED"
+        return result
+    if context[2] is None:
         result["code"] = "OWNER_SESSION_UNATTESTED"
         return result
     try:
@@ -5065,8 +5108,8 @@ def _cdp_9444_topology():
     except acquisition.AcquisitionBlocked:
         result.update(status="OBSERVED", code="UNTRUSTED_OWNER")
         return result
-    except Exception:
-        result["code"] = "OWNER_SESSION_UNATTESTED"
+    except (OSError, ValueError):
+        result["code"] = "NATIVE_NORMALIZATION_FAILED"
         return result
     # One independent re-observation, never a retry or launch on drift/failure.
     try:
@@ -5079,8 +5122,8 @@ def _cdp_9444_topology():
         return {**unknown, "code": "NATIVE_RECHECK_NORMALIZATION_FAILED"}
     try:
         # A new same-profile process need not claim 9444.
-        if (current[0] != listeners or current[2] != claimants
-                or pid not in current[1] or _cdp_9444_private_context(acquisition, argv) != context):
+        if (current[0] != listeners or current[2] != claimants or pid not in current[1]
+                or (context[3] is not None and _cdp_9444_config_pin(env.config_path) != context[3])):
             result["code"] = "TOPOLOGY_CHANGED"
             return result
         current_selected = _cdp_9444_selected_processes(acquisition, context, current[1], pid)
@@ -5090,15 +5133,18 @@ def _cdp_9444_topology():
             return result
     except Exception:
         return {**unknown, "code": "NATIVE_RECHECK_FAILED"}
-    result.update(chrome_owned_loopback_count=1, same_session_chrome_count=1)
+    session, sid = context[1:3]
+    same_session = (int(session > 0 and proc["SessionId"] == session and proc["OwnerSid"] == sid)
+                    if type(session) is int and session >= 0 and sid is not None else None)
+    result.update(chrome_owned_loopback_count=1, same_session_chrome_count=same_session)
     try:
         acquisition._probe_cdp(env)
     except Exception:
         # The strict helper deliberately hides HTTP/timeout/JSON details.
         result.update(code="CDP_PROTOCOL_FAILED", devtools_protocol_ok=False)
         return result
-    result.update(status="OBSERVED", code="CDP_PROTOCOL_HEALTHY", devtools_protocol_ok=True,
-                  infrastructure_ready=True)
+    result.update(status="OBSERVED", code="CDP_PROTOCOL_HEALTHY" if same_session == 1 else "OWNER_SESSION_UNATTESTED",
+                  devtools_protocol_ok=True, infrastructure_ready=same_session == 1)
     return result
 
 

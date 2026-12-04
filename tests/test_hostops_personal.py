@@ -6,7 +6,7 @@ import importlib.util
 import copy
 import ctypes
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 from http.client import IncompleteRead
@@ -562,9 +562,9 @@ class WakeHubProjectActivationTests(unittest.TestCase):
                 native.assert_not_called()
             else:
                 native.assert_called_once()
-                owner_checks = 0 if allow_rebind else 1 + int(fault != "source-drift")
-                self.assertEqual(native_owner.call_args_list,
-                                 [call(protocol_only=not allow_start)] * owner_checks)
+                native_owner.assert_not_called()
+                if not allow_rebind:
+                    owner_session.assert_called_once_with(project_run=run)
 
 
 class WakeHubEnrollmentTests(unittest.TestCase):
@@ -4622,18 +4622,30 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         )
         self.assertNotEqual(observation_pin, self.config_pin)
         snapshot = self.runtime.NativeChrome9444.lifecycle_snapshot
-        provenance = (*self.owner, env, ((), ()), self.desktop)
-        foreign = (self.owner[0], self.owner[1] + 1, *provenance[2:])
-        for state, identity, pending, browser in (
-            ("OWNED", provenance, False, "CHROME_OWNED"),
-            ("ABSENT", provenance, False, "CHROME_ABSENT"),
-            ("OWNED", provenance, True, "CHROME_OWNER_UNPROVEN"),
-            ("OWNED", foreign, False, "CHROME_OWNER_UNPROVEN"),
-            ("UNPROVEN", provenance, False, "CHROME_OWNER_UNPROVEN"),
+        local, session, sid = self.owner
+        listener = (("127.0.0.1", env.port, 700),)
+        process = (700, str(env.executable), json.dumps(env.command()), session, sid, "2026-11-20T00:00:00Z")
+        owned = (*self.owner, env, (listener, (process,)), self.desktop)
+        moved_process = (*process[:3], session + 1, *process[4:])
+        session_drift = (local, session + 1, sid, env, (listener, (moved_process,)), self.desktop)
+        absent = (*self.owner, env, ((), ()), self.desktop)
+        unproven = "CHROME_OWNER_UNPROVEN"
+        for case, state, provenance, pending, browser in (
+            ("healthy", "OWNED", owned, False, "CHROME_OWNED"),
+            ("live session drift", "OWNED", session_drift, False, "CHROME_OWNED"),
+            ("foreign SID", "OWNED", (*owned[:2], "S-1-5-21-101-202-303-1002", *owned[3:]), False, unproven),
+            ("foreign profile", "OWNED", (*owned[:3], replace(env, profile_directory="Other"), *owned[4:]),
+             False, unproven),
+            ("foreign local root", "OWNED", (local / "foreign", *owned[1:]), False, unproven),
+            ("pending marker", "OWNED", owned, True, unproven),
+            ("unproven state", "UNPROVEN", absent, False, unproven),
+            ("absent", "ABSENT", absent, False, "CHROME_ABSENT"),
+            ("absent session drift", "ABSENT", (local, session + 1, *absent[2:]), False, unproven),
+            ("absent desktop drift", "ABSENT", (*absent[:5], "e" * 64), False, unproven),
         ):
-            with self.subTest(state=state, foreign=identity is foreign, pending=pending):
+            with self.subTest(case=case):
                 snapshot.reset_mock()
-                snapshot.return_value = (state, identity, pending)
+                snapshot.return_value = (state, provenance, pending)
                 self.assert_active_task_probe_browser(browser)
                 snapshot.assert_called_once_with(hostops=True)
 
@@ -5779,7 +5791,7 @@ $out | ConvertTo-Json -Compress
         if operational:
             self.config = self.root / "existing-config.json"
             self.env["AI_COMMERCE_WAKEHUB_CONFIG"] = str(self.config)
-            registration = SimpleNamespace(evidence_type="GITHUB_AUTHENTICATED")
+            registration = SimpleNamespace(evidence_type="GITHUB_AUTHENTICATED", project_only=False)
             journal_view = SimpleNamespace(path=journal, enrolled_origin=Mock(return_value=None))
             running = SimpleNamespace(
                 direct=True, project=None, targets=[{"kind": runtime._STANDING_ISSUE}], raw={},
@@ -9591,7 +9603,9 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.native = mocked(chrome_acquisition, "_query_windows", return_value=self.inventory)
         mocked(chrome_acquisition, "_commandline_argv", side_effect=json.loads)
         self.local_identity = mocked(chrome_acquisition, "_native_local_app_data", return_value=self.local)
-        self.session_identity = mocked(chrome_acquisition, "_interactive_session", return_value=self.session)
+        self.session_identity = mocked(chrome_acquisition, "_current_process_session", return_value=self.session)
+        self.interactive = mocked(chrome_acquisition, "_interactive_session",
+                                  side_effect=AssertionError("topology opened the input desktop"))
         self.token_identity = mocked(local_wake_entry, "_windows_process_sid", return_value=self.sid)
         self.private_identity = mocked(local_completion_handoff, "_private_identity", return_value=self.sid)
         self.signature = mocked(chrome_acquisition, "_verify_google_chrome")
@@ -9742,13 +9756,34 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             self.assertFalse(result["infrastructure_ready"])
         self.protocol.assert_not_called()
 
-    def test_wrong_native_owner_or_session_never_probes(self):
-        for changes in ({"OwnerSid": "S-1-5-21-999-1001"}, {"SessionId": 0}, {"SessionId": 8}):
-            result = self.observe({"listeners": [self.listener], "processes": [{**self.proc, **changes}]})
-            self.assertEqual(result["code"], "UNTRUSTED_OWNER")
-            self.assert_public(result)
+    def test_wrong_native_owner_never_probes(self):
+        process = {**self.proc, "OwnerSid": "S-1-5-21-999-1001"}
+        result = self.observe({**self.inventory, "processes": [process]})
+        self.assertEqual((result["status"], result["code"]), ("OBSERVED", "UNTRUSTED_OWNER"))
+        self.assertIsNone(result["chrome_owned_loopback_count"])
+        self.assertIsNone(result["devtools_protocol_ok"])
         self.protocol.assert_not_called()
         self.signature.assert_not_called()
+        self.assert_public(result)
+
+    def test_same_native_owner_with_session_drift_allows_read_only_protocol_probe(self):
+        for session in (0, self.session + 1):
+            with self.subTest(session=session):
+                self.native.reset_mock()
+                self.protocol.reset_mock()
+                self.signature.reset_mock()
+                process = {**self.proc, "SessionId": session}
+                result = self.observe({**self.inventory, "processes": [process]})
+                self.assertEqual((result["status"], result["code"]), ("OBSERVED", "OWNER_SESSION_UNATTESTED"))
+                self.assertEqual(result["chrome_owned_loopback_count"], 1)
+                self.assertEqual(result["same_session_chrome_count"], 0)
+                self.assertTrue(result["devtools_protocol_ok"])
+                self.assertFalse(result["infrastructure_ready"])
+                self.assertEqual(self.native.call_args_list, [call(9444), call(9444)])
+                self.signature.assert_called_once()
+                self.protocol.assert_called_once_with(self.signature.call_args.args[0])
+                self.assert_public(result)
+        self.interactive.assert_not_called()
 
     def test_real_producer_rows_reach_topology_and_ignore_unrelated_process_churn(self):
         self.native.side_effect = self.native_query
@@ -9788,6 +9823,7 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         result = self.observe({"listeners": [self.listener],
                                "processes": [{**self.proc, "ExecutablePath": str(self.executable.parent / "other.exe")}]})
         self.assertEqual(result["code"], "UNTRUSTED_OWNER")
+        self.signature.assert_not_called()
         self.protocol.assert_not_called()
 
     def test_cim_timeouts_json_errors_and_native_failures_are_unknown_not_zero(self):
@@ -9880,8 +9916,7 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.protocol.assert_not_called()
 
     def test_unavailable_or_service_identity_cannot_attest_owner(self):
-        for mock, values in ((self.session_identity, (None, True, 0)),
-                             (self.token_identity, (None, "", "forged", "S-1-5-18")),
+        for mock, values in ((self.token_identity, (None, "", "forged", "S-1-5-18")),
                              (self.private_identity, (None, "S-1-5-21-999-1001"))):
             original = mock.return_value
             for value in values:
@@ -9898,24 +9933,39 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             load.assert_not_called()
         self.protocol.assert_not_called()
 
+    def test_protocol_observation_survives_missing_or_different_caller_session(self):
+        for session, count in ((None, None), (True, None), (0, 0), (self.session + 1, 0)):
+            with self.subTest(session=session):
+                self.session_identity.return_value = session
+                self.protocol.reset_mock()
+                result = self.observe()
+                self.assertEqual((result["status"], result["code"]), ("OBSERVED", "OWNER_SESSION_UNATTESTED"))
+                self.assertEqual(result["same_session_chrome_count"], count)
+                self.assertEqual(result["chrome_owned_loopback_count"], 1)
+                self.assertTrue(result["devtools_protocol_ok"])
+                self.assertFalse(result["infrastructure_ready"])
+                self.protocol.assert_called_once()
+                self.assert_public(result)
+        self.interactive.assert_not_called()
+
     def test_missing_ambiguous_or_wrong_config_is_not_enrollment(self):
         self.config.unlink()
-        self.assertEqual(self.observe()["code"], "OWNER_SESSION_UNATTESTED")
+        self.assertEqual(self.observe()["code"], "UNTRUSTED_OWNER")
         self.config.write_text(json.dumps(self.config_value), encoding="utf-8")
         second = self.root / "chrome.json"
         second.write_text(json.dumps(self.config_value), encoding="utf-8")
-        self.assertEqual(self.observe()["code"], "OWNER_SESSION_UNATTESTED")
+        self.assertEqual(self.observe()["code"], "UNTRUSTED_OWNER")
         second.unlink()
         for changes in ({"cdp_endpoint": "http://127.0.0.1:9333"}, {"profile_directory": "Missing"},
                         {"exclusive_user_data": False}, {"user_data_dir": str(self.local)},
                         {"executable": "PRIVATE"}):
             self.config.write_text(json.dumps({**self.config_value, **changes}), encoding="utf-8")
             result = self.observe()
-            self.assertEqual((result["status"], result["code"]), ("UNKNOWN", "OWNER_SESSION_UNATTESTED"))
+            self.assertEqual((result["status"], result["code"]), ("UNKNOWN", "UNTRUSTED_OWNER"))
             self.assert_public(result)
         for raw in ('PRIVATE invalid JSON', '{"version":1,"version":1}'):
             self.config.write_text(raw, encoding="utf-8")
-            self.assertEqual(self.observe()["code"], "OWNER_SESSION_UNATTESTED")
+            self.assertEqual(self.observe()["code"], "UNTRUSTED_OWNER")
         self.protocol.assert_not_called()
 
     def test_unsigned_chrome_never_reaches_protocol_read(self):
@@ -9971,13 +10021,51 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             receipt = self.observe()
             self.assertEqual(receipt["code"], "CDP_PROTOCOL_HEALTHY")
             self.assert_public(receipt)
+            self.assertEqual(self.protocol.call_args.args[0].user_data_dir, clean)
+
+            self.native.reset_mock()
+            self.signature.reset_mock()
+            self.protocol.reset_mock()
+            moved = {**self.proc, "SessionId": self.session + 1}
+            receipt = self.observe({**self.inventory, "processes": [moved]})
+            self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "OWNER_SESSION_UNATTESTED"))
+            self.assertEqual(receipt["chrome_owned_loopback_count"], 1)
+            self.assertEqual(receipt["same_session_chrome_count"], 0)
+            self.assertTrue(receipt["devtools_protocol_ok"])
+            self.assertFalse(receipt["infrastructure_ready"])
+            self.assertEqual(self.native.call_args_list, [call(9444), call(9444)])
+            self.signature.assert_called_once()
+            self.protocol.assert_called_once_with(self.signature.call_args.args[0])
+            self.assert_public(receipt)
+
+            self.native.reset_mock()
+            self.signature.reset_mock()
+            self.protocol.reset_mock()
+            foreign = {**moved, "OwnerSid": "S-1-5-21-999-1001"}
+            receipt = self.observe({**self.inventory, "processes": [foreign]})
+            self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "UNTRUSTED_OWNER"))
+            self.assertIsNone(receipt["chrome_owned_loopback_count"])
+            self.assertIsNone(receipt["devtools_protocol_ok"])
+            self.assertFalse(receipt["infrastructure_ready"])
+            self.native.assert_called_once_with(9444)
+            self.signature.assert_not_called()
+            self.protocol.assert_not_called()
+            self.assert_public(receipt)
+
+            self.native.reset_mock()
+            self.token_identity.return_value = None
+            receipt = self.observe(self.inventory)
+            self.assertEqual((receipt["status"], receipt["code"]), ("UNKNOWN", "OWNER_SESSION_UNATTESTED"))
+            self.assertIsNone(receipt["chrome_owned_loopback_count"])
+            self.assertIsNone(receipt["devtools_protocol_ok"])
+            self.assertFalse(receipt["infrastructure_ready"])
+            self.native.assert_called_once_with(9444)
+            self.signature.assert_not_called()
+            self.protocol.assert_not_called()
+            self.assert_public(receipt)
             self.private_identity.assert_not_called()
             legacy.assert_not_called()
-            self.assertEqual(self.protocol.call_args.args[0].user_data_dir, clean)
-            self.protocol.reset_mock()
-            self.proc["SessionId"] += 1
-            self.assertEqual(self.observe()["code"], "UNTRUSTED_OWNER")
-            self.protocol.assert_not_called()
+        self.interactive.assert_not_called()
 
     def test_real_strict_protocol_checks_browser_protocol_and_websocket_without_attaching(self):
         valid = {"Browser": "Chrome/153.0", "Protocol-Version": "1.3",
@@ -10072,9 +10160,8 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.protocol.assert_not_called()
 
     def test_recheck_identity_or_evaluation_failure_is_stage_only(self):
-        context = hostops._cdp_9444_private_context(self.acquisition)
         for target, name, initial in (
-            (hostops, "_cdp_9444_private_context", context),
+            (hostops, "_cdp_9444_config_pin", hostops._cdp_9444_config_pin(self.config)),
             (self.acquisition, "evaluate", ("OWNED", self.proc["ProcessId"])),
         ):
             for error in (OSError("PRIVATE SID/path/token"), self.acquisition.AcquisitionBlocked("PRIVATE")):
@@ -10087,10 +10174,12 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         self.protocol.assert_not_called()
 
     def test_recheck_session_or_ownership_drift_retains_topology_changed(self):
-        with patch.object(self.acquisition, "_interactive_session", side_effect=[self.session, self.session + 1]):
-            result = self.observe()
+        changed = {**self.inventory, "processes": [{**self.proc, "SessionId": self.session + 1}]}
+        self.native.side_effect = [self.inventory, changed]
+        result = self.observe()
         self.assertEqual((result["status"], result["code"]), ("UNKNOWN", "TOPOLOGY_CHANGED"))
         self.assert_public(result)
+        self.native.side_effect = None
         with patch.object(self.acquisition, "evaluate", side_effect=[("OWNED", 4100), ("ABSENT", None)]):
             result = self.observe()
         self.assertEqual((result["status"], result["code"]), ("UNKNOWN", "TOPOLOGY_CHANGED"))
