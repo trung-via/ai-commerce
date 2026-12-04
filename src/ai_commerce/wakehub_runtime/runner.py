@@ -8145,22 +8145,26 @@ def _project_legacy_setup(enrollment: Path, root: Path, sid: str) -> dict:
         raise RuntimeHold(code) from None
 
 
-def _project_agy_user_env() -> str | None:
+def _project_user_env(name: str, invalid: str, *, unreadable: RuntimeHold) -> str | None:
     if os.name != "nt":
         return None
     import winreg
 
-    failure = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", access=winreg.KEY_QUERY_VALUE) as key:
-            value, kind = winreg.QueryValueEx(key, _PROJECT_AGY_ENV)
+            value, kind = winreg.QueryValueEx(key, name)
     except FileNotFoundError:
         return None
     except OSError:
-        raise RuntimeHold(failure) from None
+        raise unreadable from None
     _require(type(value) is str and (kind == winreg.REG_SZ or kind == winreg.REG_EXPAND_SZ and "%" not in value),
-             failure)
+             invalid)
     return value
+
+
+def _project_agy_user_env() -> str | None:
+    failure = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
+    return _project_user_env(_PROJECT_AGY_ENV, failure, unreadable=RuntimeHold(failure))
 
 
 def _project_agy_consent(agy: dict) -> dict:
@@ -9294,9 +9298,13 @@ def _compose_registered(config_path: Path, repository_root: Path, *, native_sour
 
 
 def _compose_standing_ef02_source(runtime: _RuntimeConfig) -> GitHubEventSource:
-    token = os.environ.get("AI_COMMERCE_GITHUB_READ_TOKEN", "")
+    credential_name = "AI_COMMERCE_GITHUB_READ_TOKEN"
+    token = os.environ.get(credential_name, "")
     if runtime.registration.project_only and not token:
-        raise DependencyHold("PROJECT_EF02_READ_CREDENTIAL_MISSING")
+        missing = DependencyHold("PROJECT_EF02_READ_CREDENTIAL_MISSING")
+        token = _project_user_env(credential_name, "GITHUB_CREDENTIAL_INVALID", unreadable=missing)
+        if token is None:
+            raise missing
     _require(bool(token) and len(token) <= 4096 and not any(c in token for c in "\r\n\0"),
              "GITHUB_CREDENTIAL_INVALID")
     scope = runtime.raw["ui_delivery"][_STANDING_EF02]

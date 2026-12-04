@@ -6359,7 +6359,8 @@ $out | ConvertTo-Json -Compress
             with self.subTest(field=field), self.assertRaisesRegex(hostops.Denied, "INVALID_PARAMETERS"):
                 hostops.parse_event(event("write", self.op, {"standing_ef02": params}), "write")
         token = self.env.pop("AI_COMMERCE_GITHUB_READ_TOKEN")
-        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_READ_CREDENTIAL_MISSING")
+        with patch.object(self.runtime, "_project_user_env", return_value=None):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_READ_CREDENTIAL_MISSING")
         self.provider.assert_not_called()
         self.env["AI_COMMERCE_GITHUB_READ_TOKEN"] = token
         self.provider.side_effect = TimeoutError("PRIVATE provider details")

@@ -12494,21 +12494,115 @@ def test_project_automatic_pins_accept_enrolled_package_and_reject_invalid_canon
     assert mcp.read_bytes() == before and not f.supervisor.requests and not f.visits
 
 
-def test_project_agy_user_environment_reads_only_owner_registry(monkeypatch):
+@pytest.fixture
+def project_user_registry(monkeypatch):
     from contextlib import nullcontext
     from unittest.mock import Mock
 
-    value = '{"workspace":"fixture-selection"}'
     key, hive = object(), object()
     registry = SimpleNamespace(HKEY_CURRENT_USER=hive, KEY_QUERY_VALUE=1, REG_SZ=2, REG_EXPAND_SZ=3,
-                               OpenKey=Mock(return_value=nullcontext(key)), QueryValueEx=Mock(return_value=(value, 2)))
+                               OpenKey=Mock(return_value=nullcontext(key)), QueryValueEx=Mock())
     monkeypatch.setitem(sys.modules, "winreg", registry)
-    monkeypatch.setattr(r, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(r, "os", SimpleNamespace(name="nt", environ={}))
+    return registry, key
+
+
+@pytest.mark.parametrize("kind", ["REG_SZ", "REG_EXPAND_SZ"])
+def test_project_agy_user_environment_reads_only_owner_registry(project_user_registry, kind):
+    registry, key = project_user_registry
+    value = '{"workspace":"fixture-selection"}'
+    registry.QueryValueEx.return_value = value, getattr(registry, kind)
     assert r._project_agy_user_env() == value
-    registry.OpenKey.assert_called_once_with(hive, "Environment", access=registry.KEY_QUERY_VALUE)
+    registry.OpenKey.assert_called_once_with(registry.HKEY_CURRENT_USER, "Environment", access=registry.KEY_QUERY_VALUE)
     registry.QueryValueEx.assert_called_once_with(key, r._PROJECT_AGY_ENV)
     registry.QueryValueEx.side_effect = FileNotFoundError
     assert r._project_agy_user_env() is None
+    registry.QueryValueEx.side_effect = PermissionError("fixture registry error")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
+        r._project_agy_user_env()
+
+
+@pytest.fixture
+def standing_ef02_source_config(tmp_path):
+    scope = {"repository_id": 17, "creator_id": 23, "workflow_id": 31}
+    return SimpleNamespace(registration=SimpleNamespace(project_only=True),
+                           raw={"ui_delivery": {"standing_ef02": scope}},
+                           journal=SimpleNamespace(repository_root=tmp_path))
+
+
+@pytest.mark.parametrize(("project_only", "registry_kind"), [
+    (True, None), (True, "REG_SZ"), (True, "REG_EXPAND_SZ"), (False, None),
+])
+def test_standing_ef02_uses_one_credential_for_preflight_and_artifacts(
+        standing_ef02_source_config, project_user_registry, monkeypatch, project_only, registry_kind):
+    from unittest.mock import Mock, call
+
+    runtime = standing_ef02_source_config
+    runtime.registration.project_only = project_only
+    registry, key = project_user_registry
+    name = "AI_COMMERCE_GITHUB_READ_TOKEN"
+    registry_token = "fixture-registry-token"
+    registry.QueryValueEx.return_value = registry_token, getattr(registry, registry_kind or "REG_SZ")
+    if registry_kind is None:
+        r.os.environ[name] = "fixture-process-token"
+    token = r.os.environ.get(name, registry_token)
+    source = r._compose_standing_ef02_source(runtime)
+    root = f"{r._API}/repos/{r.REPOSITORY}"
+    workflow = f"{root}/actions/workflows/31"
+    read_json = Mock(side_effect=[
+        {"id": 17, "full_name": r.REPOSITORY, "default_branch": "main", "owner": {"id": 23, "login": "trung-via"}},
+        {"id": 31, "path": ".github/workflows/issue-ingress.yml", "state": "active"},
+    ])
+    monkeypatch.setattr(source.reader, "read_json", read_json)
+    source._standing_workflow(project_ingress=project_only)
+    assert read_json.call_args_list == [call(root, token), call(workflow, token)]
+    assert source.authority._token_provider() == token
+    if registry_kind is None:
+        registry.OpenKey.assert_not_called()
+        registry.QueryValueEx.assert_not_called()
+    else:
+        registry.OpenKey.assert_called_once_with(registry.HKEY_CURRENT_USER, "Environment",
+                                                access=registry.KEY_QUERY_VALUE)
+        registry.QueryValueEx.assert_called_once_with(key, name)
+
+
+@pytest.mark.parametrize("entry", [
+    pytest.param(FileNotFoundError("fixture missing value"), id="absent"),
+    pytest.param(PermissionError("fixture registry error"), id="access-error"),
+    pytest.param(("", 2), id="empty"),
+    pytest.param(("fixture\nmalformed", 2), id="newline"),
+    pytest.param(("x" * 4097, 2), id="too-long"),
+    pytest.param(("%FIXTURE_VARIABLE%", 3), id="expansion"),
+    pytest.param(("fixture-unsupported-kind", 4), id="unsupported-kind"),
+    pytest.param((123, 2), id="non-string"),
+])
+def test_project_ef02_registry_credential_failure_returns_sanitized_hold(
+        standing_ef02_source_config, project_user_registry, entry):
+    registry, _ = project_user_registry
+    r.os.environ["GITHUB_TOKEN"] = "fixture-unrelated-token"
+    if isinstance(entry, OSError):
+        registry.QueryValueEx.side_effect = entry
+        expected = "HOLD_DEPENDENCY", "PROJECT_EF02_READ_CREDENTIAL_MISSING"
+    else:
+        registry.QueryValueEx.return_value = entry
+        expected = "HOLD", "GITHUB_CREDENTIAL_INVALID"
+
+    result = r._registered_result(lambda: r._compose_standing_ef02_source(standing_ef02_source_config))
+
+    assert (result.status, result.code) == expected
+
+
+@pytest.mark.parametrize(("project_only", "process_token"), [(True, "fixture\ninvalid"), (False, "")])
+def test_standing_ef02_rejects_invalid_process_credential_without_registry(
+        standing_ef02_source_config, project_user_registry, project_only, process_token):
+    registry, _ = project_user_registry
+    standing_ef02_source_config.registration.project_only = project_only
+    r.os.environ["AI_COMMERCE_GITHUB_READ_TOKEN"] = process_token
+
+    with pytest.raises(r.RuntimeHold, match="^GITHUB_CREDENTIAL_INVALID$"):
+        r._compose_standing_ef02_source(standing_ef02_source_config)
+
+    registry.OpenKey.assert_not_called()
 
 
 @pytest.mark.parametrize("ingress", ["ordinary-agy-root"], indirect=True)
