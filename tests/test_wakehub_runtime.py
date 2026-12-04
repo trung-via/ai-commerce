@@ -8093,13 +8093,14 @@ def standing_ef02(flat05):
         return {"id": artifact_id, "name": name, "expired": False,
                 "workflow_run": {"id": run_id}, "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
 
-    def add(run_id, source_sha, *, page=1):
+    def add(run_id, source_sha, *, page=1, statuses=("EXECUTOR_FAILED",), repair_exhausted=False):
         number = run_id + 6
         batch = f"fixture-{run_id}"
         title = scope["title_prefix"] + str(number)
         run = {"id": run_id, "run_attempt": 1, "workflow_id": 19, "event": "issues", "status": "completed",
                "path": path, "repository": repo, "head_repository": repo, "head_branch": "main",
-               "head_sha": "a" * 40, "created_at": "2026-11-16T03:00:00Z", "display_title": title,
+               "head_sha": "a" * 40, "created_at": "2026-11-16T03:00:00Z",
+               "display_title": f"{title} (#{number}, opened)",
                "actor": repo["owner"], "triggering_actor": repo["owner"],
                "referenced_workflows": [{"path": r.REPOSITORY + "/.github/workflows/ef02-batch.yml@refs/heads/main",
                                          "sha": "a" * 40}]}
@@ -8111,10 +8112,61 @@ def standing_ef02(flat05):
                                 "instruction": "Fixture only", "allowed_paths": ["src/ai_commerce/remote"],
                                 "verification_profile": "project-tests", "depends_on": []}]}
         issue = {"number": number, "html_url": f"https://github.com/{r.REPOSITORY}/issues/{number}",
-                 "title": title, "user": repo["owner"], "body": json.dumps(request)}
+                 "title": title, "user": repo["owner"], "body": json.dumps(request), "state": "open"}
         _, report = github_candidate()
+        candidates = {}
+        for index, status in enumerate(statuses):
+            if index:
+                request["actions"].append(dict(request["actions"][0], action_id=f"action-{index}",
+                                               attempt_id=f"attempt-{index}"))
+            action = {key: request["actions"][index][key] for key in ("action_id", "attempt_id")}
+            result = dict(action, status=status)
+            if status in ("CANDIDATE_READY", r.REVIEW_STATUS):
+                sha = hashlib.sha1(f"{run_id}:{index}".encode("ascii")).hexdigest()
+                parent = source_sha
+                review = status == r.REVIEW_STATUS
+                prefix = request["actions"][index]["allowed_paths"][0]
+                changed = "src/ai_commerce/other.py" if review else prefix + "/fixture.py"
+                proof = dict(action, version=1, status=status, review_required=review, scope_valid=not review,
+                             out_of_scope_files=[changed] if review else [], changed_files=[changed],
+                             allowed_paths=[prefix], candidate_file_sha256={changed: "a" * 64},
+                             tracked_diff_sha256="b" * 64, source_sha=source_sha, effective_source_sha=parent,
+                             fingerprint="c" * 64,
+                             verification={"status": "VERIFIED_SCOPE_REVIEW_REQUIRED" if review else "BUILD_VERIFIED_FOR_SCOPE",
+                                           "exit_code": 0, "profile": "project-tests", "argv": ["fixture"],
+                                           "evidence_sha256": {"tracked_diff": "b" * 64}, "report_sha256": "d" * 64},
+                             provenance={"executor": "codex", "model": "gpt-6.1-sol", "effort": "max",
+                                         "dependency_candidates": [], "run_id": str(run_id), "run_attempt": "1"})
+                result.update(candidate_sha=sha, review_required=review, candidate_evidence=proof,
+                              candidate_evidence_sha256=r.evidence_digest(proof))
+                message = (f"EF02 candidate attempt {action['attempt_id']}\n\nEF02-CANDIDATE-EVIDENCE-V1\n"
+                           + json.dumps(proof, sort_keys=True, separators=(",", ":")))
+                key = hashlib.sha256(f"{r.REPOSITORY}:{action['attempt_id']}".encode()).hexdigest()[:32]
+                branch = f"ef02/candidate/{key}"
+                ref = {"ref": f"refs/heads/{branch}", "object": {"sha": sha, "type": "commit"}}
+                compare = {"base_commit": {"sha": sha}, "merge_base_commit": {"sha": parent},
+                           "status": "behind", "behind_by": 1}
+                pulls = []
+                query = r.urlencode({"state": "all", "head": "trung-via:" + branch, "base": "main", "per_page": 100})
+                i["responses"].update({
+                    api + f"/git/ref/heads/{branch}": ref,
+                    api + f"/git/commits/{sha}": {"sha": sha, "message": message, "parents": [{"sha": parent}]},
+                    api + f"/compare/{sha}...main?per_page=1": compare,
+                    api + f"/pulls?{query}": pulls,
+                })
+                candidates[action["action_id"]] = SimpleNamespace(sha=sha, ref=ref, compare=compare,
+                                                                    branch=branch, pulls=pulls)
+            if status == "VERIFICATION_FAILED" and repair_exhausted:
+                result.update(repair_stop_reason="REPAIR_ROUNDS_EXHAUSTED", repair_rounds_used=1, verify_exit_code=1)
+            if index:
+                report["actions"].append(result)
+            else:
+                report["actions"][0] = result
+        issue["body"] = json.dumps(request)
+        succeeded = statuses.count("CANDIDATE_READY")
         report.update(batch_id=batch, source_sha=source_sha, github_workflow_run_id=str(run_id),
-                      github_issue_number=number)
+                      github_issue_number=number, total=len(statuses), succeeded=succeeded,
+                      status="COMPLETE" if succeeded == len(statuses) else "PARTIAL_OR_FAILED")
         event = build_completion_event(report, repository=r.REPOSITORY, run_id=run_id,
                                        run_attempt=1, issue_number=number)
         report["wake_event_id"] = event["event_id"]
@@ -8127,10 +8179,444 @@ def standing_ef02(flat05):
             api + f"/actions/runs/{run_id}/artifacts?per_page=100": {
                 "total_count": 2, "artifacts": [snapshot, result]},
         })
-        return SimpleNamespace(event=event, run=run, issue=issue, result=result)
+        return SimpleNamespace(event=event, run=run, issue=issue, result=result, candidates=candidates)
 
-    f.standing = SimpleNamespace(add=add, pages=pages)
+    def skip(run_id, issue, *, trigger="opened", workflow_event="issues", job="ef02"):
+        run = {"id": run_id, "run_attempt": 1, "workflow_id": 19, "event": workflow_event, "status": "completed",
+               "conclusion": "skipped", "path": path, "repository": repo, "head_repository": repo,
+               "head_branch": "main", "head_sha": "a" * 40, "created_at": "2026-11-16T03:00:00Z",
+               "display_title": f"{issue['title']} (#{issue['number']}, {trigger})",
+               "actor": repo["owner"], "triggering_actor": repo["owner"]}
+        pages[1]["workflow_runs"].insert(0, dict(run))
+        i["responses"].update({api + f"/issues/{issue['number']}": issue,
+                               api + f"/actions/runs/{run_id}": run,
+                               api + f"/actions/runs/{run_id}/attempts/1/jobs?per_page=100": {
+                                   "total_count": 1, "jobs": [{"name": job, "run_id": run_id, "run_attempt": 1,
+                                                               "status": "completed", "conclusion": "skipped"}]}})
+        return run
+
+    f.standing = SimpleNamespace(add=add, skip=skip, pages=pages, repo=repo)
     return f
+
+
+@pytest.fixture
+def project_ef02_ingress(standing_ef02, monkeypatch):
+    f = standing_ef02
+    i = f.i
+    path = i["config_path"].with_name("project-runtime.json")
+    selection = r.ProjectSelection("g-p-fixture", "fixture-account")
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
+    registration = replace(i["registration"], binding=binding)
+    agy = {"executable": str(path.with_name("agy.exe")), "workspace": str(path.parent),
+           "executable_sha256": "a" * 64, "skill_sha256": "b" * 64}
+    scope = {key: value for key, value in f.consent["standing_ef02"].items() if key != "account_id"}
+    raw = {"schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration),
+           "journal": str(path.with_name("project.sqlite3")), "chrome_config": i["config"]["chrome_config"],
+           "ui_delivery": dict(r._project_agy_consent(agy), standing_ef02=scope),
+           r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity(),
+                             "agy_skill_sha256": agy["skill_sha256"]}}
+
+    def reopen():
+        i["save"](path, raw)
+        return r._read_runtime_config(path, i["root"])
+
+    runtime = reopen()
+    assert runtime.targets == [] and runtime.registration.project_only
+    with runtime.journal.locked(registration):
+        pass
+
+    unavailable = set()
+
+    def read_list(url, token, **kwargs):
+        assert token == "fixture-read-only-token"
+        i["calls"].append(url)
+        if url in unavailable:
+            raise TimeoutError
+        return json.dumps(i["responses"][url]).encode("utf-8")
+
+    monkeypatch.setattr(r, "_fetch", read_list)
+
+    def tick():
+        chrome = SimpleNamespace(runtime=reopen(), stop=lambda: False)
+        return r._registered_result(lambda: r._run_project_wake(chrome, r.Result("HOLD", "CHROME_NOT_READY", "FIXTURE")))
+
+    return SimpleNamespace(runtime=runtime, raw=raw, listing=f.standing.pages[1]["workflow_runs"],
+                           add=f.standing.add, skip=f.standing.skip, tick=tick, calls=i["calls"], reopen=reopen,
+                           responses=i["responses"], api=f.sources.root_url, repo=f.standing.repo,
+                           unavailable=unavailable)
+
+
+def test_project_ef02_admits_cutover_sources_once_with_independent_action_slots(project_ef02_ingress):
+    f = project_ef02_ingress
+    f.add(19, "c" * 40, statuses=("CANDIDATE_READY", "EXECUTION_UNKNOWN"))
+    historic = f.add(17, "b" * 40)
+    historic.run["created_at"] = f.listing[-1]["created_at"] = "2026-11-14T23:59:59Z"
+    journal, registration, owner = f.runtime.journal, f.runtime.registration, f.runtime.principal
+    assert f.tick().code == "CHROME_NOT_READY"
+    identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 19, 1)
+    evidence = journal.decision_source_evidence(registration, identity, principal=owner)
+    assert {(item.lineage.alias.parts[-2:], item.lineage.code) for item in evidence} == {
+        (("fixture-action", "fixture-attempt"), "ATTEMPT_ACTIVATION_UNVERIFIED"),
+        (("action-1", "attempt-1"), "ATTEMPT_ACTIVATION_UNVERIFIED"),
+    }
+    assert len({item.lineage.execution_id for item in evidence}) == 2
+    for _ in range(2):
+        assert f.tick().code == "CHROME_NOT_READY"
+    assert all("/runs/17" not in url for url in f.calls)
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM execution_requests").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM execution_attempts").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+
+
+def test_project_ef02_reassesses_an_existing_source_after_crash_before_demand(project_ef02_ingress, monkeypatch):
+    f = project_ef02_ingress
+    f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+
+    def interrupted(*args):
+        raise SimulatedWakeHubCrash()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.Journal, "_record_decision_demand", classmethod(interrupted))
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM execution_attempts").fetchone() == (0,)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='standing_ef02_cursor'").fetchone()
+    assert f.tick().code == "CHROME_NOT_READY"
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM execution_attempts").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (1,)
+
+
+def test_project_ef02_resumes_after_source_commit_before_cursor(project_ef02_ingress, monkeypatch):
+    f = project_ef02_ingress
+    f.add(19, "c" * 40)
+
+    def interrupted(txn, cursor):
+        raise SimulatedWakeHubCrash()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r._SQLiteTransaction, "write_standing_cursor", interrupted)
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    before = len(f.calls)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert len(f.calls) - before == 3  # Repository, workflow and listing only.
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+
+
+def test_project_ef02_rejects_foreign_issue_with_paused_source_idle(project_ef02_ingress):
+    f = project_ef02_ingress
+    selected = f.add(19, "c" * 40)
+    selected.issue["user"] = {**selected.issue["user"], "id": 12}
+    before = list(f.calls)
+    f.raw["chrome_lifecycle"] = "paused"
+    assert f.tick().code == "PAUSED_BY_HUMAN" and f.calls == before
+    f.raw["chrome_lifecycle"] = "observe"
+    assert f.tick().code == "ISSUE_CREATOR_UNPROVEN"
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
+
+
+def test_project_ef02_skip_without_completion_reports_gap_then_recognizes_verified_sibling(project_ef02_ingress):
+    f = project_ef02_ingress
+    selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    skipped = f.skip(18, selected.issue)
+    f.skip(20, selected.issue, trigger="created", workflow_event="issue_comment", job="mcp-preflight")
+    assert f.tick().code == "PROJECT_EF02_SKIP_RECONCILE_REQUIRED"
+    assert all("/runs/20" not in url for url in f.calls)
+    identity = r.SourceIdentity(r._EF02, r.REPOSITORY, skipped["id"], 1)
+    assert f.runtime.journal.decision_source_evidence(f.runtime.registration, identity,
+                                                       principal=f.runtime.principal) == ()
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.calls.count(f.api + "/actions/runs/18/attempts/1/jobs?per_page=100") == 2
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (1,)
+
+
+def test_project_ef02_rejects_a_journal_registered_to_another_generation(project_ef02_ingress):
+    f = project_ef02_ingress
+    f.add(19, "c" * 40)
+    other = f.runtime.journal.path.with_name("other-project.sqlite3")
+    binding = f.runtime.registration.binding
+    with r.Journal(other, f.runtime.journal.repository_root).locked(
+            replace(f.runtime.registration, binding=replace(binding, generation=binding.generation + 1))):
+        pass
+    f.raw["journal"] = str(other)
+    before = list(f.calls)
+    assert f.tick().code == "REGISTRATION_DRIFT" and f.calls == before
+
+
+def test_project_ef02_admitted_demand_builds_project_doorbell_with_exact_refs(project_ef02_ingress):
+    f = project_ef02_ingress
+    selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY", "EXECUTION_UNKNOWN"))
+    assert f.tick().code == "CHROME_NOT_READY"
+    runtime = f.reopen()
+    journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        demands = [journal._read_decision_demand(db, key) for key, in db.execute("SELECT decision_id FROM decision_demands")]
+        demand, = (item for item in demands if item.coverage[0].selector.parts[2] == "fixture-action")
+        unknown, = (item for item in demands if item.coverage[0].selector.parts[2] == "action-1")
+        packet = r._project_packet(txn, demand)
+        preview = r._project_wake_preview(db, registration, packet)
+        reconcile = r._project_wake_preview(db, registration, r._project_packet(txn, unknown))
+        assert reconcile["next_action"] == "RECONCILE" and reconcile["attempt_id"] == "attempt-1"
+        binding, selection = registration.binding, runtime.project
+        reservation_id = r._ProjectReservation.id_for(packet, selection)
+        doorbell = r._ProjectDoorbell.for_packet(binding, selection, reservation_id, packet, continuation=preview)
+        saved = r._ProjectReservation(selection, "PRE_SEND", payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
+        assert r._project_request(db, registration, packet, saved) == doorbell
+        legacy = r._ProjectDoorbell.for_packet(binding, selection, reservation_id, packet)
+        saved_legacy = replace(saved, payload_sha256=r.bytes_digest(legacy.canonical_bytes))
+        assert r._project_request(db, registration, packet, saved_legacy) == legacy
+        reserved = replace(saved_legacy, phase="SEND_RESERVED", document="d" * 64)
+        r._write_project_wake(txn, packet, reserved, start=True, create_table=True)
+        observations = []
+
+        def observe(**kwargs):
+            assert kwargs["observe"] is True and kwargs["message"].encode("ascii") == legacy.canonical_bytes
+            observations.append(kwargs["document"])
+            return r.cdp_doorbell.LocalUISendResult("PROJECT_RECONCILIATION_UNVERIFIED")
+
+        adapter = SimpleNamespace(project_decision_ui=observe)
+        assert r._reconcile_project_wake(txn, adapter, packet, reserved, lambda: None).status == "UNKNOWN_EFFECT"
+        assert db.execute("SELECT record FROM project_wakes").fetchone() == (reserved.record(),)
+        assert observations == [reserved.document]
+    assert preview["objective_ref"] == selected.issue["html_url"]
+    assert preview["next_action"] == "REVIEW" and preview["result_status"] == "CANDIDATE_READY"
+    assert preview["run_ref"].endswith("/runs/19/attempts/1")
+    assert preview["candidate_ref"].endswith(selected.candidates["fixture-action"].sha)
+    assert preview["result_artifact"] == "ef02-results-19-1" and preview["operation_slot"] == "fixture-action"
+    assert len(doorbell.canonical_bytes) <= 8192 and doorbell.canonical_bytes.isascii()
+    assert b"Fixture only" not in doorbell.canonical_bytes and b"attempt-1" not in doorbell.canonical_bytes
+
+
+@pytest.mark.parametrize("state", ["accepted", "merged", "superseded"])
+@pytest.mark.parametrize("after_admission", [False, True])
+def test_project_ef02_withholds_resolved_candidate_review(project_ef02_ingress, state, after_admission):
+    f = project_ef02_ingress
+    selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    candidate = selected.candidates["fixture-action"]
+    if after_admission:
+        assert f.tick().code == "CHROME_NOT_READY"
+    if state == "accepted":
+        base = selected.event["source_sha"]
+        candidate.pulls.append({"number": 41, "state": "open", "merged_at": None,
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+        f.responses[f.api + "/issues/41/comments?per_page=100"] = [{
+            "id": 312, "user": f.repo["owner"], "author_association": "OWNER",
+            "body": f"AI_COMMERCE_BRAIN_REVIEW_PASS_V1\npr=41\nhead_sha={candidate.sha}\nbase_sha={base}",
+        }]
+    elif state == "merged":
+        candidate.compare.update(status="ahead", behind_by=0, merge_base_commit={"sha": candidate.sha})
+    else:
+        candidate.ref["object"]["sha"] = "f" * 40
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with f.runtime.journal.locked(f.runtime.registration, execution_owner=f.runtime.principal) as (txn, _):
+        db = txn.connection
+        demands = [r.Journal._read_decision_demand(db, key) for key, in db.execute("SELECT decision_id FROM decision_demands")]
+        assert sum(demand.classification == "RECORD_ONLY" for demand in demands) == 1
+        assert all(r._project_packet(txn, demand) is None for demand in demands)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+
+
+def test_project_ef02_reviews_scope_and_exhausted_repair_without_reexecution(project_ef02_ingress):
+    f = project_ef02_ingress
+    f.add(19, "c" * 40, statuses=(r.REVIEW_STATUS, "VERIFICATION_FAILED", "DUPLICATE_CLAIM_NO_REEXECUTION"),
+          repair_exhausted=True)
+    assert f.tick().code == "CHROME_NOT_READY"
+    with f.runtime.journal.locked(f.runtime.registration, execution_owner=f.runtime.principal) as (txn, _):
+        db = txn.connection
+        previews = {}
+        for key, in db.execute("SELECT decision_id FROM decision_demands"):
+            demand = r.Journal._read_decision_demand(db, key)
+            preview = r._project_wake_preview(db, txn.registration, r._project_packet(txn, demand))
+            previews[preview["result_status"]] = preview
+        assert set(previews) == {r.REVIEW_STATUS, "VERIFICATION_FAILED"}
+        assert all(preview["next_action"] == "REVIEW" for preview in previews.values())
+        assert "exhausted repair" in previews["VERIFICATION_FAILED"]["reason"]
+        assert db.execute("SELECT count(*) FROM execution_attempts").fetchone() == (2,)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+
+
+def test_project_ef02_assesses_additional_candidates_within_the_same_read_budget(project_ef02_ingress):
+    f = project_ef02_ingress
+    f.add(19, "c" * 40, statuses=("CANDIDATE_READY", "CANDIDATE_READY"))
+    for _ in range(2):
+        before = len(f.calls)
+        assert f.tick().code == "CHROME_NOT_READY"
+        assert len(f.calls) - before <= 16
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM execution_attempts").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+
+
+@pytest.mark.parametrize(("prior", "outcome"), [
+    ("new", "DECISION_NEEDED"),
+    ("admitted", "DECISION_NEEDED"),
+    ("pending", "DECISION_NEEDED"),
+    ("pending", "RECORD_ONLY"),
+    ("unknown", "UNCLASSIFIED"),
+    ("frozen", "UNCLASSIFIED"),
+    ("foreign_scope", "UNCLASSIFIED"),
+])
+def test_project_ef02_recovers_candidate_evidence_in_the_exact_obligation(project_ef02_ingress, prior, outcome):
+    f = project_ef02_ingress
+    selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    candidate = selected.candidates["fixture-action"]
+    pull_url, = (url for url, data in f.responses.items() if data is candidate.pulls)
+    journal, registration, owner = f.runtime.journal, f.runtime.registration, f.runtime.principal
+    identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 19, 1)
+    saved = frozen = None
+    if prior not in ("new", "foreign_scope"):
+        assert f.tick().code == "CHROME_NOT_READY"
+        with journal.locked(registration, execution_owner=owner) as (txn, data):
+            db = txn.connection
+            key, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+            admitted = journal._read_decision_demand(db, key)
+            if prior == "frozen":
+                frozen_packet = r._project_packet(txn, admitted)
+                frozen = r._ProjectReservation(f.runtime.project, "SEND_RESERVED", document="d" * 64,
+                                               payload_sha256="e" * 64)
+                r._write_project_wake(txn, frozen_packet, frozen, start=True, create_table=True)
+            saved = admitted
+            if prior != "admitted":
+                # Model the already-durable R2 contract without changing its decision identity.
+                saved = replace(admitted, classification="UNCLASSIFIED")
+                with txn.execution_write(decisions=True) as db:
+                    db.execute("UPDATE decision_demands SET contract=? WHERE decision_id=?",
+                               (json.dumps(asdict(saved), sort_keys=True), key))
+            if prior == "unknown":
+                data["events"][saved.coverage[0].event_key].update(
+                    status="UNKNOWN_EFFECT", code="SEND_OUTCOME_UNKNOWN", history=["PENDING", "RESERVED", "UNKNOWN_EFFECT"])
+                txn.write(data)
+        if saved != admitted:
+            assert saved.decision_id == admitted.decision_id
+            with pytest.raises(r.RuntimeHold, match="^DECISION_DEMAND_CONFLICT$"):
+                journal.record_decision_demand(registration, admitted, principal=owner)
+
+    f.unavailable.add(pull_url)
+    before = f.calls.count(pull_url)
+    codes = [f.tick().code for _ in range(2)]
+    assert f.calls.count(pull_url) > before
+    if saved is None:
+        assert codes[0] == "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN"
+    with closing(sqlite3.connect(journal.path)) as db:
+        key, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        pending = journal._read_decision_demand(db, key)
+        if saved is None:
+            assert pending.classification == "UNCLASSIFIED"
+            saved = pending
+        assert pending == saved
+        source = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?", (identity.key,)).fetchone()
+        attempts = db.execute("SELECT * FROM execution_attempts").fetchall()
+        assert json.loads(source[0]) == selected.event
+        if frozen is None:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+
+    if prior == "foreign_scope":
+        f.raw["ui_delivery"][r._STANDING_EF02]["not_before"] = "2026-11-15T00:00:01Z"
+    if outcome == "RECORD_ONLY":
+        candidate.ref["object"]["sha"] = "f" * 40
+    f.unavailable.clear()
+    before = f.calls.count(pull_url)
+    codes = [f.tick().code for _ in range(4)]
+    if outcome == "DECISION_NEEDED":
+        assert "CHROME_NOT_READY" in codes
+    if outcome == "RECORD_ONLY":
+        assert "PROJECT_DECISION_WAITING" in codes and "CHROME_NOT_READY" not in codes
+    if prior == "foreign_scope":
+        assert f.calls.count(pull_url) == before
+    with journal.locked(registration, execution_owner=owner) as (txn, data):
+        db = txn.connection
+        key, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        demand = journal._read_decision_demand(db, key)
+        assert demand.classification == outcome
+        coverage, = demand.coverage
+        assert coverage.identity == identity and coverage.selector.parts[-2:] == ("fixture-action", "fixture-attempt")
+        assert coverage.payload_sha256 == digest(selected.event)
+        assert db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?", (identity.key,)).fetchone() == source
+        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (1,)
+        attempt, = db.execute("SELECT * FROM execution_attempts").fetchall()
+        assert attempt[0] == demand.execution_id and attempt[-2:] == (19, 1)
+        assert demand == replace(saved, classification=outcome) and [attempt] == attempts
+        packet = r._project_packet(txn, demand)
+        if outcome == "DECISION_NEEDED":
+            preview = r._project_wake_preview(db, registration, packet)
+            assert preview["next_action"] == "REVIEW" and preview["objective_ref"] == selected.issue["html_url"]
+            assert preview["candidate_ref"].endswith(candidate.sha) and preview["run_ref"].endswith("/runs/19/attempts/1")
+        else:
+            assert packet is None
+        if frozen is not None:
+            assert db.execute("SELECT record FROM project_wakes").fetchall() == [(frozen.record(),)]
+            assert journal._read_continuity_packet(db, frozen_packet.packet_id) == frozen_packet
+        else:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+        if prior == "unknown":
+            assert data["events"][coverage.event_key]["history"] == ["PENDING", "RESERVED", "UNKNOWN_EFFECT"]
+            evidence, = journal._decision_evidence(db, identity, registration)
+            assert evidence.custody == "UNKNOWN"
+        assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
+
+
+def test_project_ef02_candidate_read_failure_yields_to_other_actions_and_runs(project_ef02_ingress):
+    f = project_ef02_ingress
+    selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY", "CANDIDATE_READY"))
+    f.add(20, "d" * 40, statuses=("CLAIM_UNAVAILABLE",))
+    candidate = selected.candidates["fixture-action"]
+    pull_url, = (url for url, data in f.responses.items() if data is candidate.pulls)
+    f.unavailable.add(pull_url)
+
+    def assessments():
+        with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+            return {(item["coverage"][0]["identity"]["object_id"], item["coverage"][0]["selector"]["parts"][2]):
+                    (key, item["execution_id"], item["revision"], item["classification"])
+                    for key, raw in db.execute("SELECT decision_id, contract FROM decision_demands")
+                    for item in (json.loads(raw),)}
+
+    for _ in range(3):
+        before = len(f.calls)
+        f.tick()
+        assert len(f.calls) - before <= 16
+    pending, sibling, other = (19, "fixture-action"), (19, "action-1"), (20, "fixture-action")
+    previous = assessments()
+    assert {key: value[-1] for key, value in previous.items()} == {
+        pending: "UNCLASSIFIED", sibling: "DECISION_NEEDED", other: "UNCLASSIFIED",
+    }
+    other_url = f.api + "/actions/runs/20"
+    before = f.calls.count(other_url)
+    for _ in range(4):
+        f.tick()
+    assert f.calls.count(other_url) == before and f.calls.count(pull_url) >= 2
+    assert assessments() == previous
+
+    f.unavailable.clear()
+    for _ in range(4):
+        f.tick()
+    assert assessments() == {**previous, pending: (*previous[pending][:-1], "DECISION_NEEDED")}
+
+
+def test_project_ef02_exact_run_attempt_mismatch_does_not_block_next_source(project_ef02_ingress):
+    f = project_ef02_ingress
+    invalid = f.add(18, "b" * 40)
+    invalid.run["run_attempt"] = 2
+    f.add(19, "c" * 40, statuses=("EXECUTION_UNKNOWN",))
+    assert f.tick().code == "RUN_IDENTITY_MISMATCH"
+    assert f.tick().code == "CHROME_NOT_READY"
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT run_id FROM execution_attempts").fetchall() == [(19,)]
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
 
 
 def test_standing_ef02_reopens_cursor_and_delivers_later_source_without_a_run_file(standing_ef02):
@@ -12696,6 +13182,10 @@ def test_project_wake_binds_exact_demand_packet_without_plan_and_preserves_exist
         assert manifest["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
         assert manifest["reservation_id"] == f.opened[-1]
         assert all(set(section) == {"count", "sha256"} for section in manifest["provenance"].values())
+        continuation = manifest["continuation"]
+        assert continuation["next_action"] == "REVIEW" and continuation["result_status"] == "EXECUTOR_FAILED"
+        assert continuation["objective_ref"].endswith("/issues/23")
+        assert continuation["run_ref"].endswith("/runs/17/attempts/1") and continuation["attempt_id"] == "attempt-17"
         for section in ("captures", "instructions"):
             page = f.journal.continuity_page(f.registration, packet.execution_id, packet.decision_id,
                                              packet.checkpoint, packet.packet_id, section, principal=f.owner)
@@ -12954,6 +13444,26 @@ def test_project_wake_preserves_retained_possible_effect_without_rekeying(projec
     assert f.run().status == "UNKNOWN_EFFECT"
     assert f.rows()[f.demand.decision_id] == json.loads(original.record())
     assert len(f.opened) == len(f.sent) == 1
+
+
+def test_project_wake_reconciles_a_pinned_legacy_doorbell_without_resending(project_wake):
+    f = project_wake
+    f.save()
+    packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
+                                              principal=f.owner)
+    reservation_id = r._ProjectReservation.id_for(packet, f.selection)
+    binding = replace(f.registration.binding, chat_url=f.selection.project_url)
+    legacy = r._ProjectDoorbell.for_packet(binding, f.selection, reservation_id, packet)
+    pin = r.bytes_digest(legacy.canonical_bytes)
+    saved = r._ProjectReservation(f.selection, "SEND_RESERVED", document="d" * 64, payload_sha256=pin)
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+    assert f.run().status == "UNKNOWN_EFFECT"
+    url = f.selection.project_url.replace("/project", "/c/00000000-0000-0000-0000-000000000099")
+    f.turns[legacy.canonical_bytes.decode("ascii")] = (url, "late-legacy-turn")
+    assert f.run().code == r._UI_TURN_RECONCILED
+    assert f.rows()[f.demand.decision_id]["payload_sha256"] == pin
+    assert not f.sent and not f.opened
 
 
 def test_project_wake_duplicate_server_association_remains_unknown(project_wake):
