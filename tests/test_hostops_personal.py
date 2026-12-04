@@ -6206,6 +6206,180 @@ $out | ConvertTo-Json -Compress
         self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
         self.assertEqual({key: self.values[key] for key in mailbox}, mailbox)
 
+    def stage_project_ef02_deployment(self):
+        journal, _, _ = self.stage_same_source_project_transition()
+        self.stage_project_transition_journals(journal)
+        runtime = self.runtime
+        self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000)
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        scope = dict(hostops._PROJECT_EF02_SELECTION)
+        approval = self.approval = event("write", self.op, {"standing_ef02": scope})
+        owner = scope["creator_id"]
+        approval["repository"].update(id=scope["repository_id"], default_branch="main")
+        approval["repository"]["owner"]["id"] = owner
+        approval["issue"]["id"] = 77
+        for user in (approval["issue"]["user"], approval["comment"]["user"], approval["sender"]):
+            user["id"] = owner
+        approved = "2026-12-04T00:00:01Z"
+        approval["comment"].update(id=1001, created_at=approved, updated_at=approved)
+        self.approval_proof = self.mock(runtime, "_verify_owner_write_issue")
+        self.env["AI_COMMERCE_GITHUB_READ_TOKEN"] = "PRIVATE fixture credential"
+        repo = f"{runtime._API}/repos/{runtime.REPOSITORY}"
+        self.provider = self.mock(runtime.GitHubRestArtifactAuthority, "_read_json", side_effect=lambda url, *_a, **_k: {
+            repo: {"id": scope["repository_id"], "owner": {"id": owner, "login": hostops.OWNER},
+                   "full_name": runtime.REPOSITORY, "default_branch": "main"},
+            f"{repo}/actions/workflows/{scope['workflow_id']}": {
+                "id": scope["workflow_id"], "state": "active", "path": ".github/workflows/issue-ingress.yml"},
+        }[url])
+
+        def snapshot(path, *_):
+            content = path.read_bytes()
+            return json.loads(content), content
+
+        self.mock(runtime, "_read_owned_json_snapshot", side_effect=snapshot)
+        self.held = set()
+
+        @contextmanager
+        def slot(name):
+            self.assertNotIn(name, self.held)
+            self.held.add(name)
+            try:
+                yield
+            finally:
+                self.held.remove(name)
+
+        runtime._supervisor_slot.side_effect = slot
+        self.publish_delta = self.mock(runtime, "_install_project_file", side_effect=self.publish_project_ef02_delta)
+        return journal, dict(scope, not_before=approved)
+
+    def publish_project_ef02_delta(self, path, root, sid, payload, authorize, *, expected_standing_ef02_predecessor):
+        runtime = self.runtime
+        self.assertEqual(self.held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
+        self.assertEqual((path, root, sid), (self.config, self.workspace, self.owner[2]))
+        upgrade = hostops._parse_supervisor_upgrade(runtime, self.values["UpgradePending"])
+        self.assertEqual(upgrade["run"], self.values["Run"])
+        self.assertEqual(upgrade["project_ef02_before"], runtime.bytes_digest(expected_standing_ef02_predecessor))
+        self.assertEqual(self.state, "READY")
+        self.assertIsNone(self.values.get("StartPending"))
+        authorize()
+        self.assertEqual(path.read_bytes(), expected_standing_ef02_predecessor)
+        path.write_bytes(payload)
+        self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+
+    def test_project_ef02_uses_original_scope_after_interrupted_publication(self):
+        journal, scope = self.stage_project_ef02_deployment()
+        runtime = self.runtime
+        current = runtime._read_runtime_config(self.config, self.workspace)
+        self.mock(runtime, "_owned_chrome_process", return_value=("b" * 64, 125))
+        chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False, protected=True)
+        browser = runtime.digest([runtime._chrome_scope(self.owner[0], self.owner[2], chrome.sender.environment),
+                                  self.desktop]), "b" * 64, 125
+        with closing(sqlite3.connect(journal)) as db, db:
+            txn, packet = self.stage_project_transition_packet(current, db)
+            request = runtime._ProjectDoorbell.for_packet(
+                replace(current.registration.binding, chat_url=current.project.project_url),
+                current.project, runtime._ProjectReservation.id_for(packet, current.project), packet,
+                continuation=runtime._project_wake_preview(db, current.registration, packet))
+            saved = runtime._ProjectReservation(current.project, "SEND_RESERVED", document="d" * 64,
+                                               payload_sha256=runtime.bytes_digest(request.canonical_bytes),
+                                               opening=True, browser=browser, native_staging=True)
+            runtime._write_project_wake(txn, packet, saved, start=True)
+        before = self.config.read_bytes(), journal.read_bytes()
+
+        def interrupt(*args, **kwargs):
+            self.publish_project_ef02_delta(*args, **kwargs)
+            raise OSError("offline fixture interruption after publication")
+
+        self.publish_delta.side_effect = interrupt
+        self.assertNotEqual(self.dispatch()["status"], "OBSERVED")
+        target = dict(json.loads(before[0]))
+        target["ui_delivery"]["standing_ef02"] = scope
+        published = self.config.read_bytes()
+        self.assertEqual(json.loads(published), target)
+        self.assertEqual(journal.read_bytes(), before[1])
+        self.launch.assert_not_called()
+
+        reserved = dict(self.values)
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_APPROVAL_UNVERIFIED")
+        self.assertEqual(self.values, reserved)
+        self.approval["comment"]["id"] -= 1
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual(json.loads(self.values["Run"])["config_digest"], self.config_pin)
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.approval["comment"].update(id=1002, created_at="2026-12-04T00:03:01Z", updated_at="2026-12-04T00:03:01Z")
+        self.env["GITHUB_RUN_ATTEMPT"] = "1"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual((self.config.read_bytes(), journal.read_bytes()), (published, before[1]))
+        self.stop_effect.assert_called_once()
+        self.publish_delta.assert_called_once()
+        self.launch.assert_called_once()
+        self.assertTrue({"install", "migrate"}.isdisjoint(self.modes))
+
+    def test_project_ef02_resume_rejects_old_byte_drift_and_reconciles_lost_start_reply(self):
+        journal, scope = self.stage_project_ef02_deployment()
+        old, journal_bytes = self.config.read_bytes(), journal.read_bytes()
+        self.publish_delta.side_effect = OSError("offline fixture interruption before publishing")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED")
+        self.assertEqual(self.config.read_bytes(), old)
+
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.config.write_bytes(old + b" ")
+        self.assertEqual(self.dispatch()["code"], "LOCAL_CONFIG_CHANGED")
+        self.launch.assert_not_called()
+        self.config.write_bytes(old)
+        self.publish_delta.side_effect = self.publish_project_ef02_delta
+        start = self.launch.side_effect
+
+        def lose_start_reply(nonce):
+            start(nonce)
+            raise OSError("offline fixture interruption after starting")
+
+        self.launch.side_effect = lose_start_reply
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_START_UNKNOWN")
+        self.assertIsNotNone(self.values["StartPending"])
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"], scope)
+        self.assertEqual(journal.read_bytes(), journal_bytes)
+        self.stop_effect.assert_called_once()
+        self.launch.assert_called_once()
+
+    def test_project_ef02_holds_without_writing_on_approval_scope_or_source_failure(self):
+        journal, scope = self.stage_project_ef02_deployment()
+        before = self.config.read_bytes(), journal.read_bytes(), dict(self.values)
+        self.approval_proof.side_effect = self.runtime.RuntimeHold("PROJECT_EF02_APPROVAL_UNVERIFIED")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_APPROVAL_UNVERIFIED")
+        self.approval_proof.side_effect = None
+        for field, value in (("repository_id", 1), ("creator_id", 1), ("workflow_id", 1), ("batch_prefix", "any_"),
+                             ("title_prefix", "[EF02] "), ("not_before", scope["not_before"])):
+            params = dict(hostops._PROJECT_EF02_SELECTION, **{field: value})
+            with self.subTest(field=field), self.assertRaisesRegex(hostops.Denied, "INVALID_PARAMETERS"):
+                hostops.parse_event(event("write", self.op, {"standing_ef02": params}), "write")
+        token = self.env.pop("AI_COMMERCE_GITHUB_READ_TOKEN")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_READ_CREDENTIAL_MISSING")
+        self.provider.assert_not_called()
+        self.env["AI_COMMERCE_GITHUB_READ_TOKEN"] = token
+        self.provider.side_effect = TimeoutError("PRIVATE provider details")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_PROVIDER_READ_BLOCKED")
+        self.assertEqual((self.config.read_bytes(), journal.read_bytes(), self.values), before)
+        journal.unlink()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_JOURNAL_ABSENT")
+        self.assertFalse(journal.exists())
+
+        conflicting = json.loads(before[0])
+        conflicting["ui_delivery"]["standing_ef02"] = dict(scope, batch_prefix="other_")
+        self.config.write_text(json.dumps(conflicting), encoding="utf-8")
+        conflict = self.config.read_bytes()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFLICT")
+        self.assertEqual((self.config.read_bytes(), self.values), (conflict, before[2]))
+        self.store.assert_not_called()
+        self.stop.assert_not_called()
+        self.publish_delta.assert_not_called()
+        self.launch.assert_not_called()
+
     def test_project_next_source_preserves_native_reservation_and_unrelated_unknown_history(self):
         journal, _, _ = self.stage_same_source_project_transition()
         _, legacy = self.stage_project_transition_journals(journal)

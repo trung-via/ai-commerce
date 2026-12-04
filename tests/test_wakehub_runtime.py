@@ -8358,7 +8358,10 @@ def test_project_ef02_rejects_a_journal_registered_to_another_generation(project
 def test_project_ef02_admitted_demand_builds_project_doorbell_with_exact_refs(project_ef02_ingress):
     f = project_ef02_ingress
     selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY", "EXECUTION_UNKNOWN"))
+    historic = f.add(17, "b" * 40)
+    historic.run["created_at"] = f.listing[-1]["created_at"] = "2026-11-14T23:59:59Z"
     assert f.tick().code == "CHROME_NOT_READY"
+    assert all("/runs/17" not in url for url in f.calls)
     runtime = f.reopen()
     journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
     with journal.locked(registration, execution_owner=owner) as (txn, _):
@@ -10604,6 +10607,48 @@ def test_synthetic_activation_opens_fresh_when_home_composer_is_unready(syntheti
     assert len(f.context.pages) == 2 and f.context.pages[0] is page
     assert page.url == f.context.pages[1].url == f.expected.project_url
     assert page.draft == "owner draft" and not f.supervisor.requests
+
+
+def test_project_ef02_config_compare_and_replace_preserves_existing_project(synthetic_project_activation, monkeypatch):
+    from ai_commerce.hostops_v3.personal import _PROJECT_EF02_SELECTION
+
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    scope = dict(_PROJECT_EF02_SELECTION, not_before="2026-12-04T00:00:01Z")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_EF02_JOURNAL_ABSENT$"):
+        r._project_standing_ef02_delta(f.config, f.root, f.owner, scope)
+    assert r._compose_supervisor_chrome(runtime, lambda: False).run_once(start_after=0).code == "CHROME_OWNED"
+    journal, chrome = f.journal.read_bytes(), f.chrome.read_bytes()
+    monkeypatch.setenv("AI_COMMERCE_GITHUB_READ_TOKEN", "fixture-project-credential")
+    repo = f"{r._API}/repos/{r.REPOSITORY}"
+    responses = {
+        repo: {"full_name": r.REPOSITORY, "id": scope["repository_id"], "default_branch": "main",
+               "owner": {"id": scope["creator_id"], "login": "trung-via"}},
+        f"{repo}/actions/workflows/{scope['workflow_id']}": {
+            "id": scope["workflow_id"], "path": ".github/workflows/issue-ingress.yml", "state": "active"},
+    }
+    monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json",
+                        staticmethod(lambda url, token, **kwargs: responses[url]))
+    old, target, digest = r._project_standing_ef02_delta(f.config, f.root, f.owner, scope)
+    old_digest = r._deployment_config(f.config, f.root, f.owner)[0]
+    drift = old + b" "
+    f.config.write_bytes(drift)
+    with pytest.raises(r.RuntimeHold, match="^LOCAL_CONFIG_CHANGED$"):
+        r._install_project_file(f.config, f.root, f.owner[2], target, lambda: None,
+                                expected_standing_ef02_predecessor=old)
+    assert f.config.read_bytes() == drift
+    f.config.write_bytes(old)
+    r._install_project_file(f.config, f.root, f.owner[2], target, lambda: None,
+                            expected_standing_ef02_predecessor=old)
+    current = r._read_runtime_config(f.config, f.root)
+    assert current.raw == dict(runtime.raw, ui_delivery=dict(runtime.raw["ui_delivery"], standing_ef02=scope))
+    assert (current.registration, current.project, current.journal.path) == (
+        runtime.registration, runtime.project, runtime.journal.path)
+    assert r._deployment_config(f.config, f.root, f.owner) == (digest, True)
+    assert r._project_standing_ef02_delta(f.config, f.root, f.owner, scope, predecessor=old_digest) == (
+        target, target, digest)
+    assert (f.journal.read_bytes(), f.chrome.read_bytes()) == (journal, chrome)
 
 
 @pytest.mark.parametrize("prior_tab", ["new-chat", "closed"])
