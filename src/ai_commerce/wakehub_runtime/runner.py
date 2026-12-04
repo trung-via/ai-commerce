@@ -39,6 +39,7 @@ from ai_commerce.remote._private_state import (
     PrivateStateError, _Transaction, _linked, _regular, _windows_handle,
 )
 from ai_commerce.remote.cdp_doorbell import LocalChromeDoorbellAdapter, ProjectSelection
+from ai_commerce.remote.completion_event import FINAL_ACTION_STATUSES
 from ai_commerce.remote.conversation_binding import (
     BindingError, ResolvedBinding, _CHAT, _REPOSITORY, _ROUTE, _decode_unique, _match_registry,
 )
@@ -761,7 +762,7 @@ class GitHubEventSource:
             return None
         return self._authenticate(self.target, *candidate)
 
-    def next_standing_event(self, cursor: dict, delivered: set[str]) -> Event | None:
+    def next_standing_event(self, cursor: dict, delivered: set[str], *, project_ingress: bool = False) -> Event | None:
         self.verified_event = None
         scope = self.standing
         root = f"{_API}/repos/{REPOSITORY}"
@@ -780,6 +781,8 @@ class GitHubEventSource:
                  and workflow.get("state") == "active"
                  and path in (".github/workflows/issue-ingress.yml", ".github/workflows/ef02-batch.yml"),
                  "STANDING_EF02_WORKFLOW_UNPROVEN")
+        if project_ingress:
+            _require(path == ".github/workflows/issue-ingress.yml", "STANDING_EF02_WORKFLOW_UNPROVEN")
 
         size = _STANDING_EF02_PAGE_SIZE
         page, offset = cursor["page"], cursor["offset"]
@@ -795,6 +798,10 @@ class GitHubEventSource:
                 cursor.update(page=1, offset=0)
                 return None
             if row.get("status") != "completed" or row.get("event") != "issues":
+                continue
+            # A skipped listing row cannot prove eligibility or the absence of
+            # an effect. Leave it outside Decision Demand and keep scanning.
+            if project_ingress and row.get("conclusion") == "skipped":
                 continue
             if path == ".github/workflows/issue-ingress.yml":
                 title = row.get("display_title")
@@ -2123,6 +2130,14 @@ def _validate_standing_cursor(value: object) -> None:
              and _chrome_digest(value["scope"]) and _github_id(value["page"])
              and type(value["offset"]) is int and 0 <= value["offset"] <= _STANDING_EF02_PAGE_SIZE,
              "STANDING_EF02_CURSOR_INVALID")
+
+
+def _read_standing_cursor(db) -> dict:
+    rows = db.execute("SELECT singleton, record FROM standing_ef02_cursor").fetchall()
+    _require(len(rows) == 1 and rows[0][0] == 1, "STANDING_EF02_CURSOR_INVALID")
+    cursor = _decode_unique(rows[0][1])
+    _validate_standing_cursor(cursor)
+    return cursor
 
 
 def _validate_chrome(record: dict) -> None:
@@ -4086,10 +4101,7 @@ class Journal:
                         os.fsync(files.directory_fd)
                 data = {"events": {}, "source_identities": {}}
                 if cursor_table:
-                    rows = db.execute("SELECT singleton, record FROM standing_ef02_cursor").fetchall()
-                    _require(len(rows) == 1 and rows[0][0] == 1, "STANDING_EF02_CURSOR_INVALID")
-                    data["standing_ef02_cursor"] = _decode_unique(rows[0][1])
-                    _validate_standing_cursor(data["standing_ef02_cursor"])
+                    data["standing_ef02_cursor"] = _read_standing_cursor(db)
                 if origin_table:
                     rows = db.execute("SELECT singleton, record FROM local_origin").fetchall()
                     _require(len(rows) == 1 and rows[0][0] == 1, "LOCAL_ORIGIN_JOURNAL_INVALID")
@@ -5134,7 +5146,7 @@ class _RegisteredIssueAuthority:
 
 @dataclass(frozen=True, repr=False)
 class _StandingWakeAuthority:
-    """Private exact-chat opt-in for the independently authenticated EF02 scope."""
+    """Private owner opt-in for the independently authenticated EF02 source scope."""
 
     source: GitHubEventSource
     registration: Registration
@@ -5275,7 +5287,8 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
     _require(type(consent) is dict, "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     direct = "chat_target" in consent
     if project_only:
-        _require(consent.keys() == {"schema", "transport", "agy"}
+        project_fields = {"schema", "transport", "agy"}
+        _require(project_fields <= consent.keys() <= project_fields | {_STANDING_EF02}
                  and consent["schema"] == _UI_DELIVERY_SCHEMA and consent["transport"] == _AGY,
                  "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     elif direct:
@@ -5334,14 +5347,17 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
         _timestamp(scope["not_before"])
     if _STANDING_EF02 in consent:
         scope = consent[_STANDING_EF02]
-        _require(type(scope) is dict and set(scope) == {
-            "repository_id", "creator_id", "workflow_id", "title_prefix", "batch_prefix", "not_before", "account_id",
-        } and all(_github_id(scope[key]) for key in ("repository_id", "creator_id", "workflow_id"))
+        fields = {"repository_id", "creator_id", "workflow_id", "title_prefix", "batch_prefix", "not_before"}
+        if not project_only:
+            fields.add("account_id")
+        _require(type(scope) is dict and scope.keys() == fields
+            and all(_github_id(scope[key]) for key in ("repository_id", "creator_id", "workflow_id"))
             and type(scope["title_prefix"]) is str
             and re.fullmatch(r"\[EF02\] [ -~]{0,88}", scope["title_prefix"]) is not None
             and type(scope["batch_prefix"]) is str
             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}[-_]", scope["batch_prefix"]) is not None
-            and _reference(scope["account_id"]), "STANDING_EF02_SCOPE_INVALID")
+            and (bool(scope["title_prefix"][7:].strip()) if project_only else _reference(scope["account_id"])),
+            "STANDING_EF02_SCOPE_INVALID")
         _timestamp(scope["not_before"])
         if _STANDING_ISSUE in consent:
             _require(scope["account_id"] == consent[_STANDING_ISSUE]["account_id"],
@@ -5389,7 +5405,7 @@ class _ProjectDoorbell:
 
     @classmethod
     def for_packet(cls, binding: ResolvedBinding, selection: ProjectSelection, reservation_id: str,
-                   packet: ContinuityPacket) -> _ProjectDoorbell:
+                   packet: ContinuityPacket, *, continuation: dict | None = None) -> _ProjectDoorbell:
         context = json.loads(packet.context)
         manifest = {
             "execution_id": packet.execution_id, "decision_id": packet.decision_id,
@@ -5402,12 +5418,21 @@ class _ProjectDoorbell:
             "gaps": sorted({*context["gaps"], "BRAIN_SEMANTIC_AUTHORITY_UNVERIFIED",
                             "RECEIVER_RESERVATION_UNVERIFIED", "RECEIVER_RETRIEVAL_UNVERIFIED"}),
         }
-        text = ("[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n"
-                "Request the exact checkpoint-bound WakeHub continuity pages through the authorized owner-local "
-                "reader. Use the execution, decision, checkpoint and packet IDs above. Read at most "
-                f"{_CONTINUITY_PAGE_SIZE} rows per page and follow only the returned cursor for that section. "
-                "If the reader, checkpoint or evidence is unavailable, report HOLD and the missing evidence. "
-                "Keep private material local. A wake or packet preview grants no continuation authority.")
+        if continuation is not None:
+            manifest["continuation"] = continuation
+            guidance = ("Use the exact GitHub refs to verify the original request, final result and current "
+                        "review, merge or successor state. For additional private context, use the authorized "
+                        "owner-local reader with the checkpoint and packet IDs. Read at most "
+                        f"{_CONTINUITY_PAGE_SIZE} rows per page and follow the returned cursor. "
+                        "Report HOLD when the action requires missing evidence. Preserve the original scope "
+                        "and owner constraints. Keep private material local. This wake grants no continuation authority.")
+        else:
+            guidance = ("Request the exact checkpoint-bound WakeHub continuity pages through the authorized owner-local "
+                        "reader. Use the execution, decision, checkpoint and packet IDs above. Read at most "
+                        f"{_CONTINUITY_PAGE_SIZE} rows per page and follow only the returned cursor for that section. "
+                        "If the reader, checkpoint or evidence is unavailable, report HOLD and the missing evidence. "
+                        "Keep private material local. A wake or packet preview grants no continuation authority.")
+        text = "[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n" + guidance
         _require(len(text) <= 8192, "PROJECT_DOORBELL_INVALID")
         return cls(binding, selection, reservation_id, text.encode("ascii"))
 
@@ -6154,7 +6179,8 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
         _require(fields <= config.keys() <= fields | {"chrome_lifecycle", "owner_decision_ingress"},
                  "PROJECT_ONLY_CONFIG_INVALID")
     direct = "chat_target" in consent
-    standing = [{"kind": kind} for kind in _STANDING_SOURCES if kind in consent]
+    # Project intake runs inside its existing tick and has no exact-chat target.
+    standing = [{"kind": kind} for kind in _STANDING_SOURCES if kind in consent and not project_only]
     if consent and not project_only:
         _require(direct or "chat_preload" in config or standing, "LOCAL_CHAT_REGISTRATION_CONFIG_REQUIRED")
     targets = config.get("registered_targets", [{"kind": _EF02, "path": config["registered_source"]}]
@@ -6793,6 +6819,63 @@ def _unreserved_project_demands(db, has_wakes: bool):
                       "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid")
 
 
+def _stage_project_ef02(chrome: _SupervisorChrome) -> Result:
+    """Keep verified EF02 completions in the existing Project journal as source evidence."""
+    runtime = chrome.runtime
+    journal, registration = runtime.journal, runtime.registration
+    waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
+    if not journal.path.exists():
+        return waiting
+    _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+    source = _compose_standing_ef02_source(runtime)
+    authority = _StandingWakeAuthority(source, registration, journal.repository_root, runtime.path,
+                                       _snapshots((runtime.path, runtime.raw)), runtime.principal)
+    authority.revalidate_local()
+    pin = digest([_PROJECT_WAKE, registration.marker, source.standing])
+    with journal._registered_snapshot(registration, runtime.principal) as (db, execution, _, _):
+        _require(db is not None, "JOURNAL_PROOF_MISSING")
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='standing_ef02_cursor'").fetchone()
+        _require(schema in (None, (_STANDING_CURSOR_TABLE,)), "JOURNAL_SCHEMA_INCOMPATIBLE")
+        saved = _read_standing_cursor(db) if schema else {}
+        staged = ({key for key, in db.execute("SELECT source_key FROM execution_source_events")}
+                  if execution else set())
+    start = saved if saved.get("scope") == pin else {"scope": pin, "page": 1, "offset": 0}
+    cursor = dict(start)
+    try:
+        selected = source.next_standing_event(cursor, staged, project_ingress=True)
+    except (RegistrationBlocked, TriggerBlocked, ProvenanceError) as exc:
+        # A rejected row may be revisited on the next pass. It cannot starve
+        # the remaining rows or acquire a source identity in the journal.
+        waiting = Result("HOLD", _safe_code(exc, "SOURCE_PROOF_MISSING"), registration.evidence_type)
+        selected = None
+    if selected is None and cursor == start:
+        return waiting
+    with journal.locked(registration, execution_owner=runtime.principal) as (txn, data):
+        authority.revalidate_local()
+        _require(data.get("standing_ef02_cursor", {}) == saved, "STANDING_EF02_CURSOR_CHANGED")
+        _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+        if selected is not None:
+            event = source.envelope(selected)
+            authority.authorize(event, registration)
+            identity = event.identity
+            key = selected.key(registration)
+            encoded = asdict(selected)
+            record = data["events"].setdefault(key, {"event": encoded, "status": "PENDING", "code": "EVENT_PENDING",
+                                                     "history": ["PENDING"], "evidence": {}})
+            pin_source = (key, asdict(identity))
+            _require(record["event"] == encoded
+                     and data["source_identities"].setdefault(identity.key, pin_source) == pin_source,
+                     "EVENT_IDENTITY_DRIFT")
+            if txn.stage_execution_source(data, event, source.verified_event):
+                txn.write(data)
+        # Commit the evidence first. A crash before the cursor commit sees the
+        # same source key on the next tick and leaves existing custody intact.
+        if cursor != saved:
+            authority.revalidate_local()
+            txn.write_standing_cursor(cursor)
+    return waiting
+
+
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -6802,9 +6885,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     waiting = Result("HOLD", "PROJECT_DECISION_WAITING", evidence)
     if runtime.chrome_lifecycle == "paused":
         return Result("HOLD", "PAUSED_BY_HUMAN", evidence)
-    if not journal.path.exists():
-        return waiting
     try:
+        if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
+            waiting = _registered_result(lambda: _stage_project_ef02(chrome))
+        if not journal.path.exists():
+            return waiting
         # A concurrent admission can wait until the next tick. Any work found
         # here is selected again under the existing owner-bound write lock.
         with journal._registered_snapshot(registration, runtime.principal) as (db, _, decisions, _):
@@ -6952,12 +7037,72 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
             _require(changed.rowcount == 1, "PROJECT_RESERVATION_INVALID")
 
 
-def _project_request(txn: _SQLiteTransaction, packet: ContinuityPacket,
+def _project_wake_preview(db, registration: Registration, packet: ContinuityPacket) -> dict | None:
+    context = _decode_unique(packet.context)
+    # Only an exact source covered by the frozen decision can supply details.
+    rows = context["source_evidence"]["rows"]
+    for row in reversed(rows):
+        if not row.get("in_decision_coverage"):
+            continue
+        coverage = DecisionCoverage._from_record(row["event"])
+        identity = coverage.identity
+        if identity.kind != _EF02 or identity.repository != REPOSITORY:
+            continue
+        stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (identity.key,)).fetchone()
+        _require(stored is not None, "DECISION_SOURCE_UNVERIFIED")
+        _, event_key, record, aliases = Journal._read_execution_source(db, identity, registration, stored[0])
+        _require(event_key == coverage.event_key and coverage.selector in aliases
+                 and record["event"]["payload_sha256"] == coverage.payload_sha256, "DECISION_SOURCE_UNVERIFIED")
+        proof = _decode_unique(stored[0])
+        _, batch, action_id, attempt_id = coverage.selector.parts
+        action, = (item for item in proof["actions"] if (item["action_id"], item["attempt_id"]) ==
+                   (action_id, attempt_id))
+        issue = proof["issue_number"]
+        status = action["status"]
+        if not _github_id(issue) or status not in FINAL_ACTION_STATUSES:
+            continue
+        root = f"https://github.com/{identity.repository}"
+        reconcile = status in ("EXECUTION_UNKNOWN", "PRESPAWN_CHECKPOINT_UNCONFIRMED")
+        preview = {
+            "next_action": "RECONCILE" if reconcile else "REVIEW",
+            "reason": ("Reconcile the exact attempt and any observed effect by reading existing evidence. "
+                       "Preserve the attempt identity and avoid replay." if reconcile else
+                       "Review the final evidence against the original request and determine the remaining decision."),
+            "objective_ref": f"{root}/issues/{issue}",
+            "batch_id": batch,
+            "action_id": action_id,
+            "attempt_id": attempt_id,
+            "run_ref": f"{root}/actions/runs/{identity.object_id}/attempts/{identity.attempt}",
+            "result_artifact": f"ef02-results-{identity.object_id}-{identity.attempt}",
+            "source_sha": record["event"]["source_sha"],
+            "result_status": status,
+            "provenance": "GITHUB_AUTHENTICATED_EF02_COMPLETION",
+        }
+        slot = context["execution"]["operation_slot"]
+        if context["execution"]["consumer"] == "ef02":
+            preview["consumer"] = "ef02"
+            if slot in (action_id, "verify"):
+                preview["operation_slot"] = slot
+        if re.fullmatch(r"[0-9a-f]{40}", action.get("candidate_sha", "")):
+            preview["candidate_ref"] = f"{root}/commit/{action['candidate_sha']}"
+        if _chrome_digest(action.get("candidate_evidence_sha256")):
+            preview["candidate_evidence_sha256"] = action["candidate_evidence_sha256"]
+        return preview
+    return None
+
+
+def _project_request(db, registration: Registration, packet: ContinuityPacket,
                      saved: _ProjectReservation) -> _ProjectDoorbell:
     url = (saved.chat_url if saved.payload_sha256 is None and saved.chat_url is not None
            else saved.selection.project_url)
-    return _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=url), saved.selection,
-                                      saved.id_for(packet, saved.selection), packet)
+    binding = replace(registration.binding, chat_url=url)
+    reservation_id = saved.id_for(packet, saved.selection)
+    legacy = _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet)
+    if saved.payload_sha256 in (None, bytes_digest(legacy.canonical_bytes)):
+        return legacy
+    return _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet,
+                                       continuation=_project_wake_preview(db, registration, packet))
 
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
@@ -7010,11 +7155,13 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
     replayed = saved is not None
     if saved is None:
         request = _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=selection.project_url),
-                                              selection, _ProjectReservation.id_for(packet, selection), packet)
+                                              selection, _ProjectReservation.id_for(packet, selection), packet,
+                                              continuation=_project_wake_preview(txn.connection, txn.registration,
+                                                                                 packet))
         saved = _ProjectReservation(selection, "PRE_SEND", payload_sha256=bytes_digest(request.canonical_bytes))
         _write_project_wake(txn, packet, saved, start=True, create_table=not has_wakes)
     else:
-        request = _project_request(txn, packet, saved)
+        request = _project_request(txn.connection, txn.registration, packet, saved)
     _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
     args = dict(binding=request.binding, selection=selection, message=request.canonical_bytes.decode("ascii"),
                 revalidate=guard)
@@ -7133,7 +7280,7 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
         _require(saved._withdrawn_scope is None, "PROJECT_RESERVATION_SCOPE_CHANGED")
         if saved.selection.account_id is None and selection is not None:
             _require(selection.identity() == saved.selection.identity(), "PROJECT_RESERVATION_SCOPE_CHANGED")
-        request = _project_request(txn, packet, saved)
+        request = _project_request(txn.connection, txn.registration, packet, saved)
         _require(saved.payload_sha256 is None or saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                  "PROJECT_PAYLOAD_CHANGED")
         if (saved.payload_sha256 is not None and saved.selection.chat_route_alias is None and selection is not None
@@ -7627,9 +7774,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                          and (packet.decision_id, packet.execution_id) == (decision_id, demand.execution_id)
                          and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(registration)),
                          "PROJECT_RESERVATION_INVALID")
-                binding = replace(registration.binding, chat_url=saved.selection.project_url)
-                request = _ProjectDoorbell.for_packet(binding, saved.selection,
-                                                      saved.id_for(packet, saved.selection), packet)
+                request = _project_request(db, registration, packet, saved)
                 _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                          "PROJECT_RESERVATION_INVALID")
 
@@ -8600,6 +8745,18 @@ def _compose_registered(config_path: Path, repository_root: Path, *, native_sour
     return _compose_target(runtime, runtime.targets[target_index], native_source_only=native_source_only)
 
 
+def _compose_standing_ef02_source(runtime: _RuntimeConfig) -> GitHubEventSource:
+    token = os.environ.get("AI_COMMERCE_GITHUB_READ_TOKEN", "")
+    _require(bool(token) and len(token) <= 4096 and not any(c in token for c in "\r\n\0"),
+             "GITHUB_CREDENTIAL_INVALID")
+    scope = runtime.raw["ui_delivery"][_STANDING_EF02]
+    budget = GitHubReadBudget(max_reads=16, max_seconds=60, max_attempts=1)
+    reader = GitHubExactRunReader(token_provider=lambda: token, read_budget=budget)
+    artifact = GitHubRestArtifactAuthority(repository=REPOSITORY, workflow_id=scope["workflow_id"],
+                                           token_provider=lambda: token, read_budget=budget)
+    return GitHubEventSource(reader, None, artifact, standing=scope, repository_root=runtime.journal.repository_root)
+
+
 def _compose_target(runtime: _RuntimeConfig, target_entry: object, *, native_source_only: bool = False,
                     supervisor_stop: Callable[[], bool] | None = None,
                     chrome: _SupervisorChrome | None = None, issue_cursor: dict | None = None) -> Runner:
@@ -8607,15 +8764,7 @@ def _compose_target(runtime: _RuntimeConfig, target_entry: object, *, native_sou
     registration, journal = runtime.registration, runtime.journal
     repository_root = journal.repository_root
     if target_entry == {"kind": _STANDING_EF02}:
-        token = os.environ.get("AI_COMMERCE_GITHUB_READ_TOKEN", "")
-        _require(bool(token) and len(token) <= 4096 and not any(c in token for c in "\r\n\0"),
-                 "GITHUB_CREDENTIAL_INVALID")
-        scope = config["ui_delivery"][_STANDING_EF02]
-        budget = GitHubReadBudget(max_reads=16, max_seconds=60, max_attempts=1)
-        reader = GitHubExactRunReader(token_provider=lambda: token, read_budget=budget)
-        artifact = GitHubRestArtifactAuthority(repository=REPOSITORY, workflow_id=scope["workflow_id"],
-                                               token_provider=lambda: token, read_budget=budget)
-        source = GitHubEventSource(reader, None, artifact, standing=scope, repository_root=repository_root)
+        source = _compose_standing_ef02_source(runtime)
         authority = _StandingWakeAuthority(source, registration, repository_root, config_path,
                                            _snapshots((config_path, config)), owner)
         return Runner(source=source, registration=registration, journal=journal,
