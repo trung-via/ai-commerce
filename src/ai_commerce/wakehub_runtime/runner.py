@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, replace
 from enum import Enum, auto
 import hashlib
@@ -38,19 +38,22 @@ from ai_commerce.remote.chrome_acquisition import (
 from ai_commerce.remote._private_state import (
     PrivateStateError, _Transaction, _linked, _regular, _windows_handle,
 )
+from ai_commerce.remote.candidate_policy import REVIEW_STATUS, commit_evidence, evidence_digest
 from ai_commerce.remote.cdp_doorbell import LocalChromeDoorbellAdapter, ProjectSelection
+from ai_commerce.remote.completion_event import FINAL_ACTION_STATUSES
 from ai_commerce.remote.conversation_binding import (
     BindingError, ResolvedBinding, _CHAT, _REPOSITORY, _ROUTE, _decode_unique, _match_registry,
 )
 from ai_commerce.remote.local_completion_handoff import HandoffBlocked, _private_identity
 from ai_commerce.remote.local_wake_trigger import GitHubExactRunReader, PinnedRun, TriggerBlocked
-from ai_commerce.remote.github_artifact_authority import GitHubRestArtifactAuthority, _API, _HEADERS, _MAX_JSON
+from ai_commerce.remote.github_artifact_authority import GitHubRestArtifactAuthority, _API, _HEADERS, _MAX_JSON, _fetch
 from ai_commerce.remote.github_read_retry import GitHubReadBlocked, GitHubReadBudget
 from ai_commerce.remote.local_run_registration import (
     REPOSITORY, IssueRunRegistrar, RegistrationBlocked, RegistrationIntent, _record_valid, _timestamp,
 )
 from ai_commerce.remote.signed_origin_consent import SignedOriginConsentAuthority, registry_sha256
 from ai_commerce.remote.trusted_origin import LocalCallerAttestation
+from ai_commerce.remote.validation import fingerprint
 from ai_commerce.remote.wake_adapter import (
     ArtifactAuthority, GitHubArtifactProvenance, ProvenanceError, WakeReceipt, verify_provenance,
 )
@@ -69,6 +72,10 @@ _STANDING_ISSUE = "standing_issue"
 _STANDING_EF02 = "standing_ef02"
 _STANDING_SOURCES = (_STANDING_ISSUE, _STANDING_EF02)
 _STANDING_EF02_PAGE_SIZE = 10
+_PROJECT_EF02_OBLIGATION = "ef02-action-assessment"
+_PROJECT_EF02_CANDIDATES = frozenset({"CANDIDATE_READY", REVIEW_STATUS})
+_PROJECT_EF02_RECONCILE = frozenset({"EXECUTION_UNKNOWN", "PRESPAWN_CHECKPOINT_UNCONFIRMED"})
+_PROJECT_EF02_UNBOUND = frozenset({"DUPLICATE_CLAIM_NO_REEXECUTION", "ATTEMPT_ID_CONFLICT", "BLOCKED_DEPENDENCY"})
 _ISSUE_EVIDENCE = "GITHUB_ISSUE_AUTHENTICATED"
 _ISSUE_ACCEPTED = "ISSUE_CREATED_SOURCE_ACCEPTED"
 _ISSUE_ROUTE_DEPENDENCY = "ISSUE_CREATED_ROUTE_AUTHORITY_UNAVAILABLE"
@@ -753,6 +760,9 @@ class GitHubEventSource:
         self.expected_event_id = expected_event_id
         self.standing, self.repository_root = standing, repository_root
         self.verified_event: dict | None = None
+        self.project_request_fingerprint: str | None = None
+        self.project_report: dict | None = None
+        self.project_diagnostic: str | None = None
 
     def next_event(self) -> Event | None:
         self.verified_event = None
@@ -761,8 +771,10 @@ class GitHubEventSource:
             return None
         return self._authenticate(self.target, *candidate)
 
-    def next_standing_event(self, cursor: dict, delivered: set[str]) -> Event | None:
+    def next_standing_event(self, cursor: dict, delivered: set[str], *, project_ingress: bool = False,
+                            project_completed_requests: set[tuple[int, str]] | None = None) -> Event | None:
         self.verified_event = None
+        self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
         scope = self.standing
         root = f"{_API}/repos/{REPOSITORY}"
         token = self.reader.credential()
@@ -780,6 +792,9 @@ class GitHubEventSource:
                  and workflow.get("state") == "active"
                  and path in (".github/workflows/issue-ingress.yml", ".github/workflows/ef02-batch.yml"),
                  "STANDING_EF02_WORKFLOW_UNPROVEN")
+        if project_ingress:
+            _require(path == ".github/workflows/issue-ingress.yml" and repository["default_branch"] == "main",
+                     "STANDING_EF02_WORKFLOW_UNPROVEN")
 
         size = _STANDING_EF02_PAGE_SIZE
         page, offset = cursor["page"], cursor["offset"]
@@ -803,16 +818,197 @@ class GitHubEventSource:
             identity = SourceIdentity(_EF02, REPOSITORY, row["id"], row["run_attempt"])
             if identity.key in delivered:
                 continue
-            resolved = IssueRunRegistrar.resolve_standing(
-                reader=self.reader, repository_root=self.repository_root, scope=scope,
+            if project_ingress and row.get("conclusion") == "skipped":
+                self.project_diagnostic = self._project_skipped_run(
+                    root, token, path, row, project_completed_requests or set())
+                return None
+            registrar, reader = IssueRunRegistrar, self.reader
+            if project_ingress:
+                registrar, reader = self._project_registrar(root, row["id"])
+            resolved = registrar.resolve_standing(
+                reader=reader, repository_root=self.repository_root, scope=scope,
                 repository=repository, workflow_path=path, run_id=row["id"], attempt=row["run_attempt"])
             if resolved is None:
                 return None
             target, event, report, artifact_id, artifact_digest = resolved
-            return self._authenticate(target, event, report, artifact_id=artifact_id,
-                                      artifact_digest=artifact_digest)
+            selected = self._authenticate(target, event, report, artifact_id=artifact_id,
+                                          artifact_digest=artifact_digest)
+            if project_ingress:
+                self.project_report = report
+            return selected
         cursor.update(page=page + 1 if len(runs) == size else 1, offset=0)
         return None
+
+    def _project_registrar(self, root: str, run_id: int):
+        source = self
+
+        class ProjectRegistrar(IssueRunRegistrar):
+            def _issue_request(self, **kwargs):
+                request = super()._issue_request(**kwargs)
+                source.project_request_fingerprint = self.intent.request_fingerprint
+                return request
+
+        # Registration reads these twice during the same resolution. D3 still
+        # independently re-reads the run, artifact metadata and archive.
+        reader = copy(self.reader)
+        run = f"{root}/actions/runs/{run_id}"
+        snapshot = dict.fromkeys((run, run + "/artifacts?per_page=100"))
+
+        def read_json(url, token):
+            if url not in snapshot:
+                return self.reader.read_json(url, token)
+            if snapshot[url] is None:
+                snapshot[url] = self.reader.read_json(url, token)
+            return snapshot[url]
+
+        reader.read_json = read_json
+        return ProjectRegistrar, reader
+
+    def _project_skipped_run(self, root: str, token: str, path: str, row: dict,
+                             completed_requests: set[tuple[int, str]]) -> str | None:
+        scope = self.standing
+        run_id, attempt = row["id"], row["run_attempt"]
+        run_url = f"{root}/actions/runs/{run_id}"
+        run = self.reader.read_json(run_url, token)
+        title = row["display_title"]
+        unproven = "PROJECT_EF02_SKIP_PROOF_UNAVAILABLE"
+        if not (all(_github_id(run.get(field)) for field in ("id", "run_attempt", "workflow_id"))
+                and run["id"] == run_id and run["run_attempt"] == attempt
+                and run.get("workflow_id") == scope["workflow_id"] and run.get("path") == path
+                and run.get("event") == "issues" and run.get("status") == "completed"
+                and run.get("conclusion") == "skipped" and run.get("display_title") == title
+                and run.get("created_at") == row.get("created_at")
+                and run.get("head_branch") == "main" and type(run.get("head_sha")) is str
+                and re.fullmatch(r"[0-9a-f]{40}", run["head_sha"])
+                and all(type(run.get(field)) is dict and run[field].get("id") == scope["repository_id"]
+                        and run[field].get("full_name") == REPOSITORY for field in ("repository", "head_repository"))):
+            return unproven
+        # The ingress workflow's run-name carries the issue number and issue
+        # action. It cannot establish the issue state at a historical label event.
+        trigger = re.fullmatch(r"(.+) \(#([1-9][0-9]{0,15}), (opened|labeled)\)", title)
+        if trigger is None:
+            return unproven
+        issue_title, number, action = trigger.groups()
+        if re.search(r"EPWO|WP0[1-6]", issue_title, re.IGNORECASE):
+            return None
+        if not all(type(run.get(field)) is dict and run[field].get("id") == scope["creator_id"]
+                   and run[field].get("login") == "trung-via" for field in ("actor", "triggering_actor")):
+            return unproven
+        jobs = self.reader.read_json(f"{run_url}/attempts/{attempt}/jobs?per_page=100", token)
+        rows = jobs.get("jobs")
+        if not (type(rows) is list and type(jobs.get("total_count")) is int
+                and jobs["total_count"] == len(rows) <= 100 and all(type(job) is dict for job in rows)):
+            return unproven
+        ef02 = [job for job in rows if job.get("name") == "ef02"]
+        if len(ef02) != 1 or not (ef02[0].get("run_id") == run_id and ef02[0].get("run_attempt") == attempt
+                                 and ef02[0].get("status") == "completed" and ef02[0].get("conclusion") == "skipped"):
+            return unproven
+        issue_number = int(number)
+        issue = self.reader.read_json(f"{root}/issues/{number}", token)
+        author = issue.get("user")
+        if not (_github_id(issue.get("number")) and issue["number"] == issue_number and "pull_request" not in issue
+                and issue.get("title") == issue_title and type(author) is dict
+                and author.get("id") == scope["creator_id"] and author.get("login") == "trung-via"
+                and author.get("type") == "User" and type(issue.get("body")) is str
+                and issue.get("state") in ("open", "closed")):
+            return unproven
+        try:
+            body = issue["body"].strip()
+            if body.startswith("~~~json") and body.endswith("~~~"):
+                body = body[7:-3].strip()
+            request = _decode_unique(body)
+            if (type(request) is not dict or type(request.get("batch_id")) is not str
+                    or not request["batch_id"].startswith(scope["batch_prefix"])):
+                return unproven
+            if (issue_number, fingerprint(request)) in completed_requests:
+                return None
+        except (TypeError, ValueError):
+            return unproven
+        return "PROJECT_EF02_SKIP_RECONCILE_REQUIRED" if action == "opened" and issue["state"] == "open" else unproven
+
+    def _project_read_list(self, url: str, token: str) -> list[dict]:
+        budget = self.reader.read_budget
+
+        def read(url, token):
+            return _decode_unique(_fetch(url, token, max_bytes=_MAX_JSON, accept=_HEADERS["Accept"],
+                                         timeout=budget.timeout()).decode("utf-8"))
+
+        items = budget.read(read, url, token)
+        _require(type(items) is list and len(items) < 100 and all(type(item) is dict for item in items),
+                 "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN")
+        return items
+
+    def project_candidate_obligation(self, completion: dict, action: dict) -> str:
+        """Check exact Git refs and the current, same-branch PR obligation using budgeted GETs."""
+        root = f"{_API}/repos/{REPOSITORY}"
+        token = self.reader.credential()
+        read = self.reader.read_json
+        sha = action["candidate_sha"]
+        attempt_id = action["attempt_id"]
+        key = bytes_digest(f"{REPOSITORY}:{attempt_id}".encode("ascii"))[:32]
+        branch = f"ef02/candidate/{key}"
+        code = "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN"
+        ref = read(f"{root}/git/ref/heads/{branch}", token)
+        obj = ref.get("object")
+        _require(ref.get("ref") == "refs/heads/" + branch and type(obj) is dict and obj.get("type") == "commit"
+                 and type(obj.get("sha")) is str and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]), code)
+        if obj["sha"] != sha:
+            return "RECORD_ONLY"
+        commit = read(f"{root}/git/commits/{sha}", token)
+        _require(commit.get("sha") == sha and type(commit.get("message")) is str, code)
+        proof = commit_evidence(commit["message"])
+        _require(proof is not None and evidence_digest(proof) == action.get("candidate_evidence_sha256")
+                 and (proof["action_id"], proof["attempt_id"], proof["source_sha"], proof["status"]) == (
+                     action["action_id"], attempt_id, completion["source_sha"], action["status"])
+                 and proof["provenance"]["run_id"] == str(completion["run_id"])
+                 and proof["provenance"]["run_attempt"] == str(completion["run_attempt"])
+                 and isinstance(commit.get("parents"), list) and len(commit["parents"]) == 1
+                 and isinstance(commit["parents"][0], dict)
+                 and commit["parents"][0].get("sha") == proof["effective_source_sha"], code)
+        comparison = read(f"{root}/compare/{sha}...main?per_page=1", token)
+        base, ancestor = comparison.get("base_commit"), comparison.get("merge_base_commit")
+        _require(type(base) is dict and base.get("sha") == sha and type(ancestor) is dict
+                 and type(ancestor.get("sha")) is str and re.fullmatch(r"[0-9a-f]{40}", ancestor["sha"]), code)
+        relation = comparison.get("status")
+        if ancestor["sha"] == sha:
+            _require(relation in ("identical", "ahead") and comparison.get("behind_by") == 0, code)
+            return "RECORD_ONLY"
+        _require(relation in ("behind", "diverged") and _github_id(comparison.get("behind_by")), code)
+        query = urlencode({"state": "all", "head": "trung-via:" + branch, "base": "main", "per_page": 100})
+        pulls = self._project_read_list(f"{root}/pulls?{query}", token)
+        for pull in pulls:
+            head, base = pull.get("head"), pull.get("base")
+            _require(type(head) is dict and type(base) is dict and head.get("ref") == branch
+                     and base.get("ref") == "main"
+                     and all(type(side.get("repo")) is dict and side["repo"].get("id") == self.standing["repository_id"]
+                             and side["repo"].get("full_name") == REPOSITORY for side in (head, base)), code)
+        exact = [pull for pull in pulls if pull["head"].get("sha") == sha]
+        if not exact:
+            return "DECISION_NEEDED"
+        _require(len(exact) == 1, code)
+        pull = exact[0]
+        number, base_sha = pull.get("number"), pull["base"].get("sha")
+        _require(_github_id(number) and type(base_sha) is str and re.fullmatch(r"[0-9a-f]{40}", base_sha)
+                 and pull.get("state") in ("open", "closed") and "merged_at" in pull, code)
+        if pull["state"] == "closed":
+            return "RECORD_ONLY"
+        comments = self._project_read_list(f"{root}/issues/{number}/comments?per_page=100", token)
+        directives = []
+        for comment in comments:
+            user = comment.get("user")
+            if (type(user) is not dict or user.get("id") != self.standing["creator_id"]
+                    or user.get("login") != "trung-via" or comment.get("author_association") != "OWNER"
+                    or not _github_id(comment.get("id")) or type(comment.get("body")) is not str):
+                continue
+            # Same exact-head/base text as the existing Brain merge gate.
+            directive = re.fullmatch(
+                r"AI_COMMERCE_BRAIN_REVIEW_(PASS|HOLD)_V1\npr=([1-9][0-9]*)\n"
+                r"head_sha=([0-9a-f]{40})\nbase_sha=([0-9a-f]{40})", comment["body"].strip())
+            if directive is not None:
+                directives.append((comment["id"], directive.groups()))
+        if directives and max(directives)[1] == ("PASS", str(number), sha, base_sha):
+            return "RECORD_ONLY"
+        return "DECISION_NEEDED"
 
     def _authenticate(self, target, event, report, *, artifact_id=None, artifact_digest=None) -> Event:
         event, report = deepcopy((event, report))
@@ -2125,6 +2321,14 @@ def _validate_standing_cursor(value: object) -> None:
              "STANDING_EF02_CURSOR_INVALID")
 
 
+def _read_standing_cursor(db) -> dict:
+    rows = db.execute("SELECT singleton, record FROM standing_ef02_cursor").fetchall()
+    _require(len(rows) == 1 and rows[0][0] == 1, "STANDING_EF02_CURSOR_INVALID")
+    cursor = _decode_unique(rows[0][1])
+    _validate_standing_cursor(cursor)
+    return cursor
+
+
 def _validate_chrome(record: dict) -> None:
     fields = {"scope", "process", "launch"}
     _require(type(record) is dict and record.keys() in (fields, fields | {"request"})
@@ -2863,14 +3067,18 @@ class Journal:
         _require(type(request) is ExecutionRequest, "EXECUTION_REQUEST_INVALID")
         _require(_reference(principal), "EXECUTION_OWNER_REQUIRED")
         with self.locked(registration, execution_owner=principal) as (txn, _), txn.execution_write() as db:
-            row = db.execute("SELECT execution_id, contract FROM execution_requests WHERE request_key=?",
-                             (request.key,)).fetchone()
-            if row is not None:
-                execution_id, saved = row
-                _require(_execution_id(execution_id), "EXECUTION_REGISTRY_INVALID")
-                _require(saved == self._execution_contract(request), "EXECUTION_REQUEST_CONFLICT")
-                return execution_id
-            return self._insert_execution(db, request)
+            return self._admit_execution(db, request)
+
+    @classmethod
+    def _admit_execution(cls, db, request: ExecutionRequest) -> str:
+        row = db.execute("SELECT execution_id, contract FROM execution_requests WHERE request_key=?",
+                         (request.key,)).fetchone()
+        if row is not None:
+            execution_id, saved = row
+            _require(_execution_id(execution_id), "EXECUTION_REGISTRY_INVALID")
+            _require(saved == cls._execution_contract(request), "EXECUTION_REQUEST_CONFLICT")
+            return execution_id
+        return cls._insert_execution(db, request)
 
     @staticmethod
     def _execution_contract(request: ExecutionRequest) -> str:
@@ -2888,27 +3096,31 @@ class Journal:
         """Record an observation for an admitted request without selecting an active attempt."""
         _require(type(attempt) is ExecutionAttempt, "EXECUTION_ATTEMPT_INVALID")
         _require(_reference(principal), "EXECUTION_OWNER_REQUIRED")
+        with self.locked(registration, execution_owner=principal) as (txn, _), txn.execution_write() as db:
+            self._record_execution_attempt(db, attempt)
+
+    @staticmethod
+    def _record_execution_attempt(db, attempt: ExecutionAttempt) -> None:
         execution_id, number = attempt.execution_id, attempt.number
         repository, batch, action, attempt_id = attempt.alias.parts
         run_id, run_attempt = attempt.run.parts[1:]
         binding = (repository, batch, action, attempt_id, run_id, run_attempt)
-        with self.locked(registration, execution_owner=principal) as (txn, _), txn.execution_write() as db:
-            _require(db.execute("SELECT 1 FROM execution_requests WHERE execution_id=?",
-                                (execution_id,)).fetchone() is not None, "EXECUTION_REQUEST_UNKNOWN")
-            for owner_id, ordinal, old_attempt, old_run, old_run_attempt in db.execute(
-                    "SELECT execution_id, number, attempt_id, run_id, run_attempt FROM execution_attempts "
-                    "WHERE repository=? AND batch_id=? AND action_id=?", (repository, batch, action)):
-                _require(owner_id == execution_id, "EXECUTION_ALIAS_CONFLICT")
-                if old_attempt == attempt_id or (old_run, old_run_attempt) == (run_id, run_attempt):
-                    _require((ordinal, old_attempt, old_run, old_run_attempt) ==
-                             (number, attempt_id, run_id, run_attempt), "EXECUTION_ALIAS_CONFLICT")
-            saved = db.execute("SELECT repository, batch_id, action_id, attempt_id, run_id, run_attempt "
-                               "FROM execution_attempts WHERE execution_id=? AND number=?",
-                               (execution_id, number)).fetchone()
-            _require(saved in (None, binding), "EXECUTION_ATTEMPT_CONFLICT")
-            if saved is None:
-                db.execute("INSERT INTO execution_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (execution_id, number, *binding))
+        _require(db.execute("SELECT 1 FROM execution_requests WHERE execution_id=?",
+                            (execution_id,)).fetchone() is not None, "EXECUTION_REQUEST_UNKNOWN")
+        for owner_id, ordinal, old_attempt, old_run, old_run_attempt in db.execute(
+                "SELECT execution_id, number, attempt_id, run_id, run_attempt FROM execution_attempts "
+                "WHERE repository=? AND batch_id=? AND action_id=?", (repository, batch, action)):
+            _require(owner_id == execution_id, "EXECUTION_ALIAS_CONFLICT")
+            if old_attempt == attempt_id or (old_run, old_run_attempt) == (run_id, run_attempt):
+                _require((ordinal, old_attempt, old_run, old_run_attempt) ==
+                         (number, attempt_id, run_id, run_attempt), "EXECUTION_ALIAS_CONFLICT")
+        saved = db.execute("SELECT repository, batch_id, action_id, attempt_id, run_id, run_attempt "
+                           "FROM execution_attempts WHERE execution_id=? AND number=?",
+                           (execution_id, number)).fetchone()
+        _require(saved in (None, binding), "EXECUTION_ATTEMPT_CONFLICT")
+        if saved is None:
+            db.execute("INSERT INTO execution_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (execution_id, number, *binding))
 
     def execution_lineage(self, registration: Registration, identity: SourceIdentity, *,
                           principal: str) -> tuple[ExecutionLineage, ...]:
@@ -3027,16 +3239,20 @@ class Journal:
         """Bind explicit local owner classification to independently verified coverage."""
         _require(type(demand) is DecisionDemand, "DECISION_DEMAND_INVALID")
         _require(_reference(principal), "EXECUTION_OWNER_REQUIRED")
-        decision_id = demand.decision_id
         with self.locked(registration, execution_owner=principal) as (txn, _), txn.execution_write(decisions=True) as db:
-            saved = self._read_decision_demand(db, decision_id)
-            if saved is not None:
-                _require(saved == demand, "DECISION_DEMAND_CONFLICT")
-                return decision_id
-            self._verify_decision_coverage(db, registration, demand)
-            db.execute("INSERT INTO decision_demands VALUES (?, ?, ?)",
-                       (decision_id, demand.obligation_key, json.dumps(asdict(demand), sort_keys=True)))
+            return self._record_decision_demand(db, registration, demand)
+
+    @classmethod
+    def _record_decision_demand(cls, db, registration: Registration, demand: DecisionDemand) -> str:
+        decision_id = demand.decision_id
+        saved = cls._read_decision_demand(db, decision_id)
+        if saved is not None:
+            _require(saved == demand, "DECISION_DEMAND_CONFLICT")
             return decision_id
+        cls._verify_decision_coverage(db, registration, demand)
+        db.execute("INSERT INTO decision_demands VALUES (?, ?, ?)",
+                   (decision_id, demand.obligation_key, json.dumps(asdict(demand), sort_keys=True)))
+        return decision_id
 
     def decision_demand(self, registration: Registration, decision_id: str, *,
                         principal: str) -> DecisionDemand | None:
@@ -3096,8 +3312,12 @@ class Journal:
         # demand for legacy planning. Owner receipt ingress requires a CAS head.
         for decision_id, in db.execute("SELECT decision_id FROM decision_demands WHERE obligation_key=? "
                                        "ORDER BY rowid DESC", (obligation_key,)):
-            if cls._read_decision_demand(db, decision_id).classification == "DECISION_NEEDED":
+            demand = cls._read_decision_demand(db, decision_id)
+            if demand.classification == "DECISION_NEEDED":
                 return decision_id
+            if (demand.classification == "RECORD_ONLY" and demand.obligation == _PROJECT_EF02_OBLIGATION
+                    and demand.revision.endswith(":resolved")):
+                return None
         return None
 
     @staticmethod
@@ -3690,6 +3910,8 @@ class Journal:
         gaps = {"AC_UNAVAILABLE", "CAPTURE_INVENTORY_UNVERIFIED", "OWNER_POLICY_SOURCE_UNAVAILABLE",
                 "NATIVE_ORIGIN_AUTHORITY_UNAVAILABLE", "OWNER_REQUEST_PRODUCER_UNAVAILABLE",
                 "BRAIN_DECISION_INGRESS_UNAVAILABLE", "ATTEMPT_ACTIVATION_UNVERIFIED"}
+        if demand.obligation == _PROJECT_EF02_OBLIGATION:
+            gaps.remove("OWNER_REQUEST_PRODUCER_UNAVAILABLE")
         if plan is None:
             gaps.add("DECISION_PLAN_UNAVAILABLE")
         context = {
@@ -4086,10 +4308,7 @@ class Journal:
                         os.fsync(files.directory_fd)
                 data = {"events": {}, "source_identities": {}}
                 if cursor_table:
-                    rows = db.execute("SELECT singleton, record FROM standing_ef02_cursor").fetchall()
-                    _require(len(rows) == 1 and rows[0][0] == 1, "STANDING_EF02_CURSOR_INVALID")
-                    data["standing_ef02_cursor"] = _decode_unique(rows[0][1])
-                    _validate_standing_cursor(data["standing_ef02_cursor"])
+                    data["standing_ef02_cursor"] = _read_standing_cursor(db)
                 if origin_table:
                     rows = db.execute("SELECT singleton, record FROM local_origin").fetchall()
                     _require(len(rows) == 1 and rows[0][0] == 1, "LOCAL_ORIGIN_JOURNAL_INVALID")
@@ -5134,7 +5353,7 @@ class _RegisteredIssueAuthority:
 
 @dataclass(frozen=True, repr=False)
 class _StandingWakeAuthority:
-    """Private exact-chat opt-in for the independently authenticated EF02 scope."""
+    """Private owner opt-in for the independently authenticated EF02 source scope."""
 
     source: GitHubEventSource
     registration: Registration
@@ -5275,7 +5494,8 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
     _require(type(consent) is dict, "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     direct = "chat_target" in consent
     if project_only:
-        _require(consent.keys() == {"schema", "transport", "agy"}
+        project_fields = {"schema", "transport", "agy"}
+        _require(project_fields <= consent.keys() <= project_fields | {_STANDING_EF02}
                  and consent["schema"] == _UI_DELIVERY_SCHEMA and consent["transport"] == _AGY,
                  "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     elif direct:
@@ -5334,14 +5554,17 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
         _timestamp(scope["not_before"])
     if _STANDING_EF02 in consent:
         scope = consent[_STANDING_EF02]
-        _require(type(scope) is dict and set(scope) == {
-            "repository_id", "creator_id", "workflow_id", "title_prefix", "batch_prefix", "not_before", "account_id",
-        } and all(_github_id(scope[key]) for key in ("repository_id", "creator_id", "workflow_id"))
+        fields = {"repository_id", "creator_id", "workflow_id", "title_prefix", "batch_prefix", "not_before"}
+        if not project_only:
+            fields.add("account_id")
+        _require(type(scope) is dict and scope.keys() == fields
+            and all(_github_id(scope[key]) for key in ("repository_id", "creator_id", "workflow_id"))
             and type(scope["title_prefix"]) is str
             and re.fullmatch(r"\[EF02\] [ -~]{0,88}", scope["title_prefix"]) is not None
             and type(scope["batch_prefix"]) is str
             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}[-_]", scope["batch_prefix"]) is not None
-            and _reference(scope["account_id"]), "STANDING_EF02_SCOPE_INVALID")
+            and (bool(scope["title_prefix"][7:].strip()) if project_only else _reference(scope["account_id"])),
+            "STANDING_EF02_SCOPE_INVALID")
         _timestamp(scope["not_before"])
         if _STANDING_ISSUE in consent:
             _require(scope["account_id"] == consent[_STANDING_ISSUE]["account_id"],
@@ -5389,7 +5612,7 @@ class _ProjectDoorbell:
 
     @classmethod
     def for_packet(cls, binding: ResolvedBinding, selection: ProjectSelection, reservation_id: str,
-                   packet: ContinuityPacket) -> _ProjectDoorbell:
+                   packet: ContinuityPacket, *, continuation: dict | None = None) -> _ProjectDoorbell:
         context = json.loads(packet.context)
         manifest = {
             "execution_id": packet.execution_id, "decision_id": packet.decision_id,
@@ -5402,12 +5625,21 @@ class _ProjectDoorbell:
             "gaps": sorted({*context["gaps"], "BRAIN_SEMANTIC_AUTHORITY_UNVERIFIED",
                             "RECEIVER_RESERVATION_UNVERIFIED", "RECEIVER_RETRIEVAL_UNVERIFIED"}),
         }
-        text = ("[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n"
-                "Request the exact checkpoint-bound WakeHub continuity pages through the authorized owner-local "
-                "reader. Use the execution, decision, checkpoint and packet IDs above. Read at most "
-                f"{_CONTINUITY_PAGE_SIZE} rows per page and follow only the returned cursor for that section. "
-                "If the reader, checkpoint or evidence is unavailable, report HOLD and the missing evidence. "
-                "Keep private material local. A wake or packet preview grants no continuation authority.")
+        if continuation is not None:
+            manifest["continuation"] = continuation
+            guidance = ("Use the exact GitHub refs to verify the original request, final result and current "
+                        "review, merge or successor state. For additional private context, use the authorized "
+                        "owner-local reader with the checkpoint and packet IDs. Read at most "
+                        f"{_CONTINUITY_PAGE_SIZE} rows per page and follow the returned cursor. "
+                        "Report HOLD when the action requires missing evidence. Preserve the original scope "
+                        "and owner constraints. Keep private material local. This wake grants no continuation authority.")
+        else:
+            guidance = ("Request the exact checkpoint-bound WakeHub continuity pages through the authorized owner-local "
+                        "reader. Use the execution, decision, checkpoint and packet IDs above. Read at most "
+                        f"{_CONTINUITY_PAGE_SIZE} rows per page and follow only the returned cursor for that section. "
+                        "If the reader, checkpoint or evidence is unavailable, report HOLD and the missing evidence. "
+                        "Keep private material local. A wake or packet preview grants no continuation authority.")
+        text = "[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n" + guidance
         _require(len(text) <= 8192, "PROJECT_DOORBELL_INVALID")
         return cls(binding, selection, reservation_id, text.encode("ascii"))
 
@@ -6154,7 +6386,8 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
         _require(fields <= config.keys() <= fields | {"chrome_lifecycle", "owner_decision_ingress"},
                  "PROJECT_ONLY_CONFIG_INVALID")
     direct = "chat_target" in consent
-    standing = [{"kind": kind} for kind in _STANDING_SOURCES if kind in consent]
+    # Project intake runs inside its existing tick and has no exact-chat target.
+    standing = [{"kind": kind} for kind in _STANDING_SOURCES if kind in consent and not project_only]
     if consent and not project_only:
         _require(direct or "chat_preload" in config or standing, "LOCAL_CHAT_REGISTRATION_CONFIG_REQUIRED")
     targets = config.get("registered_targets", [{"kind": _EF02, "path": config["registered_source"]}]
@@ -6793,6 +7026,324 @@ def _unreserved_project_demands(db, has_wakes: bool):
                       "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid")
 
 
+def _project_ef02_revision(source_key: str, action: str) -> str:
+    return f"{source_key}:{digest(action)}"
+
+
+def _project_ef02_scope(registration: Registration, scope: dict) -> str:
+    return digest([_PROJECT_WAKE, registration.marker, scope])
+
+
+def _project_ef02_progress(db, registration: Registration, pin: str, structural: frozenset[str], *,
+                           execution: bool, decisions: bool):
+    if not execution:
+        return set(), set(), set(), set()
+    classifications, historical = {}, set()
+    if decisions:
+        for revision, classification in db.execute(
+                "SELECT json_extract(contract, '$.revision'), json_extract(contract, '$.classification') "
+                "FROM decision_demands WHERE json_extract(contract, '$.obligation')=?", (_PROJECT_EF02_OBLIGATION,)):
+            if type(revision) is str and len(revision) == 194 and revision[64] == revision[129] == ":":
+                if revision[:64] == pin:
+                    classifications[revision[65:]] = classification
+                else:
+                    historical.add(revision[65:129])
+    finished, assessed, pending, siblings = set(), set(), set(), set()
+    for key, raw in db.execute("SELECT source_key, source_event FROM execution_source_events"):
+        proof = _decode_unique(raw)
+        if proof.get("repository") != REPOSITORY:
+            continue
+        actions = proof["actions"]
+        revisions = [(_project_ef02_revision(key, action["action_id"]), action["status"]) for action in actions]
+        for revision, status in revisions:
+            classification = classifications.get(revision)
+            if classification == "UNCLASSIFIED" and status not in structural:
+                pending.add(revision)
+            elif classification in ("RECORD_ONLY", "DECISION_NEEDED", "UNCLASSIFIED") or key in historical:
+                # An older scope can exclude history, but cannot prove a sibling completed.
+                assessed.add(revision)
+        if any(revision not in assessed and status not in _PROJECT_EF02_UNBOUND for revision, status in revisions):
+            continue
+        finished.add(key)
+        if not all(status not in _PROJECT_EF02_RECONCILE
+                   and classifications.get(revision) in ("RECORD_ONLY", "DECISION_NEEDED")
+                   for revision, status in revisions):
+            continue
+        identity = SourceIdentity(_EF02, REPOSITORY, proof["run_id"], proof["run_attempt"])
+        for evidence in Journal._decision_evidence(db, identity, registration):
+            execution_id = evidence.lineage.execution_id
+            if execution_id is not None:
+                request = Journal._read_execution_request(db, execution_id)
+                parts = request.key.split(":")
+                if (len(parts) == 5 and parts[0] == "ef02" and parts[2] == str(proof["issue_number"])
+                        and _chrome_digest(parts[3])):
+                    siblings.add((proof["issue_number"], parts[3]))
+    return finished, assessed, pending, siblings
+
+
+def _project_ef02_assess(source: GitHubEventSource, identity: SourceIdentity, assessed: set[str],
+                         pending: set[str], structural: frozenset[str]):
+    completion, report = source.verified_event, source.project_report
+    _require(type(completion) is dict and type(report) is dict
+             and _chrome_digest(source.project_request_fingerprint), "SOURCE_PROOF_MISSING")
+    reports = {item["action_id"]: item for item in report["actions"]}
+    fresh, retry = [], []
+    for action in completion["actions"]:
+        revision = _project_ef02_revision(identity.key, action["action_id"])
+        if action["status"] not in _PROJECT_EF02_UNBOUND and revision not in assessed:
+            (retry if revision in pending else fresh).append(action)
+    if len(retry) > 1:
+        # Give each pending action a chance at the same finite budget after a restart.
+        from random import shuffle
+
+        shuffle(retry)
+    outcomes, failed, deferred = {}, set(), set()
+    for action in fresh + retry:
+        slot, status = action["action_id"], action["status"]
+        detail = reports[slot]
+        if status in _PROJECT_EF02_CANDIDATES and detail.get("reused_verified") is not True:
+            if source.reader.read_budget.remaining < 5:
+                deferred.add(slot)
+                continue
+            try:
+                outcomes[slot] = source.project_candidate_obligation(completion, action)
+            except (GitHubReadBlocked, RuntimeHold, TypeError, ValueError, KeyError):
+                failed.add(slot)
+        elif status in _PROJECT_EF02_RECONCILE:
+            outcomes[slot] = "DECISION_NEEDED"
+        elif (status == "VERIFICATION_FAILED" and detail.get("repair_stop_reason") == "REPAIR_ROUNDS_EXHAUSTED"
+              and _github_id(detail.get("repair_rounds_used")) and _github_id(detail.get("verify_exit_code"))
+              and detail.get("receipt_status_untrusted") is not True):
+            outcomes[slot] = "DECISION_NEEDED"
+        elif status in structural:
+            outcomes[slot] = "UNCLASSIFIED"
+        else:
+            outcomes[slot] = "RECORD_ONLY"
+    return outcomes, failed, deferred
+
+
+def _admit_project_ef02(txn: _SQLiteTransaction, source: GitHubEventSource, event: SourceEvent,
+                        outcomes: dict[str, str]) -> None:
+    if not outcomes:
+        return
+    journal, registration, identity = txn.journal, txn.registration, event.identity
+    proof = source.verified_event
+    issue_number = proof["issue_number"]
+    objective = f"https://github.com/{REPOSITORY}/issues/{issue_number}"
+    run = ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt))
+    scope = _project_ef02_scope(registration, source.standing)
+    with txn.execution_write(decisions=True) as db:
+        for selector in _execution_aliases(identity, proof):
+            slot = selector.parts[2]
+            if slot not in outcomes:
+                continue
+            request_key = f"ef02:{source.standing['repository_id']}:{issue_number}:{source.project_request_fingerprint}:{slot}"
+            request = ExecutionRequest(request_key, objective, "ef02", slot)
+            execution_id = journal._admit_execution(db, request)
+            journal._record_execution_attempt(db, ExecutionAttempt(execution_id, 1, selector, run))
+            coverage = DecisionCoverage(identity, event.payload.key(registration), selector, event.payload_sha256)
+            revision = f"{scope}:{_project_ef02_revision(identity.key, slot)}"
+            demand = DecisionDemand(execution_id, request.consumer, _PROJECT_EF02_OBLIGATION, revision,
+                                    (coverage,), outcomes[slot])
+            if demand.classification == "DECISION_NEEDED":
+                try:
+                    journal._check_decision_source_custody(db, registration, demand)
+                except RuntimeHold as exc:
+                    if str(exc) not in ("DECISION_SOURCE_CUSTODY_UNRESOLVED", "DECISION_SOURCE_CUSTODY_UNVERIFIED"):
+                        raise
+                    demand = replace(demand, classification="UNCLASSIFIED")
+            journal._record_decision_demand(db, registration, demand)
+
+
+def _stage_project_ef02(chrome: _SupervisorChrome, checked: dict[str, str],
+                        current_source: Callable[[], GitHubEventSource]) -> Result:
+    """Admit the exact owner-scoped request and assess its verified EF02 completion."""
+    runtime = chrome.runtime
+    journal, registration = runtime.journal, runtime.registration
+    waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
+    if not journal.path.exists():
+        return waiting
+    _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+    source = current_source()
+    authority = _StandingWakeAuthority(source, registration, journal.repository_root, runtime.path,
+                                       _snapshots((runtime.path, runtime.raw)), runtime.principal)
+    authority.revalidate_local()
+    pin = _project_ef02_scope(registration, source.standing)
+    structural = frozenset({"VERIFIED_SCOPE_REVIEW_REQUIRED", "UNPROVEN", "CLAIM_UNAVAILABLE",
+                            "CANDIDATE_INTEGRITY_FAILED", "RESULT_PUBLICATION_FAILED"})
+    with journal._registered_snapshot(registration, runtime.principal) as (db, execution, decisions, _):
+        _require(db is not None, "JOURNAL_PROOF_MISSING")
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='standing_ef02_cursor'").fetchone()
+        _require(schema in (None, (_STANDING_CURSOR_TABLE,)), "JOURNAL_SCHEMA_INCOMPATIBLE")
+        saved = _read_standing_cursor(db) if schema else {}
+        finished, assessed, pending, siblings = _project_ef02_progress(
+            db, registration, pin, structural, execution=execution, decisions=decisions)
+    start = saved if saved.get("scope") == pin else {"scope": pin, "page": 1, "offset": 0}
+    cursor = dict(start)
+    try:
+        selected = source.next_standing_event(cursor, finished, project_ingress=True, project_completed_requests=siblings)
+        if source.project_diagnostic is not None:
+            waiting = replace(waiting, code=source.project_diagnostic)
+        if selected is not None:
+            event = source.envelope(selected)
+            outcomes, failed, deferred = _project_ef02_assess(source, event.identity, assessed, pending, structural)
+            fresh = {slot: outcome for slot, outcome in outcomes.items()
+                     if _project_ef02_revision(event.identity.key, slot) not in pending}
+            # Retain the original scope across a cursor reset. A pending row
+            # also lets later actions get their first read ahead of a retry.
+            fresh.update((slot, "UNCLASSIFIED") for slot in failed
+                         if _project_ef02_revision(event.identity.key, slot) not in pending)
+            next_offset = cursor["offset"]
+            # Finish making first assessments when we advanced one. Always let
+            # retries yield the cursor to the rest of the standing scan.
+            if fresh and any(_project_ef02_revision(event.identity.key, slot) not in pending for slot in deferred):
+                cursor["offset"] -= 1
+            if failed or "UNCLASSIFIED" in outcomes.values():
+                waiting = replace(waiting, code="PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN")
+    except (RegistrationBlocked, TriggerBlocked, ProvenanceError, GitHubReadBlocked) as exc:
+        # A rejected row may be revisited on the next pass. It cannot starve
+        # the remaining rows or acquire a source identity in the journal.
+        waiting = Result("HOLD", _safe_code(exc, "SOURCE_PROOF_MISSING"), registration.evidence_type)
+        selected = None
+    if selected is None and cursor == start:
+        return waiting
+    with journal.locked(registration, execution_owner=runtime.principal) as (txn, data):
+        authority.revalidate_local()
+        _require(data.get("standing_ef02_cursor", {}) == saved, "STANDING_EF02_CURSOR_CHANGED")
+        _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+        if selected is not None:
+            authority.authorize(event, registration)
+            identity = event.identity
+            key = selected.key(registration)
+            encoded = asdict(selected)
+            record = data["events"].setdefault(key, {"event": encoded, "status": "PENDING", "code": "EVENT_PENDING",
+                                                     "history": ["PENDING"], "evidence": {}})
+            pin_source = (key, asdict(identity))
+            _require(record["event"] == encoded
+                     and data["source_identities"].setdefault(identity.key, pin_source) == pin_source,
+                     "EVENT_IDENTITY_DRIFT")
+            if txn.stage_execution_source(data, event, source.verified_event):
+                txn.write(data)
+            try:
+                _admit_project_ef02(txn, source, event, fresh)
+            except RuntimeHold as exc:
+                if str(exc) not in ("EXECUTION_ALIAS_CONFLICT", "EXECUTION_ATTEMPT_CONFLICT"):
+                    raise
+                cursor["offset"] = next_offset
+                waiting = replace(waiting, code=str(exc))
+            else:
+                checked.update((_project_ef02_revision(identity.key, slot), outcome) for slot, outcome in fresh.items())
+                retry = outcomes.keys() - fresh.keys()
+                if retry:
+                    proof = source.verified_event
+                    issue = proof["issue_number"]
+                    objective = f"https://github.com/{REPOSITORY}/issues/{issue}"
+                    with txn.execution_write(decisions=True) as db:
+                        has_wakes = db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_wakes'").fetchone()
+                        for selector in _execution_aliases(identity, proof):
+                            slot = selector.parts[2]
+                            if slot not in retry:
+                                continue
+                            outcome = outcomes[slot]
+                            _require(outcome in ("RECORD_ONLY", "DECISION_NEEDED"), "DECISION_DEMAND_INVALID")
+                            revision = _project_ef02_revision(identity.key, slot)
+                            lineage = journal._correlate_execution_alias(db, identity, selector)
+                            _require(lineage.execution_id is not None and lineage.attempt_number == 1,
+                                     "DECISION_EXECUTION_SCOPE_UNPROVEN")
+                            coverage = DecisionCoverage(identity, key, selector, event.payload_sha256)
+                            prior = DecisionDemand(lineage.execution_id, "ef02", _PROJECT_EF02_OBLIGATION,
+                                                   f"{pin}:{revision}", (coverage,))
+                            demand = replace(prior, classification=outcome)
+                            saved_demand = journal._read_decision_demand(db, demand.decision_id)
+                            if saved_demand == demand:
+                                checked[revision] = outcome
+                                continue
+                            if saved_demand != prior:
+                                waiting = replace(waiting, code="DECISION_DEMAND_CONFLICT")
+                                continue
+                            expected = ExecutionRequest(
+                                f"ef02:{source.standing['repository_id']}:{issue}:{source.project_request_fingerprint}:{slot}",
+                                objective, "ef02", slot)
+                            _require(journal._verify_decision_coverage(db, registration, demand) == expected,
+                                     "DECISION_EXECUTION_SCOPE_UNPROVEN")
+                            try:
+                                journal._check_decision_source_custody(db, registration, demand)
+                            except RuntimeHold as exc:
+                                if str(exc) not in ("DECISION_SOURCE_CUSTODY_UNRESOLVED",
+                                                    "DECISION_SOURCE_CUSTODY_UNVERIFIED"):
+                                    raise
+                                waiting = replace(waiting, code="PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN")
+                                continue
+                            # Resolution cannot change a committed decision, packet or effect.
+                            locked = (
+                                ("decision_demands", "obligation_key=? AND decision_id<>?",
+                                 (demand.obligation_key, demand.decision_id)),
+                                ("decision_proposals", "decision_id=?", (demand.decision_id,)),
+                                ("decision_checkpoints", "obligation_key=?", (demand.obligation_key,)),
+                                ("decision_outbox", "execution_id=?", (demand.execution_id,)),
+                            )
+                            if txn.continuity_tables:
+                                locked += (("continuity_packets", "execution_id=? OR decision_id=?",
+                                            (demand.execution_id, demand.decision_id)),)
+                            if txn.owner_decision_tables:
+                                locked += (("owner_decision_revisions", "obligation_key=?", (demand.obligation_key,)),
+                                           ("owner_decision_receipts", "obligation_key=?", (demand.obligation_key,)))
+                            if has_wakes:
+                                locked += (("project_wakes", "decision_id=?", (demand.decision_id,)),)
+                            if any(db.execute(f"SELECT 1 FROM {table} WHERE {condition} LIMIT 1", args).fetchone()
+                                   for table, condition, args in locked):
+                                waiting = replace(waiting, code="PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN")
+                                continue
+                            changed = db.execute("UPDATE decision_demands SET contract=? "
+                                                 "WHERE decision_id=? AND obligation_key=? AND contract=?",
+                                                 (json.dumps(asdict(demand), sort_keys=True), demand.decision_id,
+                                                  demand.obligation_key, json.dumps(asdict(prior), sort_keys=True)))
+                            _require(changed.rowcount == 1, "DECISION_DEMAND_CONFLICT")
+                            checked[revision] = outcome
+        # An already staged source still needs its assessments. A completed
+        # assessment can be deduplicated even after a crash before the cursor.
+        if cursor != saved:
+            authority.revalidate_local()
+            txn.write_standing_cursor(cursor)
+    return waiting
+
+
+def _current_project_ef02_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
+                                 checked: dict[str, str], source: Callable[[], GitHubEventSource]) -> bool:
+    if demand.obligation != _PROJECT_EF02_OBLIGATION:
+        return True
+    scope = runtime.raw.get("ui_delivery", {}).get(_STANDING_EF02)
+    coverage, = demand.coverage
+    revision = _project_ef02_revision(coverage.identity.key, coverage.selector.parts[2])
+    if scope is None or demand.revision != f"{_project_ef02_scope(txn.registration, scope)}:{revision}":
+        return False
+    resolved = replace(demand, revision=demand.revision + ":resolved", classification="RECORD_ONLY")
+    db, journal = txn.connection, txn.journal
+    saved = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                       (coverage.identity.key,)).fetchone()
+    _require(saved is not None, "DECISION_SOURCE_UNVERIFIED")
+    completion = _decode_unique(saved[0])
+    action, = (item for item in completion["actions"] if (item["action_id"], item["attempt_id"]) ==
+               coverage.selector.parts[2:])
+    if action["status"] not in _PROJECT_EF02_CANDIDATES:
+        return True
+    classification = checked.get(revision)
+    if classification is None:
+        try:
+            reader = source()
+            if reader.reader.read_budget.remaining < 5:
+                return False
+            classification = reader.project_candidate_obligation(completion, action)
+        except (GitHubReadBlocked, RuntimeHold, ValueError, TypeError, KeyError):
+            classification = "UNCLASSIFIED"
+        checked[revision] = classification
+    if classification == "RECORD_ONLY":
+        with txn.execution_write(decisions=True) as db:
+            journal._record_decision_demand(db, txn.registration, resolved)
+    return classification == "DECISION_NEEDED"
+
+
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -6802,9 +7353,20 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     waiting = Result("HOLD", "PROJECT_DECISION_WAITING", evidence)
     if runtime.chrome_lifecycle == "paused":
         return Result("HOLD", "PAUSED_BY_HUMAN", evidence)
-    if not journal.path.exists():
-        return waiting
+    checked = {}
+    candidate_source = None
+
+    def current_source():
+        nonlocal candidate_source
+        if candidate_source is None:
+            candidate_source = _compose_standing_ef02_source(runtime)
+        return candidate_source
+
     try:
+        if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
+            waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
+        if not journal.path.exists():
+            return waiting
         # A concurrent admission can wait until the next tick. Any work found
         # here is selected again under the existing owner-bound write lock.
         with journal._registered_snapshot(registration, runtime.principal) as (db, _, decisions, _):
@@ -6838,7 +7400,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             unresolved.add(obligation_key)
             if saved.phase == "PRE_SEND" and saved._withdrawn_scope is None and saved.selection == selection:
                 demand = journal._read_decision_demand(db, decision_id)
-                if _project_packet(txn, demand) == frozen:
+                if (_project_packet(txn, demand) == frozen
+                        and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)):
                     eligible.append((frozen, saved))
                     continue
             unfinished.append((frozen, saved))
@@ -6848,7 +7411,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if demand.obligation_key in unresolved:
                 continue
             packet = _project_packet(txn, demand)
-            if packet is not None:
+            if packet is not None and _current_project_ef02_demand(txn, runtime, demand, checked, current_source):
                 eligible.append((packet, None))
                 break
         if not eligible and not unfinished:
@@ -6952,12 +7515,75 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
             _require(changed.rowcount == 1, "PROJECT_RESERVATION_INVALID")
 
 
-def _project_request(txn: _SQLiteTransaction, packet: ContinuityPacket,
+def _project_wake_preview(db, registration: Registration, packet: ContinuityPacket) -> dict | None:
+    context = _decode_unique(packet.context)
+    # Only an exact source covered by the frozen decision can supply details.
+    rows = context["source_evidence"]["rows"]
+    for row in reversed(rows):
+        if not row.get("in_decision_coverage"):
+            continue
+        coverage = DecisionCoverage._from_record(row["event"])
+        identity = coverage.identity
+        if identity.kind != _EF02 or identity.repository != REPOSITORY:
+            continue
+        stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (identity.key,)).fetchone()
+        _require(stored is not None, "DECISION_SOURCE_UNVERIFIED")
+        _, event_key, record, aliases = Journal._read_execution_source(db, identity, registration, stored[0])
+        _require(event_key == coverage.event_key and coverage.selector in aliases
+                 and record["event"]["payload_sha256"] == coverage.payload_sha256, "DECISION_SOURCE_UNVERIFIED")
+        proof = _decode_unique(stored[0])
+        _, batch, action_id, attempt_id = coverage.selector.parts
+        action, = (item for item in proof["actions"] if (item["action_id"], item["attempt_id"]) ==
+                   (action_id, attempt_id))
+        issue = proof["issue_number"]
+        status = action["status"]
+        if not _github_id(issue) or status not in FINAL_ACTION_STATUSES:
+            continue
+        root = f"https://github.com/{identity.repository}"
+        reconcile = status in _PROJECT_EF02_RECONCILE
+        preview = {
+            "next_action": "RECONCILE" if reconcile else "REVIEW",
+            "reason": ("Reconcile the exact attempt and any observed effect by reading existing evidence. "
+                       "Preserve the attempt identity and avoid replay." if reconcile else
+                       "Review the final evidence against the original request and determine the remaining decision."),
+            "objective_ref": f"{root}/issues/{issue}",
+            "batch_id": batch,
+            "action_id": action_id,
+            "attempt_id": attempt_id,
+            "run_ref": f"{root}/actions/runs/{identity.object_id}/attempts/{identity.attempt}",
+            "result_artifact": f"ef02-results-{identity.object_id}-{identity.attempt}",
+            "source_sha": record["event"]["source_sha"],
+            "result_status": status,
+            "provenance": "GITHUB_AUTHENTICATED_EF02_COMPLETION",
+        }
+        if (context["decision"]["obligation"] == _PROJECT_EF02_OBLIGATION
+                and status == "VERIFICATION_FAILED"):
+            preview["reason"] = "Assess the exhausted repair using the exact verification evidence and original scope."
+        slot = context["execution"]["operation_slot"]
+        if context["execution"]["consumer"] == "ef02":
+            preview["consumer"] = "ef02"
+            if slot in (action_id, "verify"):
+                preview["operation_slot"] = slot
+        if re.fullmatch(r"[0-9a-f]{40}", action.get("candidate_sha", "")):
+            preview["candidate_ref"] = f"{root}/commit/{action['candidate_sha']}"
+        if _chrome_digest(action.get("candidate_evidence_sha256")):
+            preview["candidate_evidence_sha256"] = action["candidate_evidence_sha256"]
+        return preview
+    return None
+
+
+def _project_request(db, registration: Registration, packet: ContinuityPacket,
                      saved: _ProjectReservation) -> _ProjectDoorbell:
     url = (saved.chat_url if saved.payload_sha256 is None and saved.chat_url is not None
            else saved.selection.project_url)
-    return _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=url), saved.selection,
-                                      saved.id_for(packet, saved.selection), packet)
+    binding = replace(registration.binding, chat_url=url)
+    reservation_id = saved.id_for(packet, saved.selection)
+    legacy = _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet)
+    if saved.payload_sha256 in (None, bytes_digest(legacy.canonical_bytes)):
+        return legacy
+    return _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet,
+                                       continuation=_project_wake_preview(db, registration, packet))
 
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
@@ -7010,11 +7636,13 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
     replayed = saved is not None
     if saved is None:
         request = _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=selection.project_url),
-                                              selection, _ProjectReservation.id_for(packet, selection), packet)
+                                              selection, _ProjectReservation.id_for(packet, selection), packet,
+                                              continuation=_project_wake_preview(txn.connection, txn.registration,
+                                                                                 packet))
         saved = _ProjectReservation(selection, "PRE_SEND", payload_sha256=bytes_digest(request.canonical_bytes))
         _write_project_wake(txn, packet, saved, start=True, create_table=not has_wakes)
     else:
-        request = _project_request(txn, packet, saved)
+        request = _project_request(txn.connection, txn.registration, packet, saved)
     _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
     args = dict(binding=request.binding, selection=selection, message=request.canonical_bytes.decode("ascii"),
                 revalidate=guard)
@@ -7133,7 +7761,7 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
         _require(saved._withdrawn_scope is None, "PROJECT_RESERVATION_SCOPE_CHANGED")
         if saved.selection.account_id is None and selection is not None:
             _require(selection.identity() == saved.selection.identity(), "PROJECT_RESERVATION_SCOPE_CHANGED")
-        request = _project_request(txn, packet, saved)
+        request = _project_request(txn.connection, txn.registration, packet, saved)
         _require(saved.payload_sha256 is None or saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                  "PROJECT_PAYLOAD_CHANGED")
         if (saved.payload_sha256 is not None and saved.selection.chat_route_alias is None and selection is not None
@@ -7627,9 +8255,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                          and (packet.decision_id, packet.execution_id) == (decision_id, demand.execution_id)
                          and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(registration)),
                          "PROJECT_RESERVATION_INVALID")
-                binding = replace(registration.binding, chat_url=saved.selection.project_url)
-                request = _ProjectDoorbell.for_packet(binding, saved.selection,
-                                                      saved.id_for(packet, saved.selection), packet)
+                request = _project_request(db, registration, packet, saved)
                 _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                          "PROJECT_RESERVATION_INVALID")
 
@@ -8600,6 +9226,18 @@ def _compose_registered(config_path: Path, repository_root: Path, *, native_sour
     return _compose_target(runtime, runtime.targets[target_index], native_source_only=native_source_only)
 
 
+def _compose_standing_ef02_source(runtime: _RuntimeConfig) -> GitHubEventSource:
+    token = os.environ.get("AI_COMMERCE_GITHUB_READ_TOKEN", "")
+    _require(bool(token) and len(token) <= 4096 and not any(c in token for c in "\r\n\0"),
+             "GITHUB_CREDENTIAL_INVALID")
+    scope = runtime.raw["ui_delivery"][_STANDING_EF02]
+    budget = GitHubReadBudget(max_reads=16, max_seconds=60, max_attempts=1)
+    reader = GitHubExactRunReader(token_provider=lambda: token, read_budget=budget)
+    artifact = GitHubRestArtifactAuthority(repository=REPOSITORY, workflow_id=scope["workflow_id"],
+                                           token_provider=lambda: token, read_budget=budget)
+    return GitHubEventSource(reader, None, artifact, standing=scope, repository_root=runtime.journal.repository_root)
+
+
 def _compose_target(runtime: _RuntimeConfig, target_entry: object, *, native_source_only: bool = False,
                     supervisor_stop: Callable[[], bool] | None = None,
                     chrome: _SupervisorChrome | None = None, issue_cursor: dict | None = None) -> Runner:
@@ -8607,15 +9245,7 @@ def _compose_target(runtime: _RuntimeConfig, target_entry: object, *, native_sou
     registration, journal = runtime.registration, runtime.journal
     repository_root = journal.repository_root
     if target_entry == {"kind": _STANDING_EF02}:
-        token = os.environ.get("AI_COMMERCE_GITHUB_READ_TOKEN", "")
-        _require(bool(token) and len(token) <= 4096 and not any(c in token for c in "\r\n\0"),
-                 "GITHUB_CREDENTIAL_INVALID")
-        scope = config["ui_delivery"][_STANDING_EF02]
-        budget = GitHubReadBudget(max_reads=16, max_seconds=60, max_attempts=1)
-        reader = GitHubExactRunReader(token_provider=lambda: token, read_budget=budget)
-        artifact = GitHubRestArtifactAuthority(repository=REPOSITORY, workflow_id=scope["workflow_id"],
-                                               token_provider=lambda: token, read_budget=budget)
-        source = GitHubEventSource(reader, None, artifact, standing=scope, repository_root=repository_root)
+        source = _compose_standing_ef02_source(runtime)
         authority = _StandingWakeAuthority(source, registration, repository_root, config_path,
                                            _snapshots((config_path, config)), owner)
         return Runner(source=source, registration=registration, journal=journal,
