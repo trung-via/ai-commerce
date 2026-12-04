@@ -4540,7 +4540,7 @@ def test_protected_deploy_publishes_source_bound_liveness_during_browser_hold(ob
     monkeypatch.setattr(r, "_supervisor_deployment_value", registry.get)
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
     monkeypatch.setattr(r, "_supervisor_process", lambda pid, exe, owner: 1234 if owner == s.owner() else 0)
-    outcome = r.run_supervisor(config, root, max_ticks=1, observe_only=True, _deployment=deployment)
+    outcome = r.run_supervisor(config, root, max_ticks=1, _deployment=deployment)
 
     expected_slots = [r._SUPERVISOR_MUTEX]
     if not legacy:
@@ -7760,7 +7760,7 @@ def test_protected_direct_wake_resolves_canonical_config_and_starts_matching_tas
     monkeypatch.setattr(r, "_supervisor_slot", slot)
     monkeypatch.setattr(r, "_deployment_health", lambda _: (lambda _: None, lambda _clean_exit=False: None))
     monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
-    result = r.run_supervisor(None, root, max_ticks=1, observe_only=True, _deployment=deployment)
+    result = r.run_supervisor(None, root, max_ticks=1, _deployment=deployment)
     assert result.code == r._UI_TURN_OBSERVED and result.route.marker_commitment is None
     assert result.chrome_health == "CHROME_OWNED" and len(s.requests) == f.ui.clicks == 1
     assert slots == [r._SUPERVISOR_MUTEX, r._SUPERVISOR_TICK_MUTEX]
@@ -9745,6 +9745,74 @@ def test_configured_project_live_activation_uses_one_observation_without_desktop
     assert f.activate() == r._PROJECT_ACTIVATED
     assert marker.read_text(encoding="utf-8") == "ordinary live marker"
     assert not f.supervisor.requests and not f.visits
+
+
+def test_installed_supervisor_argv_keeps_explicit_observation_distinct(monkeypatch):
+    from ai_commerce.wakehub_runtime import __main__ as cli
+
+    intent = {"config": "runtime-config.json"}
+    argv = ["supervise", "--observe-only", "--config", intent["config"], "--repository-root", "."]
+    calls = []
+
+    def run(config, root, **options):
+        calls.append((options["_deployment"], options["observe_only"]))
+        return r.Result("HOLD", "SUPERVISOR_STOPPED", "SOURCE_ONLY")
+
+    monkeypatch.setattr(cli, "run_supervisor", run)
+    monkeypatch.setattr(cli, "_PROTECTED_DEPLOYMENT", intent, raising=False)
+    monkeypatch.setattr(cli.sys, "argv", ["wakehub_runtime", *argv])
+    assert cli.main() == cli.main(argv) == 0
+    assert calls == [(intent, False), (intent, True)]
+
+
+@pytest.mark.parametrize(("observe_only", "setup_hold"), [(False, False), (True, False), (False, True)])
+def test_protected_project_ticks_use_the_selected_config_and_explicit_observation_is_read_only(
+        synthetic_project_activation, monkeypatch, observe_only, setup_hold):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    intent = {"source_sha": f.registration.source_sha, "source_digest": "a" * 64,
+              "session": f.owner[1], "sid": f.owner[2], "desktop": f.desktop,
+              "nonce": "a" * 32, "comment": 12, "config": str(f.config), "config_digest": pin}
+    receiver_slot = r._supervisor_slot
+    slots = []
+    health = []
+
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        slots.append(name)
+        if name == r._SUPERVISOR_MUTEX:
+            with receiver_slot():
+                yield
+        else:
+            assert name == r._SUPERVISOR_TICK_MUTEX and f.supervisor.slot.active
+            yield
+
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r, "_deployment_health", lambda _, *, health_only=False: (
+        lambda code: health.append((health_only, code)), lambda *_: None))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The idle Project or explicit observer reached an unrelated effect path")
+
+    monkeypatch.setattr(r, "_observe_only_supervisor", forbidden)
+    monkeypatch.setattr(r, "_receive_enrollment", forbidden)
+    monkeypatch.setattr(r._SupervisorChrome, "demand", forbidden)
+    if observe_only or setup_hold:
+        monkeypatch.setattr(r.Journal, "locked", forbidden)
+        monkeypatch.setattr(r, "_run_project_wake", forbidden)
+    if setup_hold:
+        def invalid_chrome(*args, **kwargs):
+            raise r.RuntimeHold("CHROME_ENROLLMENT_DRIFT")
+
+        monkeypatch.setattr(r, "_compose_supervisor_chrome", invalid_chrome)
+    result = r.run_supervisor(f.config, f.root, _deployment=intent, observe_only=observe_only, max_ticks=1)
+    expected = "CHROME_ENROLLMENT_DRIFT" if setup_hold else (
+        "CHROME_OWNED" if observe_only else "PROJECT_DECISION_WAITING")
+    assert result.code == expected
+    assert slots == [r._SUPERVISOR_MUTEX, r._SUPERVISOR_TICK_MUTEX]
+    assert health[-1] == (observe_only, "CHROME_OBSERVATION_HOLD" if setup_hold else "CHROME_OWNED")
+    assert not f.supervisor.requests
 
 
 @pytest.mark.parametrize("legacy", ["settings", "preparation-only", "absent"])
@@ -12594,6 +12662,22 @@ def test_project_wake_reconciles_late_verified_alias_without_new_send(project_wa
     assert f.run().code == r._UI_TURN_RECONCILED
     row = f.rows()[f.demand.decision_id]
     assert row["chat_url"] == url and row["selection"]["chat_route_alias"] == alias
+    assert len(f.sent) == 1
+
+
+def test_project_idle_tick_skips_the_write_lock_for_completed_and_record_only_demands(project_wake, monkeypatch):
+    f = project_wake
+    f.save()
+    assert f.run().status == "UI_TURN_OBSERVED"
+    f.save(replace(f.demand, revision="review-only", classification="RECORD_ONLY"))
+    original = f.journal.path.read_bytes()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A Project journal with no runnable or unresolved work acquired the write lock")
+
+    monkeypatch.setattr(r.Journal, "locked", forbidden)
+    assert f.run().code == "PROJECT_DECISION_WAITING"
+    assert f.journal.path.read_bytes() == original
     assert len(f.sent) == 1
 
 

@@ -3073,14 +3073,19 @@ class Journal:
         return execution
 
     @classmethod
-    def _verify_decision_coverage(cls, db, registration: Registration, demand: DecisionDemand) -> None:
+    def _verify_decision_coverage(cls, db, registration: Registration, demand: DecisionDemand, *,
+                                  evidence_for=None) -> ExecutionRequest:
+        if evidence_for is None:
+            evidence_for = lambda identity, selector: cls._decision_evidence(db, identity, registration,
+                                                                             selector=selector)
         execution = cls._read_execution_request(db, demand.execution_id)
         _require(execution.consumer == demand.consumer, "DECISION_EXECUTION_SCOPE_UNPROVEN")
         for coverage in demand.coverage:
-            evidence = cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
+            evidence = evidence_for(coverage.identity, coverage.selector)
             matched = next((item for item in evidence if item.coverage == coverage), None)
             _require(matched is not None, "DECISION_SOURCE_UNVERIFIED")
             _require(matched.lineage.execution_id == demand.execution_id, "DECISION_EXECUTION_SCOPE_UNPROVEN")
+        return execution
 
     @classmethod
     def _current_decision_revision(cls, db, obligation_key: str) -> str | None:
@@ -3305,7 +3310,8 @@ class Journal:
         return intent, superseded
 
     @classmethod
-    def _check_decision_source_custody(cls, db, registration: Registration, demand: DecisionDemand) -> None:
+    def _check_decision_source_custody(cls, db, registration: Registration, demand: DecisionDemand, *,
+                                       evidence_for=None) -> None:
         # Coverage anchors the demand. Custody follows every exact bound attempt
         # of the Execution. Wake evidence establishes the local delivery state.
         unverified = False
@@ -3315,7 +3321,8 @@ class Journal:
             try:
                 identity = SourceIdentity(_EF02, repository, run, run_attempt)
                 selector = ExecutionAlias("ef02_attempt", (repository, batch, action, attempt))
-                evidence = cls._decision_evidence(db, identity, registration, selector=selector)
+                evidence = (cls._decision_evidence(db, identity, registration, selector=selector)
+                            if evidence_for is None else evidence_for(identity, selector))
             except RuntimeHold:
                 unverified = True
                 continue
@@ -3667,7 +3674,7 @@ class Journal:
     @classmethod
     def _continuity_projection(cls, db, registration: Registration, execution_id: str, decision_id: str,
                                decision_tables: bool, *, continuity_tables: bool = True, section: str | None = None,
-                               offset: int = 0) -> tuple[ContinuityPacket, tuple[dict, ...]]:
+                               offset: int = 0, evidence_for=None) -> tuple[ContinuityPacket, tuple[dict, ...]]:
         demand = cls._read_decision_demand(db, decision_id) if decision_tables else None
         _require(demand is not None and demand.classification == "DECISION_NEEDED", "DECISION_NOT_REQUESTED")
         _require(demand.execution_id == execution_id, "CONTINUITY_SCOPE_MISMATCH")
@@ -3676,8 +3683,7 @@ class Journal:
         plan = cls._read_decision_plan(db, demand, version=None)
         if plan is not None and plan.decision_id != decision_id:
             plan = None
-        cls._verify_decision_coverage(db, registration, demand)
-        execution = cls._read_execution_request(db, execution_id)
+        execution = cls._verify_decision_coverage(db, registration, demand, evidence_for=evidence_for)
         demand_sha256 = bytes_digest(_continuity_json(asdict(demand)).encode("ascii"))
         checkpoint = (plan.checkpoint if plan else digest([
             "wakehub-decision-request-checkpoint.v1", registration.marker, demand_sha256]))
@@ -3705,7 +3711,7 @@ class Journal:
         # Before the first continuity write, both streams are empty. Project
         # wake can inspect the packet before committing the schema and reservation.
         projections = {
-            "source_evidence": cls._continuity_sources(db, registration, demand, gaps),
+            "source_evidence": cls._continuity_sources(db, registration, demand, gaps, evidence_for=evidence_for),
             "decision_obligations": cls._continuity_demands(db, execution_id, gaps,
                                                            requested=decision_id if plan is None else None),
             "outbox": cls._continuity_operations(db, execution_id, gaps),
@@ -3721,14 +3727,16 @@ class Journal:
         return ContinuityPacket(execution_id, decision_id, checkpoint, _continuity_json(context)), page
 
     @classmethod
-    def _continuity_sources(cls, db, registration: Registration, demand: DecisionDemand, gaps: set[str]):
+    def _continuity_sources(cls, db, registration: Registration, demand: DecisionDemand, gaps: set[str], *,
+                            evidence_for=None):
         covered = set(demand.coverage)
         for number, repository, batch, action, attempt, run, run_attempt in db.execute(
                 "SELECT number, repository, batch_id, action_id, attempt_id, run_id, run_attempt "
                 "FROM execution_attempts WHERE execution_id=? ORDER BY number", (demand.execution_id,)):
             identity = SourceIdentity(_EF02, repository, run, run_attempt)
             selector = ExecutionAlias("ef02_attempt", (repository, batch, action, attempt))
-            evidence = cls._decision_evidence(db, identity, registration, selector=selector)
+            evidence = (cls._decision_evidence(db, identity, registration, selector=selector)
+                        if evidence_for is None else evidence_for(identity, selector))
             row = {"number": number, "source": asdict(identity), "selector": asdict(selector)}
             if not evidence:
                 gaps.add("ATTEMPT_SOURCE_EVIDENCE_MISSING")
@@ -6652,10 +6660,20 @@ def _project_packet(txn: _SQLiteTransaction, demand: DecisionDemand) -> Continui
     if (demand.classification != "DECISION_NEEDED"
             or journal._current_decision_revision(db, demand.obligation_key) != demand.decision_id):
         return None
+    # The journal lock excludes changes between custody, coverage and projection.
+    evidence = {}
+
+    def evidence_for(identity, selector):
+        key = identity, selector
+        if key not in evidence:
+            evidence[key] = journal._decision_evidence(db, identity, registration, selector=selector)
+        return evidence[key]
+
     try:
-        journal._check_decision_source_custody(db, registration, demand)
+        journal._check_decision_source_custody(db, registration, demand, evidence_for=evidence_for)
         packet, _ = journal._continuity_projection(db, registration, demand.execution_id, demand.decision_id, True,
-                                                   continuity_tables=txn.continuity_tables)
+                                                   continuity_tables=txn.continuity_tables,
+                                                   evidence_for=evidence_for)
     except RuntimeHold as exc:
         if str(exc) in {"DECISION_SOURCE_CUSTODY_UNRESOLVED", "DECISION_SOURCE_CUSTODY_UNVERIFIED",
                         "DECISION_SOURCE_UNVERIFIED", "DECISION_EXECUTION_SCOPE_UNPROVEN"}:
@@ -6756,6 +6774,25 @@ class _ProjectReservation:
         return saved
 
 
+def _unfinished_project_wakes(db):
+    # A completed reservation has both an observed phase and a bound chat.
+    # Invalid JSON, missing chat IDs and orphaned rows still need validation.
+    return db.execute(
+        "SELECT decision_id, obligation_key, packet_id, chat_id, record "
+        "FROM project_wakes w LEFT JOIN decision_demands USING(decision_id) "
+        "WHERE chat_id IS NULL OR obligation_key IS NULL OR "
+        "CASE WHEN json_valid(record) THEN json_extract(record, '$.phase') END IS NOT 'UI_TURN_OBSERVED' "
+        "ORDER BY w.rowid")
+
+
+def _unreserved_project_demands(db, has_wakes: bool):
+    excluded = (" AND NOT EXISTS (SELECT 1 FROM project_wakes w WHERE w.decision_id=d.decision_id)"
+                if has_wakes else "")
+    return db.execute("SELECT decision_id FROM decision_demands d WHERE "
+                      "CASE WHEN json_valid(contract) THEN json_extract(contract, '$.classification') END "
+                      "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid")
+
+
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -6767,22 +6804,33 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         return Result("HOLD", "PAUSED_BY_HUMAN", evidence)
     if not journal.path.exists():
         return waiting
+    try:
+        # A concurrent admission can wait until the next tick. Any work found
+        # here is selected again under the existing owner-bound write lock.
+        with journal._registered_snapshot(registration, runtime.principal) as (db, _, decisions, _):
+            if not decisions:
+                return waiting
+            has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
+            if not (has_wakes and _unfinished_project_wakes(db).fetchone() is not None
+                    or _unreserved_project_demands(db, has_wakes).fetchone() is not None):
+                return waiting
+    except sqlite3.DatabaseError as exc:
+        code = "JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) \
+            else "JOURNAL_CORRUPT"
+        raise RuntimeHold(code) from None
 
     with journal.locked(registration, execution_owner=runtime.principal) as (txn, data):
         if not txn.decision_tables:
             return waiting
         db = txn.connection
         has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
-        rows = (db.execute("SELECT decision_id, obligation_key, packet_id, chat_id, record "
-                           "FROM project_wakes w JOIN decision_demands USING(decision_id) ORDER BY w.rowid")
-                if has_wakes else ())
-        existing = set()
+        rows = _unfinished_project_wakes(db) if has_wakes else ()
         unfinished = []
         unresolved = set()
         eligible = []
         for decision_id, obligation_key, packet_id, chat_id, raw in rows:
+            _require(obligation_key is not None, "PROJECT_RESERVATION_INVALID")
             saved = _ProjectReservation.read(raw, chat_id)
-            existing.add(decision_id)
             if saved.phase == "UI_TURN_OBSERVED":
                 continue
             frozen = journal._read_continuity_packet(db, packet_id)
@@ -6795,9 +6843,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     continue
             unfinished.append((frozen, saved))
 
-        for decision_id, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid"):
-            if decision_id in existing:
-                continue
+        for decision_id, in _unreserved_project_demands(db, has_wakes):
             demand = journal._read_decision_demand(db, decision_id)
             if demand.obligation_key in unresolved:
                 continue
@@ -6848,18 +6894,29 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
         adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=chrome.sender.adapter.inventory)
         outcome = waiting
+        documents = {}
+        if eligible and has_wakes:
+            for decision_id, chat_id, raw in db.execute("SELECT decision_id, chat_id, record FROM project_wakes"):
+                row = _ProjectReservation.read(raw, chat_id)
+                if row.document is not None:
+                    documents[decision_id] = row.document
         for index, (packet, saved) in enumerate(eligible):
             # A pinned document remains in its original custody, including on a temporary hold.
-            documents = frozenset(
-                row.document for chat_id, raw in db.execute(
-                    "SELECT chat_id, record FROM project_wakes WHERE decision_id<>?", (packet.decision_id,))
-                if (row := _ProjectReservation.read(raw, chat_id)).document is not None) if has_wakes else frozenset()
+            unavailable = frozenset(document for decision_id, document in documents.items()
+                                    if decision_id != packet.decision_id)
             if index:
                 guard()
             outcome = _deliver_project_wake(txn, chrome, adapter, selection, packet, saved, guard,
-                                            browser, has_wakes, documents)
+                                            browser, has_wakes, unavailable)
             if outcome.status != "HOLD" or saved is None:
                 return outcome
+            chat_id, raw = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
+                                      (packet.decision_id,)).fetchone()
+            document = _ProjectReservation.read(raw, chat_id).document
+            if document is not None:
+                documents[packet.decision_id] = document
+            else:
+                documents.pop(packet.decision_id, None)
 
         for frozen, saved in unfinished:
             if saved.phase == "PRE_SEND":
@@ -7459,9 +7516,9 @@ def _project_agy_consent(agy: dict) -> dict:
     return consent
 
 
-def _project_owner_setup(enrollment: Path, root: Path, sid: str, prior: _RuntimeConfig | None,
+def _project_owner_setup(enrollment: Path | None, root: Path, sid: str, prior: _RuntimeConfig | None,
                          skill_digest: str, *, default_workspace: Path) -> dict:
-    legacy = _project_legacy_setup(enrollment, root, sid)
+    legacy = _project_legacy_setup(enrollment, root, sid) if enrollment is not None else {}
     agy = dict(legacy, skill_sha256=skill_digest) if legacy else None
     if prior is not None:
         agy = prior.raw["ui_delivery"]["agy"]
@@ -7517,7 +7574,8 @@ def _selected_project_enrollment(base: Path) -> Path:
 
 
 def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
-                            requested_chrome: dict | None = None) -> None:
+                            requested_chrome: dict | None = None,
+                            replacement_browser: Callable[[], tuple[str, str, int]] | None = None) -> None:
     journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
     if not rebind:
         journal.enrolled_origin(registration, sid, for_retirement=True,
@@ -7547,11 +7605,33 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                                     "WHERE state IN ('RECEIVER_RESERVED', 'EFFECT_RESERVED', 'UNKNOWN') LIMIT 1"
                                     ).fetchone() is None, "PROJECT_JOURNAL_CONFLICT")
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
-            for chat_id, record in db.execute("SELECT chat_id, record FROM project_wakes"):
+            for decision_id, packet_id, chat_id, record in db.execute(
+                    "SELECT decision_id, packet_id, chat_id, record FROM project_wakes"):
                 saved = _ProjectReservation.read(record, chat_id)
-                _require(saved.phase == "UI_TURN_OBSERVED" or
-                         (saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging),
-                         "PROJECT_JOURNAL_CONFLICT")
+                if saved.phase == "UI_TURN_OBSERVED" or (
+                        saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging):
+                    continue
+                # The tick fence excludes active native UI calls. A known
+                # unstaged document and native readback keep their original pins.
+                # AGY reservations carry no durable process-cleanup witness.
+                _require(registration.project_only and not rebind and requested_chrome is None
+                         and replacement_browser is not None
+                         and ((saved.phase == "SEND_RESERVED" and saved.native_staging)
+                              or (saved.phase == "PRE_SEND" and not saved.native_staging
+                                  and saved.document is not None))
+                         and saved._withdrawn_scope is None and saved.browser == replacement_browser()
+                         and saved.selection == runtime.project, "PROJECT_JOURNAL_CONFLICT")
+                packet = journal._read_continuity_packet(db, packet_id)
+                demand = journal._read_decision_demand(db, decision_id)
+                _require(packet is not None and demand is not None
+                         and (packet.decision_id, packet.execution_id) == (decision_id, demand.execution_id)
+                         and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(registration)),
+                         "PROJECT_RESERVATION_INVALID")
+                binding = replace(registration.binding, chat_url=saved.selection.project_url)
+                request = _ProjectDoorbell.for_packet(binding, saved.selection,
+                                                      saved.id_for(packet, saved.selection), packet)
+                _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
+                         "PROJECT_RESERVATION_INVALID")
 
 
 def _project_setup_record(raw: str) -> dict:
@@ -8067,7 +8147,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
     with activation_stage("TARGET"):
         resolved = resolve()
         _require(resolved[0] == (env.config_path if prior is None else config), "PROJECT_CONFIG_CONFLICT")
-        enrollment = _selected_project_enrollment(base)
+        enrollment = _selected_project_enrollment(base) if prior is None else None
 
     def verify_live_chrome() -> None:
         try:
@@ -8095,8 +8175,9 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
 
     def recheck_chrome_enrollment() -> None:
         recheck_chrome_authority()
-        _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
-        _project_legacy_setup(enrollment, root, sid)
+        if enrollment is not None:
+            _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
+            _project_legacy_setup(enrollment, root, sid)
 
     def recheck_reconciliation() -> None:
         recheck_chrome_enrollment()
@@ -8138,7 +8219,8 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
 
     def recheck_authority(*, live: bool = False) -> None:
         recheck_chrome_authority(live=live)
-        _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
+        if enrollment is not None:
+            _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
         _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base) == owner_agy,
                  "PROJECT_CONFIG_CONFLICT")
 
@@ -8959,7 +9041,7 @@ def _enrollment_receipt(raw: str | None, intent: dict, pid: int) -> dict | None:
     return row
 
 
-def _project_enrollment_mailbox_hold(deployment: dict, pid: int | None) -> str | None:
+def _project_enrollment_mailbox_hold(deployment: dict, pid: int | None, *, same_project: bool = False) -> str | None:
     """Read under the deploy slot. Only a proven stopped deployment may omit its PID."""
     raw = _supervisor_deployment_value(_ENROLLMENT_INTENT)
     receipt_raw = _supervisor_deployment_value(_ENROLLMENT_RECEIPT)
@@ -8969,7 +9051,8 @@ def _project_enrollment_mailbox_hold(deployment: dict, pid: int | None) -> str |
         return "ENROLLMENT_RECEIPT_MALFORMED"
     if receipt_raw is not None and (receipt is None or not 0 < receipt["pid"] < 2**32):
         return "ENROLLMENT_RECEIPT_MALFORMED"
-    if receipt is not None and receipt["code"] == _ENROLLMENT_UNKNOWN:
+    if (receipt is not None and receipt["code"] == _ENROLLMENT_UNKNOWN
+            and (not same_project or pid is None or receipt["pid"] == pid)):
         # An older receipt can outlive its intent. Its UNKNOWN still fences effects.
         return "ENROLLMENT_UNKNOWN_EFFECT"
     if raw is None:
@@ -8987,6 +9070,8 @@ def _project_enrollment_mailbox_hold(deployment: dict, pid: int | None) -> str |
     current = all(intent[key] == deployment[key] for key in _ENROLLMENT_PINS)
     if not current and intent["nonce"] == deployment["nonce"]:
         return "ENROLLMENT_INTENT_PIN_MISMATCH"
+    if same_project and not current:
+        return None  # A different receiver's intent cannot authorize an effect here.
     if intent["selection_id"] is None:
         return None  # Preparation does not enter the Send path.
     if receipt is not None and _enrollment_receipt(
@@ -9544,7 +9629,8 @@ def _observe_only_config(config_path: Path, repository_root: Path, owner: tuple[
         options = {"project_local": owner[0]} if protected and runtime.registration.project_only else {}
         chrome = _compose_supervisor_chrome(runtime, stop, **options)
     pins = [str(config_path), raw, chrome.config, registrations]
-    if protected and (runtime.direct and runtime.targets or runtime.project is not None and not standing):
+    if protected and (runtime.registration.project_only or runtime.direct and runtime.targets
+                      or runtime.project is not None and not standing):
         return chrome, digest(pins)
     if protected and standing:
         try:
@@ -9596,7 +9682,8 @@ def _operational_enrollment_config(root: Path, owner: tuple[Path, int, str], *,
 
 def _project_config_transition(root: Path, owner: tuple[Path, int, str], prior_config: Path, prior_pin: str,
                                config: Path, config_pin: str, source_sha: str, *,
-                               deployment_bound: bool = False) -> _SupervisorChrome | None:
+                               deployment_bound: bool = False,
+                               exited_legacy: bool = False) -> _SupervisorChrome | None:
     """Prove the old legacy pin and the new operational Project pin on the same Chrome config."""
     local, _, sid = owner
     if (config != local / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0] or config == prior_config
@@ -9606,7 +9693,7 @@ def _project_config_transition(root: Path, owner: tuple[Path, int, str], prior_c
     if selected is None or selected[0].config_path != prior_config:
         return None
     env, raw = selected
-    if digest([str(prior_config), raw, False]) != prior_pin:
+    if not exited_legacy and digest([str(prior_config), raw, False]) != prior_pin:
         return None
     chrome, pin = _observe_only_config(config, root, owner, lambda: False, protected=True)
     if deployment_bound and isinstance(chrome, _SupervisorChrome):
@@ -9622,7 +9709,8 @@ def _project_config_transition(root: Path, owner: tuple[Path, int, str], prior_c
 
 
 def _project_supervisor_target(root: Path, owner: tuple[Path, int, str], prior: dict, config: Path,
-                               config_pin: str, source_sha: str, mode: str | None) -> _SupervisorChrome | None:
+                               config_pin: str, mode: str | None, *,
+                               exited_legacy: bool = False) -> _SupervisorChrome | None:
     """Bind Project custody to the selected deployment and its proven predecessor config."""
     if config != owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0]:
         return None
@@ -9630,16 +9718,14 @@ def _project_supervisor_target(root: Path, owner: tuple[Path, int, str], prior: 
         return None
     prior_config, prior_pin = Path(prior["config"]), prior["config_digest"]
     if prior_config != config and mode in (None, _CHROME_HEALTH_ONLY):
-        if prior["source_sha"] != source_sha:
-            return None
-        chrome = _project_config_transition(root, owner, prior_config, prior_pin, config, config_pin, source_sha,
-                                            deployment_bound=True)
-    elif prior_config == config and mode in (None, _OPERATIONAL_TICK_V1):
+        chrome = _project_config_transition(root, owner, prior_config, prior_pin, config, config_pin,
+                                            prior["source_sha"],
+                                            deployment_bound=True, exited_legacy=exited_legacy)
+    elif prior_config == config:
         chrome, observe_pin = _observe_only_config(config, root, owner, lambda: False, protected=True)
         if (not isinstance(chrome, _SupervisorChrome)
                 or digest([str(config), chrome.runtime.raw]) != config_pin
-                or prior_pin != (config_pin if "comment" in prior else observe_pin)
-                or chrome.runtime.registration.source_sha not in (source_sha, prior["source_sha"])):
+                or prior_pin != (config_pin if "comment" in prior else observe_pin)):
             return None
     else:
         return None
@@ -9655,23 +9741,33 @@ def _project_supervisor_target(root: Path, owner: tuple[Path, int, str], prior: 
 
 
 def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], desktop: str,
-                                chrome: _SupervisorChrome) -> None:
+                                chrome: _SupervisorChrome, *, same_journal: bool = False) -> None:
     """Read the same Project and legacy effect custody used by activation."""
     acquisition = chrome_acquisition
     local, _, sid = owner
     chrome.sender.project_context = (owner, desktop)
     _require(not acquisition._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
-    base = local / "AI-Commerce"
-    enrollment = _selected_project_enrollment(base)
-    _project_legacy_setup(enrollment, root, sid)
-    _verify_project_journal(chrome.runtime)
-    _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
     snapshot = chrome.sender.lifecycle_snapshot(hostops=True)
     _require(snapshot[0] in ("OWNED", "ABSENT") and chrome.sender._matches_owner(snapshot, owner, desktop),
              "PROJECT_CHROME_UNVERIFIED")
     _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not snapshot[2]
+             and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
+    if not same_journal:
+        base = local / "AI-Commerce"
+        enrollment = _selected_project_enrollment(base)
+        _project_legacy_setup(enrollment, root, sid)
+        _verify_project_journal(chrome.runtime)
+        _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
+        return
+    def browser():
+        _, _, _, env, inventory, observed_desktop = snapshot[1]
+        process, created = _owned_chrome_process(inventory, observed_desktop)
+        return digest([_chrome_scope(local, sid, env), observed_desktop]), process, created
+
+    _verify_project_journal(chrome.runtime, replacement_browser=browser if snapshot[0] == "OWNED" else None)
+    _require(not acquisition._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
 
 
@@ -9725,7 +9821,7 @@ def _supervisor_retirement_custody(root: Path, owner: tuple[Path, int, str], pri
 
 def _supervisor_retired_run_record(retirement):
     return {"schema": "WakeHubSupervisorRetiredRun.v1", "run": retirement["run"],
-            "pid": retirement["pid"], "created": retirement["created"], "mode": retirement["mode"],
+            "pid": retirement["pid"], "created": retirement["created"], "mode": retirement.get("mode"),
             "source_provenance": retirement["prior_source_provenance"]}
 
 
@@ -9802,6 +9898,7 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
                              max_backoff_seconds: int, on_health: Callable[[str], None] | None,
                              deployment: dict | None,
                              observation_pin: str | None = None,
+                             allow_enrollment: bool = False,
                              startup_receipt: Callable[[str, str], None] | None = None) -> Result:
     desktop_pin = deployment["desktop"] if deployment is not None else None
     source_sha = deployment.get("source_sha") if deployment is not None else None
@@ -9868,7 +9965,8 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
                     desktop = read_desktop()
                     publish("CHROME_OBSERVATION_HOLD")
                     liveness_published = True
-                    _receive_enrollment(repository_root, deployment, stop)
+                    if allow_enrollment:
+                        _receive_enrollment(repository_root, deployment, stop)
         chrome, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=protected)
         if not transitioning:
             _require(config_pin is None or config_pin == pin, "LOCAL_CONFIG_CHANGED")
@@ -9884,7 +9982,7 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
         if report_runtime_liveness:
             publish("CHROME_OBSERVATION_HOLD")
             liveness_published = True
-            if not project_health:
+            if allow_enrollment and not project_health:
                 _receive_enrollment(repository_root, deployment, stop)
         legacy_browser_phase = is_legacy_health
         if is_legacy_health and not transitioning and (owner[0] / "AI-Commerce" / _ENROLLMENT_CONFIG_LOCATION).exists():
@@ -9919,7 +10017,7 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
     def tick() -> Result:
         nonlocal first_health_reported, retain_transition_health, liveness_published
         liveness_published = False
-        if deployment is not None and not deployment_bound:
+        if allow_enrollment and deployment is not None and not deployment_bound:
             _receive_enrollment(repository_root, deployment, stop)
         result = _registered_result(observe)
         if liveness_published:
@@ -10002,15 +10100,18 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         try:
             protected = _deployment is not None
             config_path, _ = _resolve_runtime_config(repository_root, observe_only=observe_only or protected,
-                                                     protected=protected)
+                                                     protected=protected, deployment_only=protected and
+                                                     "comment" in _deployment)
         except RuntimeHold as exc:
             _report_startup_stage(_startup_receipt, "OWNER_CONFIG", str(exc), fallback="LOCAL_CONFIG_INVALID")
             return Result("HOLD", str(exc), "SOURCE_ONLY")
     stop = StopEvent()
+    explicit_observe = observe_only
     deployment_bound = _deployment is not None and "comment" in _deployment
     observation_pin = None
     configured_runtime = None
     deployment_owner = None
+    protected_project = False
     if _deployment is not None:
         try:
             owner = chrome_acquisition._enrollment_operator(attended=False, protocol_only=True)
@@ -10029,33 +10130,39 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 pin, is_runtime = _deployment_config(config_path, repository_root, owner)
                 _require(pin == _deployment["config_digest"], "LOCAL_CONFIG_CHANGED")
                 configured_runtime = is_runtime
+            if configured_runtime is True:
+                protected_project = _PROJECT_WAKE in _read_owned_json(config_path, repository_root)
             if configured_runtime is False:
                 observe_only = True
-            else:
+            elif not protected_project:
                 chrome, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=True)
                 _require(deployment_bound or pin == _deployment["config_digest"], "LOCAL_CONFIG_CHANGED")
                 observation_pin = pin
-                observe_only = not isinstance(chrome, _SupervisorChrome)
+                protected_project = isinstance(chrome, _SupervisorChrome) and chrome.runtime.project is not None
+                observe_only = observe_only or not isinstance(chrome, _SupervisorChrome)
         except (OSError, ValueError, TypeError, PrivateStateError, HandoffBlocked, sqlite3.Error) as exc:
             if configured_runtime is not None:
                 # Browser composition can recover during later ticks.
-                observe_only = not is_runtime
+                observe_only = observe_only or not configured_runtime
             else:
                 code = _safe_code(exc, "LOCAL_CONFIG_INVALID") if isinstance(exc, RuntimeHold) else "LOCAL_CONFIG_INVALID"
                 _report_startup_stage(_startup_receipt, "OWNER_CONFIG", code, fallback="LOCAL_CONFIG_INVALID")
                 return Result("HOLD", code, "SOURCE_ONLY")
-    if observe_only:
+    if observe_only and not protected_project:
         return _observe_only_supervisor(config_path, repository_root, stop=stop, max_ticks=max_ticks,
                                         idle_seconds=idle_seconds, max_backoff_seconds=max_backoff_seconds,
                                         on_health=on_health, deployment=_deployment,
+                                        allow_enrollment=not explicit_observe,
                                         **({"observation_pin": observation_pin} if deployment_bound else {}),
                                         startup_receipt=_startup_receipt)
-    raw_publish, clear_health = _deployment_health(_deployment) if _deployment is not None else (None, None)
+    health_options = {"health_only": True} if observe_only else {}
+    raw_publish, clear_health = (_deployment_health(_deployment, **health_options)
+                                 if _deployment is not None else (None, None))
     first_health_published = False
     tick_startup_reported = False
     liveness_published = False
 
-    def publish(code: str) -> None:
+    def publish(code: str, *, startup_reason: str = "HEALTH_PUBLISHED") -> None:
         nonlocal first_health_published, tick_startup_reported
         assert raw_publish is not None
         try:
@@ -10069,7 +10176,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         if not first_health_published:
             first_health_published = True
             tick_startup_reported = True
-            _report_startup_stage(_startup_receipt, "FIRST_HEALTH", "HEALTH_PUBLISHED",
+            _report_startup_stage(_startup_receipt, "FIRST_HEALTH", startup_reason,
                                   fallback="HEALTH_PUBLISHED")
 
     publish_fn = publish if raw_publish is not None else None
@@ -10107,7 +10214,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 _require(not stop.is_set(), "SUPERVISOR_STOPPED")
                 _require(_deployment_config(config_path, repository_root, owner)[0] == _deployment["config_digest"],
                          "LOCAL_CONFIG_CHANGED")
-                if upgrade_observation:
+                if upgrade_observation and not protected_project:
                     _require(chrome_acquisition._enrollment_operator(attended=False, protocol_only=True) == owner
                              and _supervised_desktop(owner[1], owner[2]) == _deployment["desktop"],
                              "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
@@ -10120,20 +10227,27 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                      "LOCAL_CONFIG_CHANGED")
             observation_pin = pin
             runtime = chrome_context.runtime
-            if runtime.registration.project_only and not upgrade_observation:
+            if runtime.registration.project_only:
                 chrome_context.sender.project_context = (owner, _deployment["desktop"])
             else:
                 _require(chrome_acquisition._enrollment_operator(attended=False, protocol_only=True) == owner
                          and _supervised_desktop(owner[1], owner[2]) == _deployment["desktop"],
                          "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
-            if deployment_bound:
+            if deployment_bound and not protected_project:
                 publish("CHROME_OBSERVATION_HOLD")
                 liveness_published = True
-            if not upgrade_observation and not runtime.direct and runtime.project is None:
+            if not (observe_only or upgrade_observation or runtime.direct or runtime.project is not None):
                 _receive_enrollment(repository_root, _deployment, stop)
-            if upgrade_observation:
-                state, _, pending = chrome_context.sender.lifecycle_snapshot()
+            if observe_only or upgrade_observation:
+                sender = chrome_context.sender
+                snapshot = sender.lifecycle_snapshot()
+                state, provenance, pending = snapshot
                 _require(not pending, _LAUNCH_UNKNOWN)
+                _require(state in ("OWNED", "ABSENT") and (sender._matches_owner(
+                    snapshot, owner, _deployment["desktop"]) if runtime.registration.project_only
+                    else provenance[:3] == owner and provenance[5] == _deployment["desktop"]),
+                    "CHROME_OBSERVATION_CHANGED")
+                _require(not stop.is_set(), "SUPERVISOR_STOPPED")
                 health = "CHROME_OWNED" if state == "OWNED" else "CHROME_ABSENT"
                 publish(health)
                 return SupervisorTickResult("HOLD", health, "SOURCE_ONLY", False, chrome_health=health)
@@ -10196,7 +10310,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             chrome_retry = chrome_retry.after(failed=True, idle=idle_seconds, cap=max_backoff_seconds)
         if chrome_retry.due > monotonic():
             wake_at = min(wake_at, chrome_retry.due)
-        wake_at = min(wake_at, max(next_source_at, min(retry.due for retry in retries.values())))
+        if retries:
+            wake_at = min(wake_at, max(next_source_at, min(retry.due for retry in retries.values())))
         if isinstance(result, SupervisorTickResult):
             return result
         return SupervisorTickResult(result.status, result.code, result.evidence_type, result.replayed,
@@ -10209,7 +10324,25 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         wake_at = monotonic() + idle_seconds
 
         def run(*, upgrade_observation=False):
-            return _registered_result(lambda: registered_tick(upgrade_observation=upgrade_observation))
+            nonlocal liveness_published
+            result = _registered_result(lambda: registered_tick(upgrade_observation=upgrade_observation))
+            if (not protected_project or liveness_published or stop.is_set()
+                    or isinstance(result, SupervisorTickResult) and result.chrome_health in _OBSERVED_CHROME_HEALTH):
+                return result
+            # A config/Chrome hold remains visible without claiming browser
+            # readiness or opening any source, launch or Send boundary.
+            try:
+                owner = deployment_owner
+                _require(chrome_acquisition._enrollment_operator(attended=False, protocol_only=True) == owner
+                         and _supervised_desktop(owner[1], owner[2]) == _deployment["desktop"],
+                         "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+                reason = result.chrome_health if isinstance(result, SupervisorTickResult) else result.code
+                publish("CHROME_OBSERVATION_HOLD", startup_reason=reason)
+                liveness_published = True
+                return SupervisorTickResult(result.status, result.code, result.evidence_type, result.replayed,
+                                            chrome_health=reason)
+            except (OSError, ValueError, PrivateStateError, HandoffBlocked):
+                return result
 
         if _deployment is None:
             result = run()
