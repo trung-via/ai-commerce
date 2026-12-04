@@ -77,6 +77,63 @@ def test_windows_inventory_retains_process_rows_and_checks_tcp_stability(monkeyp
         ca._query_windows(9444, demand_claims=demand_claims)
 
 
+def test_project_live_census_attests_the_target_before_unrelated_process_details(monkeypatch, tmp_path):
+    # The logon fixture replaces the census with its synthetic inventory.
+    query_windows = ca._query_windows
+    env, _, _, inventory, _ = logon_fixture(monkeypatch, tmp_path, running=True)
+    target, = inventory["processes"]
+    target.update(ParentProcessId=1, SessionId=4, CommandLine=json.dumps(env.command() + ["--enable-logging"]))
+    unrelated = {"ProcessId": target["ProcessId"] + 1, "CommandLine": json.dumps([
+        "chrome.exe", "--user-data-dir=unrelated", "/remote-debugging-port=invalid", "--type=",
+    ])}
+    raw = {"processes": [target, unrelated]}
+    monkeypatch.setattr(ca, "_windows_tcp_listeners", lambda port: inventory["listeners"])
+    monkeypatch.setattr(ca, "_powershell", lambda: Path("pwsh.exe"))
+    monkeypatch.setattr(ca.subprocess, "run", Mock(return_value=SimpleNamespace(
+        returncode=0, stdout=json.dumps(raw).encode())))
+    attest = Mock()
+    monkeypatch.setattr(ca, "_windows_process_owners", attest)
+
+    observed = query_windows(9444, demand_claims=True, project_profile=env.user_data_dir)
+    assert observed["processes"] == [target]
+    attest.assert_called_once_with(observed["processes"], include_creation_ticks=True)
+    assert ca._observe_9444_inventory(env, observed, session=1, sid=_OPERATOR_SID, project_live=True)[0] == "OWNED"
+    with pytest.raises(ca._Lifecycle9444Hold):
+        ca._lifecycle_inventory(env, observed, session=1, sid=_OPERATOR_SID, configured_owned=True)
+
+
+@pytest.mark.parametrize("fault", ["pid", "image", "profile", "bind", "competing-port", "competing-profile",
+                                   "malformed", "wrong-owner", "unsafe-switch", "missing-listener"])
+def test_project_live_census_rejects_unproven_target(monkeypatch, tmp_path, fault):
+    env, _, _, inventory, _ = logon_fixture(monkeypatch, tmp_path, running=True)
+    target, = inventory["processes"]
+    listener, = inventory["listeners"]
+    if fault == "pid":
+        listener["OwningProcess"] += 1
+    elif fault == "image":
+        target["ExecutablePath"] = str(tmp_path / "other.exe")
+    elif fault == "profile":
+        target["CommandLine"] = json.dumps([arg.replace("--profile-directory=Default", "--profile-directory=Other")
+                                           for arg in env.command()])
+    elif fault == "bind":
+        listener["LocalAddress"] = "0.0.0.0"
+    elif fault.startswith("competing-"):
+        claim = ("/remote-debugging-port=09444" if fault == "competing-port"
+                 else f"-user-data-dir={env.user_data_dir}")
+        inventory["processes"].append(dict(target, ProcessId=target["ProcessId"] + 1,
+                                           CommandLine=json.dumps([str(env.executable), claim])))
+    elif fault == "malformed":
+        target["CommandLine"] = None
+    elif fault == "wrong-owner":
+        target["OwnerSid"] = "S-1-5-18"
+    elif fault == "unsafe-switch":
+        target["CommandLine"] = json.dumps(env.command() + ["--remote-allow-origins=*"])
+    else:
+        inventory["listeners"] = []
+    with pytest.raises(ca.AcquisitionBlocked):
+        ca._observe_9444_inventory(env, inventory, session=1, sid=_OPERATOR_SID, project_live=True)
+
+
 @pytest.mark.parametrize("case, hold", [
     ("listener", None),
     ("no_listener", None),

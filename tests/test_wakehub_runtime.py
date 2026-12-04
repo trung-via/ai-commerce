@@ -2498,8 +2498,10 @@ def native_ingress(ingress, monkeypatch):
     monkeypatch.setattr(acq, "_check_enrollment_custody", lambda *a, **kw: None)
     monkeypatch.setattr(acq, "_commandline_argv", json.loads)
 
-    def query(port, *, demand_claims=False, rebind_shell=None, rebind_profile=None):
+    def query(port, *, demand_claims=False, project_profile=None, rebind_shell=None, rebind_profile=None):
         assert port == 9444
+        if project_profile is not None:
+            assert demand_claims and project_profile == env.user_data_dir
         if rebind_shell is not None:
             assert not demand_claims and rebind_profile == env.user_data_dir
         native_calls.append("inventory")
@@ -3918,6 +3920,12 @@ def test_protected_and_local_cdp_logon_ignore_input_desktop(monkeypatch, desktop
     with pytest.raises(r.RuntimeHold, match="^CHROME_INTERACTIVE_SESSION_CONFLICT$"):
         r._supervisor_owner_session()
     assert all(call.args[0] == "wtsapi32" for call in load.call_args_list)
+    load.reset_mock()
+    run = {"sid": sid, "session": session, "desktop": digest([session, 1234])}
+    assert r._supervisor_owner_session(project_run=run) == ((native_local, session, sid), run["desktop"])
+    with pytest.raises(r.RuntimeHold, match="^WINDOWS_OWNER_CONTEXT_UNVERIFIED$"):
+        r._supervisor_owner_session(project_run={**run, "sid": "S-1-5-18"})
+    load.assert_not_called()
 
 
 @pytest.mark.parametrize("key", ["TF_BUILD", "BUILD_BUILDID", "AI_COMMERCE_GIT_GUARD_TEST"])
@@ -4466,6 +4474,17 @@ def test_protected_deploy_publishes_source_bound_liveness_during_browser_hold(ob
     _, session, sid = s.owner()
     root = s.i["root"]
     config = r.Path(s.i["config"]["chrome_config"]) if legacy else s.i["config_path"]
+    if not legacy:
+        event = s.i["event"]
+        source = r.SourceIdentity("ef02-completion", event["repository"], event["run_id"], event["run_attempt"])
+        s.i["config"]["ui_delivery"] = {
+            "schema": r._UI_DELIVERY_SCHEMA,
+            "transport": "playwright",
+            "chat_target": s.i["registration"].binding.chat_url,
+            "grants": [{"source_key": source.key, "account_id": "fixture-account",
+                        "expires_ms": r.time_ns() // 1_000_000 + 60_000}],
+        }
+        s.i["save"](config, s.i["config"])
     before = config.read_bytes()
     pin, _ = r._deployment_config(config, root, s.owner())
     deployment = {
@@ -4506,10 +4525,18 @@ def test_protected_deploy_publishes_source_bound_liveness_during_browser_hold(ob
             records.append(json.loads(value))
 
     def browser_unavailable(*args, **kwargs):
+        assert [record["health"] for record in records] == ["CHROME_OBSERVATION_HOLD"]
         raise r.RuntimeHold("CHROME_OWNER_UNPROVEN")
 
     monkeypatch.setattr(r, "_supervisor_slot", slot)
-    monkeypatch.setattr(r, "_observe_only_config", browser_unavailable)
+    if legacy:
+        monkeypatch.setattr(r.NativeChrome9444, "lifecycle_snapshot", browser_unavailable)
+    else:
+        monkeypatch.setattr(r._SupervisorChrome, "run_once", browser_unavailable)
+        idle_target = SimpleNamespace(
+            _run_supervised_event=lambda chrome: r.Result("HOLD", "NO_EVENT", chrome.evidence_type),
+        )
+        monkeypatch.setattr(r, "_compose_target", lambda *args, **kwargs: idle_target)
     monkeypatch.setattr(r, "_supervisor_deployment_value", registry.get)
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
     monkeypatch.setattr(r, "_supervisor_process", lambda pid, exe, owner: 1234 if owner == s.owner() else 0)
@@ -4520,7 +4547,10 @@ def test_protected_deploy_publishes_source_bound_liveness_during_browser_hold(ob
         expected_slots.append(r._SUPERVISOR_TICK_MUTEX)
     assert slots == expected_slots
     assert s.slot.slots == 1 and not s.slot.active and not tick_active
-    assert outcome.code == "CHROME_OWNER_UNPROVEN"
+    if legacy:
+        assert outcome.code == "CHROME_OWNER_UNPROVEN"
+    else:
+        assert (outcome.code, outcome.chrome_health) == ("NO_EVENT", "CHROME_OWNER_UNPROVEN")
     assert len(records) == 1
     record = records[0]
     assert record["health"] == "CHROME_OBSERVATION_HOLD"
@@ -4532,6 +4562,7 @@ def test_protected_deploy_publishes_source_bound_liveness_during_browser_hold(ob
     assert registry == preserved
     assert config.read_bytes() == before
     assert not s.path.exists() and not s.requests and not s.ticks
+    assert s.i["browser"].reads == 0
 
 
 @pytest.mark.parametrize("change", ["demand-start", "preload", "delivery", "missing", "observe"])
@@ -8144,7 +8175,7 @@ def test_protected_operational_restart_preserves_journal_and_reconciles_without_
     assert isinstance(chrome, r._SupervisorChrome)
     mode = r._OPERATIONAL_TICK_V1
     assert personal._supervisor_upgrade_chrome_pin(
-        r, r.chrome_acquisition, root, owner, path, config_pin,
+        r, r.chrome_acquisition, root, owner, path, config_pin, desktop=desktop,
     ) == "CHROME_OWNED"
     journal_before = s.path.read_bytes()
     config_before = path.read_bytes()
@@ -8177,14 +8208,14 @@ def test_protected_operational_restart_preserves_journal_and_reconciles_without_
     s.set_owned(False)
     assert s.run(_deployment=deployment).code == "CHROME_ABSENT"
     assert personal._supervisor_upgrade_chrome_pin(
-        r, r.chrome_acquisition, root, owner, path, config_pin,
+        r, r.chrome_acquisition, root, owner, path, config_pin, desktop=desktop,
     ) == "CHROME_ABSENT"
     s.set_owned(True)
     assert s.run(_deployment=deployment).code == "CHROME_OWNED"
     assert health[-1]["mode"] == mode and health[-1]["nonce"] == deployment["nonce"]
     assert s.path.read_bytes() == journal_before and f.rows()[event_id] == before
     assert personal._supervisor_upgrade_chrome_pin(
-        r, r.chrome_acquisition, root, owner, path, config_pin,
+        r, r.chrome_acquisition, root, owner, path, config_pin, desktop=desktop,
     ) == "CHROME_OWNED"
     del registry["UpgradePending"]
     resumed = s.run(2, _deployment=deployment)
@@ -9522,7 +9553,7 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
         if real_custody:
             _set_windows_fixture_custody(config.parent, principal)
 
-        def read_fixture_chrome(path, *_owner, with_digest=False):
+        def read_fixture_chrome(path, *_owner, with_digest=False, project=False):
             raw = path.read_bytes()
             value = json.loads(raw)
             return (value, r.bytes_digest(raw)) if with_digest else value
@@ -9681,6 +9712,39 @@ def test_synthetic_activation_stops_when_verified_9444_profile_drifts(synthetic_
         f.activate(drift)
     assert json.loads(f.chrome.read_bytes()) == changed
     assert not f.config.exists() and not f.journal.exists() and not f.visits and not f.supervisor.requests
+
+
+def test_configured_project_live_activation_uses_one_observation_without_desktop(
+        synthetic_project_activation, monkeypatch):
+    f = synthetic_project_activation
+    acq = r.chrome_acquisition
+    process = f.supervisor.i["process"]
+    process.update(SessionId=f.owner[1] + 1, CommandLine=json.dumps(f.env.command() + ["--enable-logging"]))
+    marker = f.env.user_data_dir / "SingletonLock"
+    marker.write_text("ordinary live marker", encoding="utf-8")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a live Project observation used native launch or enrollment checks")
+
+    for module, name in ((r, "_supervisor_owner_session"), (r, "_supervised_desktop"),
+                         (acq, "_native_operator"), (acq, "_check_enrollment_custody")):
+        monkeypatch.setattr(module, name, forbidden)
+
+    env, chrome = acq._read_project_9444_config(f.chrome, f.owner[0], f.root, f.owner[2])
+    sender = r.NativeChrome9444(f.root, env, supervised=True, adopted_config=chrome, project_demand=True,
+                               project_context=(f.owner, f.desktop))
+    native = f.supervisor.i["native_calls"]
+    native.clear()
+    before = sender.lifecycle_snapshot(hostops=True)
+    assert before[0] == "OWNED" and native == ["inventory", "protocol"]
+    process["SessionId"] += 1
+    after = sender.lifecycle_snapshot(hostops=True)
+    assert sender._same_lifecycle(before, after)
+    process["CreationDate"] = "2026-11-20T00:00:01Z"
+    assert not sender._same_lifecycle(before, sender.lifecycle_snapshot(hostops=True))
+    assert f.activate() == r._PROJECT_ACTIVATED
+    assert marker.read_text(encoding="utf-8") == "ordinary live marker"
+    assert not f.supervisor.requests and not f.visits
 
 
 @pytest.mark.parametrize("legacy", ["settings", "preparation-only", "absent"])
@@ -11018,11 +11082,13 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
     operational = json.loads(f.deployment["Run"])
     assert (operational["config"], operational["config_digest"]) == (str(project_config), project_launch_pin)
     assert (operational["source_eols"], operational["comment"]) == ("CQ", 102)
+    s.slot.logon += 1
+    s.i["process"]["SessionId"] += 1
     result = r.run_supervisor(f.config, f.root, _deployment=operational, max_ticks=1, idle_seconds=1)
     assert (result.code, result.chrome_health) == ("PROJECT_DECISION_WAITING", "CHROME_OWNED")
     assert (health[-1]["mode"], health[-1]["health"]) == (r._OPERATIONAL_TICK_V1, "CHROME_OWNED")
     assert starts == [str(old_config), str(f.config)] and stops == [101, 102]
-    assert s.i["process"] == process and not s.requests
+    assert s.i["process"] == dict(process, SessionId=process["SessionId"] + 1) and not s.requests
     assert f.enrollment.read_bytes() == enrollment_bytes and not enrolled.journal.path.exists()
     assert f.deployment["HistoricalReceipt"] == "CHROME_LAUNCH_RECONCILE_REQUIRED"
 
@@ -11189,7 +11255,24 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
                             lambda: SimpleNamespace(attach=lambda _: None, close=lambda: None))
         monkeypatch.setattr(r, "time", SimpleNamespace(time_ns=r.time_ns))
         monkeypatch.setattr(r, "_launch_agy", f.launch_agy)
-        result = r.run_supervisor(f.config, f.root, max_ticks=1)
+        pin, is_runtime = r._deployment_config(f.config, f.root, f.owner)
+        assert is_runtime
+        deployment = dict(source_sha=runtime.registration.source_sha, source_digest="a" * 64,
+                          config_digest=pin, desktop=f.desktop, session=f.owner[1], sid=f.owner[2],
+                          config=str(f.config), nonce="a" * 32, comment=102)
+
+        @contextmanager
+        def local_slot(_name=r._SUPERVISOR_MUTEX):
+            yield
+
+        def no_desktop(*args):
+            pytest.fail("running a configured Project required an active desktop")
+
+        with monkeypatch.context() as native:
+            native.setattr(r, "_supervisor_slot", local_slot)
+            native.setattr(r, "_supervisor_process", lambda *args: 1)
+            native.setattr(r, "_supervised_desktop", no_desktop)
+            result = r.run_supervisor(f.config, f.root, _deployment=deployment, max_ticks=1)
         assert result.chrome_health == "CHROME_OWNED"
     else:
         monkeypatch.setattr(r, "_launch_agy", lambda *_args, **_kwargs: r._AgyOutcome("AGY_LAUNCH_NOT_ATTEMPTED", 0))

@@ -775,6 +775,7 @@ def _claimants_with_ancestors(processes: list[dict], claimants: list[dict]) -> l
 
 def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = None,
                    listener_only: bool = False, demand_claims: bool = False,
+                   project_profile: Path | None = None,
                    rebind_shell: Path | None = None, rebind_profile: Path | None = None) -> dict:
     """Bounded, read-only Windows process and TCP inventory with no raw diagnostics."""
     def powershell():
@@ -783,6 +784,14 @@ def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = N
     executable = None if listener_only else rebind_shell or powershell()
     listeners = _windows_tcp_listeners(port)
     script = _PROBE_SCRIPT
+    project_live = project_profile is not None and bool(listeners)
+    if project_live:
+        if len(listeners) != 1 or listeners[0]["LocalAddress"] != "127.0.0.1":
+            raise AcquisitionBlocked("CDP_NOT_LOOPBACK_OWNED")
+        pid = listeners[0]["OwningProcess"]
+        if type(pid) is not int or not 0 < pid < 2**32:
+            raise AcquisitionBlocked("PROCESS_IDENTITY_UNKNOWN")
+        script = script.replace(_CHROME_PROCESS_FILTER, f"{_CHROME_PROCESS_FILTER} OR ProcessId = {pid}")
     if listener_only:
         if not listeners:
             if _windows_tcp_listeners(port):
@@ -819,6 +828,8 @@ def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = N
             or type(value["processes"]) is not list or len(value["processes"]) > 256):
         raise AcquisitionBlocked("WINDOWS_PROBE_INVALID")
     processes = _rows(value["processes"])
+    if project_live:
+        processes = _project_chrome_claimants(processes, listeners, port, project_profile)
     if rebind_profile is not None:
         # Attest claimants and their ancestors, including possible aliases
         # and unobservable command lines.
@@ -844,7 +855,7 @@ def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = N
             raise AcquisitionBlocked("PROCESS_IDENTITY_UNKNOWN")
         _windows_process_owners(processes, include_creation_ticks=True)
     else:
-        if demand_claims:
+        if demand_claims and not project_live:
             listener_pids = {row["OwningProcess"] for row in listeners}
             # Keep malformed and aliased claims for _observed_chrome_switch
             # to reject. Windows quoting can split the raw switch spelling.
@@ -853,7 +864,10 @@ def _query_windows(port: int, *, owner_action: Callable[[Path], Path] | None = N
                 row["CommandLine"].replace('"', ''), re.IGNORECASE)]
             # A renderer can inherit switches through a parent without them.
             processes = _claimants_with_ancestors(processes, claimants)
-        _windows_process_owners(processes)
+        if project_live:
+            _windows_process_owners(processes, include_creation_ticks=True)
+        else:
+            _windows_process_owners(processes)
     if _windows_tcp_listeners(port) != listeners:
         raise AcquisitionBlocked("CHROME_OBSERVATION_CHANGED")
     return {"listeners": listeners, "processes": processes}
@@ -887,6 +901,60 @@ def _rebind_chrome_claimants(processes: list[dict], listeners: list[dict], port:
                 if path == profile:
                     claimants.append(row)
     return _claimants_with_ancestors(processes, claimants)
+
+
+def _project_chrome_claimants(processes: list[dict], listeners: list[dict], port: int, profile: Path) -> list[dict]:
+    """Keep the listener and plausible port/profile claims before native attestation."""
+    listener_pids = {row["OwningProcess"] for row in listeners}
+    selected, inherited = [], []
+    port_name, profile_name = "remote-debugging-port", "user-data-dir"
+    for row in processes:
+        command = row.get("CommandLine")
+        if row.get("ProcessId") in listener_pids or not isinstance(command, str) or not command:
+            selected.append(row)
+            continue
+        raw = command.replace('"', '')
+        if not re.search(r"[-/](?:user-data-dir|remote-debugging-port)", raw, re.IGNORECASE):
+            continue
+        try:
+            args = _commandline_argv(command)[1:]
+        except (OSError, ValueError):
+            # An unreadable claim cannot establish that the target is uncontested.
+            selected.append(row)
+            continue
+        if "--" in args:
+            args = args[:args.index("--")]
+        claims_port = claims_profile = child = False
+        for index, arg in enumerate(args):
+            name, equals, value = arg.partition("=")
+            if not re.fullmatch(r"(?:--?|/)(?:remote-debugging-port|user-data-dir|type)", name, re.I):
+                continue
+            if not equals and index + 1 < len(args):
+                value = args[index + 1]
+            switch = name.lstrip("-/").lower()
+            if switch == port_name:
+                claims_port |= re.fullmatch(rf"0*{port}", value.strip()) is not None
+            elif switch == profile_name and value:
+                path = Path(value)
+                if value.startswith("\\\\?\\") and Path(value[4:]) == profile:
+                    claims_profile = True
+                if path.is_absolute() and not path.anchor.startswith("\\\\"):
+                    try:
+                        claims_profile |= path.resolve() == profile
+                    except (OSError, ValueError, RuntimeError):
+                        claims_profile |= path.name.casefold() == profile.name.casefold()
+                elif not path.is_absolute():
+                    # The Chrome cwd is unknown. A relative spelling of the
+                    # configured directory is ambiguous until strictly checked.
+                    claims_profile |= path.name.casefold() == profile.name.casefold()
+            elif switch == "type":
+                child = True
+        if claims_port or claims_profile:
+            selected.append(row)
+        if child and claims_port and claims_profile:
+            inherited.append(row)
+    relevant = {id(row) for row in (*selected, *_claimants_with_ancestors(processes, inherited))}
+    return [row for row in processes if id(row) in relevant]
 
 
 def _rows(value) -> list[dict]:
@@ -949,20 +1017,31 @@ def evaluate(env: ChromeEnvironment, inventory: dict, *, parse=_commandline_argv
         raise AcquisitionBlocked("WINDOWS_PROBE_INVALID") from None
 
 
-def _interactive_session(*, protocol_only: bool = False) -> int:
+def _current_process_session() -> int:
+    """Read session metadata without testing an input desktop or token elevation."""
     if os.name != "nt":
+        raise AcquisitionBlocked("WINDOWS_INTERACTIVE_REQUIRED")
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcessId.restype = wintypes.DWORD
+    kernel.ProcessIdToSessionId.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+    kernel.ProcessIdToSessionId.restype = wintypes.BOOL
+    session = wintypes.DWORD()
+    if not kernel.ProcessIdToSessionId(kernel.GetCurrentProcessId(), ctypes.byref(session)):
+        raise AcquisitionBlocked("WINDOWS_INTERACTIVE_REQUIRED")
+    return session.value
+
+
+def _interactive_session(*, protocol_only: bool = False) -> int:
+    session = _current_process_session()
+    if not session:
         raise AcquisitionBlocked("WINDOWS_INTERACTIVE_REQUIRED")
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetCurrentProcess.argtypes = []
     kernel.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel.GetCurrentProcessId.restype = wintypes.DWORD
-    kernel.ProcessIdToSessionId.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
-    kernel.ProcessIdToSessionId.restype = wintypes.BOOL
-    session = wintypes.DWORD()
-    if not kernel.ProcessIdToSessionId(kernel.GetCurrentProcessId(), ctypes.byref(session)) or not session.value:
-        raise AcquisitionBlocked("WINDOWS_INTERACTIVE_REQUIRED")
     if not protocol_only:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -995,7 +1074,7 @@ def _interactive_session(*, protocol_only: bool = False) -> int:
             raise AcquisitionBlocked("ELEVATED_CHROME_DISALLOWED")
     finally:
         kernel.CloseHandle(token)
-    return session.value
+    return session
 
 
 def run(env: ChromeEnvironment, *, launch: bool, opt_in: bool) -> dict:
@@ -2065,7 +2144,8 @@ def _read_9444_config(config: Path, local: Path, checkout: Path, sid: str) -> Ch
 
 
 def _read_pinned_legacy_json(config: Path, local: Path, checkout: Path, sid: str, *,
-                             require_private_parent: bool = False, with_digest: bool = False) -> object:
+                             require_private_parent: bool = False, with_digest: bool = False,
+                             project: bool = False) -> object:
     """Read a bounded JSON file under pinned, non-reparse ancestors.
 
     Always prove exact file custody. Operational adoption also requires a
@@ -2138,7 +2218,8 @@ def _read_pinned_legacy_json(config: Path, local: Path, checkout: Path, sid: str
                 if require_private_parent:
                     raise _EnrollmentHold("CHROME_CONFIG_ANCESTOR_PIN_UNPROVEN") from None
                 raise
-        check_custody()
+        if not project:
+            check_custody()
         with _supervisor_config_check(_SupervisorConfigCheck.CONFIG_FILE_READ):
             try:
                 txn = _private_state._Transaction(SimpleNamespace(path=config), directory_fd)
@@ -2146,6 +2227,10 @@ def _read_pinned_legacy_json(config: Path, local: Path, checkout: Path, sid: str
             except (OSError, _private_state.PrivateStateError):
                 raise AcquisitionBlocked("CONFIG_INVALID") from None
         with real_os.fdopen(fd, "rb") as stream:
+            if project:
+                # The file and its ancestors are already pinned. Prove custody
+                # once on that path before consuming any config bytes.
+                check_custody(fd)
             with _supervisor_config_check(_SupervisorConfigCheck.CONFIG_FILE_READ):
                 try:
                     raw = stream.read(8193)
@@ -2160,7 +2245,8 @@ def _read_pinned_legacy_json(config: Path, local: Path, checkout: Path, sid: str
                     raise
                 except (ValueError, UnicodeError, RecursionError):
                     raise AcquisitionBlocked("CONFIG_INVALID") from None
-            check_custody(fd)
+            if not project:
+                check_custody(fd)
             return (value, hashlib.sha256(raw).hexdigest()) if with_digest else value
     finally:
         for handle in reversed(handles):
@@ -2217,7 +2303,7 @@ def _read_legacy_health_9444_config(config: Path, local: Path, checkout: Path,
 
 def _read_project_9444_config(config: Path, local: Path, checkout: Path, sid: str, *,
                               with_digest: bool = False) -> tuple:
-    pinned = _read_pinned_legacy_json(config, local, checkout, sid, with_digest=with_digest)
+    pinned = _read_pinned_legacy_json(config, local, checkout, sid, with_digest=with_digest, project=True)
     value, checksum = pinned if with_digest else (pinned, None)
     env = _environment_from_value(value, config, checkout, local_app_data=local)
     if (env.endpoint, env.port) != ("http://127.0.0.1:9444", 9444):
@@ -2454,12 +2540,29 @@ def _adoptable_chrome_args(argv: list[str]) -> bool:
                     for name, arg in zip(names, argv[1:])))
 
 
+def _safe_project_chrome_args(args: list[str]) -> bool:
+    # These switches can redirect traffic, bypass browser security or replace
+    # the expected profile/CDP behavior. Ordinary UI and startup flags are fine.
+    sensitive = (
+        "remote-debugging-", "remote-allow-origins", "user-data-", "profile-", "incognito", "guest",
+        "proxy-", "host-resolver-", "host-rules", "ignore-certificate-", "allow-insecure-",
+        "unsafely-treat-", "disable-web-security", "load-extension", "disable-extensions-except",
+        "allow-running-insecure-content", "no-sandbox", "disable-site-isolation-",
+    )
+    for arg in args:
+        name = arg.partition("=")[0].lower()
+        if (name.startswith(("-", "/")) and name not in _CDP_IDENTITY_SWITCHES
+                and name.lstrip("-/").startswith(sensitive)):
+            return False
+    return True
+
+
 def _validate_observed_chrome(env: ChromeEnvironment, proc: dict, argv0: str, *,
-                              session: int, sid: str) -> None:
+                              session: int, sid: str, project_live: bool = False) -> None:
     exe, created = proc.get("ExecutablePath"), proc.get("CreationDate")
     try:
         if (proc.get("OwnerSid") == sid and type(proc.get("SessionId")) is int
-                and proc["SessionId"] == session and isinstance(exe, str)
+                and (project_live or proc["SessionId"] == session) and isinstance(exe, str)
                 and Path(exe).is_absolute() and Path(exe).resolve(strict=True) == env.executable
                 and isinstance(created, str) and _creation_ticks(created) > 0):
             image = Path(argv0)
@@ -2475,7 +2578,7 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
                             session: int, sid: str, for_adoption: bool = True,
                             require_launch_identity: bool = False,
                             allow_no_listener: bool = False,
-                            configured_owned: bool = False) -> tuple[str, tuple]:
+                            configured_owned: bool = False, project_live: bool = False) -> tuple[str, tuple]:
     """Observe the configured 9444 browser and competing claims in one inventory.
 
     Only the target contributes to the identity. Strict lifecycle proof also
@@ -2486,6 +2589,9 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
         raise AcquisitionBlocked("WINDOWS_PROBE_INVALID")
     listeners = _rows(inventory["listeners"])
     processes = _rows(inventory["processes"])
+    project_live = project_live and not require_launch_identity and len(listeners) == 1
+    if project_live and listeners[0].get("LocalAddress") == "127.0.0.1" and "OwningProcess" in listeners[0]:
+        processes = _project_chrome_claimants(processes, listeners, env.port, env.user_data_dir)
     pids = [p.get("ProcessId") for p in processes]
     if (len(listeners) > 1 or len(processes) > 256
             or any(type(pid) is not int or pid <= 0 for pid in pids)
@@ -2563,12 +2669,14 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
                 _observed_chrome_switch(args, "--remote-debugging-address")
                 verify_owned_args = configured_owned and listener_pid is not None
                 if (child or not claims_profile or not claims_port
-                        or ((for_adoption or verify_owned_args) and not _adoptable_chrome_args(argv))
+                        or (project_live and not _safe_project_chrome_args(args))
+                        or (not project_live and (for_adoption or verify_owned_args)
+                            and not _adoptable_chrome_args(argv))
                         or (require_launch_identity and not verify_owned_args
                             and sorted(argv[1:]) != sorted(env.command()[1:]))
                         or not Path(argv[0]).is_absolute()):
                     raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
-                _validate_observed_chrome(env, proc, argv[0], session=session, sid=sid)
+                _validate_observed_chrome(env, proc, argv[0], session=session, sid=sid, project_live=project_live)
                 if not _identity_matches(env, proc["ExecutablePath"], [argv[0], *args]):
                     raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
             except AcquisitionBlocked:
@@ -2586,7 +2694,7 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
                 raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
             if claims_port:
                 inherited.append(pid)
-            else:
+            elif not project_live:
                 _validate_observed_chrome(env, proc, argv[0], session=session, sid=sid)
     if browser is None:
         if profile_active and not (require_launch_identity or allow_no_listener):
@@ -2603,7 +2711,8 @@ def _observe_9444_inventory(env: ChromeEnvironment, inventory: dict, *,
             if pid in chain or pid not in children:
                 raise AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
             proc, image, args, directory, same_profile, port, same_port = children[pid]
-            _validate_observed_chrome(env, proc, image, session=session, sid=sid)
+            _validate_observed_chrome(env, proc, image, session=browser["SessionId"] if project_live else session,
+                                      sid=sid)
             if ((directory is not None and not same_profile) or (port is not None and not same_port)
                     or _observed_chrome_switch(args, "--profile-directory") not in (None, env.profile_directory)
                     or _observed_chrome_switch(args, "--remote-debugging-address") not in (None, "127.0.0.1")):
