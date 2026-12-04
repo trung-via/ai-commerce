@@ -775,27 +775,8 @@ class GitHubEventSource:
                             project_completed_requests: set[tuple[int, str]] | None = None) -> Event | None:
         self.verified_event = None
         self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
+        root, token, workflow_url, path, repository = self._standing_workflow(project_ingress=project_ingress)
         scope = self.standing
-        root = f"{_API}/repos/{REPOSITORY}"
-        token = self.reader.credential()
-        repository = self.reader.read_json(root, token)
-        owner = repository.get("owner")
-        _require(repository.get("full_name") == REPOSITORY and _github_id(repository.get("id"))
-                 and repository["id"] == scope["repository_id"]
-                 and type(owner) is dict and _github_id(owner.get("id"))
-                 and owner["id"] == scope["creator_id"] and owner.get("login") == "trung-via"
-                 and _reference(repository.get("default_branch")), "STANDING_EF02_REPOSITORY_UNPROVEN")
-        workflow_url = f"{root}/actions/workflows/{scope['workflow_id']}"
-        workflow = self.reader.read_json(workflow_url, token)
-        path = workflow.get("path")
-        _require(_github_id(workflow.get("id")) and workflow["id"] == scope["workflow_id"]
-                 and workflow.get("state") == "active"
-                 and path in (".github/workflows/issue-ingress.yml", ".github/workflows/ef02-batch.yml"),
-                 "STANDING_EF02_WORKFLOW_UNPROVEN")
-        if project_ingress:
-            _require(path == ".github/workflows/issue-ingress.yml" and repository["default_branch"] == "main",
-                     "STANDING_EF02_WORKFLOW_UNPROVEN")
-
         size = _STANDING_EF02_PAGE_SIZE
         page, offset = cursor["page"], cursor["offset"]
         listing = self.reader.read_json(f"{workflow_url}/runs?per_page={size}&page={page}", token)
@@ -838,6 +819,29 @@ class GitHubEventSource:
             return selected
         cursor.update(page=page + 1 if len(runs) == size else 1, offset=0)
         return None
+
+    def _standing_workflow(self, *, project_ingress: bool) -> tuple[str, str, str, str, dict]:
+        scope = self.standing
+        root = f"{_API}/repos/{REPOSITORY}"
+        token = self.reader.credential()
+        repository = self.reader.read_json(root, token)
+        owner = repository.get("owner")
+        _require(repository.get("full_name") == REPOSITORY and _github_id(repository.get("id"))
+                 and repository["id"] == scope["repository_id"]
+                 and type(owner) is dict and _github_id(owner.get("id"))
+                 and owner["id"] == scope["creator_id"] and owner.get("login") == "trung-via"
+                 and _reference(repository.get("default_branch")), "STANDING_EF02_REPOSITORY_UNPROVEN")
+        workflow_url = f"{root}/actions/workflows/{scope['workflow_id']}"
+        workflow = self.reader.read_json(workflow_url, token)
+        path = workflow.get("path")
+        _require(_github_id(workflow.get("id")) and workflow["id"] == scope["workflow_id"]
+                 and workflow.get("state") == "active"
+                 and path in (".github/workflows/issue-ingress.yml", ".github/workflows/ef02-batch.yml"),
+                 "STANDING_EF02_WORKFLOW_UNPROVEN")
+        if project_ingress:
+            _require(path == ".github/workflows/issue-ingress.yml" and repository["default_branch"] == "main",
+                     "STANDING_EF02_WORKFLOW_UNPROVEN")
+        return root, token, workflow_url, path, repository
 
     def _project_registrar(self, root: str, run_id: int):
         source = self
@@ -5305,6 +5309,10 @@ class SyntheticBrain:
 
 def _read_owned_json(path: Path, repository_root: Path, *, limit: int = 131072) -> dict:
     """Read existing operator files without creating locks, state or credentials."""
+    return _read_owned_json_snapshot(path, repository_root, limit=limit)[0]
+
+
+def _read_owned_json_snapshot(path: Path, repository_root: Path, *, limit: int = 131072) -> tuple[dict, bytes]:
     with _config_check(_ConfigCheck.CONFIG_FILE_READ):
         _require(path.exists(), "LOCAL_AUTHORITY_MISSING")
     with _private_access(path, repository_root, config_read=True) as (owner, files):
@@ -5318,7 +5326,7 @@ def _read_owned_json(path: Path, repository_root: Path, *, limit: int = 131072) 
             _require(type(value) is dict, "LOCAL_AUTHORITY_INVALID")
         with _config_check(_ConfigCheck.CONFIG_FILE_CUSTODY):
             _require(_private_identity(path) == owner, "LOCAL_AUTHORITY_INVALID")
-        return value
+        return value, raw
 
 
 def _revalidate_owned(snapshots: tuple[tuple[Path, str], ...], repository_root: Path,
@@ -7162,7 +7170,7 @@ def _stage_project_ef02(chrome: _SupervisorChrome, checked: dict[str, str],
     journal, registration = runtime.journal, runtime.registration
     waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
     if not journal.path.exists():
-        return waiting
+        return replace(waiting, code="PROJECT_EF02_JOURNAL_ABSENT")
     _require(not chrome.stop(), "SUPERVISOR_STOPPED")
     source = current_source()
     authority = _StandingWakeAuthority(source, registration, journal.repository_root, runtime.path,
@@ -8029,8 +8037,9 @@ def _selected_activation_project(
 
 def _install_project_file(path: Path, root: Path, principal: str, payload: bytes,
                           authorize: Callable[[], None], *,
-                          authorize_prepare: Callable[[], None] | None = None) -> None:
-    """Publish the private Project config without overwriting."""
+                          authorize_prepare: Callable[[], None] | None = None,
+                          expected_standing_ef02_predecessor: bytes | None = None) -> None:
+    """Publish a new Project config or the fenced standing EF02 delta."""
     with _private_access(path, root) as (owner, files):
         _require(owner == principal, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
         (authorize_prepare or authorize)()
@@ -8054,7 +8063,23 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
             _require(_private_identity(temp) == owner, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
             authorize()
             _require(own_temp(publishing=True), "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
-            if os.name == "nt":
+            if expected_standing_ef02_predecessor is not None:
+                old, snapshot = _read_owned_json_snapshot(path, root)
+                _require(snapshot == expected_standing_ef02_predecessor, "LOCAL_CONFIG_CHANGED")
+                updated = _decode_unique(payload.decode("ascii"))
+                consent = updated.get("ui_delivery", {})
+                _validate_ui_delivery(consent, project_only=True)
+                _require(_PROJECT_WAKE in old and _STANDING_EF02 not in old["ui_delivery"]
+                         and _STANDING_EF02 in consent
+                         and dict(updated, ui_delivery={key: value for key, value in consent.items()
+                                                        if key != _STANDING_EF02}) == old,
+                         "PROJECT_EF02_SCOPE_CONFLICT")
+                if os.name == "nt":
+                    os.replace(temp, path)
+                else:
+                    os.replace(name, path.name, src_dir_fd=files.directory_fd, dst_dir_fd=files.directory_fd)
+                renamed = True
+            elif os.name == "nt":
                 os.rename(temp, path)  # Windows fails if the destination exists.
                 renamed = True
             else:
@@ -8142,6 +8167,48 @@ def _project_agy_consent(agy: dict) -> dict:
     consent = {"schema": _UI_DELIVERY_SCHEMA, "transport": _AGY, "agy": agy}
     _validate_ui_delivery(consent, project_only=True)
     return consent
+
+
+def _project_standing_ef02_delta(config: Path, root: Path, owner: tuple[Path, int, str], scope: dict, *,
+                                 predecessor: str | None = None) -> tuple[bytes, bytes, str]:
+    """Validate and serialize the only config delta permitted by protected deploy."""
+    raw, snapshot = _read_owned_json_snapshot(config, root)
+    runtime = _read_runtime_config(config, root, registration_only=True)
+    _require(config == owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0]
+             and runtime.principal == owner[2] and runtime.registration.project_only
+             and runtime.project is not None and runtime.project.project_id == cdp_doorbell._OWNER_PROJECT_ID
+             and runtime.chrome_lifecycle == "demand-start" and runtime.journal.path == config.with_name("journal.sqlite3"),
+             "PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+    _require(raw == runtime.raw, "LOCAL_CONFIG_CHANGED")
+    consent = raw["ui_delivery"]
+    new_consent = dict(consent, **{_STANDING_EF02: scope})
+    _validate_ui_delivery(new_consent, project_only=True)
+    existing = consent.get(_STANDING_EF02)
+    if existing is not None:
+        _require({key: value for key, value in existing.items() if key != "not_before"}
+                 == {key: value for key, value in scope.items() if key != "not_before"},
+                 "PROJECT_EF02_SCOPE_CONFLICT")
+        if predecessor is not None:
+            old_consent = {key: value for key, value in consent.items() if key != _STANDING_EF02}
+            _require(existing == scope and digest([str(config), dict(raw, ui_delivery=old_consent)]) == predecessor
+                     and snapshot == (json.dumps(raw, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii"),
+                     "LOCAL_CONFIG_CHANGED")
+        target, payload = raw, snapshot
+    else:
+        _require(predecessor is None or digest([str(config), raw]) == predecessor, "LOCAL_CONFIG_CHANGED")
+        target = dict(raw, ui_delivery=new_consent)
+        payload = (json.dumps(target, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
+        _require(len(payload) <= 131072, "LOCAL_CONFIG_INVALID")
+    _require(runtime.journal.path.exists(), "PROJECT_EF02_JOURNAL_ABSENT")
+    if predecessor is None or payload != snapshot:
+        source = _compose_standing_ef02_source(replace(runtime, raw=target))
+        try:
+            source._standing_workflow(project_ingress=True)
+        except RuntimeHold:
+            raise
+        except (OSError, ValueError):
+            raise RuntimeHold("PROJECT_EF02_PROVIDER_READ_BLOCKED") from None
+    return snapshot, payload, digest([str(config), target])
 
 
 def _project_owner_setup(enrollment: Path | None, root: Path, sid: str, prior: _RuntimeConfig | None,
@@ -9228,6 +9295,8 @@ def _compose_registered(config_path: Path, repository_root: Path, *, native_sour
 
 def _compose_standing_ef02_source(runtime: _RuntimeConfig) -> GitHubEventSource:
     token = os.environ.get("AI_COMMERCE_GITHUB_READ_TOKEN", "")
+    if runtime.registration.project_only and not token:
+        raise DependencyHold("PROJECT_EF02_READ_CREDENTIAL_MISSING")
     _require(bool(token) and len(token) <= 4096 and not any(c in token for c in "\r\n\0"),
              "GITHUB_CREDENTIAL_INVALID")
     scope = runtime.raw["ui_delivery"][_STANDING_EF02]

@@ -56,6 +56,10 @@ _CLEAN_DEMAND_MIGRATION = "migrate_clean_9444_demand_task"
 _CLEAN_TASK_RESET = "reset_clean_9444_tasks"
 _CLEAN_TASK_WRITES = (_CLEAN_AUTOSTART, _CLEAN_DEMAND_MIGRATION, _CLEAN_TASK_RESET)
 _SUPERVISOR_DEPLOY = "deploy_wakehub_supervisor"
+_PROJECT_EF02_SELECTION = {
+    "repository_id": 1435558901, "creator_id": 301941572, "workflow_id": 405242924,
+    "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_",
+}
 _SUPERVISOR_RECOVER_HEALTH_ONLY = "recover_wakehub_supervisor_health_only"
 _SUPERVISOR_ENROLL_CHAT = "enroll_wakehub_chat"
 _SUPERVISOR_PREPARE_CHAT = "prepare_wakehub_chat_enrollment"
@@ -266,7 +270,14 @@ def parse_event(event, mode):
                 deny("INVALID_PARAMETERS")
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
-        elif operation in (*_CLEAN_TASK_WRITES, _SUPERVISOR_DEPLOY, _SUPERVISOR_RECOVER_HEALTH_ONLY):
+        elif operation == _SUPERVISOR_DEPLOY:
+            if params and (params != {"standing_ef02": _PROJECT_EF02_SELECTION}
+                           or any(type(params["standing_ef02"][key]) is not type(value)
+                                  for key, value in _PROJECT_EF02_SELECTION.items())):
+                deny("INVALID_PARAMETERS")
+            if number > 2**53 - 1:
+                deny("ISSUE_OWNER_OR_STATE_DENIED")
+        elif operation in (*_CLEAN_TASK_WRITES, _SUPERVISOR_RECOVER_HEALTH_ONLY):
             if params:
                 deny("INVALID_PARAMETERS")
             if operation not in _CLEAN_TASK_WRITES and number > 2**53 - 1:
@@ -1105,7 +1116,7 @@ def _probe_protected_clean_runtime(event=None, *, forensic=False):
 
 _SUPERVISOR_OBSERVED = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED",
-    "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED",
+    "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
 })
 _SUPERVISOR_DEMAND_STANDBY = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
@@ -1142,6 +1153,11 @@ _SUPERVISOR_HOLDS = frozenset({
     "LOCAL_CONFIG_STALE", "LOCAL_CONFIG_AMBIGUOUS", "LOCAL_CONFIG_USER_ENV_UNAVAILABLE",
     "LOCAL_CONFIG_CHANGED", "SUPERVISOR_RUNTIME_UNAVAILABLE", "SUPERVISOR_ACTIVE_UNVERIFIED",
     "SUPERVISOR_START_UNKNOWN", "SUPERVISOR_TASK_CONFLICT", "SUPERVISOR_START_NOT_ATTEMPTED",
+    "PROJECT_EF02_EXISTING_PROJECT_REQUIRED", "PROJECT_EF02_APPROVAL_UNVERIFIED", "PROJECT_EF02_SCOPE_CONFLICT",
+    "PROJECT_EF02_JOURNAL_ABSENT", "PROJECT_EF02_READ_CREDENTIAL_MISSING", "PROJECT_EF02_PROVIDER_READ_BLOCKED",
+    "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED",
+    "GITHUB_CREDENTIAL_INVALID", "STANDING_EF02_REPOSITORY_UNPROVEN", "STANDING_EF02_WORKFLOW_UNPROVEN",
+    "PROJECT_CONFIG_CUSTODY_UNVERIFIED",
 }) | _SUPERVISOR_DESKTOP_HOLDS | _SUPERVISOR_CHROME_HOLDS
 _SUPERVISOR_RETIREMENT_HOLDS = frozenset({
     "SUPERVISOR_ENROLLMENT_UNRESOLVED", "SUPERVISOR_DELIVERY_UNRESOLVED",
@@ -3164,17 +3180,20 @@ def _log_project_setup_start_read(runtime, acquisition, root, owner, desktop, sh
 
     def selected_config():
         path, checksum = runtime._resolve_runtime_config(root, owner=owner, observe_only=True, protected=True)
+        standing = None
         if path == local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]:
             installed = runtime._read_runtime_config(path, root, registration_only=True)
             if (installed.principal != sid or not installed.registration.project_only or installed.project is None
                     or installed.chrome_lifecycle != "demand-start"):
                 deny("SUPERVISOR_RUNTIME_UNAVAILABLE")
             selected = acquisition._read_project_9444_config(Path(installed.raw["chrome_config"]), local, root, sid)
+            standing = ("PROJECT_EF02_SCOPE_CONFIGURED" if runtime._STANDING_EF02 in installed.raw["ui_delivery"]
+                        else "PROJECT_EF02_SCOPE_MISSING")
         else:
             selected = acquisition._supervisor_9444_config(local, root, sid)
             if selected is None or selected[0].config_path != path:
                 deny("SUPERVISOR_RUNTIME_UNAVAILABLE")
-        return path, checksum, selected
+        return path, checksum, selected, standing
 
     try:
         selection = selected_config()
@@ -3230,6 +3249,8 @@ def _log_project_setup_start_read(runtime, acquisition, root, owner, desktop, sh
             recheck_identity()
             if selected_config() != selection or runtime._supervisor_deployment_value(key) != raw:
                 deny("SUPERVISOR_RUNTIME_UNAVAILABLE")
+            if selection[3] is not None:
+                print(f"SUPERVISOR_PROJECT_READ {selection[3]}", file=sys.stderr)
         except Exception:
             pin, chrome, pending = "PIN_UNVERIFIED", "UNKNOWN", "UNKNOWN"
             task = acquisition._PROJECT_SETUP_TASK_UNKNOWN
@@ -3436,7 +3457,8 @@ def _parse_supervisor_upgrade(runtime, raw):
     base = {"issue", "comment", "start_comment", "run", "pid", "created", "target"}
     if (type(value) is not dict
             or not base <= value.keys() <= base | {"target_sha", "mode", "nonce", "prior_source_provenance",
-                                                 "archive", "chrome", "chrome_before", "chrome_conflict"}
+                                                 "archive", "chrome", "chrome_before", "chrome_conflict",
+                                                 "project_ef02_before"}
             or value.keys() >= {"archive", "chrome"}
             or (value.keys().isdisjoint({"archive", "chrome"}) and "target_sha" not in value)
             or any(type(value[key]) is not int or value[key] <= 0
@@ -3449,6 +3471,11 @@ def _parse_supervisor_upgrade(runtime, raw):
             or ("target_sha" in value and (type(value["target_sha"]) is not str
                                            or not re.fullmatch(r"[a-f0-9]{40}", value["target_sha"])))
             or value.get("mode") not in (None, runtime._CHROME_HEALTH_ONLY, runtime._OPERATIONAL_TICK_V1)
+            or ("project_ef02_before" in value and (
+                not runtime._chrome_digest(value["project_ef02_before"])
+                or "target_sha" not in value or value["start_comment"] != value["comment"]
+                or value.get("mode") != runtime._OPERATIONAL_TICK_V1
+                or not value.keys().isdisjoint({"archive", "chrome", "prior_source_provenance"})))
             or ("nonce" in value and (type(value["nonce"]) is not str
                                       or not re.fullmatch(r"[a-f0-9]{32}", value["nonce"])))
             or ("prior_source_provenance" in value and (
@@ -3530,16 +3557,41 @@ def _complete_supervisor_start(runtime, intent, instance, pending, *, upgrade=No
     return True
 
 
+def _project_ef02_deploy_scope(runtime, event, request):
+    failure = "PROJECT_EF02_APPROVAL_UNVERIFIED"
+    repo, issue, comment = event["repository"], event["issue"], event["comment"]
+    owner = repo["owner"].get("id")
+    approved = comment.get("created_at")
+    if (repo.get("id") != _PROJECT_EF02_SELECTION["repository_id"] or repo.get("default_branch") != "main"
+            or owner != _PROJECT_EF02_SELECTION["creator_id"] or not runtime._github_id(issue.get("id"))
+            or any(user.get("id") != owner for user in (issue["user"], comment["user"], event["sender"]))
+            or not runtime._github_id(comment.get("id")) or comment["id"] > 2**53 - 1
+            or type(approved) is not str or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", approved)
+            or approved != comment.get("updated_at")):
+        deny(failure)
+    try:
+        issued_ms = int(runtime._timestamp(approved)) * 1000
+    except (ValueError, OverflowError, OSError):
+        deny(failure)
+    approval = {"issue_number": request["issue_number"], "issue_id": issue["id"], "owner_id": owner,
+                "comment_id": comment["id"], "issued_ms": issued_ms}
+    runtime._verify_owner_write_issue(approval, _SUPERVISOR_DEPLOY, request["parameters"], failure)
+    return dict(request["parameters"]["standing_ef02"], not_before=approved)
+
+
 def _deploy_protected_supervisor(event):
     request = parse_event(event, "write")
     if request["operation"] != _SUPERVISOR_DEPLOY:
         deny("WRITE_SCOPE_DENIED")
     issue_number = request["issue_number"]
+    selection = request.get("parameters", {}).get("standing_ef02")
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
     runtime = None
 
     def receipt(code):
+        if selection is not None and code in {"SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED"}:
+            code = "PROJECT_EF02_SCOPE_CONFIGURED"
         return _supervisor_receipt(code, issue_number, sha)
 
     receipt(failure)  # Check projection before native access.
@@ -3590,6 +3642,8 @@ def _deploy_protected_supervisor(event):
             pins = {"source_sha": sha, "source_digest": source, "config_digest": config_pin,
                     "config": str(config), "desktop": desktop, "session": owner[1], "sid": owner[2]}
             project_config_path = owner[0] / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
+            config_snapshot = config_payload = None
+            project_upgrade = False
 
             def selected_project():
                 return config == project_config_path and runtime._PROJECT_WAKE in runtime._read_owned_json(config, root)
@@ -3605,7 +3659,8 @@ def _deploy_protected_supervisor(event):
                 if _persistent_clean_source(acquisition, sha, pin_runtime=True) != source:
                     deny(failure)
                 failure = "LOCAL_CONFIG_CHANGED"
-                if resolve_config() != (config, config_pin):
+                if (resolve_config() != (config, config_pin) or (config_snapshot is not None and
+                        runtime._read_owned_json_snapshot(config, root)[1] != config_snapshot)):
                     deny(failure)
                 failure = previous_failure
 
@@ -3637,7 +3692,14 @@ def _deploy_protected_supervisor(event):
                     return False
                 if intent["source_sha"] == sha and intent["source_digest"] != source:
                     return False
-                chrome = runtime._project_supervisor_target(root, owner, intent, config, config_pin, mode,
+                custody_intent = intent
+                if project_upgrade and config_pin == pins["config_digest"]:
+                    # The exact approved delta was already published. The old
+                    # pin was proven independently before accepting this view.
+                    if intent != prior or mode != runtime._OPERATIONAL_TICK_V1:
+                        return False
+                    custody_intent = {**intent, "config_digest": config_pin}
+                chrome = runtime._project_supervisor_target(root, owner, custody_intent, config, config_pin, mode,
                                                           exited_legacy=exited_legacy)
                 if chrome is None:
                     return False
@@ -3668,6 +3730,30 @@ def _deploy_protected_supervisor(event):
             state = task()
             if state == "CONFLICT":
                 deny("SUPERVISOR_TASK_CONFLICT")
+            project_upgrade = upgrade is not None and "project_ef02_before" in upgrade
+            if project_upgrade and (selection is None or (issue_number, approval, sha) != (
+                    upgrade["issue"], upgrade["comment"], upgrade["target_sha"])):
+                deny("PROJECT_EF02_APPROVAL_UNVERIFIED")
+            if selection is not None:
+                if upgrade is not None and not project_upgrade:
+                    deny(failure)
+                if config != project_config_path or state in {"MISSING", "PRIOR_READY"}:
+                    deny("PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+                failure = "PROJECT_EF02_APPROVAL_UNVERIFIED"
+                scope = _project_ef02_deploy_scope(runtime, event, request)
+                failure = "LOCAL_CONFIG_CHANGED"
+                if project_upgrade and (Path(prior["config"]) != config or "comment" not in prior):
+                    deny(failure)
+                config_snapshot, config_payload, pins["config_digest"] = runtime._project_standing_ef02_delta(
+                    config, root, owner, scope, predecessor=prior["config_digest"] if project_upgrade else None)
+                if project_upgrade and (upgrade["target"] != target(pins) or (config_payload != config_snapshot and
+                        runtime.bytes_digest(config_snapshot) != upgrade["project_ef02_before"])):
+                    deny(failure)
+                if config_payload != config_snapshot and not project_upgrade and (
+                        run is None or "comment" not in run or not _SUPERVISOR_INSTANCE.fullmatch(state)):
+                    deny("PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+                recheck()
+                failure = "SUPERVISOR_START_UNKNOWN" if pending is not None else "SUPERVISOR_ACTIVE_UNVERIFIED"
 
             def complete(intent, instance, *, historical=False):
                 code = "SUPERVISOR_START_UNKNOWN" if pending is not None else "SUPERVISOR_ACTIVE_UNVERIFIED"
@@ -3712,7 +3798,7 @@ def _deploy_protected_supervisor(event):
                 if intent["source_sha"] == sha and not current_source:
                     deny("SOURCE_CUSTODY_UNVERIFIED")
                 current = (current_source and intent["session"] == owner[1] and intent["config"] == str(config)
-                           and intent["config_digest"] == config_pin)
+                           and intent["config_digest"] == config_pin == pins["config_digest"])
                 if upgrade is not None and raw_run == upgrade["run"] and pending is None:
                     deny("SUPERVISOR_STOP_UNKNOWN")
                 if current:
@@ -3724,14 +3810,15 @@ def _deploy_protected_supervisor(event):
                         return receipt(complete(intent, state, historical=True) or failure)
                     deny(failure)
 
-            if not fresh or (run is not None and approval <= run.get("comment", 0)):
+            if (not fresh and not project_upgrade) or (run is not None and approval <= run.get("comment", 0)):
                 deny("SUPERVISOR_START_NOT_ATTEMPTED")
             if state == "BUSY":
                 deny(failure)
             start_pins = _supervisor_start_pins(runtime, {**pins, "comment": approval}, commitment)
 
             def stopped(state):
-                return (state in {"READY", "PRIOR_READY"} and not runtime._supervisor_active()
+                return ((state == "READY" or selection is None and state == "PRIOR_READY")
+                        and not runtime._supervisor_active()
                         and runtime._supervisor_process_exited(upgrade["pid"], upgrade["created"]))
 
             def remember_upgrade():
@@ -3749,7 +3836,7 @@ def _deploy_protected_supervisor(event):
                     failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
                     if state != run["instance"] or not runtime._supervisor_active():
                         deny(failure)
-                    pid = prove_process(run, state, allow_prior=True)
+                    pid = prove_process(run, state, allow_prior=selection is None)
                     if not pid:
                         deny(failure)
                     old_owner = (owner[0], run["session"], owner[2])
@@ -3761,13 +3848,18 @@ def _deploy_protected_supervisor(event):
                         recheck()
                         if (read("Run") != raw_run or read("StartPending") is not None
                                 or read("UpgradePending") is not None
-                                or not prove_process(run, state, pid, allow_prior=True)):
+                                or not prove_process(run, state, pid, allow_prior=selection is None)):
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                         health = _read_supervisor_health(runtime, expected, executable, old_owner, require_fresh=False)
                         if health is None or (health["pid"], health["created"]) != (pid, created):
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                         mode = health.get("mode")
+                        adding_scope = config_payload != config_snapshot
+                        if adding_scope and (mode != runtime._OPERATIONAL_TICK_V1 or run["config"] != str(config)):
+                            deny("PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
                         if not check_project_custody(run, pid, mode, live_health=health):
+                            if adding_scope:
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                             if mode not in (runtime._OPERATIONAL_TICK_V1, runtime._CHROME_HEALTH_ONLY):
                                 deny("SUPERVISOR_RETIREMENT_MODE_UNVERIFIED")
                             if mode == runtime._OPERATIONAL_TICK_V1:
@@ -3784,6 +3876,8 @@ def _deploy_protected_supervisor(event):
                         upgrade = {"issue": issue_number, "comment": approval, "start_comment": approval,
                                    "run": raw_run, "pid": pid, "created": created,
                                    "target": target(pins), "target_sha": sha}
+                        if adding_scope:
+                            upgrade.update(project_ef02_before=runtime.bytes_digest(config_snapshot), mode=mode)
                         prior = run
                         remember_upgrade()
 
@@ -3801,7 +3895,7 @@ def _deploy_protected_supervisor(event):
             elif upgrade is not None:
                 if not stopped(state):
                     deny("SUPERVISOR_STOP_UNKNOWN")
-                if approval <= upgrade["start_comment"]:
+                if not project_upgrade and approval <= upgrade["start_comment"]:
                     deny("SUPERVISOR_START_NOT_ATTEMPTED")
                 if raw_run not in (None, upgrade["run"]):
                     deny("SUPERVISOR_ACTIVE_UNVERIFIED")
@@ -3847,6 +3941,20 @@ def _deploy_protected_supervisor(event):
                         if not project_checked:
                             check_enrollment(stopped_run)
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                    if config_payload != config_snapshot:
+                        def authorize_config():
+                            recheck()
+                            if (runtime._supervisor_owner_session() != (owner, desktop)
+                                    or read("Run") != raw_run or read("UpgradePending") != raw_upgrade
+                                    or read("StartPending") is not None or not stopped(task())
+                                    or not check_project_custody(stopped_run, upgrade["pid"], upgrade["mode"])):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+
+                        failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"
+                        runtime._install_project_file(config, root, owner[2], config_payload, authorize_config,
+                                                      expected_standing_ef02_predecessor=config_snapshot)
+                        config_snapshot, config_pin = config_payload, pins["config_digest"]
+                        recheck()
                     if health is not None:
                         store("Health", None)
                     if run is not None:
@@ -3870,6 +3978,10 @@ def _deploy_protected_supervisor(event):
             elif state != "READY":
                 deny("SUPERVISOR_ACTIVE_UNVERIFIED")
             failure = "SUPERVISOR_START_UNKNOWN"
+            if selection is not None:
+                recheck()
+                if pins["config_digest"] != config_pin:
+                    deny("LOCAL_CONFIG_CHANGED")
             if (read("StartPending") is not None or read("Run") is not None
                     or read("UpgradePending") != raw_upgrade or runtime._supervisor_active()):
                 deny(failure)
@@ -3877,6 +3989,8 @@ def _deploy_protected_supervisor(event):
             while nonce in (run and run["nonce"], prior and prior["nonce"], upgrade and upgrade.get("nonce")):
                 nonce = secrets.token_hex(16)
             if upgrade is not None:
+                if "project_ef02_before" in upgrade and upgrade["target"] != target(pins):
+                    deny("LOCAL_CONFIG_CHANGED")
                 upgrade.update(nonce=nonce, start_comment=approval, target=target(pins), target_sha=sha)
                 remember_upgrade()
             intent = {**start_pins, "nonce": nonce}
