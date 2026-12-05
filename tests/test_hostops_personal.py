@@ -151,6 +151,197 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                     "approval_channel": "OWNER_GITHUB_COMMENT" if mode == "write" else "CHATGPT_TO_AI_COMMERCE_ISSUE",
                 })
 
+    def test_bound_native_receipts_through_actual_protected_workflow(self):
+        import shutil
+
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node and os.name == "nt" and os.environ.get("RUNNER_TEMP"):
+            runner_root = Path(os.environ["RUNNER_TEMP"]).parents[1]
+            for version in ("node24", "node20"):
+                candidate = runner_root / "externals" / version / "bin" / "node.exe"
+                if candidate.is_file():
+                    node = str(candidate)
+                    break
+        if not node:
+            self.skipTest("Node CLI unavailable: hosted Windows JS sanitizer verification required")
+        workflow = (MODULE.parents[3] / ".github/workflows/issue-ingress.yml").read_text(encoding="utf-8")
+        workflow = workflow.split("  hostops-d5-carrier:", 1)[0]
+        script = "\n".join(line[12:] if line.startswith("            ") else line
+                           for line in workflow.split("          script: |\n", 1)[1].splitlines())
+        cases = []
+        encode = lambda row: json.dumps(row, ensure_ascii=True, separators=(",", ":"))
+        for mode, operation, handler, outcome in (
+            ("read", "wakehub_supervisor_task_probe", "_probe_protected_supervisor_task",
+             {"status": "OBSERVED", "code": "TASK_INSTANCE_PRESENT", "remote_shell_enabled": False}),
+            ("write", "deploy_wakehub_supervisor", "_deploy_protected_supervisor",
+             {"status": "OBSERVED", "code": "PROJECT_EF02_SCOPE_CONFIGURED",
+              "remote_shell_enabled": False, "arbitrary_shell_enabled": False,
+              "exact_chat_verified": False, "wake_sent": False}),
+            ("write", "deploy_wakehub_supervisor", "_deploy_protected_supervisor",
+             {"status": "HOLD", "code": "PROJECT_EF02_READ_CREDENTIAL_MISSING",
+              "remote_shell_enabled": False, "arbitrary_shell_enabled": False,
+              "exact_chat_verified": False, "wake_sent": False}),
+            ("write", "git_sync_main", "_sync_main",
+             {"status": "OBSERVED", "operation": "git_sync_main", "branch": "main",
+              "git_before_sha": self.SYNC_PARAMS["expected_local_sha"],
+              "git_after_sha": self.SYNC_PARAMS["target_sha"], "target_sha": self.SYNC_PARAMS["target_sha"],
+              "fast_forward_only": True, "sync_result": "FAST_FORWARDED"}),
+        ):
+            with self.dispatch(mode, operation) as (payload, env, output), \
+                 patch.object(hostops, handler, return_value=outcome):
+                self.assertEqual(self.run_main(mode, payload, output), 0 if outcome["status"] == "OBSERVED" else 2)
+                raw = output.read_text(encoding="utf-8")
+                row = json.loads(raw)
+                ctx = {
+                    "eventName": env["GITHUB_EVENT_NAME"], "actor": hostops.OWNER,
+                    "ref": env["GITHUB_REF"], "sha": self.SHA,
+                    "repo": {"owner": hostops.OWNER, "repo": "ai-commerce"},
+                    "issue": {"number": 17}, "payload": payload,
+                }
+                case = {"name": operation + "_" + outcome["status"], "ctx": ctx,
+                        "env": {**env, "HOSTOPS_BOUND_RECEIPT_FRESH": "true"},
+                        "file": output.name, "raw": raw, "expected": row, "accept": True}
+                cases.append(case)
+
+                def reject_case(name, change):
+                    bad = copy.deepcopy(case)
+                    bad.update(name=case["name"] + "_" + name, accept=False)
+                    change(bad)
+                    cases.append(bad)
+
+                for field, value in (("request_sha256", "0" * 64), ("issue_id", 98),
+                                     ("run_id", "938"), ("run_attempt", "2"),
+                                     ("source_sha", "0" * 40), ("repository_id", 42),
+                                     ("approval_comment_id", 99), ("remote_shell_enabled", True),
+                                     ("content_utf8", "unexpected private data")):
+                    reject_case(field, lambda b, f=field, v=value:
+                                b.update(raw=encode({**json.loads(b["raw"]), f: v})))
+                reject_case("stale_file", lambda b: b.update(file="personal-hostops-result-936-1.json"))
+                reject_case("no_fresh_witness", lambda b: b["env"].update(HOSTOPS_BOUND_RECEIPT_FRESH=""))
+                reject_case("empty_file", lambda b: b.update(raw=""))
+                reject_case("request_changed", lambda b: b["ctx"]["payload"]["issue"].update(
+                    body=b["ctx"]["payload"]["issue"]["body"] + " "))
+                if operation == "git_sync_main":
+                    reject_case("wrong_git_after", lambda b: b.update(
+                        raw=encode({**json.loads(b["raw"]), "git_after_sha": "0" * 40})))
+                else:
+                    reject_case("forged_observed", lambda b: b.update(
+                        raw=encode({**json.loads(b["raw"]), "status": "OBSERVED", "code": "UNRELATED_HOLD"})))
+
+        # Preserve the complete pre-existing supervisor native outcome matrix.
+        # These operations are no longer eligible for the legacy sanitizer.
+        def append_migrated_case(mode, operation, handler, native, name):
+            with self.dispatch(mode, operation) as (payload, env, output), \
+                 patch.object(hostops, handler, return_value=native):
+                self.assertEqual(self.run_main(mode, payload, output), 0 if native["status"] == "OBSERVED" else 2)
+                raw = output.read_text(encoding="utf-8")
+                row = json.loads(raw)
+                for key, value in native.items():
+                    if key not in ("issue_number", "source_sha", "approval_channel"):
+                        self.assertEqual(row[key], value)
+                ctx = {
+                    "eventName": env["GITHUB_EVENT_NAME"], "actor": hostops.OWNER,
+                    "ref": env["GITHUB_REF"], "sha": self.SHA,
+                    "repo": {"owner": hostops.OWNER, "repo": "ai-commerce"},
+                    "issue": {"number": 17}, "payload": payload,
+                }
+                case = {"name": name, "ctx": ctx, "env": {**env, "HOSTOPS_BOUND_RECEIPT_FRESH": "true"},
+                        "file": output.name, "raw": raw, "expected": row, "accept": True}
+                cases.append(case)
+                for key in ("private_path", "pid", "config", "xml", "sddl", "sid", "instance_guid", "nonce"):
+                    tampered = copy.deepcopy(case)
+                    tampered.update(name=name + "_private_" + key, accept=False,
+                                    raw=encode({**row, key: "PRIVATE_SECRET"}))
+                    cases.append(tampered)
+                legacy = copy.deepcopy(case)
+                legacy.update(name=name + "_legacy_rejected", accept=False, file="personal-hostops-result.json",
+                              raw=encode(native))
+                cases.append(legacy)
+
+        for code, status in (
+            ("SUPERVISOR_STARTED_HEALTH_OBSERVED", "OBSERVED"),
+            ("SUPERVISOR_REUSED_HEALTH_OBSERVED", "OBSERVED"),
+            ("SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED", "OBSERVED"),
+            ("SUPERVISOR_START_UNKNOWN", "HOLD"),
+            ("SUPERVISOR_TASK_CONFLICT", "HOLD"),
+            ("SUPERVISOR_START_NOT_ATTEMPTED", "HOLD"),
+            ("CDP_PROTOCOL_UNAVAILABLE", "HOLD"),
+            ("SUPERVISOR_STARTED_HEALTH_OBSERVED+PROFILE_LOCK_HOLD", "HOLD"),
+            ("SUPERVISOR_REUSED_HEALTH_OBSERVED+FOREIGN_PORT_OWNER", "HOLD"),
+            ("LOCAL_CONFIG_REQUIRED", "HOLD"),
+            ("LOCAL_CONFIG_STALE", "HOLD"),
+            ("LOCAL_CONFIG_AMBIGUOUS", "HOLD"),
+            ("PRIVATE_CONFIG_PATH", "HOLD"),
+        ):
+            native = hostops._supervisor_receipt(code, 17, self.SHA)
+            self.assertEqual(native["status"], status)
+            self.assertEqual(native["code"], "SUPERVISOR_RUNTIME_UNAVAILABLE" if code.startswith("PRIVATE") else code)
+            append_migrated_case("write", "deploy_wakehub_supervisor", "_deploy_protected_supervisor", native, "deploy_" + code)
+
+        for status, code in (("OBSERVED", "TASK_READY"),
+                             ("OBSERVED", "TASK_INSTANCE_PRESENT"),
+                             ("OBSERVED", "TASK_INSTANCE_PRESENT+CHROME_OBSERVATION_HOLD+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
+                             ("OBSERVED", "TASK_INSTANCE_PRESENT+POWERSHELL_UNAVAILABLE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
+                             ("OBSERVED", "TASK_INSTANCE_PRESENT+ACTIVE_SOURCE_BATCH_TIMEOUT+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
+                             ("HOLD", "TASK_MISSING"),
+                             ("HOLD", "TASK_DACL_REPR_MISMATCH"),
+                             ("HOLD", "TASK_PRIOR_BOOTSTRAP_READY"),
+                             ("HOLD", "PENDING_INTENT_PRESENT_TASK_READY"),
+                             ("HOLD", "PENDING_INTENT_PRESENT+TASK_EXITED_NO_HEALTH+TASK_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_EXIT_2"),
+                             ("HOLD", "PENDING_INTENT_PRESENT+RUNEX_RETURNED_EXIT_UNPROVEN+TASK_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_NO_MATCH"),
+                             ("HOLD", "PENDING_INTENT_PRESENT+RUNEX_RETURNED_EXIT_UNPROVEN+TASK_PRIOR_BOOTSTRAP_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_DISABLED+STARTUP_UNCORRELATED_ARGV_NONCE_NONCE_UNSUBSTITUTED"),
+                             ("HOLD", "PENDING_INTENT_PRESENT+RUNEX_RETURNED_EXIT_UNPROVEN+TASK_READY+PEND_WITH_GUID_SAME_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_DISABLED+STARTUP_MATCH_OWNER_CONFIG_WINDOWS_INTERACTIVE_REQUIRED"),
+                             ("HOLD", "PENDING_INTENT_PRESENT+UNKNOWN_NO_GUID_WEAK_EVIDENCE+TASK_READY+PEND_NO_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_NEVER_RAN+LOG_EMPTY"),
+                             ("HOLD", "PENDING_INTENT_PRESENT+UNKNOWN_EVIDENCE_UNAVAILABLE+TASK_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_MATCH_PROCESS_UNVERIFIED+RUN_ABSENT+HIST_EXIT_2+LOG_NO_MATCH")):
+            native = {"status": status, "code": code, "operation": "wakehub_supervisor_task_probe",
+                      "issue_number": 17, "source_sha": self.SHA, "remote_shell_enabled": False,
+                      "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE"}
+            append_migrated_case("read", "wakehub_supervisor_task_probe", "_probe_protected_supervisor_task",
+                                 native, "task_probe_" + code)
+
+        harness = r"""
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const path = require('path');
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+const run = new AsyncFunction('require', 'context', 'github', 'core', 'process', input.script);
+(async () => {
+  const results = [];
+  for (const c of input.cases) {
+    const posted = [], errors = [];
+    const read = name => {
+      if (name !== path.join(c.env.RUNNER_TEMP, c.file)) throw new Error('file absent');
+      return c.raw;
+    };
+    const fakeRequire = name => name === 'fs' ? {
+      lstatSync: p => ({isFile: () => true, nlink: 1, size: Buffer.byteLength(read(p), 'utf8')}),
+      readFileSync: read,
+    } : require(name);
+    await run(fakeRequire, c.ctx, {rest: {issues: {createComment: async row => posted.push(row)}}},
+      {setFailed: code => errors.push(code)}, {env: c.env});
+    results.push({name: c.name, posted, errors});
+  }
+  console.log(JSON.stringify(results));
+})().catch(() => { process.exitCode = 1; });
+"""
+        result = subprocess.run([node, "-e", harness], input=encode({"script": script, "cases": cases}),
+                                capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+        results = json.loads(result.stdout)
+        self.assertEqual(len(results), len(cases))
+        for case, observed in zip(cases, results):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(observed["name"], case["name"])
+                if case["accept"]:
+                    self.assertEqual(observed["errors"], [])
+                    self.assertEqual(len(observed["posted"]), 1)
+                    post = observed["posted"][0]
+                    self.assertEqual(post["issue_number"], 17)
+                    header, body = post["body"].split("\n", 1)
+                    self.assertEqual(header, "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1")
+                    self.assertEqual(json.loads(body), case["expected"])
+                else:
+                    self.assertEqual(observed["posted"], [])
+                    self.assertEqual(observed["errors"], ["INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT"])
+
     def test_invalid_output_and_missing_workflow_binding_stop_before_effect(self):
         mode = "write"
         with self.dispatch(mode, "git_sync_main") as (payload, env, output), patch.object(hostops, "_sync_main") as native:
@@ -4105,35 +4296,6 @@ class PersonalCdp9444ConfigRegistryTests(unittest.TestCase):
         cases.append({"name": "legacy_projection_isolation", "body": encode(legacy),
                       "request": encode({"schema": hostops.SCHEMA, "operation": "inventory", "parameters": {}}),
                       "expected": {"status": "OBSERVED", "operation": "inventory"}})
-        supervisor_request = encode({"schema": hostops.SCHEMA, "operation": "deploy_wakehub_supervisor",
-                                     "parameters": {}})
-        for code, status in (
-            ("SUPERVISOR_STARTED_HEALTH_OBSERVED", "OBSERVED"),
-            ("SUPERVISOR_REUSED_HEALTH_OBSERVED", "OBSERVED"),
-            ("SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED", "OBSERVED"),
-            ("SUPERVISOR_START_UNKNOWN", "HOLD"),
-            ("SUPERVISOR_TASK_CONFLICT", "HOLD"),
-            ("SUPERVISOR_START_NOT_ATTEMPTED", "HOLD"),
-            ("CDP_PROTOCOL_UNAVAILABLE", "HOLD"),
-            ("SUPERVISOR_STARTED_HEALTH_OBSERVED+PROFILE_LOCK_HOLD", "HOLD"),
-            ("SUPERVISOR_REUSED_HEALTH_OBSERVED+FOREIGN_PORT_OWNER", "HOLD"),
-            ("LOCAL_CONFIG_REQUIRED", "HOLD"),
-            ("LOCAL_CONFIG_STALE", "HOLD"),
-            ("LOCAL_CONFIG_AMBIGUOUS", "HOLD"),
-            ("PRIVATE_CONFIG_PATH", "HOLD"),
-        ):
-            native = hostops._supervisor_receipt(code, 17, "f" * 40)
-            expected = {
-                "status": status, "code": "SUPERVISOR_RUNTIME_UNAVAILABLE" if code.startswith("PRIVATE") else code,
-                "operation": "deploy_wakehub_supervisor", "issue_number": 17, "source_sha": "f" * 40,
-                "approval_channel": "OWNER_GITHUB_COMMENT", "remote_shell_enabled": False,
-                "arbitrary_shell_enabled": False, "exact_chat_verified": False, "wake_sent": False,
-            }
-            self.assertEqual(native, expected)
-            local_evidence = {"chrome_health": "PRIVATE", "effect_state": "PRIVATE", "pid": 123, "mode": "PRIVATE",
-                              "config": {"private_token": "PRIVATE"}, "source_digest": "PRIVATE"}
-            cases.append({"name": code, "body": encode({**native, **local_evidence}),
-                          "request": supervisor_request, "expected": expected})
         config_probe = "wakehub_supervisor_config_probe"
         probe_request = encode({"schema": hostops.SCHEMA, "operation": config_probe, "parameters": {}})
         for status, code in (("OBSERVED", "LEGACY_9444_VERIFIED"),
@@ -4142,30 +4304,6 @@ class PersonalCdp9444ConfigRegistryTests(unittest.TestCase):
                         "issue_number": 17, "source_sha": "f" * 40, "remote_shell_enabled": False,
                         "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE"}
             cases.append({"name": code, "body": encode(expected), "request": probe_request, "expected": expected})
-        task_probe = "wakehub_supervisor_task_probe"
-        task_probe_request = encode({"schema": hostops.SCHEMA, "operation": task_probe, "parameters": {}})
-        for status, code in (("OBSERVED", "TASK_READY"),
-                             ("OBSERVED", "TASK_INSTANCE_PRESENT"),
-                             ("OBSERVED", "TASK_INSTANCE_PRESENT+CHROME_OBSERVATION_HOLD+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
-                             ("OBSERVED", "TASK_INSTANCE_PRESENT+POWERSHELL_UNAVAILABLE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
-                             ("OBSERVED", "TASK_INSTANCE_PRESENT+ACTIVE_SOURCE_BATCH_TIMEOUT+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
-                             ("HOLD", "TASK_MISSING"),
-                             ("HOLD", "TASK_DACL_REPR_MISMATCH"),
-                             ("HOLD", "TASK_PRIOR_BOOTSTRAP_READY"),
-                             ("HOLD", "PENDING_INTENT_PRESENT_TASK_READY"),
-                             ("HOLD", "PENDING_INTENT_PRESENT+TASK_EXITED_NO_HEALTH+TASK_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_EXIT_2"),
-                             ("HOLD", "PENDING_INTENT_PRESENT+RUNEX_RETURNED_EXIT_UNPROVEN+TASK_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_NO_MATCH"),
-                             ("HOLD", "PENDING_INTENT_PRESENT+RUNEX_RETURNED_EXIT_UNPROVEN+TASK_PRIOR_BOOTSTRAP_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_DISABLED+STARTUP_UNCORRELATED_ARGV_NONCE_NONCE_UNSUBSTITUTED"),
-                             ("HOLD", "PENDING_INTENT_PRESENT+RUNEX_RETURNED_EXIT_UNPROVEN+TASK_READY+PEND_WITH_GUID_SAME_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_EXIT_2+LOG_DISABLED+STARTUP_MATCH_OWNER_CONFIG_WINDOWS_INTERACTIVE_REQUIRED"),
-                             ("HOLD", "PENDING_INTENT_PRESENT+UNKNOWN_NO_GUID_WEAK_EVIDENCE+TASK_READY+PEND_NO_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_ABSENT+RUN_ABSENT+HIST_NEVER_RAN+LOG_EMPTY"),
-                             ("HOLD", "PENDING_INTENT_PRESENT+UNKNOWN_EVIDENCE_UNAVAILABLE+TASK_READY+PEND_WITH_GUID_PRIOR_SRC+MUTEX_INACTIVE+HEALTH_MATCH_PROCESS_UNVERIFIED+RUN_ABSENT+HIST_EXIT_2+LOG_NO_MATCH")):
-            expected = {"status": status, "code": code, "operation": task_probe,
-                        "issue_number": 17, "source_sha": "f" * 40, "remote_shell_enabled": False,
-                        "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE"}
-            leaked = {**expected, "xml": "PRIVATE_SECRET", "sddl": "PRIVATE_SECRET",
-                      "sid": "PRIVATE_SECRET", "instance_guid": "PRIVATE_SECRET", "nonce": "PRIVATE_SECRET"}
-            cases.append({"name": "task_probe_" + code, "body": encode(leaked),
-                          "request": task_probe_request, "expected": expected})
         recover_op = "recover_wakehub_supervisor_health_only"
         recover_request = encode({"schema": hostops.SCHEMA, "operation": recover_op, "parameters": {}})
         for code, status in (
