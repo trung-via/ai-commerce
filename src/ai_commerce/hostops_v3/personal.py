@@ -39,6 +39,8 @@ from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, HTTPSHand
 
 REPO = "trung-via/ai-commerce"
 OWNER = "trung-via"
+_REPOSITORY_ID = 1435558901
+_OWNER_ID = 301941572
 SCHEMA = "ai-commerce.personal-hostops.v1"
 READ_TITLE = "[HOSTOPS READ] "
 WRITE_TITLE = "[HOSTOPS WRITE] "
@@ -57,7 +59,7 @@ _CLEAN_TASK_RESET = "reset_clean_9444_tasks"
 _CLEAN_TASK_WRITES = (_CLEAN_AUTOSTART, _CLEAN_DEMAND_MIGRATION, _CLEAN_TASK_RESET)
 _SUPERVISOR_DEPLOY = "deploy_wakehub_supervisor"
 _PROJECT_EF02_SELECTION = {
-    "repository_id": 1435558901, "creator_id": 301941572, "workflow_id": 405242924,
+    "repository_id": _REPOSITORY_ID, "creator_id": _OWNER_ID, "workflow_id": 405242924,
     "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_",
 }
 _SUPERVISOR_RECOVER_HEALTH_ONLY = "recover_wakehub_supervisor_health_only"
@@ -71,6 +73,8 @@ _PROJECT_DISPATCH = "WakeHubProjectActivation.v1"
 _PROJECT_ACTIVATION_MAX_EVENT_BYTES = 26_214_400
 _SUPERVISOR_CONFIG_PROBE = "wakehub_supervisor_config_probe"
 _SUPERVISOR_TASK_PROBE = "wakehub_supervisor_task_probe"
+_BOUND_PERSONAL_RESULT_PREFIX = "personal-hostops-result-"
+_BOUND_PERSONAL_OPERATIONS = ("git_sync_main", _SUPERVISOR_DEPLOY, _SUPERVISOR_TASK_PROBE)
 _CLEAN_RUNTIME_PROBE = "clean_9444_runtime_probe"
 _CLEAN_1270_FORENSIC_READ = "clean_9444_1270_forensic_read"
 _A10_READINESS = "a10_codex_native_readiness"
@@ -9261,6 +9265,63 @@ def perform(request):
     deny("OPERATION_DENIED")
 
 
+def _bind_personal_dispatch(event, request, mode, output):
+    operation = request["operation"]
+    if operation not in _BOUND_PERSONAL_OPERATIONS:
+        deny("PROTECTED_HOSTOPS_ONLY")
+    event_name = "issues" if mode == "read" else "issue_comment"
+    _require_protected_clean_runner(event_name, reconcile=operation == _SUPERVISOR_DEPLOY)
+    sha = _protected_clean_workflow_sha()
+    env = os.environ
+    run_id, attempt = env.get("GITHUB_RUN_ID", ""), env["GITHUB_RUN_ATTEMPT"]
+    temp = _exec_v1_runner_temp()
+    if (env.get("HOSTOPS_NATIVE_WORKFLOW_SHA") != sha
+            or any(re.fullmatch(r"[1-9][0-9]{0,19}", value) is None for value in (run_id, attempt))
+            or Path(env.get("RUNNER_TEMP", "")) != temp
+            or output != temp / f"{_BOUND_PERSONAL_RESULT_PREFIX}{run_id}-{attempt}.json"
+            or not _exec_v1_no_reparse(output)):
+        deny("PROTECTED_HOSTOPS_ONLY")
+
+    repo, issue = event["repository"], event["issue"]
+    number, issue_id = request["issue_number"], issue.get("id")
+    issue_url = f"https://api.github.com/repos/{REPO}/issues/{number}"
+    repo_id = repo.get("id")
+    owner_ids = (repo["owner"].get("id"), issue["user"].get("id"), event["sender"].get("id"))
+    if (type(repo_id) is not int or repo_id != _REPOSITORY_ID
+            or any(type(value) is not int or value != _OWNER_ID for value in owner_ids)
+            or env.get("GITHUB_REPOSITORY_ID") != str(_REPOSITORY_ID)
+            or env.get("GITHUB_REPOSITORY_OWNER_ID") != str(_OWNER_ID)
+            or any(type(value) is not int or not 0 < value <= 2**53 - 1 for value in (issue_id, number))
+            or issue.get("url") != issue_url):
+        deny("PROTECTED_HOSTOPS_ONLY")
+
+    comment_id = created = updated = None
+    if mode == "write":
+        comment = event["comment"]
+        comment_id, created, updated = comment.get("id"), comment.get("created_at"), comment.get("updated_at")
+        author_id = comment["user"].get("id")
+        if (type(comment_id) is not int or not 0 < comment_id <= 2**53 - 1
+                or type(author_id) is not int or author_id != _OWNER_ID or comment.get("issue_url") != issue_url
+                or type(created) is not str
+                or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", created) is None
+                or created != updated):
+            deny("EXACT_WRITE_APPROVAL_REQUIRED")
+        datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ")
+    elif event.get("comment") is not None:
+        deny("READ_EVENT_DENIED")
+
+    return {
+        "operation": operation, "repository_id": repo_id, "repository_owner_id": owner_ids[0],
+        "issue_id": issue_id, "issue_number": number,
+        "request_sha256": hashlib.sha256(issue["body"].encode("utf-8")).hexdigest(),
+        "event_name": event_name, "workflow_ref": env["GITHUB_WORKFLOW_REF"],
+        "workflow_sha": env["HOSTOPS_NATIVE_WORKFLOW_SHA"], "source_sha": sha,
+        "run_id": run_id, "run_attempt": attempt,
+        "approval_comment_id": comment_id, "approval_comment_created_at": created, "approval_comment_updated_at": updated,
+        "approval_channel": "OWNER_GITHUB_COMMENT" if mode == "write" else "CHATGPT_TO_AI_COMMERCE_ISSUE",
+    }
+
+
 def main():
     if sys.argv[1:2] == ["--hostops-exec-v1"]:
         return hostops_exec_v1_cli(sys.argv[2:])
@@ -9268,13 +9329,29 @@ def main():
     parser.add_argument("--mode", choices=("read", "write"), required=True)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
+    with ExitStack() as receipt_files:
+        return _run_personal_operation(args, receipt_files)
+
+
+def _run_personal_operation(args, receipt_files):
+    output = Path(args.output)
+    bound_output = output.name.lower().startswith(_BOUND_PERSONAL_RESULT_PREFIX)
+    receipt_stream = None
     result = {"status": "BLOCKED", "code": "UNKNOWN", "remote_shell_enabled": False}
     try:
         if os.name != "nt":
             deny("WINDOWS_ONLY")
-        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
-            event = json.load(stream)
+        if bound_output:
+            event_path = _fixed_runner_event_path(os.environ["GITHUB_EVENT_PATH"], os.environ)
+            event = _exec_v1_read_event(event_path, max_bytes=_PROJECT_ACTIVATION_MAX_EVENT_BYTES)
+        else:
+            with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+                event = json.load(stream)
         request = parse_event(event, args.mode)
+        if bound_output:
+            binding = _bind_personal_dispatch(event, request, args.mode, output)
+            # An existing receipt, including an incomplete one, blocks this run/attempt.
+            receipt_stream = receipt_files.enter_context(output.open("x", encoding="utf-8"))
         # The runtime probe emits its own closed receipt with a validated SHA.
         if request["operation"] == _A10_READINESS:
             result = _protected_a10_readiness(request["issue_number"])
@@ -9290,7 +9367,6 @@ def main():
             result = _enroll_protected_supervisor_chat(event)
         elif request["operation"] == _SUPERVISOR_ACTIVATE_PROJECT:
             result = _project_activation_receipt(request, event)
-            output = Path(args.output)
             if os.environ.get(_PROJECT_DISPATCH_ENV) == _PROJECT_DISPATCH:
                 return _write_project_activation(event, result, output)
             # The older job can report a closed HOLD through its fixed receipt only.
@@ -9323,10 +9399,19 @@ def main():
         result["code"] = str(exc)
     except (OSError, ValueError, KeyError, TypeError, UnicodeError):
         result["code"] = "RUN_ERROR_CHECK_STATE_NO_RETRY"
-    output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n",
-                      encoding="utf-8")
+    if bound_output:
+        if receipt_stream is None:
+            return 2
+        result.update(binding)
+        try:
+            receipt_stream.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
+            receipt_stream.flush()
+        except OSError:
+            return 2
+    else:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n",
+                          encoding="utf-8")
     return 0 if result["status"] == "OBSERVED" else 2
 
 
