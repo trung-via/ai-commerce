@@ -7,7 +7,7 @@ Private SQLite durability, provenance checks, actual A03 consumer and P0
 receipt validation execute normally. No Git, browser, login or external writes.
 """
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import datetime, timezone
 import faulthandler
@@ -10304,6 +10304,111 @@ def test_protected_project_ticks_use_the_selected_config_and_explicit_observatio
     assert not f.supervisor.requests
 
 
+@pytest.mark.parametrize("drift", ["agy", "journal", "chrome", "source"])
+def test_protected_project_tick_reads_approved_issue_append_without_replacing_launch(
+        synthetic_project_activation, monkeypatch, drift):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    launch_pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    launch = dict(source_sha=f.registration.source_sha, source_digest="a" * 64, config_digest=launch_pin,
+                  desktop=f.desktop, session=f.owner[1], sid=f.owner[2], config=str(f.config),
+                  nonce="b" * 32, comment=23, instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52")
+    f.deployment["Run"] = json.dumps(launch)
+    pin = None
+    review = []
+    health = []
+    current = r._read_runtime_config(f.config, f.root)
+    journal, registration, principal = current.journal, current.registration, current.principal
+    with journal.locked(registration):
+        pass
+    issuer = {"id": 301941572, "login": "trung-via", "type": "User"}
+    api = f"{r._API}/repos/{r.REPOSITORY}"
+    url = f"{api}/issues/42"
+    objective = "https://github.com/trung-via/ai-commerce/issues/42"
+    issue = {"id": 2042, "number": 42, "user": issuer, "url": url, "html_url": objective,
+             "repository_url": api, "title": "[WAKEHUB REVIEW] Fixture", "body": "Exact owner request",
+             "created_at": "2026-12-04T00:00:02Z", "state": "open", "comments": 0}
+    repo = {"id": 1435558901, "full_name": r.REPOSITORY, "owner": issuer, "private": False}
+    monkeypatch.setenv("AI_COMMERCE_GITHUB_READ_TOKEN", "fixture-read-only")
+
+    def authenticated_read(target, token, **_):
+        assert token == "fixture-read-only"
+        return {api: repo, url: issue}[target]
+
+    monkeypatch.setattr(r.GitHubIssueCreatedSource, "_read_json", staticmethod(authenticated_read))
+    monkeypatch.setattr(r._SupervisorChrome, "run_once", lambda *_a, **_k: r.Result(
+        "HOLD", "CHROME_ABSENT", "SOURCE_ONLY"))
+    monkeypatch.setattr(r, "_deployment_health", lambda deployment: (
+        lambda code: health.append((deployment.copy(), code)), lambda *_: None))
+
+    def observe_demand(chrome, _):
+        with journal._registered_snapshot(registration, principal) as (db, _, decisions, _):
+            demands = db.execute("SELECT decision_id FROM decision_demands").fetchall() if decisions else ()
+        for (decision_id,) in demands:
+            packet = journal.build_continuity_packet(registration, pin["execution_id"], decision_id,
+                                                     principal=principal)
+            with journal._registered_snapshot(registration, principal) as (db, _, _, _):
+                review.append(r._project_wake_preview(db, chrome.runtime.registration, packet))
+        return r.Result("HOLD", "PROJECT_DECISION_WAITING", "SOURCE_ONLY")
+
+    monkeypatch.setattr(r, "_run_project_wake", observe_demand)
+    monkeypatch.setattr(r, "_supervisor_slot", lambda *_: nullcontext())
+    clock = 0
+    external_refs = r._validate_config_references
+    monkeypatch.setattr(r, "_validate_config_references", lambda *args: (
+        [{"changed": True}] if drift == "chrome" and clock >= 5 else external_refs(*args)))
+
+    def publish(params, approved):
+        project, old, target, added = r._project_issue_config_delta(f.config, f.root, f.owner, params, approved)
+        r._install_project_file(f.config, f.root, principal, target,
+                                lambda: r._verify_project_issue_bindings(project, added, approved),
+                                expected_issue_config_predecessor=(old, params, approved))
+        f.deployment["Run"] = json.dumps(dict(launch, project_issue_config={
+            "sha256": r.bytes_digest(target), "digest": r.digest([str(f.config), json.loads(target)]),
+            "approval": digest([params, approved]),
+        }))
+
+    def wait(seconds):
+        nonlocal clock, pin
+        clock += 1
+        if clock == 1:
+            publish({"standing_issue": {"repository_id": repo["id"], "creator_id": issuer["id"],
+                                        "title_prefix": "[WAKEHUB REVIEW] "}}, "2026-12-04T00:00:01Z")
+            assert "owner_decision_ingress" not in json.loads(f.config.read_bytes())
+        if clock == 2:
+            request = r.ExecutionRequest("issue-reload-fixture", objective, "brain", "review")
+            execution = journal.admit_execution(registration, request, principal=principal)
+            identity = r.SourceIdentity(r._ISSUE, r.REPOSITORY, issue["id"], repository_id=repo["id"])
+            creation = r.IssueCreated(issue["number"], issuer["id"], issue["created_at"])
+            pin = {"execution_id": execution, "issue_id": identity.object_id, "issue_number": issue["number"],
+                   "request_sha256": digest(asdict(request)), "body_sha256": r.bytes_digest(issue["body"].encode()),
+                   "source_sha256": digest({"identity": asdict(identity), "creation": asdict(creation)}),
+                   "continuation_consumer": "brain", "request_decision": True}
+            publish({"owner_decision_ingress": {"schema": r._OWNER_DECISION_SCHEMA, "repository_id": repo["id"],
+                                                  "owner_id": issuer["id"], "bindings": [pin]}},
+                    "2026-12-04T00:00:03Z")
+        if clock == 5:
+            raw = json.loads(f.config.read_bytes())
+            if drift == "agy":
+                raw["ui_delivery"]["agy"]["skill_sha256"] = "c" * 64
+            if drift == "journal":
+                raw["journal"] = str(f.journal.with_name("other.sqlite3"))
+            if drift in ("agy", "journal"):
+                f.config.write_text(json.dumps(raw), encoding="utf-8")
+            if drift == "source":
+                f.deployment["Run"] = json.dumps(dict(json.loads(f.deployment["Run"]), source_sha="d" * 40))
+        return False
+
+    monkeypatch.setattr(r, "monotonic", lambda: clock)
+    monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    result = r.run_supervisor(f.config, f.root, _deployment=launch, max_ticks=6, idle_seconds=1)
+    assert result.code == "LOCAL_CONFIG_CHANGED"
+    assert review == [{"next_action": "REVIEW", "objective_ref": objective,
+                       "request_sha256": pin["body_sha256"], "provenance": r._ISSUE_EVIDENCE}]
+    assert all(pins == launch for pins, _ in health)
+    assert not f.supervisor.requests
+
+
 @pytest.mark.parametrize("legacy", ["settings", "preparation-only", "absent"])
 def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
         synthetic_project_activation, capsysbinary, monkeypatch, legacy):
@@ -11598,7 +11703,7 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setattr(personal, "ROOTS", {"workspace": f.root})
     monkeypatch.setattr(personal, "parse_event", lambda event, _: {
-        "operation": personal._SUPERVISOR_DEPLOY, "issue_number": 17})
+        "operation": personal._SUPERVISOR_DEPLOY, "issue_number": 17, "parameters": {}})
     monkeypatch.setattr(personal, "_require_protected_clean_runner", lambda *args, **kwargs: None)
     monkeypatch.setattr(personal, "_protected_clean_workflow_sha", lambda **_: source)
 
@@ -13158,6 +13263,884 @@ def _seed_offline_project_demand(runtime, work):
     return replace(work.demand, execution_id=execution, coverage=(coverage,))
 
 
+@pytest.fixture
+def project_issue_ingress(ingress, monkeypatch):
+    i = ingress
+    selection = r.ProjectSelection("g-p-fixture")
+    registration = replace(i["registration"], binding=replace(
+        i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url))
+    config = {key: i["config"][key] for key in ("schema", "journal", "chrome_config")}
+    config.update(registration=asdict(registration), chrome_lifecycle="demand-start")
+    directory = i["config_path"].parent
+    scope = {"repository_id": 1435558901, "creator_id": 301941572,
+             "not_before": "2026-12-01T00:00:00Z", "title_prefix": "[WAKEHUB REVIEW] "}
+    config["ui_delivery"] = {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._AGY, "standing_issue": scope,
+                             "agy": {"executable": str(directory / "agy.exe"), "workspace": str(directory),
+                                     "executable_sha256": digest("exe"), "skill_sha256": digest("skill")}}
+    config[r._PROJECT_WAKE] = {"schema": r._PROJECT_WAKE_SCHEMA, "project_id": selection.project_id,
+                               "agy_skill_sha256": digest("skill")}
+    bindings = []
+    config["owner_decision_ingress"] = {"schema": "WakeHubOwnerDecisionReceipt.v1",
+                                        "repository_id": 1435558901, "owner_id": 301941572, "bindings": bindings}
+    save = lambda: i["save"](i["config_path"], config)
+    save()
+    runtime = r._read_runtime_config(i["config_path"], i["root"])
+    journal, owner = runtime.journal, runtime.principal
+    with journal.locked(registration):
+        pass
+    root = "https://api.github.com/repos/trung-via/ai-commerce"
+    actor = {"id": 301941572, "login": "trung-via", "type": "User"}
+    repo = {"id": 1435558901, "full_name": "trung-via/ai-commerce", "owner": actor, "private": False}
+    replies, calls = {root: repo}, []
+
+    def timestamp(second):
+        return f"2026-12-05T00:00:{second:02d}Z"
+
+    def read(url, token, *, timeout):
+        assert token == "fixture-read-only-token" and 0 < timeout <= 15
+        calls.append(url)
+        return json.loads(json.dumps(replies[url]))
+
+    monkeypatch.setattr(r.GitHubIssueCreatedSource, "_read_json", staticmethod(read))
+    monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp(timestamp(10))) * 1_000_000_000)
+
+    def bind(*, number=1945, operation=None, bound=False, scope_override=None, objective_override=None):
+        if bound:
+            with journal._registered_snapshot(registration, owner) as (_, _, decisions, _):
+                needs_source = not decisions
+            if needs_source:
+                # Admit an independent owner Issue before writing a decision outbox.
+                seeded = bind(number=1943).submit()
+                assert seeded.classification == "UNCLASSIFIED"
+        read = operation in r._HOSTOPS_READS
+        prefix = "[WAKEHUB REVIEW] " if operation is None else "[HOSTOPS READ] " if read else "[HOSTOPS WRITE] "
+        scope["title_prefix"] = prefix
+        params = {}
+        effect = None
+        if operation == "git_sync_main":
+            params = {"expected_local_sha": "a" * 40, "target_sha": "b" * 40}
+            effect = r.EffectIdentity("hostops", "ai-commerce-personal-workspace", "main")
+        elif operation == "deploy_wakehub_supervisor":
+            effect = r.EffectIdentity("hostops", "wakehub-supervisor", "9444")
+        body = "Exact owner request" if operation is None else json.dumps(
+            {"schema": "ai-commerce.personal-hostops.v1", "operation": operation, "parameters": params})
+        body_sha = hashlib.sha256(body.encode()).hexdigest()
+        objective = f"https://github.com/trung-via/ai-commerce/issues/{number}"
+        url = f"{root}/issues/{number}"
+        identity = r.SourceIdentity("github-issue-created", r.REPOSITORY, 6000 + number, repository_id=repo["id"])
+        issue = replies[url] = {"id": identity.object_id, "number": number, "user": actor.copy(),
+                                "url": url, "html_url": objective, "repository_url": root, "title": prefix + "exact pin",
+                                "body": body, "created_at": timestamp(1), "state": "open", "comments": 0}
+        replies[url + "/comments?per_page=20"] = []
+        creation = r.IssueCreated(number, actor["id"], issue["created_at"])
+        source_sha = digest({"identity": asdict(identity), "creation": asdict(creation)})
+        consumer = "brain" if operation is None else "hostops"
+        intent = None
+        if bound:
+            slot = operation
+            operation_scope = scope_override or f"github-issue:{repo['id']}:{identity.object_id}:{body_sha}"
+            contract = r.NextOperation(consumer, operation_scope, slot, objective_override or objective, effect)
+            with journal.locked(registration, execution_owner=owner) as (txn, _), txn.execution_write(decisions=True) as db:
+                intent = journal._admit_decision_operation(db, contract)
+            execution_id, request = intent.execution_id, intent.operation.request
+        else:
+            request = r.ExecutionRequest(f"fixture:{identity.key}:{body_sha}", objective_override or objective,
+                                         consumer, operation or "review")
+            execution_id = journal.admit_execution(registration, request, principal=owner)
+        binding = {"execution_id": execution_id, "issue_id": identity.object_id, "issue_number": number,
+                   "request_sha256": digest(asdict(request)), "source_sha256": source_sha,
+                   "body_sha256": body_sha, "continuation_consumer": None}
+        bindings.append(binding)
+        save()
+        return SimpleNamespace(issue=issue, identity=identity, binding=binding, request=request,
+                               execution_id=execution_id, operation=operation, params=params, intent=intent,
+                               submit=lambda **kwargs: r.submit_project_issue(i["config_path"], i["root"],
+                                                                               execution_id, **kwargs))
+
+    def publish(f, *, status="OBSERVED", attempt=1, current_source=False, composed_source=False):
+        read = f.operation in r._HOSTOPS_READS
+        event = "issues" if read else "issue_comment"
+        sha, run_id = "c" * 40, 71945
+        if current_source:
+            sha = "e05c7958c5a197512b5213db3e660f414bf5f4f4"
+        issue = f.issue
+        def comment(comment_id, user, body, second):
+            url = f"{root}/issues/comments/{comment_id}"
+            replies[url] = {"id": comment_id, "url": url, "issue_url": issue["url"], "user": user, "body": body,
+                            "created_at": timestamp(second), "updated_at": timestamp(second)}
+            return replies[url]
+
+        approval = None if read else comment(702, actor.copy(), f"APPROVE WRITE #{issue['number']}", 20)
+        approval_time = approval["created_at"] if approval else None
+        workflow = ".github/workflows/issue-ingress.yml"
+        row = {"operation": f.operation, "repository_id": 1435558901, "repository_owner_id": 301941572,
+               "issue_id": issue["id"], "issue_number": issue["number"], "request_sha256": f.binding["body_sha256"],
+               "event_name": event, "workflow_ref": f"trung-via/ai-commerce/{workflow}@refs/heads/main",
+               "workflow_sha": sha, "source_sha": sha, "run_id": str(run_id), "run_attempt": str(attempt),
+               "approval_comment_id": None if read else 702, "approval_comment_created_at": approval_time,
+               "approval_comment_updated_at": approval_time, "remote_shell_enabled": False,
+               "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE" if read else "OWNER_GITHUB_COMMENT", "status": status}
+        witness = None
+        if f.operation == "git_sync_main" and status == "OBSERVED":
+            before, target = f.params["expected_local_sha"], f.params["target_sha"]
+            row.update(branch="main", git_before_sha=before, git_after_sha=target, target_sha=target,
+                       fast_forward_only=True, sync_result="FAST_FORWARDED")
+            comparison = f"{root}/compare/{before}...{target}?per_page=1"
+            witness = replies[comparison] = {"status": "ahead", "ahead_by": 1, "behind_by": 0,
+                                             "base_commit": {"sha": before}, "merge_base_commit": {"sha": before}}
+        elif f.operation == r._HOSTOPS_SNAPSHOT:
+            from ai_commerce.hostops_v3.personal import _wake_journal_section
+
+            if status == "OBSERVED":
+                row["wakehub_snapshot"] = {
+                    "schema": "WakeHubOperationalSnapshot.v1", "observed_at_ms": 1_800_000_000_000,
+                    "journal": _wake_journal_section("CONFIG_UNVERIFIED"),
+                    "supervisor": {"status": "UNAVAILABLE", "task": None, "history": None, "log": None, "health": None},
+                    "cdp_9444": {"status": "UNKNOWN", "code": None, "infrastructure_ready": False, **dict.fromkeys((
+                        "listener_count", "loopback_count", "unexpected_binding_count", "chrome_owned_loopback_count",
+                        "same_session_chrome_count", "devtools_protocol_ok"))},
+                    "ef02": {"status": "UNAVAILABLE", "ef02_01": None, "ef02_02": None,
+                             "manifest_9444": "UNAVAILABLE", "manifest_9333": "UNAVAILABLE"},
+                }
+            else:
+                row["code"] = "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"
+        else:
+            row["code"] = ("TASK_READY" if read else "SUPERVISOR_STARTED_HEALTH_OBSERVED") if status == "OBSERVED" else status
+            if f.operation == "deploy_wakehub_supervisor" and status != "BLOCKED":
+                row.update(arbitrary_shell_enabled=False, exact_chat_verified=False, wake_sent=False)
+        bot = {"id": 41898282, "login": "github-actions[bot]", "type": "Bot"}
+        public = comment(703, bot, "", 32)
+        comments = replies[issue["url"] + "/comments?per_page=20"]
+        comments[:] = [public] if read else [approval, public]
+        issue["comments"] = len(comments)
+        def refresh():
+            public["body"] = "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n" + json.dumps(row, separators=(",", ":"))
+
+        refresh()
+        outcome = "success" if status == "OBSERVED" else "failure"
+        run_url = f"{root}/actions/runs/{run_id}/attempts/{attempt}"
+        run = replies[run_url] = {
+            "id": run_id, "run_attempt": attempt, "workflow_id": 405242924, "path": workflow, "head_branch": "main",
+            "head_sha": sha, "event": event, "status": "completed", "conclusion": outcome, "repository": repo.copy(),
+            "head_repository": repo.copy(), "actor": actor.copy(), "triggering_actor": actor.copy(),
+            "created_at": timestamp(2 if read else 21), "run_started_at": timestamp(22), "updated_at": timestamp(35),
+            "display_title": f"{issue['title']} (#{issue['number']}, {'opened' if read else 'created'})",
+        }
+        native = {"name": "Execute fixed bounded personal operation", "status": "completed", "conclusion": outcome,
+                  "started_at": timestamp(25), "completed_at": timestamp(29)}
+        sanitizer = {"name": "Post sanitized result to same Issue", "status": "completed", "conclusion": "success",
+                     "started_at": timestamp(31), "completed_at": timestamp(33)}
+        job = {"id": 447, "name": "hostops-personal", "head_sha": sha, "run_id": run_id, "run_attempt": attempt,
+               "status": "completed", "conclusion": outcome, "labels": ["self-hosted", "Windows", "ai-commerce-hostops"],
+               "started_at": timestamp(24), "completed_at": timestamp(34), "steps": [native, sanitizer]}
+        replies[run_url + "/jobs?per_page=100"] = {"total_count": 2, "jobs": [
+            {"name": "ef02", "conclusion": "skipped"}, job]}
+        blobs = []
+        workflow_blob, native_blob = (
+            ("13fe5a097a60b2ad88061eed128468a688d28d64", "4b4fd8cdbae1c8f7f6277939333ad47bb2746347")
+            if current_source else
+            ("9910b6f249f50dbf21110f445cb0b40d6ea56a8b", "4bbd9836bd91a1fe694f375aae696ea200df1a24")
+        )
+        if composed_source:
+            workflow_bytes = (Path(r.__file__).resolve().parents[3] / workflow).read_bytes().replace(b"\r\n", b"\n")
+            workflow_blob = hashlib.sha1(f"blob {len(workflow_bytes)}\0".encode("ascii") + workflow_bytes).hexdigest()
+            path = Path(r.__file__).resolve().parents[1] / "hostops_v3" / "personal.py"
+            source_bytes = path.read_bytes().replace(b"\r\n", b"\n")
+            native_blob = hashlib.sha1(f"blob {len(source_bytes)}\0".encode("ascii") + source_bytes).hexdigest()
+        for path, blob in ((workflow, workflow_blob), ("src/ai_commerce/hostops_v3/personal.py", native_blob)):
+            entry = {"path": path, "sha": blob, "type": "file"}
+            replies[f"{root}/contents/{path.rsplit('/', 1)[0]}?ref={sha}"] = [entry]
+            blobs.append(entry)
+        return SimpleNamespace(row=row, refresh=refresh, public=public, approval=approval, witness=witness,
+                               run=run, job=job, native=native, sanitizer=sanitizer, blobs=blobs, run_url=run_url)
+
+    def outbox(execution_id):
+        with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+            return list(journal._continuity_operations(db, execution_id, set()))
+
+    return SimpleNamespace(journal=journal, registration=registration, owner=owner, bind=bind, publish=publish,
+                           calls=calls, replies=replies, repo=repo, scope=scope, config=config, save=save, outbox=outbox,
+                           config_path=i["config_path"], root=i["root"],
+                           runtime=lambda: r._read_runtime_config(i["config_path"], i["root"]))
+
+
+def test_issue_config_delta_appends_without_rewriting_prior_binding_bytes(project_issue_ingress):
+    f = project_issue_ingress
+    earlier = f.bind(number=1944)
+    later = f.bind(number=1945)
+    raw = f.config.copy()
+    scope = raw["owner_decision_ingress"]
+    raw["owner_decision_ingress"] = dict(scope, bindings=[earlier.binding])
+    # Preserve the original whitespace and key order as well as the binding commitment.
+    before = ("\ufeff" + json.dumps(raw, indent=2) + "\r\n").encode("utf-8")
+    params = {"owner_decision_ingress": dict(scope, bindings=[earlier.binding, later.binding])}
+    approved = "2026-12-05T00:00:02Z"
+    after, added = r._project_issue_config_payload(raw, before, params, approved)
+    after_raw = json.loads(after.decode("utf-8-sig"))
+    assert after_raw == dict(raw, owner_decision_ingress=params["owner_decision_ingress"])
+    inserted = ("," + json.dumps([later.binding], sort_keys=True)[1:-1]).encode()
+    assert after.replace(inserted, b"", 1) == before
+    assert len(added) == 1 and added[0].execution_id == later.execution_id
+    r._verify_project_issue_bindings(f.runtime(), added, approved)
+    assert r._project_issue_config_payload(after_raw, after, params, approved) == (after, ())
+    bad = dict(earlier.binding, source_sha256="a" * 64)
+    with pytest.raises(r.RuntimeHold, match="PROJECT_ISSUE_BINDING_CONFLICT"):
+        r._project_issue_config_payload(raw, before, {"owner_decision_ingress": dict(scope, bindings=[bad])},
+                                        approved)
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("cutoff", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+    ("future", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+    ("owner", "ISSUE_CREATOR_UNPROVEN"),
+    ("body", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+    ("request", "OWNER_DECISION_REQUEST_DRIFT"),
+    ("source", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+    ("objective", "PROJECT_ISSUE_ASSESSMENT_REQUEST_DRIFT"),
+    ("outbox", "HOSTOPS_OPERATION_UNBOUND"),
+    ("approved", "HOSTOPS_PREBINDING_UNPROVEN"),
+    ("effect", "HOSTOPS_PREBINDING_UNPROVEN"),
+])
+def test_binding_publication_requires_authenticated_issue_and_prior_request_custody(project_issue_ingress,
+                                                                                      fault, code):
+    f = project_issue_ingress
+    write = fault in ("outbox", "approved", "effect")
+    pin = f.bind(operation=r._HOSTOPS_SYNC if write else None, bound=fault in ("approved", "effect"),
+                 objective_override="An unrelated objective" if fault == "objective" else None)
+    if fault == "cutoff":
+        f.scope["not_before"] = "2026-12-05T00:00:02Z"
+        f.save()
+    if fault == "owner":
+        f.repo["owner"] = dict(f.repo["owner"], id=9)
+    if fault == "body":
+        pin.issue["body"] += "Changed"
+    if fault in ("source", "request"):
+        pin.binding[fault + "_sha256"] = "9" * 64
+    if fault == "approved":
+        f.publish(pin)
+    if fault == "effect":
+        with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _), txn.execution_write() as db:
+            db.execute("UPDATE decision_outbox SET state='UNKNOWN' WHERE operation_id=?", (pin.intent.operation_id,))
+
+    prior = f.journal.path.read_bytes()
+    selected = dict(f.config["owner_decision_ingress"], bindings=[pin.binding])
+    _, bindings = r._project_issue_config_selection({"owner_decision_ingress": selected}, "INVALID_PARAMETERS")
+    added = tuple(r._parse_owner_decision_bindings(bindings).values())
+    approved = "2026-12-05T00:00:01Z" if fault == "future" else "2026-12-05T00:00:03Z"
+    with pytest.raises(r.RuntimeHold, match=code):
+        r._verify_project_issue_bindings(f.runtime(), added, approved)
+    assert f.journal.path.read_bytes() == prior
+
+
+@pytest.mark.parametrize("early_approval", [False, True])
+def test_write_binding_publication_admits_before_ack_and_reconciles_without_effect(project_issue_ingress, early_approval):
+    f = project_issue_ingress
+    pin = f.bind(operation="git_sync_main", bound=True)
+    runtime = f.runtime()
+    binding = r._owner_decision_bindings(runtime)[pin.execution_id]
+    args = (runtime, (binding,), "2026-12-05T00:00:03Z")
+    if early_approval:
+        f.publish(pin)
+        with pytest.raises(r.RuntimeHold, match="HOSTOPS_PREBINDING_UNPROVEN"):
+            r._verify_project_issue_bindings(*args, admit_writes=True)
+        assert f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner) == ()
+        assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+        return
+    r._verify_project_issue_bindings(*args, admit_writes=True)
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        proof, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (pin.identity.key,)).fetchone()
+        assert json.loads(proof)["operation_id"] == pin.intent.operation_id
+        assert json.loads(proof)["receipt"] is None
+    assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+    receipt = f.publish(pin)
+    assert json.loads(proof)["admitted_at"] < r._timestamp(receipt.approval["created_at"])
+    # Lost binding-publication reply after approval: read exact existing proof,
+    # do not re-admit, re-authorize or reconcile the WRITE effect here.
+    r._verify_project_issue_bindings(*args, admit_writes=True)
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        assert db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                          (pin.identity.key,)).fetchone() == (proof,)
+    assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+    assert pin.submit(receipt_comment_id=703).operation.state == "OBSERVED_COMPLETION"
+
+
+def test_exact_project_issue_composes_execution_coverage_preview_and_revalidation(project_issue_ingress):
+    f = project_issue_ingress
+    pin = f.bind()
+    accepted = pin.submit(request_decision=True)
+    assert accepted == pin.submit(request_decision=True)
+    assert accepted.classification == "DECISION_NEEDED" and accepted.operation is None
+    evidence, = f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+    assert evidence.coverage == accepted.coverage
+    assert evidence.lineage == r.ExecutionLineage(
+        r.ExecutionAlias("github_issue", (1435558901, pin.issue["id"])),
+        "OWNER_ISSUE_REQUEST_BOUND", pin.execution_id)
+    packet = f.journal.build_continuity_packet(f.registration, pin.execution_id, accepted.decision_id, principal=f.owner)
+    row, = json.loads(packet.context)["source_evidence"]["rows"]
+    assert row["event"]["payload_sha256"] == pin.binding["source_sha256"]
+    assert row["body_sha256"] == pin.binding["body_sha256"]
+    pin_requests = []
+    def observe(txn, data, guard):
+        pin_requests.append(r._project_wake_preview(txn.connection, f.registration, packet))
+        assert r._project_ef02_progress(txn.connection, f.registration, "0" * 64, frozenset(),
+                                       execution=True, decisions=True) == (set(), set(), set(), set())
+        assert txn.connection.execute("SELECT COUNT(*) FROM execution_attempts").fetchone() == (0,)
+        return r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
+
+    chrome = SimpleNamespace(runtime=f.runtime(), demand=observe)
+    health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
+    assert r._run_project_wake(chrome, health).code == "CHROME_ABSENT"
+    assert pin_requests == [{"next_action": "REVIEW", "objective_ref": pin.issue["html_url"],
+                             "request_sha256": pin.binding["body_sha256"], "provenance": r._ISSUE_EVIDENCE}]
+    selection = chrome.runtime.project
+    reservation_id = r._ProjectReservation.id_for(packet, selection)
+    doorbell = r._ProjectDoorbell.for_packet(f.registration.binding, selection, reservation_id, packet,
+                                            continuation=pin_requests[0])
+    frozen = r._ProjectReservation(selection, "PRE_SEND", payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
+    pin.issue["body"] += " changed"
+    assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+    assert len(pin_requests) == 1
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        r._write_project_wake(txn, packet, frozen, start=True, create_table=True)
+    assert r._run_project_wake(chrome, health).code == "CHROME_ABSENT"
+    assert len(pin_requests) == 1
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        assert txn.connection.execute("SELECT decision_id, packet_id, record FROM project_wakes").fetchall() == [
+            (packet.decision_id, packet.packet_id, frozen.record())]
+        assert r._project_request(txn.connection, f.registration, packet, frozen) == doorbell
+
+
+@pytest.mark.parametrize("drift", ["identity", "body", "owner", "cutoff", "route", "request", "creation", "grant",
+                                  "ambiguous"])
+def test_exact_project_issue_refuses_drift(project_issue_ingress, drift):
+    f = project_issue_ingress
+    pin = f.bind()
+    if drift == "identity":
+        pin.issue["id"] += 1
+    elif drift == "body":
+        pin.issue["body"] += " changed"
+    elif drift == "owner":
+        f.repo["owner"] = dict(f.repo["owner"], id=77)
+    elif drift == "cutoff":
+        f.scope["not_before"] = "2026-12-05T00:00:02Z"
+    elif drift == "route":
+        f.config["registration"]["source_sha"] = "d" * 40
+    elif drift == "request":
+        pin.binding["request_sha256"] = digest("wrong ExecutionRequest")
+    elif drift == "creation":
+        pin.binding["source_sha256"] = digest("wrong creation")
+    elif drift == "grant":
+        f.config["ui_delivery"].pop("standing_issue")
+    else:
+        f.config["owner_decision_ingress"]["bindings"].append(pin.binding.copy())
+    f.save()
+    with pytest.raises(r.RuntimeHold):
+        pin.submit(request_decision=True)
+    assert f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner) == ()
+
+
+def test_project_issue_legacy_proof_stays_unbound(project_issue_ingress):
+    f = project_issue_ingress
+    pin = f.bind()
+    creation = r.IssueCreated(pin.issue["number"], f.scope["creator_id"], pin.issue["created_at"])
+    issue = r.IssueRegistration(pin.identity, creation, f.registration.source_sha, f.registration.marker)
+    with pytest.raises(r.RuntimeHold, match="ISSUE_REGISTRATION_ROUTE_DRIFT"):
+        issue.check_route(f.registration)
+    event = r.SourceEvent(pin.identity, pin.binding["source_sha256"], issue)
+    key = pin.identity.key
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+        data["events"][key] = {"event": {"kind": "github-issue-created", "payload_sha256": event.payload_sha256,
+                                       "registration": asdict(issue)}, "status": "PENDING",
+                               "code": r._ISSUE_ACCEPTED, "history": ["PENDING"], "evidence": {}}
+        data["source_identities"][key] = (key, asdict(pin.identity))
+        assert txn.stage_execution_source(data, event, None)
+        txn.write(data)
+    with pytest.raises(r.RuntimeHold, match="PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND"):
+        pin.submit(request_decision=True)
+    evidence, = f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+    assert evidence.lineage.execution_id is None and evidence.lineage.code == "OWNER_REQUEST_PRODUCER_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("operation", ["git_sync_main", "deploy_wakehub_supervisor", "wakehub_supervisor_task_probe"])
+def test_exact_hostops_receipt_reconciles_existing_child_execution(project_issue_ingress, operation):
+    f = project_issue_ingress
+    parent = f.bind(number=1944)
+    demand = parent.submit(request_decision=True)
+    pin = f.bind(operation=operation, bound=True)
+    plan = f.journal.record_decision_plan(f.registration, r.DecisionProposal(
+        demand.decision_id, 1, digest("exact operation fixture"), next_operation=pin.intent.operation),
+        principal=f.owner)
+    assert plan.operation == pin.intent
+    initial = pin.submit()
+    assert initial.operation == pin.intent and initial.operation.state == "PENDING_INTENT"
+    receipt = f.publish(pin)
+    f.calls.clear()
+    accepted = pin.submit(receipt_comment_id=703)
+    assert 6 <= len(f.calls) <= 9 and receipt.run_url in f.calls
+    assert receipt.run_url + "/jobs?per_page=100" in f.calls
+    assert accepted.classification == "RECORD_ONLY" and accepted.coverage == initial.coverage
+    assert accepted.operation == replace(pin.intent, state="OBSERVED_COMPLETION")
+    outbox, = f.outbox(pin.execution_id)
+    assert outbox["receipt_sha256"] == accepted.receipt_sha256 and outbox["state"] == "OBSERVED_COMPLETION"
+    packet = f.journal.build_continuity_packet(f.registration, parent.execution_id, demand.decision_id, principal=f.owner)
+    assert json.loads(packet.context)["outbox"]["rows"] == [outbox]
+    assert pin.submit(receipt_comment_id=703) == accepted
+    assert f.outbox(pin.execution_id) == [outbox]
+    conflicting = dict(receipt.public, id=704, url=receipt.public["url"][:-3] + "704")
+    f.replies[conflicting["url"]] = conflicting
+    with pytest.raises(r.RuntimeHold, match="HOSTOPS_RECEIPT_CONFLICT"):
+        pin.submit(receipt_comment_id=704)
+    assert f.outbox(pin.execution_id) == [outbox]
+
+
+@pytest.fixture
+def project_issue_supervisor(project_issue_ingress, monkeypatch):
+    f = project_issue_ingress
+    health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
+    clock = SimpleNamespace(now=0)
+
+    def wait(seconds):
+        clock.now += seconds
+        return False
+
+    def no_demand(*args):
+        pytest.fail("Issue intake must not enter Chrome demand")
+
+    monkeypatch.setattr(r, "_supervisor_slot", nullcontext)
+    monkeypatch.setattr(r, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    monkeypatch.setattr(r, "_compose_supervisor_chrome", lambda runtime, stop: SimpleNamespace(
+        runtime=runtime, run_once=lambda **kwargs: health, demand=no_demand,
+        demand_health=None, evaluated_start=False))
+    f.run = lambda ticks=2: r.run_supervisor(f.config_path, f.root, max_ticks=ticks, idle_seconds=1)
+    return f
+
+
+def test_registered_tick_selects_one_owner_requested_issue_assessment(project_issue_supervisor, monkeypatch):
+    f = project_issue_supervisor
+    pin = f.bind()
+    pin.binding["request_decision"] = True
+    f.save()
+    inventory = SimpleNamespace()
+    displayed = []
+    monkeypatch.setattr(r, "_compose_supervisor_chrome", lambda runtime, stop: SimpleNamespace(
+        runtime=runtime, stop=stop, run_once=lambda **kwargs: r.Result("HOLD", "CHROME_OWNED", "GITHUB_AUTHENTICATED"),
+        demand_health=None, evaluated_start=False, _route_snapshot=lambda txn: (None,) * 6,
+        sender=SimpleNamespace(adapter=SimpleNamespace(inventory=inventory))))
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda *_: False)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
+    monkeypatch.setattr(r, "_owned_chrome_process", lambda *_: ("2" * 64, 7))
+    monkeypatch.setattr(r, "_same_project_browser", lambda first, current: first == current)
+    with f.journal.locked(f.registration) as (txn, _):
+        txn.write_chrome({"scope": "1" * 64, "process": "2" * 64, "launch": None}, migrate=True)
+
+    def observe(adapter, *, binding, selection, message, revalidate, capture, **kwargs):
+        revalidate()
+        assert adapter.inventory is inventory and selection == f.runtime().project
+        assert binding.chat_url == selection.project_url and kwargs["document"] is None
+        displayed.append(message)
+        return r.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
+    assert f.run(3).code == "PROJECT_SURFACE_UNVERIFIED"
+    message, = displayed
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        db = txn.connection
+        decision_id, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        demand = f.journal._read_decision_demand(db, decision_id)
+        packet_id, raw = db.execute("SELECT packet_id, record FROM project_wakes").fetchone()
+        packet = f.journal._read_continuity_packet(db, packet_id)
+        frozen = r._ProjectReservation.read(raw, None)
+        assert demand.execution_id == pin.execution_id and demand.classification == "DECISION_NEEDED"
+        assert demand.coverage[0].identity == pin.identity and packet.decision_id == demand.decision_id
+        assert r._project_wake_preview(db, f.registration, packet) == {
+            "next_action": "REVIEW", "objective_ref": pin.issue["html_url"],
+            "request_sha256": pin.binding["body_sha256"], "provenance": r._ISSUE_EVIDENCE,
+        }
+        assert r._project_request(db, f.registration, packet, frozen).canonical_bytes == message.encode("ascii")
+
+    pin.issue["body"] += " changed"
+    assert f.run(1).code == "PROJECT_RESERVATION_SCOPE_CHANGED"
+    assert len(displayed) == 1
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        assert txn.connection.execute("SELECT decision_id FROM decision_demands").fetchall() == [(decision_id,)]
+        assert txn.connection.execute("SELECT packet_id, record FROM project_wakes").fetchall() == [(packet_id, raw)]
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("absent", r._ISSUE_ACCEPTED),
+    ("false", r._ISSUE_ACCEPTED),
+    ("body", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+    ("missing-body-pin", "OWNER_DECISION_STANDING_BINDING_INVALID"),
+    ("source", "SOURCE_EVENT_INVALID"),
+    ("request", "OWNER_DECISION_REQUEST_DRIFT"),
+    ("objective", "PROJECT_ISSUE_ASSESSMENT_REQUEST_DRIFT"),
+    ("cutoff", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+    ("binding", "PROJECT_DECISION_WAITING"),
+])
+def test_registered_tick_requires_explicit_current_issue_assessment_pin(project_issue_supervisor, case, code):
+    f = project_issue_supervisor
+    pin = f.bind(objective_override="Some other request" if case == "objective" else None)
+    pin.binding["continuation_consumer"] = "brain"
+    if case != "absent":
+        pin.binding["request_decision"] = case != "false"
+    if case == "body":
+        pin.issue["body"] += " changed"
+    elif case == "missing-body-pin":
+        del pin.binding["body_sha256"]
+    elif case in ("source", "request"):
+        pin.binding[case + "_sha256"] = digest("different pin")
+    elif case == "cutoff":
+        f.scope["not_before"] = "2026-12-06T00:00:00Z"
+    elif case == "binding":
+        del f.config["owner_decision_ingress"]
+    f.save()
+    assert f.run(1 if case == "binding" else 2).code == code
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, decisions, _):
+        assert not decisions or db.execute("SELECT decision_id FROM decision_demands").fetchone() is None
+    assert bool(f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)) == (
+        case in ("absent", "false"))
+
+
+def test_registered_tick_keeps_historical_unclassified_issue_and_binding(project_issue_supervisor):
+    f = project_issue_supervisor
+    pin = f.bind()
+    admitted = pin.submit()
+    authority = r._owner_decision_authority(f.runtime(), pin.execution_id)
+    demand = r.DecisionDemand(pin.execution_id, pin.request.consumer, r._PROJECT_ISSUE_OBLIGATION,
+                              authority.project_issue_scope(), (admitted.coverage,), "UNCLASSIFIED")
+    f.journal.record_decision_demand(f.registration, demand, principal=f.owner)
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        proof, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (pin.identity.key,)).fetchone()
+    pin.binding["request_decision"] = True
+    f.save()
+    f.calls.clear()
+    assert f.run().code == "PROJECT_ISSUE_BINDING_CONFLICT" and not f.calls
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [(proof,)]
+        assert db.execute("SELECT decision_id FROM decision_demands").fetchall() == [(demand.decision_id,)]
+    assert f.journal.decision_demand(f.registration, demand.decision_id, principal=f.owner) == demand
+
+
+@pytest.mark.parametrize("prior", ["PENDING_INTENT", "UNKNOWN"])
+def test_registered_tick_admits_exact_project_issue_and_updates_continuity(project_issue_supervisor, monkeypatch, prior):
+    f = project_issue_supervisor
+    parent = f.bind(number=1944)
+    demand = parent.submit(request_decision=True)
+    pin = f.bind(operation="git_sync_main", bound=True)
+    f.journal.record_decision_plan(f.registration, r.DecisionProposal(
+        demand.decision_id, 1, digest("composed operation fixture"), next_operation=pin.intent.operation),
+        principal=f.owner)
+    f.config["ui_delivery"]["standing_ef02"] = {
+        "repository_id": 1435558901, "creator_id": 301941572, "workflow_id": 405242924,
+        "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_", "not_before": f.scope["not_before"],
+    }
+    f.save()
+    ef02_ticks = []
+
+    def stage_ef02(chrome, checked, source):
+        ef02_ticks.append(chrome.runtime.registration)
+        return r.Result("HOLD", "PROJECT_DECISION_WAITING", "GITHUB_AUTHENTICATED")
+
+    monkeypatch.setattr(r, "_stage_project_ef02", stage_ef02)
+    f.calls.clear()
+    assert f.run().code == r._ISSUE_ACCEPTED
+    assert len(f.calls) == 3
+    evidence, = f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+    assert evidence.coverage.payload_sha256 == pin.binding["source_sha256"]
+    assert evidence.lineage.execution_id == pin.execution_id
+    assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+    if prior == "UNKNOWN":
+        with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _), txn.execution_write() as db:
+            db.execute("UPDATE decision_outbox SET state=? WHERE operation_id=?", (prior, pin.intent.operation_id))
+    receipt = f.publish(pin, current_source=True)
+    del receipt.job["run_attempt"]  # The attempt-scoped REST example omits this field.
+    f.calls.clear()
+    expected = r._ISSUE_ACCEPTED if prior == "PENDING_INTENT" else "HOSTOPS_RECEIPT_UNCLASSIFIED"
+    assert f.run().code == expected
+    assert len(f.calls) == 10 and receipt.public["url"] in f.calls
+    outbox, = f.outbox(pin.execution_id)
+    assert outbox["state"] == ("OBSERVED_COMPLETION" if prior == "PENDING_INTENT" else "UNKNOWN")
+    assert outbox["receipt_sha256"] == r.bytes_digest(receipt.public["body"].encode("ascii"))
+    packet = f.journal.build_continuity_packet(f.registration, parent.execution_id, demand.decision_id, principal=f.owner)
+    assert json.loads(packet.context)["outbox"]["rows"] == [outbox]
+    f.calls.clear()
+    assert f.run().code == "NO_EVENT" and not f.calls
+    assert ef02_ticks == [f.registration] * 3
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("cutoff", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+    ("approved", "HOSTOPS_PREBINDING_UNPROVEN"),
+    ("receipt", "HOSTOPS_PREBINDING_UNPROVEN"),
+    ("missing-outbox", "HOSTOPS_OPERATION_UNBOUND"),
+    ("wrong-outbox", "HOSTOPS_OPERATION_SCOPE_DRIFT"),
+    ("partial-comments", "HOSTOPS_COMMENT_LIST_UNPROVEN"),
+    ("read", r._ISSUE_ACCEPTED),
+    ("missing-standing", "PROJECT_DECISION_WAITING"),
+])
+def test_registered_tick_requires_current_issue_and_prior_write_custody(project_issue_supervisor, case, code):
+    f = project_issue_supervisor
+    operation = r._HOSTOPS_PROBE if case == "read" else r._HOSTOPS_SYNC
+    pin = f.bind(operation=operation, bound=case not in ("read", "missing-outbox", "cutoff", "missing-standing"),
+                 scope_override="github-issue:1435558901:7999:" + "a" * 64 if case == "wrong-outbox" else None)
+    if case == "cutoff":
+        f.scope["not_before"] = "2026-12-06T00:00:00Z"
+        f.save()
+    if case == "missing-standing":
+        del f.config["ui_delivery"]["standing_issue"]
+        f.save()
+    if case in ("approved", "receipt", "read"):
+        f.publish(pin)
+    if case == "approved":
+        f.replies[pin.issue["url"] + "/comments?per_page=20"].pop()
+        pin.issue["comments"] = 1
+    if case == "partial-comments":
+        pin.issue["comments"] = 1
+    f.calls.clear()
+    assert f.run(1 if case == "missing-standing" else 2).code == code
+    evidence = f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+    if case == "read":
+        assert len(evidence) == 1 and evidence[0].custody == "OBSERVED_COMPLETION" and not f.outbox(pin.execution_id)
+    else:
+        assert not evidence
+    if pin.intent is not None:
+        assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+    if case == "missing-standing":
+        assert not f.calls
+
+
+def test_registered_tick_preserves_legacy_issue_proof_without_restaging(project_issue_supervisor):
+    f = project_issue_supervisor
+    pin = f.bind()
+    pin.submit()
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _), txn.execution_write() as db:
+        db.execute("UPDATE execution_source_events SET source_event='{}' WHERE source_key=?", (pin.identity.key,))
+    f.calls.clear()
+    assert f.run().code == "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND"
+    assert not f.calls
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [("{}",)]
+
+
+@pytest.mark.parametrize(("drift", "code"), [
+    ("mixed-pair", "HOSTOPS_SOURCE_UNADOPTED"),
+    ("job-attempt", "HOSTOPS_JOB_UNPROVEN"),
+])
+def test_current_bound_hostops_producer_requires_exact_run_and_reviewed_pair(project_issue_ingress, drift, code):
+    f = project_issue_ingress
+    pin = f.bind(operation=r._HOSTOPS_PROBE)
+    receipt = f.publish(pin, current_source=True)
+    if drift == "mixed-pair":
+        receipt.blobs[1]["sha"] = "4bbd9836bd91a1fe694f375aae696ea200df1a24"
+    else:
+        receipt.job["run_attempt"] = 2
+    with pytest.raises(r.RuntimeHold, match=code):
+        pin.submit(receipt_comment_id=703)
+    assert not f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+
+
+@pytest.mark.parametrize(("operation", "fault", "code"), [
+    (r._HOSTOPS_PROBE, None, r._ISSUE_ACCEPTED),
+    (r._HOSTOPS_SNAPSHOT, None, r._ISSUE_ACCEPTED),
+    (r._HOSTOPS_SNAPSHOT, "partial", "HOSTOPS_BOUND_RECEIPT_INVALID"),
+    (r._HOSTOPS_SNAPSHOT, "mixed", "HOSTOPS_SOURCE_UNADOPTED"),
+    (r._HOSTOPS_SNAPSHOT, "historical", "HOSTOPS_SOURCE_UNADOPTED"),
+])
+def test_registered_tick_uses_composed_hostops_producer_for_observations(project_issue_supervisor, operation, fault, code):
+    f = project_issue_supervisor
+    pin = f.bind(operation=operation)
+    pin.binding["request_decision"] = True
+    f.save()
+    receipt = f.publish(pin, composed_source=fault != "historical")
+    if fault == "mixed":
+        receipt.blobs[0]["sha"] = "9910b6f249f50dbf21110f445cb0b40d6ea56a8b"
+    elif fault == "partial":
+        del receipt.row["wakehub_snapshot"]["cdp_9444"]
+        receipt.refresh()
+    assert f.run().code == code
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, decisions, _):
+        if fault is not None:
+            assert not decisions
+            return
+        decision_id, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        assert f.journal._read_decision_demand(db, decision_id).classification == "RECORD_ONLY"
+        record, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                             (pin.identity.key,)).fetchone()
+        proof = json.loads(record)
+        assert proof["receipt"]["effect_observed"] is (operation == r._HOSTOPS_PROBE)
+        assert proof["operation_id"] is None
+    assert f.run(1).code == "PROJECT_DECISION_WAITING"
+
+
+def test_registered_tick_keeps_unknown_hostops_assessment_unresolved(project_issue_supervisor):
+    f = project_issue_supervisor
+    pin = f.bind(operation=r._HOSTOPS_SYNC, bound=True)
+    pin.binding["request_decision"] = True
+    f.save()
+    assert f.run().code == "HOSTOPS_ASSESSMENT_RECEIPT_MISSING"
+    f.publish(pin, status="UNKNOWN_EFFECT", composed_source=True)
+    assert f.run().code == "HOSTOPS_ASSESSMENT_CUSTODY_UNKNOWN"
+    evidence, = f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+    assert evidence.custody == "UNKNOWN"
+    outbox, = f.outbox(pin.execution_id)
+    assert outbox["state"] == "UNKNOWN"
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        decision_id, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        assert f.journal._read_decision_demand(db, decision_id).classification == "UNCLASSIFIED"
+    f.calls.clear()
+    assert f.run().code == "NO_EVENT" and not f.calls
+    assert f.outbox(pin.execution_id) == [outbox]
+
+
+def test_scope_only_hostops_receipt_cannot_prove_plain_supervisor_deploy(project_issue_ingress):
+    f = project_issue_ingress
+    pin = f.bind(operation=r._HOSTOPS_DEPLOY, bound=True)
+    pin.submit()
+    receipt = f.publish(pin, composed_source=True)
+    receipt.row["code"] = "PROJECT_EF02_SCOPE_CONFIGURED"
+    receipt.refresh()
+    with pytest.raises(r.RuntimeHold, match="HOSTOPS_BOUND_RECEIPT_INVALID"):
+        pin.submit(receipt_comment_id=703)
+    outbox, = f.outbox(pin.execution_id)
+    assert outbox["state"] == "PENDING_INTENT" and "receipt_sha256" not in outbox
+
+
+@pytest.mark.parametrize("drift", ["comment", "comment-version", "approval", "approval-version", "approval-body", "run",
+                                  "attempt", "workflow", "actor", "title", "source", "native", "publication", "job",
+                                  "digest", "operation", "partial", "legacy", "absent", "ancestry"])
+def test_bound_hostops_receipt_rejects_affinity_and_partial_evidence(project_issue_ingress, drift):
+    f = project_issue_ingress
+    pin = f.bind(operation="git_sync_main", bound=True)
+    pin.submit()
+    receipt = f.publish(pin)
+    if drift == "comment":
+        receipt.public["issue_url"] += "0"
+    elif drift == "comment-version":
+        receipt.public["updated_at"] = receipt.run["updated_at"]
+    elif drift == "approval":
+        receipt.approval["user"]["id"] += 1
+    elif drift == "approval-version":
+        receipt.approval["updated_at"] = receipt.run["updated_at"]
+    elif drift == "approval-body":
+        receipt.approval["body"] += " "
+    elif drift == "run":
+        receipt.run["id"] += 1
+    elif drift == "attempt":
+        receipt.run["run_attempt"] += 1
+    elif drift == "workflow":
+        receipt.run["workflow_id"] += 1
+    elif drift == "actor":
+        receipt.run["triggering_actor"]["id"] += 1
+    elif drift == "title":
+        receipt.run["display_title"] += " changed"
+    elif drift == "source":
+        receipt.blobs[0]["sha"] = "d" * 40
+    elif drift == "native":
+        receipt.native["conclusion"] = "skipped"
+    elif drift == "publication":
+        receipt.sanitizer["conclusion"] = "skipped"
+    elif drift == "job":
+        receipt.job["name"] = "unrelated"
+    elif drift == "digest":
+        receipt.row["request_sha256"] = digest("other body")
+        receipt.refresh()
+    elif drift == "operation":
+        receipt.row["operation"] = "wakehub_supervisor_task_probe"
+        receipt.refresh()
+    elif drift == "partial":
+        del receipt.row["fast_forward_only"]
+        receipt.refresh()
+    elif drift == "legacy":
+        receipt.public["body"] = 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n{"status":"OBSERVED"}'
+    elif drift == "absent":
+        del f.replies[receipt.public["url"]]
+    else:
+        receipt.witness["behind_by"] = 1
+    with pytest.raises(r.RuntimeHold):
+        pin.submit(receipt_comment_id=703)
+    row, = f.outbox(pin.execution_id)
+    assert row["state"] == "PENDING_INTENT" and "receipt_sha256" not in row
+
+
+@pytest.mark.parametrize(("prior", "status", "state"), [
+    ("PENDING_INTENT", "HOLD", "PENDING_INTENT"),
+    ("PENDING_INTENT", "BLOCKED", "PENDING_INTENT"),
+    ("PENDING_INTENT", "UNKNOWN_EFFECT", "UNKNOWN"),
+    ("UNKNOWN", "OBSERVED", "UNKNOWN"),
+    ("RECEIVER_RESERVED", "OBSERVED", "RECEIVER_RESERVED"),
+    ("EFFECT_RESERVED", "OBSERVED", "EFFECT_RESERVED"),
+])
+def test_hostops_receipt_preserves_unproven_or_unknown_custody(project_issue_ingress, prior, status, state):
+    f = project_issue_ingress
+    pin = f.bind(operation="git_sync_main", bound=True)
+    pin.submit()
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _), txn.execution_write() as db:
+        db.execute("UPDATE decision_outbox SET state=? WHERE operation_id=?", (prior, pin.intent.operation_id))
+    f.publish(pin, status=status)
+    accepted = pin.submit(receipt_comment_id=703)
+    assert accepted.classification == "UNCLASSIFIED" and accepted.operation.state == state
+    assert pin.submit(receipt_comment_id=703) == accepted
+
+
+def test_hostops_read_standalone_needs_no_operation_and_cannot_prove_a_write(project_issue_ingress):
+    f = project_issue_ingress
+    read = f.bind(operation="wakehub_supervisor_task_probe")
+    receipt = f.publish(read)
+    accepted = read.submit(receipt_comment_id=703)
+    assert accepted.classification == "RECORD_ONLY" and accepted.operation is None and accepted.receipt_sha256
+    assert f.outbox(read.execution_id) == []
+    write = f.bind(number=1946, operation="git_sync_main", bound=True)
+    write.submit()
+    with pytest.raises(r.RuntimeHold, match="HOSTOPS_COMMENT_UNPROVEN"):
+        write.submit(receipt_comment_id=receipt.public["id"])
+    assert f.outbox(write.execution_id)[0]["state"] == "PENDING_INTENT"
+
+
+@pytest.mark.parametrize(("attempt", "health_only", "classification"), [
+    (2, False, "UNCLASSIFIED"), (1, True, "RECORD_ONLY"),
+])
+def test_hostops_deploy_observation_can_leave_the_write_unproven(project_issue_ingress, attempt, health_only,
+                                                                 classification):
+    f = project_issue_ingress
+    pin = f.bind(operation="deploy_wakehub_supervisor", bound=True)
+    pin.submit()
+    receipt = f.publish(pin, attempt=attempt)
+    if health_only:
+        receipt.row["code"] = "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED"
+        receipt.refresh()
+    accepted = pin.submit(receipt_comment_id=703)
+    assert receipt.run_url.endswith(f"/attempts/{attempt}") and receipt.run_url in f.calls
+    assert accepted.classification == classification and accepted.operation.state == "PENDING_INTENT"
+
+
+@pytest.mark.parametrize("drift, code", [
+    ("operation-scope", "HOSTOPS_OPERATION_SCOPE_DRIFT"),
+    ("objective", "HOSTOPS_OPERATION_SCOPE_DRIFT"),
+    ("execution", "OWNER_DECISION_EXECUTION_BINDING_MISSING"),
+    ("no-prebinding", "HOSTOPS_PREBINDING_UNPROVEN"),
+    ("late-prebinding", "HOSTOPS_PREBINDING_UNPROVEN"),
+])
+def test_hostops_rejects_wrong_or_retroactive_operation_binding(project_issue_ingress, monkeypatch, drift, code):
+    f = project_issue_ingress
+    pin = f.bind(operation="git_sync_main", bound=True,
+                 scope_override="github-issue:1435558901:7999:" + "a" * 64 if drift == "operation-scope" else None,
+                 objective_override="https://github.com/trung-via/ai-commerce/issues/1" if drift == "objective" else None)
+    if drift == "execution":
+        pin.binding["execution_id"] = "a" * 32
+        f.save()
+    if drift == "late-prebinding":
+        monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:30Z")) * 1_000_000_000)
+        pin.submit()
+    f.publish(pin)
+    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+        pin.submit(receipt_comment_id=703)
+    assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+
+
 @pytest.mark.parametrize(("policy", "uncertain"), [
     ("demand-start", False), ("demand-start", True), ("observe", False), ("paused", False),
 ])
@@ -13393,6 +14376,11 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
     opened, sent = [], []
     d = r.cdp_doorbell
 
+    def reservation_bytes():
+        with closing(sqlite3.connect(f.journal.path)) as db:
+            return db.execute("SELECT packet_id, chat_id, CAST(record AS BLOB) FROM project_wakes WHERE decision_id=?",
+                              (f.demand.decision_id,)).fetchone()
+
     class Page:
         def __init__(self, number):
             self.url = "about:blank"
@@ -13484,6 +14472,7 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
     assert original["opening"] and original["browser"][1:] == ["2" * 64, 7]
     assert (original["document"] is None) == (interruption in ("opening", "before-binding"))
     assert original["native_staging"] == (interruption in ("draft", "after-send"))
+    raw_original = reservation_bytes()
     pending = None
 
     if interruption == "opening":
@@ -13502,12 +14491,24 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
         # A restored draft or conversation may appear on a fresh CDP document.
         context.pages[:] = previous if interruption in ("draft", "after-send") else []
 
-    result = f.run()
     if interruption in ("draft", "after-send"):
+        old_page = opened[0]
+        old_surface = (old_page.draft, old_page.turn, old_page.url)
+
+        def forbidden(*_args, **_kwargs):
+            pytest.fail("mismatched browser reservation reached readback or delivery")
+
+        with monkeypatch.context() as fenced:
+            fenced.setattr(r, "_reconcile_project_wake", forbidden)
+            fenced.setattr(r, "_launch_agy", forbidden)
+            fenced.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+            result = f.run()
         expected = ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED") if interruption == "draft" else (
-            "UNKNOWN_EFFECT", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+            "UNKNOWN_EFFECT", "PROJECT_BROWSER_RECONCILE_REQUIRED")
         assert (result.status, result.code) == expected
         assert f.rows()[f.demand.decision_id] == original and len(opened) == 1
+        assert reservation_bytes() == raw_original
+        assert (old_page.draft, old_page.turn, old_page.url) == old_surface
         assert len(sent) == (interruption == "after-send")
         if interruption == "draft":
             draft = opened[0].draft
@@ -13516,9 +14517,12 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
         f.save(independent)
         assert f.run().code == r._UI_TURN_OBSERVED
         assert f.rows()[f.demand.decision_id] == original and len(opened) == 2
+        assert reservation_bytes() == raw_original
+        assert (old_page.draft, old_page.turn, old_page.url) == old_surface
         if interruption == "draft":
             assert opened[0].draft == draft
     else:
+        result = f.run()
         assert result.replayed and result.code == r._UI_TURN_OBSERVED
         completed = f.rows()[f.demand.decision_id]
         assert len(sent) == 1
@@ -13554,6 +14558,57 @@ def test_project_wake_reconciles_only_frozen_possible_send_and_independent_deman
     else:
         assert result.code == r._UI_TURN_RECONCILED
         assert f.rows()[f.demand.decision_id]["payload_sha256"] == original["payload_sha256"]
+
+
+@pytest.mark.parametrize("same_browser", [True, False])
+def test_project_wake_two_frozen_agy_sends_exclude_successors_and_old_documents(
+        project_wake, monkeypatch, same_browser):
+    f = project_wake
+    f.config["ui_delivery"].update(transport="agy", agy={
+        "executable": str(f.journal.path.with_name("agy.exe")), "workspace": str(f.journal.path.parent),
+        "executable_sha256": "1" * 64, "skill_sha256": "2" * 64,
+    })
+    f.config[r._PROJECT_WAKE]["agy_skill_sha256"] = "2" * 64
+    started, readbacks = [], []
+    project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
+    second = replace(f.demand, obligation="second-frozen-review")
+    independent = replace(f.demand, obligation="independent-review")
+    successor = replace(f.demand, revision="successor")
+
+    def launch(runtime, config, request, *args, **kwargs):
+        decision = json.loads(request.canonical_bytes.splitlines()[1])["decision_id"]
+        started.append(decision)
+        code = "AGY_LAUNCH_NOT_ATTEMPTED" if decision == independent.decision_id else "AGY_TIMEOUT"
+        return r._AgyOutcome(code, 0)
+
+    def observe(adapter, **kwargs):
+        if kwargs.get("observe"):
+            assert not any(key in kwargs for key in ("before_open", "before_stage", "before_send"))
+            readbacks.append(kwargs["document"])
+        return project_ui(adapter, **kwargs)
+
+    monkeypatch.setattr(r, "_launch_agy", launch)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
+    for demand in (f.demand, second):
+        f.save(demand)
+        assert f.run().status == "UNKNOWN_EFFECT"
+    with closing(sqlite3.connect(f.journal.path)) as db:
+        original = db.execute("SELECT * FROM project_wakes ORDER BY rowid").fetchall()
+    rows = f.rows()
+    assert all(row["phase"] == "SEND_RESERVED" and row["opening"] and row["document"]
+               and not row["native_staging"] and row["turn_ref"] is None for row in rows.values())
+    if not same_browser:
+        f.restart_browser()
+    readbacks.clear()
+    f.save(successor)
+    f.save(independent)
+    assert f.run().code == r._UI_TURN_OBSERVED
+    assert f.run().status == "UNKNOWN_EFFECT"
+    assert started == [f.demand.decision_id, second.decision_id, independent.decision_id]
+    assert readbacks == ([row["document"] for row in rows.values()] if same_browser else [])
+    assert len(f.opened) == 3 and len(f.sent) == 1 and successor.decision_id not in f.rows()
+    with closing(sqlite3.connect(f.journal.path)) as db:
+        assert db.execute("SELECT * FROM project_wakes ORDER BY rowid LIMIT 2").fetchall() == original
 
 
 def test_project_wake_changed_pre_send_packet_freezes_original_reservation(project_wake):
@@ -13776,6 +14831,66 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             assert "NATIVE_SEND" not in evidence["phases"]
     else:
         assert calls == ["AGY"]
+
+
+@pytest.mark.parametrize("file_state", ["fresh", "expired", "malformed", "missing"])
+def test_old_project_readback_retains_the_latest_direct_agy_diagnostic(project_wake, monkeypatch, file_state):
+    f = project_wake
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+    now = r.time_ns()
+    monkeypatch.setattr(r, "time_ns", lambda: now)
+    packets = []
+    for suffix in ("old-first", "old-second", "latest"):
+        demand = replace(f.demand, obligation=suffix)
+        f.save(demand)
+        packets.append(f.journal.build_continuity_packet(
+            f.registration, demand.execution_id, demand.decision_id, principal=f.owner))
+
+    def read():
+        return r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root,
+                                               f.owner, now // 1_000_000)
+
+    def observe(*, observe, **kwargs):
+        assert observe
+        return r.cdp_doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED")
+
+    adapter = SimpleNamespace(project_decision_ui=observe)
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        reservations = []
+        for index, packet in enumerate(packets):
+            request = r._ProjectDoorbell.for_packet(
+                replace(f.registration.binding, chat_url=selection.project_url), selection,
+                r._ProjectReservation.id_for(packet, selection), packet)
+            saved = r._ProjectReservation(selection, "SEND_RESERVED", document=digest(index), opening=True,
+                                          payload_sha256=r.bytes_digest(request.canonical_bytes))
+            r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
+            reservations.append(saved)
+        diagnostic = r._ProjectWakeDiagnostic(txn, request, packets[-1], reservations[-1])
+        diagnostic.record_agy(None)
+        diagnostic.record_agy(r._AgyOutcome("AGY_REPORTED_SEND", 12))
+        witness = read()
+        assert witness["agy"]["code"] == "AGY_REPORTED_SEND"
+
+        if file_state == "expired":
+            now += (r._PROJECT_DIAGNOSTIC_MAX_AGE_MS + 1) * 1_000_000
+        elif file_state == "malformed":
+            path.write_text("{", encoding="ascii")
+        elif file_state == "missing":
+            path.unlink()
+
+        for packet, saved in zip(packets[:2], reservations[:2]):
+            assert r._reconcile_project_wake(txn, adapter, packet, saved, lambda: None).status == "UNKNOWN_EFFECT"
+            if file_state == "fresh":
+                assert read() == witness
+            else:
+                row = read()
+                assert row["decision_id"] == packet.decision_id
+                assert row["agy"] is None and set(row["phases"]) == {"READBACK"}
+        if file_state == "fresh":
+            assert r._reconcile_project_wake(
+                txn, adapter, packets[-1], reservations[-1], lambda: None).status == "UNKNOWN_EFFECT"
+            assert read()["agy"] == witness["agy"] and set(read()["phases"]) == {"READBACK"}
 
 
 @pytest.mark.parametrize(("fault", "code"), [

@@ -305,13 +305,29 @@ jobs:
               const approvalTime = comment?.created_at;
               const sync = enrollmentOperation === 'git_sync_main';
               const scope = params?.standing_ef02;
+              const issueScopeKind = enrollmentOperation === 'deploy_wakehub_supervisor' &&
+                (exactEnrollmentKeys(params, ['standing_issue']) ? 'standing_issue' :
+                 exactEnrollmentKeys(params, ['owner_decision_ingress']) ? 'owner_decision_ingress' : null);
+              // Reuse the exact source-owned closed parameter contract. No request
+              // bytes become a command, path, environment variable or argument.
+              let issueScopeValid = false;
+              if (issueScopeKind && typeof issue.body === 'string' && Buffer.byteLength(issue.body, 'utf8') <= 12000) {
+                const validator = "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.wakehub_runtime.runner import _project_issue_config_selection; _project_issue_config_selection(json.load(sys.stdin),'INVALID_PARAMETERS'); print('ISSUE_CONFIG_VALIDATED')";
+                try {
+                  const verdict = require('child_process').execFileSync('python', ['-I','-B','-c',validator], {
+                    cwd: process.env.GITHUB_WORKSPACE, input: JSON.stringify(params), encoding: 'utf8',
+                    timeout: 10000, maxBuffer: 1024, windowsHide: true, stdio: ['pipe','pipe','pipe'],
+                  });
+                  issueScopeValid = verdict.trim() === 'ISSUE_CONFIG_VALIDATED';
+                } catch (_) {}
+              }
               const paramsValid = read ? exactEnrollmentKeys(params, []) :
                 sync ? exactEnrollmentKeys(params, ['expected_local_sha','target_sha']) &&
                   enrollmentHex(params.expected_local_sha, 40) && enrollmentHex(params.target_sha, 40) :
                   exactEnrollmentKeys(params, []) || (exactEnrollmentKeys(params, ['standing_ef02']) &&
                     exactEnrollmentKeys(scope, ['repository_id','creator_id','workflow_id','title_prefix','batch_prefix']) &&
                     scope.repository_id === repoId && scope.creator_id === ownerId && scope.workflow_id === 405242924 &&
-                    scope.title_prefix === '[EF02] [WAKE-01] ' && scope.batch_prefix === 'wake_');
+                    scope.title_prefix === '[EF02] [WAKE-01] ' && scope.batch_prefix === 'wake_') || issueScopeValid;
               if (process.env.HOSTOPS_BOUND_RECEIPT_FRESH !== 'true' ||
                   context.eventName !== eventName || action !== (read ? 'opened' : 'created') ||
                   context.ref !== 'refs/heads/main' || context.actor !== owner ||
@@ -380,13 +396,20 @@ jobs:
               const deployValid = read || sync || row?.status === 'BLOCKED' || deployFields.every(k => row[k] === false);
               const observedDeploy = [
                 'SUPERVISOR_STARTED_HEALTH_OBSERVED', 'SUPERVISOR_REUSED_HEALTH_OBSERVED',
-                'SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED', 'PROJECT_EF02_SCOPE_CONFIGURED',
+                'SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED',
                 'SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY',
                 'SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY',
               ];
-              const observedValid = !observed || sync || snapshot || (typeof row.code === 'string' &&
+              if (exactEnrollmentKeys(params, ['standing_ef02'])) observedDeploy.push('PROJECT_EF02_SCOPE_CONFIGURED');
+              const issueScopeCodes = {standing_issue: 'PROJECT_ISSUE_SCOPE_CONFIGURED',
+                owner_decision_ingress: 'PROJECT_ISSUE_BINDINGS_CONFIGURED'};
+              const scopeCodeValid = !Object.values(issueScopeCodes).includes(
+                typeof row?.code === 'string' ? row.code.split('+')[0] : '') ||
+                (observed && issueScopeValid && row.code === issueScopeCodes[issueScopeKind]);
+              const observedValid = scopeCodeValid && (!observed || sync || snapshot || (typeof row.code === 'string' &&
                 (read ? ['TASK_READY','TASK_INSTANCE_PRESENT'].includes(row.code.split('+')[0]) :
-                  observedDeploy.includes(row.code.replace(/\+CHROME_CONTINUITY_SAME$/, ''))));
+                  issueScopeKind ? issueScopeValid && row.code === issueScopeCodes[issueScopeKind] :
+                  observedDeploy.includes(row.code.replace(/\+CHROME_CONTINUITY_SAME$/, '')))));
               if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
                   Object.entries(expected).some(([k,v]) => row[k] !== v) ||
                   !statusValid || !codeValid || !syncValid || !deployValid || !observedValid) {
