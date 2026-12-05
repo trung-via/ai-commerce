@@ -70,6 +70,155 @@ def event(mode, operation, parameters, *, comment=None):
     return result
 
 
+class BoundPersonalReceiptTests(unittest.TestCase):
+    REPO_ID = 1435558901
+    OWNER_ID = 301941572
+    SHA = "a" * 40
+    APPROVED = "2026-12-05T01:02:03Z"
+    SYNC_PARAMS = {"expected_local_sha": "b" * 40, "target_sha": "c" * 40}
+
+    @contextmanager
+    def dispatch(self, mode, operation, *, attempt="1"):
+        payload = event(mode, operation, self.SYNC_PARAMS if operation == "git_sync_main" else {})
+        issue = payload["issue"]
+        issue.update(id=97, url=f"https://api.github.com/repos/{hostops.REPO}/issues/17")
+        issue["body"] = "\r\n" + issue["body"] + "\r\n"
+        payload["repository"]["id"] = self.REPO_ID
+        for user in (payload["repository"]["owner"], issue["user"], payload["sender"]):
+            user["id"] = self.OWNER_ID
+        if mode == "write":
+            payload["comment"].update(id=43, issue_url=issue["url"], created_at=self.APPROVED, updated_at=self.APPROVED)
+            payload["comment"]["user"]["id"] = self.OWNER_ID
+
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Path(directory).resolve()
+            temp = runner / "_work/_temp"
+            workspace = runner / "_work/ai-commerce/ai-commerce"
+            event_path = temp / "_github_workflow/event.json"
+            event_path.parent.mkdir(parents=True)
+            env = {
+                "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issues" if mode == "read" else "issue_comment",
+                "GITHUB_REPOSITORY": hostops.REPO, "GITHUB_REPOSITORY_OWNER": hostops.OWNER,
+                "GITHUB_REPOSITORY_ID": str(self.REPO_ID), "GITHUB_REPOSITORY_OWNER_ID": str(self.OWNER_ID),
+                "GITHUB_ACTOR": hostops.OWNER, "GITHUB_TRIGGERING_ACTOR": hostops.OWNER,
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_WORKFLOW_REF": f"{hostops.REPO}/.github/workflows/issue-ingress.yml@refs/heads/main",
+                "GITHUB_SHA": self.SHA, "GITHUB_WORKFLOW_SHA": self.SHA, "HOSTOPS_NATIVE_WORKFLOW_SHA": self.SHA,
+                "GITHUB_RUN_ID": "937", "GITHUB_RUN_ATTEMPT": attempt,
+                "GITHUB_EVENT_PATH": str(event_path), "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(temp),
+                "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "AI-COMMERCE-HOSTOPS-01",
+            }
+            with patch.object(hostops, "os", SimpleNamespace(name="nt", environ=env)), \
+                 patch.object(hostops, "_EXEC_V1_RUNNER_ROOT", runner), \
+                 patch.object(hostops, "__file__", str(workspace / hostops._EXEC_V1_SOURCE_PATH)):
+                yield payload, env, temp / f"personal-hostops-result-937-{attempt}.json"
+
+    def run_main(self, mode, payload, output):
+        event_path = hostops._exec_v1_runner_temp() / "_github_workflow/event.json"
+        event_path.write_text(json.dumps(payload), encoding="utf-8")
+        argv = ["personal", "--mode", mode, "--output", str(output)]
+        with patch.object(hostops.sys, "argv", argv):
+            return hostops.main()
+
+    def test_read_and_write_receipts_bind_exact_context_and_native_outcomes(self):
+        cases = (
+            ("read", "wakehub_supervisor_task_probe", "1", "_probe_protected_supervisor_task", "OBSERVED", "TASK_READY"),
+            ("write", "deploy_wakehub_supervisor", "1", "_deploy_protected_supervisor", "OBSERVED",
+             "SUPERVISOR_STARTED_HEALTH_OBSERVED"),
+            ("write", "deploy_wakehub_supervisor", "2", "_deploy_protected_supervisor", "HOLD", "SUPERVISOR_START_UNKNOWN"),
+            ("write", "git_sync_main", "1", "_sync_main", "BLOCKED", "GIT_SYNC_LOCAL_SHA_DRIFT"),
+        )
+        for mode, operation, attempt, handler, status, code in cases:
+            outcome = {"status": status, "code": code, "remote_shell_enabled": False}
+            with self.subTest(operation=operation, attempt=attempt), \
+                 self.dispatch(mode, operation, attempt=attempt) as (payload, env, output), \
+                 patch.object(hostops, handler, return_value=outcome) as native:
+                if status == "BLOCKED":
+                    native.side_effect = hostops.Denied(code)
+                self.assertEqual(self.run_main(mode, payload, output), 0 if status == "OBSERVED" else 2)
+                native.assert_called_once_with(self.SYNC_PARAMS if operation == "git_sync_main" else payload)
+                receipt = json.loads(output.read_text(encoding="utf-8"))
+                approval = payload.get("comment", {})
+                self.assertEqual(receipt, {
+                    "status": status, "code": code, "operation": operation, "remote_shell_enabled": False,
+                    "repository_id": self.REPO_ID, "repository_owner_id": self.OWNER_ID,
+                    "issue_number": 17, "issue_id": 97, "workflow_ref": env["GITHUB_WORKFLOW_REF"],
+                    "event_name": env["GITHUB_EVENT_NAME"], "workflow_sha": self.SHA, "source_sha": self.SHA,
+                    "run_id": "937", "run_attempt": attempt,
+                    "request_sha256": hashlib.sha256(payload["issue"]["body"].encode("utf-8")).hexdigest(),
+                    "approval_comment_id": approval.get("id"), "approval_comment_created_at": approval.get("created_at"),
+                    "approval_comment_updated_at": approval.get("updated_at"),
+                    "approval_channel": "OWNER_GITHUB_COMMENT" if mode == "write" else "CHATGPT_TO_AI_COMMERCE_ISSUE",
+                })
+
+    def test_invalid_output_and_missing_workflow_binding_stop_before_effect(self):
+        mode = "write"
+        with self.dispatch(mode, "git_sync_main") as (payload, env, output), patch.object(hostops, "_sync_main") as native:
+            for name in ("personal-hostops-result-936-1.json", "personal-hostops-result-937-2.json"):
+                stale = output.with_name(name)
+                self.assertEqual(self.run_main(mode, payload, stale), 2)
+                self.assertFalse(stale.exists())
+            for key, value in (
+                ("GITHUB_EVENT_NAME", "issues"), ("GITHUB_EVENT_PATH", str(output.parent / "event.json")),
+                ("GITHUB_WORKFLOW_REF", "unreviewed"), ("GITHUB_RUN_ID", "0937"), ("GITHUB_RUN_ATTEMPT", "2"),
+                ("HOSTOPS_NATIVE_WORKFLOW_SHA", "b" * 40), ("GITHUB_WORKFLOW_SHA", ""),
+                ("GITHUB_SHA", "b" * 40), ("GITHUB_REPOSITORY_ID", ""), ("GITHUB_REPOSITORY_OWNER_ID", "42"),
+            ):
+                with self.subTest(key=key), patch.dict(env, {key: value}):
+                    target = output.with_name("personal-hostops-result-937-2.json") if key == "GITHUB_RUN_ATTEMPT" else output
+                    self.assertEqual(self.run_main(mode, payload, target), 2)
+                    self.assertFalse(target.exists())
+            with patch.object(hostops, "_exec_v1_no_reparse", side_effect=lambda path: path != output):
+                self.assertEqual(self.run_main(mode, payload, output), 2)
+            self.assertFalse(output.exists())
+            with output.open("xb"):
+                pass
+            self.assertEqual(self.run_main(mode, payload, output), 2)
+            self.assertEqual(output.read_bytes(), b"")
+            native.assert_not_called()
+
+    def test_forged_event_identity_request_and_approval_stop_before_effect(self):
+        mode = "write"
+        with self.dispatch(mode, "git_sync_main") as (payload, _, output), patch.object(hostops, "_sync_main") as native:
+            for section, field, bad in (
+                ("repository", "id", float(self.REPO_ID)), ("sender", "id", 42),
+                ("issue", "id", None), ("issue", "number", 18), ("issue", "body", "{}"),
+                ("comment", "id", True), ("comment", "body", "APPROVE WRITE #18"),
+                ("comment", "user", {"id": 42, "login": hostops.OWNER}),
+                ("comment", "issue_url", payload["issue"]["url"] + "0"),
+                ("comment", "created_at", None), ("comment", "updated_at", "2026-12-05T01:02:04Z"),
+            ):
+                with self.subTest(section=section, field=field), patch.dict(payload[section], {field: bad}):
+                    self.assertEqual(self.run_main(mode, payload, output), 2)
+                    self.assertFalse(output.exists())
+            native.assert_not_called()
+
+        with self.dispatch("read", "wakehub_supervisor_task_probe") as (payload, _, output), \
+             patch.object(hostops, "_probe_protected_supervisor_task") as native:
+            payload["comment"] = {"id": 43}
+            self.assertEqual(self.run_main("read", payload, output), 2)
+            self.assertFalse(output.exists())
+            native.assert_not_called()
+
+    def test_legacy_receipts_keep_the_same_bytes_and_unrelated_ops_cannot_bind(self):
+        for mode, operation in (("write", "git_sync_main"), ("read", "inventory")):
+            with self.subTest(operation=operation), self.dispatch(mode, operation) as (payload, env, output), \
+                 patch.object(hostops, "perform", return_value={"status": "OBSERVED", "operation": operation}) as native:
+                legacy = output.with_name("personal-hostops-result.json")
+                del env["GITHUB_REPOSITORY_ID"]
+                channel = "OWNER_GITHUB_COMMENT" if mode == "write" else "CHATGPT_TO_AI_COMMERCE_ISSUE"
+                self.assertEqual(self.run_main(mode, payload, legacy), 0)
+                expected = (f'{{"status":"OBSERVED","operation":"{operation}","issue_number":17,'
+                            f'"approval_channel":"{channel}","remote_shell_enabled":false,"source_sha":"{self.SHA}"}}')
+                self.assertEqual(legacy.read_bytes(), (expected + os.linesep).encode("utf-8"))
+                native.assert_called_once()
+                if operation == "inventory":
+                    env["GITHUB_REPOSITORY_ID"] = str(self.REPO_ID)
+                    self.assertEqual(self.run_main(mode, payload, output), 2)
+                    self.assertFalse(output.exists())
+                    native.assert_called_once()
+
+
 class WakeHubProjectActivationTests(unittest.TestCase):
     """Offline project dispatch using the protected workflow's event and receipt paths."""
 
@@ -3831,15 +3980,16 @@ class PersonalCdp9444ConfigRegistryTests(unittest.TestCase):
         self.assertNotIn(self.local, [call.args[0] for call in self.probe.call_args_list])
 
     def test_public_issue_entrypoint_collects_only_metadata_after_protected_integration(self):
-        args = SimpleNamespace(mode="read", output="receipt.json")
         payload = json.dumps(event("read", self.OPERATION, {}))
-        with (patch.object(hostops, "os", new=SimpleNamespace(name="nt", environ={
-                  "GITHUB_EVENT_PATH": "event.json", "GITHUB_SHA": "f" * 40})),
-              patch.object(hostops.argparse.ArgumentParser, "parse_args", return_value=args),
-              patch.object(builtins, "open", mock_open(read_data=payload)),
-              patch.object(hostops, "Path") as output):
-            self.assertEqual(hostops.main(), 0)
-        record = json.loads(output.return_value.write_text.call_args.args[0])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "receipt.json"
+            args = SimpleNamespace(mode="read", output=str(output))
+            with (patch.object(hostops, "os", new=SimpleNamespace(name="nt", environ={
+                      "GITHUB_EVENT_PATH": "event.json", "GITHUB_SHA": "f" * 40})),
+                  patch.object(hostops.argparse.ArgumentParser, "parse_args", return_value=args),
+                  patch.object(builtins, "open", mock_open(read_data=payload))):
+                self.assertEqual(hostops.main(), 0)
+            record = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(record["status"], "OBSERVED")
         self.assertEqual(record["code"], "METADATA_ONLY")
         self.assertEqual(record["issue_number"], 17)
