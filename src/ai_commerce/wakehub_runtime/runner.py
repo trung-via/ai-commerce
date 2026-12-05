@@ -9271,7 +9271,7 @@ def _verify_project_issue_bindings(runtime: _RuntimeConfig, added: tuple[_OwnerD
         authority = _OwnerDecisionAuthority(runtime, binding)
         source = authority.project_issue_source(discover_receipt=True)
         try:
-            _, issue = source._project_issue(binding)
+            event, issue = source._project_issue(binding)
         except RuntimeHold as exc:
             if str(exc) == "SOURCE_EVENT_INVALID":
                 raise RuntimeHold("PROJECT_ISSUE_REQUEST_UNPROVEN") from None
