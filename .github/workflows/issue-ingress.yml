@@ -62,6 +62,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
       - name: Execute fixed bounded personal operation
+        id: personal_native
         shell: pwsh
         env:
           HOSTOPS_PERSONAL_MODE: ${{ github.event_name == 'issues' && 'read' || 'write' }}
@@ -74,38 +75,50 @@ jobs:
         run: |
           $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE "src"
           $receipt = Join-Path $env:RUNNER_TEMP 'personal-hostops-result.json'
-          if ($env:HOSTOPS_PERSONAL_MODE -ceq 'write' -and
-              $env:GITHUB_SHA -cmatch '\A[0-9a-f]{40}\z' -and
-              $env:HOSTOPS_NATIVE_WORKFLOW_SHA -ceq $env:GITHUB_SHA) {
-            $operation = @'
+          $operation = @'
           import json
           import os
-          from ai_commerce.hostops_v3.personal import _SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, parse_event
+          from ai_commerce.hostops_v3.personal import _BOUND_PERSONAL_OPERATIONS, _SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, parse_event
           try:
               with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
-                  request = parse_event(json.load(stream), "write")
-              if request["operation"] in (*_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
+                  request = parse_event(json.load(stream), os.environ["HOSTOPS_PERSONAL_MODE"])
+              if request["operation"] in (*_BOUND_PERSONAL_OPERATIONS, *_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
                   print(request["operation"])
           except Exception:
               pass
           '@ | python -B -
-            if ($LASTEXITCODE -eq 0 -and $operation -cin @('prepare_wakehub_chat_enrollment', 'enroll_wakehub_chat')) {
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bound = $operation -cin @('git_sync_main', 'deploy_wakehub_supervisor', 'wakehub_supervisor_task_probe')
+          if ($bound) {
+            # The native source owns exact dispatch validation and exclusive creation.
+            $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
+            $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-result-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $receipt) { exit 2 }
+          } elseif ($env:HOSTOPS_PERSONAL_MODE -ceq 'write' -and
+              $env:GITHUB_SHA -cmatch '\A[0-9a-f]{40}\z' -and
+              $env:HOSTOPS_NATIVE_WORKFLOW_SHA -ceq $env:GITHUB_SHA) {
+            if ($operation -cin @('prepare_wakehub_chat_enrollment', 'enroll_wakehub_chat')) {
               $env:HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH = 'WakeHubChatEnrollment.v1'
               $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
               $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-enrollment-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
-            } elseif ($LASTEXITCODE -eq 0 -and $operation -ceq 'activate_wakehub_project' -and $env:GITHUB_RUN_ATTEMPT -ceq '1') {
+            } elseif ($operation -ceq 'activate_wakehub_project' -and $env:GITHUB_RUN_ATTEMPT -ceq '1') {
               $env:HOSTOPS_WAKEHUB_PROJECT_ACTIVATION_DISPATCH = 'WakeHubProjectActivation.v1'
               $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
               $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-project-activation-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
             }
           }
           python -m ai_commerce.hostops_v3.personal --mode "$env:HOSTOPS_PERSONAL_MODE" --output "$receipt"
-          exit $LASTEXITCODE
+          $nativeExit = $LASTEXITCODE
+          if ($bound -and (Test-Path -LiteralPath $receipt -PathType Leaf)) {
+            'bound_receipt_fresh=true' >> $env:GITHUB_OUTPUT
+          }
+          exit $nativeExit
       - name: Post sanitized result to same Issue
         if: always()
         uses: actions/github-script@v7
         env:
           HOSTOPS_NATIVE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          HOSTOPS_BOUND_RECEIPT_FRESH: ${{ steps.personal_native.outputs.bound_receipt_fresh }}
         with:
           script: |
             const fs = require('fs');
@@ -272,6 +285,104 @@ jobs:
                 return;
               }
               const sanitized = Object.fromEntries(keys.map(key => [key, row[key]]));
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: issue.number,
+                body: 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n' + JSON.stringify(sanitized),
+              });
+              return;
+            }
+            const boundOps = ['git_sync_main', 'deploy_wakehub_supervisor', 'wakehub_supervisor_task_probe'];
+            if (boundOps.includes(enrollmentOperation)) {
+              const reject = () => core.setFailed('INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT');
+              const run = process.env.GITHUB_RUN_ID, attempt = process.env.GITHUB_RUN_ATTEMPT;
+              const owner = 'trung-via', ownerId = 301941572, repoId = 1435558901;
+              const read = enrollmentOperation === 'wakehub_supervisor_task_probe';
+              const eventName = read ? 'issues' : 'issue_comment';
+              const workflowRef = 'trung-via/ai-commerce/.github/workflows/issue-ingress.yml@refs/heads/main';
+              const issueUrl = 'https://api.github.com/repos/trung-via/ai-commerce/issues/' + issue?.number;
+              const params = enrollmentRequest.parameters;
+              const approvalTime = comment?.created_at;
+              const sync = enrollmentOperation === 'git_sync_main';
+              const scope = params?.standing_ef02;
+              const paramsValid = read ? exactEnrollmentKeys(params, []) :
+                sync ? exactEnrollmentKeys(params, ['expected_local_sha','target_sha']) &&
+                  enrollmentHex(params.expected_local_sha, 40) && enrollmentHex(params.target_sha, 40) :
+                  exactEnrollmentKeys(params, []) || (exactEnrollmentKeys(params, ['standing_ef02']) &&
+                    exactEnrollmentKeys(scope, ['repository_id','creator_id','workflow_id','title_prefix','batch_prefix']) &&
+                    scope.repository_id === repoId && scope.creator_id === ownerId && scope.workflow_id === 405242924 &&
+                    scope.title_prefix === '[EF02] [WAKE-01] ' && scope.batch_prefix === 'wake_');
+              if (process.env.HOSTOPS_BOUND_RECEIPT_FRESH !== 'true' ||
+                  context.eventName !== eventName || action !== (read ? 'opened' : 'created') ||
+                  context.ref !== 'refs/heads/main' || context.actor !== owner ||
+                  process.env.GITHUB_TRIGGERING_ACTOR !== owner || context.repo.owner !== owner ||
+                  context.repo.repo !== 'ai-commerce' || repository?.full_name !== 'trung-via/ai-commerce' ||
+                  repository.private !== false || repository.id !== repoId ||
+                  [repository.owner, issue?.user, sender].some(user => user?.login !== owner || user.id !== ownerId) ||
+                  process.env.GITHUB_REPOSITORY_ID !== String(repoId) ||
+                  process.env.GITHUB_REPOSITORY_OWNER_ID !== String(ownerId) ||
+                  issue?.state !== 'open' || Object.prototype.hasOwnProperty.call(issue, 'pull_request') ||
+                  !enrollmentId(issue.id) || !enrollmentId(issue.number) || issue.number !== context.issue.number ||
+                  issue.url !== issueUrl || typeof issue.title !== 'string' ||
+                  !issue.title.startsWith(read ? '[HOSTOPS READ] ' : '[HOSTOPS WRITE] ') ||
+                  (read ? comment != null : (comment?.user?.login !== owner || comment.user.id !== ownerId ||
+                    !enrollmentId(comment.id) || comment.issue_url !== issueUrl ||
+                    comment.body !== 'APPROVE WRITE #' + issue.number || typeof approvalTime !== 'string' ||
+                    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(approvalTime) ||
+                    approvalTime !== comment.updated_at)) ||
+                  !enrollmentHex(context.sha, 40) || process.env.HOSTOPS_NATIVE_WORKFLOW_SHA !== context.sha ||
+                  process.env.GITHUB_WORKFLOW_REF !== workflowRef ||
+                  !/^[1-9][0-9]{0,19}$/.test(run) || !/^[1-9][0-9]{0,19}$/.test(attempt) ||
+                  (enrollmentOperation !== 'deploy_wakehub_supervisor' && attempt !== '1') ||
+                  typeof issue.body !== 'string' || Buffer.byteLength(issue.body, 'utf8') > 12000 ||
+                  !exactEnrollmentKeys(enrollmentRequest, ['schema','operation','parameters']) ||
+                  enrollmentRequest.schema !== 'ai-commerce.personal-hostops.v1' || !paramsValid) {
+                reject();
+                return;
+              }
+              const expected = {
+                operation: enrollmentOperation, repository_id: repoId, repository_owner_id: ownerId,
+                issue_id: issue.id, issue_number: issue.number,
+                request_sha256: require('crypto').createHash('sha256').update(issue.body, 'utf8').digest('hex'),
+                event_name: eventName, workflow_ref: workflowRef, workflow_sha: context.sha, source_sha: context.sha,
+                run_id: run, run_attempt: attempt, approval_comment_id: read ? null : comment.id,
+                approval_comment_created_at: read ? null : approvalTime,
+                approval_comment_updated_at: read ? null : approvalTime,
+                approval_channel: read ? 'CHATGPT_TO_AI_COMMERCE_ISSUE' : 'OWNER_GITHUB_COMMENT',
+                remote_shell_enabled: false,
+              };
+              let raw, row;
+              try {
+                const receipt = path.join(process.env.RUNNER_TEMP, 'personal-hostops-result-' + run + '-' + attempt + '.json');
+                const stat = fs.lstatSync(receipt);
+                if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > 8192) throw new Error('INVALID_FILE');
+                raw = fs.readFileSync(receipt, 'utf8');
+                row = JSON.parse(raw);
+              } catch (_) {
+                reject();
+                return;
+              }
+              const syncFields = ['branch','git_before_sha','git_after_sha','target_sha','fast_forward_only','sync_result'];
+              const deployFields = ['arbitrary_shell_enabled','exact_chat_verified','wake_sent'];
+              const observed = row?.status === 'OBSERVED';
+              const statusValid = ['OBSERVED','HOLD','BLOCKED','UNKNOWN_EFFECT'].includes(row?.status);
+              const extra = sync ? (observed ? syncFields : ['code']) :
+                (!read && row?.status !== 'BLOCKED' ? ['code', ...deployFields] : ['code']);
+              const keys = [...Object.keys(expected), 'status', ...extra];
+              const codeValid = sync && observed || typeof row?.code === 'string' &&
+                row.code.length <= 512 && /^[A-Z][A-Z0-9_]*(?:\+[A-Z][A-Z0-9_]*)*$/.test(row.code);
+              const syncValid = !sync || !observed || (row.branch === 'main' && row.fast_forward_only === true &&
+                row.git_before_sha === params.expected_local_sha && row.git_after_sha === params.target_sha &&
+                row.target_sha === params.target_sha &&
+                row.sync_result === (params.expected_local_sha === params.target_sha ? 'ALREADY_AT_TARGET' : 'FAST_FORWARDED'));
+              const deployValid = read || sync || row?.status === 'BLOCKED' || deployFields.every(k => row[k] === false);
+              if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
+                  Object.entries(expected).some(([k,v]) => row[k] !== v) ||
+                  !statusValid || !codeValid || !syncValid || !deployValid) {
+                reject();
+                return;
+              }
+              // Only native receipt fields validated against this event/run are public.
+              const sanitized = Object.fromEntries(keys.map(k => [k,row[k]]));
               await github.rest.issues.createComment({
                 ...context.repo, issue_number: issue.number,
                 body: 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n' + JSON.stringify(sanitized),
