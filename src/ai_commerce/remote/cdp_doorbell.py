@@ -1407,7 +1407,8 @@ class LocalChromeDoorbellAdapter:
                             known_url: str | None = None, prior_refs: tuple[str, ...] = (),
                             unavailable_documents: frozenset[str] = frozenset(),
                             reserved_payload_sha256: str | None = None,
-                            note_step: Callable[[str], None] | None = None) -> LocalUISendResult:
+                            note_step: Callable[[str], None] | None = None,
+                            revalidate_connected: Callable[[], None] | None = None) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the first real conversation after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
                 or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
@@ -1433,6 +1434,10 @@ class LocalChromeDoorbellAdapter:
                 "project": True, "standbyRefs": [], "priorRefs": list(prior_refs),
                 "reservedNewChat": reserved_new_chat}
         possible_send = False
+        # Callers can retain the native listener proof across this connection.
+        # New connections, tab creation, navigation, staging and Send still
+        # require the complete authority check at their respective boundaries.
+        check_connected = revalidate_connected or revalidate
 
         def record(step: str) -> None:
             if note_step is not None:
@@ -1565,7 +1570,7 @@ class LocalChromeDoorbellAdapter:
                 # tabs can carry SPA remnants or drafts and remain untouched.
                 fresh_page = None
                 if before_open is not None:
-                    revalidate()
+                    check_connected()
                     existing = [(page, page.url) for page in context.pages]
                     if browser.contexts != [context]:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
@@ -1595,17 +1600,12 @@ class LocalChromeDoorbellAdapter:
                 page, identity, clock = matching[0]
                 args["documentClock"] = clock
 
-                def guard():
-                    revalidate()
+                def guard(*, effect=False):
+                    (revalidate if effect else check_connected)()
                     if new_chat_candidates(fresh_page) != [(page, identity, clock)]:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
                 guard()
-                if fresh_page is not None and selection.direct_project:
-                    record("FIXED_SETTLE_BEGIN")
-                    time.sleep(_PROJECT_SETTLE_SECONDS)
-                    record("FIXED_SETTLE_RETURNED")
-                    guard()
                 ready = page.evaluate(_CHECK, args)
                 if selection.direct_project and fresh_page is not None and ready == "SURFACE_UNPROVEN":
                     deadline = time.monotonic() + _PROJECT_READY_SECONDS
@@ -1630,7 +1630,8 @@ class LocalChromeDoorbellAdapter:
                 if not staged:
                     if before_stage is not None:
                         before_stage()
-                        guard()
+                    if before_stage is not None or revalidate_connected is not None:
+                        guard(effect=True)
                     if page.evaluate(_INSERT, args) is not True:
                         return LocalUISendResult("INSERT_BLOCKED")
                     record("T06_INSERTED")
@@ -1640,7 +1641,7 @@ class LocalChromeDoorbellAdapter:
                 record("T07_SEND_ENABLED")
                 guard()
                 before_send()
-                guard()
+                guard(effect=True)
                 record("T08_CLICK_CALL")
                 possible_send = True
                 click = page.evaluate(_CLICK, args)

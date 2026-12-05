@@ -96,6 +96,9 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("13fe5a097a60b2ad88061eed128468a688d28d64", "392a3cf6b750526c577486b1f567f956044ed49b"),
     # Brain-protected I03 final workflow and native producer.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
+    # Same protected workflow with the Project-live READ producer.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -104,6 +107,8 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
 # Only the reviewed I03 protected publisher may attest configuration updates.
 _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -163,6 +168,8 @@ _AGY_NOT_INVOKED = frozenset({
 })
 _AGY_HISTORICAL_STANDBY = _AGY_NOT_INVOKED | {"AGY_PREINVOCATION_QUOTA"}
 _PROJECT_AGY_INSTALL_HOLDS = frozenset({
+    "AGY_WORKSPACE_MISSING", "AGY_WORKSPACE_NOT_DIRECTORY", "AGY_WORKSPACE_UNSAFE", "AGY_WORKSPACE_UNREADABLE",
+    "AGY_WAKE_BROWSER_MISSING", "AGY_WAKE_BROWSER_UNREADABLE", "AGY_WAKE_BROWSER_INVALID", "AGY_WAKE_BROWSER_CONFLICT",
     "AGY_EXECUTABLE_MISSING", "AGY_EXECUTABLE_INVALID", "AGY_EXECUTABLE_UNREADABLE",
     "AGY_EXECUTABLE_CHANGED_DURING_ATTEMPT", "AGY_LOCAL_MCP_MISSING", "AGY_LOCAL_MCP_INVALID",
     "AGY_LOCAL_MCP_UNREADABLE", "AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT",
@@ -1815,6 +1822,22 @@ def _same_project_browser(before: tuple, after: tuple) -> bool:
     # endpoint. Compare process generation without caller/logon metadata.
     return (before[0] == after[0] and before[2:4] == after[2:4]
             and _owned_chrome_process(before[4], "") == _owned_chrome_process(after[4], ""))
+
+
+def _check_project_browser_generation(snapshot: tuple, created: int, *, native_created: int | None = None) -> int:
+    ((address, port, pid),), _ = snapshot[4]
+    _require((address, port) == ("127.0.0.1", 9444), "CHROME_OBSERVATION_CHANGED")
+    listener = {"LocalAddress": address, "LocalPort": port, "OwningProcess": pid}
+    with _supervisor_process_handle(pid) as process:
+        _require(process is not None, "CHROME_OBSERVATION_CHANGED")
+        kernel, handle, ticks = process
+        # Tie the first native observation to CIM's microsecond precision,
+        # then require the exact native generation throughout this attempt.
+        same_generation = ticks // 10 == created // 10 if native_created is None else ticks == native_created
+        _require(same_generation
+                 and chrome_acquisition._windows_tcp_listeners(port) == [listener]
+                 and kernel.WaitForSingleObject(handle, 0) == 258, "CHROME_OBSERVATION_CHANGED")
+        return ticks
 
 
 def _supervised_desktop(session: int, _sid: str) -> str:
@@ -6658,11 +6681,12 @@ def _agy_installation(config: dict, *, root: Path, principal: str, project: bool
     server = _agy_wake_browser(workspace, root, principal, project=project)
     if expected is not None and server != expected.server:
         raise _ProjectAgyHold("AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT")
+    # Reuse the fixed package check for an identical server. Local files still need fresh digests.
     local_mcp = None
     if "local_mcp" in config or (derive_mcp and not _agy_package_mcp(server)):
         local_mcp = _agy_verify_local_mcp(config, server, workspace, root, principal,
                                          derive=derive_mcp, current=project_only, child_env=child_env)
-    elif not _agy_package_mcp(server):
+    elif expected is None and not _agy_package_mcp(server):
         if project:
             raise _ProjectAgyHold("AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID")
         raise RuntimeHold("AGY_LOCAL_AUTHORITY_UNPROVEN")
@@ -6756,15 +6780,21 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                 marker_digest: str | None,
                 surface: cdp_doorbell.LocalUISurface, expires_ms: int, stop: Callable[[], bool],
                 revalidate: Callable[[], None], *, account_id: str | None,
-                revalidate_running: Callable[[], None]) -> _AgyOutcome:
+                revalidate_running: Callable[[], None],
+                before_send: Callable[[], None] | None = None,
+                revalidate_before_reserve: Callable[[], None] | None = None) -> _AgyOutcome:
     started = monotonic()
     project = isinstance(request, _ProjectDoorbell)
     project_only = project and runtime.registration.project_only
     child_env = None
     installation = None
+    possible_launch = False
 
     def outcome(code: str) -> _AgyOutcome:
         return _AgyOutcome(code, int((monotonic() - started) * 1000))
+
+    if project_only and before_send is None:
+        return outcome("AGY_LOCAL_AUTHORITY_UNPROVEN")
 
     try:
         # Reuse the existing suspended, kill-on-close Windows process-tree job.
@@ -6781,6 +6811,7 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
         shell = chrome_acquisition._prefer_installed_powershell() if project else nullcontext()
         with shell:
             powershell = chrome_acquisition._powershell()
+        captures: Queue[tuple[str, bytes | None]] = Queue()
         job = _windows_diagnostic_job()
     except _AgySkillIncompatible:
         return outcome("AGY_SKILL_INCOMPATIBLE")
@@ -6794,8 +6825,6 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
     except Exception:
         return outcome("AGY_LOCAL_AUTHORITY_UNPROVEN")
 
-    captures: Queue[tuple[str, bytes | None]] = Queue()
-
     def read(channel: str, pipe) -> None:
         with pipe:
             try:
@@ -6804,14 +6833,16 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                 captures.put((channel, None))
 
     def run() -> str:
+        nonlocal possible_launch
         launch_env = child_env if child_env is not None else chrome_acquisition._child_environment()
-        try:
-            revalidate()
-            if not project_only and (project or "local_mcp" in config):
-                _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
-                                  project=project, child_env=launch_env)
-        except Exception:
-            return "AGY_LOCAL_AUTHORITY_UNPROVEN"
+        if not project_only:
+            try:
+                revalidate()
+                if project or "local_mcp" in config:
+                    _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
+                                      project=project, child_env=launch_env)
+            except Exception:
+                return "AGY_LOCAL_AUTHORITY_UNPROVEN"
         now = time.time_ns() // 1_000_000
         deadline = started + config.get("timeout_seconds", _AGY_TIMEOUT_SECONDS)
         invocation_expiry = min(expires_ms, now + int((deadline - monotonic()) * 1000))
@@ -6827,8 +6858,14 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                "AI_COMMERCE_WAKE_AGY_MODEL": config.get("model", "gemini-4-hydrogen-low"),
                "AI_COMMERCE_WAKE_AGY_EFFORT": config.get("effort", "low"),
                "AI_COMMERCE_WAKE_AGY_PROMPT": prompt}
+        command = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _AGY_POWERSHELL]
         if project_only:
             try:
+                revalidate()
+                if revalidate_before_reserve is not None:
+                    revalidate_before_reserve()
+                # Surface validation can outlive an AGY or local MCP update.
+                # Re-read installation paths and bytes before reserving Send.
                 _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
                                   project=True, project_only=True, expected=installation, child_env=launch_env)
             except _ProjectAgyHold as exc:
@@ -6837,20 +6874,24 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                 return "AGY_LOCAL_AUTHORITY_UNPROVEN"
             if stop() or time.time_ns() // 1_000_000 >= invocation_expiry:
                 return "AGY_WINDOW_CLOSED"
+            before_send()
+        possible_launch = True
         try:
             child = subprocess.Popen(
-                [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _AGY_POWERSHELL],
-                shell=False, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
+                command, shell=False, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000004)
         except FileNotFoundError:
+            possible_launch = False
             return "AGY_LAUNCH_NOT_ATTEMPTED"
         except PermissionError:
+            possible_launch = False
             return "AGY_PERMISSION_REQUIRED"
         except OSError as exc:
             # A native process-creation quota refusal precedes starting the
             # suspended launch. Provider text and post-launch errors cannot
             # authorize standby delivery.
             if getattr(exc, "winerror", None) == 1816:  # ERROR_NOT_ENOUGH_QUOTA
+                possible_launch = False
                 return "AGY_WINDOWS_PROCESS_QUOTA"
             raise
         job.attach(child)
@@ -6859,6 +6900,8 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
         output = {}
         next_authority_check = monotonic()
         while child.poll() is None or len(output) < 2:
+            if project_only and (stop() or time.time_ns() // 1_000_000 >= expires_ms):
+                return "AGY_INTERRUPTED"
             if monotonic() >= next_authority_check:
                 try:
                     revalidate_running()
@@ -6881,12 +6924,18 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
             output[channel] = raw
         return _agy_report(child.returncode, output["stdout"], output["stderr"], request.event_key)
 
+    code = None
     try:
         try:
             code = run()
         finally:
             job.close()
-    except Exception:
+    except Exception as exc:
+        if project_only and not possible_launch:
+            if code in _AGY_HOLDS:
+                return outcome(code)
+            code = _safe_code(exc, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+            return outcome(code if code in _AGY_HOLDS else "AGY_LOCAL_AUTHORITY_UNPROVEN")
         return outcome("AGY_PROCESS_UNPROVEN")
     return outcome(code)
 
@@ -8237,6 +8286,13 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         process, created = _owned_chrome_process(initial[4], initial[5])
         _require(process == data["chrome"]["process"], "CHROME_OBSERVATION_CHANGED")
         browser = (digest([data["chrome"]["scope"], initial[5]]), process, created)
+        native_created = (_check_project_browser_generation(initial, created)
+                          if registration.project_only and eligible else None)
+
+        def guard_connected() -> None:
+            _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+            check_launch()
+            _check_project_browser_generation(initial, created, native_created=native_created)
 
         def guard() -> None:
             check_launch()
@@ -8246,6 +8302,18 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             _require(same_browser and _owned_chrome_process(current[4], current[5])[0] == data["chrome"]["process"],
                      "CHROME_OBSERVATION_CHANGED")
 
+        def guard_running() -> None:
+            # The tick and journal locks fence cooperating writers. A direct
+            # file change can still revoke authority while AGY is running.
+            local, _, sid, env, _, _ = initial
+            _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
+                              runtime.path, runtime.principal)
+            current = chrome_acquisition._read_project_9444_config(
+                env.config_path, local, journal.repository_root, sid)
+            _require(current == (env, chrome.config), "CHROME_ENROLLMENT_DRIFT")
+            journal._owner(txn.owner)
+            guard_connected()
+
         adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=chrome.sender.adapter.inventory)
         outcome = waiting
         documents = {}
@@ -8254,14 +8322,17 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 row = _ProjectReservation.read(raw, chat_id)
                 if row.document is not None:
                     documents[decision_id] = row.document
+        options = (dict(guard_connected=guard_connected, guard_running=guard_running)
+                   if registration.project_only else {})
         for index, (packet, saved) in enumerate(eligible):
             # A pinned document remains in its original custody, including on a temporary hold.
             unavailable = frozenset(document for decision_id, document in documents.items()
                                     if decision_id != packet.decision_id)
-            if index:
+            # Project preflight revalidates before connecting on every delivery.
+            if index and not registration.project_only:
                 guard()
             outcome = _deliver_project_wake(txn, chrome, adapter, selection, packet, saved, guard,
-                                            browser, has_wakes, unavailable)
+                                            browser, has_wakes, unavailable, **options)
             if outcome.status != "HOLD" or saved is None:
                 return outcome
             chat_id, raw = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
@@ -8475,16 +8546,33 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
              and duration(agy["elapsed_ms"])) and agy["status"] == _project_agy_status(code))
 
 
+def _project_wake_diagnostic_log(reason: str) -> None:
+    try:
+        print(f"PROJECT_WAKE_DIAGNOSTIC {reason}", file=sys.stderr)
+    except Exception:
+        pass  # Optional logging cannot affect delivery or the snapshot.
+
+
 def _read_project_wake_diagnostic(journal_path: Path, root: Path, principal: str, observed_at_ms: int) -> dict | None:
     path = journal_path.with_name(_PROJECT_DIAGNOSTIC_NAME)
+    absent = object()
     try:
         with _private_access(path, root, max_bytes=_PROJECT_DIAGNOSTIC_LIMIT) as (owner, files):
             if owner == principal:
-                value = files.read(default=None)
+                value = files.read(default=absent)
+                if value is absent:
+                    _project_wake_diagnostic_log("READ_ABSENT")
+                    return None
                 if _valid_project_wake_diagnostic(value, observed_at_ms) and _private_identity(path) == owner:
                     return value
-    except (OSError, ValueError, RecursionError):
-        pass
+                _project_wake_diagnostic_log("READ_STALE_OR_INVALID")
+            else:
+                _project_wake_diagnostic_log("READ_FAILED")
+    except PrivateStateError as exc:
+        _project_wake_diagnostic_log("READ_STALE_OR_INVALID" if str(exc) in {"INVALID", "DUPLICATE_KEY", "TOO_LARGE"}
+                                     else "READ_FAILED")
+    except Exception:
+        _project_wake_diagnostic_log("READ_FAILED")
     return None
 
 
@@ -8512,11 +8600,15 @@ class _ProjectWakeDiagnostic:
         if not self.publish_readback:
             return
         path = self.journal.path.with_name(_PROJECT_DIAGNOSTIC_NAME)
-        if _valid_project_wake_diagnostic(self.value, now):
-            with _private_access(path, self.journal.repository_root,
-                                 max_bytes=_PROJECT_DIAGNOSTIC_LIMIT) as (owner, files):
-                if owner == self.owner:
-                    files.write(self.value)
+        if not _valid_project_wake_diagnostic(self.value, now):
+            _project_wake_diagnostic_log("WRITE_INVALID")
+            return
+        with _private_access(path, self.journal.repository_root,
+                             max_bytes=_PROJECT_DIAGNOSTIC_LIMIT) as (owner, files):
+            if owner == self.owner:
+                files.write(self.value)
+            else:
+                _project_wake_diagnostic_log("WRITE_FAILED")
 
     def record_phase(self, phase: str, status: str, elapsed: dict) -> None:
         try:
@@ -8526,7 +8618,7 @@ class _ProjectWakeDiagnostic:
             }}
             self._publish(now)
         except Exception:
-            pass  # Diagnostic I/O cannot change effect custody.
+            _project_wake_diagnostic_log("PHASE_WRITE_FAILED")
 
     def record_agy(self, outcome: _AgyOutcome | None) -> None:
         try:
@@ -8538,7 +8630,7 @@ class _ProjectWakeDiagnostic:
                                  "elapsed_ms": outcome.elapsed_ms if outcome is not None else None}
             self._publish(now)
         except Exception:
-            pass  # Diagnostic I/O cannot change effect custody.
+            _project_wake_diagnostic_log("AGY_WRITE_FAILED")
 
 
 @contextmanager
@@ -8562,7 +8654,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items())
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
-        except (OSError, ValueError, AttributeError):
+        except Exception:
             pass  # Diagnostics cannot change the disposition of a reserved Send.
         if diagnostic is not None:
             diagnostic.record_phase(phase, status, elapsed)
@@ -8571,8 +8663,11 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
 def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, adapter: LocalChromeDoorbellAdapter,
                           selection: ProjectSelection, packet: ContinuityPacket, saved: _ProjectReservation | None,
                           guard: Callable[[], None], browser: tuple[str, str, int],
-                          has_wakes: bool, documents: frozenset[str]) -> Result:
+                          has_wakes: bool, documents: frozenset[str], *,
+                          guard_connected: Callable[[], None] | None = None,
+                          guard_running: Callable[[], None] | None = None) -> Result:
     evidence = txn.registration.evidence_type
+    project_only = txn.registration.project_only
     replayed = saved is not None
     if saved is None:
         request = _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=selection.project_url),
@@ -8586,6 +8681,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
     _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
     args = dict(binding=request.binding, selection=selection, message=request.canonical_bytes.decode("ascii"),
                 revalidate=guard)
+    if guard_connected is not None:
+        args["revalidate_connected"] = guard_connected
     diagnostic = None
     if selection.direct_project:
         args["reserved_payload_sha256"] = saved.payload_sha256
@@ -8646,12 +8743,16 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
         surface, = surfaces
         _require(expected is None or surface == expected, "PROJECT_STANDBY_SURFACE_CHANGED")
         if first and (saved.document, saved.browser) != (surface.document, browser):
-            guard()
+            if not project_only:
+                guard()
+            # The adapter already guarded this captured document under the same lock.
             update(document=surface.document, browser=browser)
         return surface
 
-    def before_send() -> None:
-        guard()
+    def before_send(*, agy: bool = False) -> None:
+        # AGY already guarded the surface and checked the stop and expiry window.
+        if not agy and guard_connected is None:
+            guard()
         update(phase="SEND_RESERVED")
 
     try:
@@ -8662,17 +8763,63 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
         if not saved.native_staging and consent.get("transport", _AGY) == _AGY:
             config = dict(consent["agy"], skill_sha256=chrome.runtime.raw[_PROJECT_WAKE]["agy_skill_sha256"])
             expiry = time_ns() // 1_000_000 + config.get("timeout_seconds", _AGY_TIMEOUT_SECONDS) * 1000
-            before_send()
+            prelaunch_failure = None
+
+            def revalidate_agy() -> None:
+                nonlocal prelaunch_failure
+                try:
+                    inspect(expected=surface)
+                except Exception as exc:
+                    if project_only:
+                        prelaunch_failure = exc
+                    raise
+
+            def reserve_agy() -> None:
+                nonlocal prelaunch_failure
+                try:
+                    if guard_connected is not None:
+                        guard_connected()
+                    before_send(agy=True)
+                except Exception as exc:
+                    prelaunch_failure = exc
+                    raise
+
+            def revalidate_agy_running() -> None:
+                _require(saved.phase == "SEND_RESERVED" and saved.document == surface.document
+                         and saved.browser == browser, "PROJECT_RESERVATION_INVALID")
+                guard_running()
+
+            def revalidate_before_reserve() -> None:
+                nonlocal prelaunch_failure
+                try:
+                    # A competing Chrome claim or source change can appear
+                    # during CDP observation without moving the listener.
+                    guard()
+                except Exception as exc:
+                    prelaunch_failure = exc
+                    raise
+
+            options = {}
+            if project_only:
+                options["before_send"] = reserve_agy
+                if guard_connected is not None:
+                    options["revalidate_before_reserve"] = revalidate_before_reserve
+            else:
+                before_send()
             if diagnostic is not None:
                 diagnostic.record_agy(None)
             agy = _launch_agy(chrome.runtime, config, request, None, surface, expiry, chrome.stop,
-                              lambda: inspect(expected=surface), account_id=selection.account_id,
-                              revalidate_running=guard)
+                              revalidate_agy, account_id=selection.account_id,
+                              revalidate_running=revalidate_agy_running if guard_running is not None else guard,
+                              **options)
             if diagnostic is not None:
                 diagnostic.record_agy(agy)
+            if prelaunch_failure is not None:
+                raise prelaunch_failure
             if agy.code in _AGY_NOT_INVOKED | _AGY_HOLDS:
                 # Only source-owned pre-invocation outcomes can remove this fence.
-                update(phase="PRE_SEND")
+                if saved.phase == "SEND_RESERVED":
+                    update(phase="PRE_SEND")
                 if agy.code in _AGY_HOLDS:
                     return Result("HOLD", agy.code, evidence, replayed=replayed)
                 inspect(expected=surface)
