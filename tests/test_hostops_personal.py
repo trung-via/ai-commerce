@@ -77,18 +77,19 @@ class BoundPersonalReceiptTests(unittest.TestCase):
     APPROVED = "2026-12-05T01:02:03Z"
     SYNC_PARAMS = {"expected_local_sha": "b" * 40, "target_sha": "c" * 40}
 
+    @classmethod
     @contextmanager
-    def dispatch(self, mode, operation, *, attempt="1"):
-        payload = event(mode, operation, self.SYNC_PARAMS if operation == "git_sync_main" else {})
+    def dispatch(cls, mode, operation, *, attempt="1"):
+        payload = event(mode, operation, cls.SYNC_PARAMS if operation == "git_sync_main" else {})
         issue = payload["issue"]
         issue.update(id=97, url=f"https://api.github.com/repos/{hostops.REPO}/issues/17")
         issue["body"] = "\r\n" + issue["body"] + "\r\n"
-        payload["repository"]["id"] = self.REPO_ID
+        payload["repository"]["id"] = cls.REPO_ID
         for user in (payload["repository"]["owner"], issue["user"], payload["sender"]):
-            user["id"] = self.OWNER_ID
+            user["id"] = cls.OWNER_ID
         if mode == "write":
-            payload["comment"].update(id=43, issue_url=issue["url"], created_at=self.APPROVED, updated_at=self.APPROVED)
-            payload["comment"]["user"]["id"] = self.OWNER_ID
+            payload["comment"].update(id=43, issue_url=issue["url"], created_at=cls.APPROVED, updated_at=cls.APPROVED)
+            payload["comment"]["user"]["id"] = cls.OWNER_ID
 
         with tempfile.TemporaryDirectory() as directory:
             runner = Path(directory).resolve()
@@ -99,11 +100,11 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             env = {
                 "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issues" if mode == "read" else "issue_comment",
                 "GITHUB_REPOSITORY": hostops.REPO, "GITHUB_REPOSITORY_OWNER": hostops.OWNER,
-                "GITHUB_REPOSITORY_ID": str(self.REPO_ID), "GITHUB_REPOSITORY_OWNER_ID": str(self.OWNER_ID),
+                "GITHUB_REPOSITORY_ID": str(cls.REPO_ID), "GITHUB_REPOSITORY_OWNER_ID": str(cls.OWNER_ID),
                 "GITHUB_ACTOR": hostops.OWNER, "GITHUB_TRIGGERING_ACTOR": hostops.OWNER,
                 "GITHUB_REF": "refs/heads/main",
                 "GITHUB_WORKFLOW_REF": f"{hostops.REPO}/.github/workflows/issue-ingress.yml@refs/heads/main",
-                "GITHUB_SHA": self.SHA, "GITHUB_WORKFLOW_SHA": self.SHA, "HOSTOPS_NATIVE_WORKFLOW_SHA": self.SHA,
+                "GITHUB_SHA": cls.SHA, "GITHUB_WORKFLOW_SHA": cls.SHA, "HOSTOPS_NATIVE_WORKFLOW_SHA": cls.SHA,
                 "GITHUB_RUN_ID": "937", "GITHUB_RUN_ATTEMPT": attempt,
                 "GITHUB_EVENT_PATH": str(event_path), "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(temp),
                 "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "AI-COMMERCE-HOSTOPS-01",
@@ -113,7 +114,8 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                  patch.object(hostops, "__file__", str(workspace / hostops._EXEC_V1_SOURCE_PATH)):
                 yield payload, env, temp / f"personal-hostops-result-937-{attempt}.json"
 
-    def run_main(self, mode, payload, output):
+    @staticmethod
+    def run_main(mode, payload, output):
         event_path = hostops._exec_v1_runner_temp() / "_github_workflow/event.json"
         event_path.write_text(json.dumps(payload), encoding="utf-8")
         argv = ["personal", "--mode", mode, "--output", str(output)]
@@ -2530,6 +2532,105 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             self.assertEqual(hostops._run_personal_operation(SimpleNamespace(mode="read", output=str(output)), files), 2)
         collect.assert_not_called()
         self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["code"], "PUBLIC_TRANSPORT_GAP")
+
+        bound = BoundPersonalReceiptTests
+        snapshot = dict(self.collect(), source_sha=bound.SHA)
+        with bound.dispatch("read", self.OP) as (payload, env, output):
+            def collect_after_create(issue_number, source_sha):
+                self.assertEqual(output.read_bytes(), b"")
+                return copy.deepcopy(snapshot)
+
+            with patch.object(hostops, "_collect_wakehub_operational_snapshot", side_effect=collect_after_create) as collect:
+                self.assertEqual(bound.run_main("read", payload, output), 0)
+                collect.assert_called_once_with(17, bound.SHA)
+            raw = output.read_bytes()
+            self.assertLessEqual(len(raw), 8192)
+            self.assertEqual(json.loads(raw), {
+                **snapshot, "repository_id": bound.REPO_ID, "repository_owner_id": bound.OWNER_ID,
+                "issue_id": 97, "request_sha256": hashlib.sha256(payload["issue"]["body"].encode("utf-8")).hexdigest(),
+                "event_name": "issues", "workflow_ref": env["GITHUB_WORKFLOW_REF"], "workflow_sha": bound.SHA,
+                "run_id": "937", "run_attempt": "1", "approval_comment_id": None,
+                "approval_comment_created_at": None, "approval_comment_updated_at": None,
+            })
+
+    def test_invalid_bound_snapshot_dispatch_stops_before_collection(self):
+        bound = BoundPersonalReceiptTests
+        with bound.dispatch("read", self.OP) as (payload, env, output), \
+             patch.object(hostops, "_collect_wakehub_operational_snapshot") as collect:
+            wrong_output = output.with_name("personal-hostops-result-936-1.json")
+            self.assertEqual(bound.run_main("read", payload, wrong_output), 2)
+            self.assertFalse(wrong_output.exists())
+            for fields, key, bad in (
+                (payload, "action", "edited"), (payload, "comment", {"id": 43}),
+                (payload["repository"], "id", 42), (payload["sender"], "id", 42),
+                (env, "GITHUB_EVENT_NAME", "issue_comment"), (env, "GITHUB_ACTOR", "other"),
+                (env, "HOSTOPS_NATIVE_WORKFLOW_SHA", "b" * 40), (env, "GITHUB_RUN_ATTEMPT", "2"),
+            ):
+                with self.subTest(key=key), patch.dict(fields, {key: bad}):
+                    target = output.with_name("personal-hostops-result-937-2.json") if key == "GITHUB_RUN_ATTEMPT" else output
+                    self.assertEqual(bound.run_main("read", payload, target), 2)
+                    self.assertFalse(target.exists())
+            output.write_bytes(b"existing receipt")
+            self.assertEqual(bound.run_main("read", payload, output), 2)
+            self.assertEqual(output.read_bytes(), b"existing receipt")
+            collect.assert_not_called()
+        with bound.dispatch("write", self.OP) as (payload, _, output), \
+             patch.object(hostops, "_collect_wakehub_operational_snapshot") as collect:
+            self.assertEqual(bound.run_main("write", payload, output), 2)
+            self.assertFalse(output.exists())
+            collect.assert_not_called()
+
+    def test_bound_snapshot_blocks_invalid_collector_envelopes(self):
+        bound = BoundPersonalReceiptTests
+        snapshot = dict(self.collect(), source_sha=bound.SHA)
+        for value in (
+            dict(snapshot, issue_number=18), dict(snapshot, source_sha="b" * 40),
+            dict(snapshot, wakehub_snapshot={**snapshot["wakehub_snapshot"], "raw": self.SECRET}),
+        ):
+            with bound.dispatch("read", self.OP) as (payload, _, output), \
+                 patch.object(hostops, "_collect_wakehub_operational_snapshot", return_value=value):
+                self.assertEqual(bound.run_main("read", payload, output), 2)
+                receipt = json.loads(output.read_bytes())
+                self.assertEqual(receipt["status"], "BLOCKED")
+                self.assertEqual(receipt["code"], "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+                self.assertEqual((receipt["issue_number"], receipt["source_sha"]), (17, bound.SHA))
+                self.assertNotIn("wakehub_snapshot", receipt)
+
+    def test_bound_snapshot_trims_events_to_fit_binding_and_newline_or_blocks(self):
+        bound = BoundPersonalReceiptTests
+        self.write_reservation("1" * 64, "2" * 64, "PRE_SEND", payload_sha256="a" * 64)
+        snapshot = dict(self.collect(), source_sha=bound.SHA)
+        journal = snapshot["wakehub_snapshot"]["journal"]
+        journal["recent"][0].update(correlation="MATCHED", execution_id="a" * 32, checkpoint="b" * 64,
+                                    operation_correlation="UNAVAILABLE", event_correlation="MATCHED")
+        with bound.dispatch("read", self.OP) as (payload, _, output), \
+             patch.object(hostops, "_collect_wakehub_operational_snapshot", return_value=snapshot):
+            self.assertEqual(bound.run_main("read", payload, output), 0)
+            # With the event removed, true replaces false and frees one byte.
+            trimmed_limit = len(output.read_bytes()) - 1
+        journal["events"] = [{
+            "decision_id": "1" * 64, "packet_id": "2" * 64, "event_key": "3" * 64,
+            "source_sha": bound.SHA, "state": "PENDING", "reason": "EVENT_PENDING", "ef02_action_state": None,
+            "agy": "NOT_OBSERVED", "agy_reason": None, "agy_elapsed_ms": None,
+        }]
+        self.assertLessEqual(len(hostops._wake_json(snapshot)) + 1, trimmed_limit - 1)
+        for limit in (trimmed_limit, trimmed_limit - 1):
+            with self.subTest(limit=limit), bound.dispatch("read", self.OP) as (payload, _, output), \
+                 patch.object(hostops, "MAX_READ", limit), \
+                 patch.object(hostops, "_collect_wakehub_operational_snapshot", return_value=copy.deepcopy(snapshot)):
+                self.assertEqual(bound.run_main("read", payload, output), 0 if limit == trimmed_limit else 2)
+                raw = output.read_bytes()
+                receipt = json.loads(raw)
+                if limit == trimmed_limit:
+                    self.assertEqual(len(raw), limit)
+                    self.assertTrue(raw.endswith(b"}\n"))
+                    expected = copy.deepcopy(snapshot["wakehub_snapshot"])
+                    expected["journal"].update(events=[], events_truncated=True)
+                    self.assertEqual(receipt["wakehub_snapshot"], expected)
+                else:
+                    self.assertEqual(receipt["status"], "BLOCKED")
+                    self.assertEqual(receipt["code"], "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+                    self.assertNotIn("wakehub_snapshot", receipt)
 
 
 class PersonalHostOpsContractTests(unittest.TestCase):

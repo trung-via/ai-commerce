@@ -75,7 +75,8 @@ _SUPERVISOR_CONFIG_PROBE = "wakehub_supervisor_config_probe"
 _SUPERVISOR_TASK_PROBE = "wakehub_supervisor_task_probe"
 _WAKEHUB_OPERATIONAL_SNAPSHOT = "wakehub_operational_snapshot"
 _BOUND_PERSONAL_RESULT_PREFIX = "personal-hostops-result-"
-_BOUND_PERSONAL_OPERATIONS = ("git_sync_main", _SUPERVISOR_DEPLOY, _SUPERVISOR_TASK_PROBE)
+_BOUND_PERSONAL_OPERATIONS = ("git_sync_main", _SUPERVISOR_DEPLOY, _SUPERVISOR_TASK_PROBE,
+                              _WAKEHUB_OPERATIONAL_SNAPSHOT)
 _CLEAN_RUNTIME_PROBE = "clean_9444_runtime_probe"
 _CLEAN_1270_FORENSIC_READ = "clean_9444_1270_forensic_read"
 _A10_READINESS = "a10_codex_native_readiness"
@@ -9592,7 +9593,12 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha):
     except (OSError, ValueError, Denied, subprocess.TimeoutExpired):
         pass
     snapshot["ef02"] = _wake_ef02_observation(local)
-    journal = snapshot["journal"]
+    _trim_wakehub_operational_snapshot(result)
+    return _validate_wakehub_operational_snapshot(result)
+
+
+def _trim_wakehub_operational_snapshot(result):
+    journal = result["wakehub_snapshot"]["journal"]
     while journal["events"] and len(_wake_json(result)) + 1 > MAX_READ:
         journal["events"].pop()
         journal["events_truncated"] = True
@@ -9606,7 +9612,6 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha):
                 break
         if not phases and diagnostic["agy"] is None:
             journal["project_diagnostic"] = None
-    return _validate_wakehub_operational_snapshot(result)
 
 
 def _validate_wakehub_operational_snapshot(receipt):
@@ -9986,6 +9991,7 @@ def main():
 def _run_personal_operation(args, receipt_files):
     output = Path(args.output)
     bound_output = output.name.lower().startswith(_BOUND_PERSONAL_RESULT_PREFIX)
+    binding = None
     receipt_stream = None
     result = {"status": "BLOCKED", "code": "UNKNOWN", "remote_shell_enabled": False}
     try:
@@ -10001,7 +10007,8 @@ def _run_personal_operation(args, receipt_files):
         if bound_output:
             binding = _bind_personal_dispatch(event, request, args.mode, output)
             # An existing receipt, including an incomplete one, blocks this run/attempt.
-            receipt_stream = receipt_files.enter_context(output.open("x", encoding="utf-8"))
+            newline = "\n" if request["operation"] == _WAKEHUB_OPERATIONAL_SNAPSHOT else None
+            receipt_stream = receipt_files.enter_context(output.open("x", encoding="utf-8", newline=newline))
         # The runtime probe emits its own closed receipt with a validated SHA.
         if request["operation"] == _A10_READINESS:
             result = _protected_a10_readiness(request["issue_number"])
@@ -10028,9 +10035,21 @@ def _run_personal_operation(args, receipt_files):
         elif request["operation"] == _SUPERVISOR_TASK_PROBE:
             result = _probe_protected_supervisor_task(event)
         elif request["operation"] == _WAKEHUB_OPERATIONAL_SNAPSHOT:
-            # Phase B must bind this dispatch and independently validate the
-            # nested receipt before this entry may collect owner-local data.
-            deny("PUBLIC_TRANSPORT_GAP")
+            if args.mode != "read" or binding is None or receipt_stream is None:
+                deny("PUBLIC_TRANSPORT_GAP")
+            try:
+                observed = _validate_wakehub_operational_snapshot(
+                    _collect_wakehub_operational_snapshot(request["issue_number"], binding["source_sha"])
+                )
+            except Denied:
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+            if any(observed[key] != binding[key] for key in observed.keys() & binding.keys()):
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+            bound_snapshot = {**observed, **binding}
+            _trim_wakehub_operational_snapshot(bound_snapshot)
+            if len(_wake_json(bound_snapshot)) + 1 > MAX_READ:
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+            result = bound_snapshot
         else:
             if request["operation"] == _CLEAN_AUTOSTART:
                 outcome = _install_protected_clean_autostart(event)
