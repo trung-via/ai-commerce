@@ -301,6 +301,82 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             append_migrated_case("read", "wakehub_supervisor_task_probe", "_probe_protected_supervisor_task",
                                  native, "task_probe_" + code)
 
+        # Consume actual bound native output and validate the nested contract in
+        # the same publisher script; the diagnostic values are offline fixtures.
+        fixture = WakeHubOperationalSnapshotTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.write_reservation("1" * 64, "2" * 64, "SEND_RESERVED",
+                                  document="a" * 64, payload_sha256="b" * 64)
+        snapshot = dict(fixture.collect(), source_sha=self.SHA)
+        nested = snapshot["wakehub_snapshot"]
+        journal = nested["journal"]
+        journal["recent"][0].update(correlation="MATCHED", execution_id="a" * 32,
+                                    checkpoint="b" * 64, operation_correlation="UNAVAILABLE")
+        now = nested["observed_at_ms"]
+        journal.update(project_timing="OBSERVED", project_agy="UNKNOWN", project_diagnostic={
+            "producer": "WakeHubProjectDiagnostic.v1",
+            "decision_id": "1" * 64, "packet_id": "2" * 64,
+            "reservation_id": "3" * 64, "payload_sha256": "b" * 64,
+            "phases": {"PREFLIGHT": {"observed_at_ms": now, "status": "READY",
+                                      "elapsed_ms": {"T05_COMPOSER_READY": 12}}},
+            "agy": {"call_boundary_at_ms": now - 1, "observed_at_ms": now,
+                    "status": "UNKNOWN", "code": "AGY_TIMEOUT", "elapsed_ms": 12},
+        })
+        hostops._validate_wakehub_operational_snapshot(snapshot)
+        for name, native, status in (
+            ("snapshot_observed", snapshot, "OBSERVED"),
+            ("snapshot_blocked", dict(snapshot, source_sha="0" * 40), "BLOCKED"),
+        ):
+            with self.dispatch("read", "wakehub_operational_snapshot") as (payload, env, output), \
+                 patch.object(hostops, "_collect_wakehub_operational_snapshot", return_value=copy.deepcopy(native)):
+                self.assertEqual(self.run_main("read", payload, output), 0 if status == "OBSERVED" else 2)
+                raw = output.read_text(encoding="utf-8")
+                row = json.loads(raw)
+                self.assertEqual(row["status"], status)
+                ctx = {"eventName": "issues", "actor": hostops.OWNER,
+                       "ref": env["GITHUB_REF"], "sha": self.SHA,
+                       "repo": {"owner": hostops.OWNER, "repo": "ai-commerce"},
+                       "issue": {"number": 17}, "payload": payload}
+                case = {"name": name, "ctx": ctx,
+                        "env": {**env, "HOSTOPS_BOUND_RECEIPT_FRESH": "true",
+                                "GITHUB_WORKSPACE": str(MODULE.parents[3])},
+                        "file": output.name, "raw": raw, "expected": row, "accept": True}
+                cases.append(case)
+
+                def reject_snapshot(suffix, mutate):
+                    bad = copy.deepcopy(case)
+                    bad.update(name=name + "_" + suffix, accept=False)
+                    mutate(bad)
+                    cases.append(bad)
+
+                def change_row(bad, mutate):
+                    changed = json.loads(bad["raw"])
+                    mutate(changed)
+                    bad["raw"] = encode(changed)
+
+                reject_snapshot("legacy", lambda b: b.update(file="personal-hostops-result.json"))
+                reject_snapshot("stale_run", lambda b: change_row(b, lambda x: x.update(run_id="938")))
+                reject_snapshot("no_fresh", lambda b: b["env"].update(HOSTOPS_BOUND_RECEIPT_FRESH=""))
+                reject_snapshot("unknown_top", lambda b: change_row(b, lambda x: x.update(content_utf8="SECRET")))
+                reject_snapshot("oversize", lambda b: b.update(raw=b["raw"] + " " * 8192))
+                if status == "OBSERVED":
+                    reject_snapshot("unknown_nested", lambda b: change_row(b, lambda x:
+                        x["wakehub_snapshot"]["journal"].update(raw="SECRET")))
+                    reject_snapshot("private_reservation", lambda b: change_row(b, lambda x:
+                        x["wakehub_snapshot"]["journal"]["recent"][0].update(chat_url="SECRET")))
+                    reject_snapshot("false_invoked", lambda b: change_row(b, lambda x:
+                        x["wakehub_snapshot"]["journal"].update(project_agy="INVOKED")))
+                    reject_snapshot("invented_timing", lambda b: change_row(b, lambda x:
+                        x["wakehub_snapshot"]["journal"]["project_diagnostic"]["phases"]["PREFLIGHT"]["elapsed_ms"].update(
+                            T06_INSERTED=12)))
+                    reject_snapshot("bad_validator_checkout", lambda b:
+                        b["env"].update(GITHUB_WORKSPACE=str(output.parent / "absent")))
+                else:
+                    reject_snapshot("unapproved_code", lambda b: change_row(b, lambda x: x.update(code="PRIVATE_SECRET")))
+                    reject_snapshot("blocked_nested", lambda b: change_row(b, lambda x:
+                        x.update(wakehub_snapshot=snapshot["wakehub_snapshot"])))
+
         harness = r"""
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const path = require('path');
