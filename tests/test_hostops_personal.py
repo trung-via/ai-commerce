@@ -151,6 +151,126 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                     "approval_channel": "OWNER_GITHUB_COMMENT" if mode == "write" else "CHATGPT_TO_AI_COMMERCE_ISSUE",
                 })
 
+    def test_bound_native_receipts_through_actual_protected_workflow(self):
+        import shutil
+
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node and os.name == "nt" and os.environ.get("RUNNER_TEMP"):
+            runner_root = Path(os.environ["RUNNER_TEMP"]).parents[1]
+            for version in ("node24", "node20"):
+                candidate = runner_root / "externals" / version / "bin" / "node.exe"
+                if candidate.is_file():
+                    node = str(candidate)
+                    break
+        if not node:
+            self.skipTest("Node CLI unavailable: hosted Windows JS sanitizer verification required")
+        workflow = (MODULE.parents[3] / ".github/workflows/issue-ingress.yml").read_text(encoding="utf-8")
+        workflow = workflow.split("  hostops-d5-carrier:", 1)[0]
+        script = "\n".join(line[12:] if line.startswith("            ") else line
+                           for line in workflow.split("          script: |\n", 1)[1].splitlines())
+        cases = []
+        encode = lambda row: json.dumps(row, ensure_ascii=True, separators=(",", ":"))
+        for mode, operation, handler, outcome in (
+            ("read", "wakehub_supervisor_task_probe", "_probe_protected_supervisor_task",
+             {"status": "OBSERVED", "code": "TASK_INSTANCE_PRESENT", "remote_shell_enabled": False}),
+            ("write", "deploy_wakehub_supervisor", "_deploy_protected_supervisor",
+             {"status": "OBSERVED", "code": "PROJECT_EF02_SCOPE_CONFIGURED",
+              "remote_shell_enabled": False, "arbitrary_shell_enabled": False,
+              "exact_chat_verified": False, "wake_sent": False}),
+            ("write", "deploy_wakehub_supervisor", "_deploy_protected_supervisor",
+             {"status": "HOLD", "code": "PROJECT_EF02_READ_CREDENTIAL_MISSING",
+              "remote_shell_enabled": False, "arbitrary_shell_enabled": False,
+              "exact_chat_verified": False, "wake_sent": False}),
+            ("write", "git_sync_main", "_sync_main",
+             {"status": "OBSERVED", "operation": "git_sync_main", "branch": "main",
+              "git_before_sha": self.SYNC_PARAMS["expected_local_sha"],
+              "git_after_sha": self.SYNC_PARAMS["target_sha"], "target_sha": self.SYNC_PARAMS["target_sha"],
+              "fast_forward_only": True, "sync_result": "FAST_FORWARDED"}),
+        ):
+            with self.dispatch(mode, operation) as (payload, env, output), \
+                 patch.object(hostops, handler, return_value=outcome):
+                self.assertEqual(self.run_main(mode, payload, output), 0 if outcome["status"] == "OBSERVED" else 2)
+                raw = output.read_text(encoding="utf-8")
+                row = json.loads(raw)
+                ctx = {
+                    "eventName": env["GITHUB_EVENT_NAME"], "actor": hostops.OWNER,
+                    "ref": env["GITHUB_REF"], "sha": self.SHA,
+                    "repo": {"owner": hostops.OWNER, "repo": "ai-commerce"},
+                    "issue": {"number": 17}, "payload": payload,
+                }
+                case = {"name": operation + "_" + outcome["status"], "ctx": ctx,
+                        "env": {**env, "HOSTOPS_BOUND_RECEIPT_FRESH": "true"},
+                        "file": output.name, "raw": raw, "expected": row, "accept": True}
+                cases.append(case)
+
+                def reject_case(name, change):
+                    bad = copy.deepcopy(case)
+                    bad.update(name=case["name"] + "_" + name, accept=False)
+                    change(bad)
+                    cases.append(bad)
+
+                for field, value in (("request_sha256", "0" * 64), ("issue_id", 98),
+                                     ("run_id", "938"), ("run_attempt", "2"),
+                                     ("source_sha", "0" * 40), ("repository_id", 42),
+                                     ("approval_comment_id", 99), ("remote_shell_enabled", True),
+                                     ("content_utf8", "unexpected private data")):
+                    reject_case(field, lambda b, f=field, v=value:
+                                b.update(raw=encode({**json.loads(b["raw"]), f: v})))
+                reject_case("stale_file", lambda b: b.update(file="personal-hostops-result-936-1.json"))
+                reject_case("no_fresh_witness", lambda b: b["env"].update(HOSTOPS_BOUND_RECEIPT_FRESH=""))
+                reject_case("empty_file", lambda b: b.update(raw=""))
+                reject_case("request_changed", lambda b: b["ctx"]["payload"]["issue"].update(
+                    body=b["ctx"]["payload"]["issue"]["body"] + " "))
+                if operation == "git_sync_main":
+                    reject_case("wrong_git_after", lambda b: b.update(
+                        raw=encode({**json.loads(b["raw"]), "git_after_sha": "0" * 40})))
+                else:
+                    reject_case("forged_observed", lambda b: b.update(
+                        raw=encode({**json.loads(b["raw"]), "status": "OBSERVED", "code": "UNRELATED_HOLD"})))
+
+        harness = r"""
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const path = require('path');
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+const run = new AsyncFunction('require', 'context', 'github', 'core', 'process', input.script);
+(async () => {
+  const results = [];
+  for (const c of input.cases) {
+    const posted = [], errors = [];
+    const read = name => {
+      if (name !== path.join(c.env.RUNNER_TEMP, c.file)) throw new Error('file absent');
+      return c.raw;
+    };
+    const fakeRequire = name => name === 'fs' ? {
+      lstatSync: p => ({isFile: () => true, nlink: 1, size: Buffer.byteLength(read(p), 'utf8')}),
+      readFileSync: read,
+    } : require(name);
+    await run(fakeRequire, c.ctx, {rest: {issues: {createComment: async row => posted.push(row)}}},
+      {setFailed: code => errors.push(code)}, {env: c.env});
+    results.push({name: c.name, posted, errors});
+  }
+  console.log(JSON.stringify(results));
+})().catch(() => { process.exitCode = 1; });
+"""
+        result = subprocess.run([node, "-e", harness], input=encode({"script": script, "cases": cases}),
+                                capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+        results = json.loads(result.stdout)
+        self.assertEqual(len(results), len(cases))
+        for case, observed in zip(cases, results):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(observed["name"], case["name"])
+                if case["accept"]:
+                    self.assertEqual(observed["errors"], [])
+                    self.assertEqual(len(observed["posted"]), 1)
+                    post = observed["posted"][0]
+                    self.assertEqual(post["issue_number"], 17)
+                    header, body = post["body"].split("\n", 1)
+                    self.assertEqual(header, "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1")
+                    self.assertEqual(json.loads(body), case["expected"])
+                else:
+                    self.assertEqual(observed["posted"], [])
+                    self.assertEqual(observed["errors"], ["INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT"])
+
     def test_invalid_output_and_missing_workflow_binding_stop_before_effect(self):
         mode = "write"
         with self.dispatch(mode, "git_sync_main") as (payload, env, output), patch.object(hostops, "_sync_main") as native:
