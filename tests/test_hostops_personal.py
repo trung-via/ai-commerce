@@ -2532,7 +2532,9 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         def observe():
             return self.collect(owner)["wakehub_snapshot"]["journal"]
 
-        self.assertEqual(observe()["project_agy"], "NOT_OBSERVED")
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(observe()["project_agy"], "NOT_OBSERVED")
+        self.assertIn("PROJECT_WAKE_DIAGNOSTIC READ_ABSENT", log.getvalue())
         with patch.object(r, "_private_identity", return_value=owner), \
              patch.object(r, "time_ns", side_effect=((now - 2) * 10**6, (now - 1) * 10**6, now * 10**6)), \
              patch.object(r, "monotonic_ns", side_effect=(0, 12_000_000)):
@@ -2564,19 +2566,33 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
 
         for field in ("decision_id", "packet_id", "reservation_id", "payload_sha256"):
             path.write_text(json.dumps(dict(evidence, **{field: "0" * 64})), encoding="ascii")
-            with self.subTest(field=field):
-                self.assertIsNone(observe()["project_diagnostic"])
+            with self.subTest(field=field), redirect_stderr(io.StringIO()) as log:
+                unmatched = observe()
+                self.assertIsNone(unmatched["project_diagnostic"])
+                self.assertEqual(unmatched["project_agy"], "NOT_OBSERVED")
+                self.assertIn("PROJECT_WAKE_DIAGNOSTIC FROZEN_IDENTITY_NOT_OBSERVED", log.getvalue())
         stale = copy.deepcopy(evidence)
         stale["phases"]["PREFLIGHT"]["observed_at_ms"] -= r._PROJECT_DIAGNOSTIC_MAX_AGE_MS + 1
         fabricated = copy.deepcopy(evidence)
         fabricated["phases"]["PREFLIGHT"]["elapsed_ms"]["T06_INSERTED"] = 13
-        for raw in (json.dumps(stale), json.dumps(fabricated), json.dumps(evidence)[:-1],
+        for raw in (json.dumps(stale), json.dumps(fabricated), json.dumps(evidence)[:-1], "null",
                     json.dumps(dict(evidence, raw=self.SECRET)), " " * (r._PROJECT_DIAGNOSTIC_LIMIT + 1)):
             path.write_text(raw, encoding="ascii")
-            journal = observe()
+            with redirect_stderr(io.StringIO()) as log:
+                journal = observe()
+            self.assertIn("PROJECT_WAKE_DIAGNOSTIC READ_STALE_OR_INVALID", log.getvalue())
             self.assertIsNone(journal["project_diagnostic"])
             self.assertEqual(journal["recent"][0]["effect"], "SEND_FENCE")
             self.assertEqual(journal["project_timing"], "UNAVAILABLE")
+
+        path.write_text(json.dumps(evidence), encoding="ascii")
+        with patch.object(r._Transaction, "read", side_effect=OSError(self.SECRET)), redirect_stderr(io.StringIO()) as log:
+            unavailable = observe()
+        self.assertIn("PROJECT_WAKE_DIAGNOSTIC READ_FAILED", log.getvalue())
+        self.assertNotIn(self.SECRET, log.getvalue())
+        self.assertIsNone(unavailable["project_diagnostic"])
+        self.assertEqual(unavailable["project_agy"], "NOT_OBSERVED")
+        self.assertEqual(unavailable["recent"][0]["effect"], "SEND_FENCE")
 
     def test_wal_without_sidecars_is_not_opened_or_repaired(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
@@ -7362,6 +7378,15 @@ $out | ConvertTo-Json -Compress
         self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
 
     def test_project_deploy_retains_two_frozen_agy_rows_before_and_after_exact_stop(self):
+        self._assert_project_deploy_retains_frozen_agy_rows("historical")
+
+    def test_project_deploy_retains_frozen_rows_from_the_deployed_base(self):
+        self._assert_project_deploy_retains_frozen_agy_rows("base")
+
+    def test_project_deploy_retains_frozen_rows_from_the_final_sender(self):
+        self._assert_project_deploy_retains_frozen_agy_rows("final")
+
+    def _assert_project_deploy_retains_frozen_agy_rows(self, predecessor):
         journal, _, _ = self.stage_same_source_project_transition()
         self.stage_project_transition_journals(journal)
         runtime = self.runtime
@@ -7370,6 +7395,9 @@ $out | ConvertTo-Json -Compress
         prior_digest = "d9af27afdf7f0d533217f548495dc7c3d9672142ede3602d131be64af344d138"
         event_sha = "5b644f94d556606e6f8f142999ee5468a1b4e3c5"
         event_digest = "a7b8a439d9609d2181ffd5f0e772ba4c9e52fcdb56158149b43041892fd4d1da"
+        if predecessor != "historical":
+            prior_sha = "2b01adad7d85c2985e6e0fdd32b605262b755e02" if predecessor == "base" else "f" * 40
+            prior_digest = "d" * 64
         self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000,
                           source_sha=prior_sha, source_digest=prior_digest)
         self.values["Run"] = json.dumps(self.prior)
@@ -7377,9 +7405,23 @@ $out | ConvertTo-Json -Compress
         self.sha = self.env["GITHUB_SHA"] = "e05c7958c5a197512b5213db3e660f414bf5f4f4"
         self.source = hostops._persistent_clean_source.return_value = (
             "ff63a7cbcc984c19f6f5e3b4345ac4ee6f7c5622fc2f5fb4a816f47175201aad")
+        if predecessor != "historical":
+            self.sha = self.env["GITHUB_SHA"] = "e" * 40
+
+            def verified_history(root, old_sha, old_digest, new_sha, new_digest, **options):
+                if ((root, old_sha, old_digest, new_sha, new_digest) ==
+                        (self.workspace, prior_sha, prior_digest, self.sha, self.source)
+                        and options.get("require_rehashed") and options.get("require_tick")):
+                    return "GIT_HISTORY_REHASHED"
+                return None
+
+            self.mock(hostops, "_verify_prior_supervisor_source", side_effect=verified_history)
 
         def read_history(root, args, *, stdin_bytes=None):
             self.assertEqual(root, self.workspace)
+            if predecessor == "final" and args[:2] == ("cat-file", "blob") and args[2].startswith(f"{prior_sha}:"):
+                relative = args[2].split(":src/ai_commerce/", 1)[1]
+                return (MODULE.parents[1] / relative).read_bytes()
             with patch.object(subprocess, "Popen", self.git_popen):
                 return self.git_run(
                     ["git", "--no-replace-objects", "--no-lazy-fetch", "-C", str(MODULE.parents[3]), *args],
@@ -7387,7 +7429,7 @@ $out | ConvertTo-Json -Compress
                 ).stdout
 
         self.mock(hostops, "_git_bytes", side_effect=read_history)
-        for reviewed in (event_sha, self.sha):
+        for reviewed in ((event_sha, self.sha) if predecessor == "historical" else (prior_sha,)):
             self.assertTrue(hostops._prior_project_agy_job(self.workspace, reviewed))
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
@@ -10946,15 +10988,11 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         from ai_commerce.wakehub_runtime import runner as runtime
 
         local = self.local.resolve()
-        clean = local / "AI-Commerce" / self.acquisition._CLEAN_9444_PROFILE
-        (clean / "Default").mkdir(parents=True)
-        binary = local / "Google/Chrome/Application/chrome.exe"
-        binary.parent.mkdir(parents=True)
-        binary.touch()
-        binary = binary.resolve()
-        self.proc.update(ExecutablePath=str(binary), CommandLine=json.dumps([
-            str(binary), f"--user-data-dir={clean}", "--remote-debugging-port=9444",
-        ]))
+        env = self.acquisition.ChromeEnvironment(
+            self.executable.resolve(), self.directory.resolve(), "Default", "http://127.0.0.1:9444",
+            9444, False, self.config)
+        # The Project-live predicate accepts ordinary browser startup arguments.
+        self.proc["CommandLine"] = json.dumps([*env.command(), "--start-maximized", "https://chatgpt.com/"])
         config = local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
         config.parent.mkdir(parents=True)
         config.touch()
@@ -10962,7 +11000,8 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         project = runtime.ProjectSelection(runtime.cdp_doorbell._OWNER_PROJECT_ID)
         selected = SimpleNamespace(principal=self.sid, registration=SimpleNamespace(project_only=True),
                                    project=project, chrome_lifecycle="demand-start",
-                                   journal=SimpleNamespace(path=journal), raw={"journal": str(journal)})
+                                   journal=SimpleNamespace(path=journal),
+                                   raw={"journal": str(journal), "chrome_config": str(self.config)})
 
         self.session_identity.return_value = 0
         self.token_identity.return_value = "S-1-5-18"
@@ -10972,21 +11011,38 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
               patch.object(runtime, "_private_identity", return_value=self.sid),
               patch.object(runtime, "_read_runtime_config", return_value=selected),
               patch.object(hostops.os, "environ", {runtime._RUNTIME_CONFIG_ENV: str(config)}, create=True),
-              patch.object(self.acquisition, "_native_known_folder", return_value=local / "Program Files")):
+              patch.object(self.acquisition, "_read_project_9444_config",
+                           return_value=(env, self.config_value)) as read_config):
             receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
             self.assertEqual((receipt["code"], receipt["same_session_chrome_count"],
                               receipt["infrastructure_ready"]), ("CDP_PROTOCOL_HEALTHY", 1, True))
             self.assertEqual(self.native.call_count, 2)
+            self.native.assert_called_with(9444, demand_claims=True, project_profile=env.user_data_dir)
+            read_config.assert_called_with(self.config, local, self.root, self.sid)
             self.session_identity.assert_not_called()
             self.token_identity.assert_not_called()
 
+            self.native.return_value = {**self.inventory, "processes": [{**self.proc, "SessionId": self.session + 1}]}
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["code"], receipt["same_session_chrome_count"],
+                              receipt["infrastructure_ready"]), ("CDP_PROTOCOL_HEALTHY", 0, True))
+
             self.protocol.reset_mock()
+            foreign = self.directory.parent / "FOREIGN_PROFILE"
+            foreign.mkdir()
+            foreign_argv = [arg.replace(str(env.user_data_dir), str(foreign)) for arg in env.command()]
             for process in ({**self.proc, "OwnerSid": "S-1-5-18"},
-                            {**self.proc, "SessionId": self.session + 1}):
+                            {**self.proc, "ExecutablePath": str(self.config)},
+                            {**self.proc, "CommandLine": json.dumps(foreign_argv)},
+                            {**self.proc, "CommandLine": self.proc["CommandLine"].replace("9444", "9333")}):
                 self.native.return_value = {**self.inventory, "processes": [process]}
                 receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
                 self.assertEqual((receipt["code"], receipt["loopback_count"], receipt["infrastructure_ready"]),
                                  ("UNTRUSTED_OWNER", 1, False))
+            self.native.return_value = {**self.inventory, "listeners": [{**self.listener, "LocalAddress": "0.0.0.0"}]}
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["code"], receipt["unexpected_binding_count"], receipt["infrastructure_ready"]),
+                             ("UNTRUSTED_BIND", 1, False))
             self.native.return_value = {"listeners": [], "processes": []}
             receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
             self.assertEqual((receipt["code"], receipt["listener_count"]), ("NO_LISTENER", 0))
@@ -11000,7 +11056,7 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             session.side_effect = runtime.RuntimeHold("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
             receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
             self.assertEqual((receipt["status"], receipt["code"], receipt["loopback_count"]),
-                             ("UNKNOWN", "OWNER_SESSION_UNATTESTED", 1))
+                             ("UNKNOWN", "OWNER_SESSION_UNATTESTED", None))
 
     def assert_public(self, result):
         self.assertEqual(set(result), {
