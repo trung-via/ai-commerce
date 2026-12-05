@@ -2868,6 +2868,41 @@ def _supervisor_upgrade_source(runtime, root, prior, sha, source, mode, *, allow
     return _verify_prior_supervisor_source(root, prior["source_sha"], prior["source_digest"], sha, source, **options)
 
 
+def _prior_project_agy_job(root, sha):
+    """Recognize the reviewed synchronous sender and kill-on-close job in pinned source."""
+    runner_digest = "a3dfa627504ceec9f032ba0b37eb629af457ee75fe1970dffa81f5209860612e"
+    if sha in ("27b5b26e1c1fc53abf4fffba4e7a0f0aa0a2df43", "5b644f94d556606e6f8f142999ee5468a1b4e3c5"):
+        # Both pins share the reviewed pre-HOI Runner and worker blobs. The
+        # synchronous tick, suspended attach before resume, and job cleanup
+        # match e05c7958. The caller separately rehashes the running source pin
+        # and verifies predecessor custody before stop and after exit.
+        runner_digest = "148d0d8397716469b69742530381586c51b4cb7c4ce786b6fd9b27c816d71aa5"
+    sections = (
+        ("wakehub_runtime/runner.py",
+         ("_AGY_POWERSHELL", "_deliver_project_wake", "_launch_agy", "_protected_operational_tick"),
+         runner_digest),
+        ("remote/worker.py", ("_windows_diagnostic_job",),
+         "7bc78bc395cf1e9fd7cf2289fa99fda0a7cef3b2cfd18daf4840e20f0808a0c4"),
+    )
+    try:
+        for path, names, expected in sections:
+            source = _git_bytes(root, ("cat-file", "blob", f"{sha}:src/ai_commerce/{path}")).decode("utf-8")
+            source = source.replace("\r\n", "\n")
+            nodes = {}
+            for node in ast.parse(source).body:
+                if isinstance(node, ast.FunctionDef) and node.name in names:
+                    nodes[node.name] = node
+                elif (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                      and node.targets[0].id in names):
+                    nodes[node.targets[0].id] = node
+            content = "\n".join(ast.get_source_segment(source, nodes[name]) for name in names)
+            if hashlib.sha256(content.encode("utf-8")).hexdigest() != expected:
+                return False
+    except (Denied, OSError, ValueError, SyntaxError, KeyError):
+        return False
+    return True
+
+
 def _supervisor_retirement_startup_matches(runtime, prior, pid):
     # Receipt writes were best effort. A present receipt must corroborate this
     # launch, with its initial health allowed to differ from the current one.
@@ -3370,7 +3405,7 @@ def _supervisor_upgrade_health_matches(health, latest, *, identity_only):
 
 
 def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, prior_mode=None, project=None,
-                                   same_project=False):
+                                   same_project=False, frozen_send_custody=None):
     try:
         if project is None:
             unresolved = _supervisor_upgrade_enrollment_pending(runtime, prior, pid)
@@ -3390,7 +3425,8 @@ def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, 
                 **({"deployment_bound": True} if "comment" in prior else {}),
             )
         else:
-            runtime._project_supervisor_custody(root, owner, *project, same_journal=same_project)
+            runtime._project_supervisor_custody(root, owner, *project, same_journal=same_project,
+                                               frozen_send_custody=frozen_send_custody)
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             return "JOURNAL_BUSY"
@@ -3399,6 +3435,7 @@ def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, 
         code = str(exc) if isinstance(exc, runtime.RuntimeHold) else None
         if project is not None and code in runtime._PROJECT_ACTIVATION_HOLDS | {
                 "DECISION_OPERATION_CUSTODY_UNRESOLVED", "PROJECT_RESERVATION_INVALID",
+                "SUPERVISOR_DELIVERY_UNRESOLVED",
         }:
             print(f"SUPERVISOR_PROJECT_CUSTODY {code}", file=sys.stderr)
         return code if code in _SUPERVISOR_RETIREMENT_HOLDS else "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"
@@ -3696,7 +3733,8 @@ def _deploy_protected_supervisor(event):
                 if unresolved:
                     deny("SUPERVISOR_ENROLLMENT_UNRESOLVED")
 
-            def check_project_custody(intent, pid, mode, *, live_health=None, exited_legacy=False):
+            def check_project_custody(intent, pid, mode, *, live_health=None, exited_legacy=False,
+                                      exited_predecessor=False):
                 if (intent["session"], intent["sid"], intent["desktop"]) != (owner[1], owner[2], desktop):
                     return False
                 if intent["source_sha"] == sha and intent["source_digest"] != source:
@@ -3722,8 +3760,17 @@ def _deploy_protected_supervisor(event):
                     elif live_health is not None and _supervisor_retirement_source(
                             runtime, root, intent, sha, source, live_health) not in _SUPERVISOR_RETIREMENT_SOURCES:
                         deny("SOURCE_CUSTODY_UNVERIFIED")
+                def frozen_send_custody():
+                    # Both callers own the tick slot. The live check only
+                    # admits a stop reservation. RunEx also needs the old
+                    # instance's exit and a second custody check.
+                    return (mode == runtime._OPERATIONAL_TICK_V1
+                            and (live_health is not None or exited_predecessor)
+                            and (intent["source_sha"] == sha or _prior_project_agy_job(root, intent["source_sha"])))
+
                 custody = _supervisor_retirement_custody(
-                    runtime, root, owner, intent, pid, config, project=(desktop, chrome), same_project=same_project)
+                    runtime, root, owner, intent, pid, config, project=(desktop, chrome), same_project=same_project,
+                    frozen_send_custody=frozen_send_custody if same_project and selection is None else None)
                 if custody:
                     deny(custody)
                 recheck()
@@ -3866,7 +3913,8 @@ def _deploy_protected_supervisor(event):
                         adding_scope = config_payload != config_snapshot
                         if adding_scope and (mode != runtime._OPERATIONAL_TICK_V1 or run["config"] != str(config)):
                             deny("PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
-                        if not check_project_custody(run, pid, mode, live_health=health):
+                        project_checked = check_project_custody(run, pid, mode, live_health=health)
+                        if not project_checked:
                             if adding_scope:
                                 deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                             if mode not in (runtime._OPERATIONAL_TICK_V1, runtime._CHROME_HEALTH_ONLY):
@@ -3885,6 +3933,8 @@ def _deploy_protected_supervisor(event):
                         upgrade = {"issue": issue_number, "comment": approval, "start_comment": approval,
                                    "run": raw_run, "pid": pid, "created": created,
                                    "target": target(pins), "target_sha": sha}
+                        if project_checked and mode == runtime._OPERATIONAL_TICK_V1 and run["config"] == str(config):
+                            upgrade["mode"] = mode
                         if adding_scope:
                             upgrade.update(project_ef02_before=runtime.bytes_digest(config_snapshot), mode=mode)
                         prior = run
@@ -3935,18 +3985,26 @@ def _deploy_protected_supervisor(event):
                     if health is not None:
                         if not runtime._supervisor_process_exited(health["pid"], health["created"]):
                             deny(failure)
-                    if selected_project() and (upgrade is None or resuming_upgrade):
+                    same_stopped_project = stopped_run["config"] == str(config)
+                    if selected_project() and (upgrade is None or resuming_upgrade or same_stopped_project):
                         pins_match = health is not None and all(
                             health[key] == stopped_run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest"))
-                        pid = upgrade["pid"] if resuming_upgrade else health["pid"] if pins_match else None
-                        mode = health.get("mode") if pins_match else upgrade.get("mode") if resuming_upgrade else None
+                        if upgrade is not None and same_stopped_project:
+                            if not stopped(state):
+                                deny("SUPERVISOR_STOP_UNKNOWN")
+                            if pins_match and ((health["pid"], health["created"]) != (upgrade["pid"], upgrade["created"])
+                                               or health.get("mode") != upgrade.get("mode", health.get("mode"))):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                        pid = upgrade["pid"] if upgrade is not None else health["pid"] if pins_match else None
+                        mode = health.get("mode") if pins_match else upgrade.get("mode") if upgrade is not None else None
                         # An exited, exact-source legacy observer may have a
                         # stale observation pin. Its current native config and
                         # original journal custody must still independently match.
                         exited_legacy = (pins_match and upgrade is None and mode == runtime._CHROME_HEALTH_ONLY
                                          and stopped_run["source_sha"] == sha and stopped_run["source_digest"] == source)
                         project_checked = (health is None or pins_match) and check_project_custody(
-                            stopped_run, pid, mode, exited_legacy=exited_legacy)
+                            stopped_run, pid, mode, exited_legacy=exited_legacy,
+                            exited_predecessor=pid is not None)
                         if not project_checked:
                             check_enrollment(stopped_run)
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
@@ -5221,7 +5279,7 @@ def _cdp_9444_inventory(acquisition, value):
     return listeners, owners, claimants
 
 
-def _cdp_9444_topology():
+def _cdp_9444_topology(*, project_context=None):
     """Fixed read-only topology; public output contains counts and closed codes.
 
     Probe only a proven signed browser and configured profile. Measure the
@@ -5283,7 +5341,8 @@ def _cdp_9444_topology():
             result.update(status="OBSERVED", code="UNTRUSTED_OWNER")
             return result
     try:
-        context = _cdp_9444_private_context(acquisition, argv)
+        context = (_cdp_9444_private_context(acquisition, argv)
+                   if project_context is None else project_context())
     except Denied as exc:
         result["code"] = str(exc)
         return result
@@ -5295,6 +5354,9 @@ def _cdp_9444_topology():
         return result
     if context[2] is None:
         result["code"] = "OWNER_SESSION_UNATTESTED"
+        return result
+    if project_context is not None and (proc["SessionId"], proc["OwnerSid"]) != context[1:3]:
+        result.update(status="OBSERVED", code="UNTRUSTED_OWNER")
         return result
     try:
         selected = _cdp_9444_selected_processes(acquisition, context, owners, pid)
@@ -5320,7 +5382,9 @@ def _cdp_9444_topology():
     try:
         # A new same-profile process need not claim 9444.
         if (current[0] != listeners or current[2] != claimants or pid not in current[1]
-                or (context[3] is not None and _cdp_9444_config_pin(env.config_path) != context[3])):
+                or (project_context is not None and project_context() != context)
+                or (project_context is None and context[3] is not None
+                    and _cdp_9444_config_pin(env.config_path) != context[3])):
             result["code"] = "TOPOLOGY_CHANGED"
             return result
         current_selected = _cdp_9444_selected_processes(acquisition, context, current[1], pid)
@@ -9518,8 +9582,26 @@ def _wake_supervisor_observation(runtime, acquisition, root):
     return {"status": "OBSERVED", "task": task, "history": history, "log": log, "health": health}
 
 
-def _wake_cdp_observation():
-    row = _cdp_9444_topology()
+def _wake_cdp_observation(runtime, acquisition, root):
+    def project_context():
+        from ai_commerce.hostops_v3.contract import Denied as OwnerDenied
+
+        try:
+            owner, desktop = runtime._supervisor_owner_session()
+            local, session, sid = owner
+            config = local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
+            config_pin = _cdp_9444_config_pin(config)
+            _wake_project_journal_path(runtime, acquisition, root, local, sid)
+            if _cdp_9444_config_pin(config) != config_pin:
+                deny("OWNER_SESSION_UNATTESTED")
+        except (Denied, OwnerDenied, OSError, ValueError, runtime.RuntimeHold):
+            deny("OWNER_SESSION_UNATTESTED")
+        if type(session) is not int or session <= 0:
+            deny("OWNER_SESSION_UNATTESTED")
+        target = acquisition._clean_target(owner)
+        return target, session, sid, (desktop, config_pin)
+
+    row = _cdp_9444_topology(project_context=project_context)
     counts = ("listener_count", "loopback_count", "unexpected_binding_count",
               "chrome_owned_loopback_count", "same_session_chrome_count")
     return {
@@ -9589,7 +9671,7 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha):
     except (OSError, ValueError, Denied, OwnerDenied, subprocess.TimeoutExpired):
         pass
     try:
-        snapshot["cdp_9444"] = _wake_cdp_observation()
+        snapshot["cdp_9444"] = _wake_cdp_observation(runtime, acquisition, root)
     except (OSError, ValueError, Denied, subprocess.TimeoutExpired):
         pass
     snapshot["ef02"] = _wake_ef02_observation(local)

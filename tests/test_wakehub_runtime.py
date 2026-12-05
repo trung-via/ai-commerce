@@ -13393,6 +13393,11 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
     opened, sent = [], []
     d = r.cdp_doorbell
 
+    def reservation_bytes():
+        with closing(sqlite3.connect(f.journal.path)) as db:
+            return db.execute("SELECT packet_id, chat_id, CAST(record AS BLOB) FROM project_wakes WHERE decision_id=?",
+                              (f.demand.decision_id,)).fetchone()
+
     class Page:
         def __init__(self, number):
             self.url = "about:blank"
@@ -13484,6 +13489,7 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
     assert original["opening"] and original["browser"][1:] == ["2" * 64, 7]
     assert (original["document"] is None) == (interruption in ("opening", "before-binding"))
     assert original["native_staging"] == (interruption in ("draft", "after-send"))
+    raw_original = reservation_bytes()
     pending = None
 
     if interruption == "opening":
@@ -13502,12 +13508,24 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
         # A restored draft or conversation may appear on a fresh CDP document.
         context.pages[:] = previous if interruption in ("draft", "after-send") else []
 
-    result = f.run()
     if interruption in ("draft", "after-send"):
+        old_page = opened[0]
+        old_surface = (old_page.draft, old_page.turn, old_page.url)
+
+        def forbidden(*_args, **_kwargs):
+            pytest.fail("mismatched browser reservation reached readback or delivery")
+
+        with monkeypatch.context() as fenced:
+            fenced.setattr(r, "_reconcile_project_wake", forbidden)
+            fenced.setattr(r, "_launch_agy", forbidden)
+            fenced.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+            result = f.run()
         expected = ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED") if interruption == "draft" else (
-            "UNKNOWN_EFFECT", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+            "UNKNOWN_EFFECT", "PROJECT_BROWSER_RECONCILE_REQUIRED")
         assert (result.status, result.code) == expected
         assert f.rows()[f.demand.decision_id] == original and len(opened) == 1
+        assert reservation_bytes() == raw_original
+        assert (old_page.draft, old_page.turn, old_page.url) == old_surface
         assert len(sent) == (interruption == "after-send")
         if interruption == "draft":
             draft = opened[0].draft
@@ -13516,9 +13534,12 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
         f.save(independent)
         assert f.run().code == r._UI_TURN_OBSERVED
         assert f.rows()[f.demand.decision_id] == original and len(opened) == 2
+        assert reservation_bytes() == raw_original
+        assert (old_page.draft, old_page.turn, old_page.url) == old_surface
         if interruption == "draft":
             assert opened[0].draft == draft
     else:
+        result = f.run()
         assert result.replayed and result.code == r._UI_TURN_OBSERVED
         completed = f.rows()[f.demand.decision_id]
         assert len(sent) == 1
@@ -13554,6 +13575,57 @@ def test_project_wake_reconciles_only_frozen_possible_send_and_independent_deman
     else:
         assert result.code == r._UI_TURN_RECONCILED
         assert f.rows()[f.demand.decision_id]["payload_sha256"] == original["payload_sha256"]
+
+
+@pytest.mark.parametrize("same_browser", [True, False])
+def test_project_wake_two_frozen_agy_sends_exclude_successors_and_old_documents(
+        project_wake, monkeypatch, same_browser):
+    f = project_wake
+    f.config["ui_delivery"].update(transport="agy", agy={
+        "executable": str(f.journal.path.with_name("agy.exe")), "workspace": str(f.journal.path.parent),
+        "executable_sha256": "1" * 64, "skill_sha256": "2" * 64,
+    })
+    f.config[r._PROJECT_WAKE]["agy_skill_sha256"] = "2" * 64
+    started, readbacks = [], []
+    project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
+    second = replace(f.demand, obligation="second-frozen-review")
+    independent = replace(f.demand, obligation="independent-review")
+    successor = replace(f.demand, revision="successor")
+
+    def launch(runtime, config, request, *args, **kwargs):
+        decision = json.loads(request.canonical_bytes.splitlines()[1])["decision_id"]
+        started.append(decision)
+        code = "AGY_LAUNCH_NOT_ATTEMPTED" if decision == independent.decision_id else "AGY_TIMEOUT"
+        return r._AgyOutcome(code, 0)
+
+    def observe(adapter, **kwargs):
+        if kwargs.get("observe"):
+            assert not any(key in kwargs for key in ("before_open", "before_stage", "before_send"))
+            readbacks.append(kwargs["document"])
+        return project_ui(adapter, **kwargs)
+
+    monkeypatch.setattr(r, "_launch_agy", launch)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
+    for demand in (f.demand, second):
+        f.save(demand)
+        assert f.run().status == "UNKNOWN_EFFECT"
+    with closing(sqlite3.connect(f.journal.path)) as db:
+        original = db.execute("SELECT * FROM project_wakes ORDER BY rowid").fetchall()
+    rows = f.rows()
+    assert all(row["phase"] == "SEND_RESERVED" and row["opening"] and row["document"]
+               and not row["native_staging"] and row["turn_ref"] is None for row in rows.values())
+    if not same_browser:
+        f.restart_browser()
+    readbacks.clear()
+    f.save(successor)
+    f.save(independent)
+    assert f.run().code == r._UI_TURN_OBSERVED
+    assert f.run().status == "UNKNOWN_EFFECT"
+    assert started == [f.demand.decision_id, second.decision_id, independent.decision_id]
+    assert readbacks == ([row["document"] for row in rows.values()] if same_browser else [])
+    assert len(f.opened) == 3 and len(f.sent) == 1 and successor.decision_id not in f.rows()
+    with closing(sqlite3.connect(f.journal.path)) as db:
+        assert db.execute("SELECT * FROM project_wakes ORDER BY rowid LIMIT 2").fetchall() == original
 
 
 def test_project_wake_changed_pre_send_packet_freezes_original_reservation(project_wake):
@@ -13776,6 +13848,66 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             assert "NATIVE_SEND" not in evidence["phases"]
     else:
         assert calls == ["AGY"]
+
+
+@pytest.mark.parametrize("file_state", ["fresh", "expired", "malformed", "missing"])
+def test_old_project_readback_retains_the_latest_direct_agy_diagnostic(project_wake, monkeypatch, file_state):
+    f = project_wake
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+    now = r.time_ns()
+    monkeypatch.setattr(r, "time_ns", lambda: now)
+    packets = []
+    for suffix in ("old-first", "old-second", "latest"):
+        demand = replace(f.demand, obligation=suffix)
+        f.save(demand)
+        packets.append(f.journal.build_continuity_packet(
+            f.registration, demand.execution_id, demand.decision_id, principal=f.owner))
+
+    def read():
+        return r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root,
+                                               f.owner, now // 1_000_000)
+
+    def observe(*, observe, **kwargs):
+        assert observe
+        return r.cdp_doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED")
+
+    adapter = SimpleNamespace(project_decision_ui=observe)
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        reservations = []
+        for index, packet in enumerate(packets):
+            request = r._ProjectDoorbell.for_packet(
+                replace(f.registration.binding, chat_url=selection.project_url), selection,
+                r._ProjectReservation.id_for(packet, selection), packet)
+            saved = r._ProjectReservation(selection, "SEND_RESERVED", document=digest(index), opening=True,
+                                          payload_sha256=r.bytes_digest(request.canonical_bytes))
+            r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
+            reservations.append(saved)
+        diagnostic = r._ProjectWakeDiagnostic(txn, request, packets[-1], reservations[-1])
+        diagnostic.record_agy(None)
+        diagnostic.record_agy(r._AgyOutcome("AGY_REPORTED_SEND", 12))
+        witness = read()
+        assert witness["agy"]["code"] == "AGY_REPORTED_SEND"
+
+        if file_state == "expired":
+            now += (r._PROJECT_DIAGNOSTIC_MAX_AGE_MS + 1) * 1_000_000
+        elif file_state == "malformed":
+            path.write_text("{", encoding="ascii")
+        elif file_state == "missing":
+            path.unlink()
+
+        for packet, saved in zip(packets[:2], reservations[:2]):
+            assert r._reconcile_project_wake(txn, adapter, packet, saved, lambda: None).status == "UNKNOWN_EFFECT"
+            if file_state == "fresh":
+                assert read() == witness
+            else:
+                row = read()
+                assert row["decision_id"] == packet.decision_id
+                assert row["agy"] is None and set(row["phases"]) == {"READBACK"}
+        if file_state == "fresh":
+            assert r._reconcile_project_wake(
+                txn, adapter, packets[-1], reservations[-1], lambda: None).status == "UNKNOWN_EFFECT"
+            assert read()["agy"] == witness["agy"] and set(read()["phases"]) == {"READBACK"}
 
 
 @pytest.mark.parametrize(("fault", "code"), [

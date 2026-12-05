@@ -7491,6 +7491,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         for frozen, saved in unfinished:
             if saved.phase == "PRE_SEND":
                 result = Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=True)
+            elif saved.browser is not None and saved.browser != browser:
+                result = Result("UNKNOWN_EFFECT", "PROJECT_BROWSER_RECONCILE_REQUIRED", evidence, replayed=True)
             else:
                 result = _reconcile_project_wake(txn, adapter, frozen, saved, guard, selection=selection)
             if result.status == "UI_TURN_OBSERVED":
@@ -7704,13 +7706,19 @@ class _ProjectWakeDiagnostic:
             packet.decision_id, packet.packet_id, request.event_key, saved.payload_sha256,
         )))
         self.value = dict(binding, producer=_PROJECT_DIAGNOSTIC_PRODUCER, phases={}, agy=None)
+        self.publish_readback = True
         if readback:
             previous = _read_project_wake_diagnostic(self.journal.path, self.journal.repository_root, self.owner,
                                                      time_ns() // 1_000_000)
-            if previous is not None and all(previous[key] == expected for key, expected in binding.items()):
-                self.value = previous
+            if previous is not None:
+                if all(previous[key] == expected for key, expected in binding.items()):
+                    self.value = previous
+                elif previous["agy"] is not None or previous["phases"].keys() - {"READBACK"}:
+                    self.publish_readback = False
 
     def _publish(self, now: int) -> None:
+        if not self.publish_readback:
+            return
         path = self.journal.path.with_name(_PROJECT_DIAGNOSTIC_NAME)
         if _valid_project_wake_diagnostic(self.value, now):
             with _private_access(path, self.journal.repository_root,
@@ -8425,7 +8433,8 @@ def _selected_project_enrollment(base: Path) -> Path:
 
 def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                             requested_chrome: dict | None = None,
-                            replacement_browser: Callable[[], tuple[str, str, int]] | None = None) -> None:
+                            replacement_browser: Callable[[], tuple[str, str, int]] | None = None,
+                            frozen_send_custody: Callable[[], bool] | None = None) -> None:
     journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
     if not rebind:
         journal.enrolled_origin(registration, sid, for_retirement=True,
@@ -8455,31 +8464,54 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                                     "WHERE state IN ('RECEIVER_RESERVED', 'EFFECT_RESERVED', 'UNKNOWN') LIMIT 1"
                                     ).fetchone() is None, "PROJECT_JOURNAL_CONFLICT")
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
+            frozen_custody_verified = False
             for decision_id, packet_id, chat_id, record in db.execute(
                     "SELECT decision_id, packet_id, chat_id, record FROM project_wakes"):
                 saved = _ProjectReservation.read(record, chat_id)
                 if saved.phase == "UI_TURN_OBSERVED" or (
                         saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging):
                     continue
-                # The tick fence excludes active native UI calls. A known
-                # unstaged document and native readback keep their original pins.
-                # AGY reservations carry no durable process-cleanup witness.
                 _require(registration.project_only and not rebind and requested_chrome is None
-                         and replacement_browser is not None
-                         and ((saved.phase == "SEND_RESERVED" and saved.native_staging)
-                              or (saved.phase == "PRE_SEND" and not saved.native_staging
-                                  and saved.document is not None))
-                         and saved._withdrawn_scope is None and saved.browser == replacement_browser()
-                         and saved.selection == runtime.project, "PROJECT_JOURNAL_CONFLICT")
+                         and saved._withdrawn_scope is None and saved.selection == runtime.project,
+                         "PROJECT_JOURNAL_CONFLICT")
+                # HostOps can carry a current-format possible Send forward in
+                # the same journal under the verified supervisor effect fences.
+                # Its browser and document still govern later readback.
+                frozen = (frozen_send_custody is not None and saved.phase == "SEND_RESERVED" and not saved.native_staging
+                          and saved.browser is not None and saved.payload_sha256 is not None)
+                if not frozen:
+                    _require(replacement_browser is not None
+                             and ((saved.phase == "SEND_RESERVED" and saved.native_staging)
+                                  or (saved.phase == "PRE_SEND" and not saved.native_staging
+                                      and saved.document is not None))
+                             and saved.browser == replacement_browser(), "PROJECT_JOURNAL_CONFLICT")
                 packet = journal._read_continuity_packet(db, packet_id)
                 demand = journal._read_decision_demand(db, decision_id)
                 _require(packet is not None and demand is not None
                          and (packet.decision_id, packet.execution_id) == (decision_id, demand.execution_id)
                          and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(registration)),
                          "PROJECT_RESERVATION_INVALID")
+                if frozen:
+                    decision = _decode_unique(packet.context)["decision"]
+                    demand_sha = bytes_digest(_continuity_json(asdict(demand)).encode("ascii"))
+                    version = decision["version"]
+                    if version is None:
+                        checkpoint = digest(["wakehub-decision-request-checkpoint.v1", registration.marker, demand_sha])
+                    else:
+                        _require(type(version) is int, "PROJECT_RESERVATION_INVALID")
+                        plan = journal._read_decision_plan(db, demand, version=version)
+                        _require(plan is not None and plan.decision_sha256 == decision["decision_sha256"],
+                                 "PROJECT_RESERVATION_INVALID")
+                        checkpoint = plan.checkpoint
+                    _require(demand.classification == "DECISION_NEEDED" and packet.checkpoint == checkpoint
+                             and (decision["obligation"], decision["revision"], decision["coverage_sha256"])
+                             == (demand.obligation, demand.revision, demand_sha), "PROJECT_RESERVATION_INVALID")
                 request = _project_request(db, registration, packet, saved)
                 _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                          "PROJECT_RESERVATION_INVALID")
+                if frozen and not frozen_custody_verified:
+                    _require(frozen_send_custody(), "SUPERVISOR_DELIVERY_UNRESOLVED")
+                    frozen_custody_verified = True
 
 
 def _project_setup_record(raw: str) -> dict:
@@ -10599,7 +10631,8 @@ def _project_supervisor_target(root: Path, owner: tuple[Path, int, str], prior: 
 
 
 def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], desktop: str,
-                                chrome: _SupervisorChrome, *, same_journal: bool = False) -> None:
+                                chrome: _SupervisorChrome, *, same_journal: bool = False,
+                                frozen_send_custody: Callable[[], bool] | None = None) -> None:
     """Read the same Project and legacy effect custody used by activation."""
     acquisition = chrome_acquisition
     local, _, sid = owner
@@ -10624,7 +10657,8 @@ def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], deskto
         process, created = _owned_chrome_process(inventory, observed_desktop)
         return digest([_chrome_scope(local, sid, env), observed_desktop]), process, created
 
-    _verify_project_journal(chrome.runtime, replacement_browser=browser if snapshot[0] == "OWNED" else None)
+    _verify_project_journal(chrome.runtime, replacement_browser=browser if snapshot[0] == "OWNED" else None,
+                            frozen_send_custody=frozen_send_custody)
     _require(not acquisition._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
 
