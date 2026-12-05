@@ -88,7 +88,7 @@ jobs:
               pass
           '@ | python -B -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bound = $operation -cin @('git_sync_main', 'deploy_wakehub_supervisor', 'wakehub_supervisor_task_probe')
+          $bound = $operation -cin @('git_sync_main', 'deploy_wakehub_supervisor', 'wakehub_supervisor_task_probe', 'wakehub_operational_snapshot')
           if ($bound) {
             # The native source owns exact dispatch validation and exclusive creation.
             $env:GITHUB_WORKFLOW_SHA = $env:HOSTOPS_NATIVE_WORKFLOW_SHA
@@ -291,12 +291,13 @@ jobs:
               });
               return;
             }
-            const boundOps = ['git_sync_main', 'deploy_wakehub_supervisor', 'wakehub_supervisor_task_probe'];
+            const boundOps = ['git_sync_main', 'deploy_wakehub_supervisor', 'wakehub_supervisor_task_probe', 'wakehub_operational_snapshot'];
             if (boundOps.includes(enrollmentOperation)) {
               const reject = () => core.setFailed('INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT');
               const run = process.env.GITHUB_RUN_ID, attempt = process.env.GITHUB_RUN_ATTEMPT;
               const owner = 'trung-via', ownerId = 301941572, repoId = 1435558901;
-              const read = enrollmentOperation === 'wakehub_supervisor_task_probe';
+              const snapshot = enrollmentOperation === 'wakehub_operational_snapshot';
+              const read = snapshot || enrollmentOperation === 'wakehub_supervisor_task_probe';
               const eventName = read ? 'issues' : 'issue_comment';
               const workflowRef = 'trung-via/ai-commerce/.github/workflows/issue-ingress.yml@refs/heads/main';
               const issueUrl = 'https://api.github.com/repos/trung-via/ai-commerce/issues/' + issue?.number;
@@ -364,11 +365,13 @@ jobs:
               const syncFields = ['branch','git_before_sha','git_after_sha','target_sha','fast_forward_only','sync_result'];
               const deployFields = ['arbitrary_shell_enabled','exact_chat_verified','wake_sent'];
               const observed = row?.status === 'OBSERVED';
-              const statusValid = ['OBSERVED','HOLD','BLOCKED','UNKNOWN_EFFECT'].includes(row?.status);
-              const extra = sync ? (observed ? syncFields : ['code']) :
+              const statusValid = (snapshot ? ['OBSERVED','BLOCKED'] : ['OBSERVED','HOLD','BLOCKED','UNKNOWN_EFFECT']).includes(row?.status);
+              const extra = snapshot ? (observed ? ['wakehub_snapshot'] : ['code']) :
+                sync ? (observed ? syncFields : ['code']) :
                 (!read && row?.status !== 'BLOCKED' ? ['code', ...deployFields] : ['code']);
               const keys = [...Object.keys(expected), 'status', ...extra];
-              const codeValid = sync && observed || typeof row?.code === 'string' &&
+              const codeValid = snapshot ? (observed || ['INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT','RUN_ERROR_CHECK_STATE_NO_RETRY'].includes(row?.code)) :
+                sync && observed || typeof row?.code === 'string' &&
                 row.code.length <= 512 && /^[A-Z][A-Z0-9_]*(?:\+[A-Z][A-Z0-9_]*)*$/.test(row.code);
               const syncValid = !sync || !observed || (row.branch === 'main' && row.fast_forward_only === true &&
                 row.git_before_sha === params.expected_local_sha && row.git_after_sha === params.target_sha &&
@@ -381,7 +384,7 @@ jobs:
                 'SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY',
                 'SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY',
               ];
-              const observedValid = !observed || sync || (typeof row.code === 'string' &&
+              const observedValid = !observed || sync || snapshot || (typeof row.code === 'string' &&
                 (read ? ['TASK_READY','TASK_INSTANCE_PRESENT'].includes(row.code.split('+')[0]) :
                   observedDeploy.includes(row.code.replace(/\+CHROME_CONTINUITY_SAME$/, ''))));
               if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
@@ -389,6 +392,25 @@ jobs:
                   !statusValid || !codeValid || !syncValid || !deployValid || !observedValid) {
                 reject();
                 return;
+              }
+              if (snapshot && observed) {
+                // Reuse the source-owned closed nested validator from the pinned checkout.
+                // The outer event/run binding and canonical bytes are independently checked above.
+                // No receipt content becomes a command, argument, path or diagnostic output.
+                const projection = Object.fromEntries(
+                  ['status','operation','issue_number','source_sha','approval_channel','remote_shell_enabled','wakehub_snapshot']
+                    .map(k => [k,row[k]]));
+                const validator = "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.hostops_v3.personal import _validate_wakehub_operational_snapshot; _validate_wakehub_operational_snapshot(json.load(sys.stdin)); print('SNAPSHOT_VALIDATED')";
+                try {
+                  const verdict = require('child_process').execFileSync('python', ['-I','-B','-c',validator], {
+                    cwd: process.env.GITHUB_WORKSPACE, input: JSON.stringify(projection), encoding: 'utf8',
+                    timeout: 10000, maxBuffer: 1024, windowsHide: true, stdio: ['pipe','pipe','pipe'],
+                  });
+                  if (verdict.trim() !== 'SNAPSHOT_VALIDATED') throw new Error('INVALID_SNAPSHOT');
+                } catch (_) {
+                  reject();
+                  return;
+                }
               }
               // Only native receipt fields validated against this event/run are public.
               const sanitized = Object.fromEntries(keys.map(k => [k,row[k]]));
