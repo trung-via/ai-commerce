@@ -10946,15 +10946,11 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         from ai_commerce.wakehub_runtime import runner as runtime
 
         local = self.local.resolve()
-        clean = local / "AI-Commerce" / self.acquisition._CLEAN_9444_PROFILE
-        (clean / "Default").mkdir(parents=True)
-        binary = local / "Google/Chrome/Application/chrome.exe"
-        binary.parent.mkdir(parents=True)
-        binary.touch()
-        binary = binary.resolve()
-        self.proc.update(ExecutablePath=str(binary), CommandLine=json.dumps([
-            str(binary), f"--user-data-dir={clean}", "--remote-debugging-port=9444",
-        ]))
+        env = self.acquisition.ChromeEnvironment(
+            self.executable.resolve(), self.directory.resolve(), "Default", "http://127.0.0.1:9444",
+            9444, False, self.config)
+        # The Project-live predicate accepts ordinary browser startup arguments.
+        self.proc["CommandLine"] = json.dumps([*env.command(), "--start-maximized", "https://chatgpt.com/"])
         config = local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
         config.parent.mkdir(parents=True)
         config.touch()
@@ -10962,7 +10958,8 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
         project = runtime.ProjectSelection(runtime.cdp_doorbell._OWNER_PROJECT_ID)
         selected = SimpleNamespace(principal=self.sid, registration=SimpleNamespace(project_only=True),
                                    project=project, chrome_lifecycle="demand-start",
-                                   journal=SimpleNamespace(path=journal), raw={"journal": str(journal)})
+                                   journal=SimpleNamespace(path=journal),
+                                   raw={"journal": str(journal), "chrome_config": str(self.config)})
 
         self.session_identity.return_value = 0
         self.token_identity.return_value = "S-1-5-18"
@@ -10972,21 +10969,38 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
               patch.object(runtime, "_private_identity", return_value=self.sid),
               patch.object(runtime, "_read_runtime_config", return_value=selected),
               patch.object(hostops.os, "environ", {runtime._RUNTIME_CONFIG_ENV: str(config)}, create=True),
-              patch.object(self.acquisition, "_native_known_folder", return_value=local / "Program Files")):
+              patch.object(self.acquisition, "_read_project_9444_config",
+                           return_value=(env, self.config_value)) as read_config):
             receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
             self.assertEqual((receipt["code"], receipt["same_session_chrome_count"],
                               receipt["infrastructure_ready"]), ("CDP_PROTOCOL_HEALTHY", 1, True))
             self.assertEqual(self.native.call_count, 2)
+            self.native.assert_called_with(9444, demand_claims=True, project_profile=env.user_data_dir)
+            read_config.assert_called_with(self.config, local, self.root, self.sid)
             self.session_identity.assert_not_called()
             self.token_identity.assert_not_called()
 
+            self.native.return_value = {**self.inventory, "processes": [{**self.proc, "SessionId": self.session + 1}]}
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["code"], receipt["same_session_chrome_count"],
+                              receipt["infrastructure_ready"]), ("CDP_PROTOCOL_HEALTHY", 0, True))
+
             self.protocol.reset_mock()
+            foreign = self.directory.parent / "FOREIGN_PROFILE"
+            foreign.mkdir()
+            foreign_argv = [arg.replace(str(env.user_data_dir), str(foreign)) for arg in env.command()]
             for process in ({**self.proc, "OwnerSid": "S-1-5-18"},
-                            {**self.proc, "SessionId": self.session + 1}):
+                            {**self.proc, "ExecutablePath": str(self.config)},
+                            {**self.proc, "CommandLine": json.dumps(foreign_argv)},
+                            {**self.proc, "CommandLine": self.proc["CommandLine"].replace("9444", "9333")}):
                 self.native.return_value = {**self.inventory, "processes": [process]}
                 receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
                 self.assertEqual((receipt["code"], receipt["loopback_count"], receipt["infrastructure_ready"]),
                                  ("UNTRUSTED_OWNER", 1, False))
+            self.native.return_value = {**self.inventory, "listeners": [{**self.listener, "LocalAddress": "0.0.0.0"}]}
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["code"], receipt["unexpected_binding_count"], receipt["infrastructure_ready"]),
+                             ("UNTRUSTED_BIND", 1, False))
             self.native.return_value = {"listeners": [], "processes": []}
             receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
             self.assertEqual((receipt["code"], receipt["listener_count"]), ("NO_LISTENER", 0))
@@ -11000,7 +11014,7 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             session.side_effect = runtime.RuntimeHold("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
             receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
             self.assertEqual((receipt["status"], receipt["code"], receipt["loopback_count"]),
-                             ("UNKNOWN", "OWNER_SESSION_UNATTESTED", 1))
+                             ("UNKNOWN", "OWNER_SESSION_UNATTESTED", None))
 
     def assert_public(self, result):
         self.assertEqual(set(result), {

@@ -11864,8 +11864,8 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             assert args["directProject"] is True and args["reservedNewChat"] is True
             if script == doorbell._CHECK:
                 checks += 1
-                assert "settled" in events
-                return "SURFACE_UNPROVEN" if checks <= 2 else "READY"
+                assert "load" in events
+                return "SURFACE_UNPROVEN" if transport == "standby" and checks <= 2 else "READY"
             if script == doorbell._PRE_STAGE_REFS:
                 return []
             if script == doorbell._INSERT:
@@ -11908,10 +11908,10 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         f.context.pages.append(fresh)
         return fresh
 
+    sleeps = []
     def sleep_for(seconds):
-        if seconds == 5:
-            assert events == ["load"]
-            events.append("settled")
+        assert seconds in (doorbell._PROJECT_POLL_SECONDS, 0.1)
+        sleeps.append(seconds)
 
     f.context.new_page = new_page
     ticks = count(step=6)
@@ -11935,6 +11935,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             envelope = json.loads(prompt.splitlines()[-1])
             saved = saved_wake()
             assert saved["phase"] == "SEND_RESERVED" and saved["document"]
+            assert kwargs["creationflags"] & 0x04  # CREATE_SUSPENDED
             action = envelope["action_args"]
             assert envelope["action_script"] == doorbell._PROJECT_AGY_ACTION
             assert action["url"] == selection.project_url and action["documentClock"] == 1900
@@ -12005,7 +12006,11 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
                         doorbell._local_project_turn_ref(saved["document"], canonical, saved["payload_sha256"]))
         assert saved["turn_ref"] == expected_ref
         assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
-    assert saved_wake() == saved and events == ["load", "settled", "stage", "send"]
+    assert saved_wake() == saved and events == ["load", "stage", "send"]
+    if transport == "agy":
+        assert not sleeps
+    else:
+        assert sleeps.count(doorbell._PROJECT_POLL_SECONDS) >= 2
     assert len(invocations) == (1 if transport == "agy" else 0)
     assert f.config.read_bytes() == config_bytes and old.draft == "owner draft"
     assert not f.visits and not f.supervisor.requests
@@ -14743,6 +14748,8 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
     ("AGY_REPORTED_SEND", False, "INVOKED", "UNKNOWN_EFFECT"),
     ("AGY_LAUNCH_NOT_ATTEMPTED", False, "NOT_INVOKED", "UI_TURN_OBSERVED"),
     ("AGY_PERMISSION_REQUIRED", False, "HOLD", "HOLD"),
+    ("AGY_LOCAL_AUTHORITY_UNPROVEN", True, None, "HOLD"),
+    ("AGY_PROCESS_UNPROVEN", False, "UNKNOWN", "UNKNOWN_EFFECT"),
     ("AGY_TIMEOUT", True, None, "UNKNOWN_EFFECT"),
     ("AGY_LAUNCH_NOT_ATTEMPTED", True, None, "UI_TURN_OBSERVED"),
 ])
@@ -14785,11 +14792,15 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
     def launch(runtime, config, request, *args, **kwargs):
         calls.append("AGY")
         assert request.event_key == reservation_id
+        assert f.rows()[f.demand.decision_id]["phase"] == "PRE_SEND"
         if not write_fails:
             pending = read_diagnostic()
             assert pending["agy"]["status"] == "CALL_PENDING" and pending["agy"]["code"] is None
             assert pending["payload_sha256"] == r.bytes_digest(request.canonical_bytes)
             assert "T06_INSERTED" not in pending["phases"]["PREFLIGHT"]["elapsed_ms"]
+        if agy_code not in r._AGY_HOLDS:
+            kwargs["before_send"]()
+            assert f.rows()[f.demand.decision_id]["phase"] == "SEND_RESERVED"
         if agy_code == "AGY_REPORTED_SEND":
             report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
                       "response": {"event_key": request.event_key, "outcome": "SEND_ATTEMPTED"}}
@@ -14803,6 +14814,8 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
     if write_fails:
         monkeypatch.setattr(r._Transaction, "write", denied_write)
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        txn.registration = replace(f.registration, binding=replace(
+            f.registration.binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url))
         result = r._deliver_project_wake(txn, chrome, SimpleNamespace(project_decision_ui=ui), selection, packet,
                                          None, lambda: None, ("1" * 64, "2" * 64, 7), False, frozenset())
     assert result.status == wake_status, result.code
@@ -14900,10 +14913,21 @@ def test_old_project_readback_retains_the_latest_direct_agy_diagnostic(project_w
     ("script-update", "AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT"),
     ("command-update", "AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT"),
     ("missing", "AGY_EXECUTABLE_MISSING"),
+    ("workspace", "AGY_WORKSPACE_MISSING"),
     ("invalid", "AGY_EXECUTABLE_INVALID"),
     ("other-path", "AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID"),
     ("other-endpoint", "AGY_WAKE_BROWSER_ENDPOINT_INVALID"),
     ("prompt-limit", "AGY_PROMPT_LIMIT"),
+    ("shell", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
+    ("job", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
+    ("revalidate", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
+    ("prompt", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
+    ("close-before-launch", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
+    ("guard", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
+    ("spawn", "AGY_PROCESS_UNPROVEN"),
+    ("attach", "AGY_PROCESS_UNPROVEN"),
+    ("close-after-launch", "AGY_PROCESS_UNPROVEN"),
+    ("receipt", "AGY_RECEIPT_UNPROVEN"),
 ])
 def test_project_agy_launch_pins_current_installation_for_one_attempt(
         synthetic_project_activation, monkeypatch, fault, code):
@@ -14938,6 +14962,8 @@ def test_project_agy_launch_pins_current_installation_for_one_attempt(
     script.write_bytes(b"updated MCP")
     if fault == "missing":
         agy.unlink()
+    elif fault == "workspace":
+        config = dict(config, workspace=str(f.workspace / "unavailable"))
     elif fault == "invalid":
         agy.write_bytes(b"not a PE")
     elif fault == "other-path":
@@ -14950,6 +14976,8 @@ def test_project_agy_launch_pins_current_installation_for_one_attempt(
         save_server()
 
     def revalidate():
+        if fault in ("revalidate", "close-before-launch"):
+            raise r.RuntimeHold("CHROME_OBSERVATION_CHANGED")
         if fault == "agy-update":
             agy.write_bytes(_synthetic_project_exe(b"AGY changed during attempt"))
         elif fault == "node-update":
@@ -14965,25 +14993,64 @@ def test_project_agy_launch_pins_current_installation_for_one_attempt(
     payload = prefix + (b"\\" if fault == "prompt-limit" else b"x") * (8192 - len(prefix))
     request = r._ProjectDoorbell(runtime.registration.binding, runtime.project, "a" * 64, payload)
     surface = r.cdp_doorbell.LocalUISurface("b" * 64, 1900, ())
-    invocations = []
+    boundaries = []
+
+    def reserve():
+        if fault == "guard":
+            raise r.RuntimeHold("CHROME_OBSERVATION_CHANGED")
+        boundaries.append("reserved")
 
     def popen(*args, **kwargs):
+        assert boundaries == ["reserved"] and kwargs["creationflags"] & 0x04
+        boundaries.append("spawn")
+        if fault == "spawn":
+            raise OSError("ambiguous process creation")
         child_env = kwargs["env"]
-        invocations.append(child_env["AI_COMMERCE_WAKE_AGY_EXE"])
+        assert child_env["AI_COMMERCE_WAKE_AGY_EXE"] == str(agy)
         prompt = child_env["AI_COMMERCE_WAKE_AGY_PROMPT"]
         assert len(prompt) <= 24_000
         assert json.loads(prompt.splitlines()[-1])["action_args"]["text"].encode("ascii") == payload
         report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
                   "response": {"event_key": request.event_key, "outcome": "SEND_ATTEMPTED"}}
-        return SimpleNamespace(stdout=io.BytesIO(json.dumps(report).encode()), stderr=io.BytesIO(),
+        return SimpleNamespace(stdout=io.BytesIO(b"" if fault == "receipt" else json.dumps(report).encode()),
+                               stderr=io.BytesIO(),
                                poll=lambda: 0, returncode=0)
 
+    def powershell():
+        if fault == "shell":
+            raise OSError("shell unavailable")
+        return f.workspace / "pwsh.exe"
+
+    def attach(_):
+        assert boundaries == ["reserved", "spawn"]
+        boundaries.append("attach")
+        if fault == "attach":
+            raise OSError("attach unproven")
+
+    def close():
+        if fault in ("close-before-launch", "close-after-launch"):
+            raise OSError("cleanup unproven")
+
+    def job():
+        if fault == "job":
+            raise OSError("job unavailable")
+        return SimpleNamespace(attach=attach, close=close)
+
+    if fault == "prompt":
+        def bad_prompt(*args, **kwargs):
+            raise ValueError("prompt construction failed")
+        monkeypatch.setattr(r, "_agy_prompt", bad_prompt)
     monkeypatch.setattr(r, "subprocess", SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL))
-    monkeypatch.setattr(r.chrome_acquisition, "_powershell", lambda: f.workspace / "pwsh.exe")
-    monkeypatch.setattr(worker, "_windows_diagnostic_job",
-                        lambda: SimpleNamespace(attach=lambda _: None, close=lambda: None))
-    expiry = r.time.time_ns() // 1_000_000 + 60_000
-    outcome = f.launch_agy(runtime, config, request, None, surface, expiry, lambda: False,
-                           revalidate, account_id=None, revalidate_running=lambda: None)
-    assert outcome.code == code and invocations == ([str(agy)] if fault is None else [])
+    monkeypatch.setattr(r.chrome_acquisition, "_powershell", powershell)
+    monkeypatch.setattr(worker, "_windows_diagnostic_job", job)
+    deadline = r.time.time_ns() // 1_000_000 + 60_000
+    outcome = f.launch_agy(runtime, config, request, None, surface, deadline, lambda: False,
+                           revalidate, account_id=None, revalidate_running=lambda: None, before_send=reserve)
+    assert outcome.code == code
+    if fault in (None, "attach", "close-after-launch", "receipt"):
+        assert boundaries == ["reserved", "spawn", "attach"]
+    elif fault == "spawn":
+        assert boundaries == ["reserved", "spawn"]
+    else:
+        assert not boundaries
     assert f.config.read_bytes() == config_bytes and not f.journal.exists() and not f.skill.exists()

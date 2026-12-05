@@ -96,6 +96,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("13fe5a097a60b2ad88061eed128468a688d28d64", "392a3cf6b750526c577486b1f567f956044ed49b"),
     # Brain-protected I03 final workflow and native producer.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
+    # Same protected workflow with the Project-live READ producer.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -104,6 +106,7 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
 # Only the reviewed I03 protected publisher may attest configuration updates.
 _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -163,6 +166,8 @@ _AGY_NOT_INVOKED = frozenset({
 })
 _AGY_HISTORICAL_STANDBY = _AGY_NOT_INVOKED | {"AGY_PREINVOCATION_QUOTA"}
 _PROJECT_AGY_INSTALL_HOLDS = frozenset({
+    "AGY_WORKSPACE_MISSING", "AGY_WORKSPACE_NOT_DIRECTORY", "AGY_WORKSPACE_UNSAFE", "AGY_WORKSPACE_UNREADABLE",
+    "AGY_WAKE_BROWSER_MISSING", "AGY_WAKE_BROWSER_UNREADABLE", "AGY_WAKE_BROWSER_INVALID", "AGY_WAKE_BROWSER_CONFLICT",
     "AGY_EXECUTABLE_MISSING", "AGY_EXECUTABLE_INVALID", "AGY_EXECUTABLE_UNREADABLE",
     "AGY_EXECUTABLE_CHANGED_DURING_ATTEMPT", "AGY_LOCAL_MCP_MISSING", "AGY_LOCAL_MCP_INVALID",
     "AGY_LOCAL_MCP_UNREADABLE", "AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT",
@@ -6658,11 +6663,12 @@ def _agy_installation(config: dict, *, root: Path, principal: str, project: bool
     server = _agy_wake_browser(workspace, root, principal, project=project)
     if expected is not None and server != expected.server:
         raise _ProjectAgyHold("AGY_WAKE_BROWSER_CHANGED_DURING_ATTEMPT")
+    # Reuse the fixed package check for an identical server. Local files still need fresh digests.
     local_mcp = None
     if "local_mcp" in config or (derive_mcp and not _agy_package_mcp(server)):
         local_mcp = _agy_verify_local_mcp(config, server, workspace, root, principal,
                                          derive=derive_mcp, current=project_only, child_env=child_env)
-    elif not _agy_package_mcp(server):
+    elif expected is None and not _agy_package_mcp(server):
         if project:
             raise _ProjectAgyHold("AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID")
         raise RuntimeHold("AGY_LOCAL_AUTHORITY_UNPROVEN")
@@ -6756,15 +6762,20 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                 marker_digest: str | None,
                 surface: cdp_doorbell.LocalUISurface, expires_ms: int, stop: Callable[[], bool],
                 revalidate: Callable[[], None], *, account_id: str | None,
-                revalidate_running: Callable[[], None]) -> _AgyOutcome:
+                revalidate_running: Callable[[], None],
+                before_send: Callable[[], None] | None = None) -> _AgyOutcome:
     started = monotonic()
     project = isinstance(request, _ProjectDoorbell)
     project_only = project and runtime.registration.project_only
     child_env = None
     installation = None
+    possible_launch = False
 
     def outcome(code: str) -> _AgyOutcome:
         return _AgyOutcome(code, int((monotonic() - started) * 1000))
+
+    if project_only and before_send is None:
+        return outcome("AGY_LOCAL_AUTHORITY_UNPROVEN")
 
     try:
         # Reuse the existing suspended, kill-on-close Windows process-tree job.
@@ -6781,6 +6792,7 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
         shell = chrome_acquisition._prefer_installed_powershell() if project else nullcontext()
         with shell:
             powershell = chrome_acquisition._powershell()
+        captures: Queue[tuple[str, bytes | None]] = Queue()
         job = _windows_diagnostic_job()
     except _AgySkillIncompatible:
         return outcome("AGY_SKILL_INCOMPATIBLE")
@@ -6794,8 +6806,6 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
     except Exception:
         return outcome("AGY_LOCAL_AUTHORITY_UNPROVEN")
 
-    captures: Queue[tuple[str, bytes | None]] = Queue()
-
     def read(channel: str, pipe) -> None:
         with pipe:
             try:
@@ -6804,14 +6814,16 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                 captures.put((channel, None))
 
     def run() -> str:
+        nonlocal possible_launch
         launch_env = child_env if child_env is not None else chrome_acquisition._child_environment()
-        try:
-            revalidate()
-            if not project_only and (project or "local_mcp" in config):
-                _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
-                                  project=project, child_env=launch_env)
-        except Exception:
-            return "AGY_LOCAL_AUTHORITY_UNPROVEN"
+        if not project_only:
+            try:
+                revalidate()
+                if project or "local_mcp" in config:
+                    _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
+                                      project=project, child_env=launch_env)
+            except Exception:
+                return "AGY_LOCAL_AUTHORITY_UNPROVEN"
         now = time.time_ns() // 1_000_000
         deadline = started + config.get("timeout_seconds", _AGY_TIMEOUT_SECONDS)
         invocation_expiry = min(expires_ms, now + int((deadline - monotonic()) * 1000))
@@ -6827,8 +6839,11 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                "AI_COMMERCE_WAKE_AGY_MODEL": config.get("model", "gemini-4-hydrogen-low"),
                "AI_COMMERCE_WAKE_AGY_EFFORT": config.get("effort", "low"),
                "AI_COMMERCE_WAKE_AGY_PROMPT": prompt}
+        command = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _AGY_POWERSHELL]
         if project_only:
             try:
+                revalidate()
+                # The intervening preparation may have changed the images or MCP.
                 _agy_installation(config, root=runtime.journal.repository_root, principal=runtime.principal,
                                   project=True, project_only=True, expected=installation, child_env=launch_env)
             except _ProjectAgyHold as exc:
@@ -6837,20 +6852,24 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
                 return "AGY_LOCAL_AUTHORITY_UNPROVEN"
             if stop() or time.time_ns() // 1_000_000 >= invocation_expiry:
                 return "AGY_WINDOW_CLOSED"
+            before_send()
+        possible_launch = True
         try:
             child = subprocess.Popen(
-                [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _AGY_POWERSHELL],
-                shell=False, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
+                command, shell=False, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000004)
         except FileNotFoundError:
+            possible_launch = False
             return "AGY_LAUNCH_NOT_ATTEMPTED"
         except PermissionError:
+            possible_launch = False
             return "AGY_PERMISSION_REQUIRED"
         except OSError as exc:
             # A native process-creation quota refusal precedes starting the
             # suspended launch. Provider text and post-launch errors cannot
             # authorize standby delivery.
             if getattr(exc, "winerror", None) == 1816:  # ERROR_NOT_ENOUGH_QUOTA
+                possible_launch = False
                 return "AGY_WINDOWS_PROCESS_QUOTA"
             raise
         job.attach(child)
@@ -6881,12 +6900,18 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
             output[channel] = raw
         return _agy_report(child.returncode, output["stdout"], output["stderr"], request.event_key)
 
+    code = None
     try:
         try:
             code = run()
         finally:
             job.close()
-    except Exception:
+    except Exception as exc:
+        if project_only and not possible_launch:
+            if code in _AGY_HOLDS:
+                return outcome(code)
+            code = _safe_code(exc, "AGY_LOCAL_AUTHORITY_UNPROVEN")
+            return outcome(code if code in _AGY_HOLDS else "AGY_LOCAL_AUTHORITY_UNPROVEN")
         return outcome("AGY_PROCESS_UNPROVEN")
     return outcome(code)
 
@@ -8258,7 +8283,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             # A pinned document remains in its original custody, including on a temporary hold.
             unavailable = frozenset(document for decision_id, document in documents.items()
                                     if decision_id != packet.decision_id)
-            if index:
+            # Project preflight revalidates before connecting on every delivery.
+            if index and not registration.project_only:
                 guard()
             outcome = _deliver_project_wake(txn, chrome, adapter, selection, packet, saved, guard,
                                             browser, has_wakes, unavailable)
@@ -8483,8 +8509,8 @@ def _read_project_wake_diagnostic(journal_path: Path, root: Path, principal: str
                 value = files.read(default=None)
                 if _valid_project_wake_diagnostic(value, observed_at_ms) and _private_identity(path) == owner:
                     return value
-    except (OSError, ValueError, RecursionError):
-        pass
+    except Exception:
+        pass  # Readback diagnostics are optional evidence.
     return None
 
 
@@ -8562,7 +8588,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items())
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
-        except (OSError, ValueError, AttributeError):
+        except Exception:
             pass  # Diagnostics cannot change the disposition of a reserved Send.
         if diagnostic is not None:
             diagnostic.record_phase(phase, status, elapsed)
@@ -8573,6 +8599,7 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
                           guard: Callable[[], None], browser: tuple[str, str, int],
                           has_wakes: bool, documents: frozenset[str]) -> Result:
     evidence = txn.registration.evidence_type
+    project_only = txn.registration.project_only
     replayed = saved is not None
     if saved is None:
         request = _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=selection.project_url),
@@ -8646,12 +8673,16 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
         surface, = surfaces
         _require(expected is None or surface == expected, "PROJECT_STANDBY_SURFACE_CHANGED")
         if first and (saved.document, saved.browser) != (surface.document, browser):
-            guard()
+            if not project_only:
+                guard()
+            # The adapter already guarded this captured document under the same lock.
             update(document=surface.document, browser=browser)
         return surface
 
-    def before_send() -> None:
-        guard()
+    def before_send(*, agy: bool = False) -> None:
+        # AGY already guarded the surface and checked the stop and expiry window.
+        if not agy:
+            guard()
         update(phase="SEND_RESERVED")
 
     try:
@@ -8662,17 +8693,42 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
         if not saved.native_staging and consent.get("transport", _AGY) == _AGY:
             config = dict(consent["agy"], skill_sha256=chrome.runtime.raw[_PROJECT_WAKE]["agy_skill_sha256"])
             expiry = time_ns() // 1_000_000 + config.get("timeout_seconds", _AGY_TIMEOUT_SECONDS) * 1000
-            before_send()
+            prelaunch_failure = None
+
+            def revalidate_agy() -> None:
+                nonlocal prelaunch_failure
+                try:
+                    inspect(expected=surface)
+                except Exception as exc:
+                    if project_only:
+                        prelaunch_failure = exc
+                    raise
+
+            def reserve_agy() -> None:
+                nonlocal prelaunch_failure
+                try:
+                    before_send(agy=True)
+                except Exception as exc:
+                    prelaunch_failure = exc
+                    raise
+
+            options = {}
+            if project_only:
+                options["before_send"] = reserve_agy
+            else:
+                before_send()
             if diagnostic is not None:
                 diagnostic.record_agy(None)
             agy = _launch_agy(chrome.runtime, config, request, None, surface, expiry, chrome.stop,
-                              lambda: inspect(expected=surface), account_id=selection.account_id,
-                              revalidate_running=guard)
+                              revalidate_agy, account_id=selection.account_id, revalidate_running=guard, **options)
             if diagnostic is not None:
                 diagnostic.record_agy(agy)
+            if prelaunch_failure is not None:
+                raise prelaunch_failure
             if agy.code in _AGY_NOT_INVOKED | _AGY_HOLDS:
                 # Only source-owned pre-invocation outcomes can remove this fence.
-                update(phase="PRE_SEND")
+                if saved.phase == "SEND_RESERVED":
+                    update(phase="PRE_SEND")
                 if agy.code in _AGY_HOLDS:
                     return Result("HOLD", agy.code, evidence, replayed=replayed)
                 inspect(expected=surface)

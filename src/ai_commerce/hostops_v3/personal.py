@@ -5500,12 +5500,32 @@ def _cdp_9444_topology(*, project_context=None):
         from ai_commerce.remote import chrome_acquisition as acquisition
     except Exception:
         return unknown
+
+    project = None
+    if project_context is not None:
+        try:
+            project = project_context()
+        except Denied as exc:
+            return {**unknown, "code": str(exc)}
+
+    def query():
+        if project is not None:
+            return acquisition._query_windows(9444, demand_claims=True, project_profile=project[0].user_data_dir)
+        return acquisition._query_windows(9444)
+
     try:
-        native = acquisition._query_windows(9444)
+        native = query()
+    except acquisition.AcquisitionBlocked as exc:
+        if project is not None and str(exc) == "CDP_NOT_LOOPBACK_OWNED":
+            return {**unknown, "status": "OBSERVED", "code": "UNTRUSTED_BIND"}
+        return {**unknown, "code": "NATIVE_QUERY_FAILED"}
     except Exception:
         return {**unknown, "code": "NATIVE_QUERY_FAILED"}
     try:
-        listeners, owners, claimants = _cdp_9444_inventory(acquisition, native)
+        if project is not None and native["listeners"]:
+            listeners = native["listeners"]
+        else:
+            listeners, owners, claimants = _cdp_9444_inventory(acquisition, native)
     except Exception:
         return {**unknown, "code": "NATIVE_NORMALIZATION_FAILED"}
     result = unknown.copy()
@@ -5519,6 +5539,40 @@ def _cdp_9444_topology(*, project_context=None):
     if len(listeners) != 1 or result["unexpected_binding_count"]:
         result.update(status="OBSERVED", code="UNTRUSTED_BIND")
         return result
+    if project is not None:
+        env, session, sid, _ = project
+        try:
+            state, identity = acquisition._observe_9444_inventory(env, native, session=session, sid=sid,
+                                                                  project_live=True)
+            if state != "OWNED":
+                raise acquisition.AcquisitionBlocked("BROWSER_OWNERSHIP_UNPROVEN")
+            acquisition._verify_google_chrome(env)
+        except acquisition.AcquisitionBlocked:
+            return {**result, "status": "OBSERVED", "code": "UNTRUSTED_OWNER"}
+        except (OSError, ValueError):
+            return {**result, "code": "NATIVE_NORMALIZATION_FAILED"}
+        try:
+            current = query()
+        except Exception:
+            return {**unknown, "code": "NATIVE_RECHECK_QUERY_FAILED"}
+        try:
+            if acquisition._observe_9444_inventory(env, current, session=session, sid=sid,
+                                                   project_live=True) != (state, identity):
+                return {**result, "code": "TOPOLOGY_CHANGED"}
+        except Exception:
+            return {**unknown, "code": "NATIVE_RECHECK_FAILED"}
+        result.update(chrome_owned_loopback_count=1, same_session_chrome_count=int(identity[1][0][3] == session))
+        try:
+            acquisition._probe_cdp(env)
+        except Exception:
+            return {**result, "code": "CDP_PROTOCOL_FAILED", "devtools_protocol_ok": False}
+        try:
+            if project_context() != project:
+                return {**result, "code": "TOPOLOGY_CHANGED"}
+        except Exception:
+            return {**unknown, "code": "NATIVE_RECHECK_FAILED"}
+        return {**result, "status": "OBSERVED", "code": "CDP_PROTOCOL_HEALTHY",
+                "devtools_protocol_ok": True, "infrastructure_ready": True}
     pid = listeners[0]["OwningProcess"]
     if pid not in owners or claimants != [pid]:
         result.update(status="OBSERVED", code="UNTRUSTED_OWNER")
@@ -5533,8 +5587,7 @@ def _cdp_9444_topology(*, project_context=None):
             result.update(status="OBSERVED", code="UNTRUSTED_OWNER")
             return result
     try:
-        context = (_cdp_9444_private_context(acquisition, argv)
-                   if project_context is None else project_context())
+        context = _cdp_9444_private_context(acquisition, argv)
     except Denied as exc:
         result["code"] = str(exc)
         return result
@@ -5546,9 +5599,6 @@ def _cdp_9444_topology(*, project_context=None):
         return result
     if context[2] is None:
         result["code"] = "OWNER_SESSION_UNATTESTED"
-        return result
-    if project_context is not None and (proc["SessionId"], proc["OwnerSid"]) != context[1:3]:
-        result.update(status="OBSERVED", code="UNTRUSTED_OWNER")
         return result
     try:
         selected = _cdp_9444_selected_processes(acquisition, context, owners, pid)
@@ -5574,9 +5624,7 @@ def _cdp_9444_topology(*, project_context=None):
     try:
         # A new same-profile process need not claim 9444.
         if (current[0] != listeners or current[2] != claimants or pid not in current[1]
-                or (project_context is not None and project_context() != context)
-                or (project_context is None and context[3] is not None
-                    and _cdp_9444_config_pin(env.config_path) != context[3])):
+                or (context[3] is not None and _cdp_9444_config_pin(env.config_path) != context[3])):
             result["code"] = "TOPOLOGY_CHANGED"
             return result
         current_selected = _cdp_9444_selected_processes(acquisition, context, current[1], pid)
@@ -9470,7 +9518,7 @@ def _wake_journal_section(status):
     }
 
 
-def _wake_project_journal_path(runtime, acquisition, root, local, sid):
+def _wake_project_runtime(runtime, acquisition, root, local, sid):
     config = local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
     journal = config.with_name("journal.sqlite3")
     # Project activation uses this exact path and refuses another override.
@@ -9486,7 +9534,11 @@ def _wake_project_journal_path(runtime, acquisition, root, local, sid):
             or saved.chrome_lifecycle != "demand-start" or saved.journal.path != journal
             or Path(saved.raw["journal"]) != journal or not acquisition._no_links(journal)):
         deny("CONFIG_UNVERIFIED")
-    return journal
+    return saved
+
+
+def _wake_project_journal_path(runtime, acquisition, root, local, sid):
+    return _wake_project_runtime(runtime, acquisition, root, local, sid).journal.path
 
 
 def _wake_correlated_event(db, runtime, coverage):
@@ -9783,17 +9835,19 @@ def _wake_cdp_observation(runtime, acquisition, root):
             local, session, sid = owner
             config = local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
             config_pin = _cdp_9444_config_pin(config)
-            _wake_project_journal_path(runtime, acquisition, root, local, sid)
+            saved = _wake_project_runtime(runtime, acquisition, root, local, sid)
+            env, chrome_config = acquisition._read_project_9444_config(
+                Path(saved.raw["chrome_config"]), local, root, sid)
             if _cdp_9444_config_pin(config) != config_pin:
                 deny("OWNER_SESSION_UNATTESTED")
-        except (Denied, OwnerDenied, OSError, ValueError, runtime.RuntimeHold):
+        except (Denied, OwnerDenied, OSError, ValueError, KeyError, TypeError):
             deny("OWNER_SESSION_UNATTESTED")
         if type(session) is not int or session <= 0:
             deny("OWNER_SESSION_UNATTESTED")
-        target = acquisition._clean_target(owner)
-        return target, session, sid, (desktop, config_pin)
+        return env, session, sid, (desktop, config_pin, chrome_config)
 
-    row = _cdp_9444_topology(project_context=project_context)
+    with acquisition._prefer_installed_powershell():
+        row = _cdp_9444_topology(project_context=project_context)
     counts = ("listener_count", "loopback_count", "unexpected_binding_count",
               "chrome_owned_loopback_count", "same_session_chrome_count")
     return {
@@ -10047,11 +10101,10 @@ def _validate_wakehub_operational_snapshot(receipt):
             cdp["code"] in ("NO_LISTENER", "CLAIMANT_WITHOUT_LISTENER") and
             (cdp["status"], listeners, loopback, unexpected) != ("OBSERVED", 0, 0, 0)):
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
-    if cdp["infrastructure_ready"] and (
+    if cdp["infrastructure_ready"] and (cdp["same_session_chrome_count"] not in (0, 1) or (
             cdp["status"], cdp["code"], cdp["listener_count"], cdp["loopback_count"],
-            cdp["unexpected_binding_count"], cdp["chrome_owned_loopback_count"],
-            cdp["same_session_chrome_count"], cdp["devtools_protocol_ok"]
-    ) != ("OBSERVED", "CDP_PROTOCOL_HEALTHY", 1, 1, 0, 1, 1, True):
+            cdp["unexpected_binding_count"], cdp["chrome_owned_loopback_count"], cdp["devtools_protocol_ok"]
+    ) != ("OBSERVED", "CDP_PROTOCOL_HEALTHY", 1, 1, 0, 1, True)):
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     return receipt
 

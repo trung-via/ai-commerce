@@ -341,19 +341,30 @@ def test_direct_project_readback_rejects_changed_reserved_payload_before_cdp(mon
 
 
 @pytest.mark.parametrize("alias", [None, "g-p-fixture-ai-commerce"])
-def test_project_first_binding_direct_loads_without_reusing_existing_project_tabs(monkeypatch, alias):
-    selection = doorbell.ProjectSelection("g-p-fixture", chat_route_alias=alias)
+@pytest.mark.parametrize("direct", [False, True])
+def test_project_first_binding_direct_loads_without_reusing_existing_project_tabs(monkeypatch, alias, direct):
+    project_id = doorbell._OWNER_PROJECT_ID if direct else "g-p-fixture"
+    if direct and alias is not None:
+        alias = project_id + "-ai-commerce"
+    selection = doorbell.ProjectSelection(project_id, chat_route_alias=alias)
     binding = ResolvedBinding(BIND.route_id, BIND.generation, selection.project_url, BIND.cdp_endpoint)
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     events = []
     old = SimpleNamespace(url=selection.project_url, draft="existing owner draft")
     other = SimpleNamespace(url=selection.project_url, draft="another existing draft")
 
+    def unexpected_sleep(_):
+        pytest.fail("a fresh READY Project should require no sleep")
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(sleep=unexpected_sleep))
+
     class FreshPage:
         url = "about:blank"
 
         def goto(self, url, *, wait_until, timeout):
-            assert (url, wait_until, timeout) == (selection.project_url, "load", 10000)
+            assert url == selection.project_url
+            expected = ("domcontentloaded", doorbell._PROJECT_NAVIGATION_MS) if direct else ("load", 10000)
+            assert (wait_until, timeout) == expected
             self.url = url
             events.append("direct-load")
 

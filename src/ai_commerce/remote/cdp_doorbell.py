@@ -1601,11 +1601,6 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
                 guard()
-                if fresh_page is not None and selection.direct_project:
-                    record("FIXED_SETTLE_BEGIN")
-                    time.sleep(_PROJECT_SETTLE_SECONDS)
-                    record("FIXED_SETTLE_RETURNED")
-                    guard()
                 ready = page.evaluate(_CHECK, args)
                 if selection.direct_project and fresh_page is not None and ready == "SURFACE_UNPROVEN":
                     deadline = time.monotonic() + _PROJECT_READY_SECONDS
