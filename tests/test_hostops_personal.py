@@ -6989,8 +6989,10 @@ $out | ConvertTo-Json -Compress
         self.values.update(mailbox)
         before = journal.read_bytes(), legacy.read_bytes()
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
-        history.assert_called_once_with(self.workspace, self.prior["source_sha"], self.prior["source_digest"],
-                                        self.sha, self.source, require_rehashed=True, require_tick=True)
+        self.assertEqual(history.call_args_list, [call(
+            self.workspace, self.prior["source_sha"], self.prior["source_digest"],
+            self.sha, self.source, require_rehashed=True, require_tick=True,
+        )] * 2)
         self.stop_effect.assert_called_once_with(123, 456)
         self.launch.assert_called_once()
         self.retirement_custody.assert_not_called()
@@ -7110,6 +7112,96 @@ $out | ConvertTo-Json -Compress
         self.launch.assert_called_once()
         self.assertTrue({"install", "migrate"}.isdisjoint(self.modes))
 
+    def select_project_issue_grant(self):
+        journal, _ = self.stage_project_ef02_deployment()
+        self.issue_params = {"standing_issue": {
+            "repository_id": 1435558901, "creator_id": 301941572, "title_prefix": "[WAKEHUB REVIEW] ",
+        }}
+        self.approval["issue"]["body"] = event("write", self.op, self.issue_params)["issue"]["body"]
+        return journal
+
+    def publish_issue_config_fixture(self, path, root, sid, payload, authorize, *, authorize_prepare,
+                                     expected_issue_config_predecessor):
+        runtime = self.runtime
+        self.assertEqual(self.held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
+        self.assertEqual((path, root, sid), (self.config, self.workspace, self.owner[2]))
+        self.assertIsNone(self.values.get("StartPending"))
+        self.assertIsNone(self.values.get("UpgradePending"))
+        predecessor, params, approved = expected_issue_config_predecessor
+        self.assertEqual(params, self.issue_params)
+        self.assertEqual(approved, self.approval["comment"]["created_at"])
+        authorize_prepare()
+        authorize()
+        self.assertEqual(path.read_bytes(), predecessor)
+        pending = json.loads(self.values["Run"])["project_issue_config"]
+        self.assertEqual(pending["before"], runtime.bytes_digest(predecessor))
+        self.assertEqual(pending["after"], runtime.bytes_digest(payload))
+        path.write_bytes(payload)
+
+    def test_live_project_issue_grant_reconciles_exact_target_without_restarting(self):
+        journal = self.select_project_issue_grant()
+        original = self.config.read_bytes(), journal.read_bytes(), dict(self.values)
+
+        def lose_publication_reply(*args, **kwargs):
+            self.publish_issue_config_fixture(*args, **kwargs)
+            raise OSError("offline lost reply")
+
+        self.publish_delta.side_effect = lose_publication_reply
+        self.approval["comment"]["updated_at"] = "2026-12-04T00:00:02Z"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+        self.assertEqual((self.config.read_bytes(), journal.read_bytes(), self.values), original)
+        self.approval["comment"]["updated_at"] = self.approval["comment"]["created_at"]
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED")
+        target = self.config.read_bytes()
+        source = json.loads(target)
+        self.assertEqual(source["ui_delivery"]["standing_issue"], dict(
+            self.issue_params["standing_issue"], not_before=self.approval["comment"]["created_at"]))
+        self.assertNotIn("owner_decision_ingress", source)
+
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.config.write_bytes(target + b" ")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED")
+        self.config.write_bytes(target)
+        receipt = self.dispatch()
+        self.assertEqual(receipt["code"], "PROJECT_ISSUE_SCOPE_CONFIGURED")
+        self.assertFalse(receipt["wake_sent"])
+        self.assertFalse(receipt["exact_chat_verified"])
+        run = json.loads(self.values["Run"])
+        settled = run.pop("project_issue_config")
+        self.assertEqual(settled["sha256"], self.runtime.bytes_digest(target))
+        self.assertEqual(run, json.loads(original[2]["Run"]))
+        self.assertEqual(self.values["Health"], original[2]["Health"])
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_SCOPE_CONFIGURED")
+        self.assertEqual((self.config.read_bytes(), journal.read_bytes()), (target, original[1]))
+        self.publish_delta.assert_called_once()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_first_project_issue_grant_uses_existing_source_replacement_before_publication(self):
+        journal = self.select_project_issue_grant()
+        original = self.config.read_bytes(), journal.read_bytes()
+        self.sha = self.env["GITHUB_SHA"] = "f" * 40
+        self.source = hostops._persistent_clean_source.return_value = "f" * 64
+        self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
+        self.publish_delta.side_effect = self.publish_issue_config_fixture
+
+        def start(nonce):
+            self.assertEqual(self.config.read_bytes(), original[0])
+            self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
+            self.publish_health(nonce=nonce, pid=124, created=999, mode=self.runtime._OPERATIONAL_TICK_V1)
+            return self.state
+
+        self.launch.side_effect = start
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_SCOPE_CONFIGURED")
+        run = json.loads(self.values["Run"])
+        self.assertEqual(run["source_sha"], self.sha)
+        self.assertEqual(self.runtime.digest([str(self.config), json.loads(original[0])]), run["config_digest"])
+        self.assertEqual(json.loads(self.values["Health"])["config_digest"], run["config_digest"])
+        self.assertEqual(journal.read_bytes(), original[1])
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.launch.assert_called_once()
+        self.publish_delta.assert_called_once()
+
     def test_project_ef02_resume_rejects_old_byte_drift_and_reconciles_lost_start_reply(self):
         journal, scope = self.stage_project_ef02_deployment()
         old, journal_bytes = self.config.read_bytes(), journal.read_bytes()
@@ -7185,6 +7277,7 @@ $out | ConvertTo-Json -Compress
         self.sha = self.env["GITHUB_SHA"] = "f" * 40
         self.source = hostops._persistent_clean_source.return_value = "f" * 64
         history = self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
+        self.mock(hostops, "_prior_project_agy_job", return_value=False)
         self.mock(runtime, "_owned_chrome_process", return_value=("b" * 64, 125))
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
@@ -7200,7 +7293,7 @@ $out | ConvertTo-Json -Compress
                 payload_sha256=runtime.bytes_digest(request.canonical_bytes), opening=True, browser=browser)
             runtime._write_project_wake(txn, packet, row, start=True)
             before = dict(self.values)
-            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
             self.assertEqual(self.values, before)  # AGY's cleanup cannot be inferred from SEND_RESERVED.
             self.stop_effect.assert_not_called()
             self.launch.assert_not_called()
@@ -7217,6 +7310,137 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_called_once_with(123, 456)
         self.launch.assert_called_once()
         self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
+
+    def test_project_deploy_retains_two_frozen_agy_rows_before_and_after_exact_stop(self):
+        journal, _, _ = self.stage_same_source_project_transition()
+        self.stage_project_transition_journals(journal)
+        runtime = self.runtime
+        config = runtime._read_runtime_config(self.config, self.workspace)
+        prior_sha = "27b5b26e1c1fc53abf4fffba4e7a0f0aa0a2df43"
+        prior_digest = "d9af27afdf7f0d533217f548495dc7c3d9672142ede3602d131be64af344d138"
+        event_sha = "5b644f94d556606e6f8f142999ee5468a1b4e3c5"
+        event_digest = "a7b8a439d9609d2181ffd5f0e772ba4c9e52fcdb56158149b43041892fd4d1da"
+        self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000,
+                          source_sha=prior_sha, source_digest=prior_digest)
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, source_sha=prior_sha, source_digest=prior_digest)
+        self.sha = self.env["GITHUB_SHA"] = "e05c7958c5a197512b5213db3e660f414bf5f4f4"
+        self.source = hostops._persistent_clean_source.return_value = (
+            "ff63a7cbcc984c19f6f5e3b4345ac4ee6f7c5622fc2f5fb4a816f47175201aad")
+
+        def read_history(root, args, *, stdin_bytes=None):
+            self.assertEqual(root, self.workspace)
+            with patch.object(subprocess, "Popen", self.git_popen):
+                return self.git_run(
+                    ["git", "--no-replace-objects", "--no-lazy-fetch", "-C", str(MODULE.parents[3]), *args],
+                    input=stdin_bytes, capture_output=True, check=True, timeout=15,
+                ).stdout
+
+        self.mock(hostops, "_git_bytes", side_effect=read_history)
+        for reviewed in (event_sha, self.sha):
+            self.assertTrue(hostops._prior_project_agy_job(self.workspace, reviewed))
+        chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
+                                                 protected=True)
+        scope = runtime._chrome_scope(self.owner[0], self.owner[2], chrome.sender.environment)
+        self.mock(runtime, "_owned_chrome_process", return_value=("b" * 64, 125))
+        browser = runtime.digest([scope, self.desktop]), "b" * 64, 125
+        with closing(sqlite3.connect(journal)) as db:
+            txn, first = self.stage_project_transition_packet(config, db)
+            demand = config.journal._read_decision_demand(db, first.decision_id)
+            with txn.execution_write(decisions=True, continuity=True):
+                second_demand = replace(demand, obligation="another-frozen-review")
+                config.journal._record_decision_demand(db, config.registration, second_demand)
+                second, _ = config.journal._continuity_projection(
+                    db, config.registration, first.execution_id, second_demand.decision_id, True)
+                config.journal._save_continuity_packet(db, second)
+            for packet, document in ((first, "d" * 64), (second, "e" * 64)):
+                request = runtime._ProjectDoorbell.for_packet(
+                    config.registration.binding, config.project, runtime._ProjectReservation.id_for(packet, config.project),
+                    packet, continuation=runtime._project_wake_preview(db, config.registration, packet))
+                row = runtime._ProjectReservation(
+                    config.project, "SEND_RESERVED", document=document, opening=True, browser=browser,
+                    payload_sha256=runtime.bytes_digest(request.canonical_bytes))
+                runtime._write_project_wake(txn, packet, row, start=True)
+
+        agy = self.mock(runtime, "_launch_agy", side_effect=AssertionError("retirement called AGY"))
+        ui = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui",
+                       side_effect=AssertionError("retirement called Project UI"))
+        before = journal.read_bytes()
+        live_values = dict(self.values)
+        self.values["Run"] = json.dumps({**self.prior, "source_digest": event_digest})
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, source_sha=prior_sha, source_digest=event_digest)
+        self.assertEqual(self.dispatch()["code"], "SOURCE_CUSTODY_UNVERIFIED")
+        self.assertIsNone(self.values.get("UpgradePending"))
+        self.values.update(live_values)
+
+        for path, old, new in (
+            ("wakehub_runtime/runner.py", b"agy = _launch_agy(chrome.runtime,",
+             b"agy = _other_sender(chrome.runtime,"),
+            ("wakehub_runtime/runner.py", b"return observe() if pending else tick()", b"return tick()"),
+            ("remote/worker.py", b"limits.basic.flags = 0x2000", b"limits.basic.flags = 0x0800"),
+        ):
+            with self.subTest(tampered=old):
+                spec = ("cat-file", "blob", f"{prior_sha}:src/ai_commerce/{path}")
+
+                def tampered_history(root, args, **options):
+                    source = read_history(root, args, **options)
+                    if args == spec:
+                        self.assertEqual(source.count(old), 1)
+                        return source.replace(old, new, 1)
+                    return source
+
+                with patch.object(hostops, "_git_bytes", side_effect=tampered_history) as history:
+                    self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+                    history.assert_any_call(self.workspace, spec)
+                self.assertEqual(self.values, live_values)
+                self.assertEqual(journal.read_bytes(), before)
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+
+        for column, value, reason in (
+            ("record", "{", None),
+            ("record", replace(row, payload_sha256="f" * 64).record(), "PROJECT_RESERVATION_INVALID"),
+            ("record", replace(row, selection=runtime.ProjectSelection("g-p-other", "fixture")).record(),
+             "PROJECT_JOURNAL_CONFLICT"),
+            ("packet_id", first.packet_id, "PROJECT_RESERVATION_INVALID"),
+            ("packet_id", "0" * 64, "PROJECT_RESERVATION_INVALID"),
+        ):
+            with self.subTest(column=column, reason=reason):
+                with closing(sqlite3.connect(journal)) as db, db:
+                    db.execute(f"UPDATE project_wakes SET {column}=? WHERE decision_id=?",
+                               (value, second.decision_id))
+                with redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+                if reason is not None:
+                    self.assertIn(f"SUPERVISOR_PROJECT_CUSTODY {reason}", log.getvalue())
+                self.stop_effect.assert_not_called()
+                self.launch.assert_not_called()
+                journal.write_bytes(before)
+        with self.assertRaisesRegex(runtime.RuntimeHold, "PROJECT_JOURNAL_CONFLICT"):
+            runtime._verify_project_journal(config, rebind=True)
+
+        observed = self.mock(runtime, "_verify_project_journal", wraps=runtime._verify_project_journal)
+        native_exit = self.exited.side_effect
+        self.exited.side_effect = lambda *_: False
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STOP_UNKNOWN")
+        self.launch.assert_not_called()
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(observed.call_count, 1)
+
+        # A new approval can resume the exact stopped instance. The old
+        # records survive both checks and a subsequent already-current read.
+        self.exited.side_effect = native_exit
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        self.assertEqual(observed.call_count, 2)
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        self.assertEqual(observed.call_count, 2)
+        self.assertEqual(journal.read_bytes(), before)
+        self.exited.assert_any_call(123, 456)
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.launch.assert_called_once()
+        agy.assert_not_called()
+        ui.assert_not_called()
 
     def test_operational_prior_source_checks_tick_fence_independent_of_legacy_dispatch(self):
         source = Path(self.runtime.__file__).read_bytes()
@@ -10667,6 +10891,66 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
             self.native.return_value = inventory
         request = hostops.parse_event(event("read", "cdp_9444_topology", {}), "read")
         return hostops.perform(request)
+
+    def test_wakehub_project_topology_uses_verified_owner_with_independent_counts(self):
+        from ai_commerce.wakehub_runtime import runner as runtime
+
+        local = self.local.resolve()
+        clean = local / "AI-Commerce" / self.acquisition._CLEAN_9444_PROFILE
+        (clean / "Default").mkdir(parents=True)
+        binary = local / "Google/Chrome/Application/chrome.exe"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        binary = binary.resolve()
+        self.proc.update(ExecutablePath=str(binary), CommandLine=json.dumps([
+            str(binary), f"--user-data-dir={clean}", "--remote-debugging-port=9444",
+        ]))
+        config = local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
+        config.parent.mkdir(parents=True)
+        config.touch()
+        journal = config.with_name("journal.sqlite3")
+        project = runtime.ProjectSelection(runtime.cdp_doorbell._OWNER_PROJECT_ID)
+        selected = SimpleNamespace(principal=self.sid, registration=SimpleNamespace(project_only=True),
+                                   project=project, chrome_lifecycle="demand-start",
+                                   journal=SimpleNamespace(path=journal), raw={"journal": str(journal)})
+
+        self.session_identity.return_value = 0
+        self.token_identity.return_value = "S-1-5-18"
+        owner = local, self.session, self.sid
+        with (patch.object(runtime, "_supervisor_owner_session", return_value=(owner, "desktop")) as session,
+              patch.object(runtime, "_user_runtime_config", return_value=None),
+              patch.object(runtime, "_private_identity", return_value=self.sid),
+              patch.object(runtime, "_read_runtime_config", return_value=selected),
+              patch.object(hostops.os, "environ", {runtime._RUNTIME_CONFIG_ENV: str(config)}, create=True),
+              patch.object(self.acquisition, "_native_known_folder", return_value=local / "Program Files")):
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["code"], receipt["same_session_chrome_count"],
+                              receipt["infrastructure_ready"]), ("CDP_PROTOCOL_HEALTHY", 1, True))
+            self.assertEqual(self.native.call_count, 2)
+            self.session_identity.assert_not_called()
+            self.token_identity.assert_not_called()
+
+            self.protocol.reset_mock()
+            for process in ({**self.proc, "OwnerSid": "S-1-5-18"},
+                            {**self.proc, "SessionId": self.session + 1}):
+                self.native.return_value = {**self.inventory, "processes": [process]}
+                receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+                self.assertEqual((receipt["code"], receipt["loopback_count"], receipt["infrastructure_ready"]),
+                                 ("UNTRUSTED_OWNER", 1, False))
+            self.native.return_value = {"listeners": [], "processes": []}
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["code"], receipt["listener_count"]), ("NO_LISTENER", 0))
+            self.protocol.assert_not_called()
+
+            self.native.return_value = self.inventory
+            self.protocol.side_effect = OSError("fixture protocol failure")
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["code"], receipt["devtools_protocol_ok"], receipt["infrastructure_ready"]),
+                             ("CDP_PROTOCOL_FAILED", False, False))
+            session.side_effect = runtime.RuntimeHold("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+            receipt = hostops._wake_cdp_observation(runtime, self.acquisition, self.root)
+            self.assertEqual((receipt["status"], receipt["code"], receipt["loopback_count"]),
+                             ("UNKNOWN", "OWNER_SESSION_UNATTESTED", 1))
 
     def assert_public(self, result):
         self.assertEqual(set(result), {

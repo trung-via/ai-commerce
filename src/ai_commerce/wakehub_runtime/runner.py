@@ -79,6 +79,40 @@ _PROJECT_EF02_UNBOUND = frozenset({"DUPLICATE_CLAIM_NO_REEXECUTION", "ATTEMPT_ID
 _ISSUE_EVIDENCE = "GITHUB_ISSUE_AUTHENTICATED"
 _ISSUE_ACCEPTED = "ISSUE_CREATED_SOURCE_ACCEPTED"
 _ISSUE_ROUTE_DEPENDENCY = "ISSUE_CREATED_ROUTE_AUTHORITY_UNAVAILABLE"
+_PROJECT_ISSUE_PROOF = "project-issue.v1"
+_HOSTOPS_RECEIPT_PREFIX = "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n"
+_HOSTOPS_REPOSITORY_ID = 1435558901
+_HOSTOPS_OWNER_ID = 301941572
+_HOSTOPS_WORKFLOW_ID = 405242924
+_HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
+# Reviewed producer and sanitizer must appear together at the authenticated run SHA.
+_HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
+_HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
+    # e05c7958 adds the separately validated operational snapshot READ.
+    ("13fe5a097a60b2ad88061eed128468a688d28d64", "4b4fd8cdbae1c8f7f6277939333ad47bb2746347"),
+    # #1968 retains the same protected dispatch and public sanitizer contract.
+    ("13fe5a097a60b2ad88061eed128468a688d28d64", "d10a7d13c70e963b79ccdc60d4e5341464457202"),
+    # The current publication contract remains compatible with existing operations.
+    ("13fe5a097a60b2ad88061eed128468a688d28d64", "392a3cf6b750526c577486b1f567f956044ed49b"),
+})
+_HOSTOPS_PRODUCER_PAIRS = frozenset({
+    # #1952 native binding and #1953 protected publication.
+    ("9910b6f249f50dbf21110f445cb0b40d6ea56a8b", "4bbd9836bd91a1fe694f375aae696ea200df1a24"),
+}) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
+# Brain adds the exact producer pair after protected workflow publication is reviewed.
+_HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset()
+_PROJECT_ISSUE_CONFIG_CODES = {
+    _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
+    "owner_decision_ingress": "PROJECT_ISSUE_BINDINGS_CONFIGURED",
+}
+_HOSTOPS_PROBE = "wakehub_supervisor_task_probe"
+_HOSTOPS_SNAPSHOT = "wakehub_operational_snapshot"
+_HOSTOPS_READS = (_HOSTOPS_PROBE, _HOSTOPS_SNAPSHOT)
+_HOSTOPS_SYNC = "git_sync_main"
+_HOSTOPS_DEPLOY = "deploy_wakehub_supervisor"
+_HOSTOPS_STATUSES = ("OBSERVED", "HOLD", "BLOCKED", "UNKNOWN_EFFECT")
+_PROJECT_ISSUE_OBLIGATION = "github-issue-assessment"
+_HOSTOPS_ISSUE_OBLIGATION = "hostops-receipt-assessment"
 _UI_SEND_RESERVED = "LOCAL_UI_SEND_RESERVED"
 _UI_STAGING = "LOCAL_UI_STAGING"
 _UI_TURN_OBSERVED = cdp_doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
@@ -295,8 +329,8 @@ class IssueRegistration:
                  and re.fullmatch(r"wakehub-r1:[0-9a-f]{64}", self.route_marker) is not None,
                  "ISSUE_REGISTRATION_INVALID")
 
-    def check_route(self, registration: Registration) -> None:
-        _require(not registration.project_only and registration.evidence_type == "GITHUB_AUTHENTICATED"
+    def check_route(self, registration: Registration, *, project: bool = False) -> None:
+        _require(registration.project_only == project and registration.evidence_type == "GITHUB_AUTHENTICATED"
                  and self.local_source_sha == registration.source_sha
                  and self.route_marker == registration.marker, "ISSUE_REGISTRATION_ROUTE_DRIFT")
 
@@ -396,7 +430,7 @@ class ExecutionAttempt:
 class ExecutionLineage:
     alias: ExecutionAlias
     code: Literal["OWNER_REQUEST_PRODUCER_UNAVAILABLE", "EXECUTION_ALIAS_CONFLICT",
-                  "ATTEMPT_ACTIVATION_UNVERIFIED"]
+                  "ATTEMPT_ACTIVATION_UNVERIFIED", "OWNER_ISSUE_REQUEST_BOUND"]
     execution_id: str | None = None
     attempt_number: int | None = None
     parents: tuple[ExecutionAlias, ...] = ()
@@ -683,10 +717,26 @@ class _OwnerDecisionBinding:
     request_sha256: str
     source_sha256: str
     continuation_consumer: str | None
+    body_sha256: str | None = None
+    request_decision: bool | None = None
 
     @property
     def scope_sha256(self) -> str:
-        return digest([_OWNER_DECISION_SCHEMA, asdict(self)])
+        pins = asdict(self)
+        if self.body_sha256 is None:
+            del pins["body_sha256"]
+        if self.request_decision is None:
+            del pins["request_decision"]
+        return digest([_OWNER_DECISION_SCHEMA, pins])
+
+
+@dataclass(frozen=True)
+class ProjectIssueAdmission:
+    coverage: DecisionCoverage
+    classification: Literal["UNCLASSIFIED", "RECORD_ONLY", "DECISION_NEEDED"]
+    decision_id: str | None
+    operation: OperationIntent | None
+    receipt_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -1151,6 +1201,148 @@ class GitHubIssueCreatedSource:
         self.verified_event = SourceEvent(target.identity, payload_sha, target)
         return self.verified_event
 
+    def _project_issue(self, binding: _OwnerDecisionBinding) -> tuple[SourceEvent, dict]:
+        identity = binding.identity
+        root = f"{_API}/repos/{identity.repository}"
+        url = f"{root}/issues/{binding.issue_number}"
+        repo = self._repository(root, identity.repository, identity.repository_id)
+        issue = self._get(url)
+        creation = self._creation(issue, root, url, identity.object_id)
+        owner = repo["owner"]
+        body = issue.get("body")
+        _require(self._in_scope(issue) and creation.issue_number == binding.issue_number
+                 and creation.creator_id == binding.owner_id
+                 and owner.get("login") == REPOSITORY.split("/")[0] and owner.get("type") == "User"
+                 and issue["user"].get("login") == owner["login"]
+                 and issue["url"] == url and issue.get("html_url") == _issue_objective(binding)
+                 and type(body) is str and len(body) <= _MAX_JSON
+                 and bytes_digest(body.encode("utf-8")) == binding.body_sha256,
+                 "PROJECT_ISSUE_REQUEST_UNPROVEN")
+        if issue["title"].startswith(("[HOSTOPS READ] ", "[HOSTOPS WRITE] ")):
+            _require(repo.get("private") is False, "HOSTOPS_REPOSITORY_UNPROVEN")
+        target = IssueRegistration(identity, creation, self.registration.source_sha, self.registration.marker)
+        target.check_route(self.registration, project=True)
+        event = SourceEvent(identity, binding.source_sha256, target)
+        return event, issue
+
+    def _project_hostops_comments(self, issue: dict) -> tuple[int | None, bool]:
+        """Select an exact receipt ID and detect an approval that already exists."""
+        code = "HOSTOPS_COMMENT_LIST_UNPROVEN"
+        count = issue.get("comments")
+        _require(type(count) is int and 0 <= count <= 20, code)
+        issue_url = issue["url"]
+        comments = self._get(f"{issue_url}/comments?per_page=20")
+        _require(type(comments) is list and len(comments) == count, code)
+        root = issue["repository_url"]
+        seen, receipts, approved = set(), [], False
+        for comment in comments:
+            _require(type(comment) is dict and _github_id(comment.get("id"))
+                     and comment["id"] not in seen and comment.get("issue_url") == issue_url
+                     and comment.get("url") == f"{root}/issues/comments/{comment['id']}"
+                     and type(comment.get("body")) is str, code)
+            seen.add(comment["id"])
+            user, body = comment.get("user"), comment["body"]
+            if (_github_actor(user, 41898282, "github-actions[bot]", "Bot")
+                    and body.startswith(_HOSTOPS_RECEIPT_PREFIX)):
+                receipts.append(comment["id"])
+            if (_github_actor(user, _HOSTOPS_OWNER_ID, "trung-via", "User")
+                    and body == f"APPROVE WRITE #{issue['number']}"):
+                approved = True
+        _require(len(receipts) <= 1, "HOSTOPS_RECEIPT_AMBIGUOUS")
+        return next(iter(receipts), None), approved
+
+    def _bound_hostops_receipt(self, issue: dict, operation: str, params: dict, comment_id: int) -> dict:
+        root = f"{_API}/repos/{REPOSITORY}"
+        number = issue["number"]
+        comment = self._issue_comment(issue["url"], comment_id, 41898282, "github-actions[bot]", "Bot")
+        body = comment.get("body")
+        _require(type(body) is str and len(body) <= 8192 and body.isascii()
+                 and body.startswith(_HOSTOPS_RECEIPT_PREFIX), "HOSTOPS_BOUND_RECEIPT_INVALID")
+        row = _decode_unique(body[len(_HOSTOPS_RECEIPT_PREFIX):])
+        _require(type(row) is dict, "HOSTOPS_BOUND_RECEIPT_INVALID")
+        run, attempt, sha = (row.get(key) for key in ("run_id", "run_attempt", "source_sha"))
+        _require(all(type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value)
+                     and _github_id(int(value)) for value in (run, attempt))
+                 and (operation == _HOSTOPS_DEPLOY or attempt == "1")
+                 and _hostops_sha(sha), "HOSTOPS_BOUND_RECEIPT_INVALID")
+        read = operation in _HOSTOPS_READS
+        approval_id = row.get("approval_comment_id")
+        approval_time = None
+        if not read:
+            _require(_github_id(approval_id), "HOSTOPS_APPROVAL_UNPROVEN")
+            approval = self._issue_comment(issue["url"], approval_id, _HOSTOPS_OWNER_ID, "trung-via", "User")
+            approval_time = approval["created_at"]
+            _require(approval.get("performed_via_github_app") is None
+                     and approval.get("body") == f"APPROVE WRITE #{number}"
+                     and _timestamp(approval_time) >= _timestamp(issue["created_at"]), "HOSTOPS_APPROVAL_UNPROVEN")
+        event = "issues" if read else "issue_comment"
+        expected = {
+            "operation": operation, "repository_id": _HOSTOPS_REPOSITORY_ID,
+            "repository_owner_id": _HOSTOPS_OWNER_ID, "issue_id": issue["id"], "issue_number": number,
+            "request_sha256": bytes_digest(issue["body"].encode("utf-8")), "event_name": event,
+            "workflow_ref": f"{REPOSITORY}/{_HOSTOPS_WORKFLOW}@refs/heads/main",
+            "workflow_sha": sha, "source_sha": sha, "run_id": run, "run_attempt": attempt,
+            "approval_comment_id": None if read else approval_id, "approval_comment_created_at": approval_time,
+            "approval_comment_updated_at": approval_time, "remote_shell_enabled": False,
+            "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE" if read else "OWNER_GITHUB_COMMENT",
+        }
+        _validate_bound_hostops_result(row, expected, params)
+        admitted_event = _timestamp(approval_time if approval_time is not None else issue["created_at"])
+        _require(admitted_event >= _timestamp(self.standing["not_before"]), "HOSTOPS_EVENT_OUTSIDE_SCOPE")
+        published = _timestamp(comment["created_at"])
+        attempt_url = f"{root}/actions/runs/{run}/attempts/{attempt}"
+        recorded = self._get(attempt_url)
+        title = f"{issue['title']} (#{number}, {'opened' if read else 'created'})"
+        _validate_bound_hostops_run(recorded, int(run), int(attempt), sha, event, title, admitted_event, published)
+        jobs = self._get(attempt_url + "/jobs?per_page=100")
+        _validate_bound_hostops_jobs(jobs, int(run), int(attempt), sha, row["status"], admitted_event, published)
+        producer = []
+        for path in _HOSTOPS_PRODUCER_PATHS:
+            directory = path.rsplit("/", 1)[0]
+            listing = self._get(f"{root}/contents/{directory}?ref={sha}")
+            _require(type(listing) is list, "HOSTOPS_SOURCE_UNADOPTED")
+            entries = [item for item in listing if type(item) is dict and item.get("path") == path]
+            _require(len(entries) == 1 and entries[0].get("type") == "file" and _hostops_sha(entries[0].get("sha")),
+                     "HOSTOPS_SOURCE_UNADOPTED")
+            producer.append(entries[0]["sha"])
+        if operation == _HOSTOPS_SNAPSHOT:
+            pairs = _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
+        elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
+            pairs = _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS
+        else:
+            pairs = _HOSTOPS_PRODUCER_PAIRS
+        _require(tuple(producer) in pairs, "HOSTOPS_SOURCE_UNADOPTED")
+        if operation == _HOSTOPS_SYNC and row["status"] == "OBSERVED" and row["sync_result"] == "FAST_FORWARDED":
+            before, after = row["git_before_sha"], row["git_after_sha"]
+            witness = self._get(f"{root}/compare/{before}...{after}?per_page=1")
+            _require(type(witness) is dict and witness.get("status") == "ahead"
+                     and _github_id(witness.get("ahead_by"))
+                     and type(witness.get("behind_by")) is int and witness["behind_by"] == 0
+                     and all(type(witness.get(key)) is dict and witness[key].get("sha") == before
+                             for key in ("base_commit", "merge_base_commit")), "HOSTOPS_FAST_FORWARD_UNPROVEN")
+        result = row.get("code", row.get("sync_result", "OPERATIONAL_SNAPSHOT_OBSERVED"))
+        effect_observed = row["status"] == "OBSERVED" and operation != _HOSTOPS_SNAPSHOT
+        if effect_observed and operation == _HOSTOPS_DEPLOY:
+            outcome = result.removesuffix("+CHROME_CONTINUITY_SAME")
+            configured = next((_PROJECT_ISSUE_CONFIG_CODES[key] for key in params
+                               if key in _PROJECT_ISSUE_CONFIG_CODES), "PROJECT_EF02_SCOPE_CONFIGURED")
+            effect_observed = (outcome == configured if params else
+                               outcome.startswith(("SUPERVISOR_STARTED_", "SUPERVISOR_REUSED_")))
+        return {"comment_id": comment_id, "comment_sha256": bytes_digest(body.encode("ascii")),
+                "run_id": int(run), "attempt": int(attempt), "source_sha": sha,
+                "status": row["status"], "result": result, "effect_observed": effect_observed,
+                "event_at": int(admitted_event), "published_at": int(published)}
+
+    def _issue_comment(self, issue_url: str, comment_id: int, author_id: int, login: str, kind: str) -> dict:
+        url = f"{_API}/repos/{REPOSITORY}/issues/comments/{comment_id}"
+        comment = self._get(url)
+        _require(type(comment) is dict and _github_id(comment.get("id")) and comment["id"] == comment_id
+                 and comment.get("url") == url and comment.get("issue_url") == issue_url
+                 and _github_actor(comment.get("user"), author_id, login, kind)
+                 and comment.get("created_at") == comment.get("updated_at"), "HOSTOPS_COMMENT_UNPROVEN")
+        _timestamp(comment.get("created_at"))
+        return comment
+
     def _owner_decision_comment(self, issue: IssueRegistration, owner_id: int, comment_id: int) -> tuple:
         root = f"{_API}/repos/{issue.identity.repository}"
         issue_url = f"{root}/issues/{issue.creation.issue_number}"
@@ -1181,6 +1373,148 @@ class GitHubIssueCreatedSource:
         _require(type(payload) is dict and payload.get("schema") == _OWNER_DECISION_SCHEMA
                  and body == _continuity_json(payload), "OWNER_DECISION_BODY_INVALID")
         return bytes_digest(body.encode("ascii")), created, updated, payload
+
+
+def _issue_objective(binding: _OwnerDecisionBinding) -> str:
+    return f"https://github.com/{binding.identity.repository}/issues/{binding.issue_number}"
+
+
+def _hostops_sha(value: object) -> bool:
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def _github_actor(value: object, actor_id: int, login: str, kind: str) -> bool:
+    return (type(value) is dict and _github_id(value.get("id")) and value["id"] == actor_id
+            and value.get("login") == login and value.get("type") == kind)
+
+
+def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple[str, dict] | None:
+    title = issue["title"]
+    if not title.startswith(("[HOSTOPS READ] ", "[HOSTOPS WRITE] ")):
+        return None
+    body = issue["body"]
+    code = "HOSTOPS_REQUEST_SCOPE_UNPROVEN"
+    _require((binding.identity.repository_id, binding.owner_id) == (_HOSTOPS_REPOSITORY_ID, _HOSTOPS_OWNER_ID)
+             and all(value <= 2**53 - 1 for value in (binding.issue_number, binding.identity.object_id))
+             and len(body.encode("utf-8")) <= 12000, code)
+    row = _decode_unique(body)
+    _require(type(row) is dict and row.keys() == {"schema", "operation", "parameters"}
+             and row["schema"] == "ai-commerce.personal-hostops.v1" and type(row["parameters"]) is dict, code)
+    operation, params = row["operation"], row["parameters"]
+    if title.startswith("[HOSTOPS READ] "):
+        _require(operation in _HOSTOPS_READS and not params, code)
+    elif operation == _HOSTOPS_SYNC:
+        _require(params.keys() == {"expected_local_sha", "target_sha"} and all(map(_hostops_sha, params.values())), code)
+    elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
+        _project_issue_config_selection(params, code)
+    else:
+        ef02 = {"repository_id": _HOSTOPS_REPOSITORY_ID, "creator_id": _HOSTOPS_OWNER_ID,
+                "workflow_id": _HOSTOPS_WORKFLOW_ID, "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_"}
+        _require(operation == _HOSTOPS_DEPLOY and (not params or
+                 _continuity_json(params) == _continuity_json({"standing_ef02": ef02})), code)
+    return operation, params
+
+
+def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> None:
+    invalid = "HOSTOPS_BOUND_RECEIPT_INVALID"
+    _require(expected.keys() <= row.keys()
+             and _continuity_json({key: row[key] for key in expected}) == _continuity_json(expected)
+             and row.get("status") in _HOSTOPS_STATUSES, invalid)
+    operation, status = expected["operation"], row["status"]
+    extra = {"status", "code"}
+    if operation == _HOSTOPS_SNAPSHOT:
+        if status == "BLOCKED":
+            _require(row.keys() == expected.keys() | extra and row.get("code") in
+                     ("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT", "RUN_ERROR_CHECK_STATE_NO_RETRY"), invalid)
+            return
+        fields = ("status", "operation", "issue_number", "source_sha", "approval_channel", "remote_shell_enabled",
+                  "wakehub_snapshot")
+        _require(status == "OBSERVED" and row.keys() == expected.keys() | {"status", "wakehub_snapshot"}, invalid)
+        from ai_commerce.hostops_v3.personal import Denied, _validate_wakehub_operational_snapshot
+
+        try:
+            _validate_wakehub_operational_snapshot({key: row[key] for key in fields})
+        except Denied:
+            raise RuntimeHold(invalid) from None
+        return
+    if operation == _HOSTOPS_SYNC and status == "OBSERVED":
+        before, target = params["expected_local_sha"], params["target_sha"]
+        sync = {"branch": "main", "git_before_sha": before, "git_after_sha": target, "target_sha": target,
+                "fast_forward_only": True, "sync_result": "ALREADY_AT_TARGET" if before == target else "FAST_FORWARDED"}
+        _require(row.keys() == expected.keys() | {"status"} | sync.keys()
+                 and _continuity_json({key: row[key] for key in sync}) == _continuity_json(sync), invalid)
+        return
+    if operation == _HOSTOPS_DEPLOY and status != "BLOCKED":
+        flags = {"arbitrary_shell_enabled", "exact_chat_verified", "wake_sent"}
+        _require(all(row.get(key) is False for key in flags), invalid)
+        extra.update(flags)
+    code = row.get("code")
+    _require(row.keys() == expected.keys() | extra and type(code) is str and len(code) <= 512
+             and re.fullmatch(r"[A-Z][A-Z0-9_]*(?:\+[A-Z][A-Z0-9_]*)*", code), invalid)
+    _require(code.split("+")[0] not in _PROJECT_ISSUE_CONFIG_CODES.values()
+             or status == "OBSERVED" and operation == _HOSTOPS_DEPLOY, invalid)
+    if status == "OBSERVED":
+        if operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
+            kind, _ = _project_issue_config_selection(params, invalid)
+            _require(code == _PROJECT_ISSUE_CONFIG_CODES[kind], invalid)
+            return
+        allowed = {"SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED",
+                   "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED",
+                   "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
+                   "SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY"}
+        if operation == _HOSTOPS_DEPLOY and "standing_ef02" in params:
+            allowed.add("PROJECT_EF02_SCOPE_CONFIGURED")
+        _require(code.split("+")[0] in ("TASK_READY", "TASK_INSTANCE_PRESENT") if operation == _HOSTOPS_PROBE
+                 else code.removesuffix("+CHROME_CONTINUITY_SAME") in allowed, invalid)
+
+
+def _validate_bound_hostops_run(run: object, run_id: int, attempt: int, sha: str, event: str,
+                                title: str, event_at: float, published: float) -> None:
+    invalid = "HOSTOPS_RUN_UNPROVEN"
+    _require(type(run) is dict and all(_github_id(run.get(key)) and run[key] == value for key, value in
+             (("id", run_id), ("workflow_id", _HOSTOPS_WORKFLOW_ID), ("run_attempt", attempt)))
+             and run.get("path") in (_HOSTOPS_WORKFLOW, _HOSTOPS_WORKFLOW + "@refs/heads/main")
+             and run.get("event") == event and run.get("display_title") == title
+             and run.get("head_branch") == "main" and run.get("head_sha") == sha
+             and run.get("status") == "completed" and run.get("conclusion") in ("success", "failure"),
+             invalid)
+    for key in ("repository", "head_repository"):
+        repo = run.get(key)
+        _require(type(repo) is dict and _github_id(repo.get("id")) and repo["id"] == _HOSTOPS_REPOSITORY_ID
+                 and repo.get("full_name") == REPOSITORY, invalid)
+    _require(all(_github_actor(run.get(key), _HOSTOPS_OWNER_ID, "trung-via", "User")
+                 for key in ("actor", "triggering_actor"))
+             and event_at <= _timestamp(run.get("created_at")) <= _timestamp(run.get("run_started_at"))
+             <= published <= _timestamp(run.get("updated_at")), invalid)
+
+
+def _validate_bound_hostops_jobs(response: object, run_id: int, attempt: int, sha: str, status: str,
+                                 event_at: float, published: float) -> None:
+    invalid = "HOSTOPS_JOB_UNPROVEN"
+    _require(type(response) is dict and type(response.get("jobs")) is list
+             and _github_id(response.get("total_count")) and response["total_count"] == len(response["jobs"])
+             and response["total_count"] <= 100, invalid)
+    jobs = [job for job in response["jobs"] if type(job) is dict and job.get("name") == "hostops-personal"]
+    _require(len(jobs) == 1, invalid)
+    job = jobs[0]
+    outcome = "success" if status == "OBSERVED" else "failure"
+    _require(_github_id(job.get("id"))
+             and _github_id(job.get("run_id")) and job["run_id"] == run_id
+             # The exact attempt URL scopes this response. GitHub can omit run_attempt on the job.
+             and ("run_attempt" not in job or _github_id(job["run_attempt"]) and job["run_attempt"] == attempt)
+             and job.get("head_sha") == sha and job.get("status") == "completed" and job.get("conclusion") == outcome
+             and type(job.get("labels")) is list and "ai-commerce-hostops" in job["labels"]
+             and type(job.get("steps")) is list, invalid)
+    def step(name: str, conclusion: str) -> tuple[float, float]:
+        rows = [row for row in job["steps"] if type(row) is dict and row.get("name") == name]
+        _require(len(rows) == 1 and rows[0].get("status") == "completed"
+                 and rows[0].get("conclusion") == conclusion, invalid)
+        return _timestamp(rows[0].get("started_at")), _timestamp(rows[0].get("completed_at"))
+
+    native_start, native_end = step("Execute fixed bounded personal operation", outcome)
+    publish_start, publish_end = step("Post sanitized result to same Issue", "success")
+    _require(event_at <= _timestamp(job.get("started_at")) <= native_start <= native_end
+             <= publish_start <= published <= publish_end <= _timestamp(job.get("completed_at")), invalid)
 
 
 @dataclass(frozen=True, repr=False)
@@ -2310,11 +2644,38 @@ def _continuity_section(rows, gaps: set[str], *, offset: int | None = None) -> t
 
 def _execution_aliases(identity: SourceIdentity, source_event: dict) -> tuple[ExecutionAlias, ...]:
     if identity.kind == _ISSUE:
-        _require(source_event == {}, "EXECUTION_LINEAGE_INVALID")
+        if source_event:
+            _validate_project_issue_proof(source_event)
         return (ExecutionAlias("github_issue", (identity.repository_id, identity.object_id)),)
     batch = (identity.repository, source_event["batch_id"])
     return tuple(ExecutionAlias("ef02_attempt", (*batch, action["action_id"], action["attempt_id"]))
                  for action in source_event["actions"])
+
+
+def _validate_project_issue_proof(proof: dict) -> None:
+    fields = {"schema", "scope_sha256", "binding_sha256", "request_sha256", "body_sha256",
+              "execution_id", "operation_id", "hostops", "admitted_at", "receipt"}
+    invalid = "EXECUTION_LINEAGE_INVALID"
+    _require(type(proof) is dict and proof.keys() == fields and proof["schema"] == _PROJECT_ISSUE_PROOF
+             and all(_chrome_digest(proof[key]) for key in
+                     ("scope_sha256", "binding_sha256", "request_sha256", "body_sha256"))
+             and _execution_id(proof["execution_id"]) and _github_id(proof["admitted_at"])
+             and proof["hostops"] in (None, *_HOSTOPS_READS, _HOSTOPS_SYNC, _HOSTOPS_DEPLOY)
+             and (proof["operation_id"] is None or
+                  proof["hostops"] is not None and _chrome_digest(proof["operation_id"])), invalid)
+    receipt = proof["receipt"]
+    if receipt is not None:
+        _require(proof["hostops"] is not None and type(receipt) is dict
+                 and receipt.keys() == {"comment_id", "comment_sha256", "run_id", "attempt", "source_sha", "status",
+                                        "result", "effect_observed", "event_at", "published_at"}
+                 and all(_github_id(receipt[key]) for key in ("comment_id", "run_id", "attempt", "event_at", "published_at"))
+                 and receipt["event_at"] <= receipt["published_at"] and _chrome_digest(receipt["comment_sha256"])
+                 and _hostops_sha(receipt["source_sha"]) and receipt["status"] in _HOSTOPS_STATUSES
+                 and type(receipt["effect_observed"]) is bool
+                 and (not receipt["effect_observed"] or receipt["status"] == "OBSERVED")
+                 and (proof["hostops"] != _HOSTOPS_SNAPSHOT or not receipt["effect_observed"])
+                 and type(receipt["result"]) is str and len(receipt["result"]) <= 512
+                 and re.fullmatch(r"[A-Z][A-Z0-9_]*(?:\+[A-Z][A-Z0-9_]*)*", receipt["result"]), invalid)
 
 
 def _validate_standing_cursor(value: object) -> None:
@@ -2695,7 +3056,7 @@ def _issue_record_event(raw: dict, registration: Registration) -> SourceEvent:
     _require(set(raw) == {"kind", "payload_sha256", "registration"} and raw["kind"] == _ISSUE,
              "JOURNAL_INVALID")
     issue = IssueRegistration.from_dict(raw["registration"])
-    issue.check_route(registration)
+    issue.check_route(registration, project=registration.project_only)
     return SourceEvent(issue.identity, raw["payload_sha256"], issue)
 
 
@@ -2799,6 +3160,8 @@ def _validate_records(data: dict, registration: Registration) -> None:
             if is_issue:
                 issue = _issue_record_event(record["event"], registration)
                 _require(key == issue.identity.key and by_event.get(key) == issue.identity, "JOURNAL_INVALID")
+                if registration.project_only:
+                    _require(record["evidence"] == {}, "JOURNAL_INVALID")
                 if "local_send" not in record["evidence"]:
                     _require(record["status"] == "PENDING" and record["history"] == ["PENDING"]
                              and record["code"] == _ISSUE_ACCEPTED and record["evidence"].keys() <= {"local_route"},
@@ -2899,6 +3262,8 @@ class _SQLiteTransaction:
         identity = event.identity
         if identity.kind == _EF02:
             _require(type(verified) is dict and digest(verified) == event.payload_sha256, "SOURCE_PROOF_MISSING")
+        else:
+            _require(verified in (None, {}), "SOURCE_PROOF_MISSING")
         raw = json.dumps({} if verified is None else verified, sort_keys=True)
         if self.execution_tables:
             saved = self.connection.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
@@ -3177,11 +3542,34 @@ class Journal:
             custody = "EFFECT_RESERVED"
         elif _DELIVERY_STATES.intersection(record["history"]):
             custody = "OBSERVED_COMPLETION"
+        if stored.kind == _ISSUE:
+            alias, = aliases
+            if selector not in (None, alias):
+                return ()
+            lineage = ExecutionLineage(alias, "OWNER_REQUEST_PRODUCER_UNAVAILABLE")
+            source = _decode_unique(proof[0])
+            if source:
+                issue = _issue_record_event(record["event"], registration).payload
+                binding = _OwnerDecisionBinding(stored, issue.creation.issue_number, issue.creation.creator_id,
+                                                source["execution_id"], source["request_sha256"],
+                                                record["event"]["payload_sha256"], None, source["body_sha256"])
+                _, intent = cls._project_issue_request(db, binding, source["hostops"])
+                _require(source["operation_id"] == (intent.operation_id if intent else None),
+                         "EXECUTION_LINEAGE_INVALID")
+                lineage = ExecutionLineage(alias, "OWNER_ISSUE_REQUEST_BOUND", source["execution_id"])
+                receipt = source["receipt"]
+                if (receipt and receipt["status"] == "UNKNOWN_EFFECT") or (intent and intent.state == "UNKNOWN"):
+                    custody = "UNKNOWN"
+                elif intent and intent.state in ("RECEIVER_RESERVED", "EFFECT_RESERVED"):
+                    custody = "EFFECT_RESERVED"
+                elif receipt and receipt["status"] == "OBSERVED":
+                    custody = "OBSERVED_COMPLETION"
+            coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
+            return (DecisionSourceEvidence(coverage, lineage, custody),)
         return tuple(
             DecisionSourceEvidence(
                 DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"]),
-                ExecutionLineage(alias, "OWNER_REQUEST_PRODUCER_UNAVAILABLE") if stored.kind == _ISSUE
-                else cls._correlate_execution_alias(db, stored, alias), custody)
+                cls._correlate_execution_alias(db, stored, alias), custody)
             for alias in aliases if selector is None or alias == selector
         )
 
@@ -3206,6 +3594,10 @@ class Journal:
             if identity.kind == _ISSUE:
                 _require(row[1] == stored.key and _issue_record_event(raw, registration).identity == stored,
                          "EXECUTION_LINEAGE_INVALID")
+                if source:
+                    _require(registration.project_only and stored == identity and history == ["PENDING"]
+                             and record["code"] == _ISSUE_ACCEPTED and record["evidence"] == {},
+                             "EXECUTION_LINEAGE_INVALID")
             else:
                 event = Event(**raw)
                 _require(event.key(registration) == row[1] and event.evidence_type == "GITHUB_AUTHENTICATED"
@@ -3290,6 +3682,125 @@ class Journal:
         except (TypeError, ValueError):
             raise RuntimeHold("EXECUTION_REGISTRY_INVALID") from None
         return execution
+
+    @classmethod
+    def _project_issue_request(cls, db, binding: _OwnerDecisionBinding,
+                               hostops: str | None) -> tuple[ExecutionRequest, OperationIntent | None]:
+        request = cls._read_execution_request(db, binding.execution_id)
+        _require(digest(asdict(request)) == binding.request_sha256, "OWNER_DECISION_REQUEST_DRIFT")
+        if hostops is not None:
+            _require((request.consumer, request.operation_slot) == ("hostops", hostops), "HOSTOPS_OPERATION_SCOPE_DRIFT")
+        else:
+            _require(request.consumer != "hostops", "HOSTOPS_OPERATION_SCOPE_DRIFT")
+        has_outbox = db.execute("SELECT 1 FROM sqlite_master WHERE name='decision_outbox'").fetchone()
+        row = (db.execute("SELECT operation_id FROM decision_outbox WHERE execution_id=?",
+                          (binding.execution_id,)).fetchone() if has_outbox else None)
+        if row is None:
+            _require(hostops not in (_HOSTOPS_SYNC, _HOSTOPS_DEPLOY) and not request.key.startswith("decision-operation:"),
+                     "HOSTOPS_OPERATION_UNBOUND")
+            return request, None
+        _require(hostops != _HOSTOPS_SNAPSHOT, "HOSTOPS_OPERATION_SCOPE_DRIFT")
+        intent = cls._read_decision_operation(db, row[0])
+        identity = binding.identity
+        scope = f"github-issue:{identity.repository_id}:{identity.object_id}:{binding.body_sha256}"
+        effect = {
+            _HOSTOPS_SYNC: EffectIdentity("hostops", "ai-commerce-personal-workspace", "main"),
+            _HOSTOPS_DEPLOY: EffectIdentity("hostops", "wakehub-supervisor", "9444"),
+        }.get(hostops)
+        _require(hostops is not None and intent.operation.scope == scope and intent.operation.effect == effect
+                 and request.objective == _issue_objective(binding), "HOSTOPS_OPERATION_SCOPE_DRIFT")
+        return request, intent
+
+    def _admit_project_issue(self, authority: _OwnerDecisionAuthority, event: SourceEvent, hostops: str | None,
+                             receipt: dict | None, *, request_decision: bool) -> ProjectIssueAdmission:
+        binding, registration = authority.binding, authority.registration
+        with self.locked(registration, execution_owner=authority.principal) as (txn, _), \
+                txn.execution_write(decisions=True) as db:
+            authority.revalidate_local()
+            request, intent = self._project_issue_request(db, binding, hostops)
+            _require(not request_decision or binding.request_decision is not False,
+                     "PROJECT_ISSUE_ASSESSMENT_OPT_IN_REQUIRED")
+            request_decision = request_decision or (hostops is None and binding.request_decision is True)
+            if binding.request_decision is True and request_decision:
+                _require(hostops is None and request.objective == _issue_objective(binding),
+                         "PROJECT_ISSUE_ASSESSMENT_REQUEST_DRIFT")
+            _require(intent is None or not self._owner_operation_retired(db, intent.operation_id),
+                     "OWNER_DECISION_OPERATION_SUPERSEDED")
+            identity, key = event.identity, event.identity.key
+            proof = {"schema": _PROJECT_ISSUE_PROOF, "scope_sha256": authority.project_issue_scope(),
+                     "binding_sha256": binding.scope_sha256, "request_sha256": binding.request_sha256,
+                     "body_sha256": binding.body_sha256, "execution_id": binding.execution_id,
+                     "operation_id": intent.operation_id if intent else None, "hostops": hostops,
+                     "admitted_at": time_ns() // 1_000_000_000, "receipt": receipt}
+            saved = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?", (key,)).fetchone()
+            previous = None
+            if saved is not None:
+                self._read_execution_source(db, identity, registration, saved[0])
+                previous = _decode_unique(saved[0])
+                _require(bool(previous), "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND")
+                proof["admitted_at"] = previous["admitted_at"]
+                _require(previous == dict(proof, receipt=previous["receipt"]), "PROJECT_ISSUE_BINDING_CONFLICT")
+                _require(receipt is None or previous["receipt"] in (None, receipt), "HOSTOPS_RECEIPT_CONFLICT")
+                proof["receipt"] = receipt or previous["receipt"]
+            elif intent is not None:
+                _require(receipt is None, "HOSTOPS_PREBINDING_UNPROVEN")
+            if intent is not None and receipt is not None and previous is not None and previous["receipt"] is None:
+                intent = self._reconcile_project_hostops(db, intent, proof, receipt)
+            _validate_project_issue_proof(proof)
+            raw = {"kind": _ISSUE, "payload_sha256": event.payload_sha256, "registration": asdict(event.payload)}
+            if saved is None:
+                _require(not db.execute("SELECT 1 FROM events WHERE event_key=?", (key,)).fetchone(),
+                         "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND")
+                record = {"event": raw, "status": "PENDING", "code": _ISSUE_ACCEPTED,
+                          "history": ["PENDING"], "evidence": {}}
+                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
+                           (key, *_event_columns(raw, registration), registration.binding.generation,
+                            json.dumps(record, sort_keys=True)))
+                if not txn.source_table:
+                    db.execute(_SOURCE_TABLE)
+                db.execute("INSERT INTO source_identities VALUES (?, ?, ?)",
+                           (key, key, json.dumps(asdict(identity), sort_keys=True)))
+                db.execute("INSERT INTO execution_source_events VALUES (?, ?)", (key, _continuity_json(proof)))
+            elif proof != previous:
+                changed = db.execute("UPDATE execution_source_events SET source_event=? WHERE source_key=? AND source_event=?",
+                                     (_continuity_json(proof), key, saved[0]))
+                _require(changed.rowcount == 1, "PROJECT_ISSUE_BINDING_CONFLICT")
+            evidence, = self._decision_evidence(db, identity, registration)
+            classification, decision_id = "UNCLASSIFIED", None
+            receipt = proof["receipt"]
+            if receipt is not None:
+                record_only = (intent is None or intent.state == "OBSERVED_COMPLETION"
+                               or receipt["result"] == "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED")
+                if receipt["status"] == "OBSERVED" and evidence.custody == "OBSERVED_COMPLETION" and record_only:
+                    classification = "RECORD_ONLY"
+                obligation, revision = _HOSTOPS_ISSUE_OBLIGATION, receipt["comment_sha256"]
+            elif request_decision:
+                classification = "DECISION_NEEDED"
+                obligation, revision = _PROJECT_ISSUE_OBLIGATION, authority.project_issue_scope()
+            if receipt is not None or request_decision:
+                demand = DecisionDemand(binding.execution_id, request.consumer, obligation, revision,
+                                        (evidence.coverage,), classification)
+                decision_id = self._record_decision_demand(db, registration, demand)
+            return ProjectIssueAdmission(evidence.coverage, classification, decision_id, intent,
+                                         receipt["comment_sha256"] if receipt else None)
+
+    @classmethod
+    def _reconcile_project_hostops(cls, db, intent: OperationIntent, proof: dict, receipt: dict) -> OperationIntent:
+        # The Issue pin must predate publication, and a WRITE pin must predate approval.
+        boundary = receipt["published_at"] if proof["hostops"] in _HOSTOPS_READS else receipt["event_at"]
+        _require(proof["admitted_at"] < boundary, "HOSTOPS_PREBINDING_UNPROVEN")
+        _require(intent.state != "OBSERVED_COMPLETION", "HOSTOPS_RECEIPT_CONFLICT")
+        # A reserved or unknown effect has no stored dispatch attempt commitment in this contract.
+        if intent.state != "PENDING_INTENT":
+            return intent
+        target = ("UNKNOWN" if receipt["status"] == "UNKNOWN_EFFECT" else
+                  "OBSERVED_COMPLETION" if receipt["effect_observed"] and receipt["attempt"] == 1 else None)
+        if target is not None:
+            changed = db.execute("UPDATE decision_outbox SET state=? WHERE operation_id=? AND execution_id=? AND state=?",
+                                 (target, intent.operation_id, intent.execution_id, intent.state))
+            _require(changed.rowcount == 1, "HOSTOPS_OPERATION_STATE_CHANGED")
+            return cls._read_decision_operation(db, intent.operation_id)
+        return intent
 
     @classmethod
     def _verify_decision_coverage(cls, db, registration: Registration, demand: DecisionDemand, *,
@@ -3913,7 +4424,7 @@ class Journal:
         gaps = {"AC_UNAVAILABLE", "CAPTURE_INVENTORY_UNVERIFIED", "OWNER_POLICY_SOURCE_UNAVAILABLE",
                 "NATIVE_ORIGIN_AUTHORITY_UNAVAILABLE", "OWNER_REQUEST_PRODUCER_UNAVAILABLE",
                 "BRAIN_DECISION_INGRESS_UNAVAILABLE", "ATTEMPT_ACTIVATION_UNVERIFIED"}
-        if demand.obligation == _PROJECT_EF02_OBLIGATION:
+        if demand.obligation == _PROJECT_EF02_OBLIGATION or any(item.identity.kind == _ISSUE for item in demand.coverage):
             gaps.remove("OWNER_REQUEST_PRODUCER_UNAVAILABLE")
         if plan is None:
             gaps.add("DECISION_PLAN_UNAVAILABLE")
@@ -3955,6 +4466,22 @@ class Journal:
     def _continuity_sources(cls, db, registration: Registration, demand: DecisionDemand, gaps: set[str], *,
                             evidence_for=None):
         covered = set(demand.coverage)
+        for coverage in demand.coverage:
+            if coverage.identity.kind != _ISSUE:
+                continue
+            item, = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
+                     if evidence_for is None else evidence_for(coverage.identity, coverage.selector))
+            _require(item.coverage == coverage and item.lineage.execution_id == demand.execution_id,
+                     "DECISION_EXECUTION_SCOPE_UNPROVEN")
+            raw, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                              (coverage.identity.key,)).fetchone()
+            proof = _decode_unique(raw)
+            if item.custody in ("EFFECT_RESERVED", "UNKNOWN"):
+                gaps.add("DECISION_SOURCE_CUSTODY_UNRESOLVED")
+            yield {"source": asdict(coverage.identity), "selector": asdict(coverage.selector),
+                   "event": asdict(coverage), "in_decision_coverage": True,
+                   "lineage": item.lineage.code, "custody": item.custody, "body_sha256": proof["body_sha256"],
+                   "binding_sha256": proof["binding_sha256"], "receipt": proof["receipt"]}
         for number, repository, batch, action, attempt, run, run_attempt in db.execute(
                 "SELECT number, repository, batch_id, action_id, attempt_id, run_id, run_attempt "
                 "FROM execution_attempts WHERE execution_id=? ORDER BY number", (demand.execution_id,)):
@@ -4029,6 +4556,17 @@ class Journal:
                    "consumer": intent.operation.consumer, "scope": intent.operation.scope, "slot": intent.operation.slot,
                    "effect": asdict(intent.operation.effect) if intent.operation.effect else None,
                    "contract_sha256": bytes_digest(_continuity_json(asdict(intent.operation)).encode("ascii"))}
+            if intent.operation.consumer == "hostops" and intent.operation.scope.startswith("github-issue:"):
+                proofs = db.execute(
+                    "SELECT source_event FROM execution_source_events WHERE json_extract(source_event, '$.operation_id')=?",
+                    (operation_id,)).fetchall()
+                _require(len(proofs) <= 1, "HOSTOPS_OPERATION_SCOPE_DRIFT")
+                if proofs:
+                    proof = _decode_unique(proofs[0][0])
+                    _validate_project_issue_proof(proof)
+                    _require(proof["execution_id"] == intent.execution_id, "HOSTOPS_OPERATION_SCOPE_DRIFT")
+                    if proof["receipt"] is not None:
+                        row["receipt_sha256"] = proof["receipt"]["comment_sha256"]
             if cls._owner_operation_retired(db, operation_id):
                 row["applicability"] = "SUPERSEDED"
                 if intent.state != "PENDING_INTENT" or db.execute(
@@ -5502,7 +6040,7 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
     direct = "chat_target" in consent
     if project_only:
         project_fields = {"schema", "transport", "agy"}
-        _require(project_fields <= consent.keys() <= project_fields | {_STANDING_EF02}
+        _require(project_fields <= consent.keys() <= project_fields | set(_STANDING_SOURCES)
                  and consent["schema"] == _UI_DELIVERY_SCHEMA and consent["transport"] == _AGY,
                  "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     elif direct:
@@ -5552,12 +6090,13 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
                  "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     if _STANDING_ISSUE in consent:
         scope = consent[_STANDING_ISSUE]
-        _require(type(scope) is dict and scope.keys() == {
-            "repository_id", "creator_id", "title_prefix", "not_before", "account_id",
-        } and all(_github_id(scope[key]) for key in ("repository_id", "creator_id"))
-            and type(scope["title_prefix"]) is str
-            and re.fullmatch(r"\[WAKEHUB [A-Z0-9_-]{1,24}\] ", scope["title_prefix"]) is not None
-            and _reference(scope["account_id"]), "LOCAL_UI_STANDING_SCOPE_INVALID")
+        fields = {"repository_id", "creator_id", "title_prefix", "not_before"}
+        if not project_only:
+            fields.add("account_id")
+        _require(type(scope) is dict and scope.keys() == fields
+            and all(_github_id(scope[key]) for key in ("repository_id", "creator_id"))
+            and _standing_issue_prefix(scope["title_prefix"], project_only=project_only)
+            and (project_only or _reference(scope["account_id"])), "LOCAL_UI_STANDING_SCOPE_INVALID")
         _timestamp(scope["not_before"])
     if _STANDING_EF02 in consent:
         scope = consent[_STANDING_EF02]
@@ -5573,7 +6112,7 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
             and (bool(scope["title_prefix"][7:].strip()) if project_only else _reference(scope["account_id"])),
             "STANDING_EF02_SCOPE_INVALID")
         _timestamp(scope["not_before"])
-        if _STANDING_ISSUE in consent:
+        if _STANDING_ISSUE in consent and not project_only:
             _require(scope["account_id"] == consent[_STANDING_ISSUE]["account_id"],
                      "LOCAL_UI_STANDING_ACCOUNT_DRIFT")
     seen = set()
@@ -5634,8 +6173,11 @@ class _ProjectDoorbell:
         }
         if continuation is not None:
             manifest["continuation"] = continuation
-            guidance = ("Use the exact GitHub refs to verify the original request, final result and current "
-                        "review, merge or successor state. For additional private context, use the authorized "
+            verify = ("Use the exact GitHub Issue and request digest to verify the owner request. "
+                      if continuation.get("provenance") == _ISSUE_EVIDENCE else
+                      "Use the exact GitHub refs to verify the original request, final result and current "
+                      "review, merge or successor state. ")
+            guidance = (verify + "For additional private context, use the authorized "
                         "owner-local reader with the checkpoint and packet IDs. Read at most "
                         f"{_CONTINUITY_PAGE_SIZE} rows per page and follow the returned cursor. "
                         "Report HOLD when the action requires missing evidence. Preserve the original scope "
@@ -6393,7 +6935,7 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
         _require(fields <= config.keys() <= fields | {"chrome_lifecycle", "owner_decision_ingress"},
                  "PROJECT_ONLY_CONFIG_INVALID")
     direct = "chat_target" in consent
-    # Project intake runs inside its existing tick and has no exact-chat target.
+    # Project intake has its own branch of the existing source tick.
     standing = [{"kind": kind} for kind in _STANDING_SOURCES if kind in consent and not project_only]
     if consent and not project_only:
         _require(direct or "chat_preload" in config or standing, "LOCAL_CHAT_REGISTRATION_CONFIG_REQUIRED")
@@ -6446,12 +6988,36 @@ class _OwnerDecisionAuthority:
         _revalidate_owned(_snapshots((runtime.path, runtime.raw)), runtime.journal.repository_root,
                           runtime.path, runtime.principal)
 
-    def read_comment(self, issue: IssueRegistration, comment_id: int) -> tuple:
-        token = os.environ.get("AI_COMMERCE_GITHUB_READ_TOKEN", "")
+    def project_issue_scope(self) -> str:
+        scope = self.runtime.raw.get("ui_delivery", {}).get(_STANDING_ISSUE)
+        binding = self.binding
+        _require(self.registration.project_only and scope is not None and _chrome_digest(binding.body_sha256)
+                 and (scope["repository_id"], scope["creator_id"]) == (binding.identity.repository_id, binding.owner_id),
+                 "PROJECT_ISSUE_SCOPE_UNPROVEN")
+        return digest([_PROJECT_ISSUE_PROOF, self.registration.marker, scope, binding.scope_sha256])
+
+    def project_issue_source(self, *, eligibility: bool = False,
+                             discover_receipt: bool = False) -> GitHubIssueCreatedSource:
+        self.project_issue_scope()
+        reads = 2 if eligibility else 10 if discover_receipt else 9
+        return GitHubIssueCreatedSource(
+            None, token=self._read_token(), read_budget=GitHubReadBudget(
+                max_reads=reads, max_seconds=6 if eligibility else 60, max_attempts=1),
+            standing=self.runtime.raw["ui_delivery"][_STANDING_ISSUE], registration=self.registration)
+
+    def _read_token(self) -> str:
+        name = "AI_COMMERCE_GITHUB_READ_TOKEN"
+        token = os.environ.get(name, "")
+        missing = DependencyHold("OWNER_DECISION_GITHUB_READ_CREDENTIAL_MISSING")
+        if not token and self.registration.project_only:
+            token = _project_user_env(name, "GITHUB_CREDENTIAL_INVALID", unreadable=missing)
         if not token:
-            raise DependencyHold("OWNER_DECISION_GITHUB_READ_CREDENTIAL_MISSING")
+            raise missing
         _require(len(token) <= 4096 and not any(c in token for c in "\r\n\0"), "GITHUB_CREDENTIAL_INVALID")
-        source = GitHubIssueCreatedSource(issue, token=token, read_budget=GitHubReadBudget(
+        return token
+
+    def read_comment(self, issue: IssueRegistration, comment_id: int) -> tuple:
+        source = GitHubIssueCreatedSource(issue, token=self._read_token(), read_budget=GitHubReadBudget(
             max_reads=3, max_seconds=45, max_attempts=1))
         try:
             return source._owner_decision_comment(issue, self.binding.owner_id, comment_id)
@@ -6463,35 +7029,203 @@ class _OwnerDecisionAuthority:
             raise RuntimeHold("OWNER_DECISION_SOURCE_UNVERIFIED") from None
 
 
-def _compose_owner_decision(config_path: Path, repository_root: Path, execution_id: str) -> _OwnerDecisionAuthority:
-    _require(_execution_id(execution_id), "EXECUTION_REQUEST_INVALID")
-    runtime = _read_runtime_config(config_path, repository_root, registration_only=True)
-    if "owner_decision_ingress" not in runtime.raw:
-        raise DependencyHold("OWNER_DECISION_STANDING_SCOPE_MISSING")
-    scope = runtime.raw["owner_decision_ingress"]
+def _standing_issue_prefix(value: object, *, project_only: bool) -> bool:
+    return type(value) is str and (
+        re.fullmatch(r"\[WAKEHUB [A-Z0-9_-]{1,24}\] ", value) is not None
+        or project_only and value in ("[HOSTOPS READ] ", "[HOSTOPS WRITE] "))
+
+
+def _parse_owner_decision_bindings(scope: object) -> dict[str, _OwnerDecisionBinding]:
     _require(type(scope) is dict and scope.keys() == {"schema", "repository_id", "owner_id", "bindings"}
              and scope["schema"] == _OWNER_DECISION_SCHEMA and _github_id(scope["repository_id"])
              and _github_id(scope["owner_id"]) and type(scope["bindings"]) is list
              and 0 < len(scope["bindings"]) <= 128, "OWNER_DECISION_STANDING_SCOPE_INVALID")
     bindings, issues, numbers = {}, set(), set()
     for row in scope["bindings"]:
-        _require(type(row) is dict and row.keys() == {"execution_id", "issue_id", "issue_number", "request_sha256",
-                                                     "source_sha256", "continuation_consumer"}
+        fields = {"execution_id", "issue_id", "issue_number", "request_sha256", "source_sha256", "continuation_consumer"}
+        _require(type(row) is dict and fields <= row.keys() <= fields | {"body_sha256", "request_decision"}
                  and _execution_id(row["execution_id"]) and _github_id(row["issue_id"])
                  and _github_id(row["issue_number"]) and _chrome_digest(row["request_sha256"])
                  and _chrome_digest(row["source_sha256"])
+                 and ("body_sha256" not in row or _chrome_digest(row["body_sha256"]))
+                 and ("request_decision" not in row or type(row["request_decision"]) is bool
+                      and (not row["request_decision"] or "body_sha256" in row))
                  and (row["continuation_consumer"] is None or _decision_ref(row["continuation_consumer"]))
                  and row["execution_id"] not in bindings and row["issue_id"] not in issues
                  and row["issue_number"] not in numbers, "OWNER_DECISION_STANDING_BINDING_INVALID")
         identity = SourceIdentity(_ISSUE, REPOSITORY, row["issue_id"], repository_id=scope["repository_id"])
         bindings[row["execution_id"]] = _OwnerDecisionBinding(
             identity, row["issue_number"], scope["owner_id"], row["execution_id"], row["request_sha256"],
-            row["source_sha256"], row["continuation_consumer"])
+            row["source_sha256"], row["continuation_consumer"], row.get("body_sha256"), row.get("request_decision"))
         issues.add(row["issue_id"])
         numbers.add(row["issue_number"])
+    return bindings
+
+
+def _owner_decision_bindings(runtime: _RuntimeConfig) -> dict[str, _OwnerDecisionBinding]:
+    if "owner_decision_ingress" not in runtime.raw:
+        raise DependencyHold("OWNER_DECISION_STANDING_SCOPE_MISSING")
+    return _parse_owner_decision_bindings(runtime.raw["owner_decision_ingress"])
+
+
+def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]:
+    _require(len(params) == 1, code)
+    kind, selection = next(iter(params.items()))
+    _require(type(selection) is dict and type(selection.get("repository_id")) is int
+             and selection["repository_id"] == _HOSTOPS_REPOSITORY_ID, code)
+    if kind == _STANDING_ISSUE:
+        _require(selection.keys() == {"repository_id", "creator_id", "title_prefix"}
+                 and type(selection["creator_id"]) is int and selection["creator_id"] == _HOSTOPS_OWNER_ID
+                 and _standing_issue_prefix(selection["title_prefix"], project_only=True), code)
+    else:
+        _require(kind == "owner_decision_ingress" and type(selection.get("owner_id")) is int
+                 and selection["owner_id"] == _HOSTOPS_OWNER_ID, code)
+        try:
+            bindings = _parse_owner_decision_bindings(selection)
+        except RuntimeHold:
+            raise RuntimeHold(code) from None
+        _require(all(binding.body_sha256 is not None
+                     and max(binding.issue_number, binding.identity.object_id) <= 2**53 - 1
+                     for binding in bindings.values()), code)
+    return kind, selection
+
+
+def _owner_decision_authority(runtime: _RuntimeConfig, execution_id: str) -> _OwnerDecisionAuthority:
+    _require(_execution_id(execution_id), "EXECUTION_REQUEST_INVALID")
+    bindings = _owner_decision_bindings(runtime)
     if execution_id not in bindings:
         raise DependencyHold("OWNER_DECISION_EXECUTION_BINDING_MISSING")
     return _OwnerDecisionAuthority(runtime, bindings[execution_id])
+
+
+def _compose_owner_decision(config_path: Path, repository_root: Path, execution_id: str) -> _OwnerDecisionAuthority:
+    return _owner_decision_authority(_read_runtime_config(config_path, repository_root, registration_only=True),
+                                     execution_id)
+
+
+def submit_project_issue(config_path: Path, repository_root: Path, execution_id: str, *,
+                         receipt_comment_id: int | None = None, request_decision: bool = False) -> ProjectIssueAdmission:
+    """Read one exact owner-pinned Issue through the Project route.
+
+    The existing owner binding pins the Issue creation and ExecutionRequest.
+    Project Issue intake also requires body_sha256 and a standing Issue cutoff.
+    For an outbox operation, use consumer hostops, the exact operation name as
+    slot, the Issue HTML URL as objective, and scope github-issue:<repo ID>:<Issue ID>:<body SHA256>.
+    Submit the Issue before receipt publication and before WRITE approval for writes.
+    A receipt submission performs authenticated reads and a journal update.
+    The existing Project tick owns any eligible wake.
+    """
+    _require(type(request_decision) is bool and (receipt_comment_id is None or _github_id(receipt_comment_id))
+             and not (receipt_comment_id is not None and request_decision), "PROJECT_ISSUE_SELECTOR_INVALID")
+    authority = _compose_owner_decision(config_path, repository_root, execution_id)
+    journal, binding = authority.runtime.journal, authority.binding
+    try:
+        with journal._registered_snapshot(authority.registration, authority.principal) as (db, execution, _, _):
+            _require(execution, "EXECUTION_REQUEST_UNKNOWN")
+            request = journal._read_execution_request(db, execution_id)
+            _require(digest(asdict(request)) == binding.request_sha256, "OWNER_DECISION_REQUEST_DRIFT")
+        source = authority.project_issue_source()
+        event, issue = source._project_issue(binding)
+        contract = _bound_hostops_request(issue, binding)
+        operation, params = contract if contract is not None else (None, {})
+        _require(not request_decision or operation is None, "HOSTOPS_DECISION_OBLIGATION_UNPROVEN")
+        _require(receipt_comment_id is None or operation is not None, "HOSTOPS_REQUEST_SCOPE_UNPROVEN")
+        receipt = (source._bound_hostops_receipt(issue, operation, params, receipt_comment_id)
+                   if receipt_comment_id is not None else None)
+        return journal._admit_project_issue(authority, event, operation, receipt, request_decision=request_decision)
+    except RuntimeHold:
+        raise
+    except sqlite3.DatabaseError as exc:
+        code = ("JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                else "JOURNAL_CORRUPT")
+        raise RuntimeHold(code) from None
+    except (GitHubReadBlocked, RegistrationBlocked, BindingError) as exc:
+        raise RuntimeHold(_safe_code(exc, "PROJECT_ISSUE_SOURCE_UNVERIFIED")) from None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise RuntimeHold("PROJECT_ISSUE_SOURCE_UNVERIFIED") from None
+
+
+def _stage_project_issue(runtime: _RuntimeConfig, cursor: dict, stop: Callable[[], bool]) -> Result:
+    """Use the existing source slot to observe one owner-pinned Issue."""
+    journal, registration = runtime.journal, runtime.registration
+    evidence = registration.evidence_type
+    waiting = Result("HOLD", "NO_EVENT", evidence)
+    if runtime.chrome_lifecycle == "paused":
+        return Result("HOLD", "PAUSED_BY_HUMAN", evidence)
+    bindings = [binding for binding in _owner_decision_bindings(runtime).values() if binding.body_sha256 is not None]
+    if not bindings:
+        return waiting
+    try:
+        with journal._registered_snapshot(registration, runtime.principal) as (db, execution, _, _):
+            if not execution:
+                return waiting
+            start = cursor.get("offset", 0) % len(bindings)
+            for offset in range(len(bindings)):
+                index = (start + offset) % len(bindings)
+                binding = bindings[index]
+                authority = _OwnerDecisionAuthority(runtime, binding)
+                scope_sha = authority.project_issue_scope()
+                row = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                                 (binding.identity.key,)).fetchone()
+                previous = None
+                if row is not None:
+                    cursor["offset"] = index + 1
+                    previous = _decode_unique(row[0])
+                    _require(bool(previous), "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND")
+                    _validate_project_issue_proof(previous)
+                    done = previous["hostops"] is None or previous["receipt"] is not None
+                    if done and binding.request_decision is not True:
+                        continue
+                    _require((previous["scope_sha256"], previous["binding_sha256"])
+                             == (scope_sha, binding.scope_sha256), "PROJECT_ISSUE_BINDING_CONFLICT")
+                    if done:
+                        continue
+                if not db.execute("SELECT 1 FROM execution_requests WHERE execution_id=?",
+                                  (binding.execution_id,)).fetchone():
+                    continue
+                cursor["offset"] = index + 1
+                request = journal._read_execution_request(db, binding.execution_id)
+                _require(digest(asdict(request)) == binding.request_sha256, "OWNER_DECISION_REQUEST_DRIFT")
+                break
+            else:
+                return waiting
+
+        # Authenticated reads run outside both the private snapshot and the write lock.
+        source = authority.project_issue_source(discover_receipt=True)
+        event, issue = source._project_issue(binding)
+        contract = _bound_hostops_request(issue, binding)
+        operation, receipt = None, None
+        if contract is not None:
+            operation, params = contract
+            comment_id, approved = source._project_hostops_comments(issue)
+            if operation in (_HOSTOPS_SYNC, _HOSTOPS_DEPLOY) and previous is None:
+                _require(comment_id is None and not approved, "HOSTOPS_PREBINDING_UNPROVEN")
+            if comment_id is not None:
+                receipt = source._bound_hostops_receipt(issue, operation, params, comment_id)
+            elif previous is not None:
+                if binding.request_decision is True:
+                    return Result("HOLD", "HOSTOPS_ASSESSMENT_RECEIPT_MISSING", evidence)
+                return waiting
+        _require(not stop(), "SUPERVISOR_STOPPED")
+        # HostOps receipt custody has no read-only remaining-assessment contract.
+        admitted = journal._admit_project_issue(authority, event, operation, receipt,
+                                                request_decision=operation is None and binding.request_decision is True)
+        if operation is not None and binding.request_decision is True and admitted.classification == "UNCLASSIFIED":
+            if receipt is None:
+                code = "HOSTOPS_ASSESSMENT_RECEIPT_MISSING"
+            elif (receipt["status"] == "UNKNOWN_EFFECT"
+                  or (admitted.operation is not None and admitted.operation.state == "UNKNOWN")):
+                code = "HOSTOPS_ASSESSMENT_CUSTODY_UNKNOWN"
+            else:
+                code = "HOSTOPS_ASSESSMENT_SOURCE_UNPROVEN"
+            return Result("HOLD", code, evidence)
+        if receipt is not None and admitted.classification == "UNCLASSIFIED":
+            return Result("HOLD", "HOSTOPS_RECEIPT_UNCLASSIFIED", evidence)
+        return Result("ACK", _ISSUE_ACCEPTED, evidence)
+    except sqlite3.DatabaseError as exc:
+        code = ("JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                else "JOURNAL_CORRUPT")
+        raise RuntimeHold(code) from None
 
 
 def ground_owner_decision_revision(config_path: Path, repository_root: Path, execution_id: str, decision_id: str, *,
@@ -6911,6 +7645,11 @@ def _project_packet(txn: _SQLiteTransaction, demand: DecisionDemand) -> Continui
 
     try:
         journal._check_decision_source_custody(db, registration, demand, evidence_for=evidence_for)
+        for coverage in demand.coverage:
+            if coverage.identity.kind == _ISSUE and any(
+                    item.custody in ("EFFECT_RESERVED", "UNKNOWN")
+                    for item in evidence_for(coverage.identity, coverage.selector)):
+                return None
         packet, _ = journal._continuity_projection(db, registration, demand.execution_id, demand.decision_id, True,
                                                    continuity_tables=txn.continuity_tables,
                                                    evidence_for=evidence_for)
@@ -7058,7 +7797,7 @@ def _project_ef02_progress(db, registration: Registration, pin: str, structural:
     finished, assessed, pending, siblings = set(), set(), set(), set()
     for key, raw in db.execute("SELECT source_key, source_event FROM execution_source_events"):
         proof = _decode_unique(raw)
-        if proof.get("repository") != REPOSITORY:
+        if proof.get("schema") == _PROJECT_ISSUE_PROOF or proof.get("repository") != REPOSITORY:
             continue
         actions = proof["actions"]
         revisions = [(_project_ef02_revision(key, action["action_id"]), action["status"]) for action in actions]
@@ -7322,6 +8061,8 @@ def _current_project_ef02_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfi
         return True
     scope = runtime.raw.get("ui_delivery", {}).get(_STANDING_EF02)
     coverage, = demand.coverage
+    if coverage.identity.kind != _EF02:
+        return False
     revision = _project_ef02_revision(coverage.identity.key, coverage.selector.parts[2])
     if scope is None or demand.revision != f"{_project_ef02_scope(txn.registration, scope)}:{revision}":
         return False
@@ -7351,6 +8092,42 @@ def _current_project_ef02_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfi
     return classification == "DECISION_NEEDED"
 
 
+def _current_project_issue_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
+                                  checked: dict[str, bool]) -> bool:
+    if not any(coverage.identity.kind == _ISSUE for coverage in demand.coverage):
+        return True
+    if demand.obligation != _PROJECT_ISSUE_OBLIGATION or len(demand.coverage) != 1:
+        return False
+    coverage, = demand.coverage
+    key = demand.decision_id
+    if key not in checked:
+        try:
+            authority = _owner_decision_authority(runtime, demand.execution_id)
+            scope_sha = authority.project_issue_scope()
+            if (demand.revision != scope_sha or coverage.identity != authority.binding.identity
+                    or authority.binding.request_decision is False):
+                return False
+            saved = txn.connection.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                                           (coverage.identity.key,)).fetchone()
+            if saved is None:
+                return False
+            proof = _decode_unique(saved[0])
+            if (proof.get("scope_sha256") != scope_sha or proof.get("hostops") is not None
+                    or proof.get("binding_sha256") != authority.binding.scope_sha256):
+                return False
+            # Reuse the exact check if the same demand is considered twice in a tick.
+            if len(checked) >= 8:
+                return False
+            checked[key] = False
+            event, issue = authority.project_issue_source(eligibility=True)._project_issue(authority.binding)
+            authority.revalidate_local()
+            checked[key] = (event.payload_sha256 == coverage.payload_sha256
+                            and _bound_hostops_request(issue, authority.binding) is None)
+        except (RuntimeHold, RegistrationBlocked, GitHubReadBlocked, OSError, ValueError, TypeError, KeyError):
+            return False
+    return checked[key]
+
+
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -7361,6 +8138,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     if runtime.chrome_lifecycle == "paused":
         return Result("HOLD", "PAUSED_BY_HUMAN", evidence)
     checked = {}
+    checked_issues = {}
     candidate_source = None
 
     def current_source():
@@ -7408,6 +8186,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if saved.phase == "PRE_SEND" and saved._withdrawn_scope is None and saved.selection == selection:
                 demand = journal._read_decision_demand(db, decision_id)
                 if (_project_packet(txn, demand) == frozen
+                        and _current_project_issue_demand(txn, runtime, demand, checked_issues)
                         and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)):
                     eligible.append((frozen, saved))
                     continue
@@ -7418,7 +8197,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if demand.obligation_key in unresolved:
                 continue
             packet = _project_packet(txn, demand)
-            if packet is not None and _current_project_ef02_demand(txn, runtime, demand, checked, current_source):
+            if (packet is not None and _current_project_issue_demand(txn, runtime, demand, checked_issues)
+                    and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)):
                 eligible.append((packet, None))
                 break
         if not eligible and not unfinished:
@@ -7491,6 +8271,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         for frozen, saved in unfinished:
             if saved.phase == "PRE_SEND":
                 result = Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=True)
+            elif saved.browser is not None and saved.browser != browser:
+                result = Result("UNKNOWN_EFFECT", "PROJECT_BROWSER_RECONCILE_REQUIRED", evidence, replayed=True)
             else:
                 result = _reconcile_project_wake(txn, adapter, frozen, saved, guard, selection=selection)
             if result.status == "UI_TURN_OBSERVED":
@@ -7531,8 +8313,10 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
             continue
         coverage = DecisionCoverage._from_record(row["event"])
         identity = coverage.identity
-        if identity.kind != _EF02 or identity.repository != REPOSITORY:
+        if identity.repository != REPOSITORY:
             continue
+        if identity.kind == _ISSUE and context["decision"]["obligation"] != _PROJECT_ISSUE_OBLIGATION:
+            continue  # Keep Issue coverage out of existing EF02 preview commitments.
         stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
                             (identity.key,)).fetchone()
         _require(stored is not None, "DECISION_SOURCE_UNVERIFIED")
@@ -7540,6 +8324,12 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
         _require(event_key == coverage.event_key and coverage.selector in aliases
                  and record["event"]["payload_sha256"] == coverage.payload_sha256, "DECISION_SOURCE_UNVERIFIED")
         proof = _decode_unique(stored[0])
+        if identity.kind == _ISSUE:
+            _require(proof.get("execution_id") == packet.execution_id and proof["hostops"] is None,
+                     "DECISION_EXECUTION_SCOPE_UNPROVEN")
+            issue = _issue_record_event(record["event"], registration).payload.creation.issue_number
+            return {"next_action": "REVIEW", "objective_ref": f"https://github.com/{REPOSITORY}/issues/{issue}",
+                    "request_sha256": proof["body_sha256"], "provenance": _ISSUE_EVIDENCE}
         _, batch, action_id, attempt_id = coverage.selector.parts
         action, = (item for item in proof["actions"] if (item["action_id"], item["attempt_id"]) ==
                    (action_id, attempt_id))
@@ -7704,13 +8494,19 @@ class _ProjectWakeDiagnostic:
             packet.decision_id, packet.packet_id, request.event_key, saved.payload_sha256,
         )))
         self.value = dict(binding, producer=_PROJECT_DIAGNOSTIC_PRODUCER, phases={}, agy=None)
+        self.publish_readback = True
         if readback:
             previous = _read_project_wake_diagnostic(self.journal.path, self.journal.repository_root, self.owner,
                                                      time_ns() // 1_000_000)
-            if previous is not None and all(previous[key] == expected for key, expected in binding.items()):
-                self.value = previous
+            if previous is not None:
+                if all(previous[key] == expected for key, expected in binding.items()):
+                    self.value = previous
+                elif previous["agy"] is not None or previous["phases"].keys() - {"READBACK"}:
+                    self.publish_readback = False
 
     def _publish(self, now: int) -> None:
+        if not self.publish_readback:
+            return
         path = self.journal.path.with_name(_PROJECT_DIAGNOSTIC_NAME)
         if _valid_project_wake_diagnostic(self.value, now):
             with _private_access(path, self.journal.repository_root,
@@ -8189,8 +8985,11 @@ def _selected_activation_project(
 def _install_project_file(path: Path, root: Path, principal: str, payload: bytes,
                           authorize: Callable[[], None], *,
                           authorize_prepare: Callable[[], None] | None = None,
-                          expected_standing_ef02_predecessor: bytes | None = None) -> None:
-    """Publish a new Project config or the fenced standing EF02 delta."""
+                          expected_standing_ef02_predecessor: bytes | None = None,
+                          expected_issue_config_predecessor: tuple[bytes, dict, str] | None = None) -> None:
+    """Publish a new Project config or one exact fenced Project delta."""
+    _require(expected_standing_ef02_predecessor is None or expected_issue_config_predecessor is None,
+             "LOCAL_CONFIG_CHANGED")
     with _private_access(path, root) as (owner, files):
         _require(owner == principal, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
         (authorize_prepare or authorize)()
@@ -8214,17 +9013,23 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
             _require(_private_identity(temp) == owner, "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
             authorize()
             _require(own_temp(publishing=True), "PROJECT_CONFIG_CUSTODY_UNVERIFIED")
-            if expected_standing_ef02_predecessor is not None:
+            if expected_standing_ef02_predecessor is not None or expected_issue_config_predecessor is not None:
                 old, snapshot = _read_owned_json_snapshot(path, root)
-                _require(snapshot == expected_standing_ef02_predecessor, "LOCAL_CONFIG_CHANGED")
-                updated = _decode_unique(payload.decode("ascii"))
-                consent = updated.get("ui_delivery", {})
-                _validate_ui_delivery(consent, project_only=True)
-                _require(_PROJECT_WAKE in old and _STANDING_EF02 not in old["ui_delivery"]
-                         and _STANDING_EF02 in consent
-                         and dict(updated, ui_delivery={key: value for key, value in consent.items()
-                                                        if key != _STANDING_EF02}) == old,
-                         "PROJECT_EF02_SCOPE_CONFLICT")
+                if expected_issue_config_predecessor is None:
+                    _require(snapshot == expected_standing_ef02_predecessor, "LOCAL_CONFIG_CHANGED")
+                    updated = _decode_unique(payload.decode("ascii"))
+                    consent = updated.get("ui_delivery", {})
+                    _validate_ui_delivery(consent, project_only=True)
+                    _require(_PROJECT_WAKE in old and _STANDING_EF02 not in old["ui_delivery"]
+                             and _STANDING_EF02 in consent
+                             and dict(updated, ui_delivery={key: value for key, value in consent.items()
+                                                            if key != _STANDING_EF02}) == old,
+                             "PROJECT_EF02_SCOPE_CONFLICT")
+                else:
+                    before, params, approved = expected_issue_config_predecessor
+                    _require(snapshot == before, "LOCAL_CONFIG_CHANGED")
+                    expected, _ = _project_issue_config_payload(old, snapshot, params, approved)
+                    _require(payload == expected and payload != snapshot, "LOCAL_CONFIG_CHANGED")
                 if os.name == "nt":
                     os.replace(temp, path)
                 else:
@@ -8366,6 +9171,124 @@ def _project_standing_ef02_delta(config: Path, root: Path, owner: tuple[Path, in
     return snapshot, payload, digest([str(config), target])
 
 
+def _project_json_member(text: str, start: int, name: str) -> tuple[int, int]:
+    """Find a member in already validated JSON without rewriting existing bytes."""
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"\s*")
+    position = start + 1
+    while True:
+        key, end = decoder.raw_decode(text, whitespace.match(text, position).end())
+        colon = text.index(":", end)
+        start = whitespace.match(text, colon + 1).end()
+        _, end = decoder.raw_decode(text, start)
+        if key == name:
+            return start, end
+        position = text.index(",", end) + 1
+
+
+def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
+                                  approved: str) -> tuple[bytes, tuple[_OwnerDecisionBinding, ...]]:
+    kind, selection = _project_issue_config_selection(params, "INVALID_PARAMETERS")
+    consent = raw["ui_delivery"]
+    _require(_PROJECT_WAKE in raw, "PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
+    _validate_ui_delivery(consent, project_only=True)
+    current = consent.get(_STANDING_ISSUE)
+    text = snapshot.decode("utf-8")
+    start = text.index("{")
+    added = ()
+    if kind == _STANDING_ISSUE:
+        if current is not None:
+            _require({key: current[key] for key in selection} == selection, "PROJECT_ISSUE_SCOPE_CONFLICT")
+            return snapshot, added
+        scope = dict(selection, not_before=approved)
+        _validate_ui_delivery(dict(consent, standing_issue=scope), project_only=True)
+        _, end = _project_json_member(text, start, "ui_delivery")
+        tail = json.dumps({kind: scope}, sort_keys=True)[1:-1]
+    else:
+        _require(current is not None and (current["repository_id"], current["creator_id"])
+                 == (selection["repository_id"], selection["owner_id"])
+                 and _timestamp(current["not_before"]) < _timestamp(approved), "PROJECT_ISSUE_SCOPE_UNPROVEN")
+        existing = raw.get(kind)
+        rows = []
+        if kind in raw:
+            _parse_owner_decision_bindings(existing)
+            _require({key: value for key, value in existing.items() if key != "bindings"}
+                     == {key: value for key, value in selection.items() if key != "bindings"},
+                     "PROJECT_ISSUE_BINDING_CONFLICT")
+            rows = existing["bindings"]
+        by_execution = {row["execution_id"]: row for row in rows}
+        append = []
+        for row in selection["bindings"]:
+            previous = by_execution.get(row["execution_id"])
+            if previous is None:
+                append.append(row)
+            else:
+                _require(canonical_bytes(previous) == canonical_bytes(row), "PROJECT_ISSUE_BINDING_CONFLICT")
+        if not append:
+            return snapshot, added
+        merged = dict(selection, bindings=rows + append)
+        validated = _parse_owner_decision_bindings(merged)
+        added = tuple(validated[row["execution_id"]] for row in append)
+        if existing is None:
+            end = len(text.rstrip())
+            tail = json.dumps({kind: merged}, sort_keys=True)[1:-1]
+        else:
+            position, _ = _project_json_member(text, start, kind)
+            _, end = _project_json_member(text, position, "bindings")
+            tail = json.dumps(append, sort_keys=True)[1:-1]
+    payload = (text[:end - 1] + "," + tail + text[end - 1:]).encode("utf-8")
+    _require(len(payload) <= 131072, "LOCAL_CONFIG_INVALID")
+    return payload, added
+
+
+def _project_issue_config_delta(config: Path, root: Path, owner: tuple[Path, int, str], params: dict,
+                                approved: str) -> tuple[_RuntimeConfig, bytes, bytes, tuple[_OwnerDecisionBinding, ...]]:
+    raw, snapshot = _read_owned_json_snapshot(config, root)
+    runtime = _read_runtime_config(config, root, registration_only=True)
+    _require(config == owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0]
+             and runtime.principal == owner[2] and runtime.registration.project_only
+             and runtime.project is not None and runtime.project.project_id == cdp_doorbell._OWNER_PROJECT_ID
+             and runtime.chrome_lifecycle == "demand-start" and runtime.journal.path == config.with_name("journal.sqlite3"),
+             "PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
+    _require(_continuity_json(raw) == _continuity_json(runtime.raw), "LOCAL_CONFIG_CHANGED")
+    payload, added = _project_issue_config_payload(raw, snapshot, params, approved)
+    return runtime, snapshot, payload, added
+
+
+def _verify_project_issue_bindings(runtime: _RuntimeConfig, added: tuple[_OwnerDecisionBinding, ...],
+                                   approved: str) -> None:
+    journal = runtime.journal
+    with journal._registered_snapshot(runtime.registration, runtime.principal) as (_, execution, _, _):
+        _require(execution or not added, "EXECUTION_REQUEST_UNKNOWN")
+    for binding in added:
+        authority = _OwnerDecisionAuthority(runtime, binding)
+        source = authority.project_issue_source(discover_receipt=True)
+        try:
+            _, issue = source._project_issue(binding)
+        except RuntimeHold as exc:
+            if str(exc) == "SOURCE_EVENT_INVALID":
+                raise RuntimeHold("PROJECT_ISSUE_REQUEST_UNPROVEN") from None
+            raise
+        _require(issue.get("state") == "open" and _timestamp(issue["created_at"]) < _timestamp(approved),
+                 "PROJECT_ISSUE_REQUEST_UNPROVEN")
+        contract = _bound_hostops_request(issue, binding)
+        operation = contract[0] if contract else None
+        with journal._registered_snapshot(runtime.registration, runtime.principal) as (db, execution, _, _):
+            _require(execution, "EXECUTION_REQUEST_UNKNOWN")
+            request, intent = journal._project_issue_request(db, binding, operation)
+            _require(request.objective == _issue_objective(binding),
+                     "PROJECT_ISSUE_ASSESSMENT_REQUEST_DRIFT")
+            _require(not db.execute("SELECT 1 FROM execution_source_events WHERE source_key=?",
+                                    (binding.identity.key,)).fetchone(), "PROJECT_ISSUE_BINDING_CONFLICT")
+            if operation in (_HOSTOPS_SYNC, _HOSTOPS_DEPLOY):
+                _require(intent is not None and intent.state == "PENDING_INTENT"
+                         and not journal._owner_operation_retired(db, intent.operation_id),
+                         "HOSTOPS_PREBINDING_UNPROVEN")
+        if operation in (_HOSTOPS_SYNC, _HOSTOPS_DEPLOY):
+            receipt, already_approved = source._project_hostops_comments(issue)
+            _require(receipt is None and not already_approved, "HOSTOPS_PREBINDING_UNPROVEN")
+
+
 def _project_owner_setup(enrollment: Path | None, root: Path, sid: str, prior: _RuntimeConfig | None,
                          skill_digest: str, *, default_workspace: Path) -> dict:
     legacy = _project_legacy_setup(enrollment, root, sid) if enrollment is not None else {}
@@ -8425,7 +9348,8 @@ def _selected_project_enrollment(base: Path) -> Path:
 
 def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                             requested_chrome: dict | None = None,
-                            replacement_browser: Callable[[], tuple[str, str, int]] | None = None) -> None:
+                            replacement_browser: Callable[[], tuple[str, str, int]] | None = None,
+                            frozen_send_custody: Callable[[], bool] | None = None) -> None:
     journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
     if not rebind:
         journal.enrolled_origin(registration, sid, for_retirement=True,
@@ -8455,31 +9379,54 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                                     "WHERE state IN ('RECEIVER_RESERVED', 'EFFECT_RESERVED', 'UNKNOWN') LIMIT 1"
                                     ).fetchone() is None, "PROJECT_JOURNAL_CONFLICT")
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
+            frozen_custody_verified = False
             for decision_id, packet_id, chat_id, record in db.execute(
                     "SELECT decision_id, packet_id, chat_id, record FROM project_wakes"):
                 saved = _ProjectReservation.read(record, chat_id)
                 if saved.phase == "UI_TURN_OBSERVED" or (
                         saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging):
                     continue
-                # The tick fence excludes active native UI calls. A known
-                # unstaged document and native readback keep their original pins.
-                # AGY reservations carry no durable process-cleanup witness.
                 _require(registration.project_only and not rebind and requested_chrome is None
-                         and replacement_browser is not None
-                         and ((saved.phase == "SEND_RESERVED" and saved.native_staging)
-                              or (saved.phase == "PRE_SEND" and not saved.native_staging
-                                  and saved.document is not None))
-                         and saved._withdrawn_scope is None and saved.browser == replacement_browser()
-                         and saved.selection == runtime.project, "PROJECT_JOURNAL_CONFLICT")
+                         and saved._withdrawn_scope is None and saved.selection == runtime.project,
+                         "PROJECT_JOURNAL_CONFLICT")
+                # HostOps can carry a current-format possible Send forward in
+                # the same journal under the verified supervisor effect fences.
+                # Its browser and document still govern later readback.
+                frozen = (frozen_send_custody is not None and saved.phase == "SEND_RESERVED" and not saved.native_staging
+                          and saved.browser is not None and saved.payload_sha256 is not None)
+                if not frozen:
+                    _require(replacement_browser is not None
+                             and ((saved.phase == "SEND_RESERVED" and saved.native_staging)
+                                  or (saved.phase == "PRE_SEND" and not saved.native_staging
+                                      and saved.document is not None))
+                             and saved.browser == replacement_browser(), "PROJECT_JOURNAL_CONFLICT")
                 packet = journal._read_continuity_packet(db, packet_id)
                 demand = journal._read_decision_demand(db, decision_id)
                 _require(packet is not None and demand is not None
                          and (packet.decision_id, packet.execution_id) == (decision_id, demand.execution_id)
                          and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(registration)),
                          "PROJECT_RESERVATION_INVALID")
+                if frozen:
+                    decision = _decode_unique(packet.context)["decision"]
+                    demand_sha = bytes_digest(_continuity_json(asdict(demand)).encode("ascii"))
+                    version = decision["version"]
+                    if version is None:
+                        checkpoint = digest(["wakehub-decision-request-checkpoint.v1", registration.marker, demand_sha])
+                    else:
+                        _require(type(version) is int, "PROJECT_RESERVATION_INVALID")
+                        plan = journal._read_decision_plan(db, demand, version=version)
+                        _require(plan is not None and plan.decision_sha256 == decision["decision_sha256"],
+                                 "PROJECT_RESERVATION_INVALID")
+                        checkpoint = plan.checkpoint
+                    _require(demand.classification == "DECISION_NEEDED" and packet.checkpoint == checkpoint
+                             and (decision["obligation"], decision["revision"], decision["coverage_sha256"])
+                             == (demand.obligation, demand.revision, demand_sha), "PROJECT_RESERVATION_INVALID")
                 request = _project_request(db, registration, packet, saved)
                 _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                          "PROJECT_RESERVATION_INVALID")
+                if frozen and not frozen_custody_verified:
+                    _require(frozen_send_custody(), "SUPERVISOR_DELIVERY_UNRESOLVED")
+                    frozen_custody_verified = True
 
 
 def _project_setup_record(raw: str) -> dict:
@@ -10257,6 +11204,27 @@ def _deployment_config(path: Path, root: Path, owner: tuple[Path, int, str]) -> 
     return digest([str(path), raw, canonical.exists()]), False
 
 
+def _valid_project_issue_run_update(update: object) -> bool:
+    return (type(update) is dict and update.keys() in (
+        {"sha256", "digest", "approval"}, {"before", "after", "approval"})
+        and all(_chrome_digest(value) for value in update.values())
+        and ("before" not in update or update["before"] != update["after"]))
+
+
+def _project_issue_run_config_pin(config: Path, root: Path, owner: tuple[Path, int, str], run: dict) -> str:
+    update = run.get("project_issue_config")
+    if update is None:
+        return run["config_digest"]
+    _require(_valid_project_issue_run_update(update) and "sha256" in update
+             and config == Path(run["config"]) == owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0],
+             "LOCAL_CONFIG_CHANGED")
+    raw, snapshot = _read_owned_json_snapshot(config, root)
+    _require(_private_identity(config) == owner[2] and _PROJECT_WAKE in raw
+             and bytes_digest(snapshot) == update["sha256"]
+             and digest([str(config), raw]) == update["digest"], "LOCAL_CONFIG_CHANGED")
+    return update["digest"]
+
+
 def _resolve_runtime_config(repository_root: Path, *, owner: tuple[Path, int, str] | None = None,
                             observe_only: bool = False, registration_only: bool = False,
                             protected: bool = False, deployment_only: bool = False,
@@ -10438,7 +11406,8 @@ def _legacy_health_config(repository_root: Path, owner: tuple[Path, int, str], *
 
 def _observe_only_config(config_path: Path, repository_root: Path, owner: tuple[Path, int, str],
                          stop: Callable[[], bool], *,
-                         protected: bool = False) -> tuple[_SupervisorChrome | NativeChrome9444, str]:
+                         protected: bool = False,
+                         project_issue_projection: bool = False) -> tuple[_SupervisorChrome | NativeChrome9444, str]:
     if protected and _is_legacy_9444_path(config_path, owner[0]):
         shared_runtime = any(
             (owner[0] / "AI-Commerce" / relative).resolve() == config_path.resolve(strict=True)
@@ -10486,6 +11455,11 @@ def _observe_only_config(config_path: Path, repository_root: Path, owner: tuple[
     with _config_check(_ConfigCheck.RUNTIME_CHROME_REFERENCE):
         options = {"project_local": owner[0]} if protected and runtime.registration.project_only else {}
         chrome = _compose_supervisor_chrome(runtime, stop, **options)
+    if project_issue_projection and protected and runtime.registration.project_only:
+        # The full config is independently pinned to the launch or exact Run
+        # readback. Keep all other observation inputs bound across a reload.
+        raw = dict(raw, ui_delivery={key: value for key, value in consent.items() if key != _STANDING_ISSUE})
+        raw.pop("owner_decision_ingress", None)
     pins = [str(config_path), raw, chrome.config, registrations]
     if protected and (runtime.registration.project_only or runtime.direct and runtime.targets
                       or runtime.project is not None and not standing):
@@ -10599,7 +11573,8 @@ def _project_supervisor_target(root: Path, owner: tuple[Path, int, str], prior: 
 
 
 def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], desktop: str,
-                                chrome: _SupervisorChrome, *, same_journal: bool = False) -> None:
+                                chrome: _SupervisorChrome, *, same_journal: bool = False,
+                                frozen_send_custody: Callable[[], bool] | None = None) -> None:
     """Read the same Project and legacy effect custody used by activation."""
     acquisition = chrome_acquisition
     local, _, sid = owner
@@ -10624,7 +11599,8 @@ def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], deskto
         process, created = _owned_chrome_process(inventory, observed_desktop)
         return digest([_chrome_scope(local, sid, env), observed_desktop]), process, created
 
-    _verify_project_journal(chrome.runtime, replacement_browser=browser if snapshot[0] == "OWNED" else None)
+    _verify_project_journal(chrome.runtime, replacement_browser=browser if snapshot[0] == "OWNED" else None,
+                            frozen_send_custody=frozen_send_custody)
     _require(not acquisition._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
 
@@ -10967,6 +11943,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     explicit_observe = observe_only
     deployment_bound = _deployment is not None and "comment" in _deployment
     observation_pin = None
+    issue_config_seen = False
+    issue_config_scope = None
     configured_runtime = None
     deployment_owner = None
     protected_project = False
@@ -11062,16 +12040,36 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
 
     def registered_tick(*, upgrade_observation: bool = False) -> Result:
         nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
+        nonlocal issue_config_seen, issue_config_scope
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
         else:
             owner = deployment_owner
             _require(owner is not None, "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+            live_issue_config = (deployment_bound and protected_project
+                                 and config_path == owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0])
             if deployment_bound:
                 _require(not stop.is_set(), "SUPERVISOR_STOPPED")
-                _require(_deployment_config(config_path, repository_root, owner)[0] == _deployment["config_digest"],
-                         "LOCAL_CONFIG_CHANGED")
+                config_pin = _deployment["config_digest"]
+                if live_issue_config:
+                    raw_run = _supervisor_deployment_value("Run")
+                    run = _decode_unique(raw_run) if raw_run is not None else {}
+                    _require(type(run) is dict, "LOCAL_CONFIG_CHANGED")
+                    if "project_issue_config" in run:
+                        launch = {key: value for key, value in run.items() if key != "project_issue_config"}
+                        instance = launch.pop("instance", None)
+                        _require(type(instance) is str and
+                                 re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", instance) is not None
+                                 and instance == _deployment.get("instance", instance)
+                                 and launch == {key: value for key, value in _deployment.items() if key != "instance"},
+                                 "LOCAL_CONFIG_CHANGED")
+                        issue_config_seen = True
+                        config_pin = _project_issue_run_config_pin(config_path, repository_root, owner, run)
+                        _require(observation_pin is not None, "LOCAL_CONFIG_CHANGED")
+                    else:
+                        _require(not issue_config_seen, "LOCAL_CONFIG_CHANGED")
+                _require(_deployment_config(config_path, repository_root, owner)[0] == config_pin, "LOCAL_CONFIG_CHANGED")
                 if upgrade_observation and not protected_project:
                     _require(chrome_acquisition._enrollment_operator(attended=False, protocol_only=True) == owner
                              and _supervised_desktop(owner[1], owner[2]) == _deployment["desktop"],
@@ -11079,12 +12077,30 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                     publish("CHROME_OBSERVATION_HOLD")
                     liveness_published = True
                     return SupervisorTickResult("HOLD", "CHROME_OBSERVATION_HOLD", "SOURCE_ONLY", False)
-            chrome_context, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set, protected=True)
+            options = {"project_issue_projection": True} if live_issue_config else {}
+            chrome_context, pin = _observe_only_config(config_path, repository_root, owner, stop.is_set,
+                                                      protected=True, **options)
             _require(isinstance(chrome_context, _SupervisorChrome) and pin == (
                 (observation_pin or pin) if deployment_bound else _deployment["config_digest"]),
                      "LOCAL_CONFIG_CHANGED")
             observation_pin = pin
             runtime = chrome_context.runtime
+            if live_issue_config:
+                _require(digest([str(config_path), runtime.raw]) == config_pin
+                         and raw_run == _supervisor_deployment_value("Run"), "LOCAL_CONFIG_CHANGED")
+                grant = runtime.raw["ui_delivery"].get(_STANDING_ISSUE)
+                ingress = runtime.raw.get("owner_decision_ingress")
+                if issue_config_seen and issue_config_scope is not None:
+                    prior_grant, prior_ingress = issue_config_scope
+                    _require(prior_grant is None or prior_grant == grant, "LOCAL_CONFIG_CHANGED")
+                    if prior_ingress is not None and canonical_bytes(prior_ingress) != canonical_bytes(ingress):
+                        _require(type(prior_ingress) is dict and type(prior_ingress.get("bindings")) is list,
+                                 "LOCAL_CONFIG_CHANGED")
+                        old_rows = prior_ingress["bindings"]
+                        _require(type(ingress) is dict and type(ingress.get("bindings")) is list
+                                 and canonical_bytes(dict(ingress, bindings=ingress["bindings"][:len(old_rows)]))
+                                 == canonical_bytes(prior_ingress), "LOCAL_CONFIG_CHANGED")
+                issue_config_scope = grant, ingress
             if runtime.registration.project_only:
                 chrome_context.sender.project_context = (owner, _deployment["desktop"])
             else:
@@ -11123,12 +12139,17 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
 
         entries = {_target_key(entry): entry for entry in runtime.targets}
         project_key = (_PROJECT_WAKE, REPOSITORY)
+        issue_key = (_STANDING_ISSUE, REPOSITORY)
         if runtime.project is not None:
             entries[project_key] = None
         current_scope = runtime.raw.get("ui_delivery", {}).get(_STANDING_ISSUE)
-        if issue_cursor.get("scope") != current_scope:
+        owner_scope = runtime.raw.get("owner_decision_ingress") if runtime.registration.project_only else None
+        if current_scope is not None and owner_scope is not None:
+            entries[issue_key] = None
+        scope_pin = (current_scope, owner_scope)
+        if issue_cursor.get("scope") != scope_pin:
             issue_cursor.clear()
-            issue_cursor["scope"] = current_scope
+            issue_cursor["scope"] = scope_pin
         for key in tuple(retries):
             if key not in entries:
                 del retries[key]
@@ -11146,6 +12167,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                     if key == project_key:
                         _require(chrome_context is not None, "CHROME_OWNER_UNPROVEN")
                         return _run_project_wake(chrome_context, chrome)
+                    if key == issue_key and runtime.registration.project_only:
+                        return _stage_project_issue(runtime, issue_cursor, stop.is_set)
                     runner = _compose_target(runtime, entries[key], supervisor_stop=stop.is_set, chrome=chrome_context,
                                              **({"issue_cursor": issue_cursor} if key[0] == _STANDING_ISSUE else {}))
                     return runner._run_supervised_event(chrome)
