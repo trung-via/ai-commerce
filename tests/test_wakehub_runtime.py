@@ -13763,6 +13763,147 @@ def project_issue_supervisor(project_issue_ingress, monkeypatch):
     return f
 
 
+def list_project_issues(f, *issues):
+    query = r.urlencode({"state": "all", "sort": "created", "direction": "asc", "since": f.scope["not_before"],
+                         "per_page": 5, "page": 1})
+    f.replies[f"https://api.github.com/repos/{r.REPOSITORY}/issues?{query}"] = [dict(issue) for issue in issues]
+
+
+@pytest.fixture
+def ordinary_project_issue(project_issue_supervisor):
+    f = project_issue_supervisor
+    del f.config["owner_decision_ingress"]
+    f.scope["title_prefix"] = "[WAKEHUB R3] "
+    f.save()
+    number = 2401
+    root = f"https://api.github.com/repos/{r.REPOSITORY}"
+    identity = r.SourceIdentity(r._ISSUE, r.REPOSITORY, 12001, repository_id=f.repo["id"])
+    url = f"{root}/issues/{number}"
+    issue = {"id": identity.object_id, "number": number, "user": f.repo["owner"].copy(), "url": url,
+             "html_url": f"https://github.com/{r.REPOSITORY}/issues/{number}", "repository_url": root,
+             "title": f.scope["title_prefix"] + "Review this evidence", "body": "Read-only review",
+             "created_at": "2026-12-05T00:00:01Z", "state": "open"}
+    f.replies[url] = issue
+    list_project_issues(f, issue)
+    return f, issue, identity
+
+
+def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_issue):
+    f, issue, identity = ordinary_project_issue
+    with f.journal._registered_snapshot(f.registration, f.owner) as (_, execution, decisions, _):
+        assert not execution and not decisions
+    assert f.run().code == r._ISSUE_ACCEPTED
+    runtime = f.runtime()
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        db = txn.connection
+        decision_id, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        demand = f.journal._read_decision_demand(db, decision_id)
+        request = f.journal._read_execution_request(db, demand.execution_id)
+        packet = r._project_packet(txn, demand)
+        proof, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (identity.key,)).fetchone()
+        assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
+    body_sha = hashlib.sha256(issue["body"].encode()).hexdigest()
+    assert (request.key, request.objective, request.consumer, request.operation_slot) == (
+        f"github-issue-review:{identity.key}", issue["html_url"], "brain", "review")
+    coverage, = demand.coverage
+    creation = r.IssueCreated(issue["number"], issue["user"]["id"], issue["created_at"])
+    assert demand.classification == "DECISION_NEEDED" and coverage.identity == identity
+    assert coverage.payload_sha256 == digest({"identity": asdict(identity), "creation": asdict(creation)})
+    assert json.loads(proof)["body_sha256"] == body_sha
+    with pytest.raises(r.DependencyHold, match="OWNER_DECISION_STANDING_SCOPE_MISSING"):
+        r._owner_decision_authority(runtime, demand.execution_id)
+
+    observed = []
+    health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
+
+    def observe(txn, _data, _guard):
+        observed.append(r._project_wake_preview(txn.connection, f.registration, packet))
+        return health
+
+    chrome = SimpleNamespace(runtime=runtime, demand=observe)
+    assert r._run_project_wake(chrome, health) == health
+    assert observed == [{"next_action": "REVIEW", "objective_ref": issue["html_url"],
+                         "request_sha256": body_sha, "provenance": r._ISSUE_EVIDENCE}]
+
+    cursor = {}
+    for next_cursor in (cursor, cursor, {}):
+        assert r._stage_project_issue(f.runtime(), next_cursor, lambda: False).code == "NO_EVENT"
+    for field, value in (("body", "Edited request"), ("state", "closed")):
+        before = issue[field]
+        issue[field] = value
+        assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+        issue[field] = before
+    issue["body"] = "Edited request"
+    list_project_issues(f, issue)
+    assert r._stage_project_issue(f.runtime(), {}, lambda: False).code == "NO_EVENT"
+    issue["body"] = "Read-only review"
+    f.config["ui_delivery"].pop("standing_issue")
+    f.save()
+    assert r._run_project_wake(SimpleNamespace(runtime=f.runtime(), demand=observe), health).code == "PROJECT_DECISION_WAITING"
+    assert len(observed) == 1
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        assert db.execute("SELECT execution_id FROM execution_requests").fetchall() == [(demand.execution_id,)]
+        assert db.execute("SELECT decision_id FROM decision_demands").fetchall() == [(decision_id,)]
+        assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [(proof,)]
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("closed", "NO_EVENT"), ("superseded", "NO_EVENT"), ("wrong-owner", "NO_EVENT"), ("prefix", "NO_EVENT"),
+    ("cutoff", "NO_EVENT"), ("pr", "NO_EVENT"), ("malformed", "NO_EVENT"), ("invalid-date", "NO_EVENT"),
+    ("hostops-write", "NO_EVENT"), ("edited", "PROJECT_ISSUE_REQUEST_UNPROVEN"),
+])
+def test_registered_tick_rejects_ineligible_ordinary_issue(ordinary_project_issue, case, code):
+    f, issue, identity = ordinary_project_issue
+    changes = {
+        "closed": {"state": "closed"}, "superseded": {"state_reason": "duplicate"},
+        "wrong-owner": {"user": dict(issue["user"], id=77)}, "prefix": {"title": "[WAKEHUB REVIEW] Different grant"},
+        "cutoff": {"created_at": "2026-11-30T23:59:59Z"}, "pr": {"pull_request": {}}, "malformed": {"body": None},
+        "invalid-date": {"created_at": "invalid"}, "hostops-write": {"title": "[HOSTOPS WRITE] deploy"},
+        "edited": {"body": "New body after listing"},
+    }
+    issue.update(changes[case])
+    if case != "edited":
+        list_project_issues(f, issue)
+    assert f.run().code == code
+    assert f.journal.decision_source_evidence(f.registration, identity, principal=f.owner) == ()
+    with f.journal._registered_snapshot(f.registration, f.owner) as (_, execution, decisions, _):
+        assert not execution and not decisions
+
+
+def test_ordinary_issue_discovery_cannot_override_opt_out_or_readmit_frozen_source(project_issue_supervisor):
+    f = project_issue_supervisor
+    opt_out = f.bind(number=1944)
+    opt_out.binding["request_decision"] = False
+    historical = f.bind()
+    admitted = historical.submit(request_decision=True)
+    f.config["owner_decision_ingress"]["bindings"].remove(historical.binding)
+    f.save()
+    runtime, cursor = f.runtime(), {}
+    selection = runtime.project
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        db = txn.connection
+        demand = f.journal._read_decision_demand(db, admitted.decision_id)
+        packet = r._project_packet(txn, demand)
+        preview = r._project_wake_preview(db, f.registration, packet)
+        doorbell = r._ProjectDoorbell.for_packet(f.registration.binding, selection,
+                                                r._ProjectReservation.id_for(packet, selection), packet,
+                                                continuation=preview)
+        frozen = r._ProjectReservation(selection, "SEND_RESERVED", document="d" * 64,
+                                       payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
+        r._write_project_wake(txn, packet, frozen, start=True, create_table=True)
+    list_project_issues(f, opt_out.issue, historical.issue)
+    assert r._stage_project_issue(runtime, cursor, lambda: False).code == r._ISSUE_ACCEPTED
+    for _ in range(3):
+        assert r._stage_project_issue(runtime, cursor, lambda: False).code == "NO_EVENT"
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        assert set(db.execute("SELECT execution_id FROM execution_requests")) == {
+            (opt_out.execution_id,), (historical.execution_id,)}
+        assert db.execute("SELECT decision_id FROM decision_demands").fetchall() == [(admitted.decision_id,)]
+        assert db.execute("SELECT packet_id, record FROM project_wakes").fetchall() == [(packet.packet_id, frozen.record())]
+        assert r._project_request(db, f.registration, packet, frozen).canonical_bytes == doorbell.canonical_bytes
+
+
 def test_registered_tick_selects_one_owner_requested_issue_assessment(project_issue_supervisor, monkeypatch):
     f = project_issue_supervisor
     pin = f.bind()
