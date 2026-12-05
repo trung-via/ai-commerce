@@ -12031,16 +12031,15 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         assert (result.status, result.code) == ("UNKNOWN_EFFECT", "AGY_REPORTED_HOLD" if transport == "agy" else code)
         assert saved["phase"] == "SEND_RESERVED" and saved["chat_url"] is None
         retry = r._run_project_wake(chrome, health)
-        assert (retry.status, retry.code, retry.replayed) == (result.status, code, True)
+        assert (retry.status, retry.code, retry.replayed) == (
+            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
         assert saved_wake() == saved
         if readback == "late":
             late_visible = True
             restarted = r._compose_supervisor_chrome(runtime, lambda: False)
             assert restarted.run_once(start_after=0).code == "CHROME_OWNED"
-            result = r._run_project_wake(restarted, health)
-            assert result.replayed and result.code == r._UI_TURN_RECONCILED
-            saved = saved_wake()
-    if readback in ("local", "late", "genuine"):
+            assert r._run_project_wake(restarted, health) == retry
+    if readback in ("local", "genuine"):
         assert result.status == "UI_TURN_OBSERVED"
         assert saved["phase"] == "UI_TURN_OBSERVED" and saved["chat_url"] == canonical
         expected_ref = ("first-project-turn" if readback == "genuine" else
@@ -12057,7 +12056,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
     assert not f.visits and not f.supervisor.requests
     log = capsys.readouterr().err
     assert "T05_COMPOSER_READY=" in log and "T08_CLICK_RETURNED=" in log and "T11_BRAIN_RESPONSE=UNKNOWN" in log
-    assert bool(re.search(r"\bT12_UI_FINISHED=\d+\b", log)) == (readback in ("local", "late", "genuine"))
+    assert bool(re.search(r"\bT12_UI_FINISHED=\d+\b", log)) == (readback in ("local", "genuine"))
     assert "T12_UI_FINISHED=" in log and "T12_FINISHED=" not in log
     assert uuid not in log and canonical not in log and "[AI COMMERCE PROJECT DECISION WAKE]" not in log
 
@@ -14307,7 +14306,7 @@ def test_project_wake_keeps_withdrawn_reservation_frozen(project_wake, phase):
     assert f.rows()[f.demand.decision_id] == row and not f.opened and not f.sent
 
 
-def test_project_wake_reconciles_late_verified_alias_without_new_send(project_wake):
+def test_project_wake_leaves_late_verified_alias_frozen_on_source_ticks(project_wake):
     f = project_wake
     f.save()
     f.state.send_fault = "disconnected"
@@ -14317,16 +14316,14 @@ def test_project_wake_reconciles_late_verified_alias_without_new_send(project_wa
     alias = f.selection.project_id + "-ai-commerce"
     url = f"https://chatgpt.com/g/{alias}/c/00000000-0000-0000-0000-000000000099"
     f.turns[message] = (url, "late-turn")
-    assert f.run().code == "PROJECT_ALIAS_RECONCILE_REQUIRED"
     original = f.rows()[f.demand.decision_id]
-    f.config[r._PROJECT_WAKE]["chat_route_alias"] = alias
-    f.config[r._PROJECT_WAKE]["account_id"] = "different-account"
-    assert f.run().status == "UNKNOWN_EFFECT"
-    assert f.rows()[f.demand.decision_id] == original
-    f.config[r._PROJECT_WAKE]["account_id"] = f.selection.account_id
-    assert f.run().code == r._UI_TURN_RECONCILED
-    row = f.rows()[f.demand.decision_id]
-    assert row["chat_url"] == url and row["selection"]["chat_route_alias"] == alias
+    unknown = f.run()
+    assert (unknown.status, unknown.code, unknown.replayed) == (
+        "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+    for account_id in ("different-account", f.selection.account_id):
+        f.config[r._PROJECT_WAKE].update(chat_route_alias=alias, account_id=account_id)
+        assert f.run() == unknown
+        assert f.rows()[f.demand.decision_id] == original
     assert len(f.sent) == 1
 
 
@@ -14561,7 +14558,7 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
             fenced.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
             result = f.run()
         expected = ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED") if interruption == "draft" else (
-            "UNKNOWN_EFFECT", "PROJECT_BROWSER_RECONCILE_REQUIRED")
+            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
         assert (result.status, result.code) == expected
         assert f.rows()[f.demand.decision_id] == original and len(opened) == 1
         assert reservation_bytes() == raw_original
@@ -14590,7 +14587,7 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
 
 
 @pytest.mark.parametrize("fault", ["disconnected", "send-crash"])
-def test_project_wake_reconciles_only_frozen_possible_send_and_independent_demand_progresses(project_wake, fault):
+def test_project_wake_preserves_frozen_possible_send_and_independent_demand_progresses(project_wake, fault):
     f = project_wake
     f.save()
     independent = replace(f.demand, obligation="independent-review")
@@ -14610,15 +14607,12 @@ def test_project_wake_reconciles_only_frozen_possible_send_and_independent_deman
     assert independent.decision_id in f.rows() and successor.decision_id not in f.rows()
     result = f.run()
     assert result.replayed and len(f.opened) == len(f.sent) == 2
-    if fault == "disconnected":
-        assert result.status == "UNKNOWN_EFFECT" and f.rows()[f.demand.decision_id] == original
-    else:
-        assert result.code == r._UI_TURN_RECONCILED
-        assert f.rows()[f.demand.decision_id]["payload_sha256"] == original["payload_sha256"]
+    assert (result.status, result.code) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
+    assert f.rows()[f.demand.decision_id] == original
 
 
 @pytest.mark.parametrize("same_browser", [True, False])
-def test_project_wake_two_frozen_agy_sends_exclude_successors_and_old_documents(
+def test_project_wake_five_frozen_agy_sends_leave_idle_ticks_silent_and_fresh_work_eligible(
         project_wake, monkeypatch, same_browser):
     f = project_wake
     f.config["ui_delivery"].update(transport="agy", agy={
@@ -14628,7 +14622,7 @@ def test_project_wake_two_frozen_agy_sends_exclude_successors_and_old_documents(
     f.config[r._PROJECT_WAKE]["agy_skill_sha256"] = "2" * 64
     started, readbacks = [], []
     project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
-    second = replace(f.demand, obligation="second-frozen-review")
+    frozen = [f.demand] + [replace(f.demand, obligation=f"frozen-review-{index}") for index in range(1, 5)]
     independent = replace(f.demand, obligation="independent-review")
     successor = replace(f.demand, revision="successor")
 
@@ -14644,28 +14638,49 @@ def test_project_wake_two_frozen_agy_sends_exclude_successors_and_old_documents(
             readbacks.append(kwargs["document"])
         return project_ui(adapter, **kwargs)
 
+    def reservation_rows():
+        with closing(sqlite3.connect(f.journal.path)) as db:
+            return db.execute("SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) "
+                              "FROM project_wakes ORDER BY rowid").fetchall()
+
     monkeypatch.setattr(r, "_launch_agy", launch)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
-    for demand in (f.demand, second):
+    for demand in frozen:
         f.save(demand)
         assert f.run().status == "UNKNOWN_EFFECT"
-    with closing(sqlite3.connect(f.journal.path)) as db:
-        original = db.execute("SELECT * FROM project_wakes ORDER BY rowid").fetchall()
+    original = reservation_rows()
     rows = f.rows()
     assert all(row["phase"] == "SEND_RESERVED" and row["opening"] and row["document"]
                and not row["native_staging"] and row["turn_ref"] is None for row in rows.values())
+    assert readbacks == [rows[demand.decision_id]["document"] for demand in frozen]
+    readbacks.clear()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A frozen Project tick reached the write lock, Chrome route, or delivery")
+
+    def assert_silent_tick():
+        with monkeypatch.context() as idle:
+            idle.setattr(r.Journal, "locked", forbidden)
+            idle.setattr(r, "_owned_chrome_process", forbidden)
+            idle.setattr(r, "_launch_agy", forbidden)
+            idle.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+            result = f.run()
+        assert (result.status, result.code, result.replayed) == (
+            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+        assert reservation_rows() == original
+
+    assert_silent_tick()
     if not same_browser:
         f.restart_browser()
-    readbacks.clear()
+    assert_silent_tick()
     f.save(successor)
     f.save(independent)
     assert f.run().code == r._UI_TURN_OBSERVED
     assert f.run().status == "UNKNOWN_EFFECT"
-    assert started == [f.demand.decision_id, second.decision_id, independent.decision_id]
-    assert readbacks == ([row["document"] for row in rows.values()] if same_browser else [])
-    assert len(f.opened) == 3 and len(f.sent) == 1 and successor.decision_id not in f.rows()
-    with closing(sqlite3.connect(f.journal.path)) as db:
-        assert db.execute("SELECT * FROM project_wakes ORDER BY rowid LIMIT 2").fetchall() == original
+    assert started == [demand.decision_id for demand in (*frozen, independent)]
+    assert not readbacks
+    assert len(f.opened) == 6 and len(f.sent) == 1 and successor.decision_id not in f.rows()
+    assert reservation_rows()[:len(original)] == original
 
 
 def test_project_wake_changed_pre_send_packet_freezes_original_reservation(project_wake):
@@ -14697,7 +14712,7 @@ def test_project_wake_preserves_retained_possible_effect_without_rekeying(projec
     assert len(f.opened) == len(f.sent) == 1
 
 
-def test_project_wake_reconciles_a_pinned_legacy_doorbell_without_resending(project_wake):
+def test_project_wake_leaves_a_pinned_legacy_doorbell_frozen_on_source_ticks(project_wake):
     f = project_wake
     f.save()
     packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
@@ -14709,11 +14724,13 @@ def test_project_wake_reconciles_a_pinned_legacy_doorbell_without_resending(proj
     saved = r._ProjectReservation(f.selection, "SEND_RESERVED", document="d" * 64, payload_sha256=pin)
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         r._write_project_wake(txn, packet, saved, start=True, create_table=True)
-    assert f.run().status == "UNKNOWN_EFFECT"
+    unknown = f.run()
+    assert (unknown.status, unknown.code, unknown.replayed) == (
+        "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
     url = f.selection.project_url.replace("/project", "/c/00000000-0000-0000-0000-000000000099")
     f.turns[legacy.canonical_bytes.decode("ascii")] = (url, "late-legacy-turn")
-    assert f.run().code == r._UI_TURN_RECONCILED
-    assert f.rows()[f.demand.decision_id]["payload_sha256"] == pin
+    assert f.run() == unknown
+    assert f.rows()[f.demand.decision_id] == json.loads(saved.record())
     assert not f.sent and not f.opened
 
 
@@ -14793,6 +14810,7 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
         assert result.status == "UNKNOWN_EFFECT"
         saved = f.rows()
         assert f.run().status == "UNKNOWN_EFFECT" and len(messages) == 1 and not f.sent
+        assert observations == messages
         assert f.rows() == saved
 
 

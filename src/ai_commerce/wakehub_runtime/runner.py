@@ -7809,12 +7809,28 @@ class _ProjectReservation:
 def _unfinished_project_wakes(db):
     # A completed reservation has both an observed phase and a bound chat.
     # Invalid JSON, missing chat IDs and orphaned rows still need validation.
-    return db.execute(
+    rows = db.execute(
         "SELECT decision_id, obligation_key, packet_id, chat_id, record "
         "FROM project_wakes w LEFT JOIN decision_demands USING(decision_id) "
         "WHERE chat_id IS NULL OR obligation_key IS NULL OR "
         "CASE WHEN json_valid(record) THEN json_extract(record, '$.phase') END IS NOT 'UI_TURN_OBSERVED' "
         "ORDER BY w.rowid")
+    for decision_id, obligation_key, packet_id, chat_id, raw in rows:
+        _require(obligation_key is not None, "PROJECT_RESERVATION_INVALID")
+        saved = _ProjectReservation.read(raw, chat_id)
+        if saved.phase == "UI_TURN_OBSERVED":
+            continue
+        frozen = Journal._read_continuity_packet(db, packet_id)
+        _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
+        yield obligation_key, frozen, saved
+
+
+def _unresolved_project_wake_result(saved: _ProjectReservation, evidence: str) -> Result:
+    if saved.phase == "PRE_SEND":
+        return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=True)
+    code = ("PROJECT_RESERVATION_SCOPE_CHANGED" if saved.phase == "SEND_RESERVED" and saved._withdrawn_scope is not None
+            else "PROJECT_RECONCILIATION_UNVERIFIED")
+    return Result("UNKNOWN_EFFECT", code, evidence, replayed=True)
 
 
 def _unreserved_project_demands(db, has_wakes: bool):
@@ -8211,9 +8227,16 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if not decisions:
                 return waiting
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
-            if not (has_wakes and _unfinished_project_wakes(db).fetchone() is not None
-                    or _unreserved_project_demands(db, has_wakes).fetchone() is not None):
-                return waiting
+            if _unreserved_project_demands(db, has_wakes).fetchone() is None:
+                idle = waiting
+                # A historical Send reservation is reportable from the journal alone.
+                for _, _, saved in _unfinished_project_wakes(db) if has_wakes else ():
+                    if saved.phase != "SEND_RESERVED":
+                        break
+                    if idle.status != "UNKNOWN_EFFECT":
+                        idle = _unresolved_project_wake_result(saved, evidence)
+                else:
+                    return idle
     except sqlite3.DatabaseError as exc:
         code = "JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) \
             else "JOURNAL_CORRUPT"
@@ -8228,22 +8251,16 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         unfinished = []
         unresolved = set()
         eligible = []
-        for decision_id, obligation_key, packet_id, chat_id, raw in rows:
-            _require(obligation_key is not None, "PROJECT_RESERVATION_INVALID")
-            saved = _ProjectReservation.read(raw, chat_id)
-            if saved.phase == "UI_TURN_OBSERVED":
-                continue
-            frozen = journal._read_continuity_packet(db, packet_id)
-            _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
+        for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
             if saved.phase == "PRE_SEND" and saved._withdrawn_scope is None and saved.selection == selection:
-                demand = journal._read_decision_demand(db, decision_id)
+                demand = journal._read_decision_demand(db, frozen.decision_id)
                 if (_project_packet(txn, demand) == frozen
                         and _current_project_issue_demand(txn, runtime, demand, checked_issues)
                         and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)):
                     eligible.append((frozen, saved))
                     continue
-            unfinished.append((frozen, saved))
+            unfinished.append(saved)
 
         for decision_id, in _unreserved_project_demands(db, has_wakes):
             demand = journal._read_decision_demand(db, decision_id)
@@ -8254,8 +8271,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)):
                 eligible.append((packet, None))
                 break
-        if not eligible and not unfinished:
-            return waiting
+        if not eligible:
+            if not unfinished:
+                return waiting
+            if all(saved.phase == "SEND_RESERVED" for saved in unfinished):
+                return _unresolved_project_wake_result(unfinished[0], evidence)
 
         def preflight() -> None:
             _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
@@ -8343,17 +8363,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             else:
                 documents.pop(packet.decision_id, None)
 
-        for frozen, saved in unfinished:
-            if saved.phase == "PRE_SEND":
-                result = Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=True)
-            elif saved.browser is not None and saved.browser != browser:
-                result = Result("UNKNOWN_EFFECT", "PROJECT_BROWSER_RECONCILE_REQUIRED", evidence, replayed=True)
-            else:
-                result = _reconcile_project_wake(txn, adapter, frozen, saved, guard, selection=selection)
-            if result.status == "UI_TURN_OBSERVED":
-                return result
-            if outcome.status != "UNKNOWN_EFFECT":
-                outcome = result
+        for saved in unfinished:
+            if outcome.status == "UNKNOWN_EFFECT":
+                break
+            outcome = _unresolved_project_wake_result(saved, evidence)
         return outcome
 
 
