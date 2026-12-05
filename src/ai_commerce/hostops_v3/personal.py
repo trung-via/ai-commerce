@@ -3729,6 +3729,20 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
             observed = _parse_supervisor_intent(raw_run, require_instance=True)
             if observed is None or runtime._project_issue_run_config_pin(config, root, owner, observed) != pin:
                 deny(failure)
+        # A bound WRITE must be admitted before the caller can approve that
+        # distinct Issue. The same tick fence covers publication and admission.
+        # A lost reply reconciles exact existing admissions without replay.
+        if ("owner_decision_ingress" in params
+                and raw["ui_delivery"]["standing_issue"]["title_prefix"] == "[HOSTOPS WRITE] "):
+            current = runtime._read_runtime_config(config, root, registration_only=True)
+            selected = runtime._parse_owner_decision_bindings(params["owner_decision_ingress"])
+            actual = runtime._owner_decision_bindings(current)
+            if any(actual.get(key) != binding for key, binding in selected.items()):
+                deny("PROJECT_ISSUE_BINDING_CONFLICT")
+            runtime._verify_project_issue_bindings(current, tuple(selected.values()), approved, admit_writes=True)
+            recheck()
+            if runtime._read_owned_json_snapshot(config, root)[1] != after:
+                deny("LOCAL_CONFIG_CHANGED")
         return runtime._PROJECT_ISSUE_CONFIG_CODES[next(iter(params))]
 
 

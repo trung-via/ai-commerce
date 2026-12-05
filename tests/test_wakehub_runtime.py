@@ -13442,7 +13442,8 @@ def project_issue_ingress(ingress, monkeypatch):
             ("9910b6f249f50dbf21110f445cb0b40d6ea56a8b", "4bbd9836bd91a1fe694f375aae696ea200df1a24")
         )
         if composed_source:
-            workflow_blob = "13fe5a097a60b2ad88061eed128468a688d28d64"
+            workflow_bytes = (Path(r.__file__).resolve().parents[3] / workflow).read_bytes().replace(b"\r\n", b"\n")
+            workflow_blob = hashlib.sha1(f"blob {len(workflow_bytes)}\0".encode("ascii") + workflow_bytes).hexdigest()
             path = Path(r.__file__).resolve().parents[1] / "hostops_v3" / "personal.py"
             source_bytes = path.read_bytes().replace(b"\r\n", b"\n")
             native_blob = hashlib.sha1(f"blob {len(source_bytes)}\0".encode("ascii") + source_bytes).hexdigest()
@@ -13529,6 +13530,39 @@ def test_binding_publication_requires_authenticated_issue_and_prior_request_cust
     with pytest.raises(r.RuntimeHold, match=code):
         r._verify_project_issue_bindings(f.runtime(), added, approved)
     assert f.journal.path.read_bytes() == prior
+
+
+@pytest.mark.parametrize("early_approval", [False, True])
+def test_write_binding_publication_admits_before_ack_and_reconciles_without_effect(project_issue_ingress, early_approval):
+    f = project_issue_ingress
+    pin = f.bind(operation="git_sync_main", bound=True)
+    runtime = f.runtime()
+    binding = r._owner_decision_bindings(runtime)[pin.execution_id]
+    args = (runtime, (binding,), "2026-12-05T00:00:03Z")
+    if early_approval:
+        f.publish(pin)
+        with pytest.raises(r.RuntimeHold, match="HOSTOPS_PREBINDING_UNPROVEN"):
+            r._verify_project_issue_bindings(*args, admit_writes=True)
+        assert f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner) == ()
+        assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+        return
+    r._verify_project_issue_bindings(*args, admit_writes=True)
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        proof, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (pin.identity.key,)).fetchone()
+        assert json.loads(proof)["operation_id"] == pin.intent.operation_id
+        assert json.loads(proof)["receipt"] is None
+    assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+    receipt = f.publish(pin)
+    assert json.loads(proof)["admitted_at"] < r._timestamp(receipt.approval["created_at"])
+    # Lost binding-publication reply after approval: read exact existing proof,
+    # do not re-admit, re-authorize or reconcile the WRITE effect here.
+    r._verify_project_issue_bindings(*args, admit_writes=True)
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        assert db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                          (pin.identity.key,)).fetchone() == (proof,)
+    assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
+    assert pin.submit(receipt_comment_id=703).operation.state == "OBSERVED_COMPLETION"
 
 
 def test_exact_project_issue_composes_execution_coverage_preview_and_revalidation(project_issue_ingress):

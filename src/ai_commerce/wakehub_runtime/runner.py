@@ -94,13 +94,17 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("13fe5a097a60b2ad88061eed128468a688d28d64", "d10a7d13c70e963b79ccdc60d4e5341464457202"),
     # The current publication contract remains compatible with existing operations.
     ("13fe5a097a60b2ad88061eed128468a688d28d64", "392a3cf6b750526c577486b1f567f956044ed49b"),
+    # Brain-protected I03 final workflow and native producer.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
     ("9910b6f249f50dbf21110f445cb0b40d6ea56a8b", "4bbd9836bd91a1fe694f375aae696ea200df1a24"),
 }) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
-# Brain adds the exact producer pair after protected workflow publication is reviewed.
-_HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset()
+# Only the reviewed I03 protected publisher may attest configuration updates.
+_HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
+})
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
     "owner_decision_ingress": "PROJECT_ISSUE_BINDINGS_CONFIGURED",
@@ -9256,7 +9260,10 @@ def _project_issue_config_delta(config: Path, root: Path, owner: tuple[Path, int
 
 
 def _verify_project_issue_bindings(runtime: _RuntimeConfig, added: tuple[_OwnerDecisionBinding, ...],
-                                   approved: str) -> None:
+                                   approved: str, *, admit_writes: bool = False) -> None:
+    # Publication uses this same exact-source check again under the existing
+    # tick mutex, then admits the selected WRITE before acknowledging binding.
+    # Reconciliation of a committed binding must not repeat an effect.
     journal = runtime.journal
     with journal._registered_snapshot(runtime.registration, runtime.principal) as (_, execution, _, _):
         _require(execution or not added, "EXECUTION_REQUEST_UNKNOWN")
@@ -9278,8 +9285,28 @@ def _verify_project_issue_bindings(runtime: _RuntimeConfig, added: tuple[_OwnerD
             request, intent = journal._project_issue_request(db, binding, operation)
             _require(request.objective == _issue_objective(binding),
                      "PROJECT_ISSUE_ASSESSMENT_REQUEST_DRIFT")
-            _require(not db.execute("SELECT 1 FROM execution_source_events WHERE source_key=?",
-                                    (binding.identity.key,)).fetchone(), "PROJECT_ISSUE_BINDING_CONFLICT")
+            saved = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                               (binding.identity.key,)).fetchone()
+            if admit_writes:
+                _require(operation in (_HOSTOPS_SYNC, _HOSTOPS_DEPLOY) and intent is not None,
+                         "HOSTOPS_OPERATION_UNBOUND")
+                if saved is not None:
+                    stored, _, record, _ = journal._read_execution_source(db, binding.identity, runtime.registration,
+                                                                          saved[0])
+                    proof = _decode_unique(saved[0])
+                    _validate_project_issue_proof(proof)
+                    _require(stored == binding.identity
+                             and record["event"]["payload_sha256"] == event.payload_sha256
+                             and proof["scope_sha256"] == authority.project_issue_scope()
+                             and proof["binding_sha256"] == binding.scope_sha256
+                             and proof["request_sha256"] == binding.request_sha256
+                             and proof["body_sha256"] == binding.body_sha256
+                             and proof["execution_id"] == binding.execution_id
+                             and proof["operation_id"] == intent.operation_id
+                             and proof["hostops"] == operation, "PROJECT_ISSUE_BINDING_CONFLICT")
+                    continue
+            else:
+                _require(saved is None, "PROJECT_ISSUE_BINDING_CONFLICT")
             if operation in (_HOSTOPS_SYNC, _HOSTOPS_DEPLOY):
                 _require(intent is not None and intent.state == "PENDING_INTENT"
                          and not journal._owner_operation_retired(db, intent.operation_id),
@@ -9287,6 +9314,13 @@ def _verify_project_issue_bindings(runtime: _RuntimeConfig, added: tuple[_OwnerD
         if operation in (_HOSTOPS_SYNC, _HOSTOPS_DEPLOY):
             receipt, already_approved = source._project_hostops_comments(issue)
             _require(receipt is None and not already_approved, "HOSTOPS_PREBINDING_UNPROVEN")
+            if admit_writes:
+                # This only records source custody, not WRITE authority or an
+                # observed completion. Receipt reconciliation still requires
+                # the original admission strictly before actual WRITE approval.
+                admitted = journal._admit_project_issue(authority, event, operation, None, request_decision=False)
+                _require(admitted.operation is not None and admitted.operation.state == "PENDING_INTENT"
+                         and admitted.classification == "UNCLASSIFIED", "HOSTOPS_PREBINDING_UNPROVEN")
 
 
 def _project_owner_setup(enrollment: Path | None, root: Path, sid: str, prior: _RuntimeConfig | None,

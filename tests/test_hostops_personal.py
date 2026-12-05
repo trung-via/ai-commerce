@@ -191,6 +191,8 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         ):
             with self.dispatch(mode, operation) as (payload, env, output), \
                  patch.object(hostops, handler, return_value=outcome):
+                if outcome.get("code") == "PROJECT_EF02_SCOPE_CONFIGURED":
+                    payload["issue"]["body"] = event(mode, operation, {"standing_ef02": hostops._PROJECT_EF02_SELECTION})["issue"]["body"]
                 self.assertEqual(self.run_main(mode, payload, output), 0 if outcome["status"] == "OBSERVED" else 2)
                 raw = output.read_text(encoding="utf-8")
                 row = json.loads(raw)
@@ -229,6 +231,54 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                 else:
                     reject_case("forged_observed", lambda b: b.update(
                         raw=encode({**json.loads(b["raw"]), "status": "OBSERVED", "code": "UNRELATED_HOLD"})))
+
+        # Actual protected publisher: exact new configuration shapes and outcomes.
+        grant = {"standing_issue": {"repository_id": self.REPO_ID, "creator_id": self.OWNER_ID,
+                                    "title_prefix": "[HOSTOPS WRITE] "}}
+        binding = {"execution_id": "a" * 32, "issue_id": 99, "issue_number": 18,
+                   "request_sha256": "b" * 64, "source_sha256": "c" * 64, "body_sha256": "d" * 64,
+                   "continuation_consumer": None, "request_decision": False}
+        append = {"owner_decision_ingress": {"schema": "WakeHubOwnerDecisionReceipt.v1",
+                  "repository_id": self.REPO_ID, "owner_id": self.OWNER_ID, "bindings": [binding]}}
+        for params, code in ((grant, "PROJECT_ISSUE_SCOPE_CONFIGURED"),
+                             (append, "PROJECT_ISSUE_BINDINGS_CONFIGURED")):
+            native = hostops._supervisor_receipt(code, 17, self.SHA)
+            with self.dispatch("write", "deploy_wakehub_supervisor") as (payload, env, output), \
+                 patch.object(hostops, "_deploy_protected_supervisor", return_value=native):
+                payload["issue"]["body"] = event("write", "deploy_wakehub_supervisor", params)["issue"]["body"]
+                self.assertEqual(self.run_main("write", payload, output), 0)
+                raw = output.read_text(encoding="utf-8")
+                row = json.loads(raw)
+                ctx = {"eventName": "issue_comment", "actor": hostops.OWNER, "ref": env["GITHUB_REF"],
+                       "sha": self.SHA, "repo": {"owner": hostops.OWNER, "repo": "ai-commerce"},
+                       "issue": {"number": 17}, "payload": payload}
+                case = {"name": code, "ctx": ctx, "env": {**env, "HOSTOPS_BOUND_RECEIPT_FRESH": "true",
+                        "GITHUB_WORKSPACE": str(MODULE.parents[3])}, "file": output.name,
+                        "raw": raw, "expected": row, "accept": True}
+                cases.append(case)
+                for other in ("SUPERVISOR_STARTED_HEALTH_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
+                              "PROJECT_ISSUE_BINDINGS_CONFIGURED" if params == grant else "PROJECT_ISSUE_SCOPE_CONFIGURED"):
+                    bad = copy.deepcopy(case)
+                    bad.update(name=code + "_wrong_" + other, accept=False, raw=encode(dict(row, code=other)))
+                    cases.append(bad)
+                bad = copy.deepcopy(case)
+                bad.update(name=code + "_private", accept=False, raw=encode(dict(row, bindings=[binding])))
+                cases.append(bad)
+                bad = copy.deepcopy(case)
+                bad.update(name=code + "_wrong_params", accept=False)
+                body = event("write", "deploy_wakehub_supervisor",
+                             dict(params, arbitrary_config=True))["issue"]["body"]
+                bad["ctx"]["payload"]["issue"]["body"] = body
+                bad["raw"] = encode(dict(row, request_sha256=hashlib.sha256(body.encode()).hexdigest()))
+                cases.append(bad)
+                bad = copy.deepcopy(case)
+                bad.update(name=code + "_invalid_selection", accept=False)
+                invalid = copy.deepcopy(params)
+                next(iter(invalid.values()))["repository_id"] = 42
+                body = event("write", "deploy_wakehub_supervisor", invalid)["issue"]["body"]
+                bad["ctx"]["payload"]["issue"]["body"] = body
+                bad["raw"] = encode(dict(row, request_sha256=hashlib.sha256(body.encode()).hexdigest()))
+                cases.append(bad)
 
         # Preserve the complete pre-existing supervisor native outcome matrix.
         # These operations are no longer eligible for the legacy sanitizer.
