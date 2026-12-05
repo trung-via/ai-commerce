@@ -2206,6 +2206,332 @@ const script = fs.readFileSync(process.argv[2],'utf8');
         self.assertIn("R7C_VERIFIED_CASES=" + str(len(cases)), completed.stdout)
 
 
+class WakeHubOperationalSnapshotTests(unittest.TestCase):
+    SHA = "4" * 40
+    SECRET = "PRIVATE-SNAPSHOT-SENTINEL"
+    OP = "wakehub_operational_snapshot"
+
+    def setUp(self):
+        from ai_commerce.wakehub_runtime import runner
+
+        self.runtime = runner
+        local = tempfile.TemporaryDirectory()
+        self.addCleanup(local.cleanup)
+        self.local = Path(local.name).resolve()
+        self.path = self.local / "journal.sqlite3"
+        self.root = self.local / "checkout"
+        self.root.mkdir()
+        self.db = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(self.db.close)
+        self.db.execute(f"PRAGMA application_id={runner._APP_ID}")
+        self.db.execute("PRAGMA user_version=3")
+        self.db.execute(runner._PROJECT_WAKE_TABLE)
+        self.selection = runner.ProjectSelection("g-p-test-project", self.SECRET)
+
+    def write_reservation(self, decision_id, packet_id, phase, **fields):
+        saved = self.runtime._ProjectReservation(self.selection, phase, **fields)
+        self.db.execute("INSERT INTO project_wakes VALUES (?, ?, ?, ?)",
+                        (decision_id, packet_id, self.selection.chat_id(saved.chat_url), saved.record()))
+
+    def collect(self, owner="owner"):
+        from ai_commerce.hostops_v3 import security
+
+        probes = {
+            "task": "TASK_READY", "history": "HIST_NEVER_RAN", "log": "LOG_UNAVAILABLE",
+            "health": "HEALTH_ABSENT", "status": "OBSERVED",
+        }
+        ef02 = dict(task_state="Ready", listener_process_count=1, task_interactive=True,
+                    hidden_launcher_configured=True)
+        cdp = {
+            "status": "OBSERVED", "code": "NO_LISTENER", "listener_count": 0, "loopback_count": 0,
+            "unexpected_binding_count": 0, "chrome_owned_loopback_count": 0, "same_session_chrome_count": 0,
+            "devtools_protocol_ok": None, "infrastructure_ready": False,
+        }
+        with patch.object(security, "windows_identity", return_value=(owner, False)), \
+             patch.object(acquisition, "_native_local_app_data", return_value=self.local), \
+             patch.object(hostops, "_wake_project_journal_path", return_value=self.path), \
+             patch.object(hostops, "ROOTS", {"workspace": self.root}), \
+             patch.object(self.runtime, "_private_identity", return_value=owner), \
+             patch.object(hostops, "_wake_supervisor_observation", return_value=probes), \
+             patch.object(hostops, "_cdp_9444_topology", return_value=cdp), \
+             patch.object(hostops, "_runner_runtime_inventory", return_value={"runners": [ef02] * 3}), \
+             patch.object(hostops.time, "time_ns", return_value=1_800_000_000_000_000_000):
+            return hostops._collect_wakehub_operational_snapshot(17, self.SHA)
+
+    def test_live_wal_reads_recent_current_and_retained_without_writing(self):
+        self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        self.db.execute("PRAGMA wal_autocheckpoint=0")
+        chat = f"https://chatgpt.com/g/{self.selection.project_id}/c/00000000-0000-0000-0000-000000000017"
+        self.write_reservation("1" * 64, "a" * 64, "CREATE_RESERVED")
+        self.write_reservation("2" * 64, "b" * 64, "TARGET_BOUND", chat_url=chat)
+        self.write_reservation("3" * 64, "c" * 64, "UI_TURN_OBSERVED", chat_url=chat.replace("17", "18"),
+                               document="a" * 64, turn_ref=self.SECRET)
+        self.write_reservation("4" * 64, "d" * 64, "SEND_RESERVED", document="b" * 64,
+                               payload_sha256="c" * 64, native_staging=True)
+        self.write_reservation("5" * 64, "e" * 64, "PRE_SEND", opening=True, payload_sha256="c" * 64)
+        paths = (self.path, self.path.with_name("journal.sqlite3-wal"))
+        before = tuple(path.read_bytes() for path in paths)
+        names = {path.name for path in self.local.iterdir()}
+        receipt = self.collect()
+        journal = receipt["wakehub_snapshot"]["journal"]
+        self.assertEqual(journal["status"], "OBSERVED")
+        self.assertEqual(journal["tables"]["decision_demands"], "ABSENT")
+        self.assertEqual([row["phase"] for row in journal["recent"]],
+                         ["PRE_SEND", "SEND_RESERVED", "UI_TURN_OBSERVED", "TARGET_BOUND", "CREATE_RESERVED"])
+        self.assertTrue(journal["recent"][0]["opening"])
+        self.assertEqual(journal["recent"][1]["effect"], "SEND_FENCE")
+        self.assertTrue(journal["recent"][1]["native_staging"])
+        self.assertTrue(journal["recent"][2]["turn_ref_present"])
+        self.assertEqual(journal["project_agy"], "NOT_OBSERVED")
+        self.assertEqual(journal["project_timing"], "UNAVAILABLE")
+        self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+        self.assertNotIn(chat, hostops._wake_json(receipt))
+        self.assertEqual(self.collect(), receipt)
+        self.assertEqual(tuple(path.read_bytes() for path in paths), before)
+        self.assertEqual({path.name for path in self.local.iterdir()}, names)
+
+    def test_exact_packet_decision_operation_and_source_event_correlation(self):
+        r = self.runtime
+        for ddl in (r._DECISION_TABLES["decision_demands"], r._DECISION_TABLES["decision_proposals"],
+                    r._DECISION_TABLES["decision_outbox"], r._CONTINUITY_TABLES["continuity_packets"],
+                    r._SOURCE_TABLE, r._TABLES["events"], r._EXECUTION_TABLES["execution_source_events"],
+                    r._EXECUTION_TABLES["execution_requests"]):
+            self.db.execute(ddl)
+        identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 102, 1)
+        alias = r.ExecutionAlias("ef02_attempt", (r.REPOSITORY, "batch", "action", "attempt"))
+        proof = {
+            "repository": r.REPOSITORY, "run_id": 102, "run_attempt": 1, "batch_id": "batch",
+            "actions": [{"action_id": "action", "attempt_id": "attempt", "status": "EXECUTION_UNKNOWN",
+                         "private": self.SECRET}],
+        }
+        coverage = r.DecisionCoverage(identity, "7" * 64, alias, r.digest(proof))
+        demand = r.DecisionDemand("a" * 32, "consumer", "obligation", "revision", (coverage,), "DECISION_NEEDED")
+        operation = r.NextOperation("consumer", "scope", "child", self.SECRET,
+                                    r.EffectIdentity("namespace", "resource", "scope"))
+        intent = r.Journal._admit_decision_operation(self.db, operation)
+        self.assertNotEqual(intent.execution_id, demand.execution_id)
+        proposal = r.DecisionProposal(demand.decision_id, 1, "1" * 64, next_operation=operation)
+        decision_sha, checkpoint = r.Journal._decision_commitments(demand, proposal)
+        packet = r.ContinuityPacket(demand.execution_id, demand.decision_id, checkpoint,
+                                    json.dumps({"private": self.SECRET}))
+        self.db.execute("INSERT INTO decision_demands VALUES (?, ?, ?)",
+                        (demand.decision_id, demand.obligation_key, json.dumps(asdict(demand), sort_keys=True)))
+        self.db.execute("INSERT INTO continuity_packets VALUES (?, ?, ?, ?, ?)",
+                        (packet.packet_id, packet.execution_id, packet.decision_id, packet.checkpoint, packet.context))
+        self.db.execute("INSERT INTO decision_proposals VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (demand.decision_id, 1, checkpoint, None, proposal.proposal_sha256, decision_sha,
+                         intent.operation_id))
+        self.db.execute("UPDATE decision_outbox SET state='UNKNOWN' WHERE operation_id=?", (intent.operation_id,))
+        self.db.execute("INSERT INTO source_identities VALUES (?, ?, ?)",
+                        (identity.key, coverage.event_key, json.dumps(asdict(identity))))
+        self.db.execute("INSERT INTO execution_source_events VALUES (?, ?)", (identity.key, json.dumps(proof)))
+        record = {
+            "event": {"payload_sha256": coverage.payload_sha256}, "status": "UNKNOWN_EFFECT",
+            "code": "AGY_TIMEOUT", "evidence": {"local_send": {"agy_attempt": {"code": "AGY_TIMEOUT", "elapsed_ms": 50}}},
+        }
+        self.db.execute("INSERT INTO events VALUES (?, ?, ?, 1, 1, ?)",
+                        (coverage.event_key, self.SECRET, self.SHA, json.dumps(record)))
+        self.write_reservation(demand.decision_id, packet.packet_id, "SEND_RESERVED",
+                               document="a" * 64, payload_sha256="b" * 64)
+
+        receipt = self.collect()
+        journal = receipt["wakehub_snapshot"]["journal"]
+        row, = journal["recent"]
+        self.assertEqual((row["correlation"], row["execution_id"], row["operation_correlation"], row["operation_id"],
+                          row["operation_execution_id"], row["operation_state"]),
+                         ("MATCHED", demand.execution_id, "MATCHED", intent.operation_id, intent.execution_id, "UNKNOWN"))
+        source, = journal["events"]
+        self.assertEqual((source["state"], source["ef02_action_state"], source["agy"], source["agy_elapsed_ms"]),
+                         ("UNKNOWN_EFFECT", "EXECUTION_UNKNOWN", "UNKNOWN", 50))
+        self.assertEqual(journal["project_agy"], "NOT_OBSERVED")
+        self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+
+        def assert_unproven(state):
+            observed = self.collect()["wakehub_snapshot"]["journal"]
+            current, = observed["recent"]
+            self.assertEqual(current["operation_correlation"], state)
+            self.assertIsNone(current["operation_id"])
+            self.assertIsNone(current["operation_state"])
+            self.assertEqual(current["correlation"], "MATCHED")
+            self.assertEqual(observed["events"], [source])
+
+        self.db.execute("UPDATE decision_outbox SET contract=? WHERE operation_id=?", (self.SECRET, intent.operation_id))
+        assert_unproven("MALFORMED")
+        self.db.execute("UPDATE decision_outbox SET contract=? WHERE operation_id=?",
+                        (json.dumps(asdict(operation), sort_keys=True), intent.operation_id))
+        unrelated = r.Journal._admit_decision_operation(
+            self.db, r.NextOperation("consumer", "wrong-scope", "child", self.SECRET))
+        self.db.execute("UPDATE decision_proposals SET operation_id=?", (unrelated.operation_id,))
+        assert_unproven("MALFORMED")
+        self.db.execute("UPDATE decision_proposals SET operation_id=?", (intent.operation_id,))
+        self.db.execute("DELETE FROM execution_requests WHERE execution_id=?", (intent.execution_id,))
+        assert_unproven("MISSING")
+        self.db.execute("DROP TABLE execution_requests")
+        assert_unproven("UNAVAILABLE")
+
+        self.db.execute("UPDATE source_identities SET event_key=?", ("8" * 64,))
+        journal = self.collect()["wakehub_snapshot"]["journal"]
+        self.assertEqual(journal["recent"][0]["event_correlation"], "UNCORRELATED")
+        self.assertEqual(journal["events"], [])
+
+    def test_project_diagnostic_requires_exact_live_reservation_and_payload(self):
+        from ai_commerce.remote import local_completion_handoff
+
+        r = self.runtime
+        owner = local_completion_handoff._windows_process_sid() if os.name == "nt" else "owner"
+        self.selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+        self.db.execute(r._DECISION_TABLES["decision_demands"])
+        self.db.execute(r._CONTINUITY_TABLES["continuity_packets"])
+        identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 102, 1)
+        alias = r.ExecutionAlias("ef02_attempt", (r.REPOSITORY, "batch", "action", "attempt"))
+        coverage = r.DecisionCoverage(identity, "7" * 64, alias, "8" * 64)
+        demand = r.DecisionDemand("a" * 32, "consumer", "obligation", "revision", (coverage,), "DECISION_NEEDED")
+        packet = r.ContinuityPacket(demand.execution_id, demand.decision_id, "b" * 64, json.dumps({"private": self.SECRET}))
+        self.db.execute("INSERT INTO decision_demands VALUES (?, ?, ?)",
+                        (demand.decision_id, demand.obligation_key, json.dumps(asdict(demand), sort_keys=True)))
+        self.db.execute("INSERT INTO continuity_packets VALUES (?, ?, ?, ?, ?)",
+                        (packet.packet_id, packet.execution_id, packet.decision_id, packet.checkpoint, packet.context))
+        payload = r.bytes_digest(self.SECRET.encode("ascii"))
+        self.write_reservation(demand.decision_id, packet.packet_id, "SEND_RESERVED",
+                               document="d" * 64, payload_sha256=payload)
+        reservation_id = r._ProjectReservation.id_for(packet, self.selection)
+        request = r._ProjectDoorbell(None, self.selection, reservation_id, self.SECRET.encode("ascii"))
+        saved = r._ProjectReservation(self.selection, "SEND_RESERVED", document="d" * 64, payload_sha256=payload)
+        txn = SimpleNamespace(journal=r.Journal(self.path, self.root), owner=owner)
+        diagnostic = r._ProjectWakeDiagnostic(txn, request, packet, saved)
+        now = 1_800_000_000_000
+
+        def observe():
+            return self.collect(owner)["wakehub_snapshot"]["journal"]
+
+        self.assertEqual(observe()["project_agy"], "NOT_OBSERVED")
+        with patch.object(r, "_private_identity", return_value=owner), \
+             patch.object(r, "time_ns", side_effect=((now - 2) * 10**6, (now - 1) * 10**6, now * 10**6)), \
+             patch.object(r, "monotonic_ns", side_effect=(0, 12_000_000)):
+            with r._project_wake_timing(request.event_key, "PREFLIGHT", diagnostic) as (note, finish):
+                note("T05_COMPOSER_READY")
+                finish("READY")
+            diagnostic.record_agy(None)
+            pending = observe()
+            self.assertEqual(pending["project_agy"], "CALL_PENDING")
+            self.assertIsNone(pending["project_diagnostic"]["agy"]["code"])
+            diagnostic.record_agy(r._AgyOutcome("AGY_TIMEOUT", 123))
+
+        journal = observe()
+        evidence = journal["project_diagnostic"]
+        self.assertEqual((evidence["reservation_id"], evidence["payload_sha256"]), (reservation_id, payload))
+        self.assertEqual(evidence["phases"], {
+            "PREFLIGHT": {"observed_at_ms": now - 2, "status": "READY", "elapsed_ms": {"T05_COMPOSER_READY": 12}},
+        })
+        self.assertEqual(evidence["agy"], {"call_boundary_at_ms": now - 1, "observed_at_ms": now,
+                                          "status": "UNKNOWN", "code": "AGY_TIMEOUT", "elapsed_ms": 123})
+        path = self.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+        self.assertNotIn(self.SECRET, path.read_text(encoding="ascii"))
+        self.assertNotIn(self.SECRET, hostops._wake_json(journal))
+        receipt = self.collect(owner)
+        receipt["wakehub_snapshot"]["journal"]["project_agy"] = "INVOKED"
+        receipt["wakehub_snapshot"]["journal"]["project_diagnostic"]["agy"]["status"] = "INVOKED"
+        with self.assertRaisesRegex(hostops.Denied, "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+            hostops._validate_wakehub_operational_snapshot(receipt)
+
+        for field in ("decision_id", "packet_id", "reservation_id", "payload_sha256"):
+            path.write_text(json.dumps(dict(evidence, **{field: "0" * 64})), encoding="ascii")
+            with self.subTest(field=field):
+                self.assertIsNone(observe()["project_diagnostic"])
+        stale = copy.deepcopy(evidence)
+        stale["phases"]["PREFLIGHT"]["observed_at_ms"] -= r._PROJECT_DIAGNOSTIC_MAX_AGE_MS + 1
+        fabricated = copy.deepcopy(evidence)
+        fabricated["phases"]["PREFLIGHT"]["elapsed_ms"]["T06_INSERTED"] = 13
+        for raw in (json.dumps(stale), json.dumps(fabricated), json.dumps(evidence)[:-1],
+                    json.dumps(dict(evidence, raw=self.SECRET)), " " * (r._PROJECT_DIAGNOSTIC_LIMIT + 1)):
+            path.write_text(raw, encoding="ascii")
+            journal = observe()
+            self.assertIsNone(journal["project_diagnostic"])
+            self.assertEqual(journal["recent"][0]["effect"], "SEND_FENCE")
+            self.assertEqual(journal["project_timing"], "UNAVAILABLE")
+
+    def test_wal_without_sidecars_is_not_opened_or_repaired(self):
+        self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        self.db.close()
+        before = self.path.read_bytes()
+        names = {item.name for item in self.local.iterdir()}
+        self.assertEqual(self.collect()["wakehub_snapshot"]["journal"]["status"], "WAL_SIDECARS_UNAVAILABLE")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual({item.name for item in self.local.iterdir()}, names)
+
+    def test_summary_bound_and_malformed_record_preserve_other_observations(self):
+        for number in range(40):
+            self.write_reservation(f"{number:064x}", f"{number + 80:064x}", "PRE_SEND", payload_sha256="c" * 64)
+        self.db.execute("INSERT INTO project_wakes VALUES (?, ?, NULL, ?)", ("d" * 64, "e" * 64, self.SECRET))
+        receipt = self.collect()
+        snap = receipt["wakehub_snapshot"]
+        self.assertEqual(len(snap["journal"]["recent"]), 4)
+        self.assertEqual(snap["journal"]["unresolved"], {
+            "scanned": 32, "malformed": 1, "truncated": True,
+            "counts": {"PRE_SEND": 31, "CREATE_RESERVED": 0, "TARGET_BOUND": 0, "SEND_RESERVED": 0},
+        })
+        self.assertEqual(snap["supervisor"]["log"], "LOG_UNAVAILABLE")
+        self.assertLessEqual(len(hostops._wake_json(receipt).encode("ascii")) + 1, 8192)
+        self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+
+    def test_absent_malformed_unsupported_and_locked_journal(self):
+        self.db.execute("PRAGMA user_version=99")
+        self.assertEqual(self.collect()["wakehub_snapshot"]["journal"]["status"], "UNSUPPORTED")
+        self.db.execute("PRAGMA user_version=3")
+        self.db.execute("BEGIN EXCLUSIVE")
+        try:
+            self.assertEqual(self.collect()["wakehub_snapshot"]["journal"]["status"], "LOCKED")
+        finally:
+            self.db.execute("ROLLBACK")
+        self.db.close()
+        self.path.write_text(self.SECRET, encoding="utf-8")
+        self.assertEqual(self.collect()["wakehub_snapshot"]["journal"]["status"], "MALFORMED")
+        self.path.unlink()
+        receipt = self.collect()
+        snap = receipt["wakehub_snapshot"]
+        self.assertEqual(snap["journal"]["status"], "ABSENT")
+        self.assertEqual(snap["cdp_9444"]["code"], "NO_LISTENER")
+        self.assertEqual(snap["supervisor"]["health"], "HEALTH_ABSENT")
+        self.assertEqual(snap["ef02"]["ef02_01"]["listener_count"], 1)
+        self.assertFalse(self.path.exists())
+
+    def test_valid_receipt_and_strict_negative_shapes(self):
+        self.write_reservation("1" * 64, "2" * 64, "PRE_SEND", payload_sha256="a" * 64)
+        receipt = self.collect()
+        self.assertEqual(hostops._validate_wakehub_operational_snapshot(receipt), receipt)
+        for section, field, value in (
+            ("journal", "raw", self.SECRET), ("journal", "project_timing", "T06_INSERTED"),
+            ("supervisor", "health", self.SECRET), ("cdp_9444", "listener_count", True),
+            ("ef02", "manifest_9444", self.SECRET),
+        ):
+            forged = copy.deepcopy(receipt)
+            forged["wakehub_snapshot"][section][field] = value
+            with self.subTest(section=section, field=field), self.assertRaisesRegex(
+                    hostops.Denied, "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+                hostops._validate_wakehub_operational_snapshot(forged)
+        receipt["wakehub_snapshot"]["journal"]["recent"][0]["effect"] = "SEND_FENCE"
+        with self.assertRaisesRegex(hostops.Denied, "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+            hostops._validate_wakehub_operational_snapshot(receipt)
+
+    def test_operation_requires_empty_read_parameters_and_phase_b_dispatch(self):
+        for params in ({"path": "C:/private"}, {"port": 9444}, {"limit": 5}):
+            with self.subTest(params=params), self.assertRaisesRegex(hostops.Denied, "INVALID_PARAMETERS"):
+                hostops.parse_event(event("read", self.OP, params), "read")
+        payload = event("read", self.OP, {})
+        request = hostops.parse_event(payload, "read")
+        with self.assertRaisesRegex(hostops.Denied, "PROTECTED_HOSTOPS_ONLY"):
+            hostops.perform(request)
+        with self.assertRaises(hostops.Denied):
+            hostops.parse_event(event("write", self.OP, {}), "write")
+        event_path, output = self.local / "event.json", self.local / "receipt.json"
+        event_path.write_text(json.dumps(payload), encoding="utf-8")
+        with patch.object(hostops, "os", SimpleNamespace(name="nt", environ={"GITHUB_EVENT_PATH": str(event_path)})), \
+             patch.object(hostops, "_collect_wakehub_operational_snapshot") as collect, ExitStack() as files:
+            self.assertEqual(hostops._run_personal_operation(SimpleNamespace(mode="read", output=str(output)), files), 2)
+        collect.assert_not_called()
+        self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["code"], "PUBLIC_TRANSPORT_GAP")
+
+
 class PersonalHostOpsContractTests(unittest.TestCase):
     @staticmethod
     def _standing_snapshot():

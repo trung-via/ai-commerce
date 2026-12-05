@@ -13684,6 +13684,100 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
         assert f.rows() == saved
 
 
+@pytest.mark.parametrize(("agy_code", "write_fails", "agy_status", "wake_status"), [
+    ("AGY_REPORTED_SEND", False, "INVOKED", "UNKNOWN_EFFECT"),
+    ("AGY_LAUNCH_NOT_ATTEMPTED", False, "NOT_INVOKED", "UI_TURN_OBSERVED"),
+    ("AGY_PERMISSION_REQUIRED", False, "HOLD", "HOLD"),
+    ("AGY_TIMEOUT", True, None, "UNKNOWN_EFFECT"),
+    ("AGY_LAUNCH_NOT_ATTEMPTED", True, None, "UI_TURN_OBSERVED"),
+])
+def test_direct_project_diagnostic_follows_call_boundaries_without_changing_custody(
+        project_wake, monkeypatch, agy_code, write_fails, agy_status, wake_status):
+    f = project_wake
+    f.save()
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
+                                               principal=f.owner)
+    reservation_id = r._ProjectReservation.id_for(packet, selection)
+    raw = {"ui_delivery": {"transport": "agy", "agy": {}}, r._PROJECT_WAKE: {"agy_skill_sha256": "a" * 64}}
+    chrome = SimpleNamespace(runtime=SimpleNamespace(raw=raw), stop=lambda: False)
+    surface = r.cdp_doorbell.LocalUISurface("b" * 64, 1900, ())
+    # The Project conversation must have a different ID from the registered Chat A.
+    chat = f"https://chatgpt.com/g/{selection.project_id}/c/00000000-0000-0000-0000-000000000040"
+    calls = []
+
+    def read_diagnostic():
+        return r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root, f.owner,
+                                               r.time_ns() // 1_000_000)
+
+    def ui(*, note_step, capture=None, before_stage=None, before_send=None, observe=False, **kwargs):
+        if observe:
+            calls.append("READBACK")
+            return r.cdp_doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED")
+        note_step("T05_COMPOSER_READY")
+        if capture is not None:
+            capture(surface)
+            return r.cdp_doorbell.LocalUISendResult("READY")
+        calls.append("NATIVE_SEND")
+        before_stage()
+        note_step("T06_INSERTED")
+        note_step("T07_SEND_ENABLED")
+        before_send()
+        note_step("T08_CLICK_CALL")
+        note_step("T10_EXACT_USER")
+        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref="fixture-turn", chat_url=chat)
+
+    def launch(runtime, config, request, *args, **kwargs):
+        calls.append("AGY")
+        assert request.event_key == reservation_id
+        if not write_fails:
+            pending = read_diagnostic()
+            assert pending["agy"]["status"] == "CALL_PENDING" and pending["agy"]["code"] is None
+            assert pending["payload_sha256"] == r.bytes_digest(request.canonical_bytes)
+            assert "T06_INSERTED" not in pending["phases"]["PREFLIGHT"]["elapsed_ms"]
+        if agy_code == "AGY_REPORTED_SEND":
+            report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
+                      "response": {"event_key": request.event_key, "outcome": "SEND_ATTEMPTED"}}
+            assert r._agy_report(0, json.dumps(report).encode(), b"private stderr", request.event_key) == agy_code
+        return r._AgyOutcome(agy_code, 12)
+
+    def denied_write(*_):
+        raise OSError("fixture diagnostic write failure")
+
+    monkeypatch.setattr(r, "_launch_agy", launch)
+    if write_fails:
+        monkeypatch.setattr(r._Transaction, "write", denied_write)
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        result = r._deliver_project_wake(txn, chrome, SimpleNamespace(project_decision_ui=ui), selection, packet,
+                                         None, lambda: None, ("1" * 64, "2" * 64, 7), False, frozenset())
+    assert result.status == wake_status, result.code
+    assert calls.count("AGY") == 1
+    saved = f.rows()[f.demand.decision_id]
+    assert saved["phase"] == {"UNKNOWN_EFFECT": "SEND_RESERVED", "UI_TURN_OBSERVED": "UI_TURN_OBSERVED",
+                              "HOLD": "PRE_SEND"}[wake_status]
+    evidence = read_diagnostic()
+    if write_fails:
+        assert evidence is None
+    else:
+        assert evidence["agy"]["status"] == agy_status and evidence["agy"]["code"] == agy_code
+        assert evidence["reservation_id"] == reservation_id and evidence["payload_sha256"] == saved["payload_sha256"]
+        serialized = json.dumps(evidence)
+        assert all(private not in serialized for private in (chat, "fixture-agy", "private stderr", "Private objective"))
+    if wake_status == "UI_TURN_OBSERVED":
+        assert calls == ["AGY", "NATIVE_SEND"]
+        if evidence is not None:
+            progress = evidence["phases"]["NATIVE_SEND"]["elapsed_ms"]
+            assert {"T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T10_EXACT_USER"} <= progress.keys()
+            assert evidence["phases"]["STANDBY"]["status"] == "READY"
+    elif wake_status == "UNKNOWN_EFFECT":
+        assert calls == ["AGY", "READBACK"]
+        if evidence is not None:
+            assert evidence["phases"]["READBACK"]["status"] == "RETURNED"
+            assert "NATIVE_SEND" not in evidence["phases"]
+    else:
+        assert calls == ["AGY"]
+
+
 @pytest.mark.parametrize(("fault", "code"), [
     (None, "AGY_REPORTED_SEND"),
     ("agy-update", "AGY_EXECUTABLE_CHANGED_DURING_ATTEMPT"),

@@ -11,7 +11,7 @@ import ast
 import asyncio
 import base64
 from collections import namedtuple
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -73,6 +73,7 @@ _PROJECT_DISPATCH = "WakeHubProjectActivation.v1"
 _PROJECT_ACTIVATION_MAX_EVENT_BYTES = 26_214_400
 _SUPERVISOR_CONFIG_PROBE = "wakehub_supervisor_config_probe"
 _SUPERVISOR_TASK_PROBE = "wakehub_supervisor_task_probe"
+_WAKEHUB_OPERATIONAL_SNAPSHOT = "wakehub_operational_snapshot"
 _BOUND_PERSONAL_RESULT_PREFIX = "personal-hostops-result-"
 _BOUND_PERSONAL_OPERATIONS = ("git_sync_main", _SUPERVISOR_DEPLOY, _SUPERVISOR_TASK_PROBE)
 _CLEAN_RUNTIME_PROBE = "clean_9444_runtime_probe"
@@ -123,6 +124,8 @@ PERSONAL_PUBLIC_FIELDS = frozenset((
     "same_session_chrome_count devtools_protocol_ok infrastructure_ready exact_chat_verified "
     "wake_sent runners diagnostics"
 ).split())
+# Phase A validates the proposed nested field independently of live ingress.
+_WAKEHUB_SNAPSHOT_FIELDS = PERSONAL_PUBLIC_FIELDS | {"wakehub_snapshot"}
 
 _WAKEHUB_ENROLLMENT_PUBLIC_FIELDS = frozenset((
     "status code operation issue_number source_sha approval_comment_id approval_channel "
@@ -223,7 +226,8 @@ def parse_event(event, mode):
     params = _dict(request["parameters"])
     operation = request["operation"]
     if mode == "read":
-        if operation in (_A10_READINESS, _CLEAN_1270_FORENSIC_READ, _SUPERVISOR_CONFIG_PROBE, _SUPERVISOR_TASK_PROBE):
+        if operation in (_A10_READINESS, _CLEAN_1270_FORENSIC_READ, _SUPERVISOR_CONFIG_PROBE,
+                         _SUPERVISOR_TASK_PROBE, _WAKEHUB_OPERATIONAL_SNAPSHOT):
             if params:
                 deny("INVALID_PARAMETERS")
             if number > 2**53 - 1:
@@ -9131,9 +9135,655 @@ def _protected_a10_readiness(issue_number):
     )
 
 
+_WAKE_PHASES = ("PRE_SEND", "CREATE_RESERVED", "TARGET_BOUND", "SEND_RESERVED", "UI_TURN_OBSERVED")
+_WAKE_EFFECTS = ("UNPROVEN", "CREATE_FENCE", "TARGET_BOUND", "SEND_FENCE", "USER_TURN_OBSERVED")
+_WAKE_RECENT_LIMIT = 5
+_WAKE_SCAN_LIMIT = 32
+_WAKE_EVENT_LIMIT = 8
+_WAKE_RECORD_LIMIT = 1_048_576  # Retained reservations can contain up to 8192 prior refs.
+_WAKE_TABLES = (
+    "project_wakes", "decision_demands", "continuity_packets", "decision_proposals",
+    "decision_outbox", "execution_requests", "execution_source_events", "source_identities", "events",
+)
+_WAKE_JOURNAL_STATES = (
+    "OBSERVED", "ABSENT", "LOCKED", "MALFORMED", "UNSUPPORTED", "UNAVAILABLE", "TIMEOUT",
+    "WAL_SIDECARS_UNAVAILABLE", "CONFIG_UNVERIFIED",
+)
+_WAKE_CORRELATION_STATES = ("MATCHED", "MISSING", "UNCORRELATED", "MALFORMED", "UNAVAILABLE")
+_WAKE_OPERATION_STATES = ("PENDING_INTENT", "RECEIVER_RESERVED", "EFFECT_RESERVED",
+                          "OBSERVED_COMPLETION", "UNKNOWN")
+_WAKE_EVENT_STATES = (
+    "PENDING", "RESERVED", "UI_TURN_OBSERVED", "USER_TURN_AUTHENTICATED", "BRAIN_CORRELATED",
+    "ACK", "BLOCKED_EXTERNAL", "FAILED", "UNKNOWN_EFFECT", "HOLD", "HOLD_DEPENDENCY",
+)
+_WAKE_EVENT_REASONS = (
+    "EVENT_PENDING", "UI_TURN_OBSERVED", "UI_TURN_RECONCILED",
+    "PROJECT_SEND_UNVERIFIED", "PROJECT_RECONCILIATION_UNVERIFIED",
+    "PROJECT_SURFACE_UNVERIFIED", "PROJECT_DRAFT_RECONCILE_REQUIRED",
+    "PROJECT_OPENING_RECONCILE_REQUIRED", "PROJECT_PINNED_DOCUMENT_RECONCILE_REQUIRED",
+    "PROJECT_RESERVATION_SCOPE_CHANGED", "PROJECT_BROWSER_RECONCILE_REQUIRED",
+    "PROJECT_STANDBY_SURFACE_CHANGED", "PROJECT_PAYLOAD_CHANGED", "PROJECT_USER_TURN_UNVERIFIED",
+    "AGY_USER_TURN_UNPROVEN",
+)
+_WAKE_CDP_STATES = (
+    "NO_LISTENER", "CLAIMANT_WITHOUT_LISTENER", "UNTRUSTED_BIND", "UNTRUSTED_OWNER",
+    "OWNER_SESSION_UNATTESTED", "TOPOLOGY_CHANGED", "CDP_PROTOCOL_FAILED", "CDP_PROTOCOL_HEALTHY",
+    "NATIVE_IMPORT_FAILED", "NATIVE_QUERY_FAILED", "NATIVE_NORMALIZATION_FAILED",
+    "NATIVE_RECHECK_QUERY_FAILED", "NATIVE_RECHECK_NORMALIZATION_FAILED", "NATIVE_RECHECK_FAILED",
+)
+
+
+def _wake_hex(value, size):
+    return type(value) is str and len(value) == size and re.fullmatch("[0-9a-f]+", value) is not None
+
+
+def _wake_count(value, maximum):
+    return type(value) is int and 0 <= value <= maximum
+
+
+def _wake_json(value):
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def _wake_agy_outcome(runtime, code):
+    if type(code) is not str:
+        return "NOT_OBSERVED"
+    if code in runtime._AGY_HISTORICAL_STANDBY:
+        return "NOT_INVOKED"
+    if code in runtime._AGY_HOLDS:
+        return "HOLD"
+    if code in ("AGY_REPORTED_SEND", "AGY_REPORTED_HOLD", "AGY_USER_TURN_UNPROVEN"):
+        return "INVOKED"
+    if code in runtime._AGY_UNCERTAIN:
+        return "UNKNOWN"
+    return "NOT_OBSERVED"
+
+
+def _wake_journal_section(status):
+    return {
+        "status": status, "tables": dict.fromkeys(_WAKE_TABLES, "UNAVAILABLE"),
+        "recent": [], "unresolved": {
+            "scanned": 0, "malformed": 0, "counts": dict.fromkeys(_WAKE_PHASES[:-1], 0),
+            "truncated": False,
+        },
+        "events": [], "events_truncated": False,
+        "project_timing": "UNAVAILABLE",
+        "project_agy": "NOT_OBSERVED",
+        "project_diagnostic": None,
+    }
+
+
+def _wake_project_journal_path(runtime, acquisition, root, local, sid):
+    config = local / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
+    journal = config.with_name("journal.sqlite3")
+    # Project activation uses this exact path and refuses another override.
+    override = os.environ.get(runtime._RUNTIME_CONFIG_ENV)
+    if override is None:
+        override = runtime._user_runtime_config(local)
+    if (override is not None and Path(override) != config or
+            runtime._private_identity(config.parent) != sid):
+        deny("CONFIG_UNVERIFIED")
+    saved = runtime._read_runtime_config(config, root, registration_only=True)
+    if (saved.principal != sid or not saved.registration.project_only or saved.project is None
+            or saved.project.project_id != runtime.cdp_doorbell._OWNER_PROJECT_ID
+            or saved.chrome_lifecycle != "demand-start" or saved.journal.path != journal
+            or Path(saved.raw["journal"]) != journal or not acquisition._no_links(journal)):
+        deny("CONFIG_UNVERIFIED")
+    return journal
+
+
+def _wake_correlated_event(db, runtime, coverage):
+    row = db.execute(
+        "SELECT events.rowid, source_identities.event_key, events.source_sha, source_identities.identity, "
+        "CASE WHEN length(CAST(record AS BLOB)) <= ? THEN record END, "
+        "CASE WHEN length(CAST(source_event AS BLOB)) <= ? THEN source_event END "
+        "FROM source_identities LEFT JOIN events USING(event_key) "
+        "LEFT JOIN execution_source_events USING(source_key) WHERE source_key=?",
+        (_WAKE_RECORD_LIMIT, _WAKE_RECORD_LIMIT, coverage.identity.key),
+    ).fetchone()
+    if row is None:
+        return None
+    order, event_key, sha, raw_identity, raw_event, raw_source = row
+    if event_key != coverage.event_key:
+        deny("UNCORRELATED")
+    if order is None:
+        return None
+    record, proof = json.loads(raw_event, object_pairs_hook=_object_unique), json.loads(
+        raw_source, object_pairs_hook=_object_unique)
+    status = record["status"]
+    if (not _wake_hex(sha, 40) or status not in _WAKE_EVENT_STATES
+            or runtime.SourceIdentity(**json.loads(raw_identity, object_pairs_hook=_object_unique)) != coverage.identity
+            or record["event"]["payload_sha256"] != coverage.payload_sha256
+            or coverage.selector not in runtime._execution_aliases(coverage.identity, proof)):
+        deny("UNCORRELATED")
+    action_state = None
+    if coverage.identity.kind == runtime._EF02:
+        if (runtime.digest(proof) != coverage.payload_sha256 or
+                (proof["repository"], proof["run_id"], proof["run_attempt"]) != (
+                    coverage.identity.repository, coverage.identity.object_id, coverage.identity.attempt)):
+            deny("UNCORRELATED")
+        _, _, action_id, attempt_id = coverage.selector.parts
+        action, = (item for item in proof["actions"]
+                   if (item["action_id"], item["attempt_id"]) == (action_id, attempt_id))
+        if action["status"] in runtime.FINAL_ACTION_STATUSES:
+            action_state = action["status"]
+    reason = record.get("code")
+    attempt = record
+    for key in ("evidence", "local_send", "agy_attempt"):
+        attempt = attempt.get(key) if type(attempt) is dict else None
+    if type(attempt) is not dict:
+        attempt = {}
+    agy_code = attempt.get("code", reason)
+    agy = _wake_agy_outcome(runtime, agy_code)
+    return order, {
+        "event_key": coverage.event_key, "source_sha": sha, "state": status,
+        "reason": reason if reason in _WAKE_EVENT_REASONS or
+        _wake_agy_outcome(runtime, reason) != "NOT_OBSERVED" else None,
+        "ef02_action_state": action_state, "agy": agy,
+        "agy_reason": agy_code if agy != "NOT_OBSERVED" else None,
+        "agy_elapsed_ms": attempt["elapsed_ms"] if agy != "NOT_OBSERVED" and
+        _wake_count(attempt.get("elapsed_ms"), 600_000) else None,
+    }
+
+
+def _wake_operation_link(db, runtime, tables, packet, demand, row):
+    if not {"decision_proposals", "decision_outbox", "execution_requests"} <= tables:
+        row["operation_correlation"] = "UNAVAILABLE"
+        return
+    try:
+        saved = db.execute(
+            "SELECT p.version, p.operation_id, o.operation_id, r.execution_id FROM decision_proposals p "
+            "LEFT JOIN decision_outbox o USING(operation_id) LEFT JOIN execution_requests r USING(execution_id) "
+            "WHERE p.decision_id=? AND p.checkpoint=?",
+            (packet.decision_id, packet.checkpoint),
+        ).fetchone()
+        if saved is None or None in saved[1:]:
+            row["operation_correlation"] = "MISSING"
+            return
+        version, operation_id, _, execution_id = saved
+        if not (_wake_hex(operation_id, 64) and _wake_hex(execution_id, 32)):
+            row["operation_correlation"] = "MALFORMED"
+            return
+        # The owner plan reader validates the outbox and execution request via
+        # _read_decision_operation, then recomputes the proposal commitments.
+        plan = runtime.Journal._read_decision_plan(db, demand, version=version)
+        intent = plan.operation
+        if ((plan.decision_id, plan.checkpoint) != (packet.decision_id, packet.checkpoint)
+                or (intent.operation_id, intent.execution_id) != (operation_id, execution_id)):
+            row["operation_correlation"] = "UNCORRELATED"
+            return
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, sqlite3.DataError):
+        row["operation_correlation"] = "MALFORMED"
+        return
+    row.update(operation_correlation="MATCHED", operation_id=intent.operation_id,
+               operation_execution_id=intent.execution_id, operation_state=intent.state)
+
+
+def _wake_reservation_links(db, runtime, tables, row, events, deadline):
+    if not {"continuity_packets", "decision_demands"} <= tables:
+        return
+    decision_id, packet_id = row["decision_id"], row["packet_id"]
+    try:
+        packet = runtime.Journal._read_continuity_packet(db, packet_id)
+        demand = runtime.Journal._read_decision_demand(db, decision_id)
+    except (Denied, ValueError, TypeError, KeyError, RecursionError):
+        row["correlation"] = "MALFORMED"
+        return
+    row["correlation"] = "MISSING"
+    if packet is None or demand is None:
+        return
+    if (packet.decision_id, packet.execution_id) != (decision_id, demand.execution_id):
+        row["correlation"] = "UNCORRELATED"
+        return
+    row.update(correlation="MATCHED", execution_id=packet.execution_id, checkpoint=packet.checkpoint)
+    _wake_operation_link(db, runtime, tables, packet, demand, row)
+
+    if {"execution_source_events", "source_identities", "events"} <= tables:
+        row["event_correlation"] = "MISSING"
+        for coverage in reversed(demand.coverage):
+            if time.monotonic() >= deadline:
+                break
+            try:
+                event = _wake_correlated_event(db, runtime, coverage)
+            except Denied as exc:
+                if row["event_correlation"] == "MISSING" and str(exc) == "UNCORRELATED":
+                    row["event_correlation"] = "UNCORRELATED"
+                elif str(exc) != "UNCORRELATED" and row["event_correlation"] != "MATCHED":
+                    row["event_correlation"] = "MALFORMED"
+                continue
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                if row["event_correlation"] != "MATCHED":
+                    row["event_correlation"] = "MALFORMED"
+                continue
+            if event is not None:
+                row["event_correlation"] = "MATCHED"
+                order, fields = event
+                events.append((order, {"decision_id": decision_id, "packet_id": packet_id, **fields}))
+    return packet
+
+
+def _wake_read_journal(db, runtime, section, events, deadline, diagnostic):
+    if (db.execute("PRAGMA application_id").fetchone() != (runtime._APP_ID,) or
+            db.execute("PRAGMA user_version").fetchone() not in ((2,), (3,))):
+        section["status"] = "UNSUPPORTED"
+        return
+    expected = {
+        **runtime._TABLES, **runtime._EXECUTION_TABLES, **runtime._CONTINUITY_TABLES,
+        **runtime._DECISION_TABLES, "project_wakes": runtime._PROJECT_WAKE_TABLE,
+        "source_identities": runtime._SOURCE_TABLE,
+    }
+    names = ",".join("?" for _ in _WAKE_TABLES)
+    found = dict(db.execute(f"SELECT name, CASE WHEN type='table' THEN sql END FROM sqlite_master "
+                            f"WHERE name IN ({names})", _WAKE_TABLES))
+    section["tables"] = {name: "ABSENT" if name not in found else
+                         "OBSERVED" if found[name] == expected[name] else "UNSUPPORTED"
+                         for name in _WAKE_TABLES}
+    tables = {name for name, state in section["tables"].items() if state == "OBSERVED"}
+    if section["tables"]["project_wakes"] == "UNSUPPORTED":
+        section["status"] = "UNSUPPORTED"
+    if "project_wakes" not in tables:
+        return
+    summary = section["unresolved"]
+    recent = db.execute(
+        "SELECT decision_id, packet_id, chat_id, "
+        "CASE WHEN length(CAST(record AS BLOB)) <= ? THEN record END "
+        "FROM project_wakes ORDER BY rowid DESC LIMIT ?",
+        (_WAKE_RECORD_LIMIT, _WAKE_SCAN_LIMIT + 1),
+    )
+    for index, (decision_id, packet_id, chat_id, raw) in enumerate(recent):
+        if time.monotonic() >= deadline:
+            section.update(status="TIMEOUT", events_truncated=True)
+            summary["truncated"] = True
+            break
+        if index == _WAKE_SCAN_LIMIT:
+            summary["truncated"] = True
+            break
+        summary["scanned"] += 1
+        try:
+            if not (_wake_hex(decision_id, 64) and _wake_hex(packet_id, 64)):
+                raise ValueError
+            saved = runtime._ProjectReservation.read(raw, chat_id)
+        except (Denied, ValueError, TypeError, KeyError, RecursionError):
+            summary["malformed"] += 1
+            continue
+        if saved.phase != "UI_TURN_OBSERVED":
+            summary["counts"][saved.phase] += 1
+        if index >= _WAKE_RECENT_LIMIT:
+            continue
+        row = {
+            "decision_id": decision_id, "packet_id": packet_id,
+            "phase": saved.phase, "effect": _WAKE_EFFECTS[_WAKE_PHASES.index(saved.phase)],
+            "opening": saved.opening, "document_present": saved.document is not None,
+            "native_staging": saved.native_staging, "payload_commitment_present": saved.payload_sha256 is not None,
+            "turn_ref_present": saved.turn_ref is not None,
+            "correlation": "UNAVAILABLE", "execution_id": None, "checkpoint": None,
+            "operation_correlation": None, "operation_id": None, "operation_execution_id": None,
+            "operation_state": None, "event_correlation": "UNAVAILABLE",
+        }
+        section["recent"].append(row)
+        packet = _wake_reservation_links(db, runtime, tables, row, events, deadline)
+        if (diagnostic is not None and packet is not None and saved.selection.direct_project
+                and saved._withdrawn_scope is None
+                and (diagnostic["decision_id"], diagnostic["packet_id"], diagnostic["payload_sha256"]) ==
+                    (decision_id, packet_id, saved.payload_sha256)
+                and diagnostic["reservation_id"] == saved.id_for(packet, saved.selection)):
+            section["project_diagnostic"] = diagnostic
+            if diagnostic["phases"]:
+                section["project_timing"] = "OBSERVED"
+            if diagnostic["agy"] is not None:
+                section["project_agy"] = diagnostic["agy"]["status"]
+        if time.monotonic() >= deadline:
+            section.update(status="TIMEOUT", events_truncated=True)
+            summary["truncated"] = True
+            break
+
+
+def _wake_observe_journal(runtime, path, root, sid, observed_at_ms):
+    section = _wake_journal_section("OBSERVED")
+    events = []
+    diagnostic = runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
+    try:
+        with runtime._private_access(path, root) as (owner, files), ExitStack() as pins:
+            if owner != sid:
+                return _wake_journal_section("UNAVAILABLE")
+            fd = files.open(path.name, os.O_RDONLY)
+            pins.callback(os.close, fd)
+            header = os.read(fd, 100)
+            if len(header) < 100 or not header.startswith(b"SQLite format 3\x00"):
+                return _wake_journal_section("MALFORMED")
+            # Read a live WAL through SQLite, with its existing sidecars pinned.
+            # Refuse the open if SQLite would need to provision a sidecar.
+            wal_mode = 2 in header[18:20]
+            for suffix in ("-journal", "-wal", "-shm"):
+                sidecar = path.with_name(path.name + suffix)
+                runtime._private_path(sidecar, root)
+                try:
+                    side_fd = files.open(sidecar.name, os.O_RDONLY)
+                except FileNotFoundError:
+                    if wal_mode and suffix in ("-wal", "-shm"):
+                        return _wake_journal_section("WAL_SIDECARS_UNAVAILABLE")
+                    continue
+                pins.callback(os.close, side_fd)
+                if runtime._private_identity(sidecar) != sid:
+                    return _wake_journal_section("UNAVAILABLE")
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25,
+                                         isolation_level=None)) as db:
+                deadline = time.monotonic() + 1
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 3 * _WAKE_RECORD_LIMIT)
+                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA query_only=ON")
+                db.execute("PRAGMA temp_store=MEMORY")
+                db.execute("BEGIN")
+                _wake_read_journal(db, runtime, section, events, deadline, diagnostic)
+    except FileNotFoundError:
+        return _wake_journal_section("ABSENT")
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            section["status"] = "LOCKED"
+        elif code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_TOOBIG):
+            section["status"] = "MALFORMED"
+        elif code == sqlite3.SQLITE_INTERRUPT:
+            section["status"] = "TIMEOUT"
+        else:
+            section["status"] = "UNAVAILABLE"
+        section["unresolved"]["truncated"] = True
+        section["events_truncated"] = True
+    except (OSError, ValueError, Denied):
+        return _wake_journal_section("UNAVAILABLE")
+    events.sort(key=lambda item: (-item[0], item[1]["decision_id"], item[1]["event_key"]))
+    section["events_truncated"] |= len(events) > _WAKE_EVENT_LIMIT
+    section["events"] = [row for _, row in events[:_WAKE_EVENT_LIMIT]]
+    return section
+
+
+def _wake_supervisor_observation(runtime, acquisition, root):
+    owner, desktop = runtime._supervisor_owner_session()
+    executable, arguments = _supervisor_expected_registration(acquisition, root)
+    _, prior_arguments = _supervisor_prior_registration(acquisition, root)
+    raw_run = runtime._supervisor_deployment_value("Run")
+    run = _parse_supervisor_intent(raw_run, require_instance=True)
+    if run is not None and (run["sid"], run["session"], run["desktop"]) != (owner[2], owner[1], desktop):
+        run = None
+    task, history, log = _supervisor_task_probe_pending(
+        acquisition, executable, arguments, root, owner,
+        pending_guid=run["instance"] if run else "", prior_arguments=prior_arguments,
+    )
+    mutex = _probe_supervisor_mutex(runtime)
+    health = _probe_supervisor_health_state(runtime, run, executable, owner, mutex_active=mutex == "MUTEX_ACTIVE")
+    if raw_run != runtime._supervisor_deployment_value("Run"):
+        return {"status": "CHANGED", "task": None, "history": None, "log": None, "health": None}
+    return {"status": "OBSERVED", "task": task, "history": history, "log": log, "health": health}
+
+
+def _wake_cdp_observation():
+    row = _cdp_9444_topology()
+    counts = ("listener_count", "loopback_count", "unexpected_binding_count",
+              "chrome_owned_loopback_count", "same_session_chrome_count")
+    return {
+        "status": row["status"], "code": row["code"] if row["code"] in _WAKE_CDP_STATES else None,
+        **{key: row[key] if _wake_count(row[key], 1000) else None for key in counts},
+        "devtools_protocol_ok": row["devtools_protocol_ok"], "infrastructure_ready": row["infrastructure_ready"],
+    }
+
+
+def _wake_ef02_observation(local):
+    readiness = dict.fromkeys(("manifest_9444", "manifest_9333"), "UNAVAILABLE")
+    if local is not None:
+        base = local / "AI-Commerce"
+        readiness = {
+            "manifest_9444": _fixed_private_metadata_kind(base / "wakehub-readiness-9444.json"),
+            "manifest_9333": _fixed_private_metadata_kind(base / "wake-readiness.json"),
+        }
+    result = {"status": "UNAVAILABLE", "ef02_01": None, "ef02_02": None, **readiness}
+    try:
+        rows = _runner_runtime_inventory()["runners"]
+    except (OSError, ValueError, Denied, subprocess.TimeoutExpired):
+        return result
+    for key, row in zip(("ef02_01", "ef02_02"), rows[:2]):
+        result[key] = {
+            "task": row["task_state"].upper(), "listener_count": row["listener_process_count"],
+            "interactive": row["task_interactive"], "hidden_launcher_configured": row["hidden_launcher_configured"],
+        }
+    result["status"] = "OBSERVED"
+    return result
+
+
+def _collect_wakehub_operational_snapshot(issue_number, source_sha):
+    """Phase A collector. The protected dispatcher must verify custody before calling."""
+    from ai_commerce.hostops_v3.contract import Denied as OwnerDenied
+    from ai_commerce.hostops_v3.security import windows_identity
+    from ai_commerce.remote import chrome_acquisition as acquisition
+    from ai_commerce.wakehub_runtime import runner as runtime
+
+    result = {
+        "status": "OBSERVED", "operation": _WAKEHUB_OPERATIONAL_SNAPSHOT,
+        "issue_number": issue_number, "source_sha": source_sha,
+        "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE", "remote_shell_enabled": False,
+        "wakehub_snapshot": {
+            "schema": "WakeHubOperationalSnapshot.v1", "observed_at_ms": time.time_ns() // 1_000_000,
+            "journal": _wake_journal_section("CONFIG_UNVERIFIED"),
+            "supervisor": {"status": "UNAVAILABLE", "task": None, "history": None, "log": None, "health": None},
+            "cdp_9444": {
+                "status": "UNKNOWN", "code": None, "listener_count": None, "loopback_count": None,
+                "unexpected_binding_count": None, "chrome_owned_loopback_count": None,
+                "same_session_chrome_count": None, "devtools_protocol_ok": None, "infrastructure_ready": False,
+            },
+        },
+    }
+    snapshot = result["wakehub_snapshot"]
+    root = ROOTS["workspace"]
+    local = None
+    try:
+        sid, elevated = windows_identity()
+        if sid and not elevated:
+            local = acquisition._native_local_app_data()
+            path = _wake_project_journal_path(runtime, acquisition, root, local, sid)
+            snapshot["journal"] = _wake_observe_journal(runtime, path, root, sid, snapshot["observed_at_ms"])
+    except (OSError, ValueError, TypeError, KeyError, Denied, OwnerDenied, RecursionError):
+        pass
+    try:
+        snapshot["supervisor"] = _wake_supervisor_observation(runtime, acquisition, root)
+    except (OSError, ValueError, Denied, OwnerDenied, subprocess.TimeoutExpired):
+        pass
+    try:
+        snapshot["cdp_9444"] = _wake_cdp_observation()
+    except (OSError, ValueError, Denied, subprocess.TimeoutExpired):
+        pass
+    snapshot["ef02"] = _wake_ef02_observation(local)
+    journal = snapshot["journal"]
+    while journal["events"] and len(_wake_json(result)) + 1 > MAX_READ:
+        journal["events"].pop()
+        journal["events_truncated"] = True
+    diagnostic = journal["project_diagnostic"]
+    if diagnostic is not None and len(_wake_json(result)) + 1 > MAX_READ:
+        phases = diagnostic["phases"]
+        for phase in sorted(phases, key=lambda key: phases[key]["observed_at_ms"]):
+            del phases[phase]
+            journal["project_timing"] = "PARTIAL"
+            if len(_wake_json(result)) + 1 <= MAX_READ:
+                break
+        if not phases and diagnostic["agy"] is None:
+            journal["project_diagnostic"] = None
+    return _validate_wakehub_operational_snapshot(result)
+
+
+def _validate_wakehub_operational_snapshot(receipt):
+    from ai_commerce.wakehub_runtime import runner as runtime
+
+    def matches(value, spec):
+        if type(spec) is dict:
+            return (type(value) is dict and value.keys() == spec.keys()
+                    and all(matches(value[key], check) for key, check in spec.items()))
+        if type(spec) is list:
+            item, limit = spec
+            return type(value) is list and len(value) <= limit and all(matches(entry, item) for entry in value)
+        if type(spec) in (tuple, frozenset):
+            return type(value) is str and value in spec
+        if spec is bool:
+            return type(value) is bool
+        return spec(value)
+
+    def optional(spec):
+        return lambda value: value is None or matches(value, spec)
+
+    def count(maximum):
+        return lambda value: _wake_count(value, maximum)
+
+    def sha(value):
+        return _wake_hex(value, 40)
+
+    def identifier(value):
+        return _wake_hex(value, 64)
+
+    def execution(value):
+        return _wake_hex(value, 32)
+
+    agy_codes = (runtime._AGY_HISTORICAL_STANDBY | runtime._AGY_HOLDS | runtime._AGY_UNCERTAIN
+                 | {"AGY_USER_TURN_UNPROVEN"})
+    reservation = {
+        "decision_id": identifier, "packet_id": identifier, "phase": _WAKE_PHASES, "effect": _WAKE_EFFECTS,
+        "opening": bool, "document_present": bool, "native_staging": bool, "payload_commitment_present": bool,
+        "turn_ref_present": bool, "correlation": _WAKE_CORRELATION_STATES,
+        "execution_id": optional(execution), "checkpoint": optional(identifier),
+        "operation_correlation": optional(_WAKE_CORRELATION_STATES), "operation_id": optional(identifier),
+        "operation_execution_id": optional(execution), "operation_state": optional(_WAKE_OPERATION_STATES),
+        "event_correlation": _WAKE_CORRELATION_STATES,
+    }
+    event = {
+        "decision_id": identifier, "packet_id": identifier, "event_key": identifier,
+        "source_sha": sha, "state": _WAKE_EVENT_STATES,
+        "reason": optional(agy_codes | frozenset(_WAKE_EVENT_REASONS)),
+        "ef02_action_state": optional(runtime.FINAL_ACTION_STATUSES),
+        "agy": ("NOT_OBSERVED", "NOT_INVOKED", "HOLD", "INVOKED", "UNKNOWN"),
+        "agy_reason": optional(agy_codes), "agy_elapsed_ms": optional(count(600_000)),
+    }
+    runner = {
+        "task": ("RUNNING", "READY", "DISABLED", "QUEUED", "NOT_REGISTERED"),
+        "listener_count": count(10), "interactive": bool, "hidden_launcher_configured": bool,
+    }
+    receipt_spec = {
+        "status": ("OBSERVED",), "operation": (_WAKEHUB_OPERATIONAL_SNAPSHOT,),
+        "issue_number": lambda value: _wake_count(value, 2**53 - 1) and value > 0,
+        "source_sha": sha, "approval_channel": ("CHATGPT_TO_AI_COMMERCE_ISSUE",),
+        "remote_shell_enabled": lambda value: value is False,
+        "wakehub_snapshot": {
+            "schema": ("WakeHubOperationalSnapshot.v1",),
+            "observed_at_ms": lambda value: _wake_count(value, 253402300799999) and value > 0,
+            "journal": {
+                "status": _WAKE_JOURNAL_STATES, "recent": [reservation, _WAKE_RECENT_LIMIT],
+                "tables": dict.fromkeys(_WAKE_TABLES, ("OBSERVED", "ABSENT", "UNSUPPORTED", "UNAVAILABLE")),
+                "unresolved": {
+                    "scanned": count(_WAKE_SCAN_LIMIT), "malformed": count(_WAKE_SCAN_LIMIT),
+                    "counts": dict.fromkeys(_WAKE_PHASES[:-1], count(_WAKE_SCAN_LIMIT)), "truncated": bool,
+                },
+                "events": [event, _WAKE_EVENT_LIMIT], "events_truncated": bool,
+                "project_timing": ("UNAVAILABLE", "OBSERVED", "PARTIAL"),
+                "project_agy": ("NOT_OBSERVED", "CALL_PENDING", "NOT_INVOKED", "HOLD", "INVOKED", "UNKNOWN"),
+                "project_diagnostic": optional(lambda value: type(value) is dict),
+            },
+            "supervisor": {
+                "status": ("OBSERVED", "UNAVAILABLE", "CHANGED"),
+                "task": optional(_SUPERVISOR_PENDING_TASK_CODES),
+                "history": optional(_SUPERVISOR_PENDING_HISTORY_CODES), "log": optional(_SUPERVISOR_PENDING_LOG_CODES),
+                "health": optional(_SUPERVISOR_PENDING_HEALTH_CODES),
+            },
+            "cdp_9444": {
+                "status": ("OBSERVED", "UNKNOWN"), "code": optional(_WAKE_CDP_STATES),
+                **dict.fromkeys(("listener_count", "loopback_count", "unexpected_binding_count",
+                                 "chrome_owned_loopback_count", "same_session_chrome_count"), optional(count(1000))),
+                "devtools_protocol_ok": optional(bool), "infrastructure_ready": bool,
+            },
+            "ef02": {
+                "status": ("OBSERVED", "UNAVAILABLE"), "ef02_01": optional(runner), "ef02_02": optional(runner),
+                **dict.fromkeys(("manifest_9444", "manifest_9333"), ("PRESENT", "ABSENT", "UNAVAILABLE")),
+            },
+        },
+    }
+    if not matches(receipt, receipt_spec) or not receipt.keys() <= _WAKEHUB_SNAPSHOT_FIELDS:
+        deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    snapshot = receipt["wakehub_snapshot"]
+    journal = snapshot["journal"]
+    diagnostic = journal["project_diagnostic"]
+    if (diagnostic is not None and not runtime._valid_project_wake_diagnostic(diagnostic, snapshot["observed_at_ms"])
+            or len(_wake_json(receipt)) + 1 > MAX_READ):
+        deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    phases = diagnostic["phases"] if diagnostic is not None else {}
+    agy = diagnostic["agy"] if diagnostic is not None else None
+    if (journal["project_agy"] != (agy["status"] if agy is not None else "NOT_OBSERVED")
+            or journal["project_timing"] not in (("OBSERVED", "PARTIAL") if phases else ("UNAVAILABLE", "PARTIAL"))
+            or (diagnostic is not None and not any(
+                (row["decision_id"], row["packet_id"]) == (diagnostic["decision_id"], diagnostic["packet_id"])
+                and row["correlation"] == "MATCHED" and row["payload_commitment_present"]
+                for row in journal["recent"]))):
+        deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    summary = journal["unresolved"]
+    if (summary["malformed"] + sum(summary["counts"].values()) > summary["scanned"]
+            or summary["malformed"] + len(journal["recent"]) > summary["scanned"]
+            or (journal["recent"] and journal["tables"]["project_wakes"] != "OBSERVED")):
+        deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    correlated = set()
+    decisions, packets = set(), set()
+    operation_available = all(journal["tables"][name] == "OBSERVED"
+                              for name in ("decision_proposals", "decision_outbox", "execution_requests"))
+    for row in journal["recent"]:
+        phase = row["phase"]
+        execution_fields = (row["execution_id"], row["checkpoint"])
+        operation_fields = (row["operation_id"], row["operation_execution_id"], row["operation_state"])
+        if (row["decision_id"] in decisions or row["packet_id"] in packets
+                or row["effect"] != _WAKE_EFFECTS[_WAKE_PHASES.index(phase)]
+                or row["turn_ref_present"] != (phase == "UI_TURN_OBSERVED")
+                or (phase in ("SEND_RESERVED", "UI_TURN_OBSERVED") and not row["document_present"])
+                or (phase == "PRE_SEND" and not row["payload_commitment_present"])
+                or (phase in ("CREATE_RESERVED", "TARGET_BOUND") and
+                    (row["payload_commitment_present"] or row["document_present"]))
+                or (not row["payload_commitment_present"] and (row["opening"] or row["native_staging"]))
+                or (row["native_staging"] and not row["document_present"])
+                or any((field is not None) != (row["correlation"] == "MATCHED") for field in execution_fields)
+                or any((field is not None) != (row["operation_correlation"] == "MATCHED")
+                       for field in operation_fields)
+                or (row["correlation"] == "MATCHED" and (row["operation_correlation"] is None
+                    or (row["operation_correlation"] != "UNAVAILABLE") != operation_available))
+                or (row["correlation"] != "MATCHED" and
+                    (row["operation_correlation"] is not None or row["event_correlation"] != "UNAVAILABLE"))):
+            deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+        decisions.add(row["decision_id"])
+        packets.add(row["packet_id"])
+        if row["event_correlation"] == "MATCHED":
+            correlated.add((row["decision_id"], row["packet_id"]))
+    for row in journal["events"]:
+        if ((row["decision_id"], row["packet_id"]) not in correlated
+                or _wake_agy_outcome(runtime, row["agy_reason"]) != row["agy"]
+                or (row["agy"] == "NOT_OBSERVED" and row["agy_elapsed_ms"] is not None)):
+            deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    for name, fields in (("supervisor", ("task", "history", "log", "health")), ("ef02", ("ef02_01", "ef02_02"))):
+        section = snapshot[name]
+        if any((section[field] is not None) != (section["status"] == "OBSERVED") for field in fields):
+            deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    cdp = snapshot["cdp_9444"]
+    listeners, loopback, unexpected = (cdp[key] for key in
+                                       ("listener_count", "loopback_count", "unexpected_binding_count"))
+    if (None not in (listeners, loopback, unexpected) and listeners != loopback + unexpected or
+            cdp["code"] in ("NO_LISTENER", "CLAIMANT_WITHOUT_LISTENER") and
+            (cdp["status"], listeners, loopback, unexpected) != ("OBSERVED", 0, 0, 0)):
+        deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    if cdp["infrastructure_ready"] and (
+            cdp["status"], cdp["code"], cdp["listener_count"], cdp["loopback_count"],
+            cdp["unexpected_binding_count"], cdp["chrome_owned_loopback_count"],
+            cdp["same_session_chrome_count"], cdp["devtools_protocol_ok"]
+    ) != ("OBSERVED", "CDP_PROTOCOL_HEALTHY", 1, 1, 0, 1, 1, True):
+        deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    return receipt
+
+
 def perform(request):
     op = request["operation"]
     params = request["parameters"]
+    if op == _WAKEHUB_OPERATIONAL_SNAPSHOT:
+        if type(params) is not dict or params:
+            deny("INVALID_PARAMETERS")
+        deny("PROTECTED_HOSTOPS_ONLY")
     if op == _A10_READINESS:
         if type(params) is not dict or params:
             deny("INVALID_PARAMETERS")
@@ -9377,6 +10027,10 @@ def _run_personal_operation(args, receipt_files):
             result = _probe_protected_supervisor_config(event)
         elif request["operation"] == _SUPERVISOR_TASK_PROBE:
             result = _probe_protected_supervisor_task(event)
+        elif request["operation"] == _WAKEHUB_OPERATIONAL_SNAPSHOT:
+            # Phase B must bind this dispatch and independently validate the
+            # nested receipt before this entry may collect owner-local data.
+            deny("PUBLIC_TRANSPORT_GAP")
         else:
             if request["operation"] == _CLEAN_AUTOSTART:
                 outcome = _install_protected_clean_autostart(event)
