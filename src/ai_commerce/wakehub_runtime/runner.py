@@ -2127,8 +2127,8 @@ def _private_path(path: Path, repository_root: Path) -> None:
 
 
 @contextmanager
-def _private_access(path: Path, repository_root: Path, *, config_read: bool = False):
-    """Pin ancestors while SQLite opens its own handles; never write JSON state."""
+def _private_access(path: Path, repository_root: Path, *, config_read: bool = False, max_bytes: int = 0):
+    """Pin ancestors and provide the existing owner-local file handles."""
     handles = []
     check = _config_check if config_read else nullcontext
     try:
@@ -2151,8 +2151,7 @@ def _private_access(path: Path, repository_root: Path, *, config_read: bool = Fa
         with check(_ConfigCheck.CONFIG_FILE_CUSTODY):
             if path.exists():
                 _require(_private_identity(path) == owner, "JOURNAL_OWNER_DRIFT")
-        # Reuse only D5's safe handle opener, never its JSON read/write path.
-        yield owner, _Transaction(SimpleNamespace(path=path), directory_fd,
+        yield owner, _Transaction(SimpleNamespace(path=path, max_bytes=max_bytes), directory_fd,
                                   new_file_owner_sid=owner if os.name == "nt" else None)
     finally:
         for handle in reversed(handles):
@@ -7610,30 +7609,163 @@ def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, sa
                                            turn_ref=observed.turn_ref))
 
 
+_PROJECT_DIAGNOSTIC_NAME = "project-wake-diagnostic.json"
+_PROJECT_DIAGNOSTIC_PRODUCER = "WakeHubProjectDiagnostic.v1"
+_PROJECT_DIAGNOSTIC_LIMIT = 4096
+_PROJECT_DIAGNOSTIC_MAX_AGE_MS = 86_400_000
+_PROJECT_DIAGNOSTIC_DURATION_MS = 600_000
+_PROJECT_DIAGNOSTIC_BINDING = ("decision_id", "packet_id", "reservation_id", "payload_sha256")
+_PROJECT_WAKE_STEPS = (
+    "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
+    "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
+    "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
+    "T08_SEND_DISPATCH_WITNESSED", "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
+)
+_PROJECT_WAKE_PHASE_OUTCOMES = {
+    "PREFLIGHT": ("READY", "HOLD", "EXCEPTION"), "STANDBY": ("READY", "HOLD", "EXCEPTION"),
+    "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
+    "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
+}
+_PROJECT_NATIVE_SEND_STEPS = frozenset(step for step in _PROJECT_WAKE_STEPS if step.startswith(("T06", "T07", "T08")))
+
+
+def _project_agy_status(code: str | None) -> str:
+    if code is None:
+        return "CALL_PENDING"
+    if code in _AGY_NOT_INVOKED:
+        return "NOT_INVOKED"
+    if code in _AGY_HOLDS:
+        return "HOLD"
+    if code in ("AGY_REPORTED_SEND", "AGY_REPORTED_HOLD"):
+        # _agy_report accepts these only from a successful, event-bound AGY report.
+        return "INVOKED"
+    return "UNKNOWN"
+
+
+def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
+    def fresh(timestamp):
+        return (type(timestamp) is int and 0 < timestamp <= observed_at_ms
+                and observed_at_ms - timestamp <= _PROJECT_DIAGNOSTIC_MAX_AGE_MS)
+
+    def duration(ms):
+        return type(ms) is int and 0 <= ms <= _PROJECT_DIAGNOSTIC_DURATION_MS
+
+    if (type(value) is not dict or value.keys() != {*_PROJECT_DIAGNOSTIC_BINDING, "producer", "phases", "agy"}
+            or value["producer"] != _PROJECT_DIAGNOSTIC_PRODUCER
+            or not all(_chrome_digest(value[key]) for key in _PROJECT_DIAGNOSTIC_BINDING)):
+        return False
+    phases, agy = value["phases"], value["agy"]
+    if type(phases) is not dict or not phases.keys() <= _PROJECT_WAKE_PHASE_OUTCOMES.keys():
+        return False
+    for phase, entry in phases.items():
+        if (type(entry) is not dict or entry.keys() != {"observed_at_ms", "status", "elapsed_ms"}
+                or not fresh(entry["observed_at_ms"]) or entry["status"] not in _PROJECT_WAKE_PHASE_OUTCOMES[phase]
+                or type(entry["elapsed_ms"]) is not dict
+                or not entry["elapsed_ms"].keys() <= set(_PROJECT_WAKE_STEPS)
+                or not all(duration(ms) for ms in entry["elapsed_ms"].values())):
+            return False
+        steps = entry["elapsed_ms"]
+        if ((phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
+                or "T11_BRAIN_RESPONSE" in steps
+                or ("T12_UI_FINISHED" in steps) != (entry["status"] == "UI_TURN_OBSERVED")):
+            return False
+    if agy is None:
+        return bool(phases)
+    if (type(agy) is not dict or agy.keys() != {"call_boundary_at_ms", "observed_at_ms", "status", "code", "elapsed_ms"}
+            or not fresh(agy["call_boundary_at_ms"]) or not fresh(agy["observed_at_ms"])
+            or agy["call_boundary_at_ms"] > agy["observed_at_ms"]):
+        return False
+    code = agy["code"]
+    return ((agy["elapsed_ms"] is None and agy["call_boundary_at_ms"] == agy["observed_at_ms"] if code is None else
+             type(code) is str and code in _AGY_NOT_INVOKED | _AGY_HOLDS | _AGY_UNCERTAIN
+             and duration(agy["elapsed_ms"])) and agy["status"] == _project_agy_status(code))
+
+
+def _read_project_wake_diagnostic(journal_path: Path, root: Path, principal: str, observed_at_ms: int) -> dict | None:
+    path = journal_path.with_name(_PROJECT_DIAGNOSTIC_NAME)
+    try:
+        with _private_access(path, root, max_bytes=_PROJECT_DIAGNOSTIC_LIMIT) as (owner, files):
+            if owner == principal:
+                value = files.read(default=None)
+                if _valid_project_wake_diagnostic(value, observed_at_ms) and _private_identity(path) == owner:
+                    return value
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+class _ProjectWakeDiagnostic:
+    """One owner-local snapshot of the existing timing and AGY observations."""
+
+    def __init__(self, txn, request, packet, saved, *, readback=False):
+        self.journal = txn.journal
+        self.owner = txn.owner
+        binding = dict(zip(_PROJECT_DIAGNOSTIC_BINDING, (
+            packet.decision_id, packet.packet_id, request.event_key, saved.payload_sha256,
+        )))
+        self.value = dict(binding, producer=_PROJECT_DIAGNOSTIC_PRODUCER, phases={}, agy=None)
+        if readback:
+            previous = _read_project_wake_diagnostic(self.journal.path, self.journal.repository_root, self.owner,
+                                                     time_ns() // 1_000_000)
+            if previous is not None and all(previous[key] == expected for key, expected in binding.items()):
+                self.value = previous
+
+    def _publish(self, now: int) -> None:
+        path = self.journal.path.with_name(_PROJECT_DIAGNOSTIC_NAME)
+        if _valid_project_wake_diagnostic(self.value, now):
+            with _private_access(path, self.journal.repository_root,
+                                 max_bytes=_PROJECT_DIAGNOSTIC_LIMIT) as (owner, files):
+                if owner == self.owner:
+                    files.write(self.value)
+
+    def record_phase(self, phase: str, status: str, elapsed: dict) -> None:
+        try:
+            now = time_ns() // 1_000_000
+            self.value["phases"][phase] = {"observed_at_ms": now, "status": status, "elapsed_ms": {
+                step: ms for step, ms in elapsed.items() if ms is not None and 0 <= ms <= _PROJECT_DIAGNOSTIC_DURATION_MS
+            }}
+            self._publish(now)
+        except Exception:
+            pass  # Diagnostic I/O cannot change effect custody.
+
+    def record_agy(self, outcome: _AgyOutcome | None) -> None:
+        try:
+            now = time_ns() // 1_000_000
+            code = outcome.code if outcome is not None else None
+            boundary = now if outcome is None else self.value["agy"]["call_boundary_at_ms"]
+            self.value["agy"] = {"call_boundary_at_ms": boundary, "observed_at_ms": now,
+                                 "status": _project_agy_status(code), "code": code,
+                                 "elapsed_ms": outcome.elapsed_ms if outcome is not None else None}
+            self._publish(now)
+        except Exception:
+            pass  # Diagnostic I/O cannot change effect custody.
+
+
 @contextmanager
-def _project_wake_timing(event_key: str, phase: str):
+def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDiagnostic | None):
     """Measure phase-relative UI progress. Brain response timing is unobserved."""
     started = monotonic_ns()
-    elapsed = dict.fromkeys((
-        "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
-        "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
-        "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
-        "T08_SEND_DISPATCH_WITNESSED",
-        "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
-    ))
+    elapsed = dict.fromkeys(_PROJECT_WAKE_STEPS)
+    status = "EXCEPTION"
 
     def record(step: str) -> None:
         if elapsed[step] is None:
             elapsed[step] = (monotonic_ns() - started) // 1_000_000
 
+    def finish(value: str) -> None:
+        nonlocal status
+        status = value
+
     try:
-        yield record
+        yield record, finish
     finally:
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items())
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             pass  # Diagnostics cannot change the disposition of a reserved Send.
+        if diagnostic is not None:
+            diagnostic.record_phase(phase, status, elapsed)
 
 
 def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, adapter: LocalChromeDoorbellAdapter,
@@ -7654,17 +7786,23 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
     _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
     args = dict(binding=request.binding, selection=selection, message=request.canonical_bytes.decode("ascii"),
                 revalidate=guard)
+    diagnostic = None
     if selection.direct_project:
         args["reserved_payload_sha256"] = saved.payload_sha256
+        diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
 
     def timing(phase: str):
-        return _project_wake_timing(request.event_key, phase) if selection.direct_project else nullcontext(None)
+        return (_project_wake_timing(request.event_key, phase, diagnostic) if selection.direct_project
+                else nullcontext((None, None)))
 
     def inspect_ui(phase: str, **options):
-        with timing(phase) as note_step:
+        with timing(phase) as (note_step, finish):
             if note_step is not None:
                 options["note_step"] = note_step
-            return adapter.project_decision_ui(**args, **options)
+            result = adapter.project_decision_ui(**args, **options)
+            if finish is not None:
+                finish("READY" if result.code == "READY" else "HOLD")
+            return result
 
     def update(**changes) -> None:
         nonlocal saved
@@ -7725,9 +7863,13 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
             config = dict(consent["agy"], skill_sha256=chrome.runtime.raw[_PROJECT_WAKE]["agy_skill_sha256"])
             expiry = time_ns() // 1_000_000 + config.get("timeout_seconds", _AGY_TIMEOUT_SECONDS) * 1000
             before_send()
+            if diagnostic is not None:
+                diagnostic.record_agy(None)
             agy = _launch_agy(chrome.runtime, config, request, None, surface, expiry, chrome.stop,
                               lambda: inspect(expected=surface), account_id=selection.account_id,
                               revalidate_running=guard)
+            if diagnostic is not None:
+                diagnostic.record_agy(agy)
             if agy.code in _AGY_NOT_INVOKED | _AGY_HOLDS:
                 # Only source-owned pre-invocation outcomes can remove this fence.
                 update(phase="PRE_SEND")
@@ -7735,12 +7877,12 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
                     return Result("HOLD", agy.code, evidence, replayed=replayed)
                 inspect(expected=surface)
             else:
-                reconciled = _reconcile_project_wake(txn, adapter, packet, saved, guard)
+                reconciled = _reconcile_project_wake(txn, adapter, packet, saved, guard, diagnostic=diagnostic)
                 if reconciled.status == "UI_TURN_OBSERVED":
                     return replace(reconciled, replayed=replayed)
                 return Result("UNKNOWN_EFFECT", agy.code, evidence, replayed=replayed)
 
-        with timing("NATIVE_SEND") as note_step:
+        with timing("NATIVE_SEND") as (note_step, finish):
             timed = {"note_step": note_step} if note_step is not None else {}
             outcome = adapter.project_decision_ui(**args, **timed, before_stage=lambda: update(native_staging=True),
                                                   before_send=before_send, document=surface.document,
@@ -7749,7 +7891,10 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
                 _complete_project_wake(txn, packet, saved, outcome)
                 if note_step is not None:
                     note_step("T12_UI_FINISHED")
+                    finish("UI_TURN_OBSERVED")
                 return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=replayed)
+            if finish is not None:
+                finish("RETURNED")
         if saved.phase == "SEND_RESERVED" and not outcome.staged:
             update(phase="PRE_SEND")  # The native call proved it did not invoke Send.
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
@@ -7761,7 +7906,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
 
 def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter,
                             packet: ContinuityPacket, saved: _ProjectReservation, guard: Callable[[], None], *,
-                            selection: ProjectSelection | None = None) -> Result:
+                            selection: ProjectSelection | None = None,
+                            diagnostic: _ProjectWakeDiagnostic | None = None) -> Result:
     evidence = txn.registration.evidence_type
     if saved.phase != "SEND_RESERVED":
         return Result("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", evidence, replayed=True)
@@ -7776,9 +7922,11 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
                 and selection.identity() == saved.selection.identity() and selection.chat_route_alias is not None):
             # A later owner-pinned alias expands only the read of the already reserved document.
             saved = replace(saved, selection=selection)
-        timing = (_project_wake_timing(request.event_key, "READBACK") if saved.selection.direct_project
-                  else nullcontext(None))
-        with timing as note_step:
+        if saved.selection.direct_project and diagnostic is None and saved.payload_sha256 is not None:
+            diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved, readback=True)
+        timing = (_project_wake_timing(request.event_key, "READBACK", diagnostic) if saved.selection.direct_project
+                  else nullcontext((None, None)))
+        with timing as (note_step, finish):
             timed = ({"reserved_payload_sha256": saved.payload_sha256, "note_step": note_step}
                      if note_step is not None else {})
             outcome = adapter.project_decision_ui(
@@ -7789,7 +7937,10 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
                 _complete_project_wake(txn, packet, saved, outcome)
                 if note_step is not None:
                     note_step("T12_UI_FINISHED")
+                    finish("UI_TURN_OBSERVED")
                 return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=True)
+            if finish is not None:
+                finish("RETURNED")
         return Result("UNKNOWN_EFFECT", outcome.code, evidence, replayed=True)
     except Exception as exc:
         return Result("UNKNOWN_EFFECT", _safe_code(exc, "PROJECT_RECONCILIATION_UNVERIFIED"), evidence, replayed=True)
