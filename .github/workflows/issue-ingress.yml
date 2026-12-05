@@ -375,9 +375,18 @@ jobs:
                 row.target_sha === params.target_sha &&
                 row.sync_result === (params.expected_local_sha === params.target_sha ? 'ALREADY_AT_TARGET' : 'FAST_FORWARDED'));
               const deployValid = read || sync || row?.status === 'BLOCKED' || deployFields.every(k => row[k] === false);
+              const observedDeploy = [
+                'SUPERVISOR_STARTED_HEALTH_OBSERVED', 'SUPERVISOR_REUSED_HEALTH_OBSERVED',
+                'SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED', 'PROJECT_EF02_SCOPE_CONFIGURED',
+                'SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY',
+                'SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY',
+              ];
+              const observedValid = !observed || sync || (typeof row.code === 'string' &&
+                (read ? ['TASK_READY','TASK_INSTANCE_PRESENT'].includes(row.code.split('+')[0]) :
+                  observedDeploy.includes(row.code.replace(/\+CHROME_CONTINUITY_SAME$/, ''))));
               if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
                   Object.entries(expected).some(([k,v]) => row[k] !== v) ||
-                  !statusValid || !codeValid || !syncValid || !deployValid) {
+                  !statusValid || !codeValid || !syncValid || !deployValid || !observedValid) {
                 reject();
                 return;
               }
