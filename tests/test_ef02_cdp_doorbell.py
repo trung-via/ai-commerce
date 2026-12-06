@@ -521,7 +521,7 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         assert not {"T07_SEND_ENABLED", "T08_CLICK_CALL", "T10_EXACT_USER"}.intersection(steps)
 
 
-def test_registered_doorbell_scripts_require_fresh_exact_user_reference():
+def test_registered_doorbell_scripts_require_fresh_exact_user_reference(monkeypatch):
     """Exercise the production JS on fake page primitives, including the synchronous click fence."""
     import json
     import shutil
@@ -533,10 +533,11 @@ def test_registered_doorbell_scripts_require_fresh_exact_user_reference():
     if node is None:
         pytest.skip("Node.js not installed in this Python environment")
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = replace(BIND, chat_url=selection.project_url)
     sections = {section: {"count": 0, "sha256": "a" * 64} for section in runner._CONTINUITY_SECTIONS}
     packet = runner.ContinuityPacket("a" * 32, "b" * 64, "c" * 64, json.dumps({**sections, "gaps": []}))
     manifest = runner._ProjectDoorbell.for_packet(
-        replace(BIND, chat_url=selection.project_url), selection, "d" * 64, packet,
+        binding, selection, "d" * 64, packet,
         continuation={
             "next_action": "REVIEW", "provenance": "GITHUB_AUTHENTICATED_EF02_COMPLETION",
             "objective_ref": "https://github.com/trung-via/ai-commerce/issues/9223372036854775807",
@@ -544,6 +545,29 @@ def test_registered_doorbell_scripts_require_fresh_exact_user_reference():
             "reason": "Review the final verification evidence and original scope. " * 40,
         },
     ).canonical_bytes.decode("ascii")
+    # Digests captured from the original formatter with this deterministic fixture.
+    assert hashlib.sha256(manifest.encode("ascii")).hexdigest() == (
+        "2cbbc34d28c59f95c80a07dacab63a0621a5ea80fc4084b6efdb1842aca69c2e")
+    legacy = runner._ProjectDoorbell.for_packet(binding, selection, "d" * 64, packet)
+    assert hashlib.sha256(legacy.canonical_bytes).hexdigest() == (
+        "5b47f8df4bee02ba38de40a689ac5400a3caea800d6a2df454eed7095c262289")
+    compact = runner._ProjectDoorbell.compact_for_packet(
+        binding, selection, runner._ProjectReservation.id_for(packet, selection), packet,
+        continuation={
+            "next_action": "REVIEW", "provenance": runner._ISSUE_EVIDENCE,
+            "objective_ref": "https://github.com/trung-via/ai-commerce/issues/9223372036854775807",
+            "request_sha256": "f" * 64,
+        },
+    ).canonical_bytes.decode("ascii")
+    assert "://" not in compact and "](" not in compact
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    outcome = LocalChromeDoorbellAdapter(inventory=SimpleNamespace()).project_decision_ui(
+        binding=binding, selection=selection, message=compact, native_send=True,
+        revalidate=lambda: pytest.fail("mismatched hash reached the UI"),
+        capture=lambda _: pytest.fail("mismatched hash captured a surface"),
+        reserved_payload_sha256=hashlib.sha256(manifest.encode("ascii")).hexdigest(),
+    )
+    assert outcome == doorbell.LocalUISendResult("PROJECT_PAYLOAD_CHANGED")
     program = r"""
 const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const args = input.args;
@@ -1011,7 +1035,7 @@ let inserts = 0;
 document.execCommand = (command, _ui, text) => {
   if (command !== 'insertText' || text !== args.text) return false;
   inserts++;
-  draft();
+  draft(text.split('\n'));
   button.disabled = false;
   return true;
 };
@@ -1094,6 +1118,60 @@ performance.timeOrigin++;
 rejectDraft('changed document', 'TARGET_PAGE_CHANGED');
 performance.timeOrigin--;
 if (clicks !== 4) throw Error('native element validation dispatched a DOM click');
+
+args.text = input.compact;
+args.reservedNewChat = true;
+args.canonicalChatUrl = args.projectHome.replace('/project', '/c/ba7f841f-a0b9-4acc-b168-0602e2404e21');
+const compactLines = args.text.split('\n');
+draft(['foreign draft']);
+if (check(args) !== 'DRAFT_PRESENT' || insert(args)) throw Error('compact staging accepted a foreign draft');
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+button.disabled = true;
+if (!insert(args) || inserts !== 2 || editor.innerText !== args.text ||
+    !editor.childNodes.every(p => p.childNodes.every(n => n.nodeType === 3)))
+  throw Error('compact prompt must stage as exact plain text');
+const settledText = editor.innerText;
+if (nativeStatus(args) !== 'READY' || editor.innerText !== settledText || !ready(args))
+  throw Error('compact prompt changed after staging');
+for (const [before, after] of [['9223372036854775807', '9223372036854775806'], ['f'.repeat(64), 'e'.repeat(64)]]) {
+  draft([compactLines[0], compactLines[1].replace(before, after), compactLines[2]]);
+  rejectDraft('changed compact Issue identity or request digest');
+}
+draft(compactLines);
+editor.childNodes[1].childNodes.push(inline('SVG', []));
+rejectDraft('compact composer media');
+draft(compactLines);
+attachments = [{files:['private media']}];
+rejectDraft('compact form media');
+attachments = [];
+button.disabled = true;
+rejectDraft('compact disabled Send', 'SEND_BUTTON_DISABLED');
+button.disabled = false;
+covered = button;
+rejectDraft('compact covered Send', 'SEND_BUTTON_UNPROVEN');
+covered = null;
+performance.timeOrigin++;
+rejectDraft('compact wrong document', 'TARGET_PAGE_CHANGED');
+performance.timeOrigin--;
+const compactButton = nativeButton(args);
+if (compactButton !== button || !currentButton(compactButton, args) || editor.innerText !== settledText)
+  throw Error('compact exact text lost before click');
+const originalClick = button.click;
+button.click = () => {
+  clicks++;
+  roles = [candidate('compact-user')];
+  ids = roles;
+  editor.textContent = editor.innerText = '';
+  editor.childNodes = [];
+  button.disabled = true;
+  location.href = args.canonicalChatUrl;
+};
+compactButton.click();
+button.click = originalClick;
+args.url = location.href;
+if (clicks !== 5 || existing(args) !== 'compact-user' || nativeButton(args) !== null)
+  throw Error('compact Send must yield one exact USER on the reserved document');
 
 args.text = previousText;
 editor.childNodes = [];
@@ -1189,6 +1267,7 @@ if (existing(args) !== false) throw Error('wrong reserved document');
             "refs": doorbell._PRE_STAGE_REFS, "agy": doorbell._PROJECT_AGY_ACTION,
             "activation": runner._PROJECT_ACTIVATION_PAGE,
             "manifest": manifest,
+            "compact": compact,
             "directProject": doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID).page_witness(),
             "aliasAssociation": doorbell._PROJECT_ALIAS_ASSOCIATION, "competing": doorbell._PROJECT_COMPETING_TURN,
             "issueText": doorbell._doorbell_text("github-issue-created-v1:" + "b" * 64,

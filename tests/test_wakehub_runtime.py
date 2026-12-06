@@ -8409,7 +8409,8 @@ def test_project_ef02_admitted_demand_builds_project_doorbell_with_exact_refs(pr
         unknown, = (item for item in demands if item.coverage[0].selector.parts[2] == "action-1")
         packet = r._project_packet(txn, demand)
         preview = r._project_wake_preview(db, registration, packet)
-        reconcile = r._project_wake_preview(db, registration, r._project_packet(txn, unknown))
+        unknown_packet = r._project_packet(txn, unknown)
+        reconcile = r._project_wake_preview(db, registration, unknown_packet)
         assert reconcile["next_action"] == "RECONCILE" and reconcile["attempt_id"] == "attempt-1"
         binding, selection = registration.binding, runtime.project
         reservation_id = r._ProjectReservation.id_for(packet, selection)
@@ -8419,6 +8420,23 @@ def test_project_ef02_admitted_demand_builds_project_doorbell_with_exact_refs(pr
         legacy = r._ProjectDoorbell.for_packet(binding, selection, reservation_id, packet)
         saved_legacy = replace(saved, payload_sha256=r.bytes_digest(legacy.canonical_bytes))
         assert r._project_request(db, registration, packet, saved_legacy) == legacy
+        direct = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+        direct_binding = replace(binding, chat_url=direct.project_url)
+        for current, current_preview in ((packet, preview), (unknown_packet, reconcile)):
+            compact = r._ProjectDoorbell.compact_for_packet(
+                direct_binding, direct, r._ProjectReservation.id_for(current, direct), current,
+                continuation=current_preview)
+            assert b"://" not in compact.canonical_bytes
+            compact_preview = json.loads(compact.canonical_bytes.splitlines()[1])["continuation"]
+            assert compact_preview == {
+                "repository": r.REPOSITORY, "issue": selected.issue["number"], "run_id": 19, "run_attempt": 1,
+                **{key: value for key, value in current_preview.items()
+                   if key not in ("objective_ref", "run_ref", "reason", "candidate_ref")},
+                **({"candidate_sha": selected.candidates["fixture-action"].sha} if current == packet else {}),
+            }
+            saved_compact = r._ProjectReservation(direct, "PRE_SEND",
+                                                   payload_sha256=r.bytes_digest(compact.canonical_bytes))
+            assert r._project_request(db, registration, current, saved_compact) == compact
         reserved = replace(saved_legacy, phase="SEND_RESERVED", document="d" * 64)
         r._write_project_wake(txn, packet, reserved, start=True, create_table=True)
         observations = []
@@ -13353,6 +13371,74 @@ def test_exact_project_issue_composes_execution_coverage_preview_and_revalidatio
         assert r._project_request(txn.connection, f.registration, packet, frozen) == doorbell
 
 
+def test_compact_project_wake_holds_invalid_previews_and_accepts_exact_no_preview(project_issue_ingress, monkeypatch):
+    f = project_issue_ingress
+    pin = f.bind()
+    accepted = pin.submit(request_decision=True)
+    journal, registration = f.journal, f.registration
+    direct = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    binding = replace(registration.binding, chat_url=direct.project_url)
+    browser = ("1" * 64, "2" * 64, 7)
+    with journal.locked(registration, execution_owner=f.owner) as (txn, _):
+        db = txn.connection
+        demand = journal._read_decision_demand(db, accepted.decision_id)
+        packet = r._project_packet(txn, demand)
+        preview = r._project_wake_preview(db, registration, packet)
+        assert preview["request_sha256"] == pin.binding["body_sha256"]
+        event_key = r._ProjectReservation.id_for(packet, direct)
+        with monkeypatch.context() as patch:
+            patch.setattr(r._ProjectDoorbell, "compact_for_packet",
+                          lambda *a, **k: pytest.fail("legacy hash reached compact reconstruction"))
+            for old_preview in (None, preview):
+                legacy = r._ProjectDoorbell.for_packet(binding, direct, event_key, packet, continuation=old_preview)
+                saved = r._ProjectReservation(direct, "PRE_SEND", payload_sha256=r.bytes_digest(legacy.canonical_bytes))
+                assert r._project_request(db, registration, packet, saved) == legacy
+        for invalid in (dict(preview, objective_ref=pin.issue["html_url"] + "?x=1"),
+                        dict(preview, objective_ref=pin.issue["html_url"].replace("/issues/", "/issues/0")),
+                        dict(preview, request_sha256="x" * 64),
+                        dict(preview, extra="unexpected")):
+            with monkeypatch.context() as patch:
+                patch.setattr(r, "_project_wake_preview", lambda *_: invalid)
+                outcome = r._registered_result(lambda: r._deliver_project_wake(
+                    txn, None, direct, packet, None, lambda: pytest.fail("invalid preview entered UI revalidation"),
+                    browser, False, frozenset()))
+            assert (outcome.status, outcome.code) == ("HOLD", "PROJECT_DOORBELL_INVALID")
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is None
+
+    no_preview = replace(demand, obligation="fixture-private-review")
+    journal.record_decision_demand(registration, no_preview, principal=f.owner)
+    with journal.locked(registration, execution_owner=f.owner) as (txn, _):
+        db = txn.connection
+        packet = r._project_packet(txn, no_preview)
+        assert r._project_wake_preview(db, registration, packet) is None
+        event_key = r._ProjectReservation.id_for(packet, direct)
+        request = r._ProjectDoorbell.compact_for_packet(binding, direct, event_key, packet)
+        marker, manifest, guidance = request.canonical_bytes.decode("ascii").splitlines()
+        assert marker == "[AI COMMERCE PROJECT DECISION WAKE]"
+        assert "continuation" not in json.loads(manifest)
+        assert "checkpoint/packet reader (8 rows/page, returned cursor)" in guidance
+        assert "HOLD" in guidance and "://" not in manifest
+        saved = r._ProjectReservation(direct, "SEND_RESERVED", document="d" * 64,
+                                      payload_sha256=r.bytes_digest(request.canonical_bytes))
+        tampered = replace(saved, payload_sha256="f" * 64)
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_PAYLOAD_CHANGED$"):
+            r._project_request(db, registration, packet, tampered)
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+            r._project_request(db, registration, packet, tampered, mismatch_code="PROJECT_RESERVATION_INVALID")
+        assert r._project_request(db, registration, packet, saved) == request
+
+        def observe(**kwargs):
+            assert kwargs["observe"] and kwargs["document"] == saved.document
+            assert kwargs["message"].encode("ascii") == request.canonical_bytes
+            assert kwargs["reserved_payload_sha256"] == saved.payload_sha256
+            return r.cdp_doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED")
+
+        adapter = SimpleNamespace(project_decision_ui=observe)
+        assert r._reconcile_project_wake(txn, adapter, packet, saved, lambda: None).code == "PROJECT_USER_TURN_UNVERIFIED"
+        result = r._reconcile_project_wake(txn, adapter, packet, tampered, lambda: None)
+        assert (result.status, result.code) == ("UNKNOWN_EFFECT", "PROJECT_PAYLOAD_CHANGED")
+
+
 @pytest.mark.parametrize("drift", ["identity", "body", "owner", "cutoff", "route", "request", "creation", "grant",
                                   "ambiguous"])
 def test_exact_project_issue_refuses_drift(project_issue_ingress, drift):
@@ -13580,7 +13666,7 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
 
 
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
-def test_registered_issue_head_wakes_once_with_thirteen_frozen_reservations(ordinary_project_issue, monkeypatch):
+def test_registered_issue_head_wakes_once_with_fourteen_frozen_reservations(ordinary_project_issue, monkeypatch):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
@@ -13592,14 +13678,14 @@ def test_registered_issue_head_wakes_once_with_thirteen_frozen_reservations(ordi
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    history = [project_issue_row(issue, index - 37, index) for index in range(37)]
+    history = [project_issue_row(issue, index - 40, index) for index in range(40)]
     admitted = history[::3]
     for index, old in enumerate(history):
         if index % 3 == 1:
             old["pull_request"] = {}
         if index % 3 == 2:
             old["state"] = "closed"
-    documents = frozenset(digest(index) for index in range(13))
+    documents = frozenset(digest(index) for index in range(14))
     for index, (old, document) in enumerate(zip(admitted, sorted(documents), strict=True)):
         f.replies[old["url"]] = old
         list_project_issues(f, old)
@@ -13615,19 +13701,26 @@ def test_registered_issue_head_wakes_once_with_thirteen_frozen_reservations(ordi
                                           document=document, opening=True, browser=browser, native_staging=True,
                                           payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
+            if index == 13:
+                r._ProjectWakeDiagnostic(txn, doorbell, packet, saved).record_phase(
+                    "NATIVE_SEND", "DRAFT_PRESENT", {"T06_INSERTED": 5622, "FIXED_SETTLE_RETURNED": 7122})
 
-    def wake_rows():
-        with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+    def wake_rows(journal=f.journal):
+        with journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
             rows = db.execute("SELECT w.decision_id, w.packet_id, w.chat_id, CAST(w.record AS BLOB), "
                               "p.execution_id, p.checkpoint, CAST(p.context AS BLOB) "
                               "FROM project_wakes w JOIN continuity_packets p USING(packet_id) "
                               "ORDER BY w.rowid").fetchall()
             return [(*row, r._project_request(db, f.registration,
-                                             f.journal._read_continuity_packet(db, row[1]),
+                                             journal._read_continuity_packet(db, row[1]),
                                              r._ProjectReservation.read(row[3].decode(), row[2])).canonical_bytes)
                     for row in rows]
 
     original = wake_rows()
+    assert [json.loads(row[3])["phase"] for row in original] == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3
+    assert all(json.loads(row[3])["native_staging"] for row in original)
+    diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+    historical_diagnostic = diagnostic_path.read_bytes()
     sent, effects, connections, diagnostic_writes = [], [], [], []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
     doorbell = r.cdp_doorbell
@@ -13720,6 +13813,8 @@ def test_registered_issue_head_wakes_once_with_thirteen_frozen_reservations(ordi
     assert f.run(4).code == "NO_EVENT"
     assert pages == [("desc", 1), ("asc", 1)]
     assert not connections and not effects and not diagnostic_writes and wake_rows() == original
+    assert diagnostic_path.read_bytes() == historical_diagnostic
+    assert wake_rows(f.runtime().journal) == original
 
     history.append(issue)
     assert f.run(2).code == r._ISSUE_ACCEPTED
@@ -13730,19 +13825,42 @@ def test_registered_issue_head_wakes_once_with_thirteen_frozen_reservations(ordi
     assert effects == ["load", "stage", "click"] and len(connections) == 2
     assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
-    manifest = json.loads(message.splitlines()[1])
+    marker, line, guidance = message.splitlines()
+    manifest = json.loads(line)
+    assert marker == "[AI COMMERCE PROJECT DECISION WAKE]" and line == r._continuity_json(manifest)
+    assert guidance == ("Verify the exact GitHub request and evidence. Read private context only via the "
+                        "authorized checkpoint/packet reader (8 rows/page, returned cursor). "
+                        "HOLD if evidence or authority is missing; preserve scope. This wake grants no continuation authority.")
+    assert message.isascii() and len(message) <= 8192 and "://" not in message and "](" not in message
+    assert manifest.keys() == {"authority", "receiver_retrieval", "execution_id", "decision_id", "checkpoint",
+                               "packet_id", "context_sha256", "reservation_id", "target_sha256", "continuation"}
     assert diagnostic_writes == [manifest["decision_id"]] * 2
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
-        "next_action": "REVIEW", "objective_ref": issue["html_url"], "provenance": r._ISSUE_EVIDENCE,
+        "next_action": "REVIEW", "repository": r.REPOSITORY, "issue": issue["number"], "provenance": r._ISSUE_EVIDENCE,
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == 13
+    assert rows[:-1] == original and len(original) == 14
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], selection.chat_id(chat_url))
+    saved = json.loads(rows[-1][3])
+    assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
+        "UI_TURN_OBSERVED", "issue-turn", r.bytes_digest(message.encode("ascii")))
+    assert rows[-1][-1] == message.encode("ascii") and wake_rows(f.runtime().journal) == rows
+    assert diagnostic_path.read_bytes() == historical_diagnostic
     with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
-        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (14,)
-        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (14,)
+        packet = f.journal._read_continuity_packet(db, manifest["packet_id"])
+        assert (packet.execution_id, packet.checkpoint, packet.context_sha256) == (
+            manifest["execution_id"], manifest["checkpoint"], manifest["context_sha256"])
+        context = json.loads(packet.context)
+        row, = context["source_evidence"]["rows"]
+        demand = f.journal._read_decision_demand(db, packet.decision_id)
+        assert row["event"]["payload_sha256"] == demand.coverage[0].payload_sha256
+        assert row["body_sha256"] == r.bytes_digest(issue["body"].encode())
+        assert "DECISION_PLAN_UNAVAILABLE" in context["gaps"]
+        assert all({"count", "sha256"} <= context[section].keys() for section in r._CONTINUITY_SECTIONS)
+        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (15,)
+        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (15,)
         assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM execution_source_events WHERE source_key=?",
                           (identity.key,)).fetchone() == (1,)
