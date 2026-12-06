@@ -7465,12 +7465,19 @@ $out | ConvertTo-Json -Compress
         self.assertIsNone(self.values.get("UpgradePending"))
         self.values.update(live_values)
 
-        for path, old, new in (
+        tampered_sections = (
             ("wakehub_runtime/runner.py", b"agy = _launch_agy(chrome.runtime,",
              b"agy = _other_sender(chrome.runtime,"),
             ("wakehub_runtime/runner.py", b"return observe() if pending else tick()", b"return tick()"),
             ("remote/worker.py", b"limits.basic.flags = 0x2000", b"limits.basic.flags = 0x0800"),
-        ):
+        )
+        if predecessor == "final":
+            tampered_sections += (
+                ("wakehub_runtime/runner.py", b'"--output-format", "json", "--sandbox"]',
+                 b'"--output-format", "json"]'),
+                ("wakehub_runtime/runner.py", b"creationflags=0x08000004)", b"creationflags=0x08000000)"),
+            )
+        for path, old, new in tampered_sections:
             with self.subTest(tampered=old):
                 spec = ("cat-file", "blob", f"{prior_sha}:src/ai_commerce/{path}")
 
