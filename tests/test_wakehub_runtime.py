@@ -28,6 +28,7 @@ from threading import Barrier, local
 from time import monotonic
 from types import FunctionType, SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 import pytest
@@ -10398,10 +10399,12 @@ def test_protected_project_tick_reads_approved_issue_append_without_replacing_la
     launch = dict(source_sha=f.registration.source_sha, source_digest="a" * 64, config_digest=launch_pin,
                   desktop=f.desktop, session=f.owner[1], sid=f.owner[2], config=str(f.config),
                   nonce="b" * 32, comment=23, instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52")
+    initial_launch = launch.copy()
     f.deployment["Run"] = json.dumps(launch)
     pin = None
     review = []
     health = []
+    discovery_with_binding = []
     current = r._read_runtime_config(f.config, f.root)
     journal, registration, principal = current.journal, current.registration, current.principal
     with journal.locked(registration):
@@ -10414,10 +10417,17 @@ def test_protected_project_tick_reads_approved_issue_append_without_replacing_la
              "repository_url": api, "title": "[WAKEHUB REVIEW] Fixture", "body": "Exact owner request",
              "created_at": "2026-12-04T00:00:02Z", "state": "open", "comments": 0}
     repo = {"id": 1435558901, "full_name": r.REPOSITORY, "owner": issuer, "private": False}
+    cutoff = "2026-12-04T00:00:01Z"
+    query = r.urlencode({"state": "all", "sort": "created", "direction": "desc", "since": cutoff,
+                         "per_page": 5, "page": 1})
+    list_url = f"{api}/issues?{query}"
     monkeypatch.setenv("AI_COMMERCE_GITHUB_READ_TOKEN", "fixture-read-only")
 
     def authenticated_read(target, token, **_):
         assert token == "fixture-read-only"
+        if target == list_url:
+            discovery_with_binding.append(pin is not None)
+            return [issue] if pin is not None else []
         return {api: repo, url: issue}[target]
 
     monkeypatch.setattr(r.GitHubIssueCreatedSource, "_read_json", staticmethod(authenticated_read))
@@ -10439,9 +10449,10 @@ def test_protected_project_tick_reads_approved_issue_append_without_replacing_la
     monkeypatch.setattr(r, "_run_project_wake", observe_demand)
     monkeypatch.setattr(r, "_supervisor_slot", lambda *_: nullcontext())
     clock = 0
+    drift_applied = False
     external_refs = r._validate_config_references
     monkeypatch.setattr(r, "_validate_config_references", lambda *args: (
-        [{"changed": True}] if drift == "chrome" and clock >= 5 else external_refs(*args)))
+        [{"changed": True}] if drift == "chrome" and drift_applied else external_refs(*args)))
 
     def publish(params, approved):
         project, old, target, added = r._project_issue_config_delta(f.config, f.root, f.owner, params, approved)
@@ -10454,13 +10465,14 @@ def test_protected_project_tick_reads_approved_issue_append_without_replacing_la
         }))
 
     def wait(seconds):
-        nonlocal clock, pin
+        nonlocal clock, pin, drift_applied
         clock += 1
         if clock == 1:
             publish({"standing_issue": {"repository_id": repo["id"], "creator_id": issuer["id"],
-                                        "title_prefix": "[WAKEHUB REVIEW] "}}, "2026-12-04T00:00:01Z")
+                                        "title_prefix": "[WAKEHUB REVIEW] "}}, cutoff)
             assert "owner_decision_ingress" not in json.loads(f.config.read_bytes())
-        if clock == 2:
+        # Append the binding after the running supervisor reads the scope alone.
+        if discovery_with_binding == [False] and pin is None:
             request = r.ExecutionRequest("issue-reload-fixture", objective, "brain", "review")
             execution = journal.admit_execution(registration, request, principal=principal)
             identity = r.SourceIdentity(r._ISSUE, r.REPOSITORY, issue["id"], repository_id=repo["id"])
@@ -10472,7 +10484,7 @@ def test_protected_project_tick_reads_approved_issue_append_without_replacing_la
             publish({"owner_decision_ingress": {"schema": r._OWNER_DECISION_SCHEMA, "repository_id": repo["id"],
                                                   "owner_id": issuer["id"], "bindings": [pin]}},
                     "2026-12-04T00:00:03Z")
-        if clock == 5:
+        if len(review) == 1 and not drift_applied:
             raw = json.loads(f.config.read_bytes())
             if drift == "agy":
                 pins = f.setup["ui_delivery"]["agy"]
@@ -10484,15 +10496,19 @@ def test_protected_project_tick_reads_approved_issue_append_without_replacing_la
                 f.config.write_text(json.dumps(raw), encoding="utf-8")
             if drift == "source":
                 f.deployment["Run"] = json.dumps(dict(json.loads(f.deployment["Run"]), source_sha="d" * 40))
+            drift_applied = True
         return False
 
     monkeypatch.setattr(r, "monotonic", lambda: clock)
     monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
-    result = r.run_supervisor(f.config, f.root, _deployment=launch, max_ticks=6, idle_seconds=1)
-    assert result.code == "LOCAL_CONFIG_CHANGED"
+    result = r.run_supervisor(f.config, f.root, _deployment=launch, max_ticks=12, idle_seconds=1)
+    assert discovery_with_binding == [False, True]
     assert review == [{"next_action": "REVIEW", "objective_ref": objective,
                        "request_sha256": pin["body_sha256"], "provenance": r._ISSUE_EVIDENCE}]
-    assert all(pins == launch for pins, _ in health)
+    assert drift_applied
+    assert result.code == "LOCAL_CONFIG_CHANGED"
+    assert launch == initial_launch
+    assert health and all(pins == initial_launch for pins, _ in health)
     assert not f.supervisor.requests
 
 
@@ -12990,9 +13006,9 @@ def _seed_offline_project_demand(runtime, work):
 
 
 @pytest.fixture
-def project_issue_ingress(ingress, monkeypatch):
+def project_issue_ingress(ingress, monkeypatch, request):
     i = ingress
-    selection = r.ProjectSelection("g-p-fixture")
+    selection = r.ProjectSelection(getattr(request, "param", "g-p-fixture"))
     registration = replace(i["registration"], binding=replace(
         i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url))
     config = {key: i["config"][key] for key in ("schema", "journal", "chrome_config")}
@@ -13444,9 +13460,44 @@ def project_issue_supervisor(project_issue_ingress, monkeypatch):
 
 
 def list_project_issues(f, *issues):
-    query = r.urlencode({"state": "all", "sort": "created", "direction": "asc", "since": f.scope["not_before"],
-                         "per_page": 5, "page": 1})
-    f.replies[f"https://api.github.com/repos/{r.REPOSITORY}/issues?{query}"] = [dict(issue) for issue in issues]
+    for direction in ("asc", "desc"):
+        query = r.urlencode({"state": "all", "sort": "created", "direction": direction,
+                             "since": f.scope["not_before"], "per_page": 5, "page": 1})
+        f.replies[f"https://api.github.com/repos/{r.REPOSITORY}/issues?{query}"] = [dict(issue) for issue in issues]
+
+
+def project_issue_row(issue, offset, second):
+    number = issue["number"] + offset
+    return dict(issue, id=issue["id"] + offset, number=number,
+                url=issue["url"].rsplit("/", 1)[0] + f"/{number}",
+                html_url=issue["html_url"].rsplit("/", 1)[0] + f"/{number}",
+                created_at=f"2026-12-05T00:00:{second:02d}Z")
+
+
+def project_issue_pages(f, monkeypatch, rows):
+    read = r.GitHubIssueCreatedSource._read_json
+    list_path = f"/repos/{r.REPOSITORY}/issues"
+    pages = []
+
+    def read_page(url, token, *, timeout):
+        parts = urlsplit(url)
+        if parts.path != list_path:
+            return read(url, token, timeout=timeout)
+        assert token == "fixture-read-only-token" and 0 < timeout <= 6
+        query = parse_qs(parts.query)
+        direction, = query["direction"]
+        page = int(query["page"][0])
+        assert query == {"state": ["all"], "sort": ["created"], "direction": [direction],
+                         "since": [f.scope["not_before"]], "per_page": ["5"], "page": [str(page)]}
+        assert direction in ("asc", "desc") and page > 0
+        pages.append((direction, page))
+        f.calls.append(url)
+        ordered = sorted((row for row in rows if row["created_at"] >= query["since"][0]),
+                         key=lambda row: (row["created_at"], row["number"]), reverse=direction == "desc")
+        return [dict(row) for row in ordered[(page - 1) * 5:page * 5]]
+
+    monkeypatch.setattr(r.GitHubIssueCreatedSource, "_read_json", staticmethod(read_page))
+    return pages
 
 
 @pytest.fixture
@@ -13528,21 +13579,28 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
         assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [(proof,)]
 
 
-def test_ordinary_project_issue_wakes_once_with_five_frozen_sends(ordinary_project_issue, monkeypatch):
+@pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
+def test_registered_issue_head_wakes_once_with_thirteen_frozen_reservations(ordinary_project_issue, monkeypatch):
     f, issue, identity = ordinary_project_issue
+    issue["created_at"] = "2026-12-05T00:00:55Z"
+    monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
     runtime = f.runtime()
     selection = runtime.project
+    assert selection.direct_project
     scope, process = "1" * 64, "2" * 64
     browser = (digest([scope, None]), process, 7)
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    documents = frozenset(digest(index) for index in range(5))
-    for index, document in enumerate(sorted(documents)):
-        number = issue["number"] - index - 1
-        old = dict(issue, id=identity.object_id - index - 1, number=number,
-                   url=issue["url"].rsplit("/", 1)[0] + f"/{number}",
-                   html_url=issue["html_url"].rsplit("/", 1)[0] + f"/{number}")
+    history = [project_issue_row(issue, index - 37, index) for index in range(37)]
+    admitted = history[::3]
+    for index, old in enumerate(history):
+        if index % 3 == 1:
+            old["pull_request"] = {}
+        if index % 3 == 2:
+            old["state"] = "closed"
+    documents = frozenset(digest(index) for index in range(13))
+    for index, (old, document) in enumerate(zip(admitted, sorted(documents), strict=True)):
         f.replies[old["url"]] = old
         list_project_issues(f, old)
         assert r._stage_project_issue(runtime, {}, lambda: False).code == r._ISSUE_ACCEPTED
@@ -13553,69 +13611,237 @@ def test_ordinary_project_issue_wakes_once_with_five_frozen_sends(ordinary_proje
             doorbell = r._ProjectDoorbell.for_packet(
                 f.registration.binding, selection, r._ProjectReservation.id_for(packet, selection), packet,
                 continuation=r._project_wake_preview(db, f.registration, packet))
-            saved = r._ProjectReservation(selection, "SEND_RESERVED", document=document, opening=True,
-                                          browser=browser, payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
+            saved = r._ProjectReservation(selection, "SEND_RESERVED" if index < 11 else "PRE_SEND",
+                                          document=document, opening=True, browser=browser, native_staging=True,
+                                          payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
 
     def wake_rows():
         with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
-            return db.execute("SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) "
-                              "FROM project_wakes ORDER BY rowid").fetchall()
+            rows = db.execute("SELECT w.decision_id, w.packet_id, w.chat_id, CAST(w.record AS BLOB), "
+                              "p.execution_id, p.checkpoint, CAST(p.context AS BLOB) "
+                              "FROM project_wakes w JOIN continuity_packets p USING(packet_id) "
+                              "ORDER BY w.rowid").fetchall()
+            return [(*row, r._project_request(db, f.registration,
+                                             f.journal._read_continuity_packet(db, row[1]),
+                                             r._ProjectReservation.read(row[3].decode(), row[2])).canonical_bytes)
+                    for row in rows]
 
     original = wake_rows()
-    fresh_document = digest("fresh Issue document")
-    sent = []
+    sent, effects, connections, diagnostic_writes = [], [], [], []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
+    doorbell = r.cdp_doorbell
 
-    def project_ui(_adapter, *, message, revalidate, document=None, observe=False, **kwargs):
-        revalidate()
-        assert not observe and kwargs["native_send"]
-        assert kwargs["unavailable_documents"] == documents
-        if kwargs.get("capture") is not None:
-            kwargs["before_open"]()
-            kwargs["capture"](r.cdp_doorbell.LocalUISurface(fresh_document, 1, ()))
-            return r.cdp_doorbell.LocalUISendResult("READY")
-        assert document == fresh_document
-        kwargs["before_stage"]()
-        kwargs["before_send"]()
-        sent.append(message)
-        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, chat_url=chat_url,
-                                                turn_ref="issue-turn")
+    class FreshPage:
+        url = "about:blank"
+        clock = 1900
+        text = None
+
+        def goto(self, url, *, wait_until, timeout):
+            assert (url, wait_until, timeout) == (selection.project_url, "domcontentloaded", 60_000)
+            self.url = url
+            effects.append("load")
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            assert args["url"] == self.url and args["documentClock"] == self.clock
+            assert args["nativeProjectSend"] and args["reservedNewChat"]
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                assert self.text is None
+                self.text = args["text"]
+                effects.append("stage")
+                return True
+            assert script == doorbell._EXISTING_USER_TURN and self.text == args["text"]
+            return "issue-turn"
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON and args["text"] == self.text
+            return SimpleNamespace(as_element=lambda: button)
+
+    class SendButton:
+        def evaluate(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT and args["text"] == page.text
+            return True
+
+        def click(self, *, timeout):
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS
+            rows = wake_rows()
+            assert rows[:-1] == original and json.loads(rows[-1][3])["phase"] == "SEND_RESERVED"
+            assert rows[-1][-1] == page.text.encode("ascii")
+            sent.append(page.text)
+            effects.append("click")
+            page.url = chat_url
+
+    page, button = FreshPage(), SendButton()
+
+    def new_page():
+        assert not context.pages
+        context.pages.append(page)
+        return page
+
+    def session(candidate):
+        assert candidate is page
+        details = dict(type="page", targetId="a" * 32, browserContextId="b" * 32, url=page.url)
+        return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[], new_page=new_page, new_cdp_session=session)
+
+    @contextmanager
+    def browser_inventory(endpoint):
+        assert endpoint == f.registration.binding.cdp_endpoint
+        connections.append(endpoint)
+        yield SimpleNamespace(contexts=[context])
 
     monkeypatch.setattr(r, "_owned_chrome_process", lambda *_: (process, 7))
     monkeypatch.setattr(r, "_check_project_browser_generation", lambda *_args, **_kwargs: 7)
     monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
     monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
     monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _: False)
-    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_ui)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=monotonic, sleep=lambda _: None))
     monkeypatch.setattr(r, "_launch_agy", lambda *a, **k: pytest.fail("Project launched AGY"))
-    chrome = SimpleNamespace(runtime=runtime, stop=lambda: False, _route_snapshot=lambda _: (None,) * 6,
-                             sender=SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace())))
     health = r.Result("HOLD", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
-    idle = r.Result("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", "GITHUB_AUTHENTICATED", replayed=True)
-    assert r._run_project_wake(chrome, health) == idle
-    assert not sent
+    monkeypatch.setattr(r, "_compose_supervisor_chrome", lambda runtime, stop: SimpleNamespace(
+        runtime=runtime, stop=stop, run_once=lambda **_: health, _route_snapshot=lambda _: (None,) * 6,
+        sender=SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace(_browser=browser_inventory))),
+        demand_health=None, evaluated_start=False))
+    monkeypatch.setattr(r._ProjectWakeDiagnostic, "_publish",
+                        lambda diagnostic, _: diagnostic_writes.append(diagnostic.value["decision_id"]))
+    pages = project_issue_pages(f, monkeypatch, history)
+    f.calls.clear()
+    assert f.run(4).code == "NO_EVENT"
+    assert pages == [("desc", 1), ("asc", 1)]
+    assert not connections and not effects and not diagnostic_writes and wake_rows() == original
 
-    list_project_issues(f, issue)
-    assert r._stage_project_issue(runtime, {}, lambda: False).code == r._ISSUE_ACCEPTED
-    result = r._run_project_wake(chrome, health)
+    history.append(issue)
+    assert f.run(2).code == r._ISSUE_ACCEPTED
+    assert pages[-1] == ("desc", 1) and f.calls[-1] == issue["url"]
+    result = f.run(1)
     assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
-    assert r._stage_project_issue(runtime, {}, lambda: False).code == "NO_EVENT"
-    assert r._run_project_wake(chrome, health) == idle
+    assert f.run(5).status == "UNKNOWN_EFFECT"
+    assert effects == ["load", "stage", "click"] and len(connections) == 2
+    assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
     manifest = json.loads(message.splitlines()[1])
+    assert diagnostic_writes == [manifest["decision_id"]] * 2
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
         "next_action": "REVIEW", "objective_ref": issue["html_url"], "provenance": r._ISSUE_EVIDENCE,
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == 5
+    assert rows[:-1] == original and len(original) == 13
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], selection.chat_id(chat_url))
     with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
-        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (6,)
-        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (6,)
+        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (14,)
+        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (14,)
         assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM execution_source_events WHERE source_key=?",
+                          (identity.key,)).fetchone() == (1,)
+
+
+def test_project_issue_sweep_revisits_failed_and_shifted_candidates(ordinary_project_issue, monkeypatch):
+    f, issue, identity = ordinary_project_issue
+    issue["created_at"] = "2026-12-05T00:00:29Z"
+    monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
+    newer = project_issue_row(issue, 1, 30)
+    inserted = project_issue_row(issue, -20, 0)
+    rows = [project_issue_row(issue, index - 13, index + 1) for index in range(12)] + [issue, newer]
+    f.replies.update((row["url"], row) for row in rows)
+    read = r.GitHubIssueCreatedSource._read_json
+    fail_detail = {newer["url"]}
+
+    def detail(url, token, *, timeout):
+        if url in fail_detail:
+            fail_detail.remove(url)
+            f.calls.append(url)
+            raise TimeoutError()
+        return read(url, token, timeout=timeout)
+
+    record = r.Journal._record_project_issue
+    fail_admission = {identity.key}
+
+    def record_issue(journal, txn, authority, event, *args, **kwargs):
+        result = record(journal, txn, authority, event, *args, **kwargs)
+        if event.identity.key in fail_admission:
+            fail_admission.remove(event.identity.key)
+            raise r.RuntimeHold("ADMISSION_FIXTURE_INTERRUPTED")
+        return result
+
+    monkeypatch.setattr(r.GitHubIssueCreatedSource, "_read_json", staticmethod(detail))
+    monkeypatch.setattr(r.Journal, "_record_project_issue", record_issue)
+    pages = project_issue_pages(f, monkeypatch, rows)
+    cursor = {}
+
+    def stage():
+        count = len(f.calls)
+        result = r._registered_result(lambda: r._stage_project_issue(f.runtime(), cursor, lambda: False))
+        reads = f.calls[count:]
+        assert len(reads) in (2, 3) and sum("/issues/" in url for url in reads) <= 1
+        return result.code
+
+    assert stage() == "GITHUB_READ_RETRY_EXHAUSTED" and f.calls[-1] == newer["url"]
+    assert stage() == r._ISSUE_ACCEPTED and f.calls[-1] == rows[0]["url"]
+    assert stage() == "ADMISSION_FIXTURE_INTERRUPTED" and f.calls[-1] == issue["url"]
+    assert pages == [("desc", 1), ("asc", 1), ("desc", 1)]
+    assert f.journal.decision_source_evidence(f.registration, identity, principal=f.owner) == ()
+
+    # The insertion shifts the first ascending page behind its current offset.
+    rows.append(inserted)
+    f.replies[inserted["url"]] = inserted
+    assert stage() == r._ISSUE_ACCEPTED and f.calls[-1] == rows[1]["url"]
+    assert stage() == r._ISSUE_ACCEPTED and f.calls[-1] not in (issue["url"], newer["url"])
+    for _ in range(50):
+        stage()
+    assert pages.count(("asc", 1)) > 1 and ("asc", 3) in pages
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        expected = {r.SourceIdentity(r._ISSUE, r.REPOSITORY, row["id"], repository_id=f.repo["id"]).key
+                    for row in rows}
+        assert set(db.execute("SELECT source_key FROM execution_source_events")) == {(key,) for key in expected}
+        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (len(rows),)
+    for row in rows:
+        assert f.calls.count(row["url"]) == (2 if row in (issue, newer) else 1)
+
+
+def test_registered_issue_scope_reload_starts_with_fresh_head(ordinary_project_issue, monkeypatch):
+    f, issue, _ = ordinary_project_issue
+    updated_prefix = "[WAKEHUB R3-RELOAD] "
+    issue["title"] = updated_prefix + "New scope"
+    pages = project_issue_pages(f, monkeypatch, [issue])
+    stop = r.StopEvent()
+
+    def wait(seconds):
+        if pages == [("desc", 1)] and f.scope["title_prefix"] != updated_prefix:
+            f.scope["title_prefix"] = updated_prefix
+            f.save()
+        return stop.wait(seconds)
+
+    monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=stop.is_set, wait=wait))
+    assert f.run(4).code == r._ISSUE_ACCEPTED
+    assert pages == [("desc", 1), ("desc", 1)]
+    assert f.calls.count(issue["url"]) == 1
+
+
+def test_ordinary_issue_discovery_holds_on_journal_read_error(ordinary_project_issue, monkeypatch):
+    f, issue, _ = ordinary_project_issue
+    cursor = {}
+
+    def unreadable(*_):
+        raise sqlite3.DatabaseError("private fixture path")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(r.Journal, "_registered_snapshot", unreadable)
+        result = r._registered_result(lambda: r._stage_project_issue(f.runtime(), cursor, lambda: False))
+    assert result.code == "JOURNAL_CORRUPT" and issue["url"] not in f.calls
+    assert r._stage_project_issue(f.runtime(), cursor, lambda: False).code == r._ISSUE_ACCEPTED
 
 
 @pytest.mark.parametrize(("case", "code"), [
@@ -13663,6 +13889,9 @@ def test_ordinary_issue_discovery_cannot_override_opt_out_or_readmit_frozen_sour
                                        payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
         r._write_project_wake(txn, packet, frozen, start=True, create_table=True)
     list_project_issues(f, opt_out.issue, historical.issue)
+    f.calls.clear()
+    assert r._stage_project_issue(runtime, cursor, lambda: False).code == "NO_EVENT"
+    assert opt_out.issue["url"] not in f.calls and historical.issue["url"] not in f.calls
     assert r._stage_project_issue(runtime, cursor, lambda: False).code == r._ISSUE_ACCEPTED
     for _ in range(3):
         assert r._stage_project_issue(runtime, cursor, lambda: False).code == "NO_EVENT"
@@ -13679,6 +13908,7 @@ def test_registered_tick_selects_one_owner_requested_issue_assessment(project_is
     pin = f.bind()
     pin.binding["request_decision"] = True
     f.save()
+    list_project_issues(f, pin.issue)
     inventory = SimpleNamespace()
     pid = 13
     creation = "2026-11-17T00:00:00.0000000Z"
@@ -13712,7 +13942,7 @@ def test_registered_tick_selects_one_owner_requested_issue_assessment(project_is
         return r.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
 
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
-    assert f.run(3).code == "PROJECT_SURFACE_UNVERIFIED"
+    assert f.run(5).code == "PROJECT_SURFACE_UNVERIFIED"
     message, = displayed
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         db = txn.connection
@@ -13765,7 +13995,8 @@ def test_registered_tick_requires_explicit_current_issue_assessment_pin(project_
     elif case == "binding":
         del f.config["owner_decision_ingress"]
     f.save()
-    assert f.run(1 if case == "binding" else 2).code == code
+    list_project_issues(f, pin.issue)
+    assert f.run(1 if case == "binding" else 4).code == code
     with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, decisions, _):
         assert not decisions or db.execute("SELECT decision_id FROM decision_demands").fetchone() is None
     assert bool(f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)) == (
@@ -13785,8 +14016,10 @@ def test_registered_tick_keeps_historical_unclassified_issue_and_binding(project
                             (pin.identity.key,)).fetchone()
     pin.binding["request_decision"] = True
     f.save()
+    list_project_issues(f, pin.issue)
     f.calls.clear()
-    assert f.run().code == "PROJECT_ISSUE_BINDING_CONFLICT" and not f.calls
+    assert f.run(4).code == "PROJECT_ISSUE_BINDING_CONFLICT"
+    assert len(f.calls) == 2 and pin.issue["url"] not in f.calls
     with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
         assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [(proof,)]
         assert db.execute("SELECT decision_id FROM decision_demands").fetchall() == [(demand.decision_id,)]
@@ -13887,9 +14120,10 @@ def test_registered_tick_preserves_legacy_issue_proof_without_restaging(project_
     pin.submit()
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _), txn.execution_write() as db:
         db.execute("UPDATE execution_source_events SET source_event='{}' WHERE source_key=?", (pin.identity.key,))
+    list_project_issues(f, pin.issue)
     f.calls.clear()
-    assert f.run().code == "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND"
-    assert not f.calls
+    assert f.run(4).code == "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND"
+    assert len(f.calls) == 2 and pin.issue["url"] not in f.calls
     with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
         assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [("{}",)]
 
@@ -14793,9 +15027,15 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     assert json.loads(message.splitlines()[1])["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
 
 
-@pytest.mark.parametrize("write_fails", [False, True])
+@pytest.mark.parametrize(("write_fails", "failure", "phase_status"), [
+    (False, None, "UI_TURN_OBSERVED"),
+    (True, None, None),
+    (False, "SEND_BUTTON_UNPROVEN", "SEND_BUTTON_UNPROVEN"),
+    (False, "PROJECT_SEND_READY_TIMEOUT", "PROJECT_SEND_READY_TIMEOUT"),
+    (False, "Private staged manifest text", "RETURNED"),
+])
 def test_direct_project_diagnostic_follows_call_boundaries_without_changing_custody(
-        project_wake, monkeypatch, capsys, write_fails):
+        project_wake, monkeypatch, capsys, write_fails, failure, phase_status):
     f = project_wake
     f.save()
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
@@ -14820,6 +15060,9 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         calls.append("NATIVE_SEND")
         before_stage()
         note_step("T06_INSERTED")
+        if failure is not None:
+            note_step("FIXED_SETTLE_RETURNED")
+            return r.cdp_doorbell.LocalUISendResult(failure)
         note_step("T07_SEND_ENABLED")
         before_send()
         note_step("T08_CLICK_CALL")
@@ -14837,9 +15080,13 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             f.registration.binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url))
         result = r._deliver_project_wake(txn, SimpleNamespace(project_decision_ui=ui), selection, packet,
                                          None, lambda: None, ("1" * 64, "2" * 64, 7), False, frozenset())
-    assert result.status == "UI_TURN_OBSERVED" and calls == ["NATIVE_SEND"]
+    assert calls == ["NATIVE_SEND"]
     saved = f.rows()[f.demand.decision_id]
-    assert saved["phase"] == "UI_TURN_OBSERVED"
+    if failure is None:
+        assert result.status == "UI_TURN_OBSERVED" and saved["phase"] == "UI_TURN_OBSERVED"
+    else:
+        assert (result.status, result.code) == ("HOLD", failure)
+        assert saved["phase"] == "PRE_SEND" and saved["native_staging"] and saved["turn_ref"] is None
     evidence = read_diagnostic()
     if write_fails:
         assert evidence is None
@@ -14851,10 +15098,16 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         assert evidence["agy"] is None
         assert evidence["reservation_id"] == reservation_id and evidence["payload_sha256"] == saved["payload_sha256"]
         serialized = json.dumps(evidence)
-        assert all(private not in serialized for private in (chat, "fixture-agy", "private stderr", "Private objective"))
-        progress = evidence["phases"]["NATIVE_SEND"]["elapsed_ms"]
-        assert {"T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL",
-                "T10_EXACT_USER"} <= progress.keys()
+        assert all(private not in serialized for private in
+                   (chat, "fixture-agy", "private stderr", "Private objective", "Private staged manifest text"))
+        phase = evidence["phases"]["NATIVE_SEND"]
+        assert phase["status"] == phase_status
+        progress = phase["elapsed_ms"]
+        if failure is None:
+            assert {"T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL",
+                    "T10_EXACT_USER", "T12_UI_FINISHED"} <= progress.keys()
+        else:
+            assert set(progress) == {"T05_COMPOSER_READY", "T06_INSERTED", "FIXED_SETTLE_RETURNED"}
         assert set(evidence["phases"]) == {"PREFLIGHT", "NATIVE_SEND"}
 
 
