@@ -104,6 +104,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # Native Project delivery keeps the same protected receipt publication contract.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "cb24b87c102bd629212fa416d5331d77211d7b9c"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -117,6 +118,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ef8ed4ab9394daa6c3b17be340d4b72914f825ce"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "cb24b87c102bd629212fa416d5331d77211d7b9c"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -1120,10 +1122,12 @@ class GitHubIssueCreatedSource:
 
     def __init__(self, target: IssueRegistration | None, *, token: str, read_budget: GitHubReadBudget,
                  standing: dict | None = None, registration: Registration | None = None,
-                 cursor: dict | None = None):
+                 cursor: dict | None = None,
+                 skip_discovery: Callable[[set[tuple[SourceIdentity, int]]], set[SourceIdentity]] | None = None):
         self.target, self._token, self.read_budget = target, token, read_budget
         self.standing, self.registration = standing, registration
         self.cursor = cursor if cursor is not None else {}
+        self.skip_discovery = skip_discovery
         self.verified_event: SourceEvent | None = None
         self.verified_body_sha256: str | None = None
 
@@ -1178,21 +1182,36 @@ class GitHubIssueCreatedSource:
     def _discover_issue(self) -> IssueRegistration | None:
         scope = self.standing
         root = f"{_API}/repos/{REPOSITORY}"
-        repo = self._repository(root, REPOSITORY, scope["repository_id"])
         project = self.registration.project_only
+        fast = project and self.skip_discovery is not None
+        head = fast and self.cursor.get("head_next", True)
+        if fast:
+            self.cursor["head_next"] = not head
+        repo = self._repository(root, REPOSITORY, scope["repository_id"])
         if project:
             _require(_github_actor(repo["owner"], scope["creator_id"], REPOSITORY.split("/")[0], "User"),
                      "ISSUE_CREATOR_UNPROVEN")
-        page = self.cursor.get("page", 1)
-        offset = self.cursor.get("offset", 0)
+        page = 1 if head else self.cursor.get("page", 1)
         # The response includes issue bodies. Keep each read within the same
         # REST byte budget while continuing across pages on subsequent ticks.
         page_size = 5
-        query = urlencode({"state": "all", "sort": "created", "direction": "asc",
+        query = urlencode({"state": "all", "sort": "created", "direction": "desc" if head else "asc",
                            "since": scope["not_before"], "per_page": page_size, "page": page})
         rows = self._get(f"{root}/issues?{query}")
         _require(type(rows) is list and len(rows) <= page_size, "GITHUB_RESPONSE_INVALID")
-        for index in range(offset, len(rows)):
+        identities = {
+            index: SourceIdentity(_ISSUE, REPOSITORY, row["id"], repository_id=scope["repository_id"])
+            for index, row in enumerate(rows)
+            if fast and type(row) is dict and _github_id(row.get("id")) and _github_id(row.get("number"))
+        }
+        known = self.skip_discovery({(identity, rows[index]["number"]) for index, identity in identities.items()}) \
+            if identities else set()
+        if head and rows:
+            offset = self.cursor.get("head_offset", 0) % len(rows)
+            indices = (*range(offset, len(rows)), *range(offset))
+        else:
+            indices = range(self.cursor.get("offset", 0), len(rows))
+        for index in indices:
             row = rows[index]
             try:
                 in_scope = self._in_scope(row)
@@ -1204,10 +1223,21 @@ class GitHubIssueCreatedSource:
                 continue
             if project and self._project_review_body(row) is None:
                 continue
+            identity = identities.get(index)
+            if identity in known:
+                continue
+            if fast:
+                # Advance the traversal hint even on failure. The refreshed head
+                # and cycling sweep both revisit candidates without a journal entry.
+                if head:
+                    self.cursor["head_offset"] = index + 1
+                else:
+                    self.cursor.update(page=page, offset=index + 1)
             _require(_github_id(row.get("number")) and _github_id(row.get("id")), "ISSUE_IDENTITY_UNPROVEN")
             url = f"{root}/issues/{row['number']}"
             issue = self._get(url)
-            self.cursor.update(page=page, offset=index + 1)
+            if not fast:
+                self.cursor.update(page=page, offset=index + 1)
             creation = self._creation(issue, root, url, row["id"])
             _require(self._in_scope(issue) and creation == self._creation(row, root, url, row["id"]),
                      "ISSUE_CREATION_UNPROVEN")
@@ -1219,9 +1249,11 @@ class GitHubIssueCreatedSource:
                          and issue["user"].get("login") == repo["owner"]["login"],
                          "PROJECT_ISSUE_REQUEST_UNPROVEN")
                 self.verified_body_sha256 = bytes_digest(body.encode("utf-8"))
-            identity = SourceIdentity(_ISSUE, REPOSITORY, row["id"], repository_id=scope["repository_id"])
+            if identity is None:
+                identity = SourceIdentity(_ISSUE, REPOSITORY, row["id"], repository_id=scope["repository_id"])
             return IssueRegistration(identity, creation, self.registration.source_sha, self.registration.marker)
-        self.cursor.update(page=page + 1 if len(rows) == page_size else 1, offset=0)
+        if not head:
+            self.cursor.update(page=page + 1 if len(rows) == page_size else 1, offset=0)
         return None
 
     def next_event(self) -> SourceEvent | None:
@@ -3595,6 +3627,32 @@ class Journal:
                     _require(schemas.get("source_identities") == _SOURCE_TABLE
                              and schemas.get("events") == _TABLES["events"], "JOURNAL_SCHEMA_INCOMPATIBLE")
                 yield db, execution, decisions, continuity
+
+    def _admitted_project_issue_keys(self, registration: Registration, principal: str,
+                                     keys: set[str]) -> set[str]:
+        if not keys:
+            return set()
+        with self._registered_snapshot(registration, principal) as (db, _, _, _):
+            if db is None:
+                # Path.exists() can suppress stat errors. Only absence is empty.
+                try:
+                    self.path.stat()
+                except FileNotFoundError:
+                    return set()
+                raise RuntimeHold("JOURNAL_READ_UNAVAILABLE")
+            tables = dict(db.execute("SELECT name, CASE WHEN type='table' THEN sql END FROM sqlite_master "
+                                     "WHERE name IN ('events', 'source_identities')"))
+            _require(tables.get("events") == _TABLES["events"]
+                     and ("source_identities" not in tables or tables["source_identities"] == _SOURCE_TABLE),
+                     "JOURNAL_SCHEMA_INCOMPATIBLE")
+            params = tuple(keys)
+            placeholders = ", ".join("?" for _ in params)
+            known = {key for key, in db.execute(f"SELECT event_key FROM events WHERE event_key IN ({placeholders})",
+                                               params)}
+            if "source_identities" in tables:
+                known.update(key for key, in db.execute(
+                    f"SELECT source_key FROM source_identities WHERE source_key IN ({placeholders})", params))
+            return known
 
     @classmethod
     def _decision_evidence(cls, db, identity: SourceIdentity,
@@ -7272,18 +7330,30 @@ def _stage_project_issue(runtime: _RuntimeConfig, cursor: dict, stop: Callable[[
     bindings = (_owner_decision_bindings(runtime) if "owner_decision_ingress" in runtime.raw else {}).values()
     pinned = [binding for binding in bindings if binding.body_sha256 is not None]
     discover = scope is not None and scope["title_prefix"].startswith("[WAKEHUB ")
-    if pinned and (not discover or not cursor.pop("discover_next", False)):
-        if discover:
-            cursor["discover_next"] = True
+    if pinned and (not discover or cursor.pop("bound_next", False)):
         return _stage_bound_project_issue(runtime, pinned, cursor.setdefault("bound", {}), stop)
     if not discover:
         return waiting
+    if pinned:
+        cursor["bound_next"] = True
+
+    def skip_discovery(candidates: set[tuple[SourceIdentity, int]]) -> set[SourceIdentity]:
+        # Explicit bindings, including opt-outs, belong to the pinned lane.
+        bound_ids = {binding.identity.object_id for binding in bindings}
+        bound_numbers = {binding.issue_number for binding in bindings}
+        bound = {identity for identity, number in candidates
+                 if identity.object_id in bound_ids or number in bound_numbers}
+        keys = {identity.key: identity for identity, _ in candidates if identity not in bound}
+        known = runtime.journal._admitted_project_issue_keys(registration, runtime.principal, set(keys))
+        return bound | {keys[key] for key in known}
+
     try:
         _require(not stop(), "SUPERVISOR_STOPPED")
         source = GitHubIssueCreatedSource(
             None, token=_issue_read_token(registration),
             read_budget=GitHubReadBudget(max_reads=3, max_seconds=6, max_attempts=1),
-            standing=scope, registration=registration, cursor=cursor.setdefault("discovery", {}))
+            standing=scope, registration=registration, cursor=cursor.setdefault("discovery", {}),
+            skip_discovery=skip_discovery)
         event = source.next_event()
         if event is None or _project_review_is_bound(event, bindings):
             return waiting
@@ -8621,7 +8691,7 @@ _PROJECT_WAKE_STEPS = (
 )
 _PROJECT_WAKE_PHASE_OUTCOMES = {
     "PREFLIGHT": ("READY", "HOLD", "EXCEPTION"), "STANDBY": ("READY", "HOLD", "EXCEPTION"),
-    "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
+    "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION", *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES)),
     "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
 }
 _PROJECT_NATIVE_SEND_STEPS = frozenset(step for step in _PROJECT_WAKE_STEPS if step.startswith(("T06", "T07", "T08")))
@@ -8906,7 +8976,9 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                     finish("UI_TURN_OBSERVED")
                 return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=replayed)
             if finish is not None:
-                finish("RETURNED")
+                readiness_failure = (project_only and not outcome.staged and type(outcome.code) is str
+                                     and outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES)
+                finish(outcome.code if readiness_failure else "RETURNED")
         if saved.phase == "SEND_RESERVED" and not outcome.staged:
             update(phase="PRE_SEND")  # The native call proved it did not invoke Send.
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
