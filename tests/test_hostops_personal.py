@@ -166,6 +166,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
             self.assertIn((workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
+            self.assertIn((workflow, "352c0e06e915b1e721f33b546dac04ecfadebbfb"), pairs)
             self.assertNotIn(("13fe5a097a60b2ad88061eed128468a688d28d64", producer), pairs)
 
     def test_bound_native_receipts_through_actual_protected_workflow(self):
@@ -383,11 +384,19 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             "producer": "WakeHubProjectDiagnostic.v1",
             "decision_id": "1" * 64, "packet_id": "2" * 64,
             "reservation_id": "3" * 64, "payload_sha256": "b" * 64,
-            "phases": {"PREFLIGHT": {"observed_at_ms": now, "status": "READY",
-                                      "elapsed_ms": {"T05_COMPOSER_READY": 12}}},
+            "phases": {
+                "PREFLIGHT": {"observed_at_ms": now, "status": "READY",
+                              "elapsed_ms": {"T05_COMPOSER_READY": 12}},
+                "NATIVE_SEND": {"observed_at_ms": now, "status": "SEND_BUTTON_UNPROVEN",
+                                "elapsed_ms": {"T06_INSERTED": 3583, "FIXED_SETTLE_RETURNED": 5084}},
+            },
             "agy": {"call_boundary_at_ms": now - 1, "observed_at_ms": now,
                     "status": "UNKNOWN", "code": "AGY_TIMEOUT", "elapsed_ms": 12},
         })
+        native_phase = journal["project_diagnostic"]["phases"]["NATIVE_SEND"]
+        native_phase["status"] = "RETURNED"
+        hostops._validate_wakehub_operational_snapshot(snapshot)
+        native_phase["status"] = "SEND_BUTTON_UNPROVEN"
         hostops._validate_wakehub_operational_snapshot(snapshot)
         for name, native, status in (
             ("snapshot_observed", snapshot, "OBSERVED"),
@@ -435,6 +444,12 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                     reject_snapshot("invented_timing", lambda b: change_row(b, lambda x:
                         x["wakehub_snapshot"]["journal"]["project_diagnostic"]["phases"]["PREFLIGHT"]["elapsed_ms"].update(
                             T06_INSERTED=12)))
+                    reject_snapshot("raw_native_reason", lambda b: change_row(b, lambda x:
+                        x["wakehub_snapshot"]["journal"]["project_diagnostic"]["phases"]["NATIVE_SEND"].update(
+                            status="PRIVATE DOM TEXT")))
+                    reject_snapshot("false_native_completion", lambda b: change_row(b, lambda x:
+                        x["wakehub_snapshot"]["journal"]["project_diagnostic"]["phases"]["NATIVE_SEND"][
+                            "elapsed_ms"].update(T12_UI_FINISHED=5090)))
                     reject_snapshot("bad_validator_checkout", lambda b:
                         b["env"].update(GITHUB_WORKSPACE=str(output.parent / "absent")))
                 else:
