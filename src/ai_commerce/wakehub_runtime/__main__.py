@@ -49,17 +49,15 @@ def main(argv: list[str] | None = None) -> int:
                     "An existing chat can provide an optional route alias. If an unknown Send reaches an unverified "
                     "slugged route, pin the independently verified alias and reconcile the original document "
                     "by observation. "
-                    "Preserve the registration, "
-                    "journal and ui_delivery for historical reconciliation. For AGY, use project-agy-procedure "
-                    "to install a private wakehub-project-executor SKILL.md and put its SHA-256 in "
-                    "decision_project.agy_skill_sha256. Protected activate_wakehub_project reuses owner-pinned "
+                    "Project-only delivery uses Playwright on the pinned CDP 9444 target. Protected activation "
+                    "sets transport to playwright for a new Project. Existing Projects preserve their exact "
+                    "registration, journal and ui_delivery pins, including historical AGY fields. "
+                    "Protected activate_wakehub_project reuses owner-pinned "
                     "setup and the existing demand task bound to the verified owner Chrome config on 9444. "
                     "The exclusive allow_demand_task_rebind grant updates only the existing fixed task and "
                     "requires a determinate old marker, task history and D5 custody. A first setup start requires "
                     "the separate allow_setup_chrome_start grant, an interactive owner desktop and a ready task. "
-                    "Select the Project in that owner session. If AGY pins are missing, set "
-                    "AI_COMMERCE_WAKEHUB_PROJECT_AGY to JSON with executable, executable_sha256, workspace "
-                    "and, for pinned local MCP, local_mcp with node, node_sha256, script and script_sha256. "
+                    "Select the Project in that owner session. "
                     "Select a historical enrollment only if necessary with "
                     "AI_COMMERCE_WAKEHUB_PROJECT_LEGACY_REGISTRATION pointing to its private registration.json. "
                     "Project delivery starts on a freshly loaded "
@@ -111,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     prepare = actions.add_parser("prepare", help="Print a fresh private marker for manual presentation.")
     observe = actions.add_parser("observe", help="Verify and consume that marker in the exact Chat A.")
     observe.add_argument("registration_id")
-    sub.add_parser("project-agy-procedure", help="Print the private Project AGY procedure for owner-local setup.")
+    sub.add_parser("project-agy-procedure", help="Print the historical private Project AGY procedure.")
     for command in (run, supervisor, prepare, observe):
         command.add_argument("--repository-root", type=Path, help="Checkout excluded from private journal storage.")
         command.add_argument("--config", type=Path,

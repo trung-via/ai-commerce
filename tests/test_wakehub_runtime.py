@@ -6777,7 +6777,7 @@ def test_project_legacy_custody_reads_original_enrollment_journal(autonomous_enr
     config, journal = e.path.read_bytes(), e.journal.read_bytes()
     args = (e.path, e.f.i["root"], e.owner[2])
     if readback:
-        assert r._project_legacy_setup(*args) == {}
+        assert r._project_legacy_setup(*args) is None
     else:
         with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
             r._project_legacy_setup(*args)
@@ -10475,7 +10475,9 @@ def test_protected_project_tick_reads_approved_issue_append_without_replacing_la
         if clock == 5:
             raw = json.loads(f.config.read_bytes())
             if drift == "agy":
-                raw["ui_delivery"]["agy"]["skill_sha256"] = "c" * 64
+                pins = f.setup["ui_delivery"]["agy"]
+                raw["ui_delivery"].update(transport="agy", agy=pins)
+                raw[r._PROJECT_WAKE]["agy_skill_sha256"] = pins["skill_sha256"]
             if drift == "journal":
                 raw["journal"] = str(f.journal.with_name("other.sqlite3"))
             if drift in ("agy", "journal"):
@@ -10546,12 +10548,8 @@ def test_synthetic_activation_resolves_project_only_without_legacy_delivery(
     assert runtime.project == fixture.expected and runtime.registration.project_only
     assert runtime.registration.binding.chat_url == fixture.expected.project_url
     assert not runtime.direct and runtime.targets == []
-    assert set(runtime.raw["ui_delivery"]) == {"schema", "transport", "agy"}
-    assert runtime.raw["ui_delivery"]["agy"]["model"] == "pinned-model"
-    assert runtime.raw["ui_delivery"]["agy"]["effort"] == "medium"
-    assert runtime.raw[r._PROJECT_WAKE].keys() == {
-        "schema", "project_id", "agy_skill_sha256",
-    }
+    assert runtime.raw["ui_delivery"] == {"schema": r._UI_DELIVERY_SCHEMA, "transport": "playwright"}
+    assert runtime.raw[r._PROJECT_WAKE].keys() == {"schema", "project_id"}
     mismatched = {**runtime.raw, r._PROJECT_WAKE: {**runtime.raw[r._PROJECT_WAKE], "agy_skill_sha256": "0" * 64}}
     with pytest.raises(r.RuntimeHold, match="^PROJECT_SELECTION_INVALID$"):
         r._runtime_config_contents(mismatched, registration_only=True)
@@ -10627,16 +10625,12 @@ def test_synthetic_activation_holds_orphan_legacy_journal(synthetic_project_acti
 @pytest.mark.parametrize(("fault", "code"), [
     ("login", "PROJECT_SELECTION_UNPROVEN"),
     ("ambiguous-document", "PROJECT_SELECTION_UNPROVEN"), ("composer-absent", "PROJECT_SELECTION_UNPROVEN"),
-    ("missing-agy-executable", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
-    ("invalid-agy-image", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
-    ("agy-changes-before-config-publish", "PROJECT_AGY_PREREQUISITE_UNVERIFIED"),
     ("journal", "PROJECT_JOURNAL_CONFLICT"), ("legacy-config", "PROJECT_CONFIG_CONFLICT"),
     ("selection-drift", "PROJECT_SELECTION_UNPROVEN"),
 ])
 def test_synthetic_activation_holds_and_preserves_existing_state(
-        synthetic_project_activation, monkeypatch, capsys, fault, code):
+        synthetic_project_activation, monkeypatch, fault, code):
     fixture = synthetic_project_activation
-    executable = Path(fixture.setup["ui_delivery"]["agy"]["executable"])
     authorize = lambda: None
     if fault == "login":
         fixture.row["blocked"] = True
@@ -10646,18 +10640,6 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
     elif fault == "composer-absent":
         fixture.row["ready"] = False
         monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_READY_SECONDS", 0)
-    elif fault == "missing-agy-executable":
-        setup = json.loads(fixture.enrollment.read_text(encoding="utf-8"))
-        del setup["ui_delivery"]
-        setup["marker"] = fixture.registration.marker
-        fixture.supervisor.i["save"](fixture.enrollment, setup)
-        monkeypatch.setenv("PATH", str(fixture.workspace / "missing"))
-    elif fault == "invalid-agy-image":
-        executable.write_bytes(b"invalid PE")
-    elif fault == "agy-changes-before-config-publish":
-        def authorize():
-            if list(fixture.config.parent.glob(f"{fixture.config.name}.*.part")):
-                executable.write_bytes(_synthetic_project_exe(b"updated during activation"))
     elif fault == "journal":
         fixture.journal.write_bytes(b"prior journal custody")
     elif fault == "legacy-config":
@@ -10698,11 +10680,6 @@ def test_synthetic_activation_holds_and_preserves_existing_state(
     with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
         fixture.activate(authorize)
     assert snapshot() == before
-    if fault == "missing-agy-executable":
-        assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {code}" in capsys.readouterr().err
-    if fault in ("invalid-agy-image", "agy-changes-before-config-publish"):
-        reason = "IMAGE_INVALID" if fault == "invalid-agy-image" else "IMAGE_CHANGED_DURING_ATTEMPT"
-        assert f"PROJECT_ACTIVATION AGY_EXECUTABLE {code} {reason}" in capsys.readouterr().err
 
 
 def test_synthetic_activation_preserves_a_prior_same_project_pin_and_rejects_conflict(
@@ -10993,52 +10970,16 @@ def test_project_setup_home_navigation_fences(fault, code, synthetic_project_act
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
 @pytest.mark.parametrize("ingress", ["ordinary-agy-root"], indirect=True)
 @pytest.mark.parametrize("deployment_bound", [False, True])
-@pytest.mark.parametrize("invalid_executable", [False, True])
-def test_project_setup_default_install_through_supervisor_tick(synthetic_project_activation, monkeypatch, capsys,
-                                                              deployment_bound, invalid_executable):
+def test_project_setup_default_install_through_supervisor_tick(synthetic_project_activation, monkeypatch, deployment_bound):
     """Synthetic installation and native transport through production config, B09 and Supervisor code."""
     from ai_commerce.hostops_v3 import personal
 
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     local, session, sid = f.owner
-    base = local / "AI-Commerce"
-    agy = local / "agy/bin/agy.exe"
-    installed = local / "node-install"
-    stale = local / "stale-bin"
-    node, script = installed / "node.exe", installed / "chrome-devtools-mcp.js"
-    for directory in (agy.parent, installed, stale):
-        directory.mkdir(mode=0o700, parents=True)
-    agy.write_bytes(_synthetic_project_exe(b"canonical agy"))
-    node.write_bytes(_synthetic_project_exe(b"effective node"))
-    script.write_bytes(b"synthetic MCP entry point")
-    for name in ("agy.exe", "node.exe"):
-        (stale / name).write_bytes(_synthetic_project_exe(b"stale lookup candidate"))
-    for path in (node, stale / "node.exe"):
-        path.chmod(0o700)
-    script.chmod(0o600)
-    agy.chmod(0o600)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (installed, installed, f.workspace, stale))))
-    monkeypatch.setenv("SYSTEMROOT", str(local / "synthetic-os"))
-
-    server = {"command": "node", "args": [str(script), "--browser-url=" + f.env.endpoint,
-                                          "--no-usage-statistics"]}
-    configs = (base / ".agents/mcp_config.json", local / ".gemini/config/mcp_config.json")
-    skills = r._agy_skill_candidates(base, local, project=True)[:2]
-    procedure = r._PROJECT_AGY_PROCEDURE.encode("utf-8")
-    for path in configs:
-        path.parent.mkdir(mode=0o700, parents=True)
-        s.i["save"](path, {"mcpServers": {"wake-browser": server}})
-    assert not any(path.exists() for path in skills)
-    if os.name == "nt":
-        for path in (agy.parent, agy, installed, node, script):
-            _set_windows_fixture_custody(path, sid, group_access=0x1200A9)
-        for path in (base, *(path.parent for path in configs), *configs, agy):
-            with pytest.raises(r.HandoffBlocked, match="^HANDOFF_PERMISSIONS_INVALID$"):
-                r._private_identity(path)
-    pinned = {path: path.read_bytes() for path in (*configs, f.chrome, agy, node, script)}
-    for path in (agy, node, script):
-        assert r._agy_file_digest(path, f.root, sid, project=True) == r.bytes_digest(pinned[path])
+    chrome_bytes = f.chrome.read_bytes()
+    monkeypatch.setenv(r._PROJECT_AGY_ENV, '{"invalid-history":')
+    monkeypatch.setattr(r, "_agy_installation", lambda *a, **k: pytest.fail("Project verified AGY installation"))
 
     if os.name != "nt":
         def prepare(owner, authorize):
@@ -11162,69 +11103,27 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     if deployment_bound:
         deployment["comment"] = 100
 
-    executable_checks = []
-    if invalid_executable:
-        agy.write_bytes(b"not a Windows executable")
-        file_digest = r._agy_file_digest
-
-        def check_digest(path, *args, **kwargs):
-            if path == agy:
-                assert len(s.requests) == len(completed) == 1
-                assert s.i["inventory"]["listeners"] and not s.slot.pending
-                assert r._PROJECT_SETUP_START not in f.deployment
-                executable_checks.append(path)
-            return file_digest(path, *args, **kwargs)
-
-        monkeypatch.setattr(r, "_agy_file_digest", check_digest)
-
-    prerequisite_hold = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"
-
     def activate_between_ticks(_):
-        if invalid_executable:
-            with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_hold}$"):
-                f.activate(allow_start=True)
-        else:
-            assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
+        assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
 
     s.clock.on_wait = activate_between_ticks
     old = r.run_supervisor(legacy, f.root, _deployment=deployment, max_ticks=2, idle_seconds=1)
-    assert old.code == ("CHROME_OWNED" if deployment_bound or invalid_executable else "LOCAL_CONFIG_CHANGED")
+    assert old.code == ("CHROME_OWNED" if deployment_bound else "LOCAL_CONFIG_CHANGED")
     assert any(row["mode"] == r._CHROME_HEALTH_ONLY and row["health"] == "CHROME_ABSENT" for row in health)
-    assert (f.deployment.get("Health") is None) == (deployment_bound or invalid_executable)
+    assert (f.deployment.get("Health") is None) == (deployment_bound)
     assert len(waits) == 4 and churn == [True]
     assert task_calls == ["preflight-read", "start", "launcher-result-read", "active-read",
                           "reconciliation-read", "reconciliation-read", "reconciliation-read"]
     assert len(completed) == 1 and r._PROJECT_SETUP_START not in f.deployment
     assert not f.journal.exists()
-    if invalid_executable:
-        assert executable_checks == [agy]
-        diagnostic = f"PROJECT_ACTIVATION AGY_EXECUTABLE {prerequisite_hold}"
-        stderr = capsys.readouterr().err
-        assert "PROJECT_SETUP_START OBSERVATION OWNED" in stderr and diagnostic in stderr
-        with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_hold}$"):
-            f.activate(allow_start=True)
-        assert executable_checks == [agy, agy] and len(s.requests) == len(completed) == 1
-        assert f.resolve() == (legacy, old_pin) and not f.config.exists() and not f.journal.exists()
-        assert not any(path.exists() for path in skills) and f.visits == []
-        assert f.context.pages == [page] and diagnostic in capsys.readouterr().err
-        return
-
     config, pin = f.resolve()
     proof = r._project_config_transition(f.root, f.owner, legacy, old_pin, config, pin, source)
     assert proof.runtime.project == r.ProjectSelection(f.expected.project_id)
     assert config == f.config and r._read_runtime_config(config, f.root).raw == proof.runtime.raw
-    pins = proof.runtime.raw["ui_delivery"]["agy"]
-    assert Path(pins["workspace"]) == base and Path(pins["executable"]) == agy
-    assert pins["executable_sha256"] == r.bytes_digest(pinned[agy])
-    assert pins["local_mcp"] == {"node": str(node), "node_sha256": r.bytes_digest(pinned[node]),
-                                 "script": str(script), "script_sha256": r.bytes_digest(pinned[script])}
-    assert not any(path.exists() for path in skills)
-    skills[1].parent.mkdir(mode=0o700, parents=True)
-    stale_skill = procedure + b"\n"
-    skills[1].write_bytes(stale_skill)
+    assert proof.runtime.raw["ui_delivery"] == {"schema": r._UI_DELIVERY_SCHEMA, "transport": "playwright"}
+    assert not f.skill.exists()
     if os.name == "nt":
         assert r._private_identity(config.parent) == r._private_identity(config) == sid
-    pinned[skills[1]] = stale_skill
 
     # Exercise the deployed entry point with the new config pin and an idle source journal.
     s.clock.on_wait = None
@@ -11239,46 +11138,14 @@ def test_project_setup_default_install_through_supervisor_tick(synthetic_project
     assert receipt and receipt["mode"] == r._OPERATIONAL_TICK_V1 and receipt["health"] == "CHROME_OWNED"
     config_bytes, journal_bytes = config.read_bytes(), f.journal.read_bytes()
     assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
-    agy.write_bytes(_synthetic_project_exe(b"different image"))
-    node.write_bytes(_synthetic_project_exe(b"updated node"))
-    script.write_bytes(b"updated MCP entry point")
-    override = {key: value for key, value in pins.items() if key != "skill_sha256"}
-    override["executable_sha256"] = r.bytes_digest(agy.read_bytes())
-    override["local_mcp"] = {**pins["local_mcp"], "node_sha256": r.bytes_digest(node.read_bytes()),
-                             "script_sha256": r.bytes_digest(script.read_bytes())}
-    with monkeypatch.context() as selected:
-        selected.setenv(r._PROJECT_AGY_ENV, json.dumps(override))
-        assert f.activate(allow_start=True) == r._PROJECT_ALREADY_ACTIVATED
-        selected.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(override, effort="high")))
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
-            f.activate()
-        selected.setenv(r._PROJECT_AGY_ENV, json.dumps(dict(override, executable=str(stale / "agy.exe"))))
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
-            f.activate()
-    agy.write_bytes(pinned[agy])
-    node.write_bytes(pinned[node])
-    script.write_bytes(pinned[script])
     with monkeypatch.context() as changed:
         changed.setenv(r._RUNTIME_CONFIG_ENV, str(config.with_name("stale-runtime.json")))
         with pytest.raises(r.RuntimeHold, match="^PROJECT_CONFIG_CONFLICT$"):
             f.activate()
-    with monkeypatch.context() as changed:
-        changed.setenv("PATH", os.pathsep.join(map(str, (stale, installed))))
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-            f.activate()
-        changed.delenv("PATH")
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-            f.activate()
-    assert "PROJECT_ACTIVATION AGY_WAKE_BROWSER PROJECT_AGY_PREREQUISITE_UNVERIFIED" in capsys.readouterr().err
-    shadow = base / "node.cmd"
-    shadow.touch()
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-        f.activate()
-    shadow.unlink()
     assert (config.read_bytes(), f.journal.read_bytes()) == (config_bytes, journal_bytes)
     assert f.visits == ([f.expected.project_url] if deployment_bound else [])
     assert f.context.pages == [page] and len(s.requests) == 1 and len(completed) == 1
-    assert {path: path.read_bytes() for path in pinned} == pinned
+    assert f.chrome.read_bytes() == chrome_bytes
 
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
@@ -11387,25 +11254,9 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     assert len(rebind_writes) == 1 and not f.config.parent.exists() and s.requests == []
     with pytest.raises(r.RuntimeHold, match="^PROJECT_SETUP_CHROME_GRANT_REQUIRED$"):
         f.activate()
-    with monkeypatch.context() as explicit:
-        explicit.setenv(r._PROJECT_AGY_ENV, '{"workspace":')
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_OWNER_SELECTION_REQUIRED$"):
-            f.activate(allow_start=True)
+    monkeypatch.setenv(r._PROJECT_AGY_ENV, '{"workspace":')
     assert not f.config.parent.exists() and s.requests == []
 
-    selected = dict(f.setup["ui_delivery"]["agy"])
-    del selected["skill_sha256"]
-    monkeypatch.setenv("AI_COMMERCE_WAKEHUB_PROJECT_AGY", json.dumps(selected))
-    mcp = f.workspace / ".agents/mcp_config.json"
-    duplicate = f.owner[0] / ".gemini/config/mcp_config.json"
-    duplicate.parent.parent.mkdir(mode=0o700)
-    duplicate.parent.mkdir(mode=0o700)
-    disagreeing_mcp = json.loads(mcp.read_bytes())
-    disagreeing_mcp["mcpServers"]["wake-browser"]["args"][1] = "chrome-devtools-mcp@9.9.9"
-    s.i["save"](duplicate, disagreeing_mcp)
-    if os.name == "nt":
-        for path in (duplicate.parent, duplicate):
-            _set_windows_fixture_custody(path, f.owner[2])
     s.slot.start = s.start_owned
     health, cleared = [], []
     monkeypatch.setattr(r, "_deployment_health",
@@ -11426,13 +11277,8 @@ def test_project_first_setup_rebinds_before_creating_runtime(synthetic_project_a
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", store)
 
     def install_between_health_ticks(_):
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-            f.activate(allow_start=True)
-        assert f.resolve() == (legacy_path, legacy_pin)
-        assert not f.skill.exists() and not f.config.exists() and not f.journal.exists()
+        assert f.activate(allow_start=True) == r._PROJECT_ACTIVATED
         assert len(s.requests) == len(completed) == 1
-        duplicate.unlink()
-        assert f.activate() == r._PROJECT_ACTIVATED
 
     s.clock.on_wait = install_between_health_ticks
     deployment = {"source_sha": source_sha, "config_digest": legacy_pin, "desktop": f.desktop,
@@ -11883,14 +11729,13 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
 
 
 @pytest.mark.parametrize(("transport", "readback"), [
-    *[("standby", mode) for mode in ("local", "late", "ambiguous", "genuine", "wrong-document", "competing")],
-    ("agy", "local"), ("agy", "wrong-document"),
+    *[("playwright", mode) for mode in ("local", "late", "ambiguous", "genuine", "wrong-document", "competing")],
+    ("historical-agy", "local"), ("historical-agy", "wrong-document"),
+    ("playwright", "click-error"), ("historical-agy", "marker-only"),
 ])
 def test_activated_project_operational_wake_observes_first_send_without_replay(
         project_wake, request, monkeypatch, capsys, transport, readback):
     from itertools import count
-    from unittest.mock import Mock
-    from ai_commerce.remote import worker
 
     monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
     f = request.getfixturevalue("synthetic_project_activation")
@@ -11898,20 +11743,20 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
     old = f.add_page("https://chatgpt.com/c/" + f.link.rsplit("/", 1)[1], "d" * 32)
     old.draft = "owner draft"
     assert f.activate() == r._PROJECT_ACTIVATED
-    if transport == "agy":
+    if transport == "historical-agy":
         historical = json.loads(f.config.read_bytes())
-        pins = historical["ui_delivery"]["agy"]
-        pins.pop("model")
-        pins.pop("effort")
-        pins["skill_sha256"] = historical[r._PROJECT_WAKE]["agy_skill_sha256"] = "a" * 64
+        pins = f.setup["ui_delivery"]["agy"]
+        historical["ui_delivery"].update(transport="agy", agy=pins)
+        historical[r._PROJECT_WAKE]["agy_skill_sha256"] = pins["skill_sha256"]
         f.supervisor.i["save"](f.config, historical)
-        executable = Path(pins["executable"])
-        executable.write_bytes(_synthetic_project_exe(b"AGY updated after activation"))
-        f.skill.write_bytes(b"stale installed instructions")
+    Path(f.setup["ui_delivery"]["agy"]["executable"]).unlink()
+    (f.workspace / ".agents/mcp_config.json").unlink()
+    f.skill.unlink()
     config_bytes = f.config.read_bytes()
-    if transport == "agy":
-        assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
-        assert f.config.read_bytes() == config_bytes
+    project_pin = r._deployment_config(f.config, f.root, f.owner)
+    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    assert f.config.read_bytes() == config_bytes
+    assert r._deployment_config(f.config, f.root, f.owner) == project_pin
     runtime = r._read_runtime_config(f.config, f.root)
     selection = f.expected
     assert runtime.project == selection
@@ -11926,7 +11771,6 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
     server = f.slugged.rsplit("/", 1)[0] + "/" + uuid
     canonical = f.link.rsplit("/", 1)[0] + "/" + uuid
     events = []
-    invocations = []
     late_visible = False
     checks = 0
 
@@ -11952,33 +11796,44 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             if script == doorbell._CHECK:
                 checks += 1
                 assert "load" in events
-                return "SURFACE_UNPROVEN" if transport == "standby" and checks <= 2 else "READY"
+                return "SURFACE_UNPROVEN" if checks <= 2 else "READY"
             if script == doorbell._PRE_STAGE_REFS:
                 return []
+            if script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT:
+                return self.text == args["text"]
             if script == doorbell._INSERT:
-                assert self.text is None
+                assert self.text is None and args["nativeProjectSend"] is True
                 self.text = args["text"]
                 events.append("stage")
                 return True
-            if script == doorbell._CLICK:
-                assert self.text == args["text"]
-                events.append("send")
-                self.url = server
-                if readback == "wrong-document":
-                    self.clock += 1
-                elif readback == "competing":
-                    competing = f.add_page(server[:-1] + "1", "e" * 32)
-                    competing.evaluate = self.competing_turn
-                return []
             assert args["canonicalChatUrl"] == canonical and self.text == args["text"]
             assert script == doorbell._EXISTING_USER_TURN
             if readback == "ambiguous":
                 return "AMBIGUOUS PROJECT TURN"
-            if readback == "late" and not late_visible:
+            if readback == "marker-only" or readback == "late" and not late_visible:
                 return False
             if readback == "genuine":
                 return "first-project-turn"
             return doorbell._EXACT_BUBBLE_WITHOUT_REF
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON and args["text"] == self.text
+            assert saved_wake()["phase"] == "PRE_SEND"
+            return SimpleNamespace(as_element=lambda: self)
+
+        def click(self, *, timeout):
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS
+            assert saved_wake()["phase"] == "SEND_RESERVED"
+            assert self.text and self.url == selection.project_url
+            events.append("send")
+            self.url = server
+            if readback == "click-error":
+                raise TimeoutError()
+            if readback == "wrong-document":
+                self.clock += 1
+            elif readback == "competing":
+                competing = f.add_page(server[:-1] + "1", "e" * 32)
+                competing.evaluate = self.competing_turn
 
         def wait_for_function(self, script, *, arg, timeout, polling):
             assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
@@ -11997,7 +11852,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
 
     sleeps = []
     def sleep_for(seconds):
-        assert seconds in (doorbell._PROJECT_POLL_SECONDS, 0.1)
+        assert seconds in (doorbell._PROJECT_POLL_SECONDS, doorbell._PROJECT_NATIVE_SETTLE_SECONDS)
         sleeps.append(seconds)
 
     f.context.new_page = new_page
@@ -12011,67 +11866,8 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             row, = db.execute("SELECT record FROM project_wakes").fetchone()
         return json.loads(row)
 
-    if transport == "agy":
-        from queue import Queue
-
-        native_calls = f.supervisor.i["native_calls"]
-        watchdog = Mock(wraps=r._check_project_browser_generation)
-        monkeypatch.setattr(r, "_check_project_browser_generation", watchdog)
-        clock = [0.0]
-        monkeypatch.setattr(r, "monotonic", lambda: clock[0])
-        checks_at_spawn = []
-        checks_at_close = []
-
-        class Captures(Queue):
-            remaining_waits = 3
-
-            def get(self, *args, **kwargs):
-                if self.remaining_waits:
-                    self.remaining_waits -= 1
-                    clock[0] += 0.3
-                    raise r.Empty
-                return super().get(*args, **kwargs)
-
-        monkeypatch.setattr(r, "Queue", Captures)
-
-        def popen(argv, *, cwd, env, **kwargs):
-            prompt = argv[2]
-            assert argv == [str(executable), "--print", prompt, "--model", "gemini-4-hydrogen-low",
-                            "--effort", "low", "--output-format", "json", "--sandbox"]
-            assert cwd == f.workspace and not any(key.startswith("AI_COMMERCE_WAKE_AGY_") for key in env)
-            assert not prompt.startswith("/") and "Never open" in prompt
-            envelope = json.loads(prompt.splitlines()[-1])
-            saved = saved_wake()
-            assert saved["phase"] == "SEND_RESERVED" and saved["document"]
-            assert kwargs["creationflags"] == 0x08000004
-            action = envelope["action_args"]
-            assert envelope["action_script"] == doorbell._PROJECT_AGY_ACTION
-            assert action["url"] == selection.project_url and action["documentClock"] == 1900
-            assert r.bytes_digest(action["text"].encode("ascii")) == saved["payload_sha256"]
-            checks_at_spawn.append((len(native_calls), watchdog.call_count))
-            invocations.append(envelope["event_key"])
-            fresh = f.context.pages[-1]
-            assert fresh.text is None and fresh.url == selection.project_url
-            fresh.text = action["text"]
-            fresh.url = server
-            events.extend(("stage", "send"))
-            if readback == "wrong-document":
-                fresh.clock += 1
-            report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
-                      "response": {"event_key": envelope["event_key"], "outcome": "HOLD"}}
-            return SimpleNamespace(stdout=io.BytesIO(json.dumps(report).encode()), stderr=io.BytesIO(),
-                                   poll=lambda: 0, returncode=0)
-
-        def close_job():
-            checks_at_close.append((len(native_calls), watchdog.call_count))
-
-        monkeypatch.setattr(r, "subprocess", SimpleNamespace(
-            Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, list2cmdline=subprocess.list2cmdline))
-        monkeypatch.setattr(worker, "_windows_diagnostic_job",
-                            lambda: SimpleNamespace(attach=lambda _: None, close=close_job))
-        monkeypatch.setattr(r, "time", SimpleNamespace(time_ns=r.time_ns))
-        monkeypatch.setattr(r, "_launch_agy", f.launch_agy)
-        pin, is_runtime = r._deployment_config(f.config, f.root, f.owner)
+    if transport == "historical-agy":
+        pin, is_runtime = project_pin
         assert is_runtime
         deployment = dict(source_sha=runtime.registration.source_sha, source_digest="a" * 64,
                           config_digest=pin, desktop=f.desktop, session=f.owner[1], sid=f.owner[2],
@@ -12090,17 +11886,14 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             native.setattr(r, "_supervised_desktop", no_desktop)
             result = r.run_supervisor(f.config, f.root, _deployment=deployment, max_ticks=1)
         assert result.chrome_health == "CHROME_OWNED"
-        (expensive, cheap), = checks_at_spawn
-        assert checks_at_close == [(expensive, cheap + 4)]
     else:
-        monkeypatch.setattr(r, "_launch_agy", lambda *_args, **_kwargs: r._AgyOutcome("AGY_LAUNCH_NOT_ATTEMPTED", 0))
         result = r._run_project_wake(chrome, health)
 
     saved = saved_wake()
     if readback not in ("local", "genuine"):
-        code = ("PROJECT_USER_TURN_UNVERIFIED" if readback == "late" else
-                "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
-        assert (result.status, result.code) == ("UNKNOWN_EFFECT", "AGY_REPORTED_HOLD" if transport == "agy" else code)
+        code = {"late": "PROJECT_USER_TURN_UNVERIFIED", "marker-only": "PROJECT_USER_TURN_UNVERIFIED",
+                "click-error": "PROJECT_CDP_UNAVAILABLE"}.get(readback, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+        assert (result.status, result.code) == ("UNKNOWN_EFFECT", code)
         assert saved["phase"] == "SEND_RESERVED" and saved["chat_url"] is None
         retry = r._run_project_wake(chrome, health)
         assert (retry.status, retry.code, retry.replayed) == (
@@ -12119,15 +11912,13 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         assert saved["turn_ref"] == expected_ref
         assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
     assert saved_wake() == saved and events == ["load", "stage", "send"]
-    if transport == "agy":
-        assert not sleeps
-    else:
-        assert sleeps.count(doorbell._PROJECT_POLL_SECONDS) >= 2
-    assert len(invocations) == (1 if transport == "agy" else 0)
+    assert sleeps.count(doorbell._PROJECT_POLL_SECONDS) >= 2
+    assert sleeps.count(doorbell._PROJECT_NATIVE_SETTLE_SECONDS) == 1
     assert f.config.read_bytes() == config_bytes and old.draft == "owner draft"
     assert not f.visits and not f.supervisor.requests
     log = capsys.readouterr().err
-    assert "T05_COMPOSER_READY=" in log and "T08_CLICK_RETURNED=" in log and "T11_BRAIN_RESPONSE=UNKNOWN" in log
+    assert "T05_COMPOSER_READY=" in log and "T11_BRAIN_RESPONSE=UNKNOWN" in log
+    assert bool(re.search(r"\bT08_CLICK_RETURNED=\d+\b", log)) == (readback != "click-error")
     assert bool(re.search(r"\bT12_UI_FINISHED=\d+\b", log)) == (readback in ("local", "genuine"))
     assert "T12_UI_FINISHED=" in log and "T12_FINISHED=" not in log
     assert uuid not in log and canonical not in log and "[AI COMMERCE PROJECT DECISION WAKE]" not in log
@@ -12136,7 +11927,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
 @pytest.mark.parametrize("fault", ["stale-browser", "future-browser", "wrong-pin", "reserved", "active-task",
                                   "contradictory-result", "autostart-pending", "bad-pending-type",
                                   "marker-changed", "authority-changed", "launch-readback", "between-markers",
-                                  "later-agy-hold"])
+                                  "invalid-historical-agy"])
 def test_owned_setup_request_retires_only_with_exact_proof(synthetic_project_activation, monkeypatch, fault):
     f = synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
@@ -12157,7 +11948,7 @@ def test_owned_setup_request_retires_only_with_exact_proof(synthetic_project_act
         monkeypatch.setattr(r, "time_ns", lambda: (created - 116444736000000001) * 100)
     executable = Path(f.setup["ui_delivery"]["agy"]["executable"])
     image = executable.read_bytes()
-    if fault == "later-agy-hold":
+    if fault == "invalid-historical-agy":
         executable.write_bytes(b"invalid PE")
     raw = f.deployment[key] = r._continuity_json(record)
     changed = r._continuity_json(dict(record, after=record["after"] - 1))
@@ -12191,12 +11982,11 @@ def test_owned_setup_request_retires_only_with_exact_proof(synthetic_project_act
 
     monkeypatch.setattr(acq, "_clean_record_pending", pending)
     monkeypatch.setattr(r, "_store_supervisor_deployment_value", save)
-    if fault == "later-agy-hold":
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-            f.activate(authorize)
+    if fault == "invalid-historical-agy":
+        assert f.activate(authorize) == r._PROJECT_ACTIVATED
         assert writes == ["LaunchPending", key] and key not in f.deployment
         executable.write_bytes(image)
-        assert f.activate() == r._PROJECT_ACTIVATED and writes == ["LaunchPending", key]
+        assert f.activate() == r._PROJECT_ALREADY_ACTIVATED and writes == ["LaunchPending", key]
     else:
         assert f.activate(authorize) == r._LAUNCH_UNKNOWN
         assert f.deployment[key] == (changed if fault == "marker-changed" else raw)
@@ -12682,24 +12472,14 @@ def test_project_setup_wait_preserves_unknown_and_one_runex(synthetic_project_ac
 
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
-def test_project_automatic_pins_accept_enrolled_package_and_reject_invalid_canonical_file(
-        synthetic_project_activation, monkeypatch, capsys):
+def test_project_activation_ignores_historical_agy_environment_and_files(
+        synthetic_project_activation, monkeypatch):
     f = synthetic_project_activation
-    monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps({"workspace": str(f.workspace)}))
-    monkeypatch.setenv("PATH", str(f.workspace))
+    monkeypatch.setenv(r._PROJECT_AGY_ENV, '{"workspace":')
+    monkeypatch.setattr(r, "_project_agy_user_env", lambda: pytest.fail("Project inspected AGY owner settings"))
     canonical = f.owner[0] / "agy/bin/agy.exe"
     canonical.parent.mkdir(mode=0o700, parents=True)
     canonical.write_bytes(b"not a Windows executable")
-    canonical.chmod(0o600)
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-        f.activate()
-    assert "PROJECT_ACTIVATION AGY_EXECUTABLE PROJECT_AGY_PREREQUISITE_UNVERIFIED" in capsys.readouterr().err
-    assert not f.config.exists() and not f.journal.exists() and not f.supervisor.requests
-    canonical.unlink()
-    os.link(f.workspace / "agy.exe", canonical)
-    with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-        f.activate()
-    canonical.unlink()
 
     if os.name != "nt":
         def prepare(owner, authorize):
@@ -12711,8 +12491,9 @@ def test_project_automatic_pins_accept_enrolled_package_and_reject_invalid_canon
     mcp = f.workspace / ".agents/mcp_config.json"
     before = mcp.read_bytes()
     assert f.activate() == r._PROJECT_ACTIVATED
-    agy = r._read_runtime_config(f.config, f.root).raw["ui_delivery"]["agy"]
-    assert "local_mcp" not in agy and Path(agy["executable"]) == f.workspace / "agy.exe"
+    raw = r._read_runtime_config(f.config, f.root).raw
+    assert raw["ui_delivery"] == {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT}
+    assert canonical.read_bytes() == b"not a Windows executable"
     assert mcp.read_bytes() == before and not f.supervisor.requests and not f.visits
 
 
@@ -12829,9 +12610,9 @@ def test_standing_ef02_rejects_invalid_process_credential_without_registry(
 
 @pytest.mark.parametrize("ingress", ["ordinary-agy-root"], indirect=True)
 @pytest.mark.parametrize("synthetic_project_activation", ["ordinary-workspace"], indirect=True)
-@pytest.mark.parametrize("selection", ["legacy-pins", "process-pins", "user-pins", "user-workspace", "default-workspace"])
-def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
-        synthetic_project_activation, monkeypatch, capsys, selection):
+@pytest.mark.parametrize("historical_consent", [True, False])
+def test_synthetic_legacy_enrollment_preserves_original_bytes(
+        synthetic_project_activation, monkeypatch, historical_consent):
     f = synthetic_project_activation
     base = f.supervisor.owner()[0] / "AI-Commerce"
     historical = base / "WakeHub-Enrollment-fixture" / "registration.json"
@@ -12839,8 +12620,8 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     historical.parent.mkdir(mode=0o700)
     empty_enrollment.mkdir(mode=0o700)
     setup = json.loads(f.enrollment.read_text(encoding="utf-8"))
-    agy = setup.pop("ui_delivery")["agy"]
-    agy.pop("skill_sha256")
+    if not historical_consent:
+        del setup["ui_delivery"]
     setup.pop("enrollment_approval")
     f.enrollment.unlink()
     legacy_journal = historical.with_name("legacy.sqlite3")
@@ -12851,23 +12632,6 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
             with pytest.raises(r.HandoffBlocked, match="^HANDOFF_PERMISSIONS_INVALID$"):
                 r._private_identity(path)
         _set_windows_fixture_custody(historical.parent, f.owner[2])
-    if selection == "legacy-pins":
-        # The historical enrollment retains its legacy consent and package MCP.
-        # Only the explicitly selected Project setup carries local script pins.
-        setup["ui_delivery"] = dict(f.setup["ui_delivery"])
-    else:
-        node = f.workspace / "node.exe"
-        script = f.workspace / "chrome-devtools-mcp.js"
-        node.write_bytes(_synthetic_project_exe(b"synthetic node pin"))
-        node.chmod(0o700)
-        script.write_bytes(b"synthetic installed Chrome DevTools MCP pin")
-        monkeypatch.setenv("PATH", str(node.parent))
-        monkeypatch.setenv("SYSTEMROOT", str(base / "synthetic-OS"))
-        agy["local_mcp"] = {"node": str(node), "node_sha256": r.bytes_digest(node.read_bytes()),
-                            "script": str(script), "script_sha256": r.bytes_digest(script.read_bytes())}
-        selected = {"command": "node", "args": [str(script), "--browser-url=http://127.0.0.1:9444",
-                                                 "--no-usage-statistics"]}
-        mcp.write_text(json.dumps({"mcpServers": {"wake-browser": selected}}), encoding="utf-8")
     f.supervisor.i["save"](historical, setup)
     if os.name == "nt":
         _set_windows_fixture_custody(historical, f.owner[2])
@@ -12876,179 +12640,24 @@ def test_synthetic_legacy_enrollment_without_grants_and_local_mcp(
     monkeypatch.setenv("AI_COMMERCE_WAKEHUB_PROJECT_LEGACY_REGISTRATION", str(historical))
     history = (historical.read_bytes(), legacy_journal.read_bytes())
     f.skill.unlink()
-    f.skill.parent.rmdir()
-    skill = f.skill
-
-    def hold(code):
-        with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
-            f.activate()
-        assert not f.config.exists() and not f.journal.exists() and not skill.exists()
-        assert f.supervisor.requests == [] and f.visits == []
-
-    owner_selection_required = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
-    prerequisite_unverified = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"
-    if selection in ("user-workspace", "default-workspace"):
-        del agy["model"], agy["effort"]
-    if selection == "legacy-pins":
-        agy["model"] = "project-selected-model"
-        monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(agy))
-    elif selection == "process-pins":
-        monkeypatch.setenv(r._PROJECT_AGY_ENV, json.dumps(agy))
-        monkeypatch.setattr(r, "_project_agy_user_env", lambda: pytest.fail("Process override read HKCU"))
-    elif selection == "user-pins":
-        monkeypatch.setattr(r, "_project_agy_user_env",
-                            lambda: json.dumps(dict(agy, executable_sha256="0" * 64)))
-        with monkeypatch.context() as explicit:
-            explicit.setenv(r._PROJECT_AGY_ENV, '{"workspace":')
-            hold(owner_selection_required)
-    elif selection == "user-workspace":
-        monkeypatch.setattr(r, "_project_agy_user_env", lambda: json.dumps({"workspace": agy["workspace"]}))
-        for invalid, stage in ((f.workspace / "missing", "MISSING"),
-                               (f.workspace / "agy.exe", "NOT_DIRECTORY"),
-                               (f.workspace / ".." / f.workspace.name, "UNSAFE"), (f.root, "UNSAFE")):
-            with monkeypatch.context() as workspace:
-                workspace.setenv(r._PROJECT_AGY_ENV, json.dumps({"workspace": str(invalid)}))
-                hold(prerequisite_unverified)
-                assert f"PROJECT_ACTIVATION AGY_WORKSPACE_{stage} {prerequisite_unverified}" in capsys.readouterr().err
-        with monkeypatch.context() as missing:
-            missing.setenv("PATH", str(f.workspace / "missing"))
-            hold(prerequisite_unverified)
-        (f.workspace / "AGENTS.md").mkdir()
-        other = f.owner[0] / "other-bin"
-        other.mkdir(mode=0o700)
-        (other / "agy.exe").write_bytes(b"second fixture executable")
-        with monkeypatch.context() as ambiguous:
-            ambiguous.setenv("PATH", os.pathsep.join(map(str, (f.workspace, other))))
-            hold(prerequisite_unverified)
-        if os.name != "nt":
-            selected_exe = Path(agy["executable"])
-            private_identity = r._private_identity
-            with monkeypatch.context() as foreign:
-                foreign.setattr(r, "_private_identity", lambda path: (
-                    "foreign-owner" if path == selected_exe else private_identity(path)))
-                hold(prerequisite_unverified)
-    else:
-        agy["workspace"] = str(base)
-        skill = base / ".agents/skills/wakehub-project-executor/SKILL.md"
-        assert base.is_dir() and not skill.parent.exists()
-
-    if selection in ("user-workspace", "default-workspace"):
-        global_mcp = f.owner[0] / ".gemini/config/mcp_config.json"
-        global_mcp.parent.mkdir(mode=0o700, parents=True)
-        mcp_bytes = mcp.read_bytes()
-        f.supervisor.i["save"](global_mcp, json.loads(mcp_bytes))
-        if selection == "user-workspace":
-            different = dict(selected, args=[str(script), "--browser-url=http://127.0.0.1:9333",
-                                             "--no-usage-statistics"])
-            global_mcp.write_text(json.dumps({"mcpServers": {"wake-browser": different}}), encoding="utf-8")
-            hold(prerequisite_unverified)
-            assert f"PROJECT_ACTIVATION AGY_WAKE_BROWSER_CONFLICT {prerequisite_unverified}" in capsys.readouterr().err
-        mcp.unlink()
-        global_mcp.unlink()
-        hold(prerequisite_unverified)
-        assert f"PROJECT_ACTIVATION AGY_WAKE_BROWSER_MISSING {prerequisite_unverified}" in capsys.readouterr().err
-        if selection == "user-workspace":
-            for malformed in (b"\xff", b"{", b"[]", b'{"mcpServers":null}',
-                              b'{"mcpServers":{},"mcpServers":{}}', b" " * 131073):
-                global_mcp.write_bytes(malformed)
-                hold(prerequisite_unverified)
-                assert (f"PROJECT_ACTIVATION AGY_WAKE_BROWSER_INVALID {prerequisite_unverified}"
-                        in capsys.readouterr().err)
-            global_mcp.write_bytes(b'{"mcpServers":{"unrelated":{}}}')
-            hold(prerequisite_unverified)
-            assert f"PROJECT_ACTIVATION AGY_WAKE_BROWSER_MISSING {prerequisite_unverified}" in capsys.readouterr().err
-        wrong_endpoint = dict(selected, args=[str(script), "--browser-url=http://127.0.0.1:9333",
-                                              "--no-usage-statistics"])
-        global_mcp.write_text(json.dumps({"mcpServers": {"wake-browser": wrong_endpoint}}), encoding="utf-8")
-        hold(prerequisite_unverified)
-        assert f"PROJECT_ACTIVATION AGY_WAKE_BROWSER_ENDPOINT_INVALID {prerequisite_unverified}" in capsys.readouterr().err
-        global_mcp.write_bytes(b"\xef\xbb\xbf" + mcp_bytes)
-        if selection == "user-workspace":
-            if os.name == "nt":
-                import ctypes
-                from ctypes import wintypes as w
-
-                mcp.write_bytes(mcp_bytes)
-                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-                create = kernel.CreateFileW
-                create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
-                create.restype = w.HANDLE
-                kernel.CloseHandle.argtypes = (w.HANDLE,)
-                handle = create(str(global_mcp), 0x80000000, 0, None, 3, 0, None)
-                assert handle != w.HANDLE(-1).value
-                try:
-                    hold(prerequisite_unverified)
-                    assert (f"PROJECT_ACTIVATION AGY_WAKE_BROWSER_UNREADABLE {prerequisite_unverified}"
-                            in capsys.readouterr().err)
-                finally:
-                    kernel.CloseHandle(handle)
-            mcp.write_bytes(b'{"unrelatedSetting":true}')
-        mcp = global_mcp
-
     mcp_bytes = mcp.read_bytes()
-    if selection == "default-workspace":
-        chrome_bytes = f.chrome.read_bytes()
-        owner_entries = set(f.owner[0].iterdir())
-        base_entries = set(base.iterdir())
+    chrome_bytes = f.chrome.read_bytes()
+
     assert f.activate() == r._PROJECT_ACTIVATED
     runtime = r._read_runtime_config(f.config, f.root)
     assert runtime.targets == [] and runtime.registration.project_only and runtime.project == f.expected
     assert runtime.journal.path == f.journal and not f.journal.exists()
-    procedure = r._PROJECT_AGY_PROCEDURE.encode("utf-8")
-    assert runtime.raw["ui_delivery"]["agy"] == dict(agy, skill_sha256=r.bytes_digest(procedure))
-    assert not skill.exists()
-    if os.name == "nt":
-        for path in (mcp.parent, mcp):
-            with pytest.raises(r.HandoffBlocked, match="^HANDOFF_PERMISSIONS_INVALID$"):
-                r._private_identity(path)
-    if selection == "default-workspace":
-        assert runtime.registration.binding == r.ResolvedBinding(
-            r._PROJECT_ROUTE, 1, f.expected.project_url, "http://127.0.0.1:9444",
-        )
-        assert runtime.raw["chrome_config"] == str(f.chrome)
-        config_bytes = f.config.read_bytes()
-        visits = f.visits[:]
-        assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
-        assert f.visits == visits and not f.deployment and not f.journal.exists()
-        assert f.config.read_bytes() == config_bytes and not skill.exists()
-        assert f.chrome.read_bytes() == chrome_bytes
-        assert set(f.owner[0].iterdir()) == owner_entries
-        assert set(base.iterdir()) == base_entries
+    assert runtime.raw["ui_delivery"] == {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT}
+    config_bytes = f.config.read_bytes()
+    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
+    assert f.config.read_bytes() == config_bytes and not f.skill.exists()
+    assert f.chrome.read_bytes() == chrome_bytes
     assert mcp.read_bytes() == mcp_bytes and f.supervisor.requests == []
     assert (historical.read_bytes(), legacy_journal.read_bytes()) == history
     assert list(empty_enrollment.iterdir()) == []
     with closing(sqlite3.connect(legacy_journal.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("SELECT count(*) FROM identity").fetchone() == (1,)
         assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
-
-    if selection == "legacy-pins":
-        return
-    if selection == "user-workspace":
-        (f.workspace / ".agents/mcp_config.json").write_bytes(b'{"mcpServers":{"unrelated":{}}}')
-        with monkeypatch.context() as conflict:
-            conflict.setenv(r._PROJECT_AGY_ENV, json.dumps({"workspace": agy["workspace"], "effort": "high"}))
-            with pytest.raises(r.RuntimeHold, match=f"^{owner_selection_required}$"):
-                f.activate()
-        assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
-        assert (f.workspace / "AGENTS.md").is_dir()
-    for args in (selected["args"] + ["--allow-unsafe"],
-                 [str(script), "--browser-url=http://127.0.0.1:9333", "--no-usage-statistics"]):
-        mcp.write_text(json.dumps({"mcpServers": {"wake-browser": dict(selected, args=args)}}), encoding="utf-8")
-        with pytest.raises(r.RuntimeHold, match="^PROJECT_AGY_PREREQUISITE_UNVERIFIED$"):
-            f.activate()
-    mcp.write_text(json.dumps({"mcpServers": {"wake-browser": selected}}), encoding="utf-8")
-    config_bytes = f.config.read_bytes()
-    node.write_bytes(_synthetic_project_exe(b"updated Node at the selected path"))
-    script.write_bytes(b"updated MCP script at the selected path")
-    assert f.activate() == r._PROJECT_ALREADY_ACTIVATED
-    assert f.config.read_bytes() == config_bytes
-
-    script.unlink()
-    with pytest.raises(r.RuntimeHold, match=f"^{prerequisite_unverified}$"):
-        f.activate()
-    assert f"PROJECT_ACTIVATION AGY_LOCAL_MCP_MISSING {prerequisite_unverified}" in capsys.readouterr().err
-    assert f.config.read_bytes() == config_bytes and not f.journal.exists() and not skill.exists()
-
 
 @pytest.mark.parametrize("synthetic_project_activation", ["first-setup"], indirect=True)
 @pytest.mark.parametrize("clean_profile", [False, True])
@@ -13276,7 +12885,7 @@ def project_wake(ingress, monkeypatch):
     def synthetic_ui(adapter, *, binding, selection, message, revalidate, capture=None, before_open=None,
                      before_stage=None, before_send=None, resume_draft=False,
                      document=None, observe=False, known_url=None, prior_refs=(), unavailable_documents=frozenset(),
-                     reserved_payload_sha256=None, note_step=None, revalidate_connected=None):
+                     reserved_payload_sha256=None, note_step=None, revalidate_connected=None, native_send=False):
         assert adapter.inventory is inventory and binding.chat_url == selection.project_url
         revalidate()
         manifest = json.loads(message.splitlines()[1])
@@ -13955,23 +13564,23 @@ def test_ordinary_project_issue_wakes_once_with_five_frozen_sends(ordinary_proje
 
     original = wake_rows()
     fresh_document = digest("fresh Issue document")
-    sent, readbacks = [], []
+    sent = []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
 
     def project_ui(_adapter, *, message, revalidate, document=None, observe=False, **kwargs):
         revalidate()
-        if observe:
-            readbacks.append((document, message))
-            return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_RECONCILED, chat_url=chat_url, turn_ref="issue-turn")
+        assert not observe and kwargs["native_send"]
         assert kwargs["unavailable_documents"] == documents
-        kwargs["before_open"]()
-        kwargs["capture"](r.cdp_doorbell.LocalUISurface(fresh_document, 1, ()))
-        return r.cdp_doorbell.LocalUISendResult("READY")
-
-    def launch(_runtime, _config, request, *_args, before_send, **_kwargs):
-        before_send()
-        sent.append(request.canonical_bytes.decode("ascii"))
-        return r._AgyOutcome("AGY_TIMEOUT", 0)
+        if kwargs.get("capture") is not None:
+            kwargs["before_open"]()
+            kwargs["capture"](r.cdp_doorbell.LocalUISurface(fresh_document, 1, ()))
+            return r.cdp_doorbell.LocalUISendResult("READY")
+        assert document == fresh_document
+        kwargs["before_stage"]()
+        kwargs["before_send"]()
+        sent.append(message)
+        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, chat_url=chat_url,
+                                                turn_ref="issue-turn")
 
     monkeypatch.setattr(r, "_owned_chrome_process", lambda *_: (process, 7))
     monkeypatch.setattr(r, "_check_project_browser_generation", lambda *_args, **_kwargs: 7)
@@ -13979,22 +13588,21 @@ def test_ordinary_project_issue_wakes_once_with_five_frozen_sends(ordinary_proje
     monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
     monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _: False)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_ui)
-    monkeypatch.setattr(r, "_launch_agy", launch)
+    monkeypatch.setattr(r, "_launch_agy", lambda *a, **k: pytest.fail("Project launched AGY"))
     chrome = SimpleNamespace(runtime=runtime, stop=lambda: False, _route_snapshot=lambda _: (None,) * 6,
                              sender=SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace())))
     health = r.Result("HOLD", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
     idle = r.Result("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", "GITHUB_AUTHENTICATED", replayed=True)
     assert r._run_project_wake(chrome, health) == idle
-    assert not sent and not readbacks
+    assert not sent
 
     list_project_issues(f, issue)
     assert r._stage_project_issue(runtime, {}, lambda: False).code == r._ISSUE_ACCEPTED
     result = r._run_project_wake(chrome, health)
-    assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_RECONCILED, False)
+    assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
     assert r._stage_project_issue(runtime, {}, lambda: False).code == "NO_EVENT"
     assert r._run_project_wake(chrome, health) == idle
     message, = sent
-    assert readbacks == [(fresh_document, message)]
     manifest = json.loads(message.splitlines()[1])
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
@@ -14501,17 +14109,26 @@ def test_hostops_rejects_wrong_or_retroactive_operation_binding(project_issue_in
     assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
 
 
-@pytest.mark.parametrize(("policy", "uncertain"), [
-    ("demand-start", False), ("demand-start", True), ("observe", False), ("paused", False),
+@pytest.mark.parametrize(("policy", "uncertain", "historical_agy"), [
+    ("demand-start", False, False), ("demand-start", False, True), ("demand-start", True, False),
+    ("observe", False, False), ("paused", False, False),
 ])
 def test_project_demand_starts_only_for_eligible_persisted_work(
-        project_wake, synthetic_project_activation, monkeypatch, policy, uncertain):
+        project_wake, synthetic_project_activation, monkeypatch, policy, uncertain, historical_agy):
     work, f = project_wake, synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
     add_ordinary_chrome_churn(s, monkeypatch)
     monkeypatch.setattr(r, "_owned_chrome_process", work.owned_chrome_process)
     chrome_bytes = f.chrome.read_bytes()
     assert f.activate() == r._PROJECT_ACTIVATED
+    if historical_agy:
+        raw = json.loads(f.config.read_bytes())
+        pins = f.setup["ui_delivery"]["agy"]
+        raw["ui_delivery"].update(transport="agy", agy=pins)
+        raw[r._PROJECT_WAKE]["agy_skill_sha256"] = pins["skill_sha256"]
+        s.i["save"](f.config, raw)
+        Path(pins["executable"]).unlink()
+        f.skill.unlink()
     runtime = r._read_runtime_config(f.config, f.root)
     journal, registration, principal = runtime.journal, runtime.registration, runtime.principal
     assert registration.project_only
@@ -14924,17 +14541,11 @@ def test_project_wake_five_frozen_agy_sends_leave_idle_ticks_silent_and_fresh_wo
         "executable_sha256": "1" * 64, "skill_sha256": "2" * 64,
     })
     f.config[r._PROJECT_WAKE]["agy_skill_sha256"] = "2" * 64
-    started, readbacks = [], []
+    readbacks = []
     project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
     frozen = [f.demand] + [replace(f.demand, obligation=f"frozen-review-{index}") for index in range(1, 5)]
     independent = replace(f.demand, obligation="independent-review")
     successor = replace(f.demand, revision="successor")
-
-    def launch(runtime, config, request, *args, **kwargs):
-        decision = json.loads(request.canonical_bytes.splitlines()[1])["decision_id"]
-        started.append(decision)
-        code = "AGY_LAUNCH_NOT_ATTEMPTED" if decision == independent.decision_id else "AGY_TIMEOUT"
-        return r._AgyOutcome(code, 0)
 
     def observe(adapter, **kwargs):
         if kwargs.get("observe"):
@@ -14947,17 +14558,25 @@ def test_project_wake_five_frozen_agy_sends_leave_idle_ticks_silent_and_fresh_wo
             return db.execute("SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) "
                               "FROM project_wakes ORDER BY rowid").fetchall()
 
-    monkeypatch.setattr(r, "_launch_agy", launch)
+    monkeypatch.setattr(r, "_launch_agy", lambda *a, **k: pytest.fail("Project launched AGY"))
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
-    for demand in frozen:
+    for index, demand in enumerate(frozen):
         f.save(demand)
-        assert f.run().status == "UNKNOWN_EFFECT"
+        with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+            packet = r._project_packet(txn, demand)
+            request = r._ProjectDoorbell.for_packet(
+                replace(f.registration.binding, chat_url=f.selection.project_url), f.selection,
+                r._ProjectReservation.id_for(packet, f.selection), packet,
+                continuation=r._project_wake_preview(txn.connection, f.registration, packet))
+            reservation = r._ProjectReservation(
+                f.selection, "SEND_RESERVED", opening=True, document=digest(demand.decision_id),
+                payload_sha256=r.bytes_digest(request.canonical_bytes), browser=("1" * 64, "2" * 64, 7))
+            r._write_project_wake(txn, packet, reservation, start=True, create_table=index == 0)
     original = reservation_rows()
     rows = f.rows()
     assert all(row["phase"] == "SEND_RESERVED" and row["opening"] and row["document"]
                and not row["native_staging"] and row["turn_ref"] is None for row in rows.values())
-    assert readbacks == [rows[demand.decision_id]["document"] for demand in frozen]
-    readbacks.clear()
+    assert not readbacks
 
     def forbidden(*args, **kwargs):
         pytest.fail("A frozen Project tick reached the write lock, Chrome route, or delivery")
@@ -14981,9 +14600,8 @@ def test_project_wake_five_frozen_agy_sends_leave_idle_ticks_silent_and_fresh_wo
     f.save(independent)
     assert f.run().code == r._UI_TURN_OBSERVED
     assert f.run().status == "UNKNOWN_EFFECT"
-    assert started == [demand.decision_id for demand in (*frozen, independent)]
     assert not readbacks
-    assert len(f.opened) == 6 and len(f.sent) == 1 and successor.decision_id not in f.rows()
+    assert len(f.opened) == len(f.sent) == 1 and successor.decision_id not in f.rows()
     assert reservation_rows()[:len(original)] == original
 
 
@@ -15052,15 +14670,7 @@ def test_project_wake_duplicate_server_association_remains_unknown(project_wake)
     assert len(f.sent) == 2 and f.rows()[other.decision_id] == original
 
 
-@pytest.mark.parametrize(("agy_code", "fault", "expected"), [
-    ("AGY_LAUNCH_NOT_ATTEMPTED", None, r._UI_TURN_OBSERVED),
-    ("AGY_WINDOWS_PROCESS_QUOTA", "TARGET_PAGE_CHANGED", "TARGET_PAGE_CHANGED"),
-    ("AGY_PERMISSION_REQUIRED", None, "AGY_PERMISSION_REQUIRED"),
-    *[(code, None, result) for code in sorted(r._AGY_UNCERTAIN)
-      for result in (code, r._UI_TURN_RECONCILED)],
-])
-def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payload(
-        project_wake, monkeypatch, agy_code, fault, expected):
+def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project_wake, monkeypatch):
     f = project_wake
     f.save()
     f.config["ui_delivery"].update(transport="agy", agy={
@@ -15069,74 +14679,24 @@ def test_project_wake_agy_standby_requires_no_invocation_and_fresh_shared_payloa
     f.config[r._PROJECT_WAKE]["agy_skill_sha256"] = "3" * 64
     alias = f.selection.project_id + "-ai-commerce"
     f.config[r._PROJECT_WAKE]["chat_route_alias"] = alias
-    messages = []
-    observations = []
-    project_ui = r.LocalChromeDoorbellAdapter.project_decision_ui
-
-    def observe(adapter, **kwargs):
-        if kwargs.get("observe"):
-            observations.append(kwargs["message"])
-        return project_ui(adapter, **kwargs)
-
-    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", observe)
-
-    def launch(runtime, config, request, marker, surface, expiry, stop, revalidate, **kwargs):
-        revalidate()
-        assert (config["skill_sha256"], marker, request.event_key) == ("3" * 64, None, f.opened[0])
-        row = f.rows()[f.demand.decision_id]
-        assert row["phase"] == "SEND_RESERVED" and row["chat_url"] is None
-        prompt = r._agy_prompt(request, marker, surface, expiry, kwargs["account_id"])
-        assert prompt.startswith("/wakehub-project-executor") and "wake-browser" in prompt
-        envelope = json.loads(prompt.splitlines()[-1])
-        assert envelope["action_args"]["url"] == f.selection.project_url
-        message = envelope["action_args"]["text"]
-        assert r.bytes_digest(message.encode("ascii")) == row["payload_sha256"]
-        if expected == r._UI_TURN_RECONCILED:
-            f.turns[message] = (f"https://chatgpt.com/g/{alias}/c/00000000-0000-0000-0000-000000000099",
-                                "fixture-agy-turn")
-        messages.append(message)
-        f.state.capture_fault = fault
-        return r._AgyOutcome(agy_code, 0)
-
-    monkeypatch.setattr(r, "_launch_agy", launch)
-    result = f.run()
-    assert result.code == expected
-    assert len(f.opened) == len(messages) == 1
-    assert f.sent == (messages if agy_code == "AGY_LAUNCH_NOT_ATTEMPTED" else [])
-    if expected in (r._UI_TURN_OBSERVED, r._UI_TURN_RECONCILED):
-        row = f.rows()[f.demand.decision_id]
-        assert row["chat_url"].split("/")[4] == alias
-        assert row["selection"]["chat_route_alias"] == alias
-        manifest = json.loads(messages[0].splitlines()[1])
-        assert manifest["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
-    assert observations == (messages if agy_code in r._AGY_UNCERTAIN else [])
-    if expected in r._AGY_UNCERTAIN:
-        assert result.status == "UNKNOWN_EFFECT"
-        saved = f.rows()
-        assert f.run().status == "UNKNOWN_EFFECT" and len(messages) == 1 and not f.sent
-        assert observations == messages
-        assert f.rows() == saved
+    monkeypatch.setattr(r, "_launch_agy", lambda *a, **k: pytest.fail("Project launched AGY"))
+    assert f.run().code == r._UI_TURN_OBSERVED
+    message, = f.sent
+    row = f.rows()[f.demand.decision_id]
+    assert len(f.opened) == 1 and row["chat_url"].split("/")[4] == alias
+    assert row["selection"]["chat_route_alias"] == alias
+    assert json.loads(message.splitlines()[1])["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
 
 
-@pytest.mark.parametrize(("agy_code", "write_fails", "agy_status", "wake_status"), [
-    ("AGY_REPORTED_SEND", False, "INVOKED", "UNKNOWN_EFFECT"),
-    ("AGY_LAUNCH_NOT_ATTEMPTED", False, "NOT_INVOKED", "UI_TURN_OBSERVED"),
-    ("AGY_PERMISSION_REQUIRED", False, "HOLD", "HOLD"),
-    ("AGY_LOCAL_AUTHORITY_UNPROVEN", True, None, "HOLD"),
-    ("AGY_PROCESS_UNPROVEN", False, "UNKNOWN", "UNKNOWN_EFFECT"),
-    ("AGY_TIMEOUT", True, None, "UNKNOWN_EFFECT"),
-    ("AGY_LAUNCH_NOT_ATTEMPTED", True, None, "UI_TURN_OBSERVED"),
-])
+@pytest.mark.parametrize("write_fails", [False, True])
 def test_direct_project_diagnostic_follows_call_boundaries_without_changing_custody(
-        project_wake, monkeypatch, capsys, agy_code, write_fails, agy_status, wake_status):
+        project_wake, monkeypatch, capsys, write_fails):
     f = project_wake
     f.save()
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
     packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
                                                principal=f.owner)
     reservation_id = r._ProjectReservation.id_for(packet, selection)
-    raw = {"ui_delivery": {"transport": "agy", "agy": {}}, r._PROJECT_WAKE: {"agy_skill_sha256": "a" * 64}}
-    chrome = SimpleNamespace(runtime=SimpleNamespace(raw=raw), stop=lambda: False)
     surface = r.cdp_doorbell.LocalUISurface("b" * 64, 1900, ())
     # The Project conversation must have a different ID from the registered Chat A.
     chat = f"https://chatgpt.com/g/{selection.project_id}/c/00000000-0000-0000-0000-000000000040"
@@ -15146,10 +14706,8 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         return r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root, f.owner,
                                                r.time_ns() // 1_000_000)
 
-    def ui(*, note_step, capture=None, before_stage=None, before_send=None, observe=False, **kwargs):
-        if observe:
-            calls.append("READBACK")
-            return r.cdp_doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED")
+    def ui(*, note_step, capture=None, before_stage=None, before_send=None, native_send=False, **kwargs):
+        assert native_send
         note_step("T05_COMPOSER_READY")
         if capture is not None:
             capture(surface)
@@ -15163,66 +14721,36 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         note_step("T10_EXACT_USER")
         return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref="fixture-turn", chat_url=chat)
 
-    def launch(runtime, config, request, *args, **kwargs):
-        calls.append("AGY")
-        assert request.event_key == reservation_id
-        assert f.rows()[f.demand.decision_id]["phase"] == "PRE_SEND"
-        if not write_fails:
-            pending = read_diagnostic()
-            assert pending["agy"]["status"] == "CALL_PENDING" and pending["agy"]["code"] is None
-            assert pending["payload_sha256"] == r.bytes_digest(request.canonical_bytes)
-            assert "T06_INSERTED" not in pending["phases"]["PREFLIGHT"]["elapsed_ms"]
-        if agy_code not in r._AGY_HOLDS:
-            kwargs["before_send"]()
-            assert f.rows()[f.demand.decision_id]["phase"] == "SEND_RESERVED"
-        if agy_code == "AGY_REPORTED_SEND":
-            report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
-                      "response": {"event_key": request.event_key, "outcome": "SEND_ATTEMPTED"}}
-            assert r._agy_report(0, json.dumps(report).encode(), b"private stderr", request.event_key) == agy_code
-        return r._AgyOutcome(agy_code, 12)
-
     def denied_write(*_):
         raise OSError("fixture diagnostic write failure")
 
-    monkeypatch.setattr(r, "_launch_agy", launch)
+    monkeypatch.setattr(r, "_launch_agy", lambda *a, **k: pytest.fail("Project launched AGY"))
     if write_fails:
         monkeypatch.setattr(r._Transaction, "write", denied_write)
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.registration = replace(f.registration, binding=replace(
             f.registration.binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url))
-        result = r._deliver_project_wake(txn, chrome, SimpleNamespace(project_decision_ui=ui), selection, packet,
+        result = r._deliver_project_wake(txn, SimpleNamespace(project_decision_ui=ui), selection, packet,
                                          None, lambda: None, ("1" * 64, "2" * 64, 7), False, frozenset())
-    assert result.status == wake_status, result.code
-    assert calls.count("AGY") == 1
+    assert result.status == "UI_TURN_OBSERVED" and calls == ["NATIVE_SEND"]
     saved = f.rows()[f.demand.decision_id]
-    assert saved["phase"] == {"UNKNOWN_EFFECT": "SEND_RESERVED", "UI_TURN_OBSERVED": "UI_TURN_OBSERVED",
-                              "HOLD": "PRE_SEND"}[wake_status]
+    assert saved["phase"] == "UI_TURN_OBSERVED"
     evidence = read_diagnostic()
     if write_fails:
         assert evidence is None
         log = capsys.readouterr().err
         assert "PROJECT_WAKE_DIAGNOSTIC PHASE_WRITE_FAILED" in log
-        assert "PROJECT_WAKE_DIAGNOSTIC AGY_WRITE_FAILED" in log
         assert "PROJECT_WAKE_DIAGNOSTIC READ_ABSENT" in log
         assert "fixture diagnostic write failure" not in log
     else:
-        assert evidence["agy"]["status"] == agy_status and evidence["agy"]["code"] == agy_code
+        assert evidence["agy"] is None
         assert evidence["reservation_id"] == reservation_id and evidence["payload_sha256"] == saved["payload_sha256"]
         serialized = json.dumps(evidence)
         assert all(private not in serialized for private in (chat, "fixture-agy", "private stderr", "Private objective"))
-    if wake_status == "UI_TURN_OBSERVED":
-        assert calls == ["AGY", "NATIVE_SEND"]
-        if evidence is not None:
-            progress = evidence["phases"]["NATIVE_SEND"]["elapsed_ms"]
-            assert {"T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T10_EXACT_USER"} <= progress.keys()
-            assert evidence["phases"]["STANDBY"]["status"] == "READY"
-    elif wake_status == "UNKNOWN_EFFECT":
-        assert calls == ["AGY", "READBACK"]
-        if evidence is not None:
-            assert evidence["phases"]["READBACK"]["status"] == "RETURNED"
-            assert "NATIVE_SEND" not in evidence["phases"]
-    else:
-        assert calls == ["AGY"]
+        progress = evidence["phases"]["NATIVE_SEND"]["elapsed_ms"]
+        assert {"T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL",
+                "T10_EXACT_USER"} <= progress.keys()
+        assert set(evidence["phases"]) == {"PREFLIGHT", "NATIVE_SEND"}
 
 
 @pytest.mark.parametrize("file_state", ["fresh", "expired", "malformed", "missing"])
@@ -15335,8 +14863,8 @@ def test_project_agy_launch_pins_current_installation_for_one_attempt(
     save_server()
     assert f.activate() == r._PROJECT_ACTIVATED
     runtime = r._read_runtime_config(f.config, f.root)
-    config = runtime.raw["ui_delivery"]["agy"]
-    assert config["local_mcp"] == selected["local_mcp"]
+    config = dict(selected, skill_sha256=r.bytes_digest(r._PROJECT_AGY_PROCEDURE.encode("utf-8")))
+    assert runtime.raw["ui_delivery"]["transport"] == r._PLAYWRIGHT
     config_bytes = f.config.read_bytes()
     f.skill.unlink()
     agy.write_bytes(_synthetic_project_exe(b"updated AGY"))
