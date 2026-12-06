@@ -2891,11 +2891,13 @@ def _supervisor_upgrade_source(runtime, root, prior, sha, source, mode, *, allow
 
 def _prior_project_agy_job(root, sha):
     """Recognize the reviewed synchronous sender and kill-on-close job in pinned source."""
+    wrapper = "_AGY_POWERSHELL"
     runner_digests = (
         "a3dfa627504ceec9f032ba0b37eb629af457ee75fe1970dffa81f5209860612e",
         "eec8dd1832f98372356bee185fdbb1fb335c93a697069b9202d293080dce73cb",
     )
-    if sha in ("27b5b26e1c1fc53abf4fffba4e7a0f0aa0a2df43", "5b644f94d556606e6f8f142999ee5468a1b4e3c5"):
+    historical = sha in ("27b5b26e1c1fc53abf4fffba4e7a0f0aa0a2df43", "5b644f94d556606e6f8f142999ee5468a1b4e3c5")
+    if historical:
         # Both pins share the reviewed pre-HOI Runner and worker blobs. The
         # synchronous tick, suspended attach before resume, and job cleanup
         # match e05c7958. The caller separately rehashes the running source pin
@@ -2903,7 +2905,7 @@ def _prior_project_agy_job(root, sha):
         runner_digests = ("148d0d8397716469b69742530381586c51b4cb7c4ce786b6fd9b27c816d71aa5",)
     sections = (
         ("wakehub_runtime/runner.py",
-         ("_AGY_POWERSHELL", "_deliver_project_wake", "_launch_agy", "_protected_operational_tick"),
+         (wrapper, "_deliver_project_wake", "_launch_agy", "_protected_operational_tick"),
          runner_digests),
         ("remote/worker.py", ("_windows_diagnostic_job",),
          ("7bc78bc395cf1e9fd7cf2289fa99fda0a7cef3b2cfd18daf4840e20f0808a0c4",)),
@@ -2912,6 +2914,11 @@ def _prior_project_agy_job(root, sha):
         for path, names, expected in sections:
             source = _git_bytes(root, ("cat-file", "blob", f"{sha}:src/ai_commerce/{path}")).decode("utf-8")
             source = source.replace("\r\n", "\n")
+            if names[0] == wrapper and wrapper not in source:
+                if historical:
+                    return False
+                names = names[1:]
+                expected = ("99f0fe9f20d80252dedfeda5e29757c0a8adb49b97eb365054906cd99272c0ea",)
             nodes = {}
             for node in ast.parse(source).body:
                 if isinstance(node, ast.FunctionDef) and node.name in names:

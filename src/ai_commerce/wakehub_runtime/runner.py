@@ -99,6 +99,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # Same protected workflow with the Project-live READ producer.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
+    # Direct AGY launch retirement keeps the protected receipt publication contract.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "ef8ed4ab9394daa6c3b17be340d4b72914f825ce"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -6303,22 +6305,6 @@ class _ProjectAgyHold(RuntimeHold):
         self.stage = stage
 
 
-# All executable switches are fixed by source. PowerShell receives data through
-# the child environment and invokes a validated .exe with native argv handling.
-_AGY_POWERSHELL = r"""
-$ErrorActionPreference = 'Stop'
-$PSNativeCommandArgumentPassing = 'Standard'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$agy = $env:AI_COMMERCE_WAKE_AGY_EXE
-$prompt = $env:AI_COMMERCE_WAKE_AGY_PROMPT
-$model = $env:AI_COMMERCE_WAKE_AGY_MODEL
-$effort = $env:AI_COMMERCE_WAKE_AGY_EFFORT
-Remove-Item Env:AI_COMMERCE_WAKE_AGY_EXE, Env:AI_COMMERCE_WAKE_AGY_PROMPT,
-    Env:AI_COMMERCE_WAKE_AGY_MODEL, Env:AI_COMMERCE_WAKE_AGY_EFFORT
-& $agy --print $prompt --model $model --effort $effort --output-format json --sandbox
-exit $LASTEXITCODE
-"""
-
 _PROJECT_AGY_PROCEDURE = """---
 name: wakehub-project-executor
 description: Deliver one WakeHub decision on the bound Project New Chat surface.
@@ -6862,9 +6848,6 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
             executable, workspace = installation.executable, installation.workspace
         else:
             executable, workspace = _agy_local_paths(runtime, config, **({"project": True} if project else {}))
-        shell = chrome_acquisition._prefer_installed_powershell() if project else nullcontext()
-        with shell:
-            powershell = chrome_acquisition._powershell()
         captures: Queue[tuple[str, bytes | None]] = Queue()
         job = _windows_diagnostic_job()
     except _AgySkillIncompatible:
@@ -6903,16 +6886,17 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
         if stop() or invocation_expiry <= now:
             return "AGY_WINDOW_CLOSED"
         prompt = _agy_prompt(request, marker_digest, surface, invocation_expiry, account_id, project_only=project_only)
-        if len(prompt) > 24_000:
+        command = [str(executable), "--print", prompt,
+                   "--model", config.get("model", "gemini-4-hydrogen-low"),
+                   "--effort", config.get("effort", "low"), "--output-format", "json", "--sandbox"]
+        # Windows Popen serializes argv with list2cmdline. CreateProcessW counts
+        # UTF-16 code units after quoting, including the terminating NUL.
+        if (len(prompt) > 24_000 or
+                len(subprocess.list2cmdline(command).encode("utf-16-le", errors="surrogatepass")) // 2 + 1 > 32_767):
             return "AGY_PROMPT_LIMIT" if project_only else "AGY_LOCAL_AUTHORITY_UNPROVEN"
         env = {**launch_env,
                **{key: value for key, value in os.environ.items()
-                  if key.upper().startswith(("GIT_CONFIG_", "AI_COMMERCE_GIT_GUARD_"))},
-               "AI_COMMERCE_WAKE_AGY_EXE": str(executable),
-               "AI_COMMERCE_WAKE_AGY_MODEL": config.get("model", "gemini-4-hydrogen-low"),
-               "AI_COMMERCE_WAKE_AGY_EFFORT": config.get("effort", "low"),
-               "AI_COMMERCE_WAKE_AGY_PROMPT": prompt}
-        command = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _AGY_POWERSHELL]
+                  if key.upper().startswith(("GIT_CONFIG_", "AI_COMMERCE_GIT_GUARD_"))}}
         if project_only:
             try:
                 revalidate()
@@ -6933,7 +6917,8 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
         try:
             child = subprocess.Popen(
                 command, shell=False, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000004)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=0x08000004)  # CREATE_NO_WINDOW | CREATE_SUSPENDED
         except FileNotFoundError:
             possible_launch = False
             return "AGY_LAUNCH_NOT_ATTEMPTED"

@@ -5,6 +5,7 @@ Windows fixture files inherit an explicit process-SID grant, rather than relying
 on the temporary directory's potentially non-inheritable OWNER RIGHTS grant.
 Private SQLite durability, provenance checks, actual A03 consumer and P0
 receipt validation execute normally. No Git, browser, login or external writes.
+The Windows argv probe launches one inert Python console process.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
@@ -52,6 +53,20 @@ _EXTERNAL_EFFECTS = frozenset({
 })
 _WORKER_MODULES = {"_pytest", "pytest", "pluggy", "xdist", "execnet"}
 _ORIGINAL_TRANSPORTS = (socket.socket, socket.create_connection, subprocess.Popen)
+# A Windows venv executable starts a second process. Exercise the launch flags
+# on the interpreter that actually runs the probe.
+_NATIVE_AGY_PROBE = (
+    sys._base_executable, "-I", "-B", "-S", "-c",
+    "import ctypes, json, sys\n"
+    "assert sys.stdin.buffer.read(1) == b''\n"
+    # CREATE_NO_WINDOW can retain a code page for a windowless console.
+    "get_console_window = ctypes.windll.kernel32.GetConsoleWindow\n"
+    "get_console_window.restype = ctypes.c_void_p\n"
+    "print(json.dumps([get_console_window(), sys.argv[1:]]))\n"
+    "sys.stderr.write('fixture stderr')\n",
+    "--print", 'Dòng tiếng Việt 🙂\n{\n' r'  "path": "C:\\fixture\\", "quote": "\""' '\n}\nGiữ dấu \\',
+    "--model", "gemini-4-hydrogen-low", "--effort", "low", "--output-format", "json", "--sandbox",
+)
 _offline_active = False
 _offline_hook_installed = False
 
@@ -60,15 +75,37 @@ class _ExternalEffectDenied(AssertionError):
     pass
 
 
+def _is_native_agy_probe(event, args, caller, probe):
+    popen = _ORIGINAL_TRANSPORTS[2]
+    if (caller.f_code is not popen._execute_child.__code__
+            or caller.f_back.f_code is not popen.__init__.__code__
+            or caller.f_back.f_back is not probe):
+        return False
+    command = subprocess.list2cmdline(_NATIVE_AGY_PROBE)
+    cwd = os.fspath(probe.f_locals["tmp_path"])
+    launch = caller.f_locals
+    if (launch["executable"], launch["args"], launch["cwd"], launch["env"],
+            launch["shell"], launch["creationflags"]) != (None, command, cwd, None, False, 0x08000004):
+        return False
+    if event == "subprocess.Popen":
+        return args == (None, command, cwd, None)
+    # Windows Python 3.14 can misreport the command in the native audit
+    # event. _execute_child passes the application and argv checked above.
+    return event == "_winapi.CreateProcess" and len(args) == 3 and args[0] is None and args[2] == cwd
+
+
 def _deny_external_effect(event, args):
     if not _offline_active or event not in _EXTERNAL_EFFECTS:
         return
-    frame = sys._getframe(1)
+    caller = frame = sys._getframe(1)
     while frame is not None:
         package = frame.f_globals.get("__name__", "").partition(".")[0]
         if package in _WORKER_MODULES:
             return
         if frame.f_globals is globals() or package == "ai_commerce":
+            if (frame.f_code is test_windows_agy_native_argv_and_stdio.__code__
+                    and _is_native_agy_probe(event, args, caller, frame)):
+                return
             raise _ExternalEffectDenied(f"External operation attempted: {event}")
         frame = frame.f_back
 
@@ -8892,7 +8929,8 @@ def test_dual_route_fallback_requires_trusted_no_invocation_and_ready_standby(du
         assert f.ui.inserts == f.ui.clicks == 0
 
 
-@pytest.mark.parametrize("reported", ["AGY_REPORTED_SEND", "AGY_REPORTED_HOLD", "AGY_TIMEOUT", "malformed", "crash"])
+@pytest.mark.parametrize("reported", ["AGY_REPORTED_SEND", "AGY_REPORTED_HOLD", "AGY_TIMEOUT", "AGY_PROCESS_UNPROVEN",
+                                      "malformed", "crash"])
 def test_dual_route_unknown_survives_restart_and_transport_change(dual_route, reported):
     f = dual_route
     event_id = f.select("ef02-completion")
@@ -9048,8 +9086,9 @@ A receipt never authorizes a retry, another Send, or downstream work.
     ("hold", "AGY_REPORTED_HOLD"),
     ("wrong-event", "AGY_RECEIPT_UNPROVEN"),
     ("launch-quota", "AGY_WINDOWS_PROCESS_QUOTA"),
+    ("read-pipe", "AGY_PROCESS_UNPROVEN"),
 ])
-def test_dual_route_powershell_launch_uses_fixed_argv_and_bounded_receipt(flat05, monkeypatch, output, expected):
+def test_dual_route_native_launch_uses_fixed_argv_and_bounded_receipt(flat05, monkeypatch, output, expected):
     from ai_commerce.remote import worker
 
     f = flat05
@@ -9065,16 +9104,25 @@ def test_dual_route_powershell_launch_uses_fixed_argv_and_bounded_receipt(flat05
     marker = f.consent.get("marker_digest")
     effects = []
 
-    def popen(argv, *, cwd, env, shell, stdin, **kwargs):
+    class BrokenPipe(io.BytesIO):
+        def read(self, size=-1):
+            error = OSError("fixture pipe read failure")
+            error.winerror = 232  # ERROR_NO_DATA
+            raise error
+
+    def popen(argv, *, cwd, env, shell, stdin, stdout, stderr, creationflags):
         effects.append("launch")
-        assert argv[1:] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", r._AGY_POWERSHELL]
-        assert "--model $model --effort $effort" in argv[-1]
-        assert env["AI_COMMERCE_WAKE_AGY_MODEL"] == "gemini-4-hydrogen-low"
-        assert env["AI_COMMERCE_WAKE_AGY_EFFORT"] == "low"
-        assert request.binding.chat_url not in argv[-1]
+        prompt = argv[2]
+        assert argv == [str(executable), "--print", prompt, "--model", "gemini-4-hydrogen-low",
+                        "--effort", "low", "--output-format", "json", "--sandbox"]
         assert cwd == workspace and shell is False and stdin == subprocess.DEVNULL
-        assert env["AI_COMMERCE_WAKE_AGY_EXE"] == str(executable) and "GH_TOKEN" not in env
-        header, body = env["AI_COMMERCE_WAKE_AGY_PROMPT"].split("\n", 1)
+        assert stdout == stderr == subprocess.PIPE and creationflags == 0x08000004
+        assert "GH_TOKEN" not in env and not any(key.startswith("AI_COMMERCE_WAKE_AGY_") for key in env)
+        assert {key: value for key, value in env.items()
+                if key.startswith(("GIT_CONFIG_", "AI_COMMERCE_GIT_GUARD_"))} == {
+                    key: value for key, value in os.environ.items()
+                    if key.startswith(("GIT_CONFIG_", "AI_COMMERCE_GIT_GUARD_"))}
+        header, body = prompt.split("\n", 1)
         assert header.startswith("/wakehub-executor ")
         payload = json.loads(body)
         expiry = payload.pop("expires_ms")
@@ -9096,14 +9144,14 @@ def test_dual_route_powershell_launch_uses_fixed_argv_and_bounded_receipt(flat05
             "outcome": "HOLD" if output == "hold" else "SEND_ATTEMPTED",
         })}).encode()
         return SimpleNamespace(stdout=io.BytesIO(output if isinstance(output, bytes) else report),
-                               stderr=io.BytesIO(b"fixture warning"),
+                               stderr=BrokenPipe() if output == "read-pipe" else io.BytesIO(b"fixture warning"),
                                poll=lambda: 0, returncode=0)
 
     monkeypatch.setenv("GH_TOKEN", "synthetic-token-not-for-agy")
+    monkeypatch.setenv("AI_COMMERCE_WAKE_AGY_PROMPT", "obsolete transport input")
     monkeypatch.setattr(r, "subprocess", SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE,
-                                                        DEVNULL=subprocess.DEVNULL))
+                                                        DEVNULL=subprocess.DEVNULL, list2cmdline=subprocess.list2cmdline))
     monkeypatch.setattr(r, "_agy_local_paths", lambda *args: (executable, workspace))
-    monkeypatch.setattr(r.chrome_acquisition, "_powershell", lambda: workspace / "pwsh.exe")
     monkeypatch.setattr(worker, "_windows_diagnostic_job", lambda: SimpleNamespace(
         attach=lambda child: effects.append("attach"), close=lambda: effects.append("close")))
     result = r._launch_agy(runtime, {}, request, marker, surface,
@@ -9112,6 +9160,32 @@ def test_dual_route_powershell_launch_uses_fixed_argv_and_bounded_receipt(flat05
     assert result.code == expected and result.elapsed_ms >= 0
     assert effects == (["validate", "launch", "close"] if output == "launch-quota"
                        else ["validate", "launch", "attach", "close"])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows process creation and jobs")
+def test_windows_agy_native_argv_and_stdio(tmp_path):
+    from ai_commerce.remote.worker import _windows_diagnostic_job
+
+    job = _windows_diagnostic_job()
+    child = None
+    try:
+        child = subprocess.Popen(
+            _NATIVE_AGY_PROBE, shell=False, cwd=tmp_path, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000004)
+        job.attach(child)
+        stdout, stderr = child.communicate(timeout=10)
+    finally:
+        try:
+            job.close()
+        finally:
+            if child is not None:
+                with child:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=10)
+
+    assert child.returncode == 0 and stderr == b"fixture stderr"
+    assert json.loads(stdout) == [None, list(_NATIVE_AGY_PROBE[_NATIVE_AGY_PROBE.index("--print"):])]
 
 
 @pytest.mark.parametrize("fault, expected", [
@@ -11961,16 +12035,15 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         monkeypatch.setattr(r, "Queue", Captures)
 
         def popen(argv, *, cwd, env, **kwargs):
-            assert argv[-1] == r._AGY_POWERSHELL and "--sandbox" in argv[-1]
-            assert cwd == f.workspace and env["AI_COMMERCE_WAKE_AGY_EXE"] == str(executable)
-            assert env["AI_COMMERCE_WAKE_AGY_MODEL"] == "gemini-4-hydrogen-low"
-            assert env["AI_COMMERCE_WAKE_AGY_EFFORT"] == "low"
-            prompt = env["AI_COMMERCE_WAKE_AGY_PROMPT"]
+            prompt = argv[2]
+            assert argv == [str(executable), "--print", prompt, "--model", "gemini-4-hydrogen-low",
+                            "--effort", "low", "--output-format", "json", "--sandbox"]
+            assert cwd == f.workspace and not any(key.startswith("AI_COMMERCE_WAKE_AGY_") for key in env)
             assert not prompt.startswith("/") and "Never open" in prompt
             envelope = json.loads(prompt.splitlines()[-1])
             saved = saved_wake()
             assert saved["phase"] == "SEND_RESERVED" and saved["document"]
-            assert kwargs["creationflags"] & 0x04  # CREATE_SUSPENDED
+            assert kwargs["creationflags"] == 0x08000004
             action = envelope["action_args"]
             assert envelope["action_script"] == doorbell._PROJECT_AGY_ACTION
             assert action["url"] == selection.project_url and action["documentClock"] == 1900
@@ -11992,9 +12065,8 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         def close_job():
             checks_at_close.append((len(native_calls), watchdog.call_count))
 
-        monkeypatch.setattr(r, "subprocess", SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE,
-                                                            DEVNULL=subprocess.DEVNULL))
-        monkeypatch.setattr(r.chrome_acquisition, "_powershell", lambda: f.workspace / "pwsh.exe")
+        monkeypatch.setattr(r, "subprocess", SimpleNamespace(
+            Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, list2cmdline=subprocess.list2cmdline))
         monkeypatch.setattr(worker, "_windows_diagnostic_job",
                             lambda: SimpleNamespace(attach=lambda _: None, close=close_job))
         monkeypatch.setattr(r, "time", SimpleNamespace(time_ns=r.time_ns))
@@ -15225,7 +15297,7 @@ def test_old_project_readback_retains_the_latest_direct_agy_diagnostic(project_w
     ("other-path", "AGY_WAKE_BROWSER_COMMAND_OR_ENDPOINT_INVALID"),
     ("other-endpoint", "AGY_WAKE_BROWSER_ENDPOINT_INVALID"),
     ("prompt-limit", "AGY_PROMPT_LIMIT"),
-    ("shell", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
+    ("command-limit", "AGY_PROMPT_LIMIT"),
     ("job", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
     ("revalidate", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
     ("final-route", "AGY_LOCAL_AUTHORITY_UNPROVEN"),
@@ -15311,26 +15383,24 @@ def test_project_agy_launch_pins_current_installation_for_one_attempt(
             raise r.RuntimeHold("CHROME_OBSERVATION_CHANGED")
         boundaries.append("reserved")
 
-    def popen(*args, **kwargs):
-        assert boundaries == ["reserved"] and kwargs["creationflags"] & 0x04
+    def popen(argv, *, cwd, env, creationflags, **kwargs):
+        assert boundaries == ["reserved"] and creationflags == 0x08000004
         boundaries.append("spawn")
-        if fault == "spawn":
-            raise OSError("ambiguous process creation")
-        child_env = kwargs["env"]
-        assert child_env["AI_COMMERCE_WAKE_AGY_EXE"] == str(agy)
-        prompt = child_env["AI_COMMERCE_WAKE_AGY_PROMPT"]
+        prompt = argv[2]
+        assert argv == [str(agy), "--print", prompt, "--model", config["model"],
+                        "--effort", config["effort"], "--output-format", "json", "--sandbox"]
+        assert cwd == f.workspace and not any(key.startswith("AI_COMMERCE_WAKE_AGY_") for key in env)
         assert len(prompt) <= 24_000
         assert json.loads(prompt.splitlines()[-1])["action_args"]["text"].encode("ascii") == payload
+        if fault == "spawn":
+            error = OSError("fixture ambiguous process creation")
+            error.winerror = 232  # ERROR_NO_DATA
+            raise error
         report = {"status": "SUCCESS", "conversation_id": "fixture-agy",
                   "response": {"event_key": request.event_key, "outcome": "SEND_ATTEMPTED"}}
         return SimpleNamespace(stdout=io.BytesIO(b"" if fault == "receipt" else json.dumps(report).encode()),
                                stderr=io.BytesIO(),
                                poll=lambda: 0, returncode=0)
-
-    def powershell():
-        if fault == "shell":
-            raise OSError("shell unavailable")
-        return f.workspace / "pwsh.exe"
 
     def attach(_):
         assert boundaries == ["reserved", "spawn"]
@@ -15352,8 +15422,16 @@ def test_project_agy_launch_pins_current_installation_for_one_attempt(
         def bad_prompt(*args, **kwargs):
             raise ValueError("prompt construction failed")
         monkeypatch.setattr(r, "_agy_prompt", bad_prompt)
-    monkeypatch.setattr(r, "subprocess", SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL))
-    monkeypatch.setattr(r.chrome_acquisition, "_powershell", powershell)
+    elif fault == "command-limit":
+        prompt = '🙂' * 8_000 + '"' * 8_500 + " \n\\"
+        argv = [str(agy), "--print", prompt, "--model", config["model"],
+                "--effort", config["effort"], "--output-format", "json", "--sandbox"]
+        serialized = subprocess.list2cmdline(argv)
+        assert len(prompt) <= 24_000 and len(serialized) < 32_767
+        assert len(prompt.encode("utf-16-le")) // 2 < 32_767 < len(serialized.encode("utf-16-le")) // 2 + 1
+        monkeypatch.setattr(r, "_agy_prompt", lambda *args, **kwargs: prompt)
+    monkeypatch.setattr(r, "subprocess", SimpleNamespace(
+        Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, list2cmdline=subprocess.list2cmdline))
     monkeypatch.setattr(worker, "_windows_diagnostic_job", job)
 
     def revalidate_running():
