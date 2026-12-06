@@ -507,6 +507,18 @@ def test_registered_doorbell_scripts_require_fresh_exact_user_reference():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js not installed in this Python environment")
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    sections = {section: {"count": 0, "sha256": "a" * 64} for section in runner._CONTINUITY_SECTIONS}
+    packet = runner.ContinuityPacket("a" * 32, "b" * 64, "c" * 64, json.dumps({**sections, "gaps": []}))
+    manifest = runner._ProjectDoorbell.for_packet(
+        replace(BIND, chat_url=selection.project_url), selection, "d" * 64, packet,
+        continuation={
+            "next_action": "REVIEW", "provenance": "GITHUB_AUTHENTICATED_EF02_COMPLETION",
+            "objective_ref": "https://github.com/trung-via/ai-commerce/issues/2013",
+            "run_ref": "https://github.com/trung-via/ai-commerce/actions/runs/71945/attempts/1",
+            "reason": "Review the final verification evidence and original scope. " * 40,
+        },
+    ).canonical_bytes.decode("ascii")
     program = r"""
 const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const args = input.args;
@@ -955,12 +967,64 @@ editor.textContent = editor.innerText = '';
 button.disabled = true;
 args.nativeProjectSend = true;
 editor.dispatchEvent = () => { throw Error('supplemental synthetic input on native Project route'); };
-const exec = document.execCommand;
+const previousText = args.text;
+args.text = input.manifest;
+const manifestLines = args.text.split('\n');
+const textNode = textContent => ({nodeType:3, textContent});
+const inline = (tagName, childNodes) => Object.assign(node(), {nodeType:1, tagName, childNodes});
+const autolink = url => Object.assign(inline('A', [
+  textNode(url.slice(0, 24)), inline('SPAN', [textNode(url.slice(24))]),
+]), {href:url, getAttribute:name => name === 'href' ? url : null});
+const draft = (lines = manifestLines, decorate = autolink) => {
+  editor.innerText = lines.join('\n');
+  editor.textContent = lines.join('');
+  editor.childNodes = lines.map(line => inline('P',
+    line.split(/(https:\/\/[^"]+)/g).map((text, i) => i % 2 ? decorate(text) : textNode(text))));
+};
 let inserts = 0;
-document.execCommand = (...parameters) => { inserts++; return exec(...parameters); };
-if (!insert(args) || inserts !== 1 || editor.textContent !== args.text) throw Error('one exact native insert');
+document.execCommand = (command, _ui, text) => {
+  if (command !== 'insertText' || text !== args.text) return false;
+  inserts++;
+  draft();
+  button.disabled = false;
+  return true;
+};
+if (!insert(args) || inserts !== 1) throw Error('one exact native insert with literal autolinks');
 if (insert(args) || inserts !== 1) throw Error('staged text must block another insert');
-if (nativeButton(args) !== button || !currentButton(button, args)) throw Error('guarded exact-form element');
+if (!ready(args) || nativeButton(args) !== button || !currentButton(button, args))
+  throw Error('guarded exact-form element with literal autolinks');
+const rejectDraft = reason => {
+  if (ready(args) || nativeButton(args) !== null || currentButton(button, args))
+    throw Error('unexpected native draft accepted: ' + reason);
+};
+draft(manifestLines, url => Object.assign(autolink(url), {getAttribute: () => url + '/extra'}));
+rejectDraft('changed literal href');
+editor.childNodes = editor.childNodes.flatMap((p, index) => index ? [textNode('\n'), ...p.childNodes] : p.childNodes);
+editor.textContent = editor.innerText;
+rejectDraft('changed literal href with matching innerText and textContent');
+draft(manifestLines, url => Object.assign(autolink(url), {href:url + '/redirect'}));
+rejectDraft('rewritten destination');
+draft(manifestLines, url => {
+  const link = autolink(url);
+  link.childNodes.push(Object.assign(inline('SPAN', [textNode('extra hidden text')]), {opacity:'0'}));
+  return link;
+});
+rejectDraft('hidden anchor contents');
+draft(manifestLines, url => Object.assign(autolink(url), {hidden:true}));
+rejectDraft('hidden anchor');
+draft(manifestLines, url => {
+  const link = autolink(url);
+  link.childNodes.push(inline('IMG', []));
+  return link;
+});
+rejectDraft('unrecognized rich-link content');
+draft([...manifestLines, 'unexpected']);
+rejectDraft('extra text');
+draft(manifestLines.slice(0, -1));
+rejectDraft('missing guidance');
+draft([manifestLines[0], manifestLines[1] + manifestLines[2]]);
+rejectDraft('changed line break');
+draft();
 if (currentButton(node(), args)) throw Error('replacement element acquired authority');
 for (const candidateButtons of [[], [button, node()]]) {
   buttons = candidateButtons;
@@ -970,9 +1034,9 @@ buttons = [button];
 button.disabled = true;
 if (nativeButton(args) !== null) throw Error('disabled Send control');
 button.disabled = false;
-editor.textContent = editor.innerText = args.text + ' changed';
+draft([...manifestLines, 'changed']);
 if (currentButton(button, args)) throw Error('changed draft');
-editor.textContent = editor.innerText = args.text;
+draft();
 ids = [old];
 if (currentButton(button, args)) throw Error('stale turn references');
 ids = [];
@@ -981,6 +1045,8 @@ if (currentButton(button, args)) throw Error('changed document');
 performance.timeOrigin--;
 if (clicks !== 4) throw Error('native element validation dispatched a DOM click');
 
+args.text = previousText;
+editor.childNodes = [];
 args.reservedNewChat = true;
 args.canonicalChatUrl = args.projectHome.replace('/project', '/c/ba7f841f-a0b9-4acc-b168-0602e2404e21');
 const directChat = args.canonicalChatUrl.replace('/c/', '-ai-commerce/c/');
@@ -1071,6 +1137,7 @@ if (existing(args) !== false) throw Error('wrong reserved document');
             "existing": doorbell._EXISTING_USER_TURN,
             "refs": doorbell._PRE_STAGE_REFS, "agy": doorbell._PROJECT_AGY_ACTION,
             "activation": runner._PROJECT_ACTIVATION_PAGE,
+            "manifest": manifest,
             "directProject": doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID).page_witness(),
             "aliasAssociation": doorbell._PROJECT_ALIAS_ASSOCIATION, "competing": doorbell._PROJECT_COMPETING_TURN,
             "issueText": doorbell._doorbell_text("github-issue-created-v1:" + "b" * 64,

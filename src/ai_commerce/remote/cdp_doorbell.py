@@ -80,25 +80,35 @@ _GUARD = _PROJECT_LINK_NORMALIZATION + """
 const visible = sel => [...document.querySelectorAll(sel)].filter(
  e => e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible');
 const composerSel = args.composer, sendSel = args.send;
-const plain = node => {
+const nativeProjectDraft = args.project && args.directProject && args.nativeProjectSend;
+const visibleTextNode = node => node.getClientRects().length &&
+  getComputedStyle(node).visibility === 'visible';
+const visibleDraftNode = node => visibleTextNode(node) && opaqueEnough(node) &&
+  !node.closest('[hidden], [aria-hidden="true"], [inert]');
+const plain = (node, projectDraft, inLink = false) => {
  if(node.nodeType === 3) return node.textContent;
  if(node.nodeType !== 1) return null;
+ if(projectDraft && !visibleDraftNode(node)) return null;
  if(node.tagName === 'BR') return '\\n';
- if(!['SPAN','EM','STRONG','B','I'].includes(node.tagName) ||
-    !node.getClientRects().length ||
-    getComputedStyle(node).visibility !== 'visible') return null;
+ const link = projectDraft && node.tagName === 'A';
+ if(link && inLink) return null;
+ if(!link && !['SPAN','EM','STRONG','B','I'].includes(node.tagName)) return null;
+ if(!projectDraft && !visibleTextNode(node)) return null;
  let combined='';
  for(const child of node.childNodes){
-   const text=plain(child);
+   const text=plain(child, projectDraft, inLink || link);
    if(text===null) return null;
    combined+=text;
  }
+ if(link && (!/^https:\\/\\/[^\\s]+$/.test(combined) ||
+    node.getAttribute('href') !== combined || node.href !== combined)) return null;
  return combined;
 };
-const equivalent = box => {
+const equivalent = (box, draft = false) => {
+ const projectDraft = draft && nativeProjectDraft;
  const same = text => typeof text === 'string' &&
-    text.replace(/\\r\\n/g,'\\n') === args.text;
- if(same(box.innerText) && same(box.textContent)) return true;
+    (projectDraft ? text : text.replace(/\\r\\n/g,'\\n')) === args.text;
+ if(!projectDraft && same(box.innerText) && same(box.textContent)) return true;
  const nodes=[...box.childNodes];
  if(!nodes.length) return false;
  if(nodes.length === 1 && nodes[0].nodeType === 3)
@@ -106,14 +116,14 @@ const equivalent = box => {
  // ChatGPT's contenteditable can wrap each line in a P/DIV and can insert
  // inline SPAN elements. Reconstruct only visible, allowlisted DOM nodes
  // and compare the WHOLE exact string; never accept substrings or prefixes.
- if(!nodes.every(n => n.nodeType === 1 && ['P','DIV'].includes(n.tagName) &&
-      n.getClientRects().length && getComputedStyle(n).visibility === 'visible'))
-   return false;
+ const blocks = nodes.every(n => n.nodeType === 1 && ['P','DIV'].includes(n.tagName));
+ if(!blocks && !projectDraft) return false;
  const lines=[];
- for(const p of nodes){
+ for(const p of blocks ? nodes : [box]){
+   if(blocks && !(projectDraft ? visibleDraftNode(p) : visibleTextNode(p))) return false;
    let line='';
    for(const child of p.childNodes){
-     const text=plain(child);
+     const text=plain(child, projectDraft);
      if(text===null) return false;
      line+=text;
    }
@@ -220,7 +230,7 @@ const inspect = (expectText = false) => {
  const box = boxes[0];
  if (args.documentClock && !editableComposer(box)) return 'SURFACE_UNPROVEN';
  const original = box.textContent || '';
- if (expectText ? !equivalent(box) : original !== '') return 'DRAFT_PRESENT';
+ if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
  const forms = [];
  for(let p=box.parentElement;p;p=p.parentElement) if(p.tagName==='FORM') forms.push(p);
  if(forms.length !== 1) return 'SURFACE_UNPROVEN';
@@ -293,13 +303,12 @@ _INSERT_BODY = """
  range.selectNodeContents(box); range.collapse(true);
  select.removeAllRanges(); select.addRange(range);
  if(!document.execCommand('insertText',false,args.text)) return false;
- if(!equivalent(box)) return false;
- if (!args.nativeProjectSend) {
-   box.dispatchEvent(new InputEvent('input', {
-     bubbles:true, composed:true, inputType:'insertText', data:args.text
-   }));
- }
- return equivalent(box);
+ if(!equivalent(box, true)) return false;
+ if (args.nativeProjectSend) return true;
+ box.dispatchEvent(new InputEvent('input', {
+   bubbles:true, composed:true, inputType:'insertText', data:args.text
+ }));
+ return equivalent(box, true);
 """
 _INSERT = "(args) => { " + _GUARD + _INSERT_BODY + "}"
 _READY = "(args) => { " + _GUARD + """

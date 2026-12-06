@@ -2931,14 +2931,16 @@ def _prior_project_agy_job(root, sha):
             # synchronous native click. The adapter also pins the document and
             # element and carries possible invocation through failed readback.
             direct = ("_run_project_wake", "_deliver_project_wake", "_protected_operational_tick")
-            if fingerprint(runner, direct) != "d0f56c7b18127ed63eeb82b6fce927a8a495e8fe3d80d9c51c6cfdf2cf8b6477":
-                return False
             adapter = ("_COMPOSER", "_SEND", "_PROJECT_LINK_NORMALIZATION", "_GUARD", "_ARGS",
                        "_INSERT_BODY", "_INSERT", "_READY", "_PROJECT_NATIVE_BUTTON_BODY",
                        "_PROJECT_NATIVE_BUTTON", "_PROJECT_NATIVE_BUTTON_CURRENT",
                        "ProjectSelection", "LocalChromeDoorbellAdapter")
-            if fingerprint(read("remote/cdp_doorbell.py"), adapter) != (
-                    "7d1e9b7a244fc618128db84fca67ac3d1e1d3bc7bc03624cf337c22d5daf8eea"):
+            direct_pair = (fingerprint(runner, direct), fingerprint(read("remote/cdp_doorbell.py"), adapter))
+            if direct_pair not in (
+                    ("d0f56c7b18127ed63eeb82b6fce927a8a495e8fe3d80d9c51c6cfdf2cf8b6477",
+                     "7d1e9b7a244fc618128db84fca67ac3d1e1d3bc7bc03624cf337c22d5daf8eea"),
+                    ("5265ecfcb78b7330ffbe20e64288b458d4ecf429ae1433df31e9625eb4fb8917",
+                     "8550070049ad13405ccacf9cdb7e2c2868eb5be7b622110363514e195c4907d5")):
                 return False
         return fingerprint(read("remote/worker.py"), ("_windows_diagnostic_job",)) == (
             "7bc78bc395cf1e9fd7cf2289fa99fda0a7cef3b2cfd18daf4840e20f0808a0c4")
