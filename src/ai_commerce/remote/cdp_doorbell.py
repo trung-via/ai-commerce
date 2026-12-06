@@ -41,6 +41,8 @@ _PROJECT_NAVIGATION_MS = 60_000
 _PROJECT_SETTLE_SECONDS = 5
 _PROJECT_READY_SECONDS = 60
 _PROJECT_SEND_READY_MS = 20_000
+_PROJECT_NATIVE_SETTLE_SECONDS = 1.5
+_PROJECT_NATIVE_CLICK_MS = 3000
 _PROJECT_USER_OBSERVE_SECONDS = 30
 _PROJECT_POLL_SECONDS = 0.1
 _LOCAL_UI_REF_PREFIX = "localui-"
@@ -292,9 +294,11 @@ _INSERT_BODY = """
  select.removeAllRanges(); select.addRange(range);
  if(!document.execCommand('insertText',false,args.text)) return false;
  if(!equivalent(box)) return false;
- box.dispatchEvent(new InputEvent('input', {
-   bubbles:true, composed:true, inputType:'insertText', data:args.text
- }));
+ if (!args.nativeProjectSend) {
+   box.dispatchEvent(new InputEvent('input', {
+     bubbles:true, composed:true, inputType:'insertText', data:args.text
+   }));
+ }
  return equivalent(box);
 """
 _INSERT = "(args) => { " + _GUARD + _INSERT_BODY + "}"
@@ -320,6 +324,19 @@ _CLICK_BODY = """
  button.click(); return true;
 """
 _CLICK = "(args) => { " + _GUARD + _CLICK_BODY + "}"
+_PROJECT_NATIVE_BUTTON_BODY = """
+ const validatedSend = () => {
+   const result = inspect(true);
+   if (typeof result === 'string' || matches().length || result.buttons.length !== 1 ||
+       !sendEnabled(result.buttons[0])) return null;
+   const refs = turnRefs();
+   return refs && refs.length === 0 ? result.buttons[0] : null;
+ };
+"""
+_PROJECT_NATIVE_BUTTON = "(args) => { " + _GUARD + _PROJECT_NATIVE_BUTTON_BODY + "return validatedSend(); }"
+_PROJECT_NATIVE_BUTTON_CURRENT = "(button, args) => { " + _GUARD + _PROJECT_NATIVE_BUTTON_BODY + """
+ return validatedSend() === button;
+}"""
 _PROJECT_AGY_ACTION = "(args) => { " + _GUARD + """
  if (!Number.isSafeInteger(args.expires_ms) || Date.now() >= args.expires_ms ||
      !args.project || !args.documentClock) return false;
@@ -1408,7 +1425,8 @@ class LocalChromeDoorbellAdapter:
                             unavailable_documents: frozenset[str] = frozenset(),
                             reserved_payload_sha256: str | None = None,
                             note_step: Callable[[str], None] | None = None,
-                            revalidate_connected: Callable[[], None] | None = None) -> LocalUISendResult:
+                            revalidate_connected: Callable[[], None] | None = None,
+                            native_send: bool = False) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the first real conversation after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
                 or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
@@ -1420,6 +1438,7 @@ class LocalChromeDoorbellAdapter:
                 or (capture is None and document is None)
                 or (before_open is not None and (capture is None or document is not None or not self.allow_submit))
                 or (before_stage is not None and before_send is None)
+                or (native_send and before_send is not None and before_stage is None)
                 or (before_send is not None and not self.allow_submit)):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         reserved_new_chat = selection.direct_project and reserved_payload_sha256 is not None
@@ -1432,7 +1451,7 @@ class LocalChromeDoorbellAdapter:
         start_url = selection.project_url
         args = {**_ARGS, "url": start_url, "text": message, **selection.page_witness(),
                 "project": True, "standbyRefs": [], "priorRefs": list(prior_refs),
-                "reservedNewChat": reserved_new_chat}
+                "reservedNewChat": reserved_new_chat, "nativeProjectSend": native_send}
         possible_send = False
         # Callers can retain the native listener proof across this connection.
         # New connections, tab creation, navigation, staging and Send still
@@ -1602,7 +1621,12 @@ class LocalChromeDoorbellAdapter:
 
                 def guard(*, effect=False):
                     (revalidate if effect else check_connected)()
-                    if new_chat_candidates(fresh_page) != [(page, identity, clock)]:
+                    if native_send:
+                        # Once pinned, recheck only that target in this context.
+                        if (page not in context.pages or page.url != start_url
+                                or witness(page, start_url) != (identity, clock)):
+                            raise ValueError("TARGET_PAGE_CHANGED")
+                    elif new_chat_candidates(fresh_page) != [(page, identity, clock)]:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
                 guard()
@@ -1616,6 +1640,8 @@ class LocalChromeDoorbellAdapter:
                 # Recover a draft only on the document already pinned before staging, and only for the exact payload.
                 staged = resume_draft and document is not None and ready == "DRAFT_PRESENT" and (
                     page.evaluate(_READY, args) is True)
+                if native_send and resume_draft and ready == "READY":
+                    return LocalUISendResult("PROJECT_DRAFT_RECONCILE_REQUIRED")
                 if ready != "READY" and not staged:
                     return LocalUISendResult(ready if ready in {"ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
                                                                "PROJECT_AUTH_SURFACE",
@@ -1635,13 +1661,29 @@ class LocalChromeDoorbellAdapter:
                     if page.evaluate(_INSERT, args) is not True:
                         return LocalUISendResult("INSERT_BLOCKED")
                     record("T06_INSERTED")
+                if native_send:
+                    record("FIXED_SETTLE_BEGIN")
+                    time.sleep(_PROJECT_NATIVE_SETTLE_SECONDS)
+                    record("FIXED_SETTLE_RETURNED")
                 page.wait_for_function(_READY, arg=args,
                                        timeout=_PROJECT_SEND_READY_MS if selection.direct_project else 3000,
                                        polling=100)
                 record("T07_SEND_ENABLED")
                 guard()
+                if native_send:
+                    button = page.evaluate_handle(_PROJECT_NATIVE_BUTTON, args).as_element()
+                    if button is None:
+                        return LocalUISendResult("SEND_BLOCKED")
                 before_send()
                 guard(effect=True)
+                if native_send:
+                    if button.evaluate(_PROJECT_NATIVE_BUTTON_CURRENT, args) is not True:
+                        return LocalUISendResult("SEND_BLOCKED")
+                    record("T08_CLICK_CALL")
+                    possible_send = True
+                    button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
+                    record("T08_CLICK_RETURNED")
+                    return observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True)
                 record("T08_CLICK_CALL")
                 possible_send = True
                 click = page.evaluate(_CLICK, args)

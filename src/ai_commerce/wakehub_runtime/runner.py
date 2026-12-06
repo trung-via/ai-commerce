@@ -101,6 +101,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
     # Direct AGY launch retirement keeps the protected receipt publication contract.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ef8ed4ab9394daa6c3b17be340d4b72914f825ce"),
+    # Native Project delivery keeps the same protected receipt publication contract.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -112,6 +114,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ef8ed4ab9394daa6c3b17be340d4b72914f825ce"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -6123,9 +6126,11 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
     _require(type(consent) is dict, "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     direct = "chat_target" in consent
     if project_only:
-        project_fields = {"schema", "transport", "agy"}
+        project_fields = {"schema", "transport"}
+        if consent.get("transport") == _AGY:
+            project_fields.add("agy")  # Retain the original serialized config pin.
         _require(project_fields <= consent.keys() <= project_fields | set(_STANDING_SOURCES)
-                 and consent["schema"] == _UI_DELIVERY_SCHEMA and consent["transport"] == _AGY,
+                 and consent["schema"] == _UI_DELIVERY_SCHEMA and consent["transport"] in (_PLAYWRIGHT, _AGY),
                  "LOCAL_UI_DELIVERY_CONFIG_INVALID")
     elif direct:
         _direct_chat_url(consent["chat_target"])
@@ -7021,7 +7026,8 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
         if project_only:
             _require(home == selected.project_url
                      and (selected.account_id is not None or _BARE_PROJECT_ID.fullmatch(selected.project_id))
-                     and consent["agy"]["skill_sha256"] == selection["agy_skill_sha256"],
+                     and ("agy_skill_sha256" not in project_fields
+                          or consent["agy"]["skill_sha256"] == selection["agy_skill_sha256"]),
                      "PROJECT_SELECTION_INVALID")
     if project_only:
         fields = required | {"chrome_config", "ui_delivery", _PROJECT_WAKE}
@@ -8422,18 +8428,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                             else current == initial)
             _require(same_browser and _owned_chrome_process(current[4], current[5])[0] == data["chrome"]["process"],
                      "CHROME_OBSERVATION_CHANGED")
-
-        def guard_running() -> None:
-            # The tick and journal locks fence cooperating writers. A direct
-            # file change can still revoke authority while AGY is running.
-            local, _, sid, env, _, _ = initial
-            _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
-                              runtime.path, runtime.principal)
-            current = chrome_acquisition._read_project_9444_config(
-                env.config_path, local, journal.repository_root, sid)
-            _require(current == (env, chrome.config), "CHROME_ENROLLMENT_DRIFT")
-            journal._owner(txn.owner)
-            guard_connected()
+            if registration.project_only:
+                guard_connected()
 
         adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=chrome.sender.adapter.inventory)
         outcome = waiting
@@ -8443,8 +8439,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 row = _ProjectReservation.read(raw, chat_id)
                 if row.document is not None:
                     documents[decision_id] = row.document
-        options = (dict(guard_connected=guard_connected, guard_running=guard_running)
-                   if registration.project_only else {})
+        options = {"guard_connected": guard_connected} if registration.project_only else {}
         for index, (packet, saved) in enumerate(eligible):
             # A pinned document remains in its original custody, including on a temporary hold.
             unavailable = frozenset(document for decision_id, document in documents.items()
@@ -8452,7 +8447,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             # Project preflight revalidates before connecting on every delivery.
             if index and not registration.project_only:
                 guard()
-            outcome = _deliver_project_wake(txn, chrome, adapter, selection, packet, saved, guard,
+            outcome = _deliver_project_wake(txn, adapter, selection, packet, saved, guard,
                                             browser, has_wakes, unavailable, **options)
             if outcome.status != "HOLD" or saved is None:
                 return outcome
@@ -8774,15 +8769,15 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
             diagnostic.record_phase(phase, status, elapsed)
 
 
-def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, adapter: LocalChromeDoorbellAdapter,
+def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter,
                           selection: ProjectSelection, packet: ContinuityPacket, saved: _ProjectReservation | None,
                           guard: Callable[[], None], browser: tuple[str, str, int],
                           has_wakes: bool, documents: frozenset[str], *,
-                          guard_connected: Callable[[], None] | None = None,
-                          guard_running: Callable[[], None] | None = None) -> Result:
+                          guard_connected: Callable[[], None] | None = None) -> Result:
     evidence = txn.registration.evidence_type
     project_only = txn.registration.project_only
     replayed = saved is not None
+    _require(saved is None or saved.phase == "PRE_SEND", "PROJECT_RESERVATION_INVALID")
     if saved is None:
         request = _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=selection.project_url),
                                               selection, _ProjectReservation.id_for(packet, selection), packet,
@@ -8797,6 +8792,10 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
                 revalidate=guard)
     if guard_connected is not None:
         args["revalidate_connected"] = guard_connected
+    # The Project grant covers this exact UI effect. An AGY tag on a historical
+    # Project config is retained for custody and never selects a sender.
+    if project_only:
+        args["native_send"] = True
     diagnostic = None
     if selection.direct_project:
         args["reserved_payload_sha256"] = saved.payload_sha256
@@ -8806,8 +8805,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
         return (_project_wake_timing(request.event_key, phase, diagnostic) if selection.direct_project
                 else nullcontext((None, None)))
 
-    def inspect_ui(phase: str, **options):
-        with timing(phase) as (note_step, finish):
+    def inspect_ui(**options):
+        with timing("PREFLIGHT") as (note_step, finish):
             if note_step is not None:
                 options["note_step"] = note_step
             result = adapter.project_decision_ui(**args, **options)
@@ -8821,10 +8820,10 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
         _write_project_wake(txn, packet, updated)
         saved = updated
 
-    def inspect(*, first=False, expected=None) -> cdp_doorbell.LocalUISurface:
+    def inspect() -> cdp_doorbell.LocalUISurface:
         document = saved.document
         unavailable = documents
-        restarted = first and saved.browser is not None and saved.browser != browser
+        restarted = saved.browser is not None and saved.browser != browser
         if restarted:
             # The same owner and logon must prove a newer Chrome process. PRE_SEND
             # alone cannot rule out a persisted draft after native staging.
@@ -8834,18 +8833,18 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
             if document is not None:
                 unavailable = documents | {document}
             document = None
-        allow_open = first and document is None and (not saved.opening or restarted)
+        allow_open = document is None and (not saved.opening or restarted)
 
         def before_open() -> None:
             update(opening=True, browser=browser, document=None)
 
         surfaces = []
         result = inspect_ui(
-            "PREFLIGHT" if first else "STANDBY", capture=surfaces.append, document=document,
+            capture=surfaces.append, document=document,
             unavailable_documents=unavailable,
             resume_draft=saved.native_staging,
             before_open=before_open if allow_open else None)
-        if first and result.code == "PROJECT_SURFACE_UNVERIFIED" and replayed:
+        if result.code == "PROJECT_SURFACE_UNVERIFIED" and replayed:
             if saved.native_staging:
                 raise RuntimeHold("PROJECT_DRAFT_RECONCILE_REQUIRED")
             if document is not None:
@@ -8855,93 +8854,21 @@ def _deliver_project_wake(txn: _SQLiteTransaction, chrome: _SupervisorChrome, ad
         _require(result.code == "READY", result.code)
         _require(len(surfaces) == 1 and not surfaces[0].prior_refs, "PROJECT_FRESH_SURFACE_UNVERIFIED")
         surface, = surfaces
-        _require(expected is None or surface == expected, "PROJECT_STANDBY_SURFACE_CHANGED")
-        if first and (saved.document, saved.browser) != (surface.document, browser):
+        if (saved.document, saved.browser) != (surface.document, browser):
             if not project_only:
                 guard()
             # The adapter already guarded this captured document under the same lock.
             update(document=surface.document, browser=browser)
         return surface
 
-    def before_send(*, agy: bool = False) -> None:
-        # AGY already guarded the surface and checked the stop and expiry window.
-        if not agy and guard_connected is None:
+    def before_send() -> None:
+        if guard_connected is None:
             guard()
         update(phase="SEND_RESERVED")
 
     try:
-        surface = inspect(first=True)
+        surface = inspect()
         _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
-
-        consent = chrome.runtime.raw["ui_delivery"]
-        if not saved.native_staging and consent.get("transport", _AGY) == _AGY:
-            config = dict(consent["agy"], skill_sha256=chrome.runtime.raw[_PROJECT_WAKE]["agy_skill_sha256"])
-            expiry = time_ns() // 1_000_000 + config.get("timeout_seconds", _AGY_TIMEOUT_SECONDS) * 1000
-            prelaunch_failure = None
-
-            def revalidate_agy() -> None:
-                nonlocal prelaunch_failure
-                try:
-                    inspect(expected=surface)
-                except Exception as exc:
-                    if project_only:
-                        prelaunch_failure = exc
-                    raise
-
-            def reserve_agy() -> None:
-                nonlocal prelaunch_failure
-                try:
-                    if guard_connected is not None:
-                        guard_connected()
-                    before_send(agy=True)
-                except Exception as exc:
-                    prelaunch_failure = exc
-                    raise
-
-            def revalidate_agy_running() -> None:
-                _require(saved.phase == "SEND_RESERVED" and saved.document == surface.document
-                         and saved.browser == browser, "PROJECT_RESERVATION_INVALID")
-                guard_running()
-
-            def revalidate_before_reserve() -> None:
-                nonlocal prelaunch_failure
-                try:
-                    # A competing Chrome claim or source change can appear
-                    # during CDP observation without moving the listener.
-                    guard()
-                except Exception as exc:
-                    prelaunch_failure = exc
-                    raise
-
-            options = {}
-            if project_only:
-                options["before_send"] = reserve_agy
-                if guard_connected is not None:
-                    options["revalidate_before_reserve"] = revalidate_before_reserve
-            else:
-                before_send()
-            if diagnostic is not None:
-                diagnostic.record_agy(None)
-            agy = _launch_agy(chrome.runtime, config, request, None, surface, expiry, chrome.stop,
-                              revalidate_agy, account_id=selection.account_id,
-                              revalidate_running=revalidate_agy_running if guard_running is not None else guard,
-                              **options)
-            if diagnostic is not None:
-                diagnostic.record_agy(agy)
-            if prelaunch_failure is not None:
-                raise prelaunch_failure
-            if agy.code in _AGY_NOT_INVOKED | _AGY_HOLDS:
-                # Only source-owned pre-invocation outcomes can remove this fence.
-                if saved.phase == "SEND_RESERVED":
-                    update(phase="PRE_SEND")
-                if agy.code in _AGY_HOLDS:
-                    return Result("HOLD", agy.code, evidence, replayed=replayed)
-                inspect(expected=surface)
-            else:
-                reconciled = _reconcile_project_wake(txn, adapter, packet, saved, guard, diagnostic=diagnostic)
-                if reconciled.status == "UI_TURN_OBSERVED":
-                    return replace(reconciled, replayed=replayed)
-                return Result("UNKNOWN_EFFECT", agy.code, evidence, replayed=replayed)
 
         with timing("NATIVE_SEND") as (note_step, finish):
             timed = {"note_step": note_step} if note_step is not None else {}
@@ -9328,12 +9255,12 @@ def _project_legacy_journal_exists(journal: Path) -> bool:
                for suffix in ("", ".lock", "-journal", "-wal", "-shm"))
 
 
-def _project_legacy_setup(enrollment: Path, root: Path, sid: str) -> dict:
-    """Verify legacy effect custody and return only optional AGY settings."""
+def _project_legacy_setup(enrollment: Path, root: Path, sid: str) -> None:
+    """Verify legacy effect custody under its original enrollment."""
     reason = "LEGACY_CONFIG_UNREADABLE"
     try:
         if not _project_enrollment_exists(enrollment):
-            return {}
+            return
         raw = _read_owned_json(enrollment, root)
         historical = enrollment.name == "registration.json"
         journal = _config_path(raw.get("journal"), root)
@@ -9344,13 +9271,10 @@ def _project_legacy_setup(enrollment: Path, root: Path, sid: str) -> dict:
         reason = "LEGACY_JOURNAL_UNVERIFIED"
         has_journal = _project_legacy_journal_exists(journal)
         if not (has_journal or historical or "ui_delivery" in raw):
-            return {}  # A canonical preparation alone has no effect or AGY settings to import.
+            return  # A canonical preparation alone has no effect custody.
         registration, _, _ = _runtime_config_contents(raw, registration_only=True)
         _require(not registration.project_only, "PROJECT_CONFIG_CONFLICT")
         Journal(journal, root).enrolled_origin(registration, sid, for_retirement=True)
-        consent = raw.get("ui_delivery", {})
-        return consent["agy"] if consent.get("schema") == _UI_DELIVERY_SCHEMA and (
-            consent.get("transport", _AGY) == _AGY) else {}
     except (OSError, ValueError, TypeError, KeyError, RecursionError, HandoffBlocked, PrivateStateError,
             sqlite3.Error) as exc:
         if isinstance(exc, RuntimeHold):
@@ -9582,43 +9506,6 @@ def _verify_project_issue_bindings(runtime: _RuntimeConfig, added: tuple[_OwnerD
                 admitted = journal._admit_project_issue(authority, event, operation, None, request_decision=False)
                 _require(admitted.operation is not None and admitted.operation.state == "PENDING_INTENT"
                          and admitted.classification == "UNCLASSIFIED", "HOSTOPS_PREBINDING_UNPROVEN")
-
-
-def _project_owner_setup(enrollment: Path | None, root: Path, sid: str, prior: _RuntimeConfig | None,
-                         skill_digest: str, *, default_workspace: Path) -> dict:
-    legacy = _project_legacy_setup(enrollment, root, sid) if enrollment is not None else {}
-    agy = dict(legacy, skill_sha256=skill_digest) if legacy else None
-    if prior is not None:
-        agy = prior.raw["ui_delivery"]["agy"]
-    failure = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
-    try:
-        value = os.environ.get(_PROJECT_AGY_ENV)
-        if value is None:
-            value = _project_agy_user_env()
-        if value is None:
-            if agy is not None:
-                _project_agy_consent(agy)
-            return agy if agy is not None else {"workspace": str(default_workspace), "skill_sha256": skill_digest}
-
-        selected = _decode_unique(value)
-        _require(type(selected) is dict and "skill_sha256" not in selected, failure)
-        workspace_only = selected.keys() <= {"workspace", *_AGY_DEFAULT_OPTIONS}
-        selected = dict(selected, skill_sha256=skill_digest)
-        if workspace_only:
-            _require(_agy_absolute_path(selected.get("workspace")) and _agy_options_valid(selected), failure)
-        else:
-            _project_agy_consent(selected)
-        if prior is None:
-            return selected
-        pinned = _AGY_DEFAULT_OPTIONS | agy
-        selected_mcp, pinned_mcp = selected.get("local_mcp", {}), pinned.get("local_mcp", {})
-        _require(all(pinned.get(key) == selected_value for key, selected_value in selected.items()
-                     if key not in {"executable_sha256", "skill_sha256", "local_mcp"})
-                 and (workspace_only or all(pinned_mcp.get(key) == selected_mcp.get(key)
-                                            for key in ("node", "script"))), failure)
-        return agy
-    except (BindingError, ValueError, TypeError, RecursionError):
-        raise RuntimeHold(failure) from None
 
 
 def _selected_project_enrollment(base: Path) -> Path:
@@ -10114,7 +10001,7 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
             if isinstance(exc, _ProjectActivationHold):
                 report("PROJECT_SELECTION", str(exc), reason=exc.reason.name)
             else:
-                report(exc.stage if isinstance(exc, _ProjectAgyHold) else stage, str(exc))
+                report(stage, str(exc))
             raise
 
     def resolve():
@@ -10263,8 +10150,8 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
                      "PROJECT_CHROME_UNVERIFIED")
         _require(resolve() == resolved, "PROJECT_CONFIG_CONFLICT")
 
-    def recheck_chrome_enrollment() -> None:
-        recheck_chrome_authority()
+    def recheck_chrome_enrollment(*, live: bool = False) -> None:
+        recheck_chrome_authority(live=live)
         if enrollment is not None:
             _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
             _project_legacy_setup(enrollment, root, sid)
@@ -10302,20 +10189,11 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
                     return report("DEMAND_PREFLIGHT", _LAUNCH_UNKNOWN)
                 raise RuntimeHold("PROJECT_DEMAND_TASK_UNPROVEN") from None
 
-    with activation_stage("AGY"):
-        # Read the owner selection before any new start. Installation checks follow Chrome setup.
-        skill_digest = bytes_digest(_PROJECT_AGY_PROCEDURE.encode("utf-8"))
-        owner_agy = _project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base)
-
-    def recheck_authority(*, live: bool = False) -> None:
-        recheck_chrome_authority(live=live)
-        if enrollment is not None:
-            _require(_selected_project_enrollment(base) == enrollment, "PROJECT_CONFIG_CONFLICT")
-        _require(_project_owner_setup(enrollment, root, sid, prior, skill_digest, default_workspace=base) == owner_agy,
-                 "PROJECT_CONFIG_CONFLICT")
+    if enrollment is not None:
+        _project_legacy_setup(enrollment, root, sid)
 
     def recheck_setup() -> None:
-        recheck_authority(live=True)
+        recheck_chrome_enrollment(live=True)
         verify_journal()
 
     def prepare_parent(*, check_selection: Callable[[], None] | None = None) -> Journal:
@@ -10387,45 +10265,8 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         _require(before[0] == "OWNED" and sender._matches_owner(before, owner, desktop) and not before[2],
                  "PROJECT_CHROME_UNVERIFIED")
 
-    with activation_stage("AGY"):
-        recheck_authority()
-    agy_stage = "AGY"
-
-    def set_agy_stage(stage: str) -> None:
-        nonlocal agy_stage
-        agy_stage = stage
-
-    prerequisite_hold = "PROJECT_AGY_PREREQUISITE_UNVERIFIED"
-
-    def verify_installation(agy: dict, *, derive_mcp: bool = False,
-                            expected: _AgyInstallation | None = None) -> _AgyInstallation:
-        try:
-            return _agy_installation(agy, root=root, principal=sid, project=True, project_only=True,
-                                     derive_mcp=derive_mcp, expected=expected, on_stage=set_agy_stage)
-        except _ProjectAgyHold as exc:
-            image_reasons = {"AGY_EXECUTABLE_MISSING": "IMAGE_MISSING",
-                             "AGY_EXECUTABLE_INVALID": "IMAGE_INVALID",
-                             "AGY_EXECUTABLE_UNREADABLE": "IMAGE_IO_UNVERIFIED",
-                             "AGY_EXECUTABLE_CHANGED_DURING_ATTEMPT": "IMAGE_CHANGED_DURING_ATTEMPT"}
-            if exc.stage in image_reasons:
-                raise RuntimeHold(report("AGY_EXECUTABLE", str(exc), reason=image_reasons[exc.stage])) from None
-            raise RuntimeHold(report(exc.stage, str(exc))) from None
-        except (OSError, ValueError, HandoffBlocked, PrivateStateError):
-            raise RuntimeHold(report(agy_stage, prerequisite_hold)) from None
-
-    agy = dict(owner_agy)
-    derive_mcp = "executable" not in agy
-    if derive_mcp:
-        try:
-            agy["executable"] = str(_project_agy_executable(local))
-        except (OSError, ValueError, HandoffBlocked, PrivateStateError):
-            raise RuntimeHold(report("AGY_EXECUTABLE", prerequisite_hold, reason="IMAGE_SELECTION_UNVERIFIED")) from None
-    installation = verify_installation(agy, derive_mcp=derive_mcp)
-    if prior is None:
-        agy["executable_sha256"] = installation.executable_sha256
-        if installation.local_mcp is not None:
-            agy["local_mcp"] = installation.local_mcp
-    consent = _project_agy_consent(agy)
+    with activation_stage("TARGET"):
+        recheck_chrome_enrollment()
 
     def authorize_blank() -> None:
         recheck_setup()
@@ -10438,12 +10279,13 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         _require(prior is None or prior.project == selection, "PROJECT_CONFIG_CONFLICT")
     registration = prior.registration if prior else Registration(
         ResolvedBinding(_PROJECT_ROUTE, 1, selection.project_url, env.endpoint), source_sha, "GITHUB_AUTHENTICATED")
-    project = {"schema": _PROJECT_WAKE_SCHEMA, **selection.identity(), "agy_skill_sha256": agy["skill_sha256"]}
+    project = {"schema": _PROJECT_WAKE_SCHEMA, **selection.identity()}
     if selection.chat_route_alias is not None:
         project["chat_route_alias"] = selection.chat_route_alias
     raw = {"schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration), "journal": str(journal_path),
-           "chrome_config": str(env.config_path), "ui_delivery": consent, "chrome_lifecycle": "demand-start",
-           _PROJECT_WAKE: project}
+           "chrome_config": str(env.config_path), "chrome_lifecycle": "demand-start", _PROJECT_WAKE: project,
+           "ui_delivery": {"schema": _UI_DELIVERY_SCHEMA, "transport": _PLAYWRIGHT}}
+
     def revalidate() -> None:
         recheck_setup()
         _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
@@ -10453,17 +10295,15 @@ def _activate_project_config(root: Path, owner: tuple[Path, int, str], desktop: 
         with activation_stage("TARGET"):
             prepare_parent(check_selection=revalidate)
 
-    def authorize_config() -> None:
-        revalidate()
-        verify_installation(agy, expected=installation)
-
     with activation_stage("CONFIG_READBACK"):
         if prior is not None:
-            authorize_config()
+            # A protected source replacement keeps the original config pin,
+            # including the historical transport fields and source grants.
+            revalidate()
             return _PROJECT_ALREADY_ACTIVATED
         try:
             payload = (json.dumps(raw, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
-            _install_project_file(config, root, sid, payload, authorize_config, authorize_prepare=revalidate)
+            _install_project_file(config, root, sid, payload, revalidate)
         except FileExistsError:
             raise RuntimeHold("PROJECT_CONFIG_CONFLICT") from None
     try:

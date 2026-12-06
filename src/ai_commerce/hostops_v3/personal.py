@@ -2890,7 +2890,7 @@ def _supervisor_upgrade_source(runtime, root, prior, sha, source, mode, *, allow
 
 
 def _prior_project_agy_job(root, sha):
-    """Recognize the reviewed synchronous sender and kill-on-close job in pinned source."""
+    """Recognize the reviewed historical AGY and direct Project senders in pinned source."""
     wrapper = "_AGY_POWERSHELL"
     runner_digests = (
         "a3dfa627504ceec9f032ba0b37eb629af457ee75fe1970dffa81f5209860612e",
@@ -2903,35 +2903,47 @@ def _prior_project_agy_job(root, sha):
         # match e05c7958. The caller separately rehashes the running source pin
         # and verifies predecessor custody before stop and after exit.
         runner_digests = ("148d0d8397716469b69742530381586c51b4cb7c4ce786b6fd9b27c816d71aa5",)
-    sections = (
-        ("wakehub_runtime/runner.py",
-         (wrapper, "_deliver_project_wake", "_launch_agy", "_protected_operational_tick"),
-         runner_digests),
-        ("remote/worker.py", ("_windows_diagnostic_job",),
-         ("7bc78bc395cf1e9fd7cf2289fa99fda0a7cef3b2cfd18daf4840e20f0808a0c4",)),
-    )
+    def read(path):
+        return _git_bytes(root, ("cat-file", "blob", f"{sha}:src/ai_commerce/{path}")).decode("utf-8").replace(
+            "\r\n", "\n")
+
+    def fingerprint(source, names):
+        nodes = {}
+        for node in ast.parse(source).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names:
+                nodes[node.name] = node
+            elif (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                  and node.targets[0].id in names):
+                nodes[node.targets[0].id] = node
+        content = "\n".join(ast.get_source_segment(source, nodes[name]) for name in names)
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
     try:
-        for path, names, expected in sections:
-            source = _git_bytes(root, ("cat-file", "blob", f"{sha}:src/ai_commerce/{path}")).decode("utf-8")
-            source = source.replace("\r\n", "\n")
-            if names[0] == wrapper and wrapper not in source:
-                if historical:
-                    return False
-                names = names[1:]
-                expected = ("99f0fe9f20d80252dedfeda5e29757c0a8adb49b97eb365054906cd99272c0ea",)
-            nodes = {}
-            for node in ast.parse(source).body:
-                if isinstance(node, ast.FunctionDef) and node.name in names:
-                    nodes[node.name] = node
-                elif (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                      and node.targets[0].id in names):
-                    nodes[node.targets[0].id] = node
-            content = "\n".join(ast.get_source_segment(source, nodes[name]) for name in names)
-            if hashlib.sha256(content.encode("utf-8")).hexdigest() not in expected:
+        runner = read("wakehub_runtime/runner.py")
+        names = ("_deliver_project_wake", "_launch_agy", "_protected_operational_tick")
+        if wrapper in runner:
+            if fingerprint(runner, (wrapper, *names)) not in runner_digests:
                 return False
+        elif historical:
+            return False
+        elif fingerprint(runner, names) != "99f0fe9f20d80252dedfeda5e29757c0a8adb49b97eb365054906cd99272c0ea":
+            # A direct predecessor must hold the same tick fence through the
+            # synchronous native click. The adapter also pins the document and
+            # element and carries possible invocation through failed readback.
+            direct = ("_run_project_wake", "_deliver_project_wake", "_protected_operational_tick")
+            if fingerprint(runner, direct) != "d0f56c7b18127ed63eeb82b6fce927a8a495e8fe3d80d9c51c6cfdf2cf8b6477":
+                return False
+            adapter = ("_COMPOSER", "_SEND", "_PROJECT_LINK_NORMALIZATION", "_GUARD", "_ARGS",
+                       "_INSERT_BODY", "_INSERT", "_READY", "_PROJECT_NATIVE_BUTTON_BODY",
+                       "_PROJECT_NATIVE_BUTTON", "_PROJECT_NATIVE_BUTTON_CURRENT",
+                       "ProjectSelection", "LocalChromeDoorbellAdapter")
+            if fingerprint(read("remote/cdp_doorbell.py"), adapter) != (
+                    "7d1e9b7a244fc618128db84fca67ac3d1e1d3bc7bc03624cf337c22d5daf8eea"):
+                return False
+        return fingerprint(read("remote/worker.py"), ("_windows_diagnostic_job",)) == (
+            "7bc78bc395cf1e9fd7cf2289fa99fda0a7cef3b2cfd18daf4840e20f0808a0c4")
     except (Denied, OSError, ValueError, SyntaxError, KeyError):
         return False
-    return True
 
 
 def _supervisor_retirement_startup_matches(runtime, prior, pid):

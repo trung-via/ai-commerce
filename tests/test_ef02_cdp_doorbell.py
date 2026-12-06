@@ -414,6 +414,88 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
                       if connected else ["full"] * 6)
 
 
+@pytest.mark.parametrize("fault, code, effects", [
+    ("human-draft", "DRAFT_PRESENT", []),
+    ("missing-staged-draft", "PROJECT_DRAFT_RECONCILE_REQUIRED", []),
+    ("moved-target", "PROJECT_SURFACE_UNVERIFIED", []),
+    ("no-validated-button", "SEND_BLOCKED", ["stage", "insert"]),
+    ("changed-element", "SEND_BLOCKED", ["stage", "insert", "reserve"]),
+    ("timeout", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert", "reserve", "click"]),
+    ("resume", "PROJECT_USER_TURN_UNVERIFIED", ["reserve", "click"]),
+])
+def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch, fault, code, effects):
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nExact manifest"
+    calls, sleeps = [], []
+    times = iter(range(0, 120, 31))
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(times), sleep=sleeps.append))
+
+    class Page:
+        url = selection.project_url
+        clock = 100
+        target = "a" * 32
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            assert args["nativeProjectSend"] and args["text"] == message
+            if script == doorbell._CHECK:
+                return "DRAFT_PRESENT" if fault in ("human-draft", "resume") else "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                calls.append("insert")
+            else:
+                assert script == doorbell._READY
+            return True
+
+        def wait_for_function(self, script, *, arg, **_):
+            assert script == doorbell._READY and self.evaluate(script, arg)
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON and args["documentClock"] == self.clock
+            return SimpleNamespace(as_element=lambda: None if fault == "no-validated-button" else button)
+
+    class Send:
+        def evaluate(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+            assert args["documentClock"] == page.clock and calls[-1] == "reserve"
+            return fault != "changed-element"
+
+        def click(self, *, timeout):
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS and calls[-1] == "reserve"
+            calls.append("click")
+            if fault == "timeout":
+                raise TimeoutError()
+
+    page, button = Page(), Send()
+
+    def session(candidate):
+        details = dict(type="page", targetId=candidate.target, browserContextId="b" * 32, url=candidate.url)
+        return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[page], new_cdp_session=session)
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == BIND.cdp_endpoint
+        yield SimpleNamespace(contexts=[context])
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+    document = adapter._surface_commitment(context, page, page.clock)
+    if fault == "moved-target":
+        page.target = "c" * 32
+    outcome = adapter.project_decision_ui(
+        binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
+        revalidate=lambda: None, document=document, before_stage=lambda: calls.append("stage"),
+        before_send=lambda: calls.append("reserve"), native_send=True,
+        resume_draft=fault in ("missing-staged-draft", "resume"),
+    )
+    assert (outcome.code, outcome.staged, calls) == (code, "click" in effects, effects)
+    assert sleeps == ([doorbell._PROJECT_NATIVE_SETTLE_SECONDS] if effects else [])
+
+
 def test_registered_doorbell_scripts_require_fresh_exact_user_reference():
     """Exercise the production JS on fake page primitives, including the synchronous click fence."""
     import json
@@ -430,6 +512,7 @@ const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const args = input.args;
 const check = eval(input.check), click = eval(input.click), prove = eval(input.prove);
 const insert = eval(input.insert), ready = eval(input.ready);
+const nativeButton = eval(input.nativeButton), currentButton = eval(input.currentButton);
 const existing = eval(input.existing);
 const refs = eval(input.refs), activation = eval(input.activation), agy = eval(input.agy);
 const aliasAssociation = eval(input.aliasAssociation), competing = eval(input.competing);
@@ -866,6 +949,38 @@ args.action = 'send';
 if (JSON.stringify(agy(args)) !== '[]' || clicks !== 4 || agy(args) !== false)
   throw Error('direct Project shared AGY one Send');
 
+roles = [];
+ids = [];
+editor.textContent = editor.innerText = '';
+button.disabled = true;
+args.nativeProjectSend = true;
+editor.dispatchEvent = () => { throw Error('supplemental synthetic input on native Project route'); };
+const exec = document.execCommand;
+let inserts = 0;
+document.execCommand = (...parameters) => { inserts++; return exec(...parameters); };
+if (!insert(args) || inserts !== 1 || editor.textContent !== args.text) throw Error('one exact native insert');
+if (insert(args) || inserts !== 1) throw Error('staged text must block another insert');
+if (nativeButton(args) !== button || !currentButton(button, args)) throw Error('guarded exact-form element');
+if (currentButton(node(), args)) throw Error('replacement element acquired authority');
+for (const candidateButtons of [[], [button, node()]]) {
+  buttons = candidateButtons;
+  if (nativeButton(args) !== null || currentButton(button, args)) throw Error('missing or multiple Send controls');
+}
+buttons = [button];
+button.disabled = true;
+if (nativeButton(args) !== null) throw Error('disabled Send control');
+button.disabled = false;
+editor.textContent = editor.innerText = args.text + ' changed';
+if (currentButton(button, args)) throw Error('changed draft');
+editor.textContent = editor.innerText = args.text;
+ids = [old];
+if (currentButton(button, args)) throw Error('stale turn references');
+ids = [];
+performance.timeOrigin++;
+if (currentButton(button, args)) throw Error('changed document');
+performance.timeOrigin--;
+if (clicks !== 4) throw Error('native element validation dispatched a DOM click');
+
 args.reservedNewChat = true;
 args.canonicalChatUrl = args.projectHome.replace('/project', '/c/ba7f841f-a0b9-4acc-b168-0602e2404e21');
 const directChat = args.canonicalChatUrl.replace('/c/', '-ai-commerce/c/');
@@ -875,7 +990,7 @@ ids = [];
 editor.textContent = editor.innerText = '';
 const userBubble = node(args.text);
 userBubble.matches = selector => selector === '[data-user-message-bubble]';
-const marker = node('unrelated response marker');
+const marker = node(args.text);
 marker.tagName = 'SPAN';
 marker.parentElement = {tagName:'P'};
 totalNodes = [main, marker.parentElement, marker, userBubble];
@@ -952,6 +1067,7 @@ if (existing(args) !== false) throw Error('wrong reserved document');
         input=json.dumps({
             "check": doorbell._CHECK, "click": doorbell._CLICK, "prove": doorbell._PROVE,
             "insert": doorbell._INSERT, "ready": doorbell._READY,
+            "nativeButton": doorbell._PROJECT_NATIVE_BUTTON, "currentButton": doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
             "existing": doorbell._EXISTING_USER_TURN,
             "refs": doorbell._PRE_STAGE_REFS, "agy": doorbell._PROJECT_AGY_ACTION,
             "activation": runner._PROJECT_ACTIVATION_PAGE,

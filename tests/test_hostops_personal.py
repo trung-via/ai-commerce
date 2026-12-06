@@ -7383,6 +7383,9 @@ $out | ConvertTo-Json -Compress
     def test_project_deploy_retains_frozen_rows_from_the_deployed_base(self):
         self._assert_project_deploy_retains_frozen_agy_rows("base")
 
+    def test_project_deploy_retains_frozen_rows_from_the_bound_main(self):
+        self._assert_project_deploy_retains_frozen_agy_rows("bound-main")
+
     def test_project_deploy_retains_frozen_rows_from_the_final_sender(self):
         self._assert_project_deploy_retains_frozen_agy_rows("final")
 
@@ -7396,7 +7399,11 @@ $out | ConvertTo-Json -Compress
         event_sha = "5b644f94d556606e6f8f142999ee5468a1b4e3c5"
         event_digest = "a7b8a439d9609d2181ffd5f0e772ba4c9e52fcdb56158149b43041892fd4d1da"
         if predecessor != "historical":
-            prior_sha = "2b01adad7d85c2985e6e0fdd32b605262b755e02" if predecessor == "base" else "f" * 40
+            prior_sha = {
+                "base": "2b01adad7d85c2985e6e0fdd32b605262b755e02",
+                "bound-main": "2f17e3c73a55696a14601553a567af35710bd680",
+                "final": "f" * 40,
+            }[predecessor]
             prior_digest = "d" * 64
         self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000,
                           source_sha=prior_sha, source_digest=prior_digest)
@@ -7466,16 +7473,20 @@ $out | ConvertTo-Json -Compress
         self.values.update(live_values)
 
         tampered_sections = (
-            ("wakehub_runtime/runner.py", b"agy = _launch_agy(chrome.runtime,",
-             b"agy = _other_sender(chrome.runtime,"),
             ("wakehub_runtime/runner.py", b"return observe() if pending else tick()", b"return tick()"),
             ("remote/worker.py", b"limits.basic.flags = 0x2000", b"limits.basic.flags = 0x0800"),
         )
         if predecessor == "final":
             tampered_sections += (
-                ("wakehub_runtime/runner.py", b'"--output-format", "json", "--sandbox"]',
-                 b'"--output-format", "json"]'),
-                ("wakehub_runtime/runner.py", b"creationflags=0x08000004)", b"creationflags=0x08000000)"),
+                ("wakehub_runtime/runner.py", b'args["native_send"] = True', b'args["native_send"] = False'),
+                ("wakehub_runtime/runner.py", b"before_send=before_send, document=surface.document,",
+                 b"before_send=lambda: None, document=surface.document,"),
+                ("remote/cdp_doorbell.py", b"button.click(timeout=", b"button.click(force=True, timeout="),
+            )
+        else:
+            tampered_sections += (
+                ("wakehub_runtime/runner.py", b"agy = _launch_agy(chrome.runtime,",
+                 b"agy = _other_sender(chrome.runtime,"),
             )
         for path, old, new in tampered_sections:
             with self.subTest(tampered=old):
