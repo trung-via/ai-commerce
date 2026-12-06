@@ -22,7 +22,7 @@ from threading import Event as StopEvent, Thread
 import time
 from time import monotonic, monotonic_ns, sleep, time_ns
 from types import SimpleNamespace
-from typing import Callable, Literal, Protocol
+from typing import Callable, Iterable, Literal, Protocol
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -1117,6 +1117,7 @@ class GitHubIssueCreatedSource:
         self.standing, self.registration = standing, registration
         self.cursor = cursor if cursor is not None else {}
         self.verified_event: SourceEvent | None = None
+        self.verified_body_sha256: str | None = None
 
     @staticmethod
     def _read_json(url: str, token: str | None, *, timeout: float) -> dict | list:
@@ -1169,7 +1170,11 @@ class GitHubIssueCreatedSource:
     def _discover_issue(self) -> IssueRegistration | None:
         scope = self.standing
         root = f"{_API}/repos/{REPOSITORY}"
-        self._repository(root, REPOSITORY, scope["repository_id"])
+        repo = self._repository(root, REPOSITORY, scope["repository_id"])
+        project = self.registration.project_only
+        if project:
+            _require(_github_actor(repo["owner"], scope["creator_id"], REPOSITORY.split("/")[0], "User"),
+                     "ISSUE_CREATOR_UNPROVEN")
         page = self.cursor.get("page", 1)
         offset = self.cursor.get("offset", 0)
         # The response includes issue bodies. Keep each read within the same
@@ -1181,7 +1186,15 @@ class GitHubIssueCreatedSource:
         _require(type(rows) is list and len(rows) <= page_size, "GITHUB_RESPONSE_INVALID")
         for index in range(offset, len(rows)):
             row = rows[index]
-            if not self._in_scope(row):
+            try:
+                in_scope = self._in_scope(row)
+            except RegistrationBlocked:
+                if not project:
+                    raise
+                continue
+            if not in_scope:
+                continue
+            if project and self._project_review_body(row) is None:
                 continue
             _require(_github_id(row.get("number")) and _github_id(row.get("id")), "ISSUE_IDENTITY_UNPROVEN")
             url = f"{root}/issues/{row['number']}"
@@ -1190,6 +1203,14 @@ class GitHubIssueCreatedSource:
             creation = self._creation(issue, root, url, row["id"])
             _require(self._in_scope(issue) and creation == self._creation(row, root, url, row["id"]),
                      "ISSUE_CREATION_UNPROVEN")
+            if project:
+                body = self._project_review_body(issue)
+                _require(body is not None and body == row["body"] and issue["title"] == row["title"]
+                         and issue["url"] == url
+                         and issue.get("html_url") == f"https://github.com/{REPOSITORY}/issues/{row['number']}"
+                         and issue["user"].get("login") == repo["owner"]["login"],
+                         "PROJECT_ISSUE_REQUEST_UNPROVEN")
+                self.verified_body_sha256 = bytes_digest(body.encode("utf-8"))
             identity = SourceIdentity(_ISSUE, REPOSITORY, row["id"], repository_id=scope["repository_id"])
             return IssueRegistration(identity, creation, self.registration.source_sha, self.registration.marker)
         self.cursor.update(page=page + 1 if len(rows) == page_size else 1, offset=0)
@@ -1197,6 +1218,7 @@ class GitHubIssueCreatedSource:
 
     def next_event(self) -> SourceEvent | None:
         self.verified_event = None
+        self.verified_body_sha256 = None
         if self.standing is not None:
             target = self._discover_issue()
             if target is None:
@@ -1211,6 +1233,14 @@ class GitHubIssueCreatedSource:
         payload_sha = digest({"identity": asdict(target.identity), "creation": asdict(target.creation)})
         self.verified_event = SourceEvent(target.identity, payload_sha, target)
         return self.verified_event
+
+    @staticmethod
+    def _project_review_body(issue: dict) -> str | None:
+        body = issue.get("body")
+        if (issue.get("state") == "open" and issue.get("state_reason") in (None, "reopened")
+                and issue["title"].startswith("[WAKEHUB ") and type(body) is str and len(body) <= _MAX_JSON):
+            return body
+        return None
 
     def _project_issue(self, binding: _OwnerDecisionBinding) -> tuple[SourceEvent, dict]:
         identity = binding.identity
@@ -1388,6 +1418,12 @@ class GitHubIssueCreatedSource:
 
 def _issue_objective(binding: _OwnerDecisionBinding) -> str:
     return f"https://github.com/{binding.identity.repository}/issues/{binding.issue_number}"
+
+
+def _project_review_request(event: SourceEvent) -> ExecutionRequest:
+    issue_number = event.payload.creation.issue_number
+    return ExecutionRequest(f"github-issue-review:{event.identity.key}",
+                            f"https://github.com/{event.identity.repository}/issues/{issue_number}", "brain", "review")
 
 
 def _hostops_sha(value: object) -> bool:
@@ -3740,76 +3776,94 @@ class Journal:
 
     def _admit_project_issue(self, authority: _OwnerDecisionAuthority, event: SourceEvent, hostops: str | None,
                              receipt: dict | None, *, request_decision: bool) -> ProjectIssueAdmission:
-        binding, registration = authority.binding, authority.registration
-        with self.locked(registration, execution_owner=authority.principal) as (txn, _), \
-                txn.execution_write(decisions=True) as db:
+        with self.locked(authority.registration, execution_owner=authority.principal) as (txn, _), \
+                txn.execution_write(decisions=True):
             authority.revalidate_local()
-            request, intent = self._project_issue_request(db, binding, hostops)
-            _require(not request_decision or binding.request_decision is not False,
-                     "PROJECT_ISSUE_ASSESSMENT_OPT_IN_REQUIRED")
-            request_decision = request_decision or (hostops is None and binding.request_decision is True)
-            if binding.request_decision is True and request_decision:
-                _require(hostops is None and request.objective == _issue_objective(binding),
-                         "PROJECT_ISSUE_ASSESSMENT_REQUEST_DRIFT")
-            _require(intent is None or not self._owner_operation_retired(db, intent.operation_id),
-                     "OWNER_DECISION_OPERATION_SUPERSEDED")
-            identity, key = event.identity, event.identity.key
-            proof = {"schema": _PROJECT_ISSUE_PROOF, "scope_sha256": authority.project_issue_scope(),
-                     "binding_sha256": binding.scope_sha256, "request_sha256": binding.request_sha256,
-                     "body_sha256": binding.body_sha256, "execution_id": binding.execution_id,
-                     "operation_id": intent.operation_id if intent else None, "hostops": hostops,
-                     "admitted_at": time_ns() // 1_000_000_000, "receipt": receipt}
-            saved = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?", (key,)).fetchone()
-            previous = None
-            if saved is not None:
-                self._read_execution_source(db, identity, registration, saved[0])
-                previous = _decode_unique(saved[0])
-                _require(bool(previous), "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND")
-                proof["admitted_at"] = previous["admitted_at"]
-                _require(previous == dict(proof, receipt=previous["receipt"]), "PROJECT_ISSUE_BINDING_CONFLICT")
-                _require(receipt is None or previous["receipt"] in (None, receipt), "HOSTOPS_RECEIPT_CONFLICT")
-                proof["receipt"] = receipt or previous["receipt"]
-            elif intent is not None:
-                _require(receipt is None, "HOSTOPS_PREBINDING_UNPROVEN")
-            if intent is not None and receipt is not None and previous is not None and previous["receipt"] is None:
-                intent = self._reconcile_project_hostops(db, intent, proof, receipt)
-            _validate_project_issue_proof(proof)
-            raw = {"kind": _ISSUE, "payload_sha256": event.payload_sha256, "registration": asdict(event.payload)}
-            if saved is None:
-                _require(not db.execute("SELECT 1 FROM events WHERE event_key=?", (key,)).fetchone(),
-                         "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND")
-                record = {"event": raw, "status": "PENDING", "code": _ISSUE_ACCEPTED,
-                          "history": ["PENDING"], "evidence": {}}
-                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
-                           (key, *_event_columns(raw, registration), registration.binding.generation,
-                            json.dumps(record, sort_keys=True)))
-                if not txn.source_table:
-                    db.execute(_SOURCE_TABLE)
-                db.execute("INSERT INTO source_identities VALUES (?, ?, ?)",
-                           (key, key, json.dumps(asdict(identity), sort_keys=True)))
-                db.execute("INSERT INTO execution_source_events VALUES (?, ?)", (key, _continuity_json(proof)))
-            elif proof != previous:
-                changed = db.execute("UPDATE execution_source_events SET source_event=? WHERE source_key=? AND source_event=?",
-                                     (_continuity_json(proof), key, saved[0]))
-                _require(changed.rowcount == 1, "PROJECT_ISSUE_BINDING_CONFLICT")
-            evidence, = self._decision_evidence(db, identity, registration)
-            classification, decision_id = "UNCLASSIFIED", None
-            receipt = proof["receipt"]
-            if receipt is not None:
-                record_only = (intent is None or intent.state == "OBSERVED_COMPLETION"
-                               or receipt["result"] == "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED")
-                if receipt["status"] == "OBSERVED" and evidence.custody == "OBSERVED_COMPLETION" and record_only:
-                    classification = "RECORD_ONLY"
-                obligation, revision = _HOSTOPS_ISSUE_OBLIGATION, receipt["comment_sha256"]
-            elif request_decision:
-                classification = "DECISION_NEEDED"
-                obligation, revision = _PROJECT_ISSUE_OBLIGATION, authority.project_issue_scope()
-            if receipt is not None or request_decision:
-                demand = DecisionDemand(binding.execution_id, request.consumer, obligation, revision,
-                                        (evidence.coverage,), classification)
-                decision_id = self._record_decision_demand(db, registration, demand)
-            return ProjectIssueAdmission(evidence.coverage, classification, decision_id, intent,
-                                         receipt["comment_sha256"] if receipt else None)
+            return self._record_project_issue(txn, authority, event, hostops, receipt, request_decision=request_decision)
+
+    def _admit_discovered_project_issue(self, runtime: _RuntimeConfig, event: SourceEvent,
+                                       body_sha256: str) -> bool:
+        with self.locked(runtime.registration, execution_owner=runtime.principal) as (txn, data):
+            if event.identity.key in data["source_identities"] or event.identity.key in data["events"]:
+                return False
+            with txn.execution_write(decisions=True) as db:
+                request = _project_review_request(event)
+                execution_id = self._admit_execution(db, request)
+                authority = _project_review_authority(runtime, event, request, execution_id, body_sha256)
+                authority.revalidate_local()
+                self._record_project_issue(txn, authority, event, None, None, request_decision=True)
+            return True
+
+    def _record_project_issue(self, txn: _SQLiteTransaction, authority: _OwnerDecisionAuthority,
+                              event: SourceEvent, hostops: str | None, receipt: dict | None, *,
+                              request_decision: bool) -> ProjectIssueAdmission:
+        db, binding, registration = txn.connection, authority.binding, authority.registration
+        request, intent = self._project_issue_request(db, binding, hostops)
+        _require(not request_decision or binding.request_decision is not False,
+                 "PROJECT_ISSUE_ASSESSMENT_OPT_IN_REQUIRED")
+        request_decision = request_decision or (hostops is None and binding.request_decision is True)
+        if binding.request_decision is True and request_decision:
+            _require(hostops is None and request.objective == _issue_objective(binding),
+                     "PROJECT_ISSUE_ASSESSMENT_REQUEST_DRIFT")
+        _require(intent is None or not self._owner_operation_retired(db, intent.operation_id),
+                 "OWNER_DECISION_OPERATION_SUPERSEDED")
+        identity, key = event.identity, event.identity.key
+        proof = {"schema": _PROJECT_ISSUE_PROOF, "scope_sha256": authority.project_issue_scope(),
+                 "binding_sha256": binding.scope_sha256, "request_sha256": binding.request_sha256,
+                 "body_sha256": binding.body_sha256, "execution_id": binding.execution_id,
+                 "operation_id": intent.operation_id if intent else None, "hostops": hostops,
+                 "admitted_at": time_ns() // 1_000_000_000, "receipt": receipt}
+        saved = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?", (key,)).fetchone()
+        previous = None
+        if saved is not None:
+            self._read_execution_source(db, identity, registration, saved[0])
+            previous = _decode_unique(saved[0])
+            _require(bool(previous), "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND")
+            proof["admitted_at"] = previous["admitted_at"]
+            _require(previous == dict(proof, receipt=previous["receipt"]), "PROJECT_ISSUE_BINDING_CONFLICT")
+            _require(receipt is None or previous["receipt"] in (None, receipt), "HOSTOPS_RECEIPT_CONFLICT")
+            proof["receipt"] = receipt or previous["receipt"]
+        elif intent is not None:
+            _require(receipt is None, "HOSTOPS_PREBINDING_UNPROVEN")
+        if intent is not None and receipt is not None and previous is not None and previous["receipt"] is None:
+            intent = self._reconcile_project_hostops(db, intent, proof, receipt)
+        _validate_project_issue_proof(proof)
+        raw = {"kind": _ISSUE, "payload_sha256": event.payload_sha256, "registration": asdict(event.payload)}
+        if saved is None:
+            _require(not db.execute("SELECT 1 FROM events WHERE event_key=?", (key,)).fetchone(),
+                     "PROJECT_ISSUE_LEGACY_SOURCE_UNBOUND")
+            record = {"event": raw, "status": "PENDING", "code": _ISSUE_ACCEPTED,
+                      "history": ["PENDING"], "evidence": {}}
+            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
+                       (key, *_event_columns(raw, registration), registration.binding.generation,
+                        json.dumps(record, sort_keys=True)))
+            if not txn.source_table:
+                db.execute(_SOURCE_TABLE)
+            db.execute("INSERT INTO source_identities VALUES (?, ?, ?)",
+                       (key, key, json.dumps(asdict(identity), sort_keys=True)))
+            db.execute("INSERT INTO execution_source_events VALUES (?, ?)", (key, _continuity_json(proof)))
+        elif proof != previous:
+            changed = db.execute("UPDATE execution_source_events SET source_event=? WHERE source_key=? AND source_event=?",
+                                 (_continuity_json(proof), key, saved[0]))
+            _require(changed.rowcount == 1, "PROJECT_ISSUE_BINDING_CONFLICT")
+        evidence, = self._decision_evidence(db, identity, registration)
+        classification, decision_id = "UNCLASSIFIED", None
+        receipt = proof["receipt"]
+        if receipt is not None:
+            record_only = (intent is None or intent.state == "OBSERVED_COMPLETION"
+                           or receipt["result"] == "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED")
+            if receipt["status"] == "OBSERVED" and evidence.custody == "OBSERVED_COMPLETION" and record_only:
+                classification = "RECORD_ONLY"
+            obligation, revision = _HOSTOPS_ISSUE_OBLIGATION, receipt["comment_sha256"]
+        elif request_decision:
+            classification = "DECISION_NEEDED"
+            obligation, revision = _PROJECT_ISSUE_OBLIGATION, authority.project_issue_scope()
+        if receipt is not None or request_decision:
+            demand = DecisionDemand(binding.execution_id, request.consumer, obligation, revision,
+                                    (evidence.coverage,), classification)
+            decision_id = self._record_decision_demand(db, registration, demand)
+        return ProjectIssueAdmission(evidence.coverage, classification, decision_id, intent,
+                                     receipt["comment_sha256"] if receipt else None)
 
     @classmethod
     def _reconcile_project_hostops(cls, db, intent: OperationIntent, proof: dict, receipt: dict) -> OperationIntent:
@@ -7054,23 +7108,12 @@ class _OwnerDecisionAuthority:
         self.project_issue_scope()
         reads = 2 if eligibility else 10 if discover_receipt else 9
         return GitHubIssueCreatedSource(
-            None, token=self._read_token(), read_budget=GitHubReadBudget(
+            None, token=_issue_read_token(self.registration), read_budget=GitHubReadBudget(
                 max_reads=reads, max_seconds=6 if eligibility else 60, max_attempts=1),
             standing=self.runtime.raw["ui_delivery"][_STANDING_ISSUE], registration=self.registration)
 
-    def _read_token(self) -> str:
-        name = "AI_COMMERCE_GITHUB_READ_TOKEN"
-        token = os.environ.get(name, "")
-        missing = DependencyHold("OWNER_DECISION_GITHUB_READ_CREDENTIAL_MISSING")
-        if not token and self.registration.project_only:
-            token = _project_user_env(name, "GITHUB_CREDENTIAL_INVALID", unreadable=missing)
-        if not token:
-            raise missing
-        _require(len(token) <= 4096 and not any(c in token for c in "\r\n\0"), "GITHUB_CREDENTIAL_INVALID")
-        return token
-
     def read_comment(self, issue: IssueRegistration, comment_id: int) -> tuple:
-        source = GitHubIssueCreatedSource(issue, token=self._read_token(), read_budget=GitHubReadBudget(
+        source = GitHubIssueCreatedSource(issue, token=_issue_read_token(self.registration), read_budget=GitHubReadBudget(
             max_reads=3, max_seconds=45, max_attempts=1))
         try:
             return source._owner_decision_comment(issue, self.binding.owner_id, comment_id)
@@ -7080,6 +7123,18 @@ class _OwnerDecisionAuthority:
             raise RuntimeHold(_safe_code(exc, "OWNER_DECISION_SOURCE_UNVERIFIED")) from None
         except (OSError, ValueError, RecursionError):
             raise RuntimeHold("OWNER_DECISION_SOURCE_UNVERIFIED") from None
+
+
+def _issue_read_token(registration: Registration) -> str:
+    name = "AI_COMMERCE_GITHUB_READ_TOKEN"
+    token = os.environ.get(name, "")
+    missing = DependencyHold("OWNER_DECISION_GITHUB_READ_CREDENTIAL_MISSING")
+    if not token and registration.project_only:
+        token = _project_user_env(name, "GITHUB_CREDENTIAL_INVALID", unreadable=missing)
+    if not token:
+        raise missing
+    _require(len(token) <= 4096 and not any(c in token for c in "\r\n\0"), "GITHUB_CREDENTIAL_INVALID")
+    return token
 
 
 def _standing_issue_prefix(value: object, *, project_only: bool) -> bool:
@@ -7119,6 +7174,21 @@ def _owner_decision_bindings(runtime: _RuntimeConfig) -> dict[str, _OwnerDecisio
     if "owner_decision_ingress" not in runtime.raw:
         raise DependencyHold("OWNER_DECISION_STANDING_SCOPE_MISSING")
     return _parse_owner_decision_bindings(runtime.raw["owner_decision_ingress"])
+
+
+def _project_review_is_bound(event: SourceEvent, bindings: Iterable[_OwnerDecisionBinding]) -> bool:
+    return any(binding.identity.object_id == event.identity.object_id
+               or binding.issue_number == event.payload.creation.issue_number for binding in bindings)
+
+
+def _project_review_authority(runtime: _RuntimeConfig, event: SourceEvent, request: ExecutionRequest,
+                              execution_id: str, body_sha256: str) -> _OwnerDecisionAuthority:
+    # Reuse the review proof without enrolling this Issue in owner receipt ingress.
+    creation = event.payload.creation
+    event.payload.check_route(runtime.registration, project=True)
+    binding = _OwnerDecisionBinding(event.identity, creation.issue_number, creation.creator_id, execution_id,
+                                    digest(asdict(request)), event.payload_sha256, None, body_sha256, True)
+    return _OwnerDecisionAuthority(runtime, binding)
 
 
 def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]:
@@ -7199,15 +7269,46 @@ def submit_project_issue(config_path: Path, repository_root: Path, execution_id:
 
 
 def _stage_project_issue(runtime: _RuntimeConfig, cursor: dict, stop: Callable[[], bool]) -> Result:
-    """Use the existing source slot to observe one owner-pinned Issue."""
+    """Share the existing source slot between explicit bindings and ordinary discovery."""
+    registration = runtime.registration
+    waiting = Result("HOLD", "NO_EVENT", registration.evidence_type)
+    if runtime.chrome_lifecycle == "paused":
+        return replace(waiting, code="PAUSED_BY_HUMAN")
+    scope = runtime.raw.get("ui_delivery", {}).get(_STANDING_ISSUE)
+    bindings = (_owner_decision_bindings(runtime) if "owner_decision_ingress" in runtime.raw else {}).values()
+    pinned = [binding for binding in bindings if binding.body_sha256 is not None]
+    discover = scope is not None and scope["title_prefix"].startswith("[WAKEHUB ")
+    if pinned and (not discover or not cursor.pop("discover_next", False)):
+        if discover:
+            cursor["discover_next"] = True
+        return _stage_bound_project_issue(runtime, pinned, cursor.setdefault("bound", {}), stop)
+    if not discover:
+        return waiting
+    try:
+        _require(not stop(), "SUPERVISOR_STOPPED")
+        source = GitHubIssueCreatedSource(
+            None, token=_issue_read_token(registration),
+            read_budget=GitHubReadBudget(max_reads=3, max_seconds=6, max_attempts=1),
+            standing=scope, registration=registration, cursor=cursor.setdefault("discovery", {}))
+        event = source.next_event()
+        if event is None or _project_review_is_bound(event, bindings):
+            return waiting
+        _require(not stop(), "SUPERVISOR_STOPPED")
+        _require(_chrome_digest(source.verified_body_sha256), "PROJECT_ISSUE_REQUEST_UNPROVEN")
+        if runtime.journal._admit_discovered_project_issue(runtime, event, source.verified_body_sha256):
+            return replace(waiting, status="ACK", code=_ISSUE_ACCEPTED)
+        return waiting
+    except sqlite3.DatabaseError as exc:
+        code = ("JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                else "JOURNAL_CORRUPT")
+        raise RuntimeHold(code) from None
+
+
+def _stage_bound_project_issue(runtime: _RuntimeConfig, bindings: list[_OwnerDecisionBinding], cursor: dict,
+                               stop: Callable[[], bool]) -> Result:
     journal, registration = runtime.journal, runtime.registration
     evidence = registration.evidence_type
     waiting = Result("HOLD", "NO_EVENT", evidence)
-    if runtime.chrome_lifecycle == "paused":
-        return Result("HOLD", "PAUSED_BY_HUMAN", evidence)
-    bindings = [binding for binding in _owner_decision_bindings(runtime).values() if binding.body_sha256 is not None]
-    if not bindings:
-        return waiting
     try:
         with journal._registered_snapshot(registration, runtime.principal) as (db, execution, _, _):
             if not execution:
@@ -7809,12 +7910,28 @@ class _ProjectReservation:
 def _unfinished_project_wakes(db):
     # A completed reservation has both an observed phase and a bound chat.
     # Invalid JSON, missing chat IDs and orphaned rows still need validation.
-    return db.execute(
+    rows = db.execute(
         "SELECT decision_id, obligation_key, packet_id, chat_id, record "
         "FROM project_wakes w LEFT JOIN decision_demands USING(decision_id) "
         "WHERE chat_id IS NULL OR obligation_key IS NULL OR "
         "CASE WHEN json_valid(record) THEN json_extract(record, '$.phase') END IS NOT 'UI_TURN_OBSERVED' "
         "ORDER BY w.rowid")
+    for decision_id, obligation_key, packet_id, chat_id, raw in rows:
+        _require(obligation_key is not None, "PROJECT_RESERVATION_INVALID")
+        saved = _ProjectReservation.read(raw, chat_id)
+        if saved.phase == "UI_TURN_OBSERVED":
+            continue
+        frozen = Journal._read_continuity_packet(db, packet_id)
+        _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
+        yield obligation_key, frozen, saved
+
+
+def _unresolved_project_wake_result(saved: _ProjectReservation, evidence: str) -> Result:
+    if saved.phase == "PRE_SEND":
+        return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=True)
+    code = ("PROJECT_RESERVATION_SCOPE_CHANGED" if saved.phase == "SEND_RESERVED" and saved._withdrawn_scope is not None
+            else "PROJECT_RECONCILIATION_UNVERIFIED")
+    return Result("UNKNOWN_EFFECT", code, evidence, replayed=True)
 
 
 def _unreserved_project_demands(db, has_wakes: bool):
@@ -8155,26 +8272,40 @@ def _current_project_issue_demand(txn: _SQLiteTransaction, runtime: _RuntimeConf
     key = demand.decision_id
     if key not in checked:
         try:
-            authority = _owner_decision_authority(runtime, demand.execution_id)
-            scope_sha = authority.project_issue_scope()
-            if (demand.revision != scope_sha or coverage.identity != authority.binding.identity
-                    or authority.binding.request_decision is False):
-                return False
             saved = txn.connection.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
                                            (coverage.identity.key,)).fetchone()
             if saved is None:
                 return False
             proof = _decode_unique(saved[0])
-            if (proof.get("scope_sha256") != scope_sha or proof.get("hostops") is not None
+            bindings = _owner_decision_bindings(runtime) if "owner_decision_ingress" in runtime.raw else {}
+            binding = bindings.get(demand.execution_id)
+            automatic = binding is None
+            if automatic:
+                _, _, record, _ = txn.journal._read_execution_source(
+                    txn.connection, coverage.identity, txn.registration, saved[0])
+                event = _issue_record_event(record["event"], txn.registration)
+                request = txn.journal._read_execution_request(txn.connection, demand.execution_id)
+                if (request != _project_review_request(event) or _project_review_is_bound(event, bindings.values())
+                        or proof.get("execution_id") != demand.execution_id):
+                    return False
+                authority = _project_review_authority(runtime, event, request, demand.execution_id, proof["body_sha256"])
+            else:
+                authority = _OwnerDecisionAuthority(runtime, binding)
+            scope_sha = authority.project_issue_scope()
+            if (demand.revision != scope_sha or coverage.identity != authority.binding.identity
+                    or authority.binding.request_decision is False
+                    or proof.get("scope_sha256") != scope_sha or proof.get("hostops") is not None
                     or proof.get("binding_sha256") != authority.binding.scope_sha256):
                 return False
             # Reuse the exact check if the same demand is considered twice in a tick.
             if len(checked) >= 8:
                 return False
             checked[key] = False
-            event, issue = authority.project_issue_source(eligibility=True)._project_issue(authority.binding)
+            source = authority.project_issue_source(eligibility=True)
+            event, issue = source._project_issue(authority.binding)
             authority.revalidate_local()
             checked[key] = (event.payload_sha256 == coverage.payload_sha256
+                            and (not automatic or source._project_review_body(issue) is not None)
                             and _bound_hostops_request(issue, authority.binding) is None)
         except (RuntimeHold, RegistrationBlocked, GitHubReadBlocked, OSError, ValueError, TypeError, KeyError):
             return False
@@ -8211,9 +8342,16 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if not decisions:
                 return waiting
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
-            if not (has_wakes and _unfinished_project_wakes(db).fetchone() is not None
-                    or _unreserved_project_demands(db, has_wakes).fetchone() is not None):
-                return waiting
+            if _unreserved_project_demands(db, has_wakes).fetchone() is None:
+                idle = waiting
+                # A historical Send reservation is reportable from the journal alone.
+                for _, _, saved in _unfinished_project_wakes(db) if has_wakes else ():
+                    if saved.phase != "SEND_RESERVED":
+                        break
+                    if idle.status != "UNKNOWN_EFFECT":
+                        idle = _unresolved_project_wake_result(saved, evidence)
+                else:
+                    return idle
     except sqlite3.DatabaseError as exc:
         code = "JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) \
             else "JOURNAL_CORRUPT"
@@ -8228,22 +8366,16 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         unfinished = []
         unresolved = set()
         eligible = []
-        for decision_id, obligation_key, packet_id, chat_id, raw in rows:
-            _require(obligation_key is not None, "PROJECT_RESERVATION_INVALID")
-            saved = _ProjectReservation.read(raw, chat_id)
-            if saved.phase == "UI_TURN_OBSERVED":
-                continue
-            frozen = journal._read_continuity_packet(db, packet_id)
-            _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
+        for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
             if saved.phase == "PRE_SEND" and saved._withdrawn_scope is None and saved.selection == selection:
-                demand = journal._read_decision_demand(db, decision_id)
+                demand = journal._read_decision_demand(db, frozen.decision_id)
                 if (_project_packet(txn, demand) == frozen
                         and _current_project_issue_demand(txn, runtime, demand, checked_issues)
                         and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)):
                     eligible.append((frozen, saved))
                     continue
-            unfinished.append((frozen, saved))
+            unfinished.append(saved)
 
         for decision_id, in _unreserved_project_demands(db, has_wakes):
             demand = journal._read_decision_demand(db, decision_id)
@@ -8254,8 +8386,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)):
                 eligible.append((packet, None))
                 break
-        if not eligible and not unfinished:
-            return waiting
+        if not eligible:
+            if not unfinished:
+                return waiting
+            if all(saved.phase == "SEND_RESERVED" for saved in unfinished):
+                return _unresolved_project_wake_result(unfinished[0], evidence)
 
         def preflight() -> None:
             _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
@@ -8343,17 +8478,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             else:
                 documents.pop(packet.decision_id, None)
 
-        for frozen, saved in unfinished:
-            if saved.phase == "PRE_SEND":
-                result = Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=True)
-            elif saved.browser is not None and saved.browser != browser:
-                result = Result("UNKNOWN_EFFECT", "PROJECT_BROWSER_RECONCILE_REQUIRED", evidence, replayed=True)
-            else:
-                result = _reconcile_project_wake(txn, adapter, frozen, saved, guard, selection=selection)
-            if result.status == "UI_TURN_OBSERVED":
-                return result
-            if outcome.status != "UNKNOWN_EFFECT":
-                outcome = result
+        for saved in unfinished:
+            if outcome.status == "UNKNOWN_EFFECT":
+                break
+            outcome = _unresolved_project_wake_result(saved, evidence)
         return outcome
 
 
@@ -12325,7 +12453,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             entries[project_key] = None
         current_scope = runtime.raw.get("ui_delivery", {}).get(_STANDING_ISSUE)
         owner_scope = runtime.raw.get("owner_decision_ingress") if runtime.registration.project_only else None
-        if current_scope is not None and owner_scope is not None:
+        if (runtime.registration.project_only and current_scope is not None
+                and (owner_scope is not None or current_scope["title_prefix"].startswith("[WAKEHUB "))):
             entries[issue_key] = None
         scope_pin = (current_scope, owner_scope)
         if issue_cursor.get("scope") != scope_pin:
