@@ -41,6 +41,11 @@ _PROJECT_NAVIGATION_MS = 60_000
 _PROJECT_SETTLE_SECONDS = 5
 _PROJECT_READY_SECONDS = 60
 _PROJECT_SEND_READY_MS = 20_000
+_PROJECT_SEND_READINESS_FAILURES = frozenset({
+    "DRAFT_PRESENT", "SURFACE_UNPROVEN", "SEND_BUTTON_ABSENT", "SEND_BUTTON_DISABLED",
+    "SEND_BUTTON_AMBIGUOUS", "SEND_BUTTON_UNPROVEN", "TARGET_PAGE_CHANGED",
+    "PROJECT_SEND_READY_TIMEOUT", "PROJECT_CDP_UNAVAILABLE",
+})
 _PROJECT_NATIVE_SETTLE_SECONDS = 1.5
 _PROJECT_NATIVE_CLICK_MS = 3000
 _PROJECT_USER_OBSERVE_SECONDS = 30
@@ -189,19 +194,24 @@ const surfaceBlocked = () => visible('main').length !== 1 || visible(args.login)
     const rect = el.getBoundingClientRect();
     return rect.width > 1 && rect.height > 1 && opaqueEnough(el);
   })));
-const unobstructed = el => {
+const unobstructed = (el, requireHit = true) => {
  if (el.matches(':disabled') || el.closest(
      '[inert], [hidden], [aria-hidden="true"], [aria-disabled="true"], [aria-busy="true"]')) return false;
  const style = getComputedStyle(el);
  if (style.visibility !== 'visible' || style.pointerEvents === 'none' || !opaqueEnough(el)) return false;
+ if (!requireHit) return true;
  const rect = el.getBoundingClientRect();
  const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
  return !!hit && el.contains(hit);
 };
-const sendEnabled = button => !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
-  (!args.documentClock || (button.tagName === 'BUTTON' && unobstructed(button)));
-const editableComposer = box => box.isContentEditable && !box.closest('[aria-readonly="true"]') &&
-  unobstructed(box);
+const sendBlock = button => {
+ if (button.disabled || button.getAttribute('aria-disabled') === 'true') return 'SEND_BUTTON_DISABLED';
+ if (args.documentClock && (button.tagName !== 'BUTTON' || !unobstructed(button))) return 'SEND_BUTTON_UNPROVEN';
+ return null;
+};
+const sendEnabled = button => sendBlock(button) === null;
+const editableComposer = (box, requireHit = true) => box.isContentEditable &&
+  !box.closest('[aria-readonly="true"]') && unobstructed(box, requireHit);
 const turnNodes = () => document.querySelectorAll('[data-message-id], [data-turn-id]');
 const turnRefs = () => {
  const nodes = turnNodes();
@@ -228,7 +238,7 @@ const inspect = (expectText = false) => {
    return 'SURFACE_UNPROVEN';
  if (visible(args.stop).length) return 'GENERATION_ACTIVE';
  const box = boxes[0];
- if (args.documentClock && !editableComposer(box)) return 'SURFACE_UNPROVEN';
+ if (args.documentClock && !editableComposer(box, !(expectText && nativeProjectDraft))) return 'SURFACE_UNPROVEN';
  const original = box.textContent || '';
  if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
  const forms = [];
@@ -240,10 +250,19 @@ const inspect = (expectText = false) => {
        media => forms[0].contains(media)))) return 'DRAFT_PRESENT';
  const buttons = [...forms[0].querySelectorAll(sendSel)].filter(
   b => b.getClientRects().length && getComputedStyle(b).visibility === 'visible');
- if (buttons.length > 1) return 'SURFACE_UNPROVEN';
+ if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : 'SURFACE_UNPROVEN';
  if (args.documentClock && !expectText && buttons.some(
      b => !b.disabled && b.getAttribute('aria-disabled') !== 'true')) return 'DRAFT_PRESENT';
  return {box, buttons};
+};
+const readyProjectSend = () => {
+ const result = inspect(true);
+ if (typeof result === 'string') return result;
+ const refs = turnRefs();
+ if (matches().length || !refs || refs.length) return 'SURFACE_UNPROVEN';
+ if (!result.buttons.length) return 'SEND_BUTTON_ABSENT';
+ const button = result.buttons[0];
+ return sendBlock(button) || button;
 };
 """
 _ARGS = {
@@ -312,9 +331,14 @@ _INSERT_BODY = """
 """
 _INSERT = "(args) => { " + _GUARD + _INSERT_BODY + "}"
 _READY = "(args) => { " + _GUARD + """
+ if (nativeProjectDraft) return typeof readyProjectSend() !== 'string';
  const result=inspect(true);
  if(typeof result === 'string' || matches().length) return false;
  return result.buttons.length === 1 && sendEnabled(result.buttons[0]);
+}"""
+_PROJECT_NATIVE_READY_STATUS = "(args) => { " + _GUARD + """
+ const result = readyProjectSend();
+ return typeof result === 'string' ? result : 'READY';
 }"""
 _CLICK_BODY = """
  const result=inspect(true);
@@ -335,11 +359,8 @@ _CLICK_BODY = """
 _CLICK = "(args) => { " + _GUARD + _CLICK_BODY + "}"
 _PROJECT_NATIVE_BUTTON_BODY = """
  const validatedSend = () => {
-   const result = inspect(true);
-   if (typeof result === 'string' || matches().length || result.buttons.length !== 1 ||
-       !sendEnabled(result.buttons[0])) return null;
-   const refs = turnRefs();
-   return refs && refs.length === 0 ? result.buttons[0] : null;
+   const result = readyProjectSend();
+   return typeof result === 'string' ? null : result;
  };
 """
 _PROJECT_NATIVE_BUTTON = "(args) => { " + _GUARD + _PROJECT_NATIVE_BUTTON_BODY + "return validatedSend(); }"
@@ -1674,9 +1695,28 @@ class LocalChromeDoorbellAdapter:
                     record("FIXED_SETTLE_BEGIN")
                     time.sleep(_PROJECT_NATIVE_SETTLE_SECONDS)
                     record("FIXED_SETTLE_RETURNED")
-                page.wait_for_function(_READY, arg=args,
-                                       timeout=_PROJECT_SEND_READY_MS if selection.direct_project else 3000,
-                                       polling=100)
+                try:
+                    page.wait_for_function(_READY, arg=args,
+                                           timeout=_PROJECT_SEND_READY_MS if selection.direct_project else 3000,
+                                           polling=100)
+                except Exception as exc:
+                    if not (native_send and selection.direct_project):
+                        raise
+                    if not isinstance(exc, TimeoutError):
+                        try:
+                            from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+                        except ImportError:
+                            raise exc
+                        if not isinstance(exc, PlaywrightTimeoutError):
+                            raise
+                    try:
+                        if page not in context.pages or browser.contexts != [context] or page.url != start_url:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        status = page.evaluate(_PROJECT_NATIVE_READY_STATUS, args)
+                    except Exception:
+                        return LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
+                    return LocalUISendResult(status if type(status) is str and status in
+                                             _PROJECT_SEND_READINESS_FAILURES else "PROJECT_SEND_READY_TIMEOUT")
                 record("T07_SEND_ENABLED")
                 guard()
                 if native_send:
