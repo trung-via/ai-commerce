@@ -103,6 +103,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ef8ed4ab9394daa6c3b17be340d4b72914f825ce"),
     # Native Project delivery keeps the same protected receipt publication contract.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -115,6 +116,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ef8ed4ab9394daa6c3b17be340d4b72914f825ce"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -8323,6 +8325,24 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             candidate_source = _compose_standing_ef02_source(runtime)
         return candidate_source
 
+    def staged_project_draft(saved):
+        return registration.project_only and saved.phase == "PRE_SEND" and saved.native_staging
+
+    def unresolved_result(saved):
+        if staged_project_draft(saved):
+            return Result("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", evidence, replayed=True)
+        return _unresolved_project_wake_result(saved, evidence)
+
+    def report_unfinished(rows, outcome):
+        # A possible Send takes precedence over a staged draft HOLD.
+        for saved in rows:
+            if outcome.status == "UNKNOWN_EFFECT":
+                break
+            if (not registration.project_only or outcome.code != "PROJECT_DRAFT_RECONCILE_REQUIRED"
+                    or saved.phase == "SEND_RESERVED"):
+                outcome = unresolved_result(saved)
+        return outcome
+
     try:
         if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
             waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
@@ -8336,12 +8356,12 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
             if _unreserved_project_demands(db, has_wakes).fetchone() is None:
                 idle = waiting
-                # A historical Send reservation is reportable from the journal alone.
+                # Historical Send reservations and staged Project drafts need no browser readback.
                 for _, _, saved in _unfinished_project_wakes(db) if has_wakes else ():
-                    if saved.phase != "SEND_RESERVED":
+                    if saved.phase != "SEND_RESERVED" and not staged_project_draft(saved):
                         break
                     if idle.status != "UNKNOWN_EFFECT":
-                        idle = _unresolved_project_wake_result(saved, evidence)
+                        idle = unresolved_result(saved)
                 else:
                     return idle
     except sqlite3.DatabaseError as exc:
@@ -8360,6 +8380,9 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         eligible = []
         for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
+            if staged_project_draft(saved):
+                unfinished.append(saved)
+                continue
             if saved.phase == "PRE_SEND" and saved._withdrawn_scope is None and saved.selection == selection:
                 demand = journal._read_decision_demand(db, frozen.decision_id)
                 if (_project_packet(txn, demand) == frozen
@@ -8381,8 +8404,13 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         if not eligible:
             if not unfinished:
                 return waiting
-            if all(saved.phase == "SEND_RESERVED" for saved in unfinished):
-                return _unresolved_project_wake_result(unfinished[0], evidence)
+            if registration.project_only or all(saved.phase == "SEND_RESERVED" for saved in unfinished):
+                outcome = report_unfinished(unfinished, waiting)
+                # Keep the Chrome health result for an unstaged reservation when Chrome is unavailable.
+                if (health.code != "CHROME_OWNED" and outcome.status == "HOLD"
+                        and outcome.code == "PROJECT_RESERVATION_SCOPE_CHANGED"):
+                    return health
+                return outcome
 
         def preflight() -> None:
             _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
@@ -8459,11 +8487,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             else:
                 documents.pop(packet.decision_id, None)
 
-        for saved in unfinished:
-            if outcome.status == "UNKNOWN_EFFECT":
-                break
-            outcome = _unresolved_project_wake_result(saved, evidence)
-        return outcome
+        return report_unfinished(unfinished, outcome)
 
 
 def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation, *,
@@ -9571,11 +9595,13 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                 _require(registration.project_only and not rebind and requested_chrome is None
                          and saved._withdrawn_scope is None and saved.selection == runtime.project,
                          "PROJECT_JOURNAL_CONFLICT")
-                # HostOps can carry a current-format possible Send forward in
-                # the same journal under the verified supervisor effect fences.
-                # Its browser and document still govern later readback.
-                frozen = (frozen_send_custody is not None and saved.phase == "SEND_RESERVED" and not saved.native_staging
-                          and saved.browser is not None and saved.payload_sha256 is not None)
+                # A same-journal source replacement can carry these frozen rows
+                # forward under the existing supervisor custody fence.
+                frozen = (frozen_send_custody is not None and saved.browser is not None
+                          and saved.payload_sha256 is not None
+                          and ((saved.phase == "SEND_RESERVED" and not saved.native_staging)
+                               or (saved.phase == "PRE_SEND" and saved.native_staging
+                                   and saved.selection.direct_project and saved.opening)))
                 if not frozen:
                     _require(replacement_browser is not None
                              and ((saved.phase == "SEND_RESERVED" and saved.native_staging)

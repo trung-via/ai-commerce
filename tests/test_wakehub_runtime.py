@@ -14605,6 +14605,111 @@ def test_project_wake_five_frozen_agy_sends_leave_idle_ticks_silent_and_fresh_wo
     assert reservation_rows()[:len(original)] == original
 
 
+@pytest.mark.parametrize("historical_count", [0, 11])
+def test_project_wake_frozen_staged_draft_is_silent_and_fresh_work_progresses(
+        project_wake, request, monkeypatch, historical_count):
+    monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
+    f = request.getfixturevalue("synthetic_project_activation")
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
+    selection = runtime.project
+    assert registration.project_only and selection.direct_project
+    demand = _seed_offline_project_demand(runtime, project_wake)
+    historical = [replace(demand, obligation=f"historical-review-{i}") for i in range(historical_count)]
+    successor = replace(demand, revision="successor")
+    independent = replace(demand, obligation="independent-review")
+
+    for index, pending in enumerate([demand, *historical]):
+        journal.record_decision_demand(registration, pending, principal=owner)
+        with journal.locked(registration, execution_owner=owner) as (txn, _):
+            packet = r._project_packet(txn, pending)
+            payload = r._ProjectDoorbell.for_packet(
+                registration.binding, selection, r._ProjectReservation.id_for(packet, selection), packet,
+                continuation=r._project_wake_preview(txn.connection, registration, packet))
+            row = r._ProjectReservation(
+                selection, "SEND_RESERVED" if index else "PRE_SEND",
+                opening=True, document=digest(pending.decision_id), native_staging=index == 0,
+                payload_sha256=r.bytes_digest(payload.canonical_bytes), browser=("1" * 64, "2" * 64, 7))
+            r._write_project_wake(txn, packet, row, start=True, create_table=index == 0)
+            if index == 0:
+                r._ProjectWakeDiagnostic(txn, payload, packet, row).record_phase(
+                    "PREFLIGHT", "HOLD", {"T02_CDP_CONNECTED": 4287})
+
+    def custody():
+        with closing(sqlite3.connect(journal.path)) as db:
+            return db.execute(
+                "SELECT w.decision_id, w.packet_id, w.chat_id, CAST(w.record AS BLOB), "
+                "p.execution_id, p.checkpoint, CAST(p.context AS BLOB) "
+                "FROM project_wakes w JOIN continuity_packets p USING(packet_id) ORDER BY w.rowid"
+            ).fetchall()
+
+    original = custody()
+    diagnostic_path = journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+    diagnostic = diagnostic_path.read_bytes()
+    expected = (("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED") if historical else
+                ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED"))
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Frozen Project work reached a write lock, Chrome, or diagnostics")
+
+    def assert_silent(chrome, health, *, read_only=True):
+        journal_bytes = journal.path.read_bytes()
+        with monkeypatch.context() as idle:
+            if read_only:
+                idle.setattr(r.Journal, "locked", forbidden)
+            idle.setattr(r._SupervisorChrome, "_route_snapshot", forbidden)
+            idle.setattr(r._SupervisorChrome, "demand", forbidden)
+            idle.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+            idle.setattr(r._ProjectWakeDiagnostic, "_publish", forbidden)
+            result = r._run_project_wake(chrome, health)
+        assert (result.status, result.code) == expected and result.replayed
+        assert custody() == original and diagnostic_path.read_bytes() == diagnostic
+        assert journal.path.read_bytes() == journal_bytes
+
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED"
+    assert_silent(chrome, health)
+    assert_silent(chrome, health)
+    restarted = r._read_runtime_config(f.config, f.root)
+    chrome = r._compose_supervisor_chrome(restarted, lambda: False)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED"
+    assert_silent(chrome, health)
+
+    journal.record_decision_demand(registration, successor, principal=owner)
+    assert_silent(chrome, health, read_only=False)
+    journal.record_decision_demand(registration, independent, principal=owner)
+    effects = []
+    independent_chat = selection.project_url.replace("/project", "/c/00000000-0000-0000-0000-000000000099")
+
+    def ui(adapter, *, message, capture=None, before_open=None, before_stage=None, before_send=None, **kwargs):
+        assert kwargs["native_send"] and not kwargs["resume_draft"]
+        assert json.loads(message.splitlines()[1])["decision_id"] == independent.decision_id
+        assert {digest(pending.decision_id) for pending in [demand, *historical]} <= kwargs["unavailable_documents"]
+        if capture is not None:
+            before_open()
+            effects.append("open")
+            capture(r.cdp_doorbell.LocalUISurface(digest(independent.decision_id), 1900, ()))
+            return r.cdp_doorbell.LocalUISendResult("READY")
+        before_stage()
+        effects.append("stage")
+        before_send()
+        effects.append("click")
+        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True,
+                                               chat_url=independent_chat, turn_ref="independent-turn")
+
+    monkeypatch.setattr(r, "_launch_agy", forbidden)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", ui)
+    assert r._run_project_wake(chrome, health).code == r._UI_TURN_OBSERVED
+    idle = r._run_project_wake(chrome, health)
+    assert (idle.status, idle.code) == expected and idle.replayed
+    final = custody()
+    assert final[:-1] == original and final[-1][0] == independent.decision_id
+    assert effects == ["open", "stage", "click"]
+
+
 def test_project_wake_changed_pre_send_packet_freezes_original_reservation(project_wake):
     f = project_wake
     f.save()

@@ -153,6 +153,21 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                     "approval_channel": "OWNER_GITHUB_COMMENT" if mode == "write" else "CHATGPT_TO_AI_COMMERCE_ISSUE",
                 })
 
+    def test_protected_snapshot_and_issue_config_pin_the_current_producer_pair(self):
+        from ai_commerce.wakehub_runtime import runner
+
+        def blob(path):
+            source = path.read_bytes().replace(b"\r\n", b"\n")
+            return hashlib.sha1(f"blob {len(source)}\0".encode("ascii") + source).hexdigest()
+
+        workflow = blob(MODULE.parents[3] / runner._HOSTOPS_WORKFLOW)
+        producer = blob(MODULE)
+        self.assertEqual(workflow, "81cad912cf6d645629e5b56f7987a309120a0004")
+        for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
+            self.assertIn((workflow, producer), pairs)
+            self.assertIn((workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
+            self.assertNotIn(("13fe5a097a60b2ad88061eed128468a688d28d64", producer), pairs)
+
     def test_bound_native_receipts_through_actual_protected_workflow(self):
         import shutil
 
@@ -7389,6 +7404,9 @@ $out | ConvertTo-Json -Compress
     def test_project_deploy_retains_frozen_rows_from_the_final_sender(self):
         self._assert_project_deploy_retains_frozen_agy_rows("final")
 
+    def test_project_deploy_retains_frozen_rows_from_the_deployed_native_sender(self):
+        self._assert_project_deploy_retains_frozen_agy_rows("deployed-native")
+
     def _assert_project_deploy_retains_frozen_agy_rows(self, predecessor):
         journal, _, _ = self.stage_same_source_project_transition()
         self.stage_project_transition_journals(journal)
@@ -7402,6 +7420,7 @@ $out | ConvertTo-Json -Compress
             prior_sha = {
                 "base": "2b01adad7d85c2985e6e0fdd32b605262b755e02",
                 "bound-main": "2f17e3c73a55696a14601553a567af35710bd680",
+                "deployed-native": "056952b06077957618793bbf25994a888986b751",
                 "final": "f" * 40,
             }[predecessor]
             prior_digest = "d" * 64
@@ -7435,9 +7454,21 @@ $out | ConvertTo-Json -Compress
                     input=stdin_bytes, capture_output=True, check=True, timeout=15,
                 ).stdout
 
-        self.mock(hostops, "_git_bytes", side_effect=read_history)
+        history = self.mock(hostops, "_git_bytes", side_effect=read_history)
         for reviewed in ((event_sha, self.sha) if predecessor == "historical" else (prior_sha,)):
             self.assertTrue(hostops._prior_project_agy_job(self.workspace, reviewed))
+        if predecessor == "final":
+            deployed = "056952b06077957618793bbf25994a888986b751"
+            for path in ("wakehub_runtime/runner.py", "remote/cdp_doorbell.py"):
+                def mixed_history(root, args, *, stdin_bytes=None):
+                    if args == ("cat-file", "blob", f"{prior_sha}:src/ai_commerce/{path}"):
+                        args = (*args[:2], f"{deployed}:src/ai_commerce/{path}")
+                    return read_history(root, args, stdin_bytes=stdin_bytes)
+
+                history.side_effect = mixed_history
+                with self.subTest(unpaired=path):
+                    self.assertFalse(hostops._prior_project_agy_job(self.workspace, prior_sha))
+            history.side_effect = read_history
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
         scope = runtime._chrome_scope(self.owner[0], self.owner[2], chrome.sender.environment)
@@ -7456,8 +7487,10 @@ $out | ConvertTo-Json -Compress
                 request = runtime._ProjectDoorbell.for_packet(
                     config.registration.binding, config.project, runtime._ProjectReservation.id_for(packet, config.project),
                     packet, continuation=runtime._project_wake_preview(db, config.registration, packet))
+                staged = predecessor == "deployed-native" and packet == second
                 row = runtime._ProjectReservation(
-                    config.project, "SEND_RESERVED", document=document, opening=True, browser=browser,
+                    config.project, "PRE_SEND" if staged else "SEND_RESERVED",
+                    document=document, opening=True, browser=browser, native_staging=staged,
                     payload_sha256=runtime.bytes_digest(request.canonical_bytes))
                 runtime._write_project_wake(txn, packet, row, start=True)
 
@@ -7476,7 +7509,7 @@ $out | ConvertTo-Json -Compress
             ("wakehub_runtime/runner.py", b"return observe() if pending else tick()", b"return tick()"),
             ("remote/worker.py", b"limits.basic.flags = 0x2000", b"limits.basic.flags = 0x0800"),
         )
-        if predecessor == "final":
+        if predecessor in ("final", "deployed-native"):
             tampered_sections += (
                 ("wakehub_runtime/runner.py", b'args["native_send"] = True', b'args["native_send"] = False'),
                 ("wakehub_runtime/runner.py", b"before_send=before_send, document=surface.document,",
