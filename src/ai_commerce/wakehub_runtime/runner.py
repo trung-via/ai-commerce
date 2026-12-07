@@ -110,6 +110,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "83f683292795566389a4f07aad1c736ddd2b8456"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "b55b106a79a3aee318a5e646579bc2c88ebdf393"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "cc68d6d19fbef32a372d11fdde8620ea5504ff4d"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "1583a534fc557271298bdd84b8f1fff414b9f92b"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -129,6 +130,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "83f683292795566389a4f07aad1c736ddd2b8456"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "b55b106a79a3aee318a5e646579bc2c88ebdf393"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "cc68d6d19fbef32a372d11fdde8620ea5504ff4d"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "1583a534fc557271298bdd84b8f1fff414b9f92b"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -9143,9 +9145,14 @@ _PROJECT_WAKE_STEPS = (
     "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
     "T08_SEND_DISPATCH_WITNESSED", "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
 )
+_PROJECT_NATIVE_READBACK_FAILURES = frozenset({
+    "PROJECT_USER_TURN_UNVERIFIED", "PROJECT_ALIAS_RECONCILE_REQUIRED", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
+    "EXACT_CHAT_CDP_TARGET_UNPROVEN", "TARGET_PAGE_CHANGED", "PROJECT_CDP_UNAVAILABLE",
+})
 _PROJECT_WAKE_PHASE_OUTCOMES = {
     "PREFLIGHT": ("READY", "HOLD", "EXCEPTION"), "STANDBY": ("READY", "HOLD", "EXCEPTION"),
-    "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION", *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES)),
+    "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION",
+                    *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES | _PROJECT_NATIVE_READBACK_FAILURES)),
     "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
 }
 _PROJECT_NATIVE_SEND_STEPS = frozenset(step for step in _PROJECT_WAKE_STEPS if step.startswith(("T06", "T07", "T08")))
@@ -9431,9 +9438,14 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                     finish("UI_TURN_OBSERVED")
                 return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=replayed)
             if finish is not None:
-                readiness_failure = (project_only and not outcome.staged and type(outcome.code) is str
-                                     and outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES)
-                finish(outcome.code if readiness_failure else "RETURNED")
+                status = "RETURNED"
+                if project_only and type(outcome.code) is str:
+                    if outcome.staged and saved.phase == "SEND_RESERVED":
+                        if outcome.code in _PROJECT_NATIVE_READBACK_FAILURES:
+                            status = outcome.code
+                    elif not outcome.staged and outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES:
+                        status = outcome.code
+                finish(status)
         if saved.phase == "SEND_RESERVED" and not outcome.staged:
             update(phase="PRE_SEND")  # The native call proved it did not invoke Send.
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",

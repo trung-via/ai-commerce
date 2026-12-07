@@ -2996,7 +2996,9 @@ def _prior_project_agy_job(root, sha):
                     ("06b6376bbc9011a07f1ffc273ffbb972a6f6085623a80687bd65b7682a4b5273",
                      "14327ce0f1eb415b9d4bed3c2ef8044bac5161fbd5fde65b9271121aed97f68d"),
                     ("e5067629fb933d3831834ed8c88f79e4d5623c952ec4380037d494dd2bc93d93",
-                     "14327ce0f1eb415b9d4bed3c2ef8044bac5161fbd5fde65b9271121aed97f68d")):
+                     "14327ce0f1eb415b9d4bed3c2ef8044bac5161fbd5fde65b9271121aed97f68d"),
+                    ("5bd54f77d22d9c1907beda9cb7f93c71c6b783c63da6e2bd2abf9901a57b3585",
+                     "99cd0322ac0afeb7c2aaff5812b4f722d6421a7e35fb8efe1e4e2efcfca9dab1")):
                 return False
         return fingerprint(read("remote/worker.py"), ("_windows_diagnostic_job",)) == (
             "7bc78bc395cf1e9fd7cf2289fa99fda0a7cef3b2cfd18daf4840e20f0808a0c4")
