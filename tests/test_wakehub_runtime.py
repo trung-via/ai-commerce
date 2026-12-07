@@ -14522,6 +14522,170 @@ def test_hostops_rejects_wrong_or_retroactive_operation_binding(project_issue_in
     assert f.outbox(pin.execution_id)[0]["state"] == "PENDING_INTENT"
 
 
+@pytest.mark.parametrize("fault", [
+    None, "pin", "scope", "desktop", "future", "launch-marker", "task-marker", "setup-marker",
+    "marker-drift", "snapshot-drift", "history-drift", "request-drift", "missing-journal", "missing-row",
+    "corrupt-row", "unknown", "reported", "no-retirement-grant", "no-frozen-proof", "rebind",
+])
+def test_supervisor_requested_launch_retirement_proves_exact_read_only_quiescence(
+        synthetic_project_activation, monkeypatch, fault):
+    from unittest.mock import Mock
+
+    f = synthetic_project_activation
+    s, acq = f.supervisor, r.chrome_acquisition
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root, registration_only=True)
+    assert r._compose_supervisor_chrome(runtime, lambda: False).run_once(start_after=0).code == "CHROME_OWNED"
+    assert f.journal.is_file()
+    s.set_owned(False)
+    chrome, _ = r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True)
+    journal, registration, sid = chrome.runtime.journal, chrome.runtime.registration, chrome.runtime.principal
+    target, candidates = chrome._demand_target(f.owner, f.env)
+    shell = acq._demand_powershell(f.owner, target, candidates)
+    gui, arguments = acq._clean_demand_action(shell, acq._clean_launcher(f.owner, target, candidates))
+    task_pin = acq._clean_demand_action_pin(gui, arguments)
+    now = r.time_ns() // 100 + 116444736000000000
+    scope = r._chrome_scope(f.owner[0], sid, f.env)
+    saved = {"scope": "a" * 64 if fault == "scope" else scope, "process": None,
+             "launch": {"unknown": "UNKNOWN", "reported": "REPORTED"}.get(fault, "REQUESTED"),
+             "request": None if fault == "reported" else {
+                 "desktop": "b" * 64 if fault == "desktop" else f.desktop,
+                 "task": "c" * 64 if fault == "pin" else task_pin,
+                 "after": now if fault == "future" else now - 1,
+             }}
+    with journal.locked(registration, execution_owner=sid) as (txn, data):
+        txn.write_chrome(saved, migrate="chrome" not in data)
+
+    if fault == "launch-marker":
+        s.slot.pending = True
+    if fault == "task-marker":
+        s.slot.task_pending = True
+    if fault == "setup-marker":
+        f.deployment[r._PROJECT_SETUP_START] = "existing marker"
+    if fault == "corrupt-row":
+        with closing(sqlite3.connect(journal.path)) as db, db:
+            db.execute("UPDATE chrome_lifecycle SET record='{}'")
+
+    receiver_slot = r._supervisor_slot
+    tick_held = False
+
+    @contextmanager
+    def supervisor_slot(name=r._SUPERVISOR_MUTEX):
+        nonlocal tick_held
+        if name == r._SUPERVISOR_MUTEX:
+            with receiver_slot():
+                yield
+            return
+        assert name == r._SUPERVISOR_TICK_MUTEX and not tick_held
+        tick_held = True
+        try:
+            yield
+        finally:
+            tick_held = False
+
+    monkeypatch.setattr(r, "_supervisor_slot", supervisor_slot)
+    native_transport = acq.subprocess.run
+    history_reads = []
+
+    def transport(argv, *, env, input=None, **kwargs):
+        assert tick_held and argv[0] == str(shell)
+        assert input == acq._CLEAN_9444_PROJECT_TASK_READ.encode()
+        assert env["AI_COMMERCE_TASK_PROJECT_SETUP_AFTER"] == str(now - 1)
+        assert env["AI_COMMERCE_TASK_PROJECT_OWNED_RECONCILE"] == "1"
+        assert env["AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY"] == "1"
+        assert env["AI_COMMERCE_TASK_ATTEST_READY"] == "1"
+        assert env["AI_COMMERCE_TASK_INSTALL"] == "0" and env["AI_COMMERCE_TASK_START_SESSION"] == ""
+        assert env["AI_COMMERCE_TASK_GUI"] == str(gui)
+        assert acq._clean_demand_action_pin(Path(env["AI_COMMERCE_TASK_GUI"]),
+                                            env["AI_COMMERCE_TASK_ARGUMENTS"]) == task_pin
+        history_reads.append(env["AI_COMMERCE_TASK_ARGUMENTS"])
+        if len(history_reads) == 1:
+            if fault in {"request-drift", "missing-row"}:
+                with closing(sqlite3.connect(journal.path)) as db, db:
+                    if fault == "missing-row":
+                        db.execute("DELETE FROM chrome_lifecycle")
+                    else:
+                        # A byte change must fail even when the decoded request is identical.
+                        db.execute("UPDATE chrome_lifecycle SET record=record || ' '")
+            if fault == "missing-journal":
+                journal.path.unlink()
+        if len(history_reads) == 2:
+            if fault == "marker-drift":
+                s.slot.task_pending = True
+            if fault == "snapshot-drift":
+                local, session, owner_sid = f.owner
+                monkeypatch.setattr(r, "_supervisor_owner_session", lambda: ((local, session + 1, owner_sid), f.desktop))
+            if fault == "history-drift":
+                s.slot.owned_history = "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
+        return native_transport(argv, env=env, input=input, **kwargs)
+
+    monkeypatch.setattr(acq.subprocess, "run", transport)
+    before = journal.path.read_bytes()
+    demand_start = Mock(side_effect=AssertionError("A retained request cannot launch Chrome"))
+    monkeypatch.setattr(chrome, "_acquire_chrome", demand_start)
+    task_reads = Mock(wraps=r._read_requested_project_task)
+    monkeypatch.setattr(r, "_read_requested_project_task", task_reads)
+
+    def prove_frozen_custody():
+        assert tick_held
+        return fault != "no-frozen-proof"
+
+    frozen_custody = Mock(side_effect=prove_frozen_custody)
+
+    def check():
+        with r._supervisor_slot(r._SUPERVISOR_TICK_MUTEX):
+            assert tick_held
+            try:
+                r._project_supervisor_custody(f.root, f.owner, f.desktop, chrome, same_journal=True,
+                                             frozen_send_custody=frozen_custody,
+                                             allow_retained_requested_launch=fault != "no-retirement-grant")
+            finally:
+                assert tick_held
+
+    if fault is None:
+        check()
+        with journal._registered_snapshot(registration, sid) as (db, _, _, _):
+            raw, = db.execute("SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()
+            result = chrome.demand(SimpleNamespace(), {"chrome": r._decode_unique(raw)}, lambda: None)
+        assert result.code == "CHROME_ACQUISITION_NOT_READY"
+    elif fault == "rebind":
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_JOURNAL_CONFLICT$"):
+            r._verify_project_journal(chrome.runtime, rebind=True, requested_chrome=saved,
+                                      frozen_send_custody=frozen_custody)
+    else:
+        code = {
+            "corrupt-row": "CHROME_JOURNAL_INVALID",
+            "missing-row": "CHROME_JOURNAL_INVALID",
+            "missing-journal": "JOURNAL_PROOF_MISSING",
+        }.get(fault, r._LAUNCH_UNKNOWN)
+        with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+            check()
+
+    if fault in {None, "marker-drift", "snapshot-drift", "history-drift", "request-drift"}:
+        expected_reads = 2
+    elif fault in {"missing-row", "missing-journal"}:
+        expected_reads = 1
+    else:
+        expected_reads = 0
+    assert history_reads == [arguments] * expected_reads
+    assert task_reads.call_count == expected_reads + int(fault == "pin")
+    if fault == "pin":
+        assert saved["request"]["task"] != task_pin
+        task_reads.assert_called_once_with(f.owner, target, candidates, saved["request"]["task"], now - 1)
+    if fault in {"launch-marker", "task-marker", "setup-marker", "corrupt-row", "no-retirement-grant", "rebind"}:
+        frozen_custody.assert_not_called()
+    else:
+        frozen_custody.assert_called_once_with()
+    if fault == "missing-journal":
+        assert not journal.path.exists()
+        assert all(journal.path.with_name(journal.path.name + suffix).is_file() for suffix in (".lock", "-journal"))
+    elif fault not in {"request-drift", "missing-row"}:
+        assert journal.path.read_bytes() == before
+    assert not tick_held
+    demand_start.assert_not_called()
+    assert not s.requests
+
+
 @pytest.mark.parametrize(("policy", "uncertain", "historical_agy"), [
     ("demand-start", False, False), ("demand-start", False, True), ("demand-start", True, False),
     ("observe", False, False), ("paused", False, False),

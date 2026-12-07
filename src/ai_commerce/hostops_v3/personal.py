@@ -3568,7 +3568,8 @@ def _supervisor_upgrade_health_matches(health, latest, *, identity_only):
 
 
 def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, prior_mode=None, project=None,
-                                   same_project=False, frozen_send_custody=None):
+                                   same_project=False, frozen_send_custody=None,
+                                   allow_retained_requested_launch=False):
     try:
         if project is None:
             unresolved = _supervisor_upgrade_enrollment_pending(runtime, prior, pid)
@@ -3589,7 +3590,8 @@ def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, 
             )
         else:
             runtime._project_supervisor_custody(root, owner, *project, same_journal=same_project,
-                                               frozen_send_custody=frozen_send_custody)
+                                               frozen_send_custody=frozen_send_custody,
+                                               allow_retained_requested_launch=allow_retained_requested_launch)
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             return "JOURNAL_BUSY"
@@ -4070,9 +4072,20 @@ def _deploy_protected_supervisor(event):
                             and (live_health is not None or exited_predecessor)
                             and (intent["source_sha"] == sha or _prior_project_agy_job(root, intent["source_sha"])))
 
+                allow_retained_requested_launch = (
+                    params == {} and same_project and config == project_config_path and intent["source_sha"] != sha
+                    and custody_intent["config_digest"] == config_pin == pins["config_digest"]
+                    and mode == runtime._OPERATIONAL_TICK_V1
+                    and (live_health is not None or (
+                        exited_predecessor and state == "READY" and upgrade is not None and intent == prior
+                        and (pid, mode) == (upgrade["pid"], upgrade.get("mode"))
+                        and (sha, target(pins)) == (upgrade.get("target_sha"), upgrade["target"])
+                        and upgrade.keys().isdisjoint({"archive", "chrome", "prior_source_provenance", "nonce"})))
+                )
                 custody = _supervisor_retirement_custody(
                     runtime, root, owner, intent, pid, config, project=(desktop, chrome), same_project=same_project,
-                    frozen_send_custody=frozen_send_custody if same_project and selection is None else None)
+                    frozen_send_custody=frozen_send_custody if same_project and selection is None else None,
+                    allow_retained_requested_launch=allow_retained_requested_launch)
                 if custody:
                     deny(custody)
                 recheck()
