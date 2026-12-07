@@ -1518,13 +1518,21 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("PROJECT_POST_SEND_CLOCK_UNPROVEN")
                     return clock
 
-                def post_send_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN"):
-                    if url == start_url:
-                        return None
-                    chat_id = selection.reserved_chat_id(url)
-                    if chat_id is None:
-                        raise ValueError(code)
-                    return chat_id
+                def post_send_observed_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN"):
+                    if type(url) is str:
+                        slug_home = f"https://chatgpt.com/g/{selection.project_id}-ai-commerce/project"
+                        if url in (start_url, slug_home):
+                            return None
+                        route = re.split(r"[?#]", url, maxsplit=1)[0]
+                        url_component = r"(?:[a-zA-Z0-9._~!$&'()*+,;=:@/?-]|%[a-fA-F0-9]{2})*"
+                        if re.fullmatch(rf"(?:\?{url_component})?(?:#{url_component})?", url[len(route):]):
+                            route = route.removesuffix("/")
+                            chat_id = selection.reserved_chat_id(route)
+                            if chat_id is not None:
+                                return chat_id
+                            if route.startswith("https://chatgpt.com/c/") and (generic := _CHAT.fullmatch(route)):
+                                return generic[1]
+                    raise ValueError(code)
 
                 def pin_conversation(*chat_ids):
                     nonlocal pinned_chat_id
@@ -1547,18 +1555,23 @@ class LocalChromeDoorbellAdapter:
                         if commitment != document:
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
                         current_url = page.url
-                        transition = target_url != url or current_url != url
-                        if transition:
-                            current_clock = post_send_clock(page)
-                            post_send_page(page)
-                            if current_clock != clock:
-                                raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                        pin_conversation(post_send_chat_id(url), post_send_chat_id(current_url),
-                                         post_send_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN"))
-                        if transition:
-                            # The pinned document straddled exact representations of the same chat.
-                            return None
-                        return commitment, clock
+                        chat_ids = None
+                        if target_url == url == current_url:
+                            chat_id = selection.reserved_chat_id(url)
+                            if chat_id is not None:
+                                pin_conversation(chat_id)
+                                return commitment, clock
+                            chat_ids = (post_send_observed_chat_id(url),)
+                        current_clock = post_send_clock(page)
+                        post_send_page(page)
+                        if current_clock != clock:
+                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        if chat_ids is None:
+                            chat_ids = (post_send_observed_chat_id(url), post_send_observed_chat_id(current_url),
+                                        post_send_observed_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN"))
+                        # Inconclusive samples still bind any conversation ID across the readback window.
+                        pin_conversation(*chat_ids)
+                        return None
 
                     clock = page.evaluate(_DOCUMENT_CLOCK)
                     if type(clock) not in (float, int) or not 0 < clock < 2**53:
