@@ -13721,6 +13721,10 @@ def test_registered_issue_head_wakes_once_with_fourteen_frozen_reservations(ordi
     assert all(json.loads(row[3])["native_staging"] for row in original)
     diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     historical_diagnostic = diagnostic_path.read_bytes()
+    journal_before_read = f.journal.path.read_bytes()
+    assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_CLEAR"
+    assert f.journal.path.read_bytes() == journal_before_read and wake_rows() == original
+    assert diagnostic_path.read_bytes() == historical_diagnostic
     sent, effects, connections, diagnostic_writes = [], [], [], []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
     doorbell = r.cdp_doorbell
@@ -13960,6 +13964,57 @@ def test_ordinary_issue_discovery_holds_on_journal_read_error(ordinary_project_i
         result = r._registered_result(lambda: r._stage_project_issue(f.runtime(), cursor, lambda: False))
     assert result.code == "JOURNAL_CORRUPT" and issue["url"] not in f.calls
     assert r._stage_project_issue(f.runtime(), cursor, lambda: False).code == r._ISSUE_ACCEPTED
+
+
+def test_chrome_launch_observation_requires_verified_absence_and_registration(project_issue_ingress):
+    f = project_issue_ingress
+    absent = r.Journal(f.journal.path.with_name("missing.sqlite3"), f.root)
+    assert absent._chrome_launch_observation(f.registration, f.owner) == "JL_ABSENT"
+    assert not absent.path.exists()
+    for suffix in (".lock", "-journal", "-wal", "-shm"):
+        sidecar = absent.path.with_name(absent.path.name + suffix)
+        sidecar.write_bytes(b"unverified")
+        assert absent._chrome_launch_observation(f.registration, f.owner) == "JL_UNKNOWN"
+        assert sidecar.read_bytes() == b"unverified" and not absent.path.exists()
+        sidecar.unlink()
+    # The registered version-two fixture has no Chrome table.
+    before = f.journal.path.read_bytes()
+    assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_ABSENT"
+    assert f.journal._chrome_launch_observation(f.registration, "wrong principal") == "JL_UNKNOWN"
+    other = replace(f.registration, source_sha="f" * 40)
+    assert f.journal._chrome_launch_observation(other, f.owner) == "JL_UNKNOWN"
+    assert f.journal.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["busy", "wal", "malformed", "extra-row", "missing-row", "missing-table",
+                                  "wrong-ddl", "version-two-with-table", "wrong-version"])
+def test_chrome_launch_observation_fails_closed_without_writing(project_issue_ingress, fault):
+    f = project_issue_ingress
+    path = f.journal.path
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        txn.write_chrome({"scope": None, "process": None, "launch": "UNKNOWN"}, migrate=True)
+
+    edits = {
+        "malformed": ("UPDATE chrome_lifecycle SET record='{\"launch\":null,\"launch\":null}'",),
+        "extra-row": ("PRAGMA ignore_check_constraints=ON", "INSERT INTO chrome_lifecycle VALUES (2, '{}')"),
+        "missing-row": ("DELETE FROM chrome_lifecycle",),
+        "missing-table": ("DROP TABLE chrome_lifecycle",),
+        "wrong-ddl": ("DROP TABLE chrome_lifecycle", "CREATE TABLE chrome_lifecycle (singleton, record)"),
+        "version-two-with-table": ("PRAGMA user_version=2",),
+        "wrong-version": ("PRAGMA user_version=4",),
+        "wal": ("PRAGMA journal_mode=WAL",),
+    }
+    with closing(sqlite3.connect(path, timeout=0)) as db, db:
+        for stmt in edits.get(fault, ()):
+            db.execute(stmt).fetchall()
+    before = path.read_bytes()
+    files = set(path.parent.iterdir())
+    lock = closing(sqlite3.connect(path, timeout=0)) if fault == "busy" else nullcontext()
+    with lock as db:
+        if db is not None:
+            db.execute("BEGIN EXCLUSIVE")
+        assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_UNKNOWN"
+    assert set(path.parent.iterdir()) == files and path.read_bytes() == before
 
 
 @pytest.mark.parametrize(("case", "code"), [
@@ -14409,7 +14464,13 @@ def test_hostops_receipt_preserves_unproven_or_unknown_custody(project_issue_ing
 def test_hostops_read_standalone_needs_no_operation_and_cannot_prove_a_write(project_issue_ingress):
     f = project_issue_ingress
     read = f.bind(operation="wakehub_supervisor_task_probe")
-    receipt = f.publish(read)
+    receipt = f.publish(read, composed_source=True)
+    receipt.row["code"] = (
+        "TASK_INSTANCE_PRESENT+ACTIVE_READ_CHECKS_COMPLETE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"
+        "+ACTIVE_CONFIG_MATCH+CHROME_OWNED+GIT_HISTORY_REHASHED+ACTIVE_CUSTODY_READ_ONLY"
+        "+LP_ABSENT+TP_PRESENT+PS_REQUESTED+JL_UNKNOWN_EFFECT"
+    )
+    receipt.refresh()
     accepted = read.submit(receipt_comment_id=703)
     assert accepted.classification == "RECORD_ONLY" and accepted.operation is None and accepted.receipt_sha256
     assert f.outbox(read.execution_id) == []

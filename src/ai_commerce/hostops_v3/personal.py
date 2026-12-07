@@ -1299,6 +1299,14 @@ _SUPERVISOR_ACTIVE_SOURCE_CODES = _SUPERVISOR_SOURCE_PROBE_STAGES | {
 _SUPERVISOR_ACTIVE_CUSTODY_CODES = _SUPERVISOR_RETIREMENT_HOLDS | {
     "ACTIVE_CUSTODY_CLEAR", "ACTIVE_CUSTODY_CHECK_SKIPPED", "ACTIVE_ENROLLMENT_UNVERIFIED",
 }
+_SUPERVISOR_PROJECT_READ_CUSTODY_CODES = frozenset({"ACTIVE_CUSTODY_READ_ONLY", "ACTIVE_ENROLLMENT_UNVERIFIED"})
+_SUPERVISOR_PROJECT_READ_SOURCE_CODES = frozenset({"CURRENT_SOURCE_EXACT", "GIT_HISTORY_REHASHED"})
+_SUPERVISOR_PROJECT_READ_SUFFIX_CODES = (
+    frozenset({"LP_ABSENT", "LP_PRESENT", "LP_UNKNOWN"}),
+    frozenset({"TP_ABSENT", "TP_PRESENT", "TP_UNKNOWN"}),
+    frozenset({"PS_ABSENT", "PS_RESERVED", "PS_REQUESTED", "PS_UNKNOWN"}),
+    frozenset({"JL_CLEAR", "JL_REQUESTED", "JL_REPORTED", "JL_UNKNOWN_EFFECT", "JL_UNKNOWN", "JL_ABSENT"}),
+)
 _SUPERVISOR_PENDING_HISTORY_CODES = frozenset({
     "HIST_NA", "HIST_NEVER_RAN", "HIST_RUNNING", "HIST_QUEUED",
     "HIST_EXIT_0", "HIST_EXIT_1", "HIST_EXIT_2", "HIST_EXIT_OTHER",
@@ -2483,14 +2491,37 @@ def _is_valid_supervisor_task_probe_code(code):
     if code in _SUPERVISOR_TASK_PROBE_CODES:
         return True
     parts = code.split("+")
-    if len(parts) in (6, 10) and parts[0] in _SUPERVISOR_TASK_BASE_CODES:
+    if len(parts) in (6, 10, 14) and parts[0] in _SUPERVISOR_TASK_BASE_CODES:
         task, stage, run, mutex, health, upgrade = parts[:6]
-        return (task in _SUPERVISOR_TASK_BASE_CODES and stage in _SUPERVISOR_ACTIVE_PROBE_STAGES
-                and run in _SUPERVISOR_PENDING_RUN_CODES and mutex in _SUPERVISOR_PENDING_MUTEX_CODES
-                and health in _SUPERVISOR_PENDING_HEALTH_CODES and upgrade in _SUPERVISOR_UPGRADE_PROBE_CODES
-                and (len(parts) == 6 or (parts[6] in _SUPERVISOR_ACTIVE_CONFIG_CODES
-                     and parts[7] in _SUPERVISOR_BROWSER_RESULTS and parts[8] in _SUPERVISOR_ACTIVE_SOURCE_CODES
-                     and parts[9] in _SUPERVISOR_ACTIVE_CUSTODY_CODES)))
+        if (stage not in _SUPERVISOR_ACTIVE_PROBE_STAGES or run not in _SUPERVISOR_PENDING_RUN_CODES
+                or mutex not in _SUPERVISOR_PENDING_MUTEX_CODES or health not in _SUPERVISOR_PENDING_HEALTH_CODES
+                or upgrade not in _SUPERVISOR_UPGRADE_PROBE_CODES):
+            return False
+        if len(parts) == 6:
+            return True
+        config, browser, source, custody = parts[6:10]
+        if browser not in _SUPERVISOR_BROWSER_RESULTS:
+            return False
+        if len(parts) == 10:
+            return (config in _SUPERVISOR_ACTIVE_CONFIG_CODES and source in _SUPERVISOR_ACTIVE_SOURCE_CODES
+                    and custody in _SUPERVISOR_ACTIVE_CUSTODY_CODES)
+        if stage in _SUPERVISOR_UPGRADE_PROBE_CODES - {"UPGRADE_ABSENT"}:
+            if stage != upgrade:
+                return False
+        elif source == "CURRENT_SOURCE_EXACT":
+            if stage not in {"ACTIVE_READ_CHECKS_COMPLETE", "CHROME_OBSERVATION_HOLD"}:
+                return False
+        elif custody == "ACTIVE_ENROLLMENT_UNVERIFIED":
+            if stage != custody:
+                return False
+        elif stage not in {"ACTIVE_READ_CHECKS_COMPLETE", "ACTIVE_CHROME_UNVERIFIED"}:
+            return False
+        return (len(code) <= 512 and task == "TASK_INSTANCE_PRESENT" and run == "RUN_MATCH"
+                and config == "ACTIVE_CONFIG_MATCH" and source in _SUPERVISOR_PROJECT_READ_SOURCE_CODES
+                and browser != "LOCAL_CONFIG_CHANGED"
+                and custody in _SUPERVISOR_PROJECT_READ_CUSTODY_CODES
+                and (source != "CURRENT_SOURCE_EXACT" or custody == "ACTIVE_CUSTODY_READ_ONLY")
+                and all(value in allowed for value, allowed in zip(parts[10:], _SUPERVISOR_PROJECT_READ_SUFFIX_CODES)))
     if len(parts) not in (9, 10):
         return False
     prefix, verdict, task_code, pending_shape, mutex_state, health_state, run_state, history_code, log_code = parts[:9]
@@ -3060,6 +3091,33 @@ def _probe_protected_supervisor_config(event):
     return _probe_protected_supervisor_read(event, _SUPERVISOR_CONFIG_PROBE, inspect)
 
 
+def _read_project_launch_custody(runtime, acquisition, project):
+    def marker(reader):
+        try:
+            state = reader()
+            return state if state in ("ABSENT", "PRESENT") else "UNKNOWN"
+        except Exception:
+            return "UNKNOWN"
+
+    def markers():
+        launch = marker(lambda: acquisition._clean_pending_marker("LaunchPending"))
+        task = marker(acquisition._clean_autostart_marker)
+        raw = None
+        try:
+            raw = runtime._supervisor_deployment_value(runtime._PROJECT_SETUP_START)
+            setup = "ABSENT" if raw is None else runtime._project_setup_record(raw)["phase"]
+        except Exception:
+            setup = "UNKNOWN"
+        return launch, task, (setup, raw)
+
+    launch, task, setup = markers()
+    journal = project.journal._chrome_launch_observation(project.registration, project.principal)
+    latest_launch, latest_task, latest_setup = markers()
+    return (f"LP_{launch}" if launch == latest_launch else "LP_UNKNOWN",
+            f"TP_{task}" if task == latest_task else "TP_UNKNOWN",
+            f"PS_{setup[0]}" if setup == latest_setup else "PS_UNKNOWN", journal)
+
+
 def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, arguments, identity, task_code,
                                  *, prior_arguments):
     """Project bounded task, custody, source and browser observations together."""
@@ -3109,6 +3167,7 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
     custody = "ACTIVE_CUSTODY_CHECK_SKIPPED"
     task_stage = "ACTIVE_TASK_UNVERIFIED"
     eligibility = None
+    project_custody = ()
     if task_code == "TASK_INSTANCE_PRESENT" and run is not None:
         try:
             instance = _supervisor_task(acquisition, executable, arguments, root, owner,
@@ -3127,10 +3186,15 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
     if run_state == "RUN_MATCH" and owner_drift is None:
         config = None
         deployment_only = "comment" in run
+
+        def selected_config():
+            return runtime._resolve_runtime_config(
+                root, owner=owner, observe_only=True, protected=True,
+                **({"deployment_only": True} if deployment_only else {}),
+            )
+
         try:
-            options = {"deployment_only": True} if deployment_only else {}
-            config, config_pin = runtime._resolve_runtime_config(
-                root, owner=owner, observe_only=True, protected=True, **options)
+            config, config_pin = selected_config()
             config_state = ("ACTIVE_CONFIG_PATH_MISMATCH" if run["config"] != str(config) else
                             "ACTIVE_CONFIG_DIGEST_MISMATCH" if
                             runtime._project_issue_run_config_pin(config, root, owner, run) != config_pin else
@@ -3232,6 +3296,54 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
                     except Exception:
                         eligibility = "ACTIVE_TASK_PROCESS_UNVERIFIED"
 
+        project_path = owner[0] / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
+        if (health is not None and health.get("mode") == runtime._OPERATIONAL_TICK_V1
+                and project_path in (config, Path(run["config"]))):
+            mailbox_custody = custody
+            if custody == "ACTIVE_CUSTODY_CLEAR":
+                custody = "ACTIVE_CUSTODY_CHECK_SKIPPED"
+            project = None
+            if config_state == "ACTIVE_CONFIG_MATCH" and browser != "LOCAL_CONFIG_CHANGED":
+                try:
+                    raw = runtime._read_owned_json(config, root)
+                    if runtime._PROJECT_WAKE not in raw:
+                        if (selected_config() == (config, config_pin) and runtime._read_owned_json(config, root) == raw
+                                and runtime._private_identity(config) == owner[2]):
+                            custody = mailbox_custody
+                    elif deployment_only:
+                        project = runtime._read_runtime_config(config, root, registration_only=True)
+                        if runtime.digest([str(config), project.raw]) != config_pin:
+                            project = None
+                    else:
+                        chrome, observe_pin = runtime._observe_only_config(config, root, owner, lambda: False,
+                                                                          protected=True)
+                        if isinstance(chrome, runtime._SupervisorChrome) and observe_pin == config_pin:
+                            project = chrome.runtime
+                except Exception:
+                    project = None
+            if (project is not None and project.principal == owner[2] and project.registration.project_only
+                    and project.project is not None and project.project.project_id == runtime.cdp_doorbell._OWNER_PROJECT_ID
+                    and project.chrome_lifecycle == "demand-start"
+                    and project.journal.path == project_path.with_name("journal.sqlite3")
+                    and source_state in _SUPERVISOR_PROJECT_READ_SOURCE_CODES
+                    and eligibility in {"ACTIVE_READ_CHECKS_COMPLETE", "ACTIVE_CHROME_UNVERIFIED",
+                                        "ACTIVE_ENROLLMENT_UNVERIFIED", "CHROME_OBSERVATION_HOLD"}):
+                project_custody = _read_project_launch_custody(runtime, acquisition, project)
+                try:
+                    config_unchanged = (selected_config() == (config, config_pin)
+                                        and runtime._project_issue_run_config_pin(config, root, owner, run) == config_pin
+                                        and runtime._read_owned_json(config, root) == project.raw
+                                        and runtime._private_identity(config) == project.principal)
+                except Exception:
+                    config_unchanged = False
+                if config_unchanged:
+                    if custody != "ACTIVE_ENROLLMENT_UNVERIFIED":
+                        custody = "ACTIVE_CUSTODY_READ_ONLY"
+                else:
+                    project_custody = ()
+                    eligibility = "ACTIVE_READ_STATE_CHANGED"
+                    config_state = "ACTIVE_CONFIG_UNVERIFIED"
+
     stage = task_stage or eligibility or run_state
     if task_code == "TASK_INSTANCE_PRESENT" and run is None:
         stage = run_state
@@ -3243,10 +3355,11 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
         stage = "ACTIVE_READ_STATE_CHANGED"
         config_state, browser = "ACTIVE_CONFIG_CHECK_SKIPPED", "CHROME_CHECK_SKIPPED"
         source_state, custody = "ACTIVE_SOURCE_CHECK_SKIPPED", "ACTIVE_CUSTODY_CHECK_SKIPPED"
+        project_custody = ()
     base = (task_code, stage, run_state, mutex_state, health_state, upgrade_state)
     if run_state != "RUN_MATCH" or owner_drift is not None:
         return "+".join(base)
-    return "+".join((*base, config_state, browser, source_state, custody))
+    return "+".join((*base, config_state, browser, source_state, custody, *project_custody))
 
 
 def _log_project_setup_start_read(runtime, acquisition, root, owner, desktop, sha, recheck_identity):

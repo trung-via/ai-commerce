@@ -349,6 +349,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
 
         for status, code in (("OBSERVED", "TASK_READY"),
                              ("OBSERVED", "TASK_INSTANCE_PRESENT"),
+                             ("OBSERVED", "TASK_INSTANCE_PRESENT+ACTIVE_READ_CHECKS_COMPLETE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT+ACTIVE_CONFIG_MATCH+CHROME_OWNED+GIT_HISTORY_REHASHED+ACTIVE_CUSTODY_READ_ONLY+LP_ABSENT+TP_PRESENT+PS_REQUESTED+JL_UNKNOWN_EFFECT"),
                              ("OBSERVED", "TASK_INSTANCE_PRESENT+CHROME_OBSERVATION_HOLD+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
                              ("OBSERVED", "TASK_INSTANCE_PRESENT+POWERSHELL_UNAVAILABLE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
                              ("OBSERVED", "TASK_INSTANCE_PRESENT+ACTIVE_SOURCE_BATCH_TIMEOUT+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"),
@@ -5490,14 +5491,19 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.state = self.instance
         self.values["Run"] = json.dumps({**self.deployment_intent(self.nonce), "instance": self.instance})
         self.publish_health(mode=self.runtime._OPERATIONAL_TICK_V1, health="CHROME_OWNED")
+        self.launch_marker = self.mock(acquisition, "_clean_pending_marker", return_value="ABSENT")
+        self.autostart_marker = self.mock(acquisition, "_clean_autostart_marker", return_value="ABSENT")
         return env, chrome_config
 
-    def assert_active_task_probe_browser(self, browser, *, stage="ACTIVE_READ_CHECKS_COMPLETE"):
+    def assert_active_task_probe_browser(self, browser, *, stage="ACTIVE_READ_CHECKS_COMPLETE", project_read=False):
         before = dict(self.values)
         receipt = self.dispatch_task_probe()
+        code = self.active_probe_code(stage, browser, "CURRENT_SOURCE_EXACT", custody=(
+            "ACTIVE_CUSTODY_READ_ONLY" if project_read else "ACTIVE_CUSTODY_CHECK_SKIPPED"))
+        if project_read:
+            code += "+LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_ABSENT"
         self.assertEqual((receipt["status"], receipt["code"]), (
-            "OBSERVED", self.active_probe_code(stage, browser, "CURRENT_SOURCE_EXACT",
-                                               custody="ACTIVE_CUSTODY_CHECK_SKIPPED"),
+            "OBSERVED", code,
         ))
         self.assertEqual(self.values, before)
         self.assertEqual(set(self.modes), {"probe", "inspect"})
@@ -5513,7 +5519,8 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         ):
             with self.subTest(stage=stage):
                 self.publish_health(health=health, **({"mode": mode} if mode is not None else {}))
-                self.assert_active_task_probe_browser("CHROME_OWNED", stage=stage)
+                self.assert_active_task_probe_browser("CHROME_OWNED", stage=stage,
+                                                      project_read=mode == runtime._OPERATIONAL_TICK_V1)
 
     def test_task_probe_comment_bound_run_uses_separate_deployment_and_observation_pins(self):
         env, _ = self.stage_active_project_task_probe()
@@ -5546,8 +5553,155 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
             with self.subTest(case=case):
                 snapshot.reset_mock()
                 snapshot.return_value = (state, provenance, pending)
-                self.assert_active_task_probe_browser(browser)
+                self.assert_active_task_probe_browser(browser, project_read=True)
                 snapshot.assert_called_once_with(hostops=True)
+
+    def create_project_task_probe_journal(self):
+        runtime = self.runtime
+        path = self.config.with_name("journal.sqlite3")
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(f"PRAGMA application_id={runtime._APP_ID}")
+            db.execute("PRAGMA user_version=3")
+            db.execute(runtime._TABLES["identity"])
+            db.execute(runtime._TABLES["events"])
+            db.execute("INSERT INTO identity VALUES (1, ?, ?)",
+                       (self.owner[2], json.dumps(asdict(self.project_registration))))
+            db.execute(runtime._CHROME_TABLE)
+            db.execute("INSERT INTO chrome_lifecycle VALUES (1, ?)",
+                       (json.dumps({"scope": "1" * 64, "process": None, "launch": None}),))
+        return path
+
+    def test_project_active_task_probe_reads_independent_custody_for_both_sources(self):
+        self.stage_active_project_task_probe()
+        runtime = self.runtime
+        path = self.create_project_task_probe_journal()
+        snapshot = runtime.NativeChrome9444.lifecycle_snapshot
+        reconcile = self.mock(runtime._SupervisorChrome, "_reconcile_chrome")
+        stop = self.mock(runtime, "_stop_verified_supervisor")
+        self.mock(runtime, "_demand_target", side_effect=runtime.RuntimeHold("PROJECT_CHROME_UNVERIFIED"))
+        history = self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
+        for prior, launch_marker, task_marker, setup, launch, expected in (
+            (False, "ABSENT", "ABSENT", None, "UNKNOWN", "LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_UNKNOWN_EFFECT"),
+            (False, "PRESENT", "ABSENT", None, "REQUESTED", "LP_PRESENT+TP_ABSENT+PS_ABSENT+JL_REQUESTED"),
+            (False, "ABSENT", "PRESENT", None, "REPORTED", "LP_ABSENT+TP_PRESENT+PS_ABSENT+JL_REPORTED"),
+            (False, "ABSENT", "ABSENT", "RESERVED", None, "LP_ABSENT+TP_ABSENT+PS_RESERVED+JL_CLEAR"),
+            (False, "ABSENT", "ABSENT", "REQUESTED", "UNKNOWN", "LP_ABSENT+TP_ABSENT+PS_REQUESTED+JL_UNKNOWN_EFFECT"),
+            (True, "ABSENT", "ABSENT", None, None, "LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_CLEAR"),
+            (True, "PRESENT", "PRESENT", None, "UNKNOWN", "LP_PRESENT+TP_PRESENT+PS_ABSENT+JL_UNKNOWN_EFFECT"),
+        ):
+            with self.subTest(prior=prior, markers=expected):
+                run = json.loads(self.values["Run"])
+                run.update(source_sha="2" * 40 if prior else self.sha)
+                self.values["Run"] = json.dumps(run)
+                self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, source_sha=run["source_sha"], health="CHROME_OWNED")
+                self.launch_marker.reset_mock(return_value=True)
+                self.launch_marker.return_value = launch_marker
+                self.autostart_marker.reset_mock(return_value=True)
+                self.autostart_marker.return_value = task_marker
+                if setup is None:
+                    self.values.pop(runtime._PROJECT_SETUP_START, None)
+                else:
+                    self.values[runtime._PROJECT_SETUP_START] = json.dumps({"pin": "3" * 64, "phase": setup, "after": 7})
+                record = {"scope": "1" * 64, "process": None, "launch": launch}
+                if launch == "REQUESTED":
+                    record["request"] = {"desktop": "2" * 64, "task": "3" * 64, "after": 7}
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE chrome_lifecycle SET record=?", (json.dumps(record),))
+                before, values = path.read_bytes(), dict(self.values)
+                snapshot.reset_mock()
+                self.modes.clear()
+                receipt = self.dispatch_task_probe()
+                source = "GIT_HISTORY_REHASHED" if prior else "CURRENT_SOURCE_EXACT"
+                code = self.active_probe_code("ACTIVE_READ_CHECKS_COMPLETE", "CHROME_OWNED", source,
+                                              custody="ACTIVE_CUSTODY_READ_ONLY")
+                self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", code + "+" + expected))
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(self.values, values)
+                self.assertEqual(self.state, self.instance)
+                self.assertEqual(self.modes, ["probe", "inspect"] + (["prove_upgrade"] if prior else []))
+                self.assertEqual(self.launch_marker.call_args_list, [call("LaunchPending")] * 2)
+                self.assertEqual(self.autostart_marker.call_args_list, [call()] * 2)
+                observed = [call(hostops=True)]
+                if setup is not None:
+                    observed.insert(0, call(hostops=True, require_launch_identity=True, allow_starting=True))
+                self.assertEqual(snapshot.call_args_list, observed)
+
+        self.values[runtime._ENROLLMENT_RECEIPT] = "unmatched prior mailbox"
+        code = self.dispatch_task_probe()["code"]
+        self.assertEqual(code, self.active_probe_code("ACTIVE_ENROLLMENT_UNVERIFIED", "CHROME_OWNED",
+                          "GIT_HISTORY_REHASHED", custody="ACTIVE_ENROLLMENT_UNVERIFIED") + "+" + expected)
+        self.assertEqual(history.call_count, 3)
+        self.values.pop(runtime._ENROLLMENT_RECEIPT)
+        with closing(sqlite3.connect(path, timeout=0)) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            before = self.values.copy()
+            self.assertTrue(self.dispatch_task_probe()["code"].endswith(
+                "+ACTIVE_CUSTODY_READ_ONLY+LP_PRESENT+TP_PRESENT+PS_ABSENT+JL_UNKNOWN"))
+            self.assertEqual(self.values, before)
+        self.deploy_config.side_effect = runtime.RuntimeHold("LOCAL_CONFIG_INVALID")
+        code = self.dispatch_task_probe()["code"]
+        self.assertEqual(code, self.active_probe_code("ACTIVE_CONFIG_UNVERIFIED", "CHROME_CHECK_SKIPPED",
+                          "GIT_HISTORY_REHASHED", config="ACTIVE_CONFIG_UNVERIFIED",
+                          custody="ACTIVE_CUSTODY_CHECK_SKIPPED"))
+        self.assert_task_probe_has_no_effects(config_inspected=True)
+        reconcile.assert_not_called()
+        stop.assert_not_called()
+
+    def test_project_active_task_probe_suppresses_drift_without_retrying(self):
+        self.stage_active_project_task_probe()
+        runtime = self.runtime
+        path = self.create_project_task_probe_journal()
+        observe = runtime.Journal._chrome_launch_observation
+        config_before, journal_before, values_before = self.config.read_bytes(), path.read_bytes(), self.values.copy()
+        for drift in ("markers", "config", "run"):
+            with self.subTest(drift=drift):
+                self.config.write_bytes(config_before)
+                self.values.clear()
+                self.values.update(values_before)
+                self.launch_marker.side_effect = ["ABSENT", "PRESENT"] if drift == "markers" else None
+                self.autostart_marker.side_effect = OSError("PRIVATE") if drift == "markers" else None
+
+                def change(journal, registration, principal):
+                    state = observe(journal, registration, principal)
+                    if drift == "config":
+                        self.config.write_text(json.dumps({**json.loads(config_before), "chrome_lifecycle": "paused"}),
+                                               encoding="utf-8")
+                    elif drift == "run":
+                        self.values["Run"] += " "
+                    else:
+                        self.values[runtime._PROJECT_SETUP_START] = json.dumps({"pin": "3" * 64, "phase": "RESERVED",
+                                                                               "after": 7})
+                    return state
+
+                with patch.object(runtime.Journal, "_chrome_launch_observation", autospec=True, side_effect=change) as read:
+                    receipt = self.dispatch_task_probe()
+                read.assert_called_once()
+                self.assertEqual(receipt["status"], "OBSERVED")
+                parts = receipt["code"].split("+")
+                if drift == "markers":
+                    self.assertEqual(parts[9:], ["ACTIVE_CUSTODY_READ_ONLY", "LP_UNKNOWN", "TP_UNKNOWN", "PS_UNKNOWN",
+                                                 "JL_CLEAR"])
+                else:
+                    self.assertEqual(parts[1], "ACTIVE_READ_STATE_CHANGED")
+                    self.assertEqual((len(parts), parts[9]), (10, "ACTIVE_CUSTODY_CHECK_SKIPPED"))
+                self.assertEqual(path.read_bytes(), journal_before)
+        self.assert_task_probe_has_no_effects(config_inspected=True)
+
+    def test_project_active_task_probe_code_accepts_only_bounded_positional_enums(self):
+        browser = max(hostops._SUPERVISOR_BROWSER_RESULTS - {"LOCAL_CONFIG_CHANGED"}, key=len)
+        code = self.active_probe_code("ACTIVE_READ_CHECKS_COMPLETE", browser, "CURRENT_SOURCE_EXACT",
+                                      health=max(hostops._SUPERVISOR_PENDING_HEALTH_CODES, key=len),
+                                      custody="ACTIVE_CUSTODY_READ_ONLY") + "+LP_PRESENT+TP_PRESENT+PS_REQUESTED+JL_UNKNOWN_EFFECT"
+        self.assertLessEqual(len(code.encode("ascii")), 512)
+        self.assertTrue(hostops._is_valid_supervisor_task_probe_code(code))
+        for rejected in (
+            code.replace("+LP_PRESENT+TP_PRESENT", "+TP_PRESENT+LP_PRESENT"), code.replace("+TP_PRESENT", ""),
+            code.replace("JL_UNKNOWN_EFFECT", "JL_PRIVATE"), code.replace("RUN_MATCH", "RUN_ABSENT"),
+            code.replace("TASK_INSTANCE_PRESENT", "TASK_READY"), code.replace("CURRENT_SOURCE_EXACT", "ACTIVE_SOURCE_CHECK_SKIPPED"),
+            code.replace("ACTIVE_CUSTODY_READ_ONLY", "ACTIVE_CUSTODY_CLEAR"), code + "+JL_CLEAR",
+            code.replace("ACTIVE_CONFIG_MATCH", "ACTIVE_CONFIG_UNVERIFIED"),
+        ):
+            self.assertFalse(hostops._is_valid_supervisor_task_probe_code(rejected), rejected)
 
     def test_task_probe_comment_bound_run_detects_runtime_and_chrome_config_drift(self):
         env, chrome_config = self.stage_active_project_task_probe()
