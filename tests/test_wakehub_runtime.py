@@ -14461,24 +14461,57 @@ def test_hostops_receipt_preserves_unproven_or_unknown_custody(project_issue_ing
     assert pin.submit(receipt_comment_id=703) == accepted
 
 
-def test_hostops_read_standalone_needs_no_operation_and_cannot_prove_a_write(project_issue_ingress):
+@pytest.mark.parametrize("suffix", ["", "+LH_SUCCESS+LR_" + "A" * 64, "+LH_UNKNOWN_EFFECT+LR_" + "B" * 64,
+                                    "+LH_ACTIVE+LR_" + "0" * 64, "+LH_UNVERIFIED+LR_UNVERIFIED"])
+def test_hostops_read_standalone_needs_no_operation_and_cannot_prove_a_write(project_issue_ingress, suffix):
     f = project_issue_ingress
     read = f.bind(operation="wakehub_supervisor_task_probe")
     receipt = f.publish(read, composed_source=True)
-    receipt.row["code"] = (
-        "TASK_INSTANCE_PRESENT+ACTIVE_READ_CHECKS_COMPLETE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"
-        "+ACTIVE_CONFIG_MATCH+CHROME_OWNED+GIT_HISTORY_REHASHED+ACTIVE_CUSTODY_READ_ONLY"
-        "+LP_ABSENT+TP_PRESENT+PS_REQUESTED+JL_UNKNOWN_EFFECT"
-    )
+    prefix = ("TASK_INSTANCE_PRESENT+ACTIVE_READ_CHECKS_COMPLETE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"
+              "+ACTIVE_CONFIG_MATCH+CHROME_ABSENT+GIT_HISTORY_REHASHED+ACTIVE_CUSTODY_READ_ONLY"
+              "+LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_REQUESTED")
+    receipt.row["code"] = prefix + suffix
+    pair = tuple(blob["sha"] for blob in receipt.blobs)
+    assert pair in r._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS and pair in r._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS
     receipt.refresh()
     accepted = read.submit(receipt_comment_id=703)
     assert accepted.classification == "RECORD_ONLY" and accepted.operation is None and accepted.receipt_sha256
     assert f.outbox(read.execution_id) == []
+    with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+        assert db.execute("SELECT decision_id FROM decision_demands").fetchall() == [(accepted.decision_id,)]
     write = f.bind(number=1946, operation="git_sync_main", bound=True)
     write.submit()
     with pytest.raises(r.RuntimeHold, match="HOSTOPS_COMMENT_UNPROVEN"):
         write.submit(receipt_comment_id=receipt.public["id"])
     assert f.outbox(write.execution_id)[0]["state"] == "PENDING_INTENT"
+
+
+@pytest.mark.parametrize("fault", ["length", "fake", "malformed", "mixed", "context", "oversize", "operation"])
+def test_bound_hostops_probe_rejects_invalid_launcher_evidence(project_issue_ingress, fault):
+    f = project_issue_ingress
+    deploy = fault == "operation"
+    pin = f.bind(operation=r._HOSTOPS_DEPLOY if deploy else r._HOSTOPS_PROBE, bound=deploy)
+    if deploy:
+        pin.submit()
+    before = f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+    receipt = f.publish(pin, composed_source=True)
+    prefix = ("TASK_INSTANCE_PRESENT+ACTIVE_READ_CHECKS_COMPLETE+RUN_MATCH+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT"
+              "+ACTIVE_CONFIG_MATCH+CHROME_ABSENT+CURRENT_SOURCE_EXACT+ACTIVE_CUSTODY_READ_ONLY"
+              "+LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_REQUESTED")
+    suffix = "+LH_SUCCESS+LR_" + "A" * 64
+    receipt.row["code"] = {
+        "length": prefix + "+LR_" + "A" * 64,
+        "fake": prefix + "+UNRELATED+TOKENS",
+        "malformed": prefix + suffix[:-1] + "G",
+        "mixed": prefix + "+LH_UNVERIFIED+LR_" + "A" * 64,
+        "context": prefix.replace("CHROME_ABSENT", "CHROME_OWNED") + suffix,
+        "oversize": prefix + suffix + "A" * 512,
+        "operation": prefix + suffix,
+    }[fault]
+    receipt.refresh()
+    with pytest.raises(r.RuntimeHold, match="HOSTOPS_BOUND_RECEIPT_INVALID"):
+        pin.submit(receipt_comment_id=703)
+    assert f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner) == before
 
 
 @pytest.mark.parametrize(("attempt", "health_only", "classification"), [

@@ -5283,13 +5283,18 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.approval = event("read", "wakehub_supervisor_task_probe", {})
         return self.dispatch(mode="read")
 
-    def assert_task_probe_has_no_effects(self, *, pending_inspected=False, config_inspected=False):
+    def assert_task_probe_has_no_effects(self, *, pending_inspected=False, config_inspected=False,
+                                         user_config_inspected=False):
         if not pending_inspected and not config_inspected:
             self.runtime._supervisor_active.assert_not_called()
         self.runtime._supervisor_slot.assert_not_called()
         if not config_inspected:
             self.config_read.assert_not_called()
-        self.user_config.assert_not_called()
+        if user_config_inspected:
+            self.user_config.assert_called()
+            self.assertEqual(self.user_config.call_args_list, [call(self.owner[0])] * self.user_config.call_count)
+        else:
+            self.user_config.assert_not_called()
         self.store.assert_not_called()
         self.spawn.assert_not_called()
         self.launch.assert_not_called()
@@ -7579,7 +7584,7 @@ $out | ConvertTo-Json -Compress
     def test_project_deploy_retains_frozen_rows_from_the_deployed_native_sender(self):
         self._assert_project_deploy_retains_frozen_agy_rows("deployed-native")
 
-    def stage_requested_launch_replacement(self):
+    def stage_requested_launch_replacement(self, *, task_probe=False):
         journal, _, _ = self.stage_same_source_project_transition(browser_absent=True)
         self.stage_project_transition_journals(journal)
         runtime = self.runtime
@@ -7616,7 +7621,7 @@ $out | ConvertTo-Json -Compress
 
         @contextmanager
         def launch_slot():
-            self.assertIn(runtime._SUPERVISOR_TICK_MUTEX, slots)
+            self.assertEqual(runtime._SUPERVISOR_TICK_MUTEX in slots, not task_probe)
             with slot("chrome-launch"):
                 yield
 
@@ -7629,7 +7634,10 @@ $out | ConvertTo-Json -Compress
                 self.assertIn("chrome-launch", slots)
                 self.assertEqual(argv[0], str(shell))
                 self.assertEqual(env["AI_COMMERCE_TASK_ARGUMENTS"], arguments)
+                self.assertEqual(acquisition._clean_demand_action_pin(
+                    Path(env["AI_COMMERCE_TASK_GUI"]), env["AI_COMMERCE_TASK_ARGUMENTS"]), pin)
                 self.assertEqual(env["AI_COMMERCE_TASK_PROJECT_SETUP_AFTER"], str(after))
+                self.assertEqual(env["AI_COMMERCE_TASK_PROJECT_LAUNCHER_RESULT_ONLY"], "1")
                 self.assertEqual(env["AI_COMMERCE_TASK_PROJECT_OWNED_RECONCILE"], "1")
                 self.assertEqual((env["AI_COMMERCE_TASK_INSTALL"], env["AI_COMMERCE_TASK_START_SESSION"]), ("0", ""))
                 return SimpleNamespace(returncode=0, stdout=task_read(self.state))
@@ -7660,6 +7668,159 @@ $out | ConvertTo-Json -Compress
                     native_staging=staged, payload_sha256=runtime.bytes_digest(doorbell.canonical_bytes))
                 runtime._write_project_wake(txn, packet, row, start=True)
         return journal, task_read, frozen
+
+    def stage_requested_launch_task_probe(self):
+        runtime = self.runtime
+        lifecycle_snapshot = runtime.NativeChrome9444.lifecycle_snapshot
+        journal, task_read, frozen = self.stage_requested_launch_replacement(task_probe=True)
+        absent = runtime.NativeChrome9444.lifecycle_snapshot.return_value[:2]
+        self.mock(runtime.NativeChrome9444, "lifecycle_snapshot", new=lifecycle_snapshot)
+        self.mock(runtime.NativeChrome9444, "_owner_snapshot", return_value=absent)
+        self.probe_state = "TASK_INSTANCE_PRESENT"
+        self.launch_marker = self.mock(acquisition, "_clean_pending_marker", return_value="ABSENT")
+        self.mock(acquisition, "_clean_autostart_marker", return_value="ABSENT")
+        for owner, names in (
+            (runtime, ("_ready_demand_task", "_run_project_wake", "_verify_project_journal")),
+            (runtime._SupervisorChrome, ("_acquire_chrome", "_reconcile_chrome")),
+            (runtime.LocalChromeDoorbellAdapter, ("project_decision_ui",)),
+            (runtime.Journal, ("locked", "_record_decision_demand")),
+            (acquisition, ("_clean_record_pending",)),
+        ):
+            for name in names:
+                forbidden = self.mock(owner, name, side_effect=AssertionError(name))
+                self.addCleanup(forbidden.assert_not_called)
+        self.addCleanup(frozen.assert_not_called)
+        self.addCleanup(self.stop.assert_not_called)
+        self.addCleanup(self.assert_task_probe_has_no_effects, config_inspected=True, user_config_inspected=True)
+        return journal, task_read
+
+    def test_project_task_probe_projects_stable_requested_launcher_history(self):
+        journal, task_read = self.stage_requested_launch_task_probe()
+        runtime = self.runtime
+        _, observation_pin = self.read_observe_config(self.config, self.workspace, self.owner, lambda: False,
+                                                      protected=True)
+        self.assertNotEqual(observation_pin, self.config_pin)
+        with closing(sqlite3.connect(journal)) as db, db:
+            db.execute("UPDATE chrome_lifecycle SET record = record || ' '")
+            raw, = db.execute("SELECT CAST(record AS BLOB) FROM chrome_lifecycle").fetchone()
+            rows = db.execute("SELECT record FROM project_wakes").fetchall()
+        self.assertEqual(len(rows), 14)
+        digest = hashlib.sha256(raw).hexdigest().upper()
+        before = journal.read_bytes()
+        for native, outcome, historical, health, reads in (
+            (b"READY HIST_EXIT_0 SUCCESS", f"LH_SUCCESS+LR_{digest}", False, "CHROME_ABSENT", 2),
+            (b"READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT", f"LH_UNKNOWN_EFFECT+LR_{digest}", True,
+             "CHROME_ABSENT", 2),
+            (b"ACTIVE HIST_RUNNING UNKNOWN", f"LH_ACTIVE+LR_{digest}", False, "CHROME_OBSERVATION_HOLD", 2),
+            (b"READY HIST_EXIT_OTHER PROFILE_LOCKED", "LH_UNVERIFIED+LR_UNVERIFIED", False, "CHROME_ABSENT", 1),
+            (b"ACTIVE HIST_UNAVAILABLE UNKNOWN", "LH_UNVERIFIED+LR_UNVERIFIED", False, "CHROME_ABSENT", 1),
+        ):
+            with self.subTest(outcome=outcome):
+                run = self.prior if historical else dict(self.prior, source_sha=self.sha, source_digest=self.source)
+                self.values["Run"] = json.dumps(run)
+                self.publish_health(source_sha=run["source_sha"], source_digest=run["source_digest"],
+                                    mode=runtime._OPERATIONAL_TICK_V1, health=health)
+                task_read.reset_mock()
+                task_read.return_value = native
+                values = self.values.copy()
+                result = self.dispatch_task_probe()
+                stage = "CHROME_OBSERVATION_HOLD" if health == "CHROME_OBSERVATION_HOLD" else "ACTIVE_READ_CHECKS_COMPLETE"
+                source = "GIT_HISTORY_REHASHED" if historical else "CURRENT_SOURCE_EXACT"
+                prefix = self.active_probe_code(stage, "CHROME_ABSENT", source, custody="ACTIVE_CUSTODY_READ_ONLY")
+                self.assertEqual((result["status"], result["code"]), (
+                    "OBSERVED", f"{prefix}+LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_REQUESTED+{outcome}",
+                ))
+                self.assertEqual(task_read.call_args_list, [call(self.instance)] * reads)
+                self.assertEqual(self.values, values)
+                self.assertNotIn(json.loads(raw)["request"]["task"], json.dumps(result))
+                self.assertEqual(journal.read_bytes(), before)
+
+    def test_project_task_probe_refuses_unstable_or_unavailable_launcher_history(self):
+        journal, task_read = self.stage_requested_launch_task_probe()
+        browser = self.runtime.NativeChrome9444._owner_snapshot
+        absent = browser.return_value
+        config_path = absent[1][3].config_path
+        config, chrome_config, database = self.config.read_bytes(), config_path.read_bytes(), journal.read_bytes()
+        values = self.values.copy()
+        slot = acquisition._clean_supervisor_slot.side_effect
+        with closing(sqlite3.connect(journal)) as db:
+            saved = json.loads(db.execute("SELECT record FROM chrome_lifecycle").fetchone()[0])
+
+        def change_record(raw):
+            with closing(sqlite3.connect(journal)) as db, db:
+                db.execute("UPDATE chrome_lifecycle SET record=?", (raw,))
+
+        for fault, suffix, reads in (
+            ("owned", "+JL_REQUESTED", 0), ("marker-before", "+JL_REQUESTED", 0),
+            ("missing", "+JL_ABSENT", 0), ("corrupt", "+JL_UNKNOWN", 0), ("wal", "+JL_UNKNOWN", 0),
+            ("pin", "+LH_UNVERIFIED+LR_UNVERIFIED", 0), ("busy", "+LH_UNVERIFIED+LR_UNVERIFIED", 0),
+            ("timeout", "+LH_UNVERIFIED+LR_UNVERIFIED", 1), ("history", "+LH_UNVERIFIED+LR_UNVERIFIED", 2),
+            ("marker", "+LH_UNVERIFIED+LR_UNVERIFIED", 2), ("snapshot", "+LH_UNVERIFIED+LR_UNVERIFIED", 2),
+            ("record", "+LH_UNVERIFIED+LR_UNVERIFIED", 2), ("observation-pin", "+LH_UNVERIFIED+LR_UNVERIFIED", 2),
+            ("deployment-pin", None, 2), ("run", None, 2), ("upgrade", None, 2), ("start", None, 2),
+        ):
+            with self.subTest(fault=fault):
+                self.values.clear()
+                self.values.update(values)
+                self.config.write_bytes(config)
+                config_path.write_bytes(chrome_config)
+                journal.write_bytes(database)
+                browser.return_value = absent
+                self.launch_marker.side_effect = None
+                self.launch_marker.return_value = "ABSENT"
+                acquisition._clean_supervisor_slot.side_effect = slot
+                task_read.reset_mock()
+                if fault == "owned":
+                    browser.return_value = ("OWNED", *absent[1:])
+                elif fault == "marker-before":
+                    self.launch_marker.side_effect = ["ABSENT", "PRESENT"]
+                elif fault == "missing":
+                    journal.unlink()
+                elif fault == "corrupt":
+                    change_record("{")
+                elif fault == "wal":
+                    journal.write_bytes(database[:18] + b"\x02\x02" + database[20:])
+                elif fault == "pin":
+                    change_record(json.dumps(dict(saved, request=dict(saved["request"], task="0" * 64))))
+                elif fault == "busy":
+                    acquisition._clean_supervisor_slot.side_effect = acquisition._Clean9444Hold("SUPERVISOR_ACTIVE")
+
+                def task_response(_):
+                    if task_read.call_count == 1:
+                        if fault == "timeout":
+                            raise subprocess.TimeoutExpired("PRIVATE", 25)
+                        if fault == "marker":
+                            self.launch_marker.return_value = "PRESENT"
+                        elif fault == "record":
+                            change_record(json.dumps(saved) + "  ")
+                        elif fault == "snapshot":
+                            browser.return_value = ("ABSENT", (*absent[1][:-1], "b" * 64))
+                        elif fault == "observation-pin":
+                            raw = json.loads(chrome_config)
+                            config_path.write_text(json.dumps(dict(raw, allow_launch=not raw["allow_launch"])),
+                                                   encoding="utf-8")
+                        elif fault == "deployment-pin":
+                            self.config.write_text(json.dumps(dict(json.loads(config), chrome_lifecycle="paused")),
+                                                   encoding="utf-8")
+                        elif fault == "run":
+                            self.values["Run"] += " "
+                        elif fault == "upgrade":
+                            self.values["UpgradePending"] = "changed"
+                        elif fault == "start":
+                            self.values["StartPending"] = "changed"
+                    elif fault == "history":
+                        return b"READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
+                    return b"READY HIST_EXIT_0 SUCCESS"
+
+                task_read.side_effect = task_response
+                result = self.dispatch_task_probe()["code"]
+                if suffix is None:
+                    self.assertNotIn("+JL_", result)
+                else:
+                    self.assertTrue(result.endswith(suffix), result)
+                self.assertEqual(task_read.call_count, reads)
+                self.assertFalse(journal.with_name(journal.name + "-wal").exists())
+                self.assertFalse(journal.with_name(journal.name + "-shm").exists())
 
     def test_project_deploy_carries_requested_launch_and_fourteen_frozen_rows(self):
         journal, task_read, _ = self.stage_requested_launch_replacement()
