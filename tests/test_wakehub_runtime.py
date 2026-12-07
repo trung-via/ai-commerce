@@ -5866,8 +5866,8 @@ def test_supervisor_revalidates_custody_after_demand_reservation(supervisor, mon
     if drift == "journal-registration":
         write_chrome = r._SQLiteTransaction.write_chrome
 
-        def drift_after_reservation(txn, record, *, migrate=False):
-            write_chrome(txn, record, migrate=migrate)
+        def drift_after_reservation(txn, record, **options):
+            write_chrome(txn, record, **options)
             if record["launch"] == "UNKNOWN" and record["request"] is not None:
                 registration = replace(i["registration"], source_sha="b" * 40)
                 # Keep the active PERSIST rollback journal under the same connection.
@@ -14717,6 +14717,291 @@ def test_supervisor_requested_launch_retirement_proves_exact_read_only_quiescenc
     assert not tick_held
     demand_start.assert_not_called()
     assert not s.requests
+
+
+@pytest.mark.parametrize("fault", [None, "hash", "active", "unknown-history", "history-drift", "marker-drift",
+                                   "owner-drift", "config-drift", "action-pin", "before-commit", "after-commit",
+                                   "unknown-runex", "no-call", "owned-unknown"])
+def test_protected_project_launch_lifecycle_preserves_frozen_custody(
+        project_wake, project_ef02_ingress, synthetic_project_activation, monkeypatch, fault):
+    work, ef02, f = project_wake, project_ef02_ingress, synthetic_project_activation
+    s, acq = f.supervisor, r.chrome_acquisition
+    assert f.activate() == r._PROJECT_ACTIVATED
+    monkeypatch.setattr(r, "_owned_chrome_process", work.owned_chrome_process)
+    now = int(r._timestamp("2026-12-07T07:00:00Z")) * 1_000_000_000
+    monkeypatch.setattr(r, "time_ns", lambda: now)
+    config = json.loads(f.config.read_bytes())
+    issue_scope = {"repository_id": ef02.repo["id"], "creator_id": ef02.repo["owner"]["id"],
+                   "title_prefix": "[WAKEHUB R6] ", "not_before": "2026-12-01T00:00:00Z"}
+    config["ui_delivery"].update(standing_issue=issue_scope, standing_ef02=ef02.raw["ui_delivery"]["standing_ef02"])
+    s.i["save"](f.config, config)
+    runtime = r._read_runtime_config(f.config, f.root)
+    journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
+    selection = runtime.project
+    scope = r._chrome_scope(f.owner[0], sid, f.env)
+    pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    deployment = dict(source_sha=registration.source_sha, source_digest="a" * 64, config_digest=pin,
+                      desktop=f.desktop, session=f.owner[1], sid=sid, config=str(f.config), nonce="a" * 32, comment=23)
+    f.deployment["Run"] = json.dumps(dict(deployment, instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52"))
+    monkeypatch.setattr(r, "_deployment_health", lambda *_a, **_k: (lambda _: None, lambda *_: None))
+    receiver = r._supervisor_slot
+    held = set()
+
+    @contextmanager
+    def tick_slot(name=r._SUPERVISOR_MUTEX):
+        if name == r._SUPERVISOR_MUTEX:
+            with receiver():
+                yield
+        else:
+            assert name == r._SUPERVISOR_TICK_MUTEX and s.slot.active and not held
+            held.add(name)
+            try:
+                yield
+            finally:
+                held.remove(name)
+
+    monkeypatch.setattr(r, "_supervisor_slot", tick_slot)
+    native_slot = acq._clean_supervisor_slot
+
+    @contextmanager
+    def launch_slot():
+        assert "launch" not in held
+        with native_slot():
+            held.add("launch")
+            try:
+                yield
+            finally:
+                held.remove("launch")
+
+    monkeypatch.setattr(acq, "_clean_supervisor_slot", launch_slot)
+    api = f"{r._API}/repos/{r.REPOSITORY}"
+    rows = []
+    issues = {}
+
+    def issue(number, created_at):
+        url = f"{api}/issues/{number}"
+        value = dict(id=9000 + number, number=number, title=issue_scope["title_prefix"] + str(number),
+                     body="Review the attached evidence", state="open", user=ef02.repo["owner"], url=url,
+                     html_url=f"https://github.com/{r.REPOSITORY}/issues/{number}", repository_url=api,
+                     created_at=created_at)
+        issues[url] = value
+        return value
+
+    def read_issue(url, token, *, timeout):
+        assert token and 0 < timeout <= 15
+        if url == api:
+            return ef02.repo
+        if url.startswith(api + "/issues?"):
+            query = parse_qs(urlsplit(url).query)
+            return sorted(rows, key=lambda row: row["created_at"], reverse=query["direction"] == ["desc"])[:5]
+        return issues[url]
+
+    monkeypatch.setattr(r.GitHubIssueCreatedSource, "_read_json", staticmethod(read_issue))
+    s.set_owned(False)
+    target, candidates = r._demand_target(f.owner, f.env, project_root=f.root)
+    task = r._ready_demand_task(f.owner, target, candidates)
+    filetime = now // 100 + 116444736000000000
+    saved = dict(scope=scope, process=None, launch="REQUESTED", request={
+        "desktop": f.desktop, "task": "e" * 64 if fault == "action-pin" else task, "after": filetime - 10_000_000,
+    })
+    # Activation installs the config. Initialize its journal before simulating retained work.
+    with journal.locked(registration) as (txn, data):
+        txn.write_chrome(saved, migrate="chrome" not in data)
+
+    # Match the R5 custody fixture: possible Sends and native-staged drafts.
+    browser = (digest([scope, f.desktop]), "b" * 64, 125)
+    for index in range(14):
+        prior = issue(2400 + index, f"2026-12-06T00:00:{index:02d}Z")
+        rows[:] = [prior]
+        assert r._stage_project_issue(runtime, {}, lambda: False).code == r._ISSUE_ACCEPTED
+        with journal.locked(registration, execution_owner=sid) as (txn, _):
+            db = txn.connection
+            decision_id, = db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid DESC LIMIT 1").fetchone()
+            packet = r._project_packet(txn, journal._read_decision_demand(db, decision_id))
+            message = r._ProjectDoorbell.for_packet(
+                registration.binding, selection, r._ProjectReservation.id_for(packet, selection), packet,
+                continuation=r._project_wake_preview(db, registration, packet))
+            staged = index >= 11
+            row = r._ProjectReservation(selection, "PRE_SEND" if staged else "SEND_RESERVED", document=digest(index),
+                                        opening=True, browser=browser, native_staging=staged,
+                                        payload_sha256=r.bytes_digest(message.canonical_bytes))
+            r._write_project_wake(txn, packet, row, start=True, create_table=index == 0)
+
+    def read_rows():
+        with journal._registered_snapshot(registration, sid) as (db, _, _, _):
+            return db.execute("SELECT w.*, p.execution_id, p.checkpoint, p.context FROM project_wakes w "
+                              "JOIN continuity_packets p USING(packet_id) ORDER BY w.rowid").fetchall()
+
+    def read_chrome():
+        with journal._registered_snapshot(registration, sid) as (db, _, _, _):
+            return db.execute("SELECT CAST(record AS BLOB) FROM chrome_lifecycle").fetchone()[0]
+
+    original_rows, original_raw = read_rows(), read_chrome()
+    monkeypatch.setattr(r, "_LEGACY_PROJECT_LAUNCH_SHA256", "f" * 64 if fault == "hash" else r.bytes_digest(original_raw))
+    transport = acq.subprocess.run
+    histories = []
+    launches = []
+
+    def native(argv, *, env, input=None, **options):
+        if env.get("AI_COMMERCE_TASK_PROJECT_OWNED_RECONCILE"):
+            assert {r._SUPERVISOR_TICK_MUTEX, "launch"} <= held and input == acq._CLEAN_9444_PROJECT_TASK_READ.encode()
+            histories.append(int(env["AI_COMMERCE_TASK_PROJECT_SETUP_AFTER"]))
+            if len(histories) == 2:
+                if fault == "history-drift":
+                    s.slot.owned_history = "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
+                elif fault == "marker-drift":
+                    s.slot.task_pending = True
+                elif fault == "owner-drift":
+                    s.new_logon(f.owner[1] + 1)
+                    return SimpleNamespace(returncode=0, stdout=b"READY HIST_EXIT_0 SUCCESS")
+                elif fault == "config-drift":
+                    s.i["save"](f.config, dict(config, chrome_lifecycle="paused"))
+        if env.get("AI_COMMERCE_TASK_START_SESSION"):
+            assert held == {r._SUPERVISOR_TICK_MUTEX}
+            observed = json.loads(read_chrome())
+            assert observed["launch"] == "UNKNOWN" and observed["attribution"]
+            assert bytes.fromhex(observed["retired"][0]["raw"]) == original_raw
+            launches.append(observed)
+        return transport(argv, env=env, input=input, **options)
+
+    monkeypatch.setattr(acq.subprocess, "run", native)
+    s.slot.owned_history = {"active": "ACTIVE HIST_RUNNING UNKNOWN", "unknown-history": "READY HIST_EXIT_OTHER "
+                            "PROJECT_LAUNCHER_UNKNOWN_EFFECT"}.get(fault, "READY HIST_EXIT_0 SUCCESS")
+    s.slot.start = lambda: {"unknown-runex": "UNKNOWN_EFFECT", "no-call": "START_NOT_ATTEMPTED"}.get(
+        fault, "START_REQUESTED")
+
+    write_chrome = r._SQLiteTransaction.write_chrome
+
+    def crash_at_archive(txn, record, **options):
+        archiving = record.get("retired") and record["launch"] is None
+        if archiving and fault == "before-commit":
+            raise SimulatedWakeHubCrash()
+        write_chrome(txn, record, **options)
+        if archiving and fault == "after-commit":
+            raise SimulatedWakeHubCrash()
+
+    monkeypatch.setattr(r._SQLiteTransaction, "write_chrome", crash_at_archive)
+
+    def run(count=1):
+        return r.run_supervisor(f.config, f.root, _deployment=deployment, max_ticks=count, idle_seconds=1)
+
+    def add_completion(run_id, creation):
+        completion = ef02.add(run_id, "c" * 40, statuses=("EXECUTION_UNKNOWN",))
+        completion.run["created_at"] = ef02.listing[-1]["created_at"] = "2026-12-07T06:55:00Z"
+        url = f"{api}/issues/{completion.issue['number']}"
+        completion.issue.update(id=20000 + run_id, url=url, repository_url=api, created_at=creation)
+        return url
+
+    rows.clear()
+    run(3)
+    assert not histories and not launches and read_chrome() == original_raw
+    rows.append(issue(2500, "2026-12-07T06:52:25Z"))
+    assert run(2).code == r._ISSUE_ACCEPTED
+    f.deployment["UpgradePending"] = "synthetic replacement pending"
+    assert run().code == "CHROME_ABSENT"
+    assert not histories and not launches and read_chrome() == original_raw
+    del f.deployment["UpgradePending"]
+
+    if fault in {"before-commit", "after-commit"}:
+        with pytest.raises(SimulatedWakeHubCrash):
+            run()
+        assert len(histories) == 2 and not launches and read_rows() == original_rows
+        if fault == "before-commit":
+            assert read_chrome() == original_raw
+        else:
+            current = json.loads(read_chrome())
+            assert current["launch"] is None and bytes.fromhex(current["retired"][0]["raw"]) == original_raw
+        monkeypatch.setattr(r._SQLiteTransaction, "write_chrome", write_chrome)
+        run()
+        assert len(launches) == 1 and read_rows() == original_rows
+        assert len(histories) == (4 if fault == "before-commit" else 2)
+        return
+
+    run()
+    assert read_rows() == original_rows
+    if fault not in {None, "unknown-runex", "no-call", "owned-unknown"}:
+        assert not launches and read_chrome() == original_raw
+        assert len(histories) == {"hash": 0, "action-pin": 0, "active": 1, "unknown-history": 1}.get(fault, 2)
+        return
+
+    assert len(launches) == 1 and histories == [saved["request"]["after"]] * 2
+    a = launches[0]["attribution"]
+    archived = launches[0]["retired"]
+    current = json.loads(read_chrome())
+    assert current["retired"] == archived
+    if fault in {"unknown-runex", "no-call"}:
+        assert current["launch"] == ("UNKNOWN" if fault == "unknown-runex" else None)
+        assert current.get("attribution") == (a if fault == "unknown-runex" else None)
+        if fault == "unknown-runex":
+            run(3)
+            assert len(launches) == 1 and len(histories) == 2 and json.loads(read_chrome()) == current
+        return
+
+    assert current["launch"] == "REQUESTED" and current["attribution"] == a
+    now += 2_000_000_000
+    add_completion(19, "2026-12-06T23:59:59Z")  # A recent authenticated run of an old Issue.
+    run(3)  # Neither A on restart nor the old Issue is launch eligible.
+    assert journal.decision_source_evidence(registration, r.SourceIdentity(r._EF02, r.REPOSITORY, 19, 1),
+                                            principal=sid)
+    assert len(launches) == 1 and len(histories) == 2
+    failed_issue = add_completion(20, "invalid")
+    run(3)
+    assert journal.decision_source_evidence(registration, r.SourceIdentity(r._EF02, r.REPOSITORY, 20, 1),
+                                            principal=sid)
+    assert len(launches) == 1 and len(histories) == 2
+    before_failed_reads = ef02.calls.count(failed_issue)
+    ef02.unavailable.add(failed_issue)
+    add_completion(21, "2026-12-07T06:54:00Z")
+    run(9)
+    assert ef02.calls.count(failed_issue) > before_failed_reads and len(launches) == 2 and len(histories) == 4
+    b = launches[1]["attribution"]
+    assert b["obligation_key"] != a["obligation_key"]
+    assert launches[1]["retired"][:1] == archived
+    assert launches[1]["retired"][1]["core"]["attribution"] == a
+    assert "retired" not in launches[1]["retired"][1]["core"]
+    run(3)
+    assert len(launches) == 2 and len(histories) == 4 and read_rows() == original_rows
+
+    s.i["process"]["CreationDate"] = "2026-12-07T07:00:03Z"
+    s.set_owned(True)
+    if fault == "owned-unknown":
+        s.slot.owned_history = "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
+    now += 2_000_000_000
+    sent = []
+
+    def ui(_adapter, *, observe=False, **kwargs):
+        assert held and not observe
+        kwargs["revalidate"]()
+        message = kwargs["message"]
+        assert json.loads(message.splitlines()[1])["decision_id"] == a["decision_id"]
+        if kwargs.get("capture") is not None:
+            kwargs["before_open"]()
+            kwargs["capture"](r.cdp_doorbell.LocalUISurface("d" * 64, 1, ()))
+            return r.cdp_doorbell.LocalUISendResult("READY")
+        kwargs["before_stage"]()
+        kwargs["before_send"]()
+        sent.append(message)
+        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref="r6-fixture-turn",
+                                               chat_url=selection.project_url.removesuffix("/project")
+                                               + "/c/00000000-0000-0000-0000-000000000069")
+
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", ui)
+    assert run().code == r._UI_TURN_OBSERVED
+    final = json.loads(read_chrome())
+    assert final["launch"] is None and final["retired"][:2] == launches[1]["retired"]
+    assert final["retired"][2]["core"]["attribution"] == b and len(final["retired"]) == 3
+    assert final["retired"][2]["outcome"] == s.slot.owned_history.split()
+    assert len(sent) == 1 and read_rows()[:-1] == original_rows
+    assert journal._chrome_launch_observation(registration, sid) == "JL_CLEAR"
+    duplicate = dict(final, retired=final["retired"] + final["retired"][-1:])
+    bad_digest = dict(final, retired=[*final["retired"][:2], dict(final["retired"][2], sha256="f" * 64)])
+    for invalid in (duplicate, bad_digest):
+        with pytest.raises(r.RuntimeHold, match="^CHROME_JOURNAL_INVALID$"):
+            r._validate_chrome(invalid)
+    s.set_owned(False)
+    run(3)
+    assert len(launches) == 2 and len(histories) == 6 and len(sent) == 1
+    assert json.loads(read_chrome())["retired"] == final["retired"]
 
 
 @pytest.mark.parametrize(("policy", "uncertain", "historical_agy"), [
