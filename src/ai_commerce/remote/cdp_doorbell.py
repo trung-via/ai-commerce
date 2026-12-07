@@ -1519,20 +1519,38 @@ class LocalChromeDoorbellAdapter:
                     return clock
 
                 def post_send_observed_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN"):
-                    if type(url) is str:
-                        slug_home = f"https://chatgpt.com/g/{selection.project_id}-ai-commerce/project"
-                        if url in (start_url, slug_home):
+                    origin = "https://chatgpt.com"
+                    # Validate the raw URL before stripping decorations for observation.
+                    # Path escapes and path parameters can obscure route segment boundaries.
+                    url_component = r"(?:[a-zA-Z0-9._~!$&'()*+,;=:@/?-]|%[a-fA-F0-9]{2})*"
+                    match = re.fullmatch(
+                        rf"https://chatgpt\.com(?P<path>/[a-zA-Z0-9._~!$&'()*+,=:@/-]*)?"
+                        rf"(?:\?{url_component})?(?:#{url_component})?", url) if type(url) is str else None
+                    if match is None:
+                        raise ValueError(code)
+                    raw_path = match["path"] or ""
+                    path = raw_path.removesuffix("/")
+                    segments = path.split("/")[1:]
+                    if "//" in raw_path or any(segment in (".", "..") for segment in segments):
+                        raise ValueError(code)
+                    first = segments[0].lower() if segments else ""
+                    route = origin + path
+                    if first == "g":
+                        chat_id = selection.reserved_chat_id(route)
+                        if chat_id is not None:
+                            return chat_id
+                        if route in (start_url, f"{origin}/g/{selection.project_id}-ai-commerce/project"):
                             return None
-                        route = re.split(r"[?#]", url, maxsplit=1)[0]
-                        url_component = r"(?:[a-zA-Z0-9._~!$&'()*+,;=:@/?-]|%[a-fA-F0-9]{2})*"
-                        if re.fullmatch(rf"(?:\?{url_component})?(?:#{url_component})?", url[len(route):]):
-                            route = route.removesuffix("/")
-                            chat_id = selection.reserved_chat_id(route)
-                            if chat_id is not None:
-                                return chat_id
-                            if route.startswith("https://chatgpt.com/c/") and (generic := _CHAT.fullmatch(route)):
-                                return generic[1]
-                    raise ValueError(code)
+                        raise ValueError(code)
+                    if first == "c":
+                        if route.startswith(origin + "/c/") and (generic := _CHAT.fullmatch(route)):
+                            return generic[1]
+                        raise ValueError(code)
+                    if (first in {"auth", "login", "log-in", "logout", "log-out", "signup", "sign-up", "signin",
+                                  "sign-in", "signout", "sign-out", "account", "accounts", "workspace", "workspaces"}
+                            or (first == "api" and len(segments) > 1 and segments[1].lower() == "auth")):
+                        raise ValueError(code)
+                    return None
 
                 def pin_conversation(*chat_ids):
                     nonlocal pinned_chat_id
@@ -1555,22 +1573,16 @@ class LocalChromeDoorbellAdapter:
                         if commitment != document:
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
                         current_url = page.url
-                        chat_ids = None
-                        if target_url == url == current_url:
-                            chat_id = selection.reserved_chat_id(url)
-                            if chat_id is not None:
-                                pin_conversation(chat_id)
-                                return commitment, clock
-                            chat_ids = (post_send_observed_chat_id(url),)
+                        if target_url == url == current_url and (chat_id := selection.reserved_chat_id(url)) is not None:
+                            pin_conversation(chat_id)
+                            return commitment, clock
                         current_clock = post_send_clock(page)
                         post_send_page(page)
                         if current_clock != clock:
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                        if chat_ids is None:
-                            chat_ids = (post_send_observed_chat_id(url), post_send_observed_chat_id(current_url),
-                                        post_send_observed_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN"))
                         # Inconclusive samples still bind any conversation ID across the readback window.
-                        pin_conversation(*chat_ids)
+                        pin_conversation(post_send_observed_chat_id(url), post_send_observed_chat_id(current_url),
+                                         post_send_observed_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN"))
                         return None
 
                     clock = page.evaluate(_DOCUMENT_CLOCK)
@@ -1717,6 +1729,8 @@ class LocalChromeDoorbellAdapter:
 
                     timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
                     deadline = time.monotonic() + (timeout if wait else 0)
+                    # Keep the last positive for contradictions across gaps. Proof
+                    # always requires the fresh result and its exact confirmation.
                     observed = None
                     unverified_alias = False
                     while sent_page is None or time.monotonic() < deadline:

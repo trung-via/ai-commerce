@@ -13673,10 +13673,16 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
 
 
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
-def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ordinary_project_issue, monkeypatch):
+def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(ordinary_project_issue, monkeypatch):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
+    ef02_workflow_id = 405242924
+    f.config["ui_delivery"][r._STANDING_EF02] = {
+        "repository_id": f.repo["id"], "creator_id": f.repo["owner"]["id"], "workflow_id": ef02_workflow_id,
+        "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_", "not_before": f.scope["not_before"],
+    }
+    f.save()
     runtime = f.runtime()
     selection = runtime.project
     assert selection.direct_project
@@ -13685,14 +13691,14 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    history = [project_issue_row(issue, index - 49, index) for index in range(49)]
+    history = [project_issue_row(issue, index - 52, index) for index in range(52)]
     admitted = history[::3]
     for index, old in enumerate(history):
         if index % 3 == 1:
             old["pull_request"] = {}
         if index % 3 == 2:
             old["state"] = "closed"
-    documents = frozenset(digest(index) for index in range(17))
+    documents = frozenset(digest(index) for index in range(18))
     for index, (old, document) in enumerate(zip(admitted, sorted(documents), strict=True)):
         f.replies[old["url"]] = old
         list_project_issues(f, old)
@@ -13708,9 +13714,9 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
                                           document=document, opening=True, browser=browser, native_staging=True,
                                           payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
-            if index == 16:
+            if index == 17:
                 r._ProjectWakeDiagnostic(txn, doorbell, packet, saved).record_phase(
-                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 7532})
+                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 8150})
 
     def wake_rows(journal=f.journal):
         with journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
@@ -13725,10 +13731,14 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
 
     original = wake_rows()
     phases = [json.loads(row[3])["phase"] for row in original]
-    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 3
+    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 4
     assert all(json.loads(row[3])["native_staging"] for row in original)
     diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     historical_diagnostic = diagnostic_path.read_bytes()
+    assert json.loads(historical_diagnostic)["phases"]["NATIVE_SEND"] == {
+        "observed_at_ms": r.time_ns() // 1_000_000, "status": "PROJECT_POST_SEND_ROUTE_UNPROVEN",
+        "elapsed_ms": {"T08_CLICK_RETURNED": 8150},
+    }
     journal_before_read = f.journal.path.read_bytes()
     assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_CLEAR"
     assert f.journal.path.read_bytes() == journal_before_read and wake_rows() == original
@@ -13736,7 +13746,7 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
     sent, effects, connections, diagnostic_writes, reads = [], [], [], [], []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
-    transient_url = slugged_chat + "/?q=1#latest"
+    transient_url = "https://chatgpt.com/loading/status?next=%2F#latest"
     doorbell = r.cdp_doorbell
     adapter_time = 0.0
 
@@ -13831,12 +13841,32 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
         demand=lambda *_: pytest.fail("Frozen Issue history requested a browser launch"),
         sender=SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace(_browser=browser_inventory))),
         demand_health=None, evaluated_start=False))
-    monkeypatch.setattr(r._ProjectWakeDiagnostic, "_publish",
-                        lambda diagnostic, _: diagnostic_writes.append(diagnostic.value["decision_id"]))
+
+    def record_diagnostic(diagnostic, _):
+        diagnostic_writes.append((diagnostic.value["decision_id"], dict(diagnostic.value["phases"])))
+
+    monkeypatch.setattr(r._ProjectWakeDiagnostic, "_publish", record_diagnostic)
+    ef02_root = issue["repository_url"]
+    ef02_workflow = f"{ef02_root}/actions/workflows/{ef02_workflow_id}"
+    ef02_listing = ef02_workflow + f"/runs?per_page={r._STANDING_EF02_PAGE_SIZE}&page=1"
+    ef02_replies = {
+        ef02_root: dict(f.repo, default_branch="main"),
+        ef02_workflow: {"id": ef02_workflow_id, "path": r._HOSTOPS_WORKFLOW, "state": "active"},
+        ef02_listing: {"workflow_runs": []},
+    }
+    ef02_reads = []
+
+    def read_ef02(url, token, *, timeout):
+        assert token == "fixture-read-only-token" and 0 < timeout <= 60
+        ef02_reads.append(url)
+        return ef02_replies[url]
+
+    monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json", staticmethod(read_ef02))
     pages = project_issue_pages(f, monkeypatch, history)
     f.calls.clear()
     assert f.run(4).code == "NO_EVENT"
     assert pages == [("desc", 1), ("asc", 1)]
+    assert ef02_listing in ef02_reads
     assert not connections and not effects and not diagnostic_writes and wake_rows() == original
     assert diagnostic_path.read_bytes() == historical_diagnostic
     assert wake_rows(f.runtime().journal) == original
@@ -13847,7 +13877,9 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
     result = f.run(1)
     assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
     assert len(connections) == 2
+    ef02_before_idle = len(ef02_reads)
     assert f.run(5).status == "UNKNOWN_EFFECT"
+    assert ef02_listing in ef02_reads[ef02_before_idle:]
     assert effects == ["load", "stage", "click"] and len(connections) == 2 and reads == [slugged_chat] * 2
     assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
@@ -13860,14 +13892,17 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
     assert message.isascii() and len(message) <= 8192 and "://" not in message and "](" not in message
     assert manifest.keys() == {"authority", "receiver_retrieval", "execution_id", "decision_id", "checkpoint",
                                "packet_id", "context_sha256", "reservation_id", "target_sha256", "continuation"}
-    assert diagnostic_writes == [manifest["decision_id"]] * 2
+    assert [decision_id for decision_id, _ in diagnostic_writes] == [manifest["decision_id"]] * 2
+    native = diagnostic_writes[-1][1]["NATIVE_SEND"]
+    assert native["status"] == "UI_TURN_OBSERVED"
+    assert {"T08_CLICK_RETURNED", "T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native["elapsed_ms"].keys()
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
         "next_action": "REVIEW", "repository": r.REPOSITORY, "issue": issue["number"], "provenance": r._ISSUE_EVIDENCE,
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == 17
+    assert rows[:-1] == original and len(original) == 18
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], selection.chat_id(chat_url))
     saved = json.loads(rows[-1][3])
     assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
@@ -13885,8 +13920,8 @@ def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ord
         assert row["body_sha256"] == r.bytes_digest(issue["body"].encode())
         assert "DECISION_PLAN_UNAVAILABLE" in context["gaps"]
         assert all({"count", "sha256"} <= context[section].keys() for section in r._CONTINUITY_SECTIONS)
-        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (18,)
-        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (18,)
+        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (19,)
+        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (19,)
         assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM execution_source_events WHERE source_key=?",
                           (identity.key,)).fetchone() == (1,)
