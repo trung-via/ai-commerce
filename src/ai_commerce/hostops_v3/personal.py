@@ -1307,6 +1307,9 @@ _SUPERVISOR_PROJECT_READ_SUFFIX_CODES = (
     frozenset({"PS_ABSENT", "PS_RESERVED", "PS_REQUESTED", "PS_UNKNOWN"}),
     frozenset({"JL_CLEAR", "JL_REQUESTED", "JL_REPORTED", "JL_UNKNOWN_EFFECT", "JL_UNKNOWN", "JL_ABSENT"}),
 )
+_PROJECT_LAUNCH_HISTORY_CUSTODY = ("LP_ABSENT", "TP_ABSENT", "PS_ABSENT", "JL_REQUESTED")
+_PROJECT_LAUNCH_HISTORY_UNVERIFIED = ("LH_UNVERIFIED", "LR_UNVERIFIED")
+_PROJECT_LAUNCH_HISTORY_VERIFIED = frozenset({"LH_SUCCESS", "LH_UNKNOWN_EFFECT", "LH_ACTIVE"})
 _SUPERVISOR_PENDING_HISTORY_CODES = frozenset({
     "HIST_NA", "HIST_NEVER_RAN", "HIST_RUNNING", "HIST_QUEUED",
     "HIST_EXIT_0", "HIST_EXIT_1", "HIST_EXIT_2", "HIST_EXIT_OTHER",
@@ -2485,12 +2488,28 @@ def _supervisor_pending_public_code(
     return "+".join(parts)
 
 
+def _project_launch_history_eligible(parts):
+    return (len(parts) == 14 and parts[0] == "TASK_INSTANCE_PRESENT"
+            and parts[1] in {"ACTIVE_READ_CHECKS_COMPLETE", "CHROME_OBSERVATION_HOLD"}
+            and tuple(parts[2:8]) == ("RUN_MATCH", "MUTEX_ACTIVE", "HEALTH_MATCH_LIVE", "UPGRADE_ABSENT",
+                                     "ACTIVE_CONFIG_MATCH", "CHROME_ABSENT")
+            and parts[8] in _SUPERVISOR_PROJECT_READ_SOURCE_CODES and parts[9] == "ACTIVE_CUSTODY_READ_ONLY"
+            and tuple(parts[10:]) == _PROJECT_LAUNCH_HISTORY_CUSTODY)
+
+
 def _is_valid_supervisor_task_probe_code(code):
-    if type(code) is not str:
+    if type(code) is not str or len(code) > 512:
         return False
     if code in _SUPERVISOR_TASK_PROBE_CODES:
         return True
     parts = code.split("+")
+    if len(parts) == 16:
+        prefix = parts[:14]
+        outcome, record = parts[14:]
+        return (_project_launch_history_eligible(prefix) and _is_valid_supervisor_task_probe_code("+".join(prefix))
+                and ((outcome, record) == _PROJECT_LAUNCH_HISTORY_UNVERIFIED
+                     or (outcome in _PROJECT_LAUNCH_HISTORY_VERIFIED
+                         and re.fullmatch(r"LR_[0-9A-F]{64}", record) is not None)))
     if len(parts) in (6, 10, 14) and parts[0] in _SUPERVISOR_TASK_BASE_CODES:
         task, stage, run, mutex, health, upgrade = parts[:6]
         if (stage not in _SUPERVISOR_ACTIVE_PROBE_STAGES or run not in _SUPERVISOR_PENDING_RUN_CODES
@@ -2516,7 +2535,7 @@ def _is_valid_supervisor_task_probe_code(code):
                 return False
         elif stage not in {"ACTIVE_READ_CHECKS_COMPLETE", "ACTIVE_CHROME_UNVERIFIED"}:
             return False
-        return (len(code) <= 512 and task == "TASK_INSTANCE_PRESENT" and run == "RUN_MATCH"
+        return (task == "TASK_INSTANCE_PRESENT" and run == "RUN_MATCH"
                 and config == "ACTIVE_CONFIG_MATCH" and source in _SUPERVISOR_PROJECT_READ_SOURCE_CODES
                 and browser != "LOCAL_CONFIG_CHANGED"
                 and custody in _SUPERVISOR_PROJECT_READ_CUSTODY_CODES
@@ -3091,7 +3110,7 @@ def _probe_protected_supervisor_config(event):
     return _probe_protected_supervisor_read(event, _SUPERVISOR_CONFIG_PROBE, inspect)
 
 
-def _read_project_launch_custody(runtime, acquisition, project):
+def _read_project_launch_markers(runtime, acquisition):
     def marker(reader):
         try:
             state = reader()
@@ -3099,23 +3118,105 @@ def _read_project_launch_custody(runtime, acquisition, project):
         except Exception:
             return "UNKNOWN"
 
-    def markers():
-        launch = marker(lambda: acquisition._clean_pending_marker("LaunchPending"))
-        task = marker(acquisition._clean_autostart_marker)
-        raw = None
-        try:
-            raw = runtime._supervisor_deployment_value(runtime._PROJECT_SETUP_START)
-            setup = "ABSENT" if raw is None else runtime._project_setup_record(raw)["phase"]
-        except Exception:
-            setup = "UNKNOWN"
-        return launch, task, (setup, raw)
+    launch = marker(lambda: acquisition._clean_pending_marker("LaunchPending"))
+    task = marker(acquisition._clean_autostart_marker)
+    raw = None
+    try:
+        raw = runtime._supervisor_deployment_value(runtime._PROJECT_SETUP_START)
+        setup = "ABSENT" if raw is None else runtime._project_setup_record(raw)["phase"]
+    except Exception:
+        setup = "UNKNOWN"
+    return launch, task, (setup, raw)
 
-    launch, task, setup = markers()
+
+def _read_project_launch_custody(runtime, acquisition, project):
+    launch, task, setup = _read_project_launch_markers(runtime, acquisition)
     journal = project.journal._chrome_launch_observation(project.registration, project.principal)
-    latest_launch, latest_task, latest_setup = markers()
+    latest_launch, latest_task, latest_setup = _read_project_launch_markers(runtime, acquisition)
     return (f"LP_{launch}" if launch == latest_launch else "LP_UNKNOWN",
             f"TP_{task}" if task == latest_task else "TP_UNKNOWN",
             f"PS_{setup[0]}" if setup == latest_setup else "PS_UNKNOWN", journal)
+
+
+def _read_project_requested_launch_record(runtime, project):
+    journal = project.journal
+    journal._owner(project.principal)
+    # A mode=ro SQLite open can still create shared memory for a WAL database.
+    with journal.path.open("rb") as stream:
+        header = stream.read(20)
+    if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
+        deny("PROJECT_LAUNCH_HISTORY_UNVERIFIED")
+    with journal._registered_snapshot(project.registration, project.principal) as (db, _, _, _):
+        if (db is None or db.execute("PRAGMA user_version").fetchone() != (3,) or db.execute(
+                "SELECT type, sql FROM sqlite_master WHERE name='chrome_lifecycle'"
+        ).fetchall() != [("table", runtime._CHROME_TABLE)]):
+            deny("PROJECT_LAUNCH_HISTORY_UNVERIFIED")
+        rows = db.execute("SELECT singleton, CAST(record AS BLOB) FROM chrome_lifecycle LIMIT 2").fetchall()
+        if len(rows) != 1 or rows[0][0] != 1 or type(rows[0][1]) is not bytes:
+            deny("PROJECT_LAUNCH_HISTORY_UNVERIFIED")
+        return rows[0][1]
+
+
+def _observe_project_launch_history(runtime, acquisition, root, owner, desktop, config, config_pin, project, *,
+                                    deployment_only):
+    unverified = _PROJECT_LAUNCH_HISTORY_UNVERIFIED
+
+    def observe_config():
+        chrome, pin = runtime._observe_only_config(config, root, owner, lambda: False, protected=True)
+        if not isinstance(chrome, runtime._SupervisorChrome):
+            deny("PROJECT_LAUNCH_HISTORY_UNVERIFIED")
+        observed = chrome.runtime
+        if (observed.raw, observed.registration, observed.principal, observed.journal.path,
+                observed.journal.repository_root) != (project.raw, project.registration, project.principal,
+                                                     project.journal.path, project.journal.repository_root):
+            deny("PROJECT_LAUNCH_HISTORY_UNVERIFIED")
+        return chrome, pin
+
+    def absent_snapshot(sender):
+        observed = sender.lifecycle_snapshot(hostops=True, require_launch_identity=True)
+        if (observed[0] != "ABSENT" or observed[2] or not sender._matches_owner(observed, owner, desktop)
+                or _read_project_launch_markers(runtime, acquisition) != ("ABSENT", "ABSENT", ("ABSENT", None))
+                or runtime._supervisor_owner_session() != (owner, desktop)):
+            deny("PROJECT_LAUNCH_HISTORY_UNVERIFIED")
+        return observed
+
+    try:
+        with acquisition._prefer_installed_powershell(), acquisition._clean_supervisor_slot():
+            chrome, observation_pin = observe_config()
+            if not deployment_only and observation_pin != config_pin:
+                return unverified
+            chrome.sender.project_context = (owner, desktop)
+            snapshot = absent_snapshot(chrome.sender)
+            env = chrome.sender.environment
+            raw = _read_project_requested_launch_record(runtime, project)
+            saved = runtime._decode_unique(raw)
+            runtime._validate_chrome(saved)
+            if saved["launch"] != "REQUESTED" or saved["scope"] != runtime._chrome_scope(owner[0], owner[2], env):
+                return unverified
+            request = saved["request"]
+            if request["desktop"] != desktop or request["after"] >= runtime.time_ns() // 100 + 116444736000000000:
+                return unverified
+            target, candidates = chrome._demand_target(owner, env)
+
+            def read_history():
+                return runtime._read_requested_project_task(owner, target, candidates, request["task"], request["after"])
+
+            result = read_history()
+            if result in runtime._REQUESTED_PROJECT_TASK_RESULTS:
+                outcome = "LH_SUCCESS" if result[2] == "SUCCESS" else "LH_UNKNOWN_EFFECT"
+            elif (len(result) == 3 and result[0] == "ACTIVE" and result[2] == "UNKNOWN"
+                  and result[1] in _SUPERVISOR_PENDING_HISTORY_CODES - {"HIST_NA", "HIST_UNAVAILABLE"}):
+                outcome = "LH_ACTIVE"
+            else:
+                return unverified
+            if (read_history() != result or absent_snapshot(chrome.sender) != snapshot
+                    or _read_project_requested_launch_record(runtime, project) != raw
+                    or observe_config()[1] != observation_pin):
+                return unverified
+            return outcome, "LR_" + hashlib.sha256(raw).hexdigest().upper()
+    except Exception:
+        # The optional private read contributes only closed public tokens.
+        return unverified
 
 
 def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, arguments, identity, task_code,
@@ -3168,6 +3269,7 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
     task_stage = "ACTIVE_TASK_UNVERIFIED"
     eligibility = None
     project_custody = ()
+    launch_history = ()
     if task_code == "TASK_INSTANCE_PRESENT" and run is not None:
         try:
             instance = _supervisor_task(acquisition, executable, arguments, root, owner,
@@ -3329,18 +3431,32 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
                     and eligibility in {"ACTIVE_READ_CHECKS_COMPLETE", "ACTIVE_CHROME_UNVERIFIED",
                                         "ACTIVE_ENROLLMENT_UNVERIFIED", "CHROME_OBSERVATION_HOLD"}):
                 project_custody = _read_project_launch_custody(runtime, acquisition, project)
-                try:
-                    config_unchanged = (selected_config() == (config, config_pin)
-                                        and runtime._project_issue_run_config_pin(config, root, owner, run) == config_pin
-                                        and runtime._read_owned_json(config, root) == project.raw
-                                        and runtime._private_identity(config) == project.principal)
-                except Exception:
-                    config_unchanged = False
-                if config_unchanged:
-                    if custody != "ACTIVE_ENROLLMENT_UNVERIFIED":
+
+                def config_unchanged():
+                    try:
+                        return (selected_config() == (config, config_pin)
+                                and runtime._project_issue_run_config_pin(config, root, owner, run) == config_pin
+                                and runtime._read_owned_json(config, root) == project.raw
+                                and runtime._private_identity(config) == project.principal)
+                    except Exception:
+                        return False
+
+                unchanged = config_unchanged()
+                if unchanged and custody != "ACTIVE_ENROLLMENT_UNVERIFIED":
+                    parts = (task_code, task_stage or eligibility, run_state, mutex_state, health_state, upgrade_state,
+                             config_state, browser, source_state, "ACTIVE_CUSTODY_READ_ONLY", *project_custody)
+                    if _project_launch_history_eligible(parts):
+                        launch_history = _PROJECT_LAUNCH_HISTORY_UNVERIFIED
+                        if (read("Run"), read("UpgradePending"), read("StartPending")) == (raw_run, raw_upgrade, None):
+                            launch_history = _observe_project_launch_history(
+                                runtime, acquisition, root, owner, desktop, config, config_pin, project,
+                                deployment_only=deployment_only,
+                            )
+                            unchanged = config_unchanged()
+                    if unchanged:
                         custody = "ACTIVE_CUSTODY_READ_ONLY"
-                else:
-                    project_custody = ()
+                if not unchanged:
+                    project_custody = launch_history = ()
                     eligibility = "ACTIVE_READ_STATE_CHANGED"
                     config_state = "ACTIVE_CONFIG_UNVERIFIED"
 
@@ -3355,11 +3471,11 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
         stage = "ACTIVE_READ_STATE_CHANGED"
         config_state, browser = "ACTIVE_CONFIG_CHECK_SKIPPED", "CHROME_CHECK_SKIPPED"
         source_state, custody = "ACTIVE_SOURCE_CHECK_SKIPPED", "ACTIVE_CUSTODY_CHECK_SKIPPED"
-        project_custody = ()
+        project_custody = launch_history = ()
     base = (task_code, stage, run_state, mutex_state, health_state, upgrade_state)
     if run_state != "RUN_MATCH" or owner_drift is not None:
         return "+".join(base)
-    return "+".join((*base, config_state, browser, source_state, custody, *project_custody))
+    return "+".join((*base, config_state, browser, source_state, custody, *project_custody, *launch_history))
 
 
 def _log_project_setup_start_read(runtime, acquisition, root, owner, desktop, sha, recheck_identity):

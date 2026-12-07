@@ -108,6 +108,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "c580290b09da960fbefdc25ea504d4a6ec820602"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "6464e0a896b33231f73fb4ecfe69bd44495073e3"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "83f683292795566389a4f07aad1c736ddd2b8456"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "b55b106a79a3aee318a5e646579bc2c88ebdf393"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -125,6 +126,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "c580290b09da960fbefdc25ea504d4a6ec820602"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "6464e0a896b33231f73fb4ecfe69bd44495073e3"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "83f683292795566389a4f07aad1c736ddd2b8456"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "b55b106a79a3aee318a5e646579bc2c88ebdf393"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -1544,7 +1546,13 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
     code = row.get("code")
     _require(row.keys() == expected.keys() | extra and type(code) is str and len(code) <= 512
              and re.fullmatch(r"[A-Z][A-Z0-9_]*(?:\+[A-Z][A-Z0-9_]*)*", code), invalid)
-    _require(code.split("+")[0] not in _PROJECT_ISSUE_CONFIG_CODES.values()
+    parts = code.split("+")
+    if len(parts) == 16 or any(part in {"LH", "LR"} or part.startswith(("LH_", "LR_")) for part in parts):
+        from ai_commerce.hostops_v3.personal import _is_valid_supervisor_task_probe_code
+
+        _require(operation == _HOSTOPS_PROBE and len(parts) == 16 and _is_valid_supervisor_task_probe_code(code),
+                 invalid)
+    _require(parts[0] not in _PROJECT_ISSUE_CONFIG_CODES.values()
              or status == "OBSERVED" and operation == _HOSTOPS_DEPLOY, invalid)
     if status == "OBSERVED":
         if operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
@@ -1557,7 +1565,7 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
                    "SUPERVISOR_REUSED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY"}
         if operation == _HOSTOPS_DEPLOY and "standing_ef02" in params:
             allowed.add("PROJECT_EF02_SCOPE_CONFIGURED")
-        _require(code.split("+")[0] in ("TASK_READY", "TASK_INSTANCE_PRESENT") if operation == _HOSTOPS_PROBE
+        _require(parts[0] in ("TASK_READY", "TASK_INSTANCE_PRESENT") if operation == _HOSTOPS_PROBE
                  else code.removesuffix("+CHROME_CONTINUITY_SAME") in allowed, invalid)
 
 
