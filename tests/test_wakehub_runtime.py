@@ -11929,7 +11929,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             "late": "PROJECT_USER_TURN_UNVERIFIED",
             "marker-only": "PROJECT_USER_TURN_UNVERIFIED",
             "click-error": "PROJECT_CDP_UNAVAILABLE",
-            "wrong-document": "TARGET_PAGE_CHANGED",
+            "wrong-document": "PROJECT_POST_SEND_DOCUMENT_CHANGED",
         }.get(readback, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
         assert (result.status, result.code) == ("UNKNOWN_EFFECT", code)
         assert saved["phase"] == "SEND_RESERVED" and saved["chat_url"] is None and saved["turn_ref"] is None
@@ -13673,7 +13673,7 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
 
 
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
-def test_registered_issue_head_wakes_once_with_fifteen_frozen_reservations(ordinary_project_issue, monkeypatch):
+def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordinary_project_issue, monkeypatch):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
@@ -13685,14 +13685,14 @@ def test_registered_issue_head_wakes_once_with_fifteen_frozen_reservations(ordin
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    history = [project_issue_row(issue, index - 43, index) for index in range(43)]
+    history = [project_issue_row(issue, index - 46, index) for index in range(46)]
     admitted = history[::3]
     for index, old in enumerate(history):
         if index % 3 == 1:
             old["pull_request"] = {}
         if index % 3 == 2:
             old["state"] = "closed"
-    documents = frozenset(digest(index) for index in range(15))
+    documents = frozenset(digest(index) for index in range(16))
     for index, (old, document) in enumerate(zip(admitted, sorted(documents), strict=True)):
         f.replies[old["url"]] = old
         list_project_issues(f, old)
@@ -13708,7 +13708,7 @@ def test_registered_issue_head_wakes_once_with_fifteen_frozen_reservations(ordin
                                           document=document, opening=True, browser=browser, native_staging=True,
                                           payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
-            if index == 14:
+            if index == 15:
                 r._ProjectWakeDiagnostic(txn, doorbell, packet, saved).record_phase(
                     "NATIVE_SEND", "RETURNED", {"T06_INSERTED": 3500, "T08_CLICK_CALL": 6950,
                                                 "T08_CLICK_RETURNED": 6989})
@@ -13726,7 +13726,7 @@ def test_registered_issue_head_wakes_once_with_fifteen_frozen_reservations(ordin
 
     original = wake_rows()
     phases = [json.loads(row[3])["phase"] for row in original]
-    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"]
+    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 2
     assert all(json.loads(row[3])["native_staging"] for row in original)
     diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     historical_diagnostic = diagnostic_path.read_bytes()
@@ -13855,7 +13855,7 @@ def test_registered_issue_head_wakes_once_with_fifteen_frozen_reservations(ordin
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == 15
+    assert rows[:-1] == original and len(original) == 16
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], selection.chat_id(chat_url))
     saved = json.loads(rows[-1][3])
     assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
@@ -13873,8 +13873,8 @@ def test_registered_issue_head_wakes_once_with_fifteen_frozen_reservations(ordin
         assert row["body_sha256"] == r.bytes_digest(issue["body"].encode())
         assert "DECISION_PLAN_UNAVAILABLE" in context["gaps"]
         assert all({"count", "sha256"} <= context[section].keys() for section in r._CONTINUITY_SECTIONS)
-        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (16,)
-        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (16,)
+        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (17,)
+        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (17,)
         assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM execution_source_events WHERE source_key=?",
                           (identity.key,)).fetchone() == (1,)
@@ -15519,7 +15519,7 @@ def test_project_wake_five_frozen_agy_sends_leave_idle_ticks_silent_and_fresh_wo
     assert reservation_rows()[:len(original)] == original
 
 
-@pytest.mark.parametrize("historical_count", [0, 14])
+@pytest.mark.parametrize("historical_count", [0, 14, 15])
 def test_project_wake_frozen_staged_draft_is_silent_and_fresh_work_progresses(
         project_wake, request, monkeypatch, historical_count):
     monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
@@ -15723,6 +15723,8 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     *[(False, reason, True, reason) for reason in (
         "PROJECT_USER_TURN_UNVERIFIED", "PROJECT_ALIAS_RECONCILE_REQUIRED", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
         "EXACT_CHAT_CDP_TARGET_UNPROVEN", "TARGET_PAGE_CHANGED", "PROJECT_CDP_UNAVAILABLE",
+        "PROJECT_POST_SEND_PAGE_MISSING", "PROJECT_POST_SEND_CONTEXT_CHANGED", "PROJECT_POST_SEND_ROUTE_UNPROVEN",
+        "PROJECT_POST_SEND_CLOCK_UNPROVEN", "PROJECT_POST_SEND_DOCUMENT_CHANGED", "PROJECT_POST_SEND_CONVERSATION_CHANGED",
     )],
 ])
 def test_direct_project_diagnostic_follows_call_boundaries_without_changing_custody(
@@ -15815,6 +15817,9 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             expected_steps.update(("T10_EXACT_USER", "T12_UI_FINISHED"))
         assert set(progress) == expected_steps
         assert set(evidence["phases"]) == {"PREFLIGHT", "NATIVE_SEND"}
+        if phase_status == "RETURNED":
+            phase["status"] = "PROJECT_POST_SEND_ARBITRARY"
+            assert not r._valid_project_wake_diagnostic(evidence, r.time_ns() // 1_000_000)
 
 
 @pytest.mark.parametrize("file_state", ["fresh", "expired", "malformed", "missing"])

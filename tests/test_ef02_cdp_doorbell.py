@@ -431,17 +431,43 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
         ("stable-turn", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("url-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("confirmation-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("canonical-to-slug", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("three-way", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("positive-route-flip", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("route-flip-after-gap", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("final-route-flip", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("delayed-bubble", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("persistent-race", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("new-document", "TARGET_PAGE_CHANGED"),
-        ("document-changes-during-sample", "TARGET_PAGE_CHANGED"),
-        ("new-context", "TARGET_PAGE_CHANGED"),
-        ("new-target", "TARGET_PAGE_CHANGED"),
+        ("lost-page", "PROJECT_POST_SEND_PAGE_MISSING"),
+        ("context-list-changed", "PROJECT_POST_SEND_CONTEXT_CHANGED"),
+        ("invalid-clock", "PROJECT_POST_SEND_CLOCK_UNPROVEN"),
+        ("new-document", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("document-changes-during-sample", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("new-context", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("new-target", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("conflicting-sample", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("changed-chat-after-transition", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("changed-chat-stable", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("changed-chat-after-gap", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("changed-chat-in-final-snapshot", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("invalid-target-id", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
+        ("invalid-target-type", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("foreign-route", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("foreign-page", "TARGET_PAGE_CHANGED"),
+        ("invalid-cdp-url", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
+        ("foreign-page", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("unknown-alias", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("generic-chat", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("auth-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("query-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("trailing-slash", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("invalid-route-in-final-snapshot", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("competing-turn", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
+        ("duplicate-ref", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
+        ("changed-ref", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
+        ("changed-ref-after-gap", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
         ("guard-lost", "PROJECT_OWNER_UNPROVEN"),
         ("wrong-payload", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("invalid-ref", "PROJECT_USER_TURN_UNVERIFIED"),
         ("read-failure", "PROJECT_CDP_UNAVAILABLE"),
     )],
 ])
@@ -452,6 +478,7 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     chat_url = URL.replace("/c/", f"/g/{selection.project_id}/c/")
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
     foreign = chat_url.replace(selection.project_id, "g-p-foreign")
+    other_chat = OTHER.replace("/c/", f"/g/{selection.project_id}/c/")
     calls, sleeps, steps, connections, terminal = [], [], [], [], []
     reads, disagreements = [], []
     elapsed_ms = 0
@@ -460,6 +487,20 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         nonlocal elapsed_ms
         sleeps.append(seconds)
         elapsed_ms += round(seconds * 1000)
+        if elapsed_ms == 1600:
+            if fault in ("canonical-to-slug", "three-way"):
+                page.url = slugged_chat
+            elif fault == "positive-route-flip":
+                page.url = chat_url
+            elif fault in ("changed-chat-stable", "changed-chat-after-transition"):
+                page.url = other_chat
+            elif fault in ("changed-chat-after-gap", "changed-ref-after-gap", "route-flip-after-gap"):
+                page.url = selection.project_url
+        if elapsed_ms == 1700:
+            if fault == "changed-chat-after-gap":
+                page.url = other_chat
+            elif fault in ("changed-ref-after-gap", "route-flip-after-gap"):
+                page.url = chat_url
 
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
 
@@ -484,6 +525,12 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                 reads.append(elapsed_ms)
                 if fault == "wrong-payload" or (fault == "delayed-bubble" and len(reads) < 3):
                     return False
+                if fault == "duplicate-ref":
+                    return "AMBIGUOUS PROJECT TURN"
+                if fault == "invalid-ref":
+                    return "not a turn reference"
+                if fault in ("changed-ref", "changed-ref-after-gap") and len(reads) > 1:
+                    return "another-turn"
                 return "fixture-turn"
             if script == doorbell._PROJECT_COMPETING_TURN:
                 assert self is not page and fault == "competing-turn"
@@ -526,16 +573,30 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
             if fault == "timeout":
                 raise TimeoutError()
             if fault != "resume":
-                page.url = foreign if fault == "foreign-page" else slugged_chat
+                page.url = {
+                    "foreign-page": foreign, "canonical-to-slug": chat_url, "three-way": selection.project_url,
+                    "changed-chat-after-transition": selection.project_url,
+                    "unknown-alias": slugged_chat.replace("-ai-commerce/", "-other/"), "generic-chat": URL,
+                    "auth-route": "https://chatgpt.com/auth/login", "query-route": chat_url + "?q=1",
+                    "trailing-slash": chat_url + "/",
+                }.get(fault, slugged_chat)
+            if fault == "lost-page":
+                context.pages.clear()
+            if fault == "context-list-changed":
+                attached.contexts.append(SimpleNamespace())
+            if fault == "invalid-clock":
+                page.clock = float("nan")
             if fault == "new-document":
                 page.clock += 1
             if fault == "new-context":
                 page.context_id = "d" * 32
             if fault == "new-target":
                 page.target = "d" * 32
+            if fault == "invalid-target-id":
+                page.target = "PRIVATE_CDP_TARGET"
             if fault == "competing-turn":
                 duplicate = Page()
-                duplicate.url, duplicate.target = chat_url[:-1] + "2", "d" * 32
+                duplicate.url, duplicate.target = other_chat, "d" * 32
                 context.pages.append(duplicate)
 
     page, button = Page(), Send()
@@ -544,11 +605,24 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         def send(method):
             assert method == "Target.getTargetInfo"
             url = candidate.url
+            kind = "page"
             if "click" in calls:
                 if fault == "read-failure":
-                    raise ConnectionError("private transport failure")
+                    raise ValueError("PRIVATE_TRANSPORT_FAILURE")
+                if fault == "invalid-target-type":
+                    kind = "iframe"
                 if fault == "foreign-route":
                     url = foreign
+                if fault == "invalid-cdp-url":
+                    url = None
+                if fault == "conflicting-sample":
+                    url = other_chat
+                if elapsed_ms == 1500:
+                    if fault == "canonical-to-slug":
+                        url = slugged_chat
+                    elif fault in ("three-way", "changed-chat-after-transition"):
+                        url = chat_url
+                        candidate.url = slugged_chat
                 if (fault in ("url-race", "new-document", "new-context", "new-target") and elapsed_ms == 1500
                         or fault == "confirmation-race" and elapsed_ms == 1600
                         or fault == "persistent-race"):
@@ -558,18 +632,19 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                     url = selection.project_url
                 if url != candidate.url:
                     disagreements.append(elapsed_ms)
-            return {"targetInfo": dict(type="page", targetId=candidate.target,
+            return {"targetInfo": dict(type=kind, targetId=candidate.target,
                                        browserContextId=candidate.context_id, url=url)}
 
         return SimpleNamespace(send=send, detach=lambda: None)
 
     context = SimpleNamespace(pages=[page], new_cdp_session=session)
+    attached = SimpleNamespace(contexts=[context])
 
     @contextmanager
     def browser(endpoint):
         assert endpoint == BIND.cdp_endpoint
         connections.append(endpoint)
-        yield SimpleNamespace(contexts=[context])
+        yield attached
 
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
     document = adapter._surface_commitment(context, page, page.clock)
@@ -579,6 +654,11 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     def revalidate():
         if fault == "guard-lost" and calls[-1:] == ["click"]:
             raise ValueError("PROJECT_OWNER_UNPROVEN")
+        if reads == [1500] and elapsed_ms == 1500:
+            page.url = {
+                "final-route-flip": chat_url, "changed-chat-in-final-snapshot": other_chat,
+                "invalid-route-in-final-snapshot": foreign,
+            }.get(fault, page.url)
 
     outcome = adapter.project_decision_ui(
         binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
@@ -596,6 +676,10 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         assert "T10_EXACT_USER" in steps
         assert reads == {"stable-turn": [1500, 1600], "url-race": [1600, 1700],
                          "confirmation-race": [1500, 1700, 1800],
+                         "canonical-to-slug": [1600, 1700], "three-way": [1600, 1700],
+                         "positive-route-flip": [1500, 1600, 1700, 1800],
+                         "route-flip-after-gap": [1500, 1700, 1800, 1900],
+                         "final-route-flip": [1500, 1600, 1700],
                          "delayed-bubble": [1500, 1600, 1700, 1800]}[fault]
         if fault == "stable-turn":
             before = list(sleeps)
@@ -609,10 +693,14 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
             assert calls == effects and sleeps == before
     else:
         assert (outcome.chat_url, outcome.turn_ref) == (None, None) and "T10_EXACT_USER" not in steps
-    if fault == "url-race":
+    if fault in ("url-race", "canonical-to-slug", "three-way"):
         assert disagreements == [1500]
-    if fault in ("resume", "persistent-race", "wrong-payload"):
+    if fault == "changed-chat-after-transition":
+        assert disagreements == [1500] and not reads and elapsed_ms == 1600
+    if fault in ("resume", "persistent-race", "wrong-payload", "invalid-ref"):
         assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
+    if fault in ("changed-chat-after-gap", "changed-ref-after-gap"):
+        assert elapsed_ms == 1700
     if fault == "persistent-race":
         assert not reads and min(disagreements) == 1500 and max(disagreements) < elapsed_ms
     assert len(terminal) == (1 if fault in ("wait-draft", "wait-ready", "wait-unavailable") else 0)

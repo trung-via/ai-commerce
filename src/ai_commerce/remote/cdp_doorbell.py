@@ -1500,8 +1500,66 @@ class LocalChromeDoorbellAdapter:
                 if len(browser.contexts) != 1:
                     return LocalUISendResult("EXACT_CHAT_CONTEXT_AMBIGUOUS")
                 context = browser.contexts[0]
+                pinned_chat_id = None
+
+                def post_send_page(page):
+                    if browser.contexts != [context]:
+                        raise ValueError("PROJECT_POST_SEND_CONTEXT_CHANGED")
+                    if not any(candidate is page for candidate in context.pages):
+                        raise ValueError("PROJECT_POST_SEND_PAGE_MISSING")
+
+                def post_send_clock(page):
+                    try:
+                        clock = page.evaluate(_DOCUMENT_CLOCK)
+                    except Exception as exc:
+                        post_send_page(page)
+                        raise ValueError("PROJECT_CDP_UNAVAILABLE") from exc
+                    if type(clock) not in (float, int) or not 0 < clock < 2**53:
+                        raise ValueError("PROJECT_POST_SEND_CLOCK_UNPROVEN")
+                    return clock
+
+                def post_send_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN"):
+                    if url == start_url:
+                        return None
+                    chat_id = selection.reserved_chat_id(url)
+                    if chat_id is None:
+                        raise ValueError(code)
+                    return chat_id
+
+                def pin_conversation(*chat_ids):
+                    nonlocal pinned_chat_id
+                    conversations = {chat_id for chat_id in (pinned_chat_id, *chat_ids) if chat_id is not None}
+                    if len(conversations) > 1:
+                        raise ValueError("PROJECT_POST_SEND_CONVERSATION_CHANGED")
+                    if conversations:
+                        pinned_chat_id, = conversations
 
                 def witness(page, url, *, sent=False):
+                    if sent and reserved_new_chat:
+                        post_send_page(page)
+                        clock = post_send_clock(page)
+                        try:
+                            commitment, target_url = self._surface_identity(context, page, clock, post_send=True)
+                        except ValueError:
+                            post_send_page(page)
+                            raise
+                        post_send_page(page)
+                        if commitment != document:
+                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        current_url = page.url
+                        transition = target_url != url or current_url != url
+                        if transition:
+                            current_clock = post_send_clock(page)
+                            post_send_page(page)
+                            if current_clock != clock:
+                                raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        pin_conversation(post_send_chat_id(url), post_send_chat_id(current_url),
+                                         post_send_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN"))
+                        if transition:
+                            # The pinned document straddled exact representations of the same chat.
+                            return None
+                        return commitment, clock
+
                     clock = page.evaluate(_DOCUMENT_CLOCK)
                     if type(clock) not in (float, int) or not 0 < clock < 2**53:
                         raise ValueError("TARGET_PAGE_CHANGED")
@@ -1538,6 +1596,12 @@ class LocalChromeDoorbellAdapter:
                     return candidates
 
                 def sent_page_url(pages, sent_page):
+                    if reserved_new_chat:
+                        post_send_page(sent_page)
+                        for page, url in pages:
+                            if page is sent_page:
+                                return url
+                        raise ValueError("PROJECT_POST_SEND_PAGE_MISSING")
                     url = next((url for page, url in pages if page is sent_page), None)
                     if browser.contexts != [context] or (url != start_url and chat_id_for(url) is None):
                         raise ValueError("TARGET_PAGE_CHANGED")
@@ -1545,10 +1609,13 @@ class LocalChromeDoorbellAdapter:
 
                 def correlate(sent_page):
                     revalidate()
+                    if reserved_new_chat and sent_page is not None:
+                        post_send_page(sent_page)
                     pages = [(page, page.url) for page in context.pages]
                     pinned = None
                     if sent_page is not None:
-                        pinned = witness(sent_page, sent_page_url(pages, sent_page), sent=True)
+                        sent_url = sent_page_url(pages, sent_page)
+                        pinned = witness(sent_page, sent_url, sent=True)
                         if pinned is None:
                             return None, False
                     matches = []
@@ -1583,7 +1650,8 @@ class LocalChromeDoorbellAdapter:
                                      "canonicalChatUrl": f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"}
                         known_matches = known_url is None or (
                             chat_id == chat_id_for(known_url) if reserved_new_chat else url == known_url)
-                        if identity != document or not known_matches:
+                        if (identity != document or not known_matches
+                                or (reserved_new_chat and sent_page is not None and page is not sent_page)):
                             if (page.evaluate(_PROJECT_COMPETING_TURN, read_args) is not False or
                                     any(other is not page and other_id == chat_id
                                         for other, _, other_id in server_pages)):
@@ -1614,9 +1682,14 @@ class LocalChromeDoorbellAdapter:
                             else:
                                 unverified_alias = True
                     revalidate()
+                    if reserved_new_chat and sent_page is not None:
+                        post_send_page(sent_page)
                     current_pages = [(page, page.url) for page in context.pages]
                     if sent_page is not None:
-                        sent_page_url(current_pages, sent_page)
+                        current_url = sent_page_url(current_pages, sent_page)
+                        if reserved_new_chat and current_url != sent_url:
+                            witness(sent_page, current_url, sent=True)
+                            return None, False
                     if pages != current_pages or browser.contexts != [context]:
                         return None, False
                     if len(matches) > 1:
@@ -1624,6 +1697,11 @@ class LocalChromeDoorbellAdapter:
                     return (matches[0] if matches else None), unverified_alias
 
                 def observe_turn(code, *, wait, sent_page=None):
+                    def route_transition(previous, current):
+                        # Semantic equality can only rule out a conflict. Success still needs exact samples.
+                        return (reserved_new_chat and sent_page is not None and previous[0] is current[0]
+                                and previous[2:] == current[2:])
+
                     timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
                     deadline = time.monotonic() + (timeout if wait else 0)
                     observed = None
@@ -1632,21 +1710,26 @@ class LocalChromeDoorbellAdapter:
                         result, unverified_alias = correlate(sent_page)
                         if result is not None:
                             if observed is not None and observed != result:
-                                return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
-                            observed = result
-                            if wait:
-                                time.sleep(0.1)
-                            if sent_page is not None and time.monotonic() >= deadline:
-                                break
-                            confirmed, _ = correlate(sent_page)
-                            if confirmed == result:
+                                if not route_transition(observed, result):
+                                    return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
+                                observed = result
+                            else:
+                                observed = result
+                                if wait:
+                                    time.sleep(0.1)
                                 if sent_page is not None and time.monotonic() >= deadline:
                                     break
-                                _, _, _, chat_url, ref = result
-                                record("T10_EXACT_USER")
-                                return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
-                            if confirmed is not None:
-                                return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
+                                confirmed, _ = correlate(sent_page)
+                                if confirmed == result:
+                                    if sent_page is not None and time.monotonic() >= deadline:
+                                        break
+                                    _, _, _, chat_url, ref = result
+                                    record("T10_EXACT_USER")
+                                    return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
+                                if confirmed is not None:
+                                    if not route_transition(result, confirmed):
+                                        return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
+                                    observed = confirmed
                         if time.monotonic() >= deadline:
                             break
                         time.sleep(0.1)
@@ -1822,12 +1905,23 @@ class LocalChromeDoorbellAdapter:
                              account_id=account_id, standby_refs=standby_refs)
 
     @staticmethod
-    def _surface_identity(context, page, clock: float) -> tuple[str, str | None]:
-        session = context.new_cdp_session(page)
+    def _surface_identity(context, page, clock: float, *, post_send=False) -> tuple[str, str | None]:
         try:
-            info = session.send("Target.getTargetInfo")["targetInfo"]
-        finally:
-            session.detach()
+            session = context.new_cdp_session(page)
+            try:
+                result = session.send("Target.getTargetInfo")
+                if not post_send:
+                    info = result["targetInfo"]
+            finally:
+                session.detach()
+        except Exception as exc:
+            if post_send:
+                raise ValueError("PROJECT_CDP_UNAVAILABLE") from exc
+            raise
+        if post_send:
+            info = result.get("targetInfo") if type(result) is dict else None
+            if type(info) is not dict:
+                raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
         target, context_id = info.get("targetId"), info.get("browserContextId")
         if (info.get("type") != "page" or any(type(ref) is not str or
                 not re.fullmatch(r"[a-fA-F0-9]{32}", ref) for ref in (target, context_id))):
