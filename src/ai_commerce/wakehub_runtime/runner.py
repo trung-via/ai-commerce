@@ -106,6 +106,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "cb24b87c102bd629212fa416d5331d77211d7b9c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "c580290b09da960fbefdc25ea504d4a6ec820602"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "6464e0a896b33231f73fb4ecfe69bd44495073e3"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -121,6 +122,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "cb24b87c102bd629212fa416d5331d77211d7b9c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "c580290b09da960fbefdc25ea504d4a6ec820602"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "6464e0a896b33231f73fb4ecfe69bd44495073e3"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -3629,6 +3631,45 @@ class Journal:
                     _require(schemas.get("source_identities") == _SOURCE_TABLE
                              and schemas.get("events") == _TABLES["events"], "JOURNAL_SCHEMA_INCOMPATIBLE")
                 yield db, execution, decisions, continuity
+
+    def _chrome_launch_observation(self, registration: Registration, principal: str) -> str:
+        """Read one registered launch state without reconciling its effect."""
+        try:
+            self._owner(principal)
+            try:
+                with self.path.open("rb") as stream:
+                    header = stream.read(20)
+                # SQLite can create shared-memory sidecars on a read-only WAL open.
+                if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
+                    return "JL_UNKNOWN"
+            except FileNotFoundError:
+                for suffix in (".lock", "-journal", "-wal", "-shm", ""):
+                    try:
+                        self.path.with_name(self.path.name + suffix).lstat()
+                    except FileNotFoundError:
+                        continue
+                    return "JL_UNKNOWN"
+                return "JL_ABSENT"
+
+            with self._registered_snapshot(registration, principal) as (db, _, _, _):
+                if db is None:
+                    return "JL_UNKNOWN"
+
+                version = db.execute("PRAGMA user_version").fetchone()
+                schema = db.execute("SELECT type, sql FROM sqlite_master WHERE name='chrome_lifecycle'").fetchall()
+                if version == (2,) and not schema:
+                    return "JL_ABSENT"
+                if version != (3,) or schema != [("table", _CHROME_TABLE)]:
+                    return "JL_UNKNOWN"
+                rows = db.execute("SELECT singleton, record FROM chrome_lifecycle LIMIT 2").fetchall()
+                if len(rows) != 1 or rows[0][0] != 1:
+                    return "JL_UNKNOWN"
+                record = _decode_unique(rows[0][1])
+                _validate_chrome(record)
+                return {None: "JL_CLEAR", "REQUESTED": "JL_REQUESTED", "REPORTED": "JL_REPORTED",
+                        "UNKNOWN": "JL_UNKNOWN_EFFECT"}[record["launch"]]
+        except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+            return "JL_UNKNOWN"
 
     def _admitted_project_issue_keys(self, registration: Registration, principal: str,
                                      keys: set[str]) -> set[str]:
