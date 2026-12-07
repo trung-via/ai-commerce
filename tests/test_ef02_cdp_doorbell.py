@@ -427,28 +427,67 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
     ("wait-error", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert"]),
     ("timeout", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert", "reserve", "click"]),
     ("resume", "PROJECT_USER_TURN_UNVERIFIED", ["reserve", "click"]),
+    *[(fault, outcome, ["stage", "insert", "reserve", "click"]) for fault, outcome in (
+        ("stable-turn", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("url-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("confirmation-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("delayed-bubble", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("persistent-race", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("new-document", "TARGET_PAGE_CHANGED"),
+        ("document-changes-during-sample", "TARGET_PAGE_CHANGED"),
+        ("new-context", "TARGET_PAGE_CHANGED"),
+        ("new-target", "TARGET_PAGE_CHANGED"),
+        ("foreign-route", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
+        ("foreign-page", "TARGET_PAGE_CHANGED"),
+        ("competing-turn", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
+        ("guard-lost", "PROJECT_OWNER_UNPROVEN"),
+        ("wrong-payload", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("read-failure", "PROJECT_CDP_UNAVAILABLE"),
+    )],
 ])
 def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch, fault, code, effects):
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
     message = "[AI COMMERCE PROJECT DECISION WAKE]\nExact manifest"
+    chat_url = URL.replace("/c/", f"/g/{selection.project_id}/c/")
+    slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
+    foreign = chat_url.replace(selection.project_id, "g-p-foreign")
     calls, sleeps, steps, connections, terminal = [], [], [], [], []
-    times = iter(range(0, 120, 31))
-    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(times), sleep=sleeps.append))
+    reads, disagreements = [], []
+    elapsed_ms = 0
+
+    def sleep(seconds):
+        nonlocal elapsed_ms
+        sleeps.append(seconds)
+        elapsed_ms += round(seconds * 1000)
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
 
     class Page:
         url = selection.project_url
         clock = 100
         target = "a" * 32
+        context_id = "b" * 32
 
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            assert args["nativeProjectSend"] and args["text"] == message
+            assert args["text"] == message
+            assert args["nativeProjectSend"] or script == doorbell._EXISTING_USER_TURN
             if script == doorbell._CHECK:
                 return "DRAFT_PRESENT" if fault in ("human-draft", "resume") else "READY"
             if script == doorbell._PRE_STAGE_REFS:
                 return []
+            if script == doorbell._EXISTING_USER_TURN:
+                assert args["url"] == self.url and args["documentClock"] == self.clock
+                assert args["canonicalChatUrl"] == chat_url and args["reservedNewChat"]
+                reads.append(elapsed_ms)
+                if fault == "wrong-payload" or (fault == "delayed-bubble" and len(reads) < 3):
+                    return False
+                return "fixture-turn"
+            if script == doorbell._PROJECT_COMPETING_TURN:
+                assert self is not page and fault == "competing-turn"
+                return True
             if script == doorbell._PROJECT_NATIVE_READY_STATUS:
                 assert args["documentClock"] == self.clock
                 terminal.append(script)
@@ -486,12 +525,43 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
             calls.append("click")
             if fault == "timeout":
                 raise TimeoutError()
+            if fault != "resume":
+                page.url = foreign if fault == "foreign-page" else slugged_chat
+            if fault == "new-document":
+                page.clock += 1
+            if fault == "new-context":
+                page.context_id = "d" * 32
+            if fault == "new-target":
+                page.target = "d" * 32
+            if fault == "competing-turn":
+                duplicate = Page()
+                duplicate.url, duplicate.target = chat_url[:-1] + "2", "d" * 32
+                context.pages.append(duplicate)
 
     page, button = Page(), Send()
 
     def session(candidate):
-        details = dict(type="page", targetId=candidate.target, browserContextId="b" * 32, url=candidate.url)
-        return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
+        def send(method):
+            assert method == "Target.getTargetInfo"
+            url = candidate.url
+            if "click" in calls:
+                if fault == "read-failure":
+                    raise ConnectionError("private transport failure")
+                if fault == "foreign-route":
+                    url = foreign
+                if (fault in ("url-race", "new-document", "new-context", "new-target") and elapsed_ms == 1500
+                        or fault == "confirmation-race" and elapsed_ms == 1600
+                        or fault == "persistent-race"):
+                    url = selection.project_url  # Playwright has advanced; this CDP sample still reports home.
+                if fault == "document-changes-during-sample":
+                    candidate.clock += 1
+                    url = selection.project_url
+                if url != candidate.url:
+                    disagreements.append(elapsed_ms)
+            return {"targetInfo": dict(type="page", targetId=candidate.target,
+                                       browserContextId=candidate.context_id, url=url)}
+
+        return SimpleNamespace(send=send, detach=lambda: None)
 
     context = SimpleNamespace(pages=[page], new_cdp_session=session)
 
@@ -505,16 +575,46 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     document = adapter._surface_commitment(context, page, page.clock)
     if fault == "moved-target":
         page.target = "c" * 32
+
+    def revalidate():
+        if fault == "guard-lost" and calls[-1:] == ["click"]:
+            raise ValueError("PROJECT_OWNER_UNPROVEN")
+
     outcome = adapter.project_decision_ui(
         binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
-        revalidate=lambda: None, document=document, before_stage=lambda: calls.append("stage"),
+        revalidate=revalidate, document=document, before_stage=lambda: calls.append("stage"),
         before_send=lambda: calls.append("reserve"), native_send=True,
         resume_draft=fault in ("missing-staged-draft", "resume"),
-        note_step=steps.append,
+        note_step=steps.append, reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
     )
-    assert (outcome.code, outcome.staged, calls) == (code, "click" in effects, effects)
-    assert sleeps == ([doorbell._PROJECT_NATIVE_SETTLE_SECONDS] if effects else [])
+    assert (outcome.code, outcome.staged, calls) == (code, "click" in effects, effects), outcome.code
+    assert sleeps[:1] == ([doorbell._PROJECT_NATIVE_SETTLE_SECONDS] if effects else [])
+    assert all(seconds == 0.1 for seconds in sleeps[1:])
     assert connections == [BIND.cdp_endpoint]
+    if code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED:
+        assert (outcome.chat_url, outcome.turn_ref) == (chat_url, "fixture-turn")
+        assert "T10_EXACT_USER" in steps
+        assert reads == {"stable-turn": [1500, 1600], "url-race": [1600, 1700],
+                         "confirmation-race": [1500, 1700, 1800],
+                         "delayed-bubble": [1500, 1600, 1700, 1800]}[fault]
+        if fault == "stable-turn":
+            before = list(sleeps)
+            readback = adapter.project_decision_ui(
+                binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
+                revalidate=revalidate, document=document, observe=True, known_url=chat_url,
+                reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
+            )
+            assert (readback.code, readback.chat_url, readback.turn_ref, readback.staged) == (
+                doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED, chat_url, "fixture-turn", False)
+            assert calls == effects and sleeps == before
+    else:
+        assert (outcome.chat_url, outcome.turn_ref) == (None, None) and "T10_EXACT_USER" not in steps
+    if fault == "url-race":
+        assert disagreements == [1500]
+    if fault in ("resume", "persistent-race", "wrong-payload"):
+        assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
+    if fault == "persistent-race":
+        assert not reads and min(disagreements) == 1500 and max(disagreements) < elapsed_ms
     assert len(terminal) == (1 if fault in ("wait-draft", "wait-ready", "wait-unavailable") else 0)
     if fault.startswith("wait-"):
         assert "FIXED_SETTLE_RETURNED" in steps
