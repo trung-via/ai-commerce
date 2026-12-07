@@ -437,12 +437,23 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
         ("route-flip-after-gap", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("final-route-flip", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("delayed-bubble", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("settling-query", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("settling-fragment", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("settling-slash", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("settling-generic", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("settling-slug-home", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("transient-three-way", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("transient-confirmation", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("transient-final-snapshot", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("persistent-race", "PROJECT_USER_TURN_UNVERIFIED"),
         ("lost-page", "PROJECT_POST_SEND_PAGE_MISSING"),
         ("context-list-changed", "PROJECT_POST_SEND_CONTEXT_CHANGED"),
         ("invalid-clock", "PROJECT_POST_SEND_CLOCK_UNPROVEN"),
         ("new-document", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
         ("document-changes-during-sample", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("transient-document-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("transient-page-loss", "PROJECT_POST_SEND_PAGE_MISSING"),
+        ("transient-context-loss", "PROJECT_POST_SEND_CONTEXT_CHANGED"),
         ("new-context", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
         ("new-target", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
         ("conflicting-sample", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
@@ -450,16 +461,30 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
         ("changed-chat-stable", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
         ("changed-chat-after-gap", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
         ("changed-chat-in-final-snapshot", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("transient-conflicting-sample", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("transient-chat-after-gap", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("transient-chat-later-stable", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
         ("invalid-target-id", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("invalid-target-type", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("foreign-route", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("invalid-cdp-url", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("foreign-page", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("unknown-alias", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("generic-chat", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("generic-chat", "PROJECT_USER_TURN_UNVERIFIED"),
         ("auth-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("query-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("trailing-slash", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("query-route", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("trailing-slash", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("invalid-uuid", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("encoded-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("double-slash", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("nonexact-home", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("foreign-origin", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("credentials", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("port", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("whitespace", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("control", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("backslash", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("malformed-query", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("invalid-route-in-final-snapshot", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("competing-turn", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
         ("duplicate-ref", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
@@ -479,6 +504,13 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
     foreign = chat_url.replace(selection.project_id, "g-p-foreign")
     other_chat = OTHER.replace("/c/", f"/g/{selection.project_id}/c/")
+    settling_routes = {
+        "settling-query": slugged_chat + "?q=1",
+        "settling-fragment": chat_url + "#latest",
+        "settling-slash": slugged_chat + "/",
+        "settling-generic": URL + "/?q=1#latest",
+        "settling-slug-home": selection.project_url.replace("/project", "-ai-commerce/project"),
+    }
     calls, sleeps, steps, connections, terminal = [], [], [], [], []
     reads, disagreements = [], []
     elapsed_ms = 0
@@ -488,19 +520,30 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         sleeps.append(seconds)
         elapsed_ms += round(seconds * 1000)
         if elapsed_ms == 1600:
-            if fault in ("canonical-to-slug", "three-way"):
+            if fault in settling_routes:
+                page.url = chat_url if fault == "settling-fragment" else slugged_chat
+            elif fault in ("transient-final-snapshot", "transient-chat-later-stable"):
+                page.url = slugged_chat
+            elif fault == "transient-confirmation":
+                page.url = URL
+            elif fault in ("canonical-to-slug", "three-way"):
                 page.url = slugged_chat
             elif fault == "positive-route-flip":
                 page.url = chat_url
             elif fault in ("changed-chat-stable", "changed-chat-after-transition"):
                 page.url = other_chat
-            elif fault in ("changed-chat-after-gap", "changed-ref-after-gap", "route-flip-after-gap"):
+            elif fault in ("changed-chat-after-gap", "changed-ref-after-gap", "route-flip-after-gap",
+                           "transient-chat-after-gap"):
                 page.url = selection.project_url
         if elapsed_ms == 1700:
             if fault == "changed-chat-after-gap":
                 page.url = other_chat
             elif fault in ("changed-ref-after-gap", "route-flip-after-gap"):
                 page.url = chat_url
+            elif fault == "transient-confirmation":
+                page.url = slugged_chat
+            elif fault == "transient-chat-after-gap":
+                page.url = OTHER + "#latest"
 
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
 
@@ -509,9 +552,17 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         clock = 100
         target = "a" * 32
         context_id = "b" * 32
+        post_send_clocks = 0
 
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
+                if "click" in calls:
+                    self.post_send_clocks += 1
+                    if self.post_send_clocks == 2:
+                        if fault == "transient-page-loss":
+                            context.pages.clear()
+                        elif fault == "transient-context-loss":
+                            attached.contexts.append(SimpleNamespace())
                 return self.clock
             assert args["text"] == message
             assert args["nativeProjectSend"] or script == doorbell._EXISTING_USER_TURN
@@ -521,6 +572,7 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                 return []
             if script == doorbell._EXISTING_USER_TURN:
                 assert args["url"] == self.url and args["documentClock"] == self.clock
+                assert self.url in (chat_url, slugged_chat)
                 assert args["canonicalChatUrl"] == chat_url and args["reservedNewChat"]
                 reads.append(elapsed_ms)
                 if fault == "wrong-payload" or (fault == "delayed-bubble" and len(reads) < 3):
@@ -579,7 +631,18 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                     "unknown-alias": slugged_chat.replace("-ai-commerce/", "-other/"), "generic-chat": URL,
                     "auth-route": "https://chatgpt.com/auth/login", "query-route": chat_url + "?q=1",
                     "trailing-slash": chat_url + "/",
-                }.get(fault, slugged_chat)
+                    "transient-three-way": slugged_chat + "?q=1", "transient-document-change": URL,
+                    "transient-page-loss": URL, "transient-context-loss": URL,
+                    "transient-conflicting-sample": slugged_chat + "?q=1", "transient-chat-after-gap": URL,
+                    "transient-chat-later-stable": OTHER,
+                    "invalid-uuid": URL[:-1] + "A?latest", "encoded-route": slugged_chat.replace("/c/", "/%63/"),
+                    "double-slash": slugged_chat + "//", "nonexact-home": selection.project_url + "?q=1",
+                    "foreign-origin": URL.replace("chatgpt.com", "chatgpt.example") + "#latest",
+                    "credentials": URL.replace("chatgpt.com", "owner@chatgpt.com"),
+                    "port": URL.replace("chatgpt.com", "chatgpt.com:443"),
+                    "whitespace": " " + URL, "control": URL + "?q=\x01", "backslash": URL + "#\\latest",
+                    "malformed-query": slugged_chat + "?q=%2",
+                }.get(fault, settling_routes.get(fault, slugged_chat))
             if fault == "lost-page":
                 context.pages.clear()
             if fault == "context-list-changed":
@@ -623,6 +686,11 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                     elif fault in ("three-way", "changed-chat-after-transition"):
                         url = chat_url
                         candidate.url = slugged_chat
+                    elif fault == "transient-three-way":
+                        url = URL
+                        candidate.url = slugged_chat
+                    elif fault == "transient-conflicting-sample":
+                        url = OTHER + "#latest"
                 if (fault in ("url-race", "new-document", "new-context", "new-target") and elapsed_ms == 1500
                         or fault == "confirmation-race" and elapsed_ms == 1600
                         or fault == "persistent-race"):
@@ -630,6 +698,8 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                 if fault == "document-changes-during-sample":
                     candidate.clock += 1
                     url = selection.project_url
+                if fault == "transient-document-change":
+                    candidate.clock += 1
                 if url != candidate.url:
                     disagreements.append(elapsed_ms)
             return {"targetInfo": dict(type=kind, targetId=candidate.target,
@@ -658,6 +728,7 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
             page.url = {
                 "final-route-flip": chat_url, "changed-chat-in-final-snapshot": other_chat,
                 "invalid-route-in-final-snapshot": foreign,
+                "transient-final-snapshot": slugged_chat + "#latest",
             }.get(fault, page.url)
 
     outcome = adapter.project_decision_ui(
@@ -667,10 +738,12 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         resume_draft=fault in ("missing-staged-draft", "resume"),
         note_step=steps.append, reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
     )
-    assert (outcome.code, outcome.staged, calls) == (code, "click" in effects, effects), outcome.code
+    assert (outcome.code, outcome.staged, calls) == (code, "click" in effects, effects), (
+        outcome.code, elapsed_ms, steps)
     assert sleeps[:1] == ([doorbell._PROJECT_NATIVE_SETTLE_SECONDS] if effects else [])
     assert all(seconds == 0.1 for seconds in sleeps[1:])
     assert connections == [BIND.cdp_endpoint]
+    assert steps.count("T09_SCOPED_URL") == len(reads)
     if code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED:
         assert (outcome.chat_url, outcome.turn_ref) == (chat_url, "fixture-turn")
         assert "T10_EXACT_USER" in steps
@@ -680,7 +753,10 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                          "positive-route-flip": [1500, 1600, 1700, 1800],
                          "route-flip-after-gap": [1500, 1700, 1800, 1900],
                          "final-route-flip": [1500, 1600, 1700],
-                         "delayed-bubble": [1500, 1600, 1700, 1800]}[fault]
+                         "transient-three-way": [1600, 1700], "transient-confirmation": [1500, 1700, 1800],
+                         "transient-final-snapshot": [1500, 1600, 1700],
+                         "delayed-bubble": [1500, 1600, 1700, 1800],
+                         **dict.fromkeys(settling_routes, [1600, 1700])}[fault]
         if fault == "stable-turn":
             before = list(sleeps)
             readback = adapter.project_decision_ui(
@@ -693,16 +769,21 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
             assert calls == effects and sleeps == before
     else:
         assert (outcome.chat_url, outcome.turn_ref) == (None, None) and "T10_EXACT_USER" not in steps
-    if fault in ("url-race", "canonical-to-slug", "three-way"):
+    if fault in ("url-race", "canonical-to-slug", "three-way", "transient-three-way"):
         assert disagreements == [1500]
     if fault == "changed-chat-after-transition":
         assert disagreements == [1500] and not reads and elapsed_ms == 1600
-    if fault in ("resume", "persistent-race", "wrong-payload", "invalid-ref"):
+    if fault in ("resume", "persistent-race", "wrong-payload", "invalid-ref", "generic-chat", "query-route",
+                 "trailing-slash"):
         assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
     if fault in ("changed-chat-after-gap", "changed-ref-after-gap"):
         assert elapsed_ms == 1700
     if fault == "persistent-race":
         assert not reads and min(disagreements) == 1500 and max(disagreements) < elapsed_ms
+    if fault in ("generic-chat", "query-route", "trailing-slash"):
+        assert not reads and not disagreements and "T08_CLICK_RETURNED" in steps
+    if fault.startswith("transient-chat-"):
+        assert not reads and elapsed_ms == (1700 if fault == "transient-chat-after-gap" else 1600)
     assert len(terminal) == (1 if fault in ("wait-draft", "wait-ready", "wait-unavailable") else 0)
     if fault.startswith("wait-"):
         assert "FIXED_SETTLE_RETURNED" in steps

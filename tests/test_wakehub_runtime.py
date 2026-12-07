@@ -13673,7 +13673,7 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
 
 
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
-def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordinary_project_issue, monkeypatch):
+def test_registered_issue_head_wakes_once_with_seventeen_frozen_reservations(ordinary_project_issue, monkeypatch):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
@@ -13685,14 +13685,14 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    history = [project_issue_row(issue, index - 46, index) for index in range(46)]
+    history = [project_issue_row(issue, index - 49, index) for index in range(49)]
     admitted = history[::3]
     for index, old in enumerate(history):
         if index % 3 == 1:
             old["pull_request"] = {}
         if index % 3 == 2:
             old["state"] = "closed"
-    documents = frozenset(digest(index) for index in range(16))
+    documents = frozenset(digest(index) for index in range(17))
     for index, (old, document) in enumerate(zip(admitted, sorted(documents), strict=True)):
         f.replies[old["url"]] = old
         list_project_issues(f, old)
@@ -13708,10 +13708,9 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
                                           document=document, opening=True, browser=browser, native_staging=True,
                                           payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
-            if index == 15:
+            if index == 16:
                 r._ProjectWakeDiagnostic(txn, doorbell, packet, saved).record_phase(
-                    "NATIVE_SEND", "RETURNED", {"T06_INSERTED": 3500, "T08_CLICK_CALL": 6950,
-                                                "T08_CLICK_RETURNED": 6989})
+                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 7532})
 
     def wake_rows(journal=f.journal):
         with journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
@@ -13726,7 +13725,7 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
 
     original = wake_rows()
     phases = [json.loads(row[3])["phase"] for row in original]
-    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 2
+    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 3
     assert all(json.loads(row[3])["native_staging"] for row in original)
     diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     historical_diagnostic = diagnostic_path.read_bytes()
@@ -13734,9 +13733,19 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
     assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_CLEAR"
     assert f.journal.path.read_bytes() == journal_before_read and wake_rows() == original
     assert diagnostic_path.read_bytes() == historical_diagnostic
-    sent, effects, connections, diagnostic_writes = [], [], [], []
+    sent, effects, connections, diagnostic_writes, reads = [], [], [], [], []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
+    slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
+    transient_url = slugged_chat + "/?q=1#latest"
     doorbell = r.cdp_doorbell
+    adapter_time = 0.0
+
+    def sleep(seconds):
+        nonlocal adapter_time
+        adapter_time += seconds
+        if page.url == transient_url:
+            assert seconds == 0.1
+            page.url = slugged_chat
 
     class FreshPage:
         url = "about:blank"
@@ -13763,6 +13772,8 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
                 effects.append("stage")
                 return True
             assert script == doorbell._EXISTING_USER_TURN and self.text == args["text"]
+            assert self.url == slugged_chat and args["canonicalChatUrl"] == chat_url
+            reads.append(self.url)
             return "issue-turn"
 
         def wait_for_function(self, script, *, arg, timeout, polling):
@@ -13784,7 +13795,7 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
             assert rows[-1][-1] == page.text.encode("ascii")
             sent.append(page.text)
             effects.append("click")
-            page.url = chat_url
+            page.url = transient_url
 
     page, button = FreshPage(), SendButton()
 
@@ -13812,7 +13823,7 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
     monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
     monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _: False)
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=monotonic, sleep=lambda _: None))
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: adapter_time, sleep=sleep))
     monkeypatch.setattr(r, "_launch_agy", lambda *a, **k: pytest.fail("Project launched AGY"))
     health = r.Result("HOLD", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
     monkeypatch.setattr(r, "_compose_supervisor_chrome", lambda runtime, stop: SimpleNamespace(
@@ -13835,8 +13846,9 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
     assert pages[-1] == ("desc", 1) and f.calls[-1] == issue["url"]
     result = f.run(1)
     assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
+    assert len(connections) == 2
     assert f.run(5).status == "UNKNOWN_EFFECT"
-    assert effects == ["load", "stage", "click"] and len(connections) == 2
+    assert effects == ["load", "stage", "click"] and len(connections) == 2 and reads == [slugged_chat] * 2
     assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
     marker, line, guidance = message.splitlines()
@@ -13855,7 +13867,7 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == 16
+    assert rows[:-1] == original and len(original) == 17
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], selection.chat_id(chat_url))
     saved = json.loads(rows[-1][3])
     assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
@@ -13873,8 +13885,8 @@ def test_registered_issue_head_wakes_once_with_sixteen_frozen_reservations(ordin
         assert row["body_sha256"] == r.bytes_digest(issue["body"].encode())
         assert "DECISION_PLAN_UNAVAILABLE" in context["gaps"]
         assert all({"count", "sha256"} <= context[section].keys() for section in r._CONTINUITY_SECTIONS)
-        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (17,)
-        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (17,)
+        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (18,)
+        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (18,)
         assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM execution_source_events WHERE source_key=?",
                           (identity.key,)).fetchone() == (1,)
