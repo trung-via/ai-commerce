@@ -105,6 +105,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "cb24b87c102bd629212fa416d5331d77211d7b9c"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "c580290b09da960fbefdc25ea504d4a6ec820602"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -119,6 +120,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "cb24b87c102bd629212fa416d5331d77211d7b9c"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "c580290b09da960fbefdc25ea504d4a6ec820602"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -6341,6 +6343,80 @@ class _ProjectDoorbell:
         _require(len(text) <= 8192, "PROJECT_DOORBELL_INVALID")
         return cls(binding, selection, reservation_id, text.encode("ascii"))
 
+    @classmethod
+    def compact_for_packet(cls, binding: ResolvedBinding, selection: ProjectSelection, reservation_id: str,
+                           packet: ContinuityPacket, *, continuation: dict | None = None) -> _ProjectDoorbell:
+        manifest = {
+            "execution_id": packet.execution_id, "decision_id": packet.decision_id,
+            "checkpoint": packet.checkpoint, "packet_id": packet.packet_id,
+            "context_sha256": packet.context_sha256, "reservation_id": reservation_id,
+            "target_sha256": digest([selection.identity(), binding.chat_url]),
+            "authority": "PENDING_AUTHORITY", "receiver_retrieval": "UNVERIFIED",
+        }
+        code = "PROJECT_DOORBELL_INVALID"
+        _require(_chrome_digest(reservation_id), code)
+        if continuation is not None:
+            manifest["continuation"] = cls._compact_continuation(continuation)
+        guidance = ("Verify the exact GitHub request and evidence. Read private context only via the "
+                    f"authorized checkpoint/packet reader ({_CONTINUITY_PAGE_SIZE} rows/page, returned cursor). "
+                    "HOLD if evidence or authority is missing; preserve scope. This wake grants no continuation authority.")
+        text = "[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n" + guidance
+        _require(len(text) <= 8192 and text.isascii() and "://" not in text and "](" not in text, code)
+        return cls(binding, selection, reservation_id, text.encode("ascii"))
+
+    @staticmethod
+    def _compact_continuation(preview: dict) -> dict:
+        code = "PROJECT_DOORBELL_INVALID"
+        _require(type(preview) is dict and type(preview.get("objective_ref")) is str, code)
+        root = re.escape(f"https://github.com/{REPOSITORY}")
+        positive_id = r"([1-9][0-9]{0,18})"
+        issue_ref = re.fullmatch(rf"{root}/issues/{positive_id}", preview["objective_ref"])
+        _require(issue_ref is not None and _github_id(int(issue_ref[1])), code)
+        provenance = preview.get("provenance")
+        action = preview.get("next_action")
+        result = {"repository": REPOSITORY, "issue": int(issue_ref[1]), "provenance": provenance,
+                  "next_action": action}
+        common = {"objective_ref", "next_action", "provenance"}
+        if provenance == _ISSUE_EVIDENCE:
+            _require(preview.keys() == common | {"request_sha256"} and action == "REVIEW"
+                     and _chrome_digest(preview["request_sha256"]), code)
+            return {**result, "request_sha256": preview["request_sha256"]}
+
+        ids = ("batch_id", "action_id", "attempt_id")
+        required = common | {*ids, "reason", "run_ref", "result_artifact", "source_sha", "result_status"}
+        optional = {"candidate_ref", "candidate_evidence_sha256", "consumer", "operation_slot"}
+        _require(provenance == "GITHUB_AUTHENTICATED_EF02_COMPLETION" and required <= preview.keys()
+                 and preview.keys() <= required | optional and type(preview["reason"]) is str
+                 and type(preview["run_ref"]) is str
+                 and all(type(preview[key]) is str and _EF02_ID.fullmatch(preview[key]) for key in ids), code)
+        run_ref = re.fullmatch(rf"{root}/actions/runs/{positive_id}/attempts/{positive_id}", preview["run_ref"])
+        _require(run_ref is not None, code)
+        run_id, run_attempt = map(int, run_ref.groups())
+        status = preview["result_status"]
+        _require(_github_id(run_id) and _github_id(run_attempt)
+                 and preview["result_artifact"] == f"ef02-results-{run_id}-{run_attempt}"
+                 and type(preview["source_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}", preview["source_sha"])
+                 and type(status) is str and status in FINAL_ACTION_STATUSES
+                 and action == ("RECONCILE" if status in _PROJECT_EF02_RECONCILE else "REVIEW"), code)
+        result.update(run_id=run_id, run_attempt=run_attempt)
+        for key in (*ids, "result_artifact", "source_sha", "result_status"):
+            result[key] = preview[key]
+        if "candidate_ref" in preview:
+            ref = preview["candidate_ref"]
+            candidate = re.fullmatch(rf"{root}/commit/([0-9a-f]{{40}})", ref) if type(ref) is str else None
+            _require(candidate is not None, code)
+            result["candidate_sha"] = candidate[1]
+        if "candidate_evidence_sha256" in preview:
+            _require(_chrome_digest(preview["candidate_evidence_sha256"]), code)
+            result["candidate_evidence_sha256"] = preview["candidate_evidence_sha256"]
+        if "consumer" in preview:
+            _require(preview["consumer"] == "ef02", code)
+            result["consumer"] = preview["consumer"]
+        if "operation_slot" in preview:
+            _require("consumer" in result and preview["operation_slot"] in (preview["action_id"], "verify"), code)
+            result["operation_slot"] = preview["operation_slot"]
+        return result
+
 
 @dataclass(frozen=True)
 class _AgyOutcome:
@@ -8649,7 +8725,7 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
 
 
 def _project_request(db, registration: Registration, packet: ContinuityPacket,
-                     saved: _ProjectReservation) -> _ProjectDoorbell:
+                     saved: _ProjectReservation, *, mismatch_code: str = "PROJECT_PAYLOAD_CHANGED") -> _ProjectDoorbell:
     url = (saved.chat_url if saved.payload_sha256 is None and saved.chat_url is not None
            else saved.selection.project_url)
     binding = replace(registration.binding, chat_url=url)
@@ -8657,8 +8733,19 @@ def _project_request(db, registration: Registration, packet: ContinuityPacket,
     legacy = _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet)
     if saved.payload_sha256 in (None, bytes_digest(legacy.canonical_bytes)):
         return legacy
-    return _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet,
-                                       continuation=_project_wake_preview(db, registration, packet))
+    preview = _project_wake_preview(db, registration, packet)
+    legacy = _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet, continuation=preview)
+    if saved.payload_sha256 == bytes_digest(legacy.canonical_bytes):
+        return legacy
+    if registration.project_only and saved.selection.direct_project:
+        try:
+            compact = _ProjectDoorbell.compact_for_packet(binding, saved.selection, reservation_id, packet,
+                                                          continuation=preview)
+        except RuntimeHold:
+            raise RuntimeHold(mismatch_code) from None
+        if saved.payload_sha256 == bytes_digest(compact.canonical_bytes):
+            return compact
+    raise RuntimeHold(mismatch_code)
 
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
@@ -8873,10 +8960,11 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
     replayed = saved is not None
     _require(saved is None or saved.phase == "PRE_SEND", "PROJECT_RESERVATION_INVALID")
     if saved is None:
-        request = _ProjectDoorbell.for_packet(replace(txn.registration.binding, chat_url=selection.project_url),
-                                              selection, _ProjectReservation.id_for(packet, selection), packet,
-                                              continuation=_project_wake_preview(txn.connection, txn.registration,
-                                                                                 packet))
+        formatter = (_ProjectDoorbell.compact_for_packet if project_only and selection.direct_project
+                     else _ProjectDoorbell.for_packet)
+        request = formatter(replace(txn.registration.binding, chat_url=selection.project_url),
+                            selection, _ProjectReservation.id_for(packet, selection), packet,
+                            continuation=_project_wake_preview(txn.connection, txn.registration, packet))
         saved = _ProjectReservation(selection, "PRE_SEND", payload_sha256=bytes_digest(request.canonical_bytes))
         _write_project_wake(txn, packet, saved, start=True, create_table=not has_wakes)
     else:
@@ -9701,7 +9789,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                     _require(demand.classification == "DECISION_NEEDED" and packet.checkpoint == checkpoint
                              and (decision["obligation"], decision["revision"], decision["coverage_sha256"])
                              == (demand.obligation, demand.revision, demand_sha), "PROJECT_RESERVATION_INVALID")
-                request = _project_request(db, registration, packet, saved)
+                request = _project_request(db, registration, packet, saved, mismatch_code="PROJECT_RESERVATION_INVALID")
                 _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                          "PROJECT_RESERVATION_INVALID")
                 if frozen and not frozen_custody_verified:

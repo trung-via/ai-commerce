@@ -167,6 +167,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             self.assertIn((workflow, producer), pairs)
             self.assertIn((workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
             self.assertIn((workflow, "352c0e06e915b1e721f33b546dac04ecfadebbfb"), pairs)
+            self.assertIn((workflow, "cb24b87c102bd629212fa416d5331d77211d7b9c"), pairs)
             self.assertNotIn(("13fe5a097a60b2ad88061eed128468a688d28d64", producer), pairs)
 
     def test_bound_native_receipts_through_actual_protected_workflow(self):
