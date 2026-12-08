@@ -414,6 +414,32 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
                       if connected else ["full"] * 6)
 
 
+_PATH_SAMPLE_FAULTS = {
+    f"path-{sample}-{kind}": ({sample: path}, sample, kind)
+    for sample in "ABC"
+    for kind, path in (
+        ("PERCENT_SEPARATOR", "/sample%2Fchild"),
+        ("PERCENT_OTHER", "/sample%41child"),
+        ("SEMICOLON", "/sample;child"),
+        ("BRACKET", "/sample[child]"),
+        ("BACKSLASH", "/sample\\child"),
+        ("OTHER_CHAR", "/sämple/child"),
+        ("DOUBLE_SLASH", "/sample//child"),
+        ("DOT_SEGMENT", "/sample/../child"),
+    )
+}
+_PATH_SAMPLE_FAULTS.update({
+    "path-mixed-percent-separator": ({"B": "/sample//%41%5C;[\\"}, "B", "PERCENT_SEPARATOR"),
+    "path-mixed-percent-other": ({"C": "/sample//%41;[\\"}, "C", "PERCENT_OTHER"),
+    "path-mixed-semicolon": ({"A": "/sample;]\\"}, "A", "SEMICOLON"),
+    "path-mixed-bracket": ({"B": "/sample]\\"}, "B", "BRACKET"),
+    "path-before-c-and-b": ({"A": "/sample;", "B": "/sample%41", "C": "/sample//"}, "A", "SEMICOLON"),
+    "path-c-before-b": ({"B": "/sample%41", "C": "/sample//../child"}, "C", "DOUBLE_SLASH"),
+    "path-old-marker-failure": ({"A": "/sample%2fchild"}, "A", "PERCENT_SEPARATOR"),
+    "path-detail-failure": ({"A": "/sample%2fchild"}, "A", "PERCENT_SEPARATOR"),
+})
+
+
 @pytest.mark.parametrize("fault, code, effects", [
     ("human-draft", "DRAFT_PRESENT", []),
     ("missing-staged-draft", "PROJECT_DRAFT_RECONCILE_REQUIRED", []),
@@ -542,6 +568,8 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
         ("invalid-ref", "PROJECT_USER_TURN_UNVERIFIED"),
         ("read-failure", "PROJECT_CDP_UNAVAILABLE"),
     )],
+    *[(fault, "EXACT_CHAT_CDP_TARGET_UNPROVEN" if sample == "B" else "PROJECT_POST_SEND_ROUTE_UNPROVEN",
+       ["stage", "insert", "reserve", "click"]) for fault, (_, sample, _) in _PATH_SAMPLE_FAULTS.items()],
 ])
 def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch, fault, code, effects):
     import json
@@ -582,6 +610,12 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         "project-root-competing-turn": (project_root, slug_root, project_root),
         "project-root-wrong-payload": (project_root, slug_root, project_root),
     }
+    if fault in _PATH_SAMPLE_FAULTS:
+        invalid_paths, _, _ = _PATH_SAMPLE_FAULTS[fault]
+        project_root_samples[fault] = tuple(
+            f"https://chatgpt.com{invalid_paths[sample]}?private=fixture#latest" if sample in invalid_paths else project_root
+            for sample in "ABC"
+        )
     root_transitions = {"project-root-at-a", "project-root-at-b", "project-root-at-c", "decorated-project-roots",
                         "project-root-malformed-query", "decorated-three-way"}
     root_conflicts = {"project-root-uuid-conflict", "decorated-uuid-conflict"}
@@ -600,6 +634,7 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     }
     calls, sleeps, steps, connections, terminal = [], [], [], [], []
     reads, disagreements = [], []
+    post_send_cdp = []
     competition_reads = []
     busy_selector = 'main[aria-busy="true"]'
     activity = {"post-send-busy": busy_selector, "post-send-progressbar": 'main [role="progressbar"]'}.get(fault)
@@ -799,6 +834,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
             url = candidate.url
             kind = "page"
             if "click" in calls:
+                post_send_cdp.append(elapsed_ms)
                 if fault == "read-failure":
                     raise ValueError("PRIVATE_TRANSPORT_FAILURE")
                 if fault == "invalid-target-type":
@@ -870,6 +906,9 @@ console.log(JSON.stringify(eval(input.script)(args)));
     def note_step(step):
         steps.append(step)
         if fault == "project-root-diagnostic-failure" and step.startswith("T08_ROUTE_REJECT_"):
+            raise RuntimeError("Private diagnostic callback failure")
+        if ((fault == "path-old-marker-failure" and step == "T08_ROUTE_REJECT_PATH")
+                or (fault == "path-detail-failure" and step.startswith("T08_ROUTE_PATH_"))):
             raise RuntimeError("Private diagnostic callback failure")
 
     outcome = adapter.project_decision_ui(
@@ -952,6 +991,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
         **dict.fromkeys(("invalid-cdp-url", "foreign-origin", "credentials", "port", "whitespace",
                          "control", "project-root-invalid-cdp"), "RAW_URL"),
         **dict.fromkeys(("encoded-route", "double-slash", "dot-segment", "path-backslash"), "PATH"),
+        **dict.fromkeys(_PATH_SAMPLE_FAULTS, "PATH"),
         **dict.fromkeys(("foreign-route", "foreign-page", "unknown-alias", "malformed-project-path",
                          "invalid-route-in-final-snapshot", "project-root-foreign", "project-root-unknown-alias",
                          "project-root-malformed-child", "project-root-diagnostic-failure"), "PROJECT"),
@@ -959,10 +999,21 @@ console.log(JSON.stringify(eval(input.script)(args)));
         **dict.fromkeys(("auth-route", "login-route", "logout-route", "signup-route", "account-route",
                          "workspace-route", "project-root-auth"), "AUTH"),
     }
+    path_detail = {"encoded-route": "A_PERCENT_OTHER", "double-slash": "A_DOUBLE_SLASH",
+                   "dot-segment": "A_DOT_SEGMENT", "path-backslash": "A_BACKSLASH"}.get(fault)
+    if fault in _PATH_SAMPLE_FAULTS:
+        _, sample, kind = _PATH_SAMPLE_FAULTS[fault]
+        path_detail = f"{sample}_{kind}"
+    details = [f"T08_ROUTE_PATH_{path_detail}"] if path_detail else []
+    assert [step for step in steps if step.startswith("T08_ROUTE_PATH_")] == details
     route_markers = [step for step in steps if step.startswith("T08_ROUTE_REJECT_")]
     assert route_markers == ([f"T08_ROUTE_REJECT_{rejected_routes[fault]}"] if fault in rejected_routes else [])
     if route_markers:
-        assert steps[-1] == route_markers[0] and "T08_CLICK_RETURNED" in steps
+        expected_tail = route_markers + details
+        assert steps[-len(expected_tail):] == expected_tail and "T08_CLICK_RETURNED" in steps
+    if path_detail:
+        assert sleeps == [doorbell._PROJECT_NATIVE_SETTLE_SECONDS] and not reads and not competition_reads
+        assert post_send_cdp == [1500] and page.post_send_clocks == 2
     if fault == "persistent-neutral-confirmation":
         assert reads == [1500]
     if fault.startswith("transient-chat-"):

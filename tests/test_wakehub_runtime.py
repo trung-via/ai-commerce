@@ -13815,14 +13815,32 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
                            page=page, context=context, browser=browser_inventory)
 
 
+def project_diagnostic_receipt(journal, now):
+    return {
+        "status": "OBSERVED", "operation": r._HOSTOPS_SNAPSHOT, "issue_number": 2401,
+        "source_sha": "a" * 40, "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE",
+        "remote_shell_enabled": False,
+        "wakehub_snapshot": {
+            "schema": "WakeHubOperationalSnapshot.v1", "observed_at_ms": now, "journal": journal,
+            "supervisor": {"status": "UNAVAILABLE", "task": None, "history": None, "log": None, "health": None},
+            "cdp_9444": {"status": "UNKNOWN", "code": None, "infrastructure_ready": False, **dict.fromkeys((
+                "listener_count", "loopback_count", "unexpected_binding_count", "chrome_owned_loopback_count",
+                "same_session_chrome_count", "devtools_protocol_ok"))},
+            "ef02": {"status": "UNAVAILABLE", "ef02_01": None, "ef02_02": None,
+                     "manifest_9444": "UNAVAILABLE", "manifest_9333": "UNAVAILABLE"},
+        },
+    }
+
+
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
-@pytest.mark.parametrize(("cold_history", "fault", "decoration"), [
-    (False, None, None), (True, None, None), (True, "staging", None), (True, "resume", None),
-    (True, "send-readback", None),
-    (True, None, "settling"), (True, None, "persistent"), (True, None, "conflict"),
+@pytest.mark.parametrize(("cold_history", "fault", "decoration", "historical_count"), [
+    (False, None, None, 18), (True, None, None, 19), (True, "staging", None, 19), (True, "resume", None, 19),
+    (True, "send-readback", None, 19),
+    (True, None, "settling", 21), (True, None, "persistent", 21), (True, None, "conflict", 21),
+    (True, None, "path", 22),
 ])
 def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
-        ordinary_project_issue, monkeypatch, cold_history, fault, decoration):
+        ordinary_project_issue, monkeypatch, cold_history, fault, decoration, historical_count):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
@@ -13840,8 +13858,11 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    history_size = 61 if decoration else 55 if cold_history else 52
+    history_size = historical_count * 3 - 2
     historical_click_elapsed = 6952 if cold_history else 8150
+    historical_elapsed = {"T08_CLICK_RETURNED": historical_click_elapsed}
+    if decoration == "path":
+        historical_elapsed["T08_ROUTE_REJECT_PATH"] = 8367
     history = [project_issue_row(issue, index - history_size, min(index, 54)) for index in range(history_size)]
     admitted = history[::3]
     for index, old in enumerate(history):
@@ -13868,7 +13889,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
             if index == len(admitted) - 1:
                 r._ProjectWakeDiagnostic(txn, doorbell, packet, saved).record_phase(
-                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": historical_click_elapsed})
+                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", historical_elapsed)
 
     def wake_rows(journal=f.journal):
         with journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
@@ -13883,7 +13904,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
 
     original = wake_rows()
     phases = [json.loads(row[3])["phase"] for row in original]
-    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * (len(admitted) - 14)
+    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * (historical_count - 14)
     assert all(json.loads(row[3])["native_staging"] for row in original)
     diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     historical_diagnostic = diagnostic_path.read_bytes()
@@ -13891,7 +13912,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
                                            r.time_ns() // 1_000_000) == json.loads(historical_diagnostic)
     assert json.loads(historical_diagnostic)["phases"]["NATIVE_SEND"] == {
         "observed_at_ms": r.time_ns() // 1_000_000, "status": "PROJECT_POST_SEND_ROUTE_UNPROVEN",
-        "elapsed_ms": {"T08_CLICK_RETURNED": historical_click_elapsed},
+        "elapsed_ms": historical_elapsed,
     }
     journal_before_read = f.journal.path.read_bytes()
     assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_CLEAR"
@@ -13903,12 +13924,15 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     doorbell = r.cdp_doorbell
     transient_url = (selection.project_url.removesuffix("/project") + "-ai-commerce/?next=%2F#latest"
                      if cold_history else "https://chatgpt.com/loading/status?next=%2F#latest")
-    if decoration:
+    if decoration == "path":
+        transient_url = "https://chatgpt.com/loading%2Ffixture-private-path?fixture-private-query#fixture-private-fragment"
+    elif decoration:
         interim_chat = slugged_chat[:-1] + "8" if decoration == "conflict" else slugged_chat
         transient_url = interim_chat + "?state=[pending]|%zz#\\latest"
     readback_failure = {
         "persistent": "PROJECT_USER_TURN_UNVERIFIED",
         "conflict": "PROJECT_POST_SEND_CONVERSATION_CHANGED",
+        "path": "PROJECT_POST_SEND_ROUTE_UNPROVEN",
     }.get(decoration)
     if fault == "send-readback":
         readback_failure = "EXACT_CHAT_CDP_TARGET_UNPROVEN"
@@ -13940,8 +13964,9 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         sender=SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace(_browser=native.browser))),
         demand_health=None, evaluated_start=False))
 
-    def record_diagnostic(diagnostic, _):
-        diagnostic_writes.append((diagnostic.value["decision_id"], dict(diagnostic.value["phases"])))
+    def record_diagnostic(diagnostic, now):
+        assert r._valid_project_wake_diagnostic(diagnostic.value, now)
+        diagnostic_writes.append({**diagnostic.value, "phases": dict(diagnostic.value["phases"])})
 
     monkeypatch.setattr(r._ProjectWakeDiagnostic, "_publish", record_diagnostic)
     ef02_root = issue["repository_url"]
@@ -14087,9 +14112,10 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     assert message.isascii() and len(message) <= 8192 and "://" not in message and "](" not in message
     assert manifest.keys() == {"authority", "receiver_retrieval", "execution_id", "decision_id", "checkpoint",
                                "packet_id", "context_sha256", "reservation_id", "target_sha256", "continuation"}
-    assert [decision_id for decision_id, _ in diagnostic_writes] == [manifest["decision_id"]] * (
+    assert [value["decision_id"] for value in diagnostic_writes] == [manifest["decision_id"]] * (
         4 if fault == "resume" else 2)
-    native = diagnostic_writes[-1][1]["NATIVE_SEND"]
+    diagnostic = diagnostic_writes[-1]
+    native = diagnostic["phases"]["NATIVE_SEND"]
     if readback_failure:
         assert native["status"] == readback_failure
         assert "T08_CLICK_RETURNED" in native["elapsed_ms"]
@@ -14097,14 +14123,40 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     else:
         assert native["status"] == "UI_TURN_OBSERVED"
         assert {"T08_CLICK_RETURNED", "T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native["elapsed_ms"].keys()
-    assert not any(step.startswith("T08_ROUTE_REJECT_") for step in native["elapsed_ms"])
+    route_steps = {step for step in native["elapsed_ms"] if step.startswith(("T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))}
+    if decoration == "path":
+        detail = "T08_ROUTE_PATH_A_PERCENT_SEPARATOR"
+        assert route_steps == {"T08_ROUTE_REJECT_PATH", detail}
+        assert native["elapsed_ms"]["T08_ROUTE_REJECT_PATH"] <= native["elapsed_ms"][detail]
+        encoded = json.dumps(diagnostic, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        assert len(encoded) <= r._PROJECT_DIAGNOSTIC_LIMIT
+        from ai_commerce.hostops_v3 import personal
+
+        now = r.time_ns() // 1_000_000
+        private_access = r._private_access
+
+        def read_captured_diagnostic(path, root, **options):
+            if path == diagnostic_path:
+                assert options == {"max_bytes": r._PROJECT_DIAGNOSTIC_LIMIT}
+                return nullcontext((f.owner, SimpleNamespace(read=lambda **_: json.loads(encoded))))
+            return private_access(path, root, **options)
+
+        with monkeypatch.context() as observation:
+            observation.setattr(r, "_private_access", read_captured_diagnostic)
+            journal = personal._wake_observe_journal(r, f.journal.path, f.journal.repository_root, f.owner, now)
+        assert journal["project_timing"] == "OBSERVED" and journal["project_diagnostic"] == diagnostic
+        receipt = project_diagnostic_receipt(journal, now)
+        public = personal._wake_json(personal._validate_wakehub_operational_snapshot(receipt))
+        assert detail in public and "https://" not in public and "fixture-private-" not in public
+    else:
+        assert not route_steps
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
         "next_action": "REVIEW", "repository": r.REPOSITORY, "issue": issue["number"], "provenance": r._ISSUE_EVIDENCE,
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == (21 if decoration else 19 if cold_history else 18)
+    assert rows[:-1] == original and len(original) == historical_count
     assert manifest["decision_id"] == decision_id
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"],
                            None if readback_failure else selection.chat_id(chat_url))
@@ -16097,7 +16149,7 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     assert json.loads(message.splitlines()[1])["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
 
 
-@pytest.mark.parametrize(("write_fails", "failure", "after_click", "phase_status", "route_marker", "click_marker"), [
+@pytest.mark.parametrize(("write_fails", "failure", "after_click", "phase_status", "route_steps", "click_marker"), [
     (False, None, True, "UI_TURN_OBSERVED", None, "T08_CLICK_RETURNED"),
     (False, None, True, "UI_TURN_OBSERVED", None, "T08_CLICK_TIMEOUT"),
     (True, None, True, None, None, "T08_CLICK_RETURNED"),
@@ -16107,12 +16159,16 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     (False, "PROJECT_NATIVE_CLICK_TIMEOUT", False, "RETURNED", None, "T08_CLICK_RETURNED"),
     (False, "Private staged manifest text", False, "RETURNED", None, "T08_CLICK_RETURNED"),
     (False, "Private staged manifest text", True, "RETURNED", None, "T08_CLICK_RETURNED"),
-    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_PROJECT",
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", ("T08_ROUTE_REJECT_PROJECT",),
      "T08_CLICK_RETURNED"),
-    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_AUTH",
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", ("T08_ROUTE_REJECT_AUTH",),
      "T08_CLICK_ERROR"),
-    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_PATH",
-     "T08_CLICK_RETURNED"),
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN",
+     ("T08_ROUTE_REJECT_PATH",), "T08_CLICK_RETURNED"),
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN",
+     ("T08_ROUTE_REJECT_PATH", "T08_ROUTE_PATH_C_DOUBLE_SLASH"), "T08_CLICK_RETURNED"),
+    (False, "EXACT_CHAT_CDP_TARGET_UNPROVEN", True, "EXACT_CHAT_CDP_TARGET_UNPROVEN",
+     ("T08_ROUTE_REJECT_PATH", "T08_ROUTE_PATH_B_PERCENT_SEPARATOR"), "T08_CLICK_RETURNED"),
     (False, "PROJECT_NATIVE_CLICK_TIMEOUT", True, "PROJECT_NATIVE_CLICK_TIMEOUT", None, "T08_CLICK_TIMEOUT"),
     (False, "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", True, "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", None,
      "T08_CLICK_ELEMENT_DETACHED"),
@@ -16126,9 +16182,12 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     )],
 ])
 def test_direct_project_diagnostic_follows_call_boundaries_without_changing_custody(
-        project_wake, monkeypatch, capsys, write_fails, failure, after_click, phase_status, route_marker, click_marker):
+        project_wake, monkeypatch, capsys, write_fails, failure, after_click, phase_status, route_steps, click_marker):
     f = project_wake
     f.save()
+    route_steps = route_steps or ()
+    route_marker = route_steps[0] if route_steps else None
+    path_details = route_steps[1:]
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
     packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
                                                principal=f.owner)
@@ -16164,8 +16223,8 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             note_step("T08_CLICK_CALL")
             note_step(click_marker)
             reserved_record = raw_record(txn.connection)
-            if route_marker is not None:
-                note_step(route_marker)
+            for step in route_steps:
+                note_step(step)
         if failure is not None:
             return r.cdp_doorbell.LocalUISendResult(failure, staged=after_click)
         note_step("T10_EXACT_USER")
@@ -16206,6 +16265,7 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         assert evidence["reservation_id"] == reservation_id and evidence["payload_sha256"] == saved["payload_sha256"]
         log = capsys.readouterr().err
         assert re.findall(r"(T08_ROUTE_REJECT_[A-Z_]+)=", log) == ([route_marker] if route_marker else [])
+        assert re.findall(r"(T08_ROUTE_PATH_[A-Z_]+)=", log) == list(path_details)
         expected_click_failure = [click_marker] if after_click and click_marker != "T08_CLICK_RETURNED" else []
         assert re.findall(r"(T08_CLICK_(?:TIMEOUT|ELEMENT_DETACHED|ERROR|DISCONNECTED))=", log) == expected_click_failure
         serialized = json.dumps(evidence)
@@ -16219,8 +16279,7 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             expected_steps.update(("T07_SEND_ENABLED", "T08_CLICK_CALL", click_marker))
         if failure is None:
             expected_steps.update(("T10_EXACT_USER", "T12_UI_FINISHED"))
-        if route_marker is not None:
-            expected_steps.add(route_marker)
+        expected_steps.update(route_steps)
         assert set(progress) == expected_steps
         assert set(evidence["phases"]) == {"PREFLIGHT", "NATIVE_SEND"}
         if phase_status == "RETURNED":
@@ -16232,23 +16291,11 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             now = r.time_ns() // 1_000_000
             journal = personal._wake_observe_journal(r, f.journal.path, f.journal.repository_root, f.owner, now)
             assert journal["project_timing"] == "OBSERVED" and journal["project_diagnostic"] == evidence
-            receipt = {
-                "status": "OBSERVED", "operation": r._HOSTOPS_SNAPSHOT, "issue_number": 2401,
-                "source_sha": "a" * 40, "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE",
-                "remote_shell_enabled": False,
-                "wakehub_snapshot": {
-                    "schema": "WakeHubOperationalSnapshot.v1", "observed_at_ms": now, "journal": journal,
-                    "supervisor": {"status": "UNAVAILABLE", "task": None, "history": None, "log": None, "health": None},
-                    "cdp_9444": {"status": "UNKNOWN", "code": None, "infrastructure_ready": False, **dict.fromkeys((
-                        "listener_count", "loopback_count", "unexpected_binding_count", "chrome_owned_loopback_count",
-                        "same_session_chrome_count", "devtools_protocol_ok"))},
-                    "ef02": {"status": "UNAVAILABLE", "ef02_01": None, "ef02_02": None,
-                             "manifest_9444": "UNAVAILABLE", "manifest_9333": "UNAVAILABLE"},
-                },
-            }
+            receipt = project_diagnostic_receipt(journal, now)
             public = personal._wake_json(personal._validate_wakehub_operational_snapshot(receipt))
             expected_marker = route_marker or click_marker
             assert expected_marker in public and "https://" not in public and "Private objective" not in public
+            assert all(detail in public for detail in path_details)
             if click_marker != "T08_CLICK_RETURNED":
                 assert click_marker in public and "T08_CLICK_RETURNED" not in public
             path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
@@ -16266,6 +16313,7 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
                 ])
                 if phase_status in r._PROJECT_NATIVE_CLICK_FAILURES:
                     invalid_cases.append((None, "READBACK", None, phase_status))
+            invalid_diagnostics = []
             for step, wrong_phase, value, wrong_status in invalid_cases:
                 invalid = json.loads(serialized)
                 if wrong_status is not None:
@@ -16274,6 +16322,31 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
                     }
                 else:
                     invalid["phases"][wrong_phase]["elapsed_ms"][step] = value
+                invalid_diagnostics.append(invalid)
+            if path_details:
+                detail, = path_details
+                sample, _, _ = detail.removeprefix("T08_ROUTE_PATH_").partition("_")
+                other_status = ("EXACT_CHAT_CDP_TARGET_UNPROVEN" if failure == "PROJECT_POST_SEND_ROUTE_UNPROVEN"
+                                else "PROJECT_POST_SEND_ROUTE_UNPROVEN")
+                for fault in ("multiple", "missing-old", "wrong-phase", "wrong-status", "unknown", "time-inversion"):
+                    invalid = json.loads(serialized)
+                    native = invalid["phases"]["NATIVE_SEND"]
+                    elapsed = native["elapsed_ms"]
+                    if fault == "multiple":
+                        elapsed[f"T08_ROUTE_PATH_{sample}_OTHER_CHAR"] = elapsed[detail]
+                    elif fault == "missing-old":
+                        del elapsed[route_marker]
+                    elif fault == "wrong-phase":
+                        preflight = invalid["phases"]["PREFLIGHT"]["elapsed_ms"]
+                        preflight.update({step: elapsed.pop(step) for step in route_steps})
+                    elif fault == "wrong-status":
+                        native["status"] = other_status
+                    elif fault == "unknown":
+                        elapsed["T08_ROUTE_PATH_X_PRIVATE"] = elapsed.pop(detail)
+                    elif fault == "time-inversion":
+                        elapsed[route_marker], elapsed[detail] = 1, 0
+                    invalid_diagnostics.append(invalid)
+            for invalid in invalid_diagnostics:
                 with r._private_access(path, f.journal.repository_root, max_bytes=r._PROJECT_DIAGNOSTIC_LIMIT) as (
                     owner, files,
                 ):

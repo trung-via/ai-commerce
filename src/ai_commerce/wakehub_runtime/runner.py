@@ -121,6 +121,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2ebcbd42f1dbf487043492fd9985966147c47f98"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bf2c3619aabf2068910d7e639dba5e8626101068"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e956b5ccd7b67f363513dbca364e76bc31137140"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -151,6 +152,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2ebcbd42f1dbf487043492fd9985966147c47f98"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bf2c3619aabf2068910d7e639dba5e8626101068"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e956b5ccd7b67f363513dbca364e76bc31137140"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -9169,6 +9171,13 @@ _PROJECT_DIAGNOSTIC_LIMIT = 4096
 _PROJECT_DIAGNOSTIC_MAX_AGE_MS = 86_400_000
 _PROJECT_DIAGNOSTIC_DURATION_MS = 600_000
 _PROJECT_DIAGNOSTIC_BINDING = ("decision_id", "packet_id", "reservation_id", "payload_sha256")
+_PROJECT_WAKE_PATH_DETAILS = {
+    f"T08_ROUTE_PATH_{sample}_{kind}": status
+    for sample, status in (("A", "PROJECT_POST_SEND_ROUTE_UNPROVEN"), ("B", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
+                           ("C", "PROJECT_POST_SEND_ROUTE_UNPROVEN"))
+    for kind in ("PERCENT_SEPARATOR", "PERCENT_OTHER", "SEMICOLON", "BRACKET", "BACKSLASH", "OTHER_CHAR",
+                 "DOUBLE_SLASH", "DOT_SEGMENT")
+}
 _PROJECT_WAKE_STEPS = (
     "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
@@ -9177,6 +9186,7 @@ _PROJECT_WAKE_STEPS = (
     "T08_SEND_DISPATCH_WITNESSED", "T08_ROUTE_REJECT_RAW_URL", "T08_ROUTE_REJECT_PATH", "T08_ROUTE_REJECT_PROJECT",
     "T08_ROUTE_REJECT_GENERIC", "T08_ROUTE_REJECT_AUTH",
     "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
+    *_PROJECT_WAKE_PATH_DETAILS,
 )
 _PROJECT_CLICK_FAILURE_STEPS = frozenset({
     "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
@@ -9244,6 +9254,14 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or ("T08_CLICK_DISCONNECTED" in steps and entry["status"] == "UI_TURN_OBSERVED")
                 or ("T12_UI_FINISHED" in steps) != (entry["status"] == "UI_TURN_OBSERVED")):
             return False
+        details = steps.keys() & _PROJECT_WAKE_PATH_DETAILS.keys()
+        if details:
+            if len(details) != 1 or "T08_ROUTE_REJECT_PATH" not in steps:
+                return False
+            detail, = details
+            if (entry["status"] != _PROJECT_WAKE_PATH_DETAILS[detail]
+                    or steps[detail] < steps["T08_ROUTE_REJECT_PATH"]):
+                return False
     if agy is None:
         return bool(phases)
     if (type(agy) is not dict or agy.keys() != {"call_boundary_at_ms", "observed_at_ms", "status", "code", "elapsed_ms"}
@@ -9362,7 +9380,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         yield record, finish
     finally:
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
-                         if ms is not None or (not step.startswith("T08_ROUTE_REJECT_")
+                         if ms is not None or (not step.startswith(("T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
                                                and step not in _PROJECT_CLICK_FAILURE_STEPS))
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
