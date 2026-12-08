@@ -118,6 +118,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "2ebcbd42f1dbf487043492fd9985966147c47f98"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -145,6 +146,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "2ebcbd42f1dbf487043492fd9985966147c47f98"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -8821,6 +8823,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         return _unresolved_project_wake_result(saved, evidence)
 
     def report_unfinished(rows, outcome):
+        if registration.project_only and not _normal_source_wait(outcome, health):
+            return outcome
         # A possible Send takes precedence over a staged draft HOLD.
         for saved in rows:
             if outcome.status == "UNKNOWN_EFFECT":
@@ -8833,6 +8837,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     try:
         if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
             waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
+        first_failure = waiting if registration.project_only and not _normal_source_wait(waiting, health) else None
         if not journal.path.exists():
             return waiting
         # A concurrent admission can wait until the next tick. Any work found
@@ -8847,7 +8852,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 for _, _, saved in _unfinished_project_wakes(db) if has_wakes else ():
                     if saved.phase != "SEND_RESERVED" and not staged_project_draft(saved):
                         break
-                    if idle.status != "UNKNOWN_EFFECT":
+                    if first_failure is None and idle.status != "UNKNOWN_EFFECT":
                         idle = unresolved_result(saved)
                 else:
                     return idle
@@ -8931,7 +8936,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if registration.project_only or all(saved.phase == "SEND_RESERVED" for saved in unfinished):
                 outcome = report_unfinished(unfinished, waiting)
                 # Keep the Chrome health result for an unstaged reservation when Chrome is unavailable.
-                if (health.code != "CHROME_OWNED" and outcome.status == "HOLD"
+                if (outcome is not waiting and health.code != "CHROME_OWNED" and outcome.status == "HOLD"
                         and outcome.code == "PROJECT_RESERVATION_SCOPE_CHANGED"):
                     return health
                 return outcome
@@ -8956,7 +8961,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 options["attribution"] = {"decision_id": demand.decision_id, "obligation_key": demand.obligation_key}
             health = chrome.demand(txn, data, preflight, **options)
         if health.code != "CHROME_OWNED":
-            return health
+            return first_failure or health
 
         def check_launch() -> None:
             _require(data["chrome"]["launch"] is None and not chrome_acquisition._clean_launch_pending(), _LAUNCH_UNKNOWN)
@@ -9006,7 +9011,14 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 guard()
             outcome = _deliver_project_wake(txn, adapter, selection, packet, saved, guard,
                                             browser, has_wakes, unavailable, **options)
-            if outcome.status != "HOLD" or saved is None:
+            if outcome.status != "HOLD":
+                return outcome
+            if registration.project_only:
+                if _normal_source_wait(outcome, health):
+                    outcome = first_failure or outcome
+                elif first_failure is None:
+                    first_failure = outcome
+            if saved is None:
                 return outcome
             chat_id, raw = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
                                       (packet.decision_id,)).fetchone()
@@ -13020,7 +13032,14 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 # Rotate only the selected key, retaining fairness across config
                 # reorderings. Removed keys leave no scheduler state behind.
                 retry = retries.pop(key)
-                retries[key] = retry.after(failed=not _normal_source_wait(result, chrome),
+                project_only = key == project_key and runtime.registration.project_only
+                # Project-only delivery reports these frozen reservations without retrying their effects.
+                frozen_report = (project_only and result.replayed
+                                 and result.code in ("PROJECT_RECONCILIATION_UNVERIFIED",
+                                                     "PROJECT_RESERVATION_SCOPE_CHANGED",
+                                                     "PROJECT_DRAFT_RECONCILE_REQUIRED"))
+                normal_wait = (not project_only or result.status != "UNKNOWN_EFFECT") and _normal_source_wait(result, chrome)
+                retries[key] = retry.after(failed=not (frozen_report or normal_wait),
                                            idle=idle_seconds, cap=max_backoff_seconds)
         if chrome.code in _CHROME_READY or chrome.code in (
                 "CHROME_ACQUISITION_NOT_READY", "PAUSED_BY_HUMAN", "INTERACTIVE_9444_START_GRANT_REQUIRED"):
