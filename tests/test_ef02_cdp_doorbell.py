@@ -429,6 +429,8 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
     ("resume", "PROJECT_USER_TURN_UNVERIFIED", ["reserve", "click"]),
     *[(fault, outcome, ["stage", "insert", "reserve", "click"]) for fault, outcome in (
         ("stable-turn", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("post-send-busy", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("post-send-progressbar", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("url-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("confirmation-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("canonical-to-slug", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
@@ -517,6 +519,8 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
     )],
 ])
 def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch, fault, code, effects):
+    import json
+
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
     message = "[AI COMMERCE PROJECT DECISION WAKE]\nExact manifest"
@@ -540,7 +544,19 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     }
     calls, sleeps, steps, connections, terminal = [], [], [], [], []
     reads, disagreements = [], []
+    competition_reads = []
+    busy_selector = 'main[aria-busy="true"]'
+    activity = {"post-send-busy": busy_selector, "post-send-progressbar": 'main [role="progressbar"]'}.get(fault)
     elapsed_ms = 0
+
+    def read_active_dom(script, args, selector, transcript):
+        return json.loads(_run_doorbell_dom(r"""
+const turn = candidate('fixture-turn');
+turn.textContent = turn.innerText = input.transcript;
+roles = ids = [turn];
+surfaceNodes.set(input.activity, [activityNodes.get(input.activity)]);
+console.log(JSON.stringify(eval(input.script)(args)));
+""", args=args, script=script, activity=selector, transcript=transcript))
 
     def sleep(seconds):
         nonlocal elapsed_ms
@@ -606,6 +622,9 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                 assert self.url in (chat_url, slugged_chat)
                 assert args["canonicalChatUrl"] == chat_url and args["reservedNewChat"]
                 reads.append(elapsed_ms)
+                if activity:
+                    assert self is page and calls[-1] == "click"
+                    return read_active_dom(script, args, activity, message)
                 if fault == "wrong-payload" or (fault == "delayed-bubble" and len(reads) < 3):
                     return False
                 if fault == "duplicate-ref":
@@ -616,8 +635,11 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                     return "another-turn"
                 return "fixture-turn"
             if script == doorbell._PROJECT_COMPETING_TURN:
-                assert self is not page and fault == "competing-turn"
-                return True
+                assert self is not page and self.url == other_chat and args["reservedNewChat"]
+                assert args["url"] == self.url and args["documentClock"] == self.clock
+                competition_reads.append(elapsed_ms)
+                return read_active_dom(script, args, activity or busy_selector,
+                                       message if fault == "competing-turn" else "unrelated turn")
             if script == doorbell._PROJECT_NATIVE_READY_STATUS:
                 assert args["documentClock"] == self.clock
                 terminal.append(script)
@@ -694,7 +716,7 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
                 page.target = "d" * 32
             if fault == "invalid-target-id":
                 page.target = "PRIVATE_CDP_TARGET"
-            if fault == "competing-turn":
+            if activity or fault == "competing-turn":
                 duplicate = Page()
                 duplicate.url, duplicate.target = other_chat, "d" * 32
                 context.pages.append(duplicate)
@@ -787,8 +809,9 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     assert steps.count("T09_SCOPED_URL") == len(reads)
     if code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED:
         assert (outcome.chat_url, outcome.turn_ref) == (chat_url, "fixture-turn")
-        assert "T10_EXACT_USER" in steps
+        assert steps.count("T10_EXACT_USER") == 1
         assert reads == {"stable-turn": [1500, 1600], "url-race": [1600, 1700],
+                         "post-send-busy": [1500, 1600], "post-send-progressbar": [1500, 1600],
                          "confirmation-race": [1500, 1700, 1800],
                          "canonical-to-slug": [1600, 1700], "three-way": [1600, 1700],
                          "positive-route-flip": [1500, 1600, 1700, 1800],
@@ -813,6 +836,10 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     else:
         assert (outcome.chat_url, outcome.turn_ref) == (None, None)
         assert not {"T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(steps)
+    if activity:
+        assert competition_reads == reads
+    elif fault == "competing-turn":
+        assert competition_reads == reads == [1500]
     if fault in ("url-race", "canonical-to-slug", "three-way", "transient-three-way", "neutral-three-way"):
         assert disagreements == [1500]
     if fault == "changed-chat-after-transition":
@@ -837,17 +864,111 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
         assert not {"T07_SEND_ENABLED", "T08_CLICK_CALL", "T10_EXACT_USER"}.intersection(steps)
 
 
-def test_registered_doorbell_scripts_require_fresh_exact_user_reference(monkeypatch):
-    """Exercise the production JS on fake page primitives, including the synchronous click fence."""
+def _run_doorbell_dom(program, **fixture):
     import json
     import shutil
     import subprocess
 
-    from ai_commerce.wakehub_runtime import runner
-
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js not installed in this Python environment")
+    primitives = r"""
+const args = input.args;
+globalThis.location = {href:args.url};
+Object.defineProperty(globalThis, 'performance', {value:{timeOrigin:args.documentClock}});
+globalThis.getComputedStyle = el => ({visibility:el.hidden ? 'hidden' : 'visible', opacity:el.opacity});
+const node = (text = '', attrs = {}) => ({
+  textContent:text, innerText:text, childNodes:[], getClientRects:() => [1],
+  getAttribute:name => attrs[name] ?? null, closest:() => null, matches:() => false,
+  querySelectorAll:() => [],
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
+});
+const editor = node();
+editor.isContentEditable = true;
+editor.getBoundingClientRect = () => ({left:0, top:0, width:10, height:10});
+editor.contains = other => other === editor;
+const old = node('unrelated', {'data-turn-id':'turn-old'});
+const fresh = node(args.text, {'data-message-id':'turn-new'});
+fresh.closest = selector => selector.startsWith('[data-message-id]') ? fresh : null;
+let roles = [], ids = [old], clicks = 0;
+let login = [], workspace = [], attachments = [], buttons = [], busy = [], covered = null;
+let totalNodes = [], accounts = [], projectLinks = [], bubbles = [], namedLinks = [];
+let canonicalNodes = [];
+let forbidAccountLookup = false, forbidSidebar = false;
+let mains = [node()], composers = [editor];
+const prompt = node();
+prompt.getBoundingClientRect = () => ({width:20, height:20});
+const surfaceNodes = new Map();
+const activityNodes = new Map([
+  ['main[aria-busy="true"]', mains[0]], ['main [role="progressbar"]', node()],
+]);
+const button = node();
+button.tagName = 'BUTTON';
+button.disabled = true;
+button.getBoundingClientRect = () => ({left:10, top:0, width:10, height:10});
+button.contains = other => other === button;
+button.click = () => { clicks++; roles.push(fresh); ids.push(fresh); };
+editor.parentElement = {tagName:'FORM', querySelectorAll:selector => selector === args.send ? buttons : attachments};
+globalThis.document = {
+  readyState: 'complete',
+  visibilityState: 'visible',
+  querySelector: selector => document.querySelectorAll(selector)[0] || null,
+  elementFromPoint: x => (x < 10 ? editor : button) === covered ? prompt : x < 10 ? editor : button,
+  querySelectorAll: selector => {
+    if (selector === 'main') return mains;
+    if (selector === args.composer) return composers;
+    if (selector === args.login) return login;
+    if (selector === args.stop) return busy;
+    if (selector === args.work) return workspace;
+    if (selector === '[data-account-id]') {
+      if (forbidAccountLookup) throw Error('new Project inspected the legacy marker');
+      return accounts;
+    }
+    if (['nav a[href], aside a[href]', 'link[rel="canonical"][href]', 'a[href]'].includes(selector)) {
+      if (forbidSidebar) throw Error('direct Project inspected navigation or canonical links');
+      if (selector.startsWith('nav')) return projectLinks;
+      return selector === 'a[href]' ? namedLinks : canonicalNodes;
+    }
+    if (selector === '*') return totalNodes;
+    if (selector === 'main [data-message-author-role="user"]') return roles;
+    if (selector === 'main [data-user-message-bubble]') return bubbles;
+    if (selector === 'main [data-message-author-role], main [data-user-message-bubble]') return [...roles, ...bubbles];
+    if (selector === '[data-message-id], [data-turn-id]') return ids;
+    return selector.split(', ').flatMap(part => surfaceNodes.get(part) ?? []);
+  },
+};
+const main = mains[0];
+const candidate = (ref, alias) => {
+  const turn = node(args.text, {'data-message-id':ref, 'data-turn-id':alias});
+  turn.role = 'user';
+  turn.matches = selector => selector === '[data-message-author-role]' ||
+    selector === `[data-message-author-role="${turn.role}"]`;
+  turn.closest = selector => {
+    if (selector === 'main') return main;
+    if (selector === '[data-message-author-role]') return turn;
+    if (selector.startsWith('[data-message-id]')) return ref != null || alias != null ? turn : null;
+    if (selector.startsWith('form,')) return turn.draft ? editor : null;
+    return null;
+  };
+  turn.querySelectorAll = selector => selector === '*' && turn.hiddenChild ? [turn.hiddenChild] : [];
+  return turn;
+};
+"""
+    result = subprocess.run(
+        [node, "-e", "const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8')); eval(input.program)"],
+        input=json.dumps({"program": primitives + program, **fixture}),
+        text=True, capture_output=True, timeout=45,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr[:1000])
+    return result.stdout
+
+
+def test_registered_doorbell_scripts_require_fresh_exact_user_reference(monkeypatch):
+    """Exercise the production JS on fake page primitives, including the synchronous click fence."""
+    import json
+
+    from ai_commerce.wakehub_runtime import runner
+
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
     binding = replace(BIND, chat_url=selection.project_url)
     sections = {section: {"count": 0, "sha256": "a" * 64} for section in runner._CONTINUITY_SECTIONS}
@@ -885,8 +1006,6 @@ def test_registered_doorbell_scripts_require_fresh_exact_user_reference(monkeypa
     )
     assert outcome == doorbell.LocalUISendResult("PROJECT_PAYLOAD_CHANGED")
     program = r"""
-const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-const args = input.args;
 const check = eval(input.check), click = eval(input.click), prove = eval(input.prove);
 const insert = eval(input.insert), ready = eval(input.ready);
 const nativeButton = eval(input.nativeButton), currentButton = eval(input.currentButton);
@@ -894,68 +1013,6 @@ const nativeStatus = eval(input.nativeStatus);
 const existing = eval(input.existing);
 const refs = eval(input.refs), activation = eval(input.activation), agy = eval(input.agy);
 const aliasAssociation = eval(input.aliasAssociation), competing = eval(input.competing);
-globalThis.location = {href:args.url};
-Object.defineProperty(globalThis, 'performance', {value:{timeOrigin:args.documentClock}});
-globalThis.getComputedStyle = el => ({visibility:el.hidden ? 'hidden' : 'visible', opacity:el.opacity});
-const node = (text = '', attrs = {}) => ({
-  textContent:text, innerText:text, childNodes:[], getClientRects:() => [1],
-  getAttribute:name => attrs[name] ?? null, closest:() => null, matches:() => false,
-  querySelectorAll:() => [],
-  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
-});
-const editor = node();
-editor.isContentEditable = true;
-editor.getBoundingClientRect = () => ({left:0, top:0, width:10, height:10});
-editor.contains = other => other === editor;
-const old = node('unrelated', {'data-turn-id':'turn-old'});
-const fresh = node(args.text, {'data-message-id':'turn-new'});
-fresh.closest = selector => selector.startsWith('[data-message-id]') ? fresh : null;
-let roles = [], ids = [old], clicks = 0;
-let login = [], workspace = [], prompts = [], attachments = [], buttons = [], busy = [], covered = null;
-let verification = [], totalNodes = [], accounts = [], projectLinks = [], bubbles = [], namedLinks = [];
-let canonicalNodes = [], progressbars = [];
-let forbidAccountLookup = false, forbidSidebar = false;
-let mains = [node()], composers = [editor];
-const prompt = node();
-prompt.getBoundingClientRect = () => ({width:20, height:20});
-const button = node();
-button.tagName = 'BUTTON';
-button.disabled = true;
-button.getBoundingClientRect = () => ({left:10, top:0, width:10, height:10});
-button.contains = other => other === button;
-button.click = () => { clicks++; roles.push(fresh); ids.push(fresh); };
-editor.parentElement = {tagName:'FORM', querySelectorAll:selector => selector === args.send ? buttons : attachments};
-globalThis.document = {
-  readyState: 'complete',
-  visibilityState: 'visible',
-  querySelector: selector => document.querySelectorAll(selector)[0] || null,
-  elementFromPoint: x => (x < 10 ? editor : button) === covered ? prompt : x < 10 ? editor : button,
-  querySelectorAll: selector => {
-    if (selector === 'main') return mains;
-    if (selector === args.composer) return composers;
-    if (selector === args.login) return login;
-    if (selector === args.stop) return busy;
-    if (selector === args.work) return workspace;
-    if (selector === '[data-account-id]') {
-      if (forbidAccountLookup) throw Error('new Project inspected the legacy marker');
-      return accounts;
-    }
-    if (['nav a[href], aside a[href]', 'link[rel="canonical"][href]', 'a[href]'].includes(selector)) {
-      if (forbidSidebar) throw Error('direct Project inspected navigation or canonical links');
-      if (selector.startsWith('nav')) return projectLinks;
-      return selector === 'a[href]' ? namedLinks : canonicalNodes;
-    }
-    if (selector.includes('[role="alertdialog"]')) return prompts;
-    if (selector.includes('one-time-code')) return selector.includes('progressbar') ?
-      [...verification, ...progressbars] : verification;
-    if (selector === '*') return totalNodes;
-    if (selector === 'main [data-message-author-role="user"]') return roles;
-    if (selector === 'main [data-user-message-bubble]') return bubbles;
-    if (selector === 'main [data-message-author-role], main [data-user-message-bubble]') return [...roles, ...bubbles];
-    if (selector === '[data-message-id], [data-turn-id]') return ids;
-    return [];
-  },
-};
 if (check(args) !== 'READY') process.exit(10);
 login = [prompt];
 if (check(args) !== 'SURFACE_UNPROVEN') process.exit(21);
@@ -963,9 +1020,9 @@ login = [];
 workspace = [prompt];
 if (check(args) !== 'SURFACE_UNPROVEN') process.exit(22);
 workspace = [];
-prompts = [prompt];
+surfaceNodes.set('dialog[open]', [prompt]);
 if (check(args) !== 'SURFACE_UNPROVEN') process.exit(23);
-prompts = [];
+surfaceNodes.delete('dialog[open]');
 busy = [prompt];
 if (check(args) !== 'GENERATION_ACTIVE') process.exit(24);
 busy = [];
@@ -994,9 +1051,9 @@ covered = null;
 button.disabled = true;
 if (click(args) !== false || clicks) process.exit(29);
 button.disabled = false;
-prompts = [prompt];
+surfaceNodes.set('dialog[open]', [prompt]);
 if (click(args) !== false || clicks) process.exit(30);
-prompts = [];
+surfaceNodes.delete('dialog[open]');
 buttons = [button, button];
 if (click(args) !== false || clicks) process.exit(31);
 buttons = [button];
@@ -1020,22 +1077,6 @@ performance.timeOrigin++;
 if (prove(args) !== false || click(args) !== false || clicks !== 1) process.exit(19);
 performance.timeOrigin--;
 
-const main = node();
-const candidate = (ref, alias) => {
-  const turn = node(args.text, {'data-message-id':ref, 'data-turn-id':alias});
-  turn.role = 'user';
-  turn.matches = selector => selector === '[data-message-author-role]' ||
-    selector === `[data-message-author-role="${turn.role}"]`;
-  turn.closest = selector => {
-    if (selector === 'main') return main;
-    if (selector === '[data-message-author-role]') return turn;
-    if (selector.startsWith('[data-message-id]')) return ref != null || alias != null ? turn : null;
-    if (selector.startsWith('form,')) return turn.draft ? editor : null;
-    return null;
-  };
-  turn.querySelectorAll = selector => selector === '*' && turn.hiddenChild ? [turn.hiddenChild] : [];
-  return turn;
-};
 const texts = [args.text, input.issueText];
 editor.textContent = editor.innerText = '';
 button.disabled = true;
@@ -1086,12 +1127,17 @@ for (const text of texts) {
   login = [prompt];
   expect(false, 'login');
   login = [];
-  prompts = [prompt];
+  surfaceNodes.set('dialog[open]', [prompt]);
   expect(false, 'confirmation modal');
-  prompts = [];
-  verification = [prompt];
+  surfaceNodes.delete('dialog[open]');
+  surfaceNodes.set('input[autocomplete="one-time-code"]', [prompt]);
   expect(false, 'verification');
-  verification = [];
+  surfaceNodes.delete('input[autocomplete="one-time-code"]');
+  for (const [selector, element] of activityNodes) {
+    surfaceNodes.set(selector, [element]);
+    expect(false, 'registered readback still rejects ' + selector);
+    surfaceNodes.delete(selector);
+  }
   covered = editor;
   expect(false, 'blocked composer');
   covered = null;
@@ -1126,6 +1172,11 @@ if (existing(args) !== 'project-turn') throw Error('project exact USER with corr
 args.canonicalChatUrl = 'https://chatgpt.com/g/g-p-fixture/c/ba7f841f-a0b9-4acc-b168-0602e2404e21';
 projectLinks = [{href:args.canonicalChatUrl}];
 if (existing(args) !== 'project-turn') throw Error('slugged Project receipt with a canonical history link');
+for (const [selector, element] of activityNodes) {
+  surfaceNodes.set(selector, [element]);
+  if (existing(args) !== false) throw Error('legacy Project readback still rejects ' + selector);
+  surfaceNodes.delete(selector);
+}
 roles = [roles[0], candidate('project-turn-copy')];
 if (existing(args) !== 'AMBIGUOUS PROJECT TURN') throw Error('ambiguous project USER');
 roles = [];
@@ -1278,6 +1329,11 @@ if (existing(args) !== 'AMBIGUOUS PROJECT TURN') throw Error('duplicate Project 
 roles = [];
 ids = [];
 if (competing(args) !== false) throw Error('equivalent Project links alone do not indicate competition');
+for (const [selector, element] of activityNodes) {
+  surfaceNodes.set(selector, [element]);
+  if (competing(args) === false) throw Error('legacy competition check still rejects ' + selector);
+  surfaceNodes.delete(selector);
+}
 performance.timeOrigin++;
 if (aliasAssociation(args) || competing(args) !== true) throw Error('document drift on slugged route');
 performance.timeOrigin--;
@@ -1444,12 +1500,24 @@ if (check(args) !== 'DRAFT_PRESENT' || insert(args)) throw Error('compact stagin
 editor.textContent = editor.innerText = '';
 editor.childNodes = [];
 button.disabled = true;
+for (const [selector, element] of activityNodes) {
+  surfaceNodes.set(selector, [element]);
+  if (check(args) !== 'SURFACE_UNPROVEN' || insert(args) || inserts !== 1 || clicks !== 4)
+    throw Error('compact staging must reject ' + selector);
+  surfaceNodes.delete(selector);
+}
 if (!insert(args) || inserts !== 2 || editor.innerText !== args.text ||
     !editor.childNodes.every(p => p.childNodes.every(n => n.nodeType === 3)))
   throw Error('compact prompt must stage as exact plain text');
 const settledText = editor.innerText;
 if (nativeStatus(args) !== 'READY' || editor.innerText !== settledText || !ready(args))
   throw Error('compact prompt changed after staging');
+for (const [selector, element] of activityNodes) {
+  surfaceNodes.set(selector, [element]);
+  rejectDraft(selector, 'SURFACE_UNPROVEN');
+  if (click(args) !== false || clicks !== 4) throw Error('compact Send must reject ' + selector);
+  surfaceNodes.delete(selector);
+}
 for (const [before, after] of [['9223372036854775807', '9223372036854775806'], ['f'.repeat(64), 'e'.repeat(64)]]) {
   draft([compactLines[0], compactLines[1].replace(before, after), compactLines[2]]);
   rejectDraft('changed compact Issue identity or request digest');
@@ -1489,12 +1557,86 @@ args.url = location.href;
 if (clicks !== 5 || existing(args) !== 'compact-user' || nativeButton(args) !== null)
   throw Error('compact Send must yield one exact USER on the reserved document');
 
+const compactFailures = [];
+const compactTurn = roles[0];
+const compactBubble = node(args.text);
+compactBubble.matches = selector => selector === '[data-user-message-bubble]';
+const compactChat = args.canonicalChatUrl;
+const blockers = ['input[autocomplete="one-time-code"]', 'input[type="password"]', 'form[action^="/auth/"]',
+                  'dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]', '[role="alert"]',
+                  'iframe'];
+for (const [selector, element] of activityNodes) {
+  surfaceNodes.set(selector, [element]);
+  if (existing(args) !== 'compact-user') compactFailures.push('exact USER with ' + selector);
+  if (!competing(args)) throw Error('matching USER competes with ' + selector);
+  for (const blocker of blockers) {
+    surfaceNodes.set(blocker, [prompt]);
+    if (existing(args) !== false) throw Error('exact USER on obstructed surface: ' + blocker);
+    surfaceNodes.delete(blocker);
+  }
+  document.readyState = 'loading';
+  if (existing(args) !== false) throw Error('exact USER before the document is complete');
+  document.readyState = 'complete';
+  totalNodes = Array(20001);
+  if (existing(args) !== false) throw Error('exact USER in an oversized document');
+  totalNodes = [];
+  roles = Array(4097).fill(compactTurn);
+  if (existing(args) !== false) throw Error('exact USER in an oversized transcript');
+  roles = [compactTurn];
+  forbidAccountLookup = false;
+  args.account_id = 'fixture-account';
+  accounts = [node('', {'data-account-id':'another-owner'})];
+  if (existing(args) !== false) throw Error('exact USER with the wrong owner marker');
+  delete args.account_id;
+  accounts = [];
+  forbidAccountLookup = true;
+  roles = ids = [];
+  bubbles = [compactBubble];
+  if (existing(args) !== 'EXACT PROJECT BUBBLE WITHOUT REF')
+    compactFailures.push('exact bubble without ref with ' + selector);
+  bubbles = [];
+  args.url = args.canonicalChatUrl = location.href = compactChat.replace(/.$/, '2');
+  const otherTurn = candidate('other-user');
+  otherTurn.textContent = otherTurn.innerText = 'unrelated turn';
+  roles = ids = [otherTurn];
+  if (competing(args) !== false) compactFailures.push('noncompeting tab with ' + selector);
+  for (const blocker of blockers) {
+    surfaceNodes.set(blocker, [prompt]);
+    if (competing(args) === false) throw Error('unreadable competing surface: ' + blocker);
+    surfaceNodes.delete(blocker);
+  }
+  document.readyState = 'loading';
+  if (competing(args) === false) throw Error('competing transcript not yet readable');
+  document.readyState = 'complete';
+  totalNodes = Array(20001);
+  if (competing(args) === false) throw Error('oversized competing document');
+  totalNodes = [];
+  performance.timeOrigin++;
+  if (competing(args) === false) throw Error('wrong competing document');
+  performance.timeOrigin--;
+  location.href = compactChat;
+  if (competing(args) === false) throw Error('wrong competing route');
+  location.href = args.url;
+  otherTurn.textContent = otherTurn.innerText = args.text;
+  if (!competing(args)) throw Error('matching USER in other tab with ' + selector);
+  otherTurn.textContent = otherTurn.innerText = compactLines.join('');
+  if (!competing(args)) throw Error('collapsed matching USER in other tab with ' + selector);
+  otherTurn.textContent = otherTurn.innerText = '';
+  otherTurn.childNodes = compactLines.map(line => inline('P', [textNode(line)]));
+  if (!competing(args)) throw Error('reconstructed matching USER in other tab with ' + selector);
+  args.url = args.canonicalChatUrl = location.href = compactChat;
+  roles = ids = [compactTurn];
+  surfaceNodes.delete(selector);
+}
+if (compactFailures.length) throw Error(compactFailures.join('\n'));
+
 args.text = previousText;
 editor.childNodes = [];
 args.reservedNewChat = true;
 args.canonicalChatUrl = args.projectHome.replace('/project', '/c/ba7f841f-a0b9-4acc-b168-0602e2404e21');
 const directChat = args.canonicalChatUrl.replace('/c/', '-ai-commerce/c/');
 args.url = location.href = directChat;
+surfaceNodes.set('main[aria-busy="true"]', [main]);
 roles = [];
 ids = [];
 editor.textContent = editor.innerText = '';
@@ -1572,28 +1714,23 @@ if (existing(args) !== withoutRef) throw Error('canonical exact route');
 performance.timeOrigin++;
 if (existing(args) !== false) throw Error('wrong reserved document');
 """
-    result = subprocess.run(
-        [node, "-e", program],
-        input=json.dumps({
-            "check": doorbell._CHECK, "click": doorbell._CLICK, "prove": doorbell._PROVE,
-            "insert": doorbell._INSERT, "ready": doorbell._READY,
-            "nativeButton": doorbell._PROJECT_NATIVE_BUTTON, "currentButton": doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
-            "nativeStatus": doorbell._PROJECT_NATIVE_READY_STATUS,
-            "existing": doorbell._EXISTING_USER_TURN,
-            "refs": doorbell._PRE_STAGE_REFS, "agy": doorbell._PROJECT_AGY_ACTION,
-            "activation": runner._PROJECT_ACTIVATION_PAGE,
-            "manifest": manifest,
-            "compact": compact,
-            "directProject": doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID).page_witness(),
-            "aliasAssociation": doorbell._PROJECT_ALIAS_ASSOCIATION, "competing": doorbell._PROJECT_COMPETING_TURN,
-            "issueText": doorbell._doorbell_text("github-issue-created-v1:" + "b" * 64,
-                                                 "trung-via/ai-commerce", send_only=True),
-            "args": {**doorbell._ARGS, "url": URL, "documentClock": 100,
-                     "text": doorbell._doorbell_text(EVENT, "trung-via/ai-commerce", send_only=True)},
-        }),
-        text=True, capture_output=True, timeout=45,
-    )
-    assert result.returncode == 0, (result.returncode, result.stderr[:1000])
+    _run_doorbell_dom(program, **{
+        "check": doorbell._CHECK, "click": doorbell._CLICK, "prove": doorbell._PROVE,
+        "insert": doorbell._INSERT, "ready": doorbell._READY,
+        "nativeButton": doorbell._PROJECT_NATIVE_BUTTON, "currentButton": doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
+        "nativeStatus": doorbell._PROJECT_NATIVE_READY_STATUS,
+        "existing": doorbell._EXISTING_USER_TURN,
+        "refs": doorbell._PRE_STAGE_REFS, "agy": doorbell._PROJECT_AGY_ACTION,
+        "activation": runner._PROJECT_ACTIVATION_PAGE,
+        "manifest": manifest,
+        "compact": compact,
+        "directProject": selection.page_witness(),
+        "aliasAssociation": doorbell._PROJECT_ALIAS_ASSOCIATION, "competing": doorbell._PROJECT_COMPETING_TURN,
+        "issueText": doorbell._doorbell_text("github-issue-created-v1:" + "b" * 64,
+                                             "trung-via/ai-commerce", send_only=True),
+        "args": {**doorbell._ARGS, "url": URL, "documentClock": 100,
+                 "text": doorbell._doorbell_text(EVENT, "trung-via/ai-commerce", send_only=True)},
+    })
 
 
 @pytest.mark.parametrize("failure,expected_code,expected_click", [
