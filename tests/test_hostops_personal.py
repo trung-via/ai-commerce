@@ -2597,6 +2597,51 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(hostops.Denied, "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
             hostops._validate_wakehub_operational_snapshot(receipt)
 
+        for status, steps in (
+            ("PROJECT_NATIVE_CLICK_TIMEOUT", {"T08_CLICK_CALL": 100, "T08_CLICK_TIMEOUT": 10100}),
+            ("PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", {"T08_CLICK_CALL": 100, "T08_CLICK_ELEMENT_DETACHED": 491}),
+            ("PROJECT_NATIVE_CLICK_ERROR", {"T08_CLICK_CALL": 100, "T08_CLICK_ERROR": 250}),
+            ("PROJECT_CDP_UNAVAILABLE", {"T08_CLICK_CALL": 100, "T08_CLICK_DISCONNECTED": 300}),
+            ("UI_TURN_OBSERVED", {"T08_CLICK_CALL": 100, "T08_CLICK_TIMEOUT": 10100,
+                                  "T09_SCOPED_URL": 10200, "T10_EXACT_USER": 10300, "T12_UI_FINISHED": 10350}),
+        ):
+            typed = copy.deepcopy(evidence)
+            typed["agy"] = None
+            typed["phases"]["NATIVE_SEND"] = {"observed_at_ms": now, "status": status, "elapsed_ms": steps}
+            path.write_text(json.dumps(typed), encoding="ascii")
+            with self.subTest(typed_click_status=status):
+                collected = self.collect(owner)
+                validated = hostops._validate_wakehub_operational_snapshot(collected)
+                self.assertEqual(validated["wakehub_snapshot"]["journal"]["project_diagnostic"], typed)
+        for label, bad_phase, bad_status, bad_steps in (
+            ("duplicate-click-outcome", "NATIVE_SEND", "PROJECT_NATIVE_CLICK_TIMEOUT",
+             {"T08_CLICK_RETURNED": 100, "T08_CLICK_TIMEOUT": 10100}),
+            ("returned-with-click-failure", "NATIVE_SEND", "PROJECT_NATIVE_CLICK_TIMEOUT",
+             {"T08_CLICK_CALL": 100, "T08_CLICK_RETURNED": 120}),
+            ("disconnected-with-observed", "NATIVE_SEND", "UI_TURN_OBSERVED",
+             {"T08_CLICK_CALL": 100, "T08_CLICK_DISCONNECTED": 120, "T12_UI_FINISHED": 150}),
+            ("click-step-in-preflight", "PREFLIGHT", "READY",
+             {"T05_COMPOSER_READY": 12, "T08_CLICK_TIMEOUT": 10100}),
+            ("click-status-in-readback", "READBACK", "PROJECT_NATIVE_CLICK_TIMEOUT",
+             {"T05_COMPOSER_READY": 12}),
+            ("unknown-click-status", "NATIVE_SEND", "PROJECT_NATIVE_CLICK_ARBITRARY",
+             {"T08_CLICK_CALL": 100, "T08_CLICK_ERROR": 250}),
+        ):
+            bad_diag = copy.deepcopy(evidence)
+            bad_diag["agy"] = None
+            bad_diag["phases"][bad_phase] = {"observed_at_ms": now, "status": bad_status, "elapsed_ms": bad_steps}
+            path.write_text(json.dumps(bad_diag), encoding="ascii")
+            with self.subTest(invalid_typed_click=label), redirect_stderr(io.StringIO()) as log:
+                rejected = observe()
+                self.assertIn("PROJECT_WAKE_DIAGNOSTIC READ_STALE_OR_INVALID", log.getvalue())
+                self.assertIsNone(rejected["project_diagnostic"])
+            bad_receipt = copy.deepcopy(receipt)
+            bad_receipt["wakehub_snapshot"]["journal"]["project_agy"] = "NOT_OBSERVED"
+            bad_receipt["wakehub_snapshot"]["journal"]["project_timing"] = "OBSERVED"
+            bad_receipt["wakehub_snapshot"]["journal"]["project_diagnostic"] = bad_diag
+            with self.assertRaisesRegex(hostops.Denied, "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+                hostops._validate_wakehub_operational_snapshot(bad_receipt)
+
         for field in ("decision_id", "packet_id", "reservation_id", "payload_sha256"):
             path.write_text(json.dumps(dict(evidence, **{field: "0" * 64})), encoding="ascii")
             with self.subTest(field=field), redirect_stderr(io.StringIO()) as log:
@@ -9082,6 +9127,8 @@ $out | ConvertTo-Json -Compress
         for reviewed in ((event_sha, self.sha) if predecessor == "historical" else (prior_sha,)):
             self.assertTrue(hostops._prior_project_agy_job(self.workspace, reviewed))
         if predecessor == "final":
+            prior_main = "2abf507437e3e778d2b0d925a04698da15c8265f"
+            self.assertTrue(hostops._prior_project_agy_job(self.workspace, prior_main))
             deployed = "056952b06077957618793bbf25994a888986b751"
             for path in ("wakehub_runtime/runner.py", "remote/cdp_doorbell.py"):
                 def mixed_history(root, args, *, stdin_bytes=None):
@@ -9091,6 +9138,24 @@ $out | ConvertTo-Json -Compress
 
                 history.side_effect = mixed_history
                 with self.subTest(unpaired=path):
+                    self.assertFalse(hostops._prior_project_agy_job(self.workspace, prior_sha))
+            for path, old_text, new_text in (
+                ("remote/cdp_doorbell.py", b"button.click(timeout=_PROJECT_NATIVE_CLICK_MS)",
+                 b"button.click(timeout=_PROJECT_NATIVE_CLICK_MS, force=True)"),
+                ("wakehub_runtime/runner.py", b'update(phase="SEND_RESERVED")',
+                 b'update(phase="PRE_SEND")'),
+                ("remote/worker.py", b"from ctypes import wintypes as wt",
+                 b"from ctypes import wintypes as wt  # mutated"),
+            ):
+                def mutated_history(root, args, *, stdin_bytes=None, target=path, src=old_text, dst=new_text):
+                    raw = read_history(root, args, stdin_bytes=stdin_bytes)
+                    if args == ("cat-file", "blob", f"{prior_sha}:src/ai_commerce/{target}"):
+                        self.assertIn(src, raw)
+                        return raw.replace(src, dst, 1)
+                    return raw
+
+                history.side_effect = mutated_history
+                with self.subTest(mutated=path):
                     self.assertFalse(hostops._prior_project_agy_job(self.workspace, prior_sha))
             history.side_effect = read_history
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,

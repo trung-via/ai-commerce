@@ -425,7 +425,7 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
     ("wait-unavailable", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert"]),
     ("wait-page-changed", "TARGET_PAGE_CHANGED", ["stage", "insert"]),
     ("wait-error", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert"]),
-    ("timeout", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert", "reserve", "click"]),
+    ("timeout", "PROJECT_NATIVE_CLICK_TIMEOUT", ["stage", "insert", "reserve", "click"]),
     ("resume", "PROJECT_USER_TURN_UNVERIFIED", ["reserve", "click"]),
     *[(fault, outcome, ["stage", "insert", "reserve", "click"]) for fault, outcome in (
         ("stable-turn", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
@@ -726,7 +726,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
             return fault != "changed-element"
 
         def click(self, *, timeout):
-            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS and calls[-1] == "reserve"
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000 and calls[-1] == "reserve"
             calls.append("click")
             if fault == "timeout":
                 raise TimeoutError()
@@ -908,10 +908,13 @@ console.log(JSON.stringify(eval(input.script)(args)));
         assert disagreements == [1500]
     if fault == "changed-chat-after-transition":
         assert disagreements == [1500] and not reads and elapsed_ms == 1600
-    if fault in ("resume", "persistent-race", "wrong-payload", "invalid-ref", "generic-chat", "query-route",
+    if fault in ("timeout", "resume", "persistent-race", "wrong-payload", "invalid-ref", "generic-chat", "query-route",
                  "trailing-slash", "persistent-neutral", "persistent-neutral-confirmation",
                  "persistent-project-root", "persistent-slug-root", "project-root-wrong-payload"):
         assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
+    if fault == "timeout":
+        assert "T08_CLICK_TIMEOUT" in steps
+        assert not {"T08_CLICK_RETURNED", "T08_SEND_DISPATCH_WITNESSED"}.intersection(steps)
     if fault in ("changed-chat-after-gap", "changed-ref-after-gap", "changed-chat-after-neutral-gap",
                  "changed-ref-after-neutral-gap"):
         assert elapsed_ms == 1700
@@ -949,6 +952,233 @@ console.log(JSON.stringify(eval(input.script)(args)));
     if fault.startswith("wait-"):
         assert "FIXED_SETTLE_RETURNED" in steps
         assert not {"T07_SEND_ENABLED", "T08_CLICK_CALL", "T10_EXACT_USER"}.intersection(steps)
+
+
+@pytest.mark.parametrize(("case", "expected_code", "expected_step", "observed_turn"), [
+    ("normal-return", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
+    ("slow-return", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
+    ("builtin-timeout-before", "PROJECT_NATIVE_CLICK_TIMEOUT", "T08_CLICK_TIMEOUT", False),
+    ("pw-timeout-before", "PROJECT_NATIVE_CLICK_TIMEOUT", "T08_CLICK_TIMEOUT", False),
+    ("pw-timeout-after-user", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_TIMEOUT", True),
+    ("error-after-wrong-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_CLICK_ERROR", False),
+    ("error-after-wrong-document", "PROJECT_POST_SEND_DOCUMENT_CHANGED", "T08_CLICK_ERROR", False),
+    ("error-after-authority-lost", "PROJECT_OWNER_UNPROVEN", "T08_CLICK_ERROR", False),
+    ("error-after-competing", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", "T08_CLICK_ERROR", False),
+    ("detached-no-user", "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", "T08_CLICK_ELEMENT_DETACHED", False),
+    ("detached-after-user", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_ELEMENT_DETACHED", True),
+    ("non-pw-detached-text", "PROJECT_NATIVE_CLICK_ERROR", "T08_CLICK_ERROR", False),
+    ("disconnected", "PROJECT_CDP_UNAVAILABLE", "T08_CLICK_DISCONNECTED", False),
+    ("disconnected-on-timeout", "PROJECT_CDP_UNAVAILABLE", "T08_CLICK_DISCONNECTED", False),
+    ("unreadable-connected-dead", "PROJECT_CDP_UNAVAILABLE", "T08_CLICK_ERROR", False),
+    ("unreadable-connected-user", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_TIMEOUT", True),
+    ("nonbool-connected-no-user", "PROJECT_NATIVE_CLICK_ERROR", "T08_CLICK_ERROR", False),
+    ("record-step-fails", "PROJECT_CDP_UNAVAILABLE", "T08_CLICK_TIMEOUT", False),
+])
+def test_project_native_click_budget_classification_and_post_click_readback(
+        monkeypatch, case, expected_code, expected_step, observed_turn):
+    import sys
+    from types import ModuleType
+
+    class FakePlaywrightError(Exception):
+        pass
+
+    class FakePlaywrightTimeoutError(FakePlaywrightError):
+        pass
+
+    fake_pkg = ModuleType("playwright")
+    fake_sync = ModuleType("playwright.sync_api")
+    fake_sync.Error = FakePlaywrightError
+    fake_sync.TimeoutError = FakePlaywrightTimeoutError
+    monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nExact manifest"
+    chat_url = URL.replace("/c/", f"/g/{selection.project_id}/c/")
+    slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
+    other_chat = OTHER.replace("/c/", f"/g/{selection.project_id}/c/")
+    secret_url = "https://private.internal/secret-route"
+
+    calls, sleeps, steps, connections, reads = [], [], [], [], []
+    elapsed_ms = 0
+
+    def sleep(seconds):
+        nonlocal elapsed_ms
+        sleeps.append(seconds)
+        elapsed_ms += round(seconds * 1000)
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
+
+    class Page:
+        url = selection.project_url
+        clock = 100
+        target = "a" * 32
+        context_id = "b" * 32
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                if case == "unreadable-connected-dead" and "click" in calls:
+                    raise RuntimeError(f"dead CDP {secret_url}")
+                return self.clock
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                calls.append("insert")
+                return True
+            if script == doorbell._READY:
+                return True
+            if script == doorbell._EXISTING_USER_TURN:
+                assert self.url == slugged_chat and args["canonicalChatUrl"] == chat_url
+                reads.append(elapsed_ms)
+                return "fixture-turn"
+            if script == doorbell._PROJECT_COMPETING_TURN:
+                return case == "error-after-competing"
+            raise AssertionError(f"unexpected script: {script}")
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert timeout == doorbell._PROJECT_SEND_READY_MS and polling == 100
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON
+            return SimpleNamespace(as_element=lambda: button)
+
+    class SendButton:
+        def evaluate(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+            return True
+
+        def click(self, *, timeout):
+            nonlocal elapsed_ms
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
+            calls.append("click")
+            if case == "normal-return":
+                page.url = slugged_chat
+                return
+            if case == "slow-return":
+                elapsed_ms += 5000
+                page.url = slugged_chat
+                return
+            if case == "builtin-timeout-before":
+                raise TimeoutError(f"Timeout 10000ms exceeded {secret_url}")
+            if case == "pw-timeout-before":
+                raise FakePlaywrightTimeoutError(f"ElementHandle.click: Timeout 10000ms exceeded {secret_url}")
+            if case == "pw-timeout-after-user":
+                page.url = slugged_chat
+                raise FakePlaywrightTimeoutError("ElementHandle.click: Timeout 10000ms exceeded")
+            if case == "error-after-wrong-route":
+                page.url = "https://chatgpt.com/auth/login"
+                raise RuntimeError(f"ambiguous error {secret_url}")
+            if case == "error-after-wrong-document":
+                page.url = slugged_chat
+                page.clock += 1
+                raise RuntimeError(f"ambiguous error {secret_url}")
+            if case == "error-after-authority-lost":
+                page.url = slugged_chat
+                raise FakePlaywrightError(f"ambiguous {secret_url}")
+            if case == "error-after-competing":
+                page.url = slugged_chat
+                duplicate = Page()
+                duplicate.url, duplicate.target = other_chat, "d" * 32
+                context.pages.append(duplicate)
+                raise FakePlaywrightError("ambiguous click error")
+            if case == "detached-no-user":
+                raise FakePlaywrightError(
+                    "ElementHandle.click: Element is not attached to the DOM\nCall log:\n  - attempting click")
+            if case == "detached-after-user":
+                page.url = slugged_chat
+                raise FakePlaywrightError("Element is not attached to the DOM")
+            if case == "non-pw-detached-text":
+                raise RuntimeError("Element is not attached to the DOM")
+            if case == "disconnected":
+                raise FakePlaywrightError("Target page, context or browser has been closed")
+            if case == "disconnected-on-timeout":
+                raise FakePlaywrightTimeoutError("Timeout while disconnecting")
+            if case == "unreadable-connected-dead":
+                raise FakePlaywrightError(f"transport error {secret_url}")
+            if case == "unreadable-connected-user":
+                page.url = slugged_chat
+                raise FakePlaywrightTimeoutError("Timeout after dispatch")
+            if case == "nonbool-connected-no-user":
+                raise RuntimeError(f"unknown click failure {secret_url}")
+            if case == "record-step-fails":
+                raise FakePlaywrightTimeoutError("Timeout before record failure")
+            raise AssertionError(case)
+
+    page, button = Page(), SendButton()
+
+    def session(candidate):
+        def send(method):
+            assert method == "Target.getTargetInfo"
+            return {"targetInfo": dict(type="page", targetId=candidate.target,
+                                       browserContextId=candidate.context_id, url=candidate.url)}
+        return SimpleNamespace(send=send, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[page], new_cdp_session=session)
+
+    def is_connected():
+        if case in ("disconnected", "disconnected-on-timeout"):
+            return False
+        if case in ("unreadable-connected-dead", "unreadable-connected-user"):
+            raise RuntimeError("connected state unreadable")
+        if case == "nonbool-connected-no-user":
+            return None
+        return True
+
+    attached = SimpleNamespace(contexts=[context], is_connected=is_connected)
+
+    @contextmanager
+    def browser(endpoint):
+        connections.append(endpoint)
+        yield attached
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+    document = adapter._surface_commitment(context, page, page.clock)
+
+    def revalidate():
+        if case == "error-after-authority-lost" and "click" in calls:
+            raise ValueError("PROJECT_OWNER_UNPROVEN")
+
+    def note_step(step):
+        steps.append(step)
+        if case == "record-step-fails" and step == "T08_CLICK_TIMEOUT":
+            raise RuntimeError("timing recorder failure")
+
+    outcome = adapter.project_decision_ui(
+        binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
+        revalidate=revalidate, document=document, before_stage=lambda: calls.append("stage"),
+        before_send=lambda: calls.append("reserve"), native_send=True, note_step=note_step,
+        reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
+    )
+
+    assert (outcome.code, outcome.staged) == (expected_code, True)
+    assert secret_url not in outcome.code
+    assert calls == ["stage", "insert", "reserve", "click"]
+    assert connections == [BIND.cdp_endpoint]
+    click_markers = [s for s in steps if s in (
+        "T08_CLICK_RETURNED", "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED",
+        "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
+    )]
+    assert click_markers == [expected_step]
+    assert "T08_SEND_DISPATCH_WITNESSED" not in steps
+    if observed_turn:
+        assert (outcome.chat_url, outcome.turn_ref) == (chat_url, "fixture-turn")
+        assert "T09_SCOPED_URL" in steps and steps.count("T10_EXACT_USER") == 1
+        assert len(reads) == 2
+        if case == "slow-return":
+            assert elapsed_ms == 1500 + 5000 + 100
+    else:
+        assert (outcome.chat_url, outcome.turn_ref) == (None, None)
+        assert "T10_EXACT_USER" not in steps
+    if case in ("disconnected", "disconnected-on-timeout"):
+        assert not reads and elapsed_ms == 1500
+    if case == "error-after-wrong-route":
+        assert "T08_ROUTE_REJECT_AUTH" in steps
+    if case in ("builtin-timeout-before", "pw-timeout-before", "detached-no-user",
+                "non-pw-detached-text", "nonbool-connected-no-user"):
+        assert not reads and elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
 
 
 def _run_doorbell_dom(program, **fixture):
