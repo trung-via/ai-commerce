@@ -3697,7 +3697,7 @@ def _supervisor_upgrade_health_matches(health, latest, *, identity_only):
 
 def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, prior_mode=None, project=None,
                                    same_project=False, frozen_send_custody=None,
-                                   allow_retained_requested_launch=False):
+                                   allow_retained_requested_launch=False, cold_project_start=False):
     try:
         if project is None:
             unresolved = _supervisor_upgrade_enrollment_pending(runtime, prior, pid)
@@ -3719,7 +3719,8 @@ def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, 
         else:
             runtime._project_supervisor_custody(root, owner, *project, same_journal=same_project,
                                                frozen_send_custody=frozen_send_custody,
-                                               allow_retained_requested_launch=allow_retained_requested_launch)
+                                               allow_retained_requested_launch=allow_retained_requested_launch,
+                                               cold_project_start=cold_project_start)
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             return "JOURNAL_BUSY"
@@ -4084,6 +4085,8 @@ def _deploy_protected_supervisor(event):
             project_config_path = owner[0] / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
             config_snapshot = config_payload = None
             project_upgrade = False
+            cold_project_start = False
+            cold_source_provenance = None
 
             def selected_project():
                 return config == project_config_path and runtime._PROJECT_WAKE in runtime._read_owned_json(config, root)
@@ -4163,11 +4166,17 @@ def _deploy_protected_supervisor(event):
                     deny("SUPERVISOR_ENROLLMENT_UNRESOLVED")
 
             def check_project_custody(intent, pid, mode, *, live_health=None, exited_legacy=False,
-                                      exited_predecessor=False):
-                if (intent["session"], intent["sid"], intent["desktop"]) != (owner[1], owner[2], desktop):
+                                      exited_predecessor=False, plain_stopped_project=False):
+                nonlocal cold_project_start, cold_source_provenance
+                cold_candidate = (plain_stopped_project and "comment" in intent
+                                  and mode != runtime._CHROME_HEALTH_ONLY)
+                same_logon = (intent["session"], intent["desktop"]) == (owner[1], desktop)
+                if intent["sid"] != owner[2] or (not same_logon and not (
+                        cold_candidate and exited_predecessor and mode == runtime._OPERATIONAL_TICK_V1)):
                     return False
                 if intent["source_sha"] == sha and intent["source_digest"] != source:
                     return False
+                provenance = "CURRENT_SOURCE_EXACT" if intent["source_sha"] == sha else None
                 custody_intent = intent
                 if project_upgrade and config_pin == pins["config_digest"]:
                     # The exact approved delta was already published. The old
@@ -4181,6 +4190,11 @@ def _deploy_protected_supervisor(event):
                 chrome = runtime._project_supervisor_target(root, owner, custody_intent, config, config_pin, mode,
                                                           exited_legacy=exited_legacy)
                 if chrome is None:
+                    return False
+                cold_start = cold_candidate and chrome.runtime.project.direct_project
+                if (not same_logon or cold_start) and not (
+                        cold_start and exited_predecessor and mode == runtime._OPERATIONAL_TICK_V1
+                        and custody_intent["config_digest"] == config_pin == pins["config_digest"]):
                     return False
                 same_project = intent["config"] == str(config)
                 if intent["source_sha"] != sha:
@@ -4213,10 +4227,14 @@ def _deploy_protected_supervisor(event):
                 custody = _supervisor_retirement_custody(
                     runtime, root, owner, intent, pid, config, project=(desktop, chrome), same_project=same_project,
                     frozen_send_custody=frozen_send_custody if same_project and selection is None else None,
-                    allow_retained_requested_launch=allow_retained_requested_launch)
+                    allow_retained_requested_launch=allow_retained_requested_launch,
+                    cold_project_start=cold_start)
                 if custody:
                     deny(custody)
                 recheck()
+                cold_project_start = cold_start
+                if cold_start:
+                    cold_source_provenance = provenance
                 return True
 
             failure = "SUPERVISOR_START_UNKNOWN" if pending is not None else "SUPERVISOR_ACTIVE_UNVERIFIED"
@@ -4443,6 +4461,87 @@ def _deploy_protected_supervisor(event):
             if (read("StartPending") is not None or read("Run") != raw_run
                     or read("UpgradePending") != raw_upgrade):
                 deny(failure)
+
+            archive_key = archive = None
+
+            def check_cold_predecessor(task_states=("READY",)):
+                recheck()
+                if pins["config_digest"] != config_pin:
+                    deny("LOCAL_CONFIG_CHANGED")
+                if runtime._supervisor_owner_session() != (owner, desktop):
+                    deny("WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+                if (task() not in task_states or runtime._supervisor_active()
+                        or not runtime._supervisor_process_exited(health["pid"], health["created"])):
+                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+
+            def reserve_start():
+                nonlocal failure, archive_key, archive
+                failure = "SUPERVISOR_START_UNKNOWN"
+                if selection is not None:
+                    recheck()
+                    if pins["config_digest"] != config_pin:
+                        deny("LOCAL_CONFIG_CHANGED")
+                if cold_project_start:
+                    check_cold_predecessor()
+                    if read("Health") != raw_health:
+                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                if (read("StartPending") is not None or read("Run") != (raw_run if cold_project_start else None)
+                        or read("UpgradePending") != raw_upgrade or runtime._supervisor_active()):
+                    deny(failure)
+                nonce = secrets.token_hex(16)
+                while nonce in (run and run["nonce"], prior and prior["nonce"], upgrade and upgrade.get("nonce")):
+                    nonce = secrets.token_hex(16)
+                if upgrade is not None:
+                    if "project_ef02_before" in upgrade and upgrade["target"] != target(pins):
+                        deny("LOCAL_CONFIG_CHANGED")
+                    upgrade.update(nonce=nonce, start_comment=approval, target=target(pins), target_sha=sha)
+                    remember_upgrade()
+                intent = {**start_pins, "nonce": nonce}
+                reservation = json.dumps(intent)
+                if cold_project_start:
+                    archive_key = f"RetiredRun_{run['nonce']}"
+                    existing = read(archive_key)
+                    if existing is None:
+                        startup = read("StartupReceipt")
+                    else:
+                        # Keep the original observation even if StartupReceipt has since changed.
+                        saved = json.loads(existing, object_pairs_hook=_object_unique)
+                        if type(saved) is not dict or "startup" not in saved:
+                            deny(failure)
+                        startup = saved["startup"]
+                        if startup is not None and (type(startup) is not str or not startup):
+                            deny(failure)
+                    retired = {**health, "run": raw_run, "prior_source_provenance": cold_source_provenance}
+                    archive = json.dumps({**runtime._supervisor_retired_run_record(retired),
+                                          "health": raw_health, "startup": startup}, separators=(",", ":"))
+                    if existing is None:
+                        store(archive_key, archive)
+                    elif existing != archive:
+                        deny(failure)
+                    if read(archive_key) != archive:
+                        deny(failure)
+                    check_cold_predecessor()
+                    if (read("StartPending") is not None or read("Run") != raw_run
+                            or read("Health") != raw_health or read("UpgradePending") != raw_upgrade):
+                        deny(failure)
+                store("StartPending", reservation)
+                if read("StartPending") != reservation:
+                    deny(failure)
+                if cold_project_start:
+                    if (read(archive_key) != archive or read("Run") != raw_run
+                            or read("Health") != raw_health or read("UpgradePending") != raw_upgrade):
+                        deny(failure)
+                    store("Health", None)
+                    if (read("Health") is not None or read("Run") != raw_run or read("StartPending") != reservation
+                            or read("UpgradePending") != raw_upgrade or read(archive_key) != archive):
+                        deny(failure)
+                    store("Run", None)
+                    if (read("StartPending") != reservation or read("Run") is not None or read("Health") is not None
+                            or read("UpgradePending") != raw_upgrade or read(archive_key) != archive):
+                        deny(failure)
+                return intent, reservation
+
+            reserved_start = None
             stopped_run = run
             if resuming_upgrade and selected_project():
                 stopped_run = prior
@@ -4452,7 +4551,8 @@ def _deploy_protected_supervisor(event):
                         deny(failure)
                     if not selected_project() and upgrade is None:
                         check_enrollment(stopped_run)
-                    health = _parse_supervisor_health(runtime, read("Health")) if run is not None else None
+                    raw_health = read("Health") if run is not None else None
+                    health = _parse_supervisor_health(runtime, raw_health)
                     if health is not None and health["nonce"] != stopped_run["nonce"]:
                         health = None
                     if health is not None:
@@ -4477,7 +4577,9 @@ def _deploy_protected_supervisor(event):
                                          and stopped_run["source_sha"] == sha and stopped_run["source_digest"] == source)
                         project_checked = (health is None or pins_match) and check_project_custody(
                             stopped_run, pid, mode, exited_legacy=exited_legacy,
-                            exited_predecessor=pid is not None)
+                            exited_predecessor=pins_match or (upgrade is not None and same_stopped_project),
+                            plain_stopped_project=(params == {} and state == "READY" and raw_upgrade is None
+                                                   and same_stopped_project))
                         if not project_checked:
                             check_enrollment(stopped_run)
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
@@ -4495,10 +4597,13 @@ def _deploy_protected_supervisor(event):
                                                       expected_standing_ef02_predecessor=config_snapshot)
                         config_snapshot, config_pin = config_payload, pins["config_digest"]
                         recheck()
-                    if health is not None:
-                        store("Health", None)
-                    if run is not None:
-                        store("Run", None)
+                    if cold_project_start:
+                        reserved_start = reserve_start()
+                    else:
+                        if health is not None:
+                            store("Health", None)
+                        if run is not None:
+                            store("Run", None)
 
             if state in {"MISSING", "PRIOR_READY"}:
                 failure = "SUPERVISOR_TASK_CONFLICT"
@@ -4517,32 +4622,33 @@ def _deploy_protected_supervisor(event):
                     deny(failure)
             elif state != "READY":
                 deny("SUPERVISOR_ACTIVE_UNVERIFIED")
-            failure = "SUPERVISOR_START_UNKNOWN"
-            if selection is not None:
-                recheck()
-                if pins["config_digest"] != config_pin:
-                    deny("LOCAL_CONFIG_CHANGED")
-            if (read("StartPending") is not None or read("Run") is not None
-                    or read("UpgradePending") != raw_upgrade or runtime._supervisor_active()):
-                deny(failure)
-            nonce = secrets.token_hex(16)
-            while nonce in (run and run["nonce"], prior and prior["nonce"], upgrade and upgrade.get("nonce")):
-                nonce = secrets.token_hex(16)
-            if upgrade is not None:
-                if "project_ef02_before" in upgrade and upgrade["target"] != target(pins):
-                    deny("LOCAL_CONFIG_CHANGED")
-                upgrade.update(nonce=nonce, start_comment=approval, target=target(pins), target_sha=sha)
-                remember_upgrade()
-            intent = {**start_pins, "nonce": nonce}
-            pending = json.dumps(intent)
-            store("StartPending", pending)
-            if read("StartPending") != pending:
-                deny(failure)
-            instance = task("start", nonce=nonce)
+            intent, pending = reserved_start if reserved_start is not None else reserve_start()
+            instance = task("start", nonce=intent["nonce"])
             if read("StartPending") != pending:
                 deny(failure)
             if instance in {"NOT_ATTEMPTED", "MISSING", "CONFLICT"}:
-                store("StartPending", None)
+                if cold_project_start:
+                    with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+                        # A conflicting or busy registration cannot prove instance absence.
+                        check_cold_predecessor(("READY", "MISSING"))
+                        if (read("StartPending") != pending or read(archive_key) != archive
+                                or read("UpgradePending") != raw_upgrade
+                                or read("Run") is not None or read("Health") is not None):
+                            deny(failure)
+                        store("Health", raw_health)
+                        if (read("Health") != raw_health or read("Run") is not None or read("StartPending") != pending
+                                or read("UpgradePending") != raw_upgrade or read(archive_key) != archive):
+                            deny(failure)
+                        # Run's durable flush covers Health in the same registry key.
+                        store("Run", raw_run)
+                        if (read("Run") != raw_run or read("Health") != raw_health or read(archive_key) != archive
+                                or read("StartPending") != pending or read("UpgradePending") != raw_upgrade):
+                            deny(failure)
+                        store("StartPending", None)
+                        if read("StartPending") is not None:
+                            deny(failure)
+                else:
+                    store("StartPending", None)
                 return receipt("SUPERVISOR_TASK_CONFLICT" if instance == "CONFLICT"
                                else "SUPERVISOR_START_NOT_ATTEMPTED")
             if not _SUPERVISOR_INSTANCE.fullmatch(instance):
