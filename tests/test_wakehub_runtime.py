@@ -13672,6 +13672,95 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
         assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [(proof,)]
 
 
+def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url, slugged_chat,
+                                     transient_url, before_click, *, fail_readback=False):
+    sent, effects, connections, reads = [], [], [], []
+    doorbell = r.cdp_doorbell
+    adapter_time = 0.0
+
+    def sleep(seconds):
+        nonlocal adapter_time
+        adapter_time += seconds
+        if page.url == transient_url:
+            assert seconds == 0.1
+            page.url = slugged_chat
+
+    class FreshPage:
+        url = "about:blank"
+        clock = 1900
+        text = None
+
+        def goto(self, url, *, wait_until, timeout):
+            assert (url, wait_until, timeout) == (selection.project_url, "domcontentloaded", 60_000)
+            self.url = url
+            effects.append("load")
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            assert args["url"] == self.url and args["documentClock"] == self.clock
+            assert args["nativeProjectSend"] and args["reservedNewChat"]
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                assert self.text is None
+                self.text = args["text"]
+                effects.append("stage")
+                return True
+            assert script == doorbell._EXISTING_USER_TURN and self.text == args["text"]
+            assert self.url == slugged_chat and args["canonicalChatUrl"] == chat_url
+            reads.append(self.url)
+            return "issue-turn"
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON and args["text"] == self.text
+            return SimpleNamespace(as_element=lambda: button)
+
+    class SendButton:
+        def evaluate(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT and args["text"] == page.text
+            return True
+
+        def click(self, *, timeout):
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS
+            before_click(page.text)
+            sent.append(page.text)
+            effects.append("click")
+            page.url = transient_url
+
+    page, button = FreshPage(), SendButton()
+
+    def new_page():
+        assert not context.pages
+        context.pages.append(page)
+        return page
+
+    def session(candidate):
+        assert candidate is page
+        details = dict(type="page", targetId="a" * 32, browserContextId="b" * 32, url=page.url)
+        if fail_readback and sent:
+            details["targetId"] = None
+        return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[], new_page=new_page, new_cdp_session=session)
+
+    @contextmanager
+    def browser_inventory(observed_endpoint):
+        assert observed_endpoint == endpoint
+        connections.append(endpoint)
+        yield SimpleNamespace(contexts=[context])
+
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: adapter_time, sleep=sleep))
+    return SimpleNamespace(sent=sent, effects=effects, connections=connections, reads=reads,
+                           page=page, context=context, browser=browser_inventory)
+
+
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
 @pytest.mark.parametrize(("cold_history", "fault"), [
     (False, None), (True, None), (True, "staging"), (True, "resume"), (True, "send-readback"),
@@ -13752,106 +13841,34 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_CLEAR"
     assert f.journal.path.read_bytes() == journal_before_read and wake_rows() == original
     assert diagnostic_path.read_bytes() == historical_diagnostic
-    sent, effects, connections, diagnostic_writes, reads = [], [], [], [], []
+    diagnostic_writes = []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
+    doorbell = r.cdp_doorbell
     transient_url = (selection.project_url.removesuffix("/project") + "-ai-commerce/?next=%2F#latest"
                      if cold_history else "https://chatgpt.com/loading/status?next=%2F#latest")
-    doorbell = r.cdp_doorbell
-    adapter_time = 0.0
+    def before_click(message):
+        rows = wake_rows()
+        assert rows[:-1] == original and json.loads(rows[-1][3])["phase"] == "SEND_RESERVED"
+        assert rows[-1][-1] == message.encode("ascii")
 
-    def sleep(seconds):
-        nonlocal adapter_time
-        adapter_time += seconds
-        if page.url == transient_url:
-            assert seconds == 0.1
-            page.url = slugged_chat
-
-    class FreshPage:
-        url = "about:blank"
-        clock = 1900
-        text = None
-
-        def goto(self, url, *, wait_until, timeout):
-            assert (url, wait_until, timeout) == (selection.project_url, "domcontentloaded", 60_000)
-            self.url = url
-            effects.append("load")
-
-        def evaluate(self, script, args=None):
-            if script == doorbell._DOCUMENT_CLOCK:
-                return self.clock
-            assert args["url"] == self.url and args["documentClock"] == self.clock
-            assert args["nativeProjectSend"] and args["reservedNewChat"]
-            if script == doorbell._CHECK:
-                return "READY"
-            if script == doorbell._PRE_STAGE_REFS:
-                return []
-            if script == doorbell._INSERT:
-                assert self.text is None
-                self.text = args["text"]
-                effects.append("stage")
-                return True
-            assert script == doorbell._EXISTING_USER_TURN and self.text == args["text"]
-            assert self.url == slugged_chat and args["canonicalChatUrl"] == chat_url
-            reads.append(self.url)
-            return "issue-turn"
-
-        def wait_for_function(self, script, *, arg, timeout, polling):
-            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
-
-        def evaluate_handle(self, script, args):
-            assert script == doorbell._PROJECT_NATIVE_BUTTON and args["text"] == self.text
-            return SimpleNamespace(as_element=lambda: button)
-
-    class SendButton:
-        def evaluate(self, script, args):
-            assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT and args["text"] == page.text
-            return True
-
-        def click(self, *, timeout):
-            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS
-            rows = wake_rows()
-            assert rows[:-1] == original and json.loads(rows[-1][3])["phase"] == "SEND_RESERVED"
-            assert rows[-1][-1] == page.text.encode("ascii")
-            sent.append(page.text)
-            effects.append("click")
-            page.url = transient_url
-
-    page, button = FreshPage(), SendButton()
-
-    def new_page():
-        assert not context.pages
-        context.pages.append(page)
-        return page
-
-    def session(candidate):
-        assert candidate is page
-        details = dict(type="page", targetId="a" * 32, browserContextId="b" * 32, url=page.url)
-        if fault == "send-readback" and sent:
-            details["targetId"] = None
-        return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
-
-    context = SimpleNamespace(pages=[], new_page=new_page, new_cdp_session=session)
-
-    @contextmanager
-    def browser_inventory(endpoint):
-        assert endpoint == f.registration.binding.cdp_endpoint
-        connections.append(endpoint)
-        yield SimpleNamespace(contexts=[context])
+    native = synthetic_native_project_browser(
+        monkeypatch, selection, f.registration.binding.cdp_endpoint, chat_url, slugged_chat, transient_url,
+        before_click, fail_readback=fault == "send-readback")
+    sent, effects, connections, reads = native.sent, native.effects, native.connections, native.reads
+    page, context = native.page, native.context
 
     monkeypatch.setattr(r, "_owned_chrome_process", lambda *_: (process, 7))
     monkeypatch.setattr(r, "_check_project_browser_generation", lambda *_args, **_kwargs: 7)
     monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
     monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
     monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _: False)
-    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: adapter_time, sleep=sleep))
     monkeypatch.setattr(r, "_launch_agy", lambda *a, **k: pytest.fail("Project launched AGY"))
     health = r.Result("HOLD", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
     monkeypatch.setattr(r, "_compose_supervisor_chrome", lambda runtime, stop: SimpleNamespace(
         runtime=runtime, stop=stop, run_once=lambda **_: health, _route_snapshot=lambda _: (None,) * 6,
         demand=lambda *_: pytest.fail("Frozen Issue history requested a browser launch"),
-        sender=SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace(_browser=browser_inventory))),
+        sender=SimpleNamespace(adapter=SimpleNamespace(inventory=SimpleNamespace(_browser=native.browser))),
         demand_health=None, evaluated_start=False))
 
     def record_diagnostic(diagnostic, _):
@@ -14927,11 +14944,12 @@ def test_supervisor_requested_launch_retirement_proves_exact_read_only_quiescenc
 
 @pytest.mark.parametrize("fault", [None, "hash", "active", "unknown-history", "history-drift", "marker-drift",
                                    "owner-drift", "config-drift", "action-pin", "before-commit", "after-commit",
-                                   "unknown-runex", "no-call", "owned-unknown"])
+                                   "unknown-runex", "no-call", "owned-unknown", "cold-native"])
 def test_protected_project_launch_lifecycle_preserves_frozen_custody(
         project_wake, project_ef02_ingress, synthetic_project_activation, monkeypatch, fault):
     work, ef02, f = project_wake, project_ef02_ingress, synthetic_project_activation
     s, acq = f.supervisor, r.chrome_acquisition
+    cold = fault == "cold-native"
     assert f.activate() == r._PROJECT_ACTIVATED
     monkeypatch.setattr(r, "_owned_chrome_process", work.owned_chrome_process)
     now = int(r._timestamp("2026-12-07T07:00:00Z")) * 1_000_000_000
@@ -15012,11 +15030,11 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
     })
     # Activation installs the config. Initialize its journal before simulating retained work.
     with journal.locked(registration) as (txn, data):
-        txn.write_chrome(saved, migrate="chrome" not in data)
+        txn.write_chrome(dict(saved, launch=None, request=None) if cold else saved, migrate="chrome" not in data)
 
     # Match the R5 custody fixture: possible Sends and native-staged drafts.
     browser = (digest([scope, f.desktop]), "b" * 64, 125)
-    for index in range(14):
+    for index in range(19 if cold else 14):
         prior = issue(2400 + index, f"2026-12-06T00:00:{index:02d}Z")
         rows[:] = [prior]
         assert r._stage_project_issue(runtime, {}, lambda: False).code == r._ISSUE_ACCEPTED
@@ -15024,26 +15042,37 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
             db = txn.connection
             decision_id, = db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid DESC LIMIT 1").fetchone()
             packet = r._project_packet(txn, journal._read_decision_demand(db, decision_id))
-            message = r._ProjectDoorbell.for_packet(
+            formatter = r._ProjectDoorbell.compact_for_packet if cold else r._ProjectDoorbell.for_packet
+            message = formatter(
                 registration.binding, selection, r._ProjectReservation.id_for(packet, selection), packet,
                 continuation=r._project_wake_preview(db, registration, packet))
-            staged = index >= 11
+            staged = 11 <= index < 14
             row = r._ProjectReservation(selection, "PRE_SEND" if staged else "SEND_RESERVED", document=digest(index),
-                                        opening=True, browser=browser, native_staging=staged,
+                                        opening=True, browser=browser, native_staging=cold or staged,
                                         payload_sha256=r.bytes_digest(message.canonical_bytes))
             r._write_project_wake(txn, packet, row, start=True, create_table=index == 0)
+            if cold and index == 18:
+                r._ProjectWakeDiagnostic(txn, message, packet, row).record_phase(
+                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 6952})
 
     def read_rows():
         with journal._registered_snapshot(registration, sid) as (db, _, _, _):
-            return db.execute("SELECT w.*, p.execution_id, p.checkpoint, p.context FROM project_wakes w "
-                              "JOIN continuity_packets p USING(packet_id) ORDER BY w.rowid").fetchall()
+            records = db.execute("SELECT w.*, p.*, d.* FROM project_wakes w "
+                                 "JOIN continuity_packets p USING(packet_id) "
+                                 "JOIN decision_demands d ON d.decision_id=w.decision_id ORDER BY w.rowid").fetchall()
+            if not cold:
+                return records
+            return [(*record, r._project_request(db, registration, journal._read_continuity_packet(db, record[1]),
+                                                 r._ProjectReservation.read(record[3], record[2])).canonical_bytes)
+                    for record in records]
 
     def read_chrome():
         with journal._registered_snapshot(registration, sid) as (db, _, _, _):
             return db.execute("SELECT CAST(record AS BLOB) FROM chrome_lifecycle").fetchone()[0]
 
     original_rows, original_raw = read_rows(), read_chrome()
-    monkeypatch.setattr(r, "_LEGACY_PROJECT_LAUNCH_SHA256", "f" * 64 if fault == "hash" else r.bytes_digest(original_raw))
+    if not cold:
+        monkeypatch.setattr(r, "_LEGACY_PROJECT_LAUNCH_SHA256", "f" * 64 if fault == "hash" else r.bytes_digest(original_raw))
     transport = acq.subprocess.run
     histories = []
     launches = []
@@ -15066,7 +15095,11 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
             assert held == {r._SUPERVISOR_TICK_MUTEX}
             observed = json.loads(read_chrome())
             assert observed["launch"] == "UNKNOWN" and observed["attribution"]
-            assert bytes.fromhex(observed["retired"][0]["raw"]) == original_raw
+            if cold:
+                assert not observed.get("retired") and not s.slot.pending
+                s.slot.pending = True  # Simulated Windows task sets LaunchPending before acknowledging RunEx.
+            else:
+                assert bytes.fromhex(observed["retired"][0]["raw"]) == original_raw
             launches.append(observed)
         return transport(argv, env=env, input=input, **options)
 
@@ -15097,6 +15130,85 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
         url = f"{api}/issues/{completion.issue['number']}"
         completion.issue.update(id=20000 + run_id, url=url, repository_url=api, created_at=creation)
         return url
+
+    if cold:
+        history = [json.loads(record[3]) for record in original_rows]
+        assert selection.direct_project and all(row["native_staging"] for row in history)
+        assert sorted(row["phase"] for row in history) == ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 16
+        assert journal._chrome_launch_observation(registration, sid) == "JL_CLEAR" and not s.slot.pending
+        diagnostic = journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+        historical_diagnostic = diagnostic.read_bytes()
+        rows[:] = [issue(2500, "2026-12-07T06:52:25Z")]
+        assert r._stage_project_issue(runtime, {}, lambda: False).code == r._ISSUE_ACCEPTED
+        run()
+        requested_raw = read_chrome()
+        requested = json.loads(requested_raw)
+        assert len(launches) == 1 and not histories and s.slot.pending
+        assert requested == dict(launches[0], launch="REQUESTED") and not requested.get("retired")
+        assert journal._chrome_launch_observation(registration, sid) == "JL_REQUESTED"
+        decision_id = requested["attribution"]["decision_id"]
+        with journal._registered_snapshot(registration, sid) as (db, _, _, _):
+            demand = journal._read_decision_demand(db, decision_id)
+            assert demand.coverage[0].identity == r.SourceIdentity(
+                r._ISSUE, r.REPOSITORY, rows[0]["id"], repository_id=ef02.repo["id"])
+            assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (20,)
+
+        # Exercise the real adapter against a simulated browser and exact USER readback.
+        chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
+        slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
+
+        def before_click(message):
+            records = read_rows()
+            assert records[:-1] == original_rows and json.loads(records[-1][3])["phase"] == "SEND_RESERVED"
+            assert records[-1][-1] == message.encode("ascii") and records[-1][0] == decision_id
+
+        native_browser = synthetic_native_project_browser(
+            monkeypatch, selection, f.env.endpoint, chat_url, slugged_chat,
+            "https://chatgpt.com/loading/status?next=%2F#latest", before_click)
+        monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=native_browser.browser))
+        monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", work.project_ui)
+        clears = []
+
+        def clear_pending(name, value):
+            assert held == {r._SUPERVISOR_TICK_MUTEX, "launch"} and (name, value) == ("LaunchPending", False)
+            assert s.slot.pending and read_chrome() == requested_raw and read_rows() == original_rows
+            assert diagnostic.read_bytes() == historical_diagnostic and not native_browser.connections
+            clears.append(name)
+            s.slot.pending = False
+
+        monkeypatch.setattr(acq, "_clean_record_pending", clear_pending)
+        verified_requests = []
+        verify_project_journal = r._verify_project_journal
+
+        def verify(*args, **kwargs):
+            verified_requests.append(dict(kwargs["requested_chrome"]))
+            return verify_project_journal(*args, **kwargs)
+
+        monkeypatch.setattr(r, "_verify_project_journal", verify)
+        s.i["process"]["CreationDate"] = "2026-12-07T07:00:01Z"
+        s.set_owned(True)
+        now += 2_000_000_000
+        assert run().code == r._UI_TURN_OBSERVED
+        assert verified_requests == [requested] * 2
+        final = json.loads(read_chrome())
+        assert journal._chrome_launch_observation(registration, sid) == "JL_CLEAR"
+        assert final["process"] != browser[1]
+        assert final["retired"] == [{"core": requested, "sha256": r.bytes_digest(r._continuity_json(requested).encode("ascii")),
+                                     "outcome": s.slot.owned_history.split()}]
+        assert json.dumps(final["retired"][0]["core"], sort_keys=True).encode("ascii") == requested_raw
+        assert clears == ["LaunchPending"] and len(launches) == len(s.requests) == 1 and len(histories) == 3
+        assert native_browser.effects == ["load", "stage", "click"]
+        assert native_browser.reads == [slugged_chat] * 2
+        new_rows = read_rows()
+        assert new_rows[:-1] == original_rows and new_rows[-1][0] == decision_id
+        assert json.loads(new_rows[-1][3])["turn_ref"] == "issue-turn"
+        latest = json.loads(diagnostic.read_bytes())
+        assert latest["decision_id"] == decision_id
+        assert "T10_EXACT_USER" in latest["phases"]["NATIVE_SEND"]["elapsed_ms"]
+        run(3)
+        assert len(launches) == len(s.requests) == len(native_browser.sent) == 1 and read_rows() == new_rows
+        assert native_browser.reads == [slugged_chat] * 2
+        return
 
     rows.clear()
     run(3)

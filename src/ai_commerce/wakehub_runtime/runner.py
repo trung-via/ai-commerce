@@ -10183,7 +10183,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                 frozen = (frozen_send_custody is not None and saved.browser is not None
                           and saved.payload_sha256 is not None
                           and ((saved.phase == "SEND_RESERVED" and not saved.native_staging)
-                               or (saved.phase == "SEND_RESERVED" and requested_chrome is None and saved.native_staging
+                               or (saved.phase == "SEND_RESERVED" and saved.native_staging
                                    and saved.selection.direct_project and saved.opening and _chrome_digest(saved.document))
                                or (saved.phase == "PRE_SEND" and saved.native_staging
                                    and saved.selection.direct_project and saved.opening)))
@@ -12319,15 +12319,15 @@ def _project_supervisor_target(root: Path, owner: tuple[Path, int, str], prior: 
 
 
 def _verify_retained_requested_launch(chrome: _SupervisorChrome, owner: tuple[Path, int, str], desktop: str,
-                                      frozen_send_custody: Callable[[], bool]) -> None:
+                                      frozen_send_custody: Callable[[], bool], *, pending: bool) -> None:
     """Prove task quiescence for retirement without settling the launch request."""
     acquisition = chrome_acquisition
     runtime = chrome.runtime
     journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
     _require(registration.project_only and sid == owner[2], _LAUNCH_UNKNOWN)
 
-    def read_requested() -> tuple[bytes, dict]:
-        with journal._registered_snapshot(registration, sid) as (db, _, _, _):
+    def read_requested(*, owned: bool) -> tuple[bytes, dict]:
+        with journal._registered_snapshot(registration, sid) as (db, _, decisions, _):
             _require(db is not None, _LAUNCH_UNKNOWN)
             _require(db.execute("PRAGMA user_version").fetchone() == (3,) and db.execute(
                 "SELECT type, sql FROM sqlite_master WHERE name='chrome_lifecycle'"
@@ -12341,36 +12341,55 @@ def _verify_retained_requested_launch(chrome: _SupervisorChrome, owner: tuple[Pa
                 raise RuntimeHold(_LAUNCH_UNKNOWN) from None
             _validate_chrome(saved)
             _require(saved["launch"] == "REQUESTED", _LAUNCH_UNKNOWN)
+            attribution = saved.get("attribution")
+            if owned:
+                _require(attribution is not None and bytes_digest(raw) != _LEGACY_PROJECT_LAUNCH_SHA256,
+                         _LAUNCH_UNKNOWN)
+            if attribution is not None:
+                _require(decisions, _LAUNCH_UNKNOWN)
+                demand = journal._read_decision_demand(db, attribution["decision_id"])
+                _require(demand is not None and demand.classification == "DECISION_NEEDED"
+                         and demand.obligation_key == attribution["obligation_key"], _LAUNCH_UNKNOWN)
             return raw, saved
 
-    def absent_snapshot() -> tuple:
+    def observe() -> tuple:
         try:
             observed = chrome.sender.lifecycle_snapshot(hostops=True, require_launch_identity=True)
         except RuntimeHold:
             raise RuntimeHold(_LAUNCH_UNKNOWN) from None
-        _require(observed[0] == "ABSENT" and chrome.sender._matches_owner(observed, owner, desktop)
-                 and not observed[2] and not acquisition._clean_launch_pending()
+        state, provenance, observed_pending = observed
+        _require((state == "OWNED" or (state == "ABSENT" and not pending))
+                 and provenance[:4] == (*owner, chrome.sender.environment) and provenance[5] == desktop
+                 and observed_pending == pending
+                 and acquisition._clean_pending_marker("LaunchPending") == ("PRESENT" if pending else "ABSENT")
                  and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING)
                  and _supervisor_deployment_value(_PROJECT_SETUP_START) is None, _LAUNCH_UNKNOWN)
         return observed
 
     try:
         with acquisition._clean_supervisor_slot():
+            snapshot = observe()
             frozen_custody_verified = frozen_send_custody()
             _require(frozen_custody_verified, _LAUNCH_UNKNOWN)
-            snapshot = absent_snapshot()
+            owned = snapshot[0] == "OWNED"
             env = snapshot[1][3]
-            raw, saved = read_requested()
+            raw, saved = read_requested(owned=owned)
             request = saved["request"]
+            now = time_ns() // 100 + 116444736000000000
             _require(saved["scope"] == _chrome_scope(owner[0], sid, env) and request["desktop"] == desktop
-                     and request["after"] < time_ns() // 100 + 116444736000000000, _LAUNCH_UNKNOWN)
+                     and request["after"] < now, _LAUNCH_UNKNOWN)
+            if owned:
+                _, created = _owned_chrome_process(snapshot[1][4], desktop)
+                _require(request["after"] < created <= now, _LAUNCH_UNKNOWN)
             target, candidates = chrome._demand_target(owner, env)
             result = _read_requested_project_task(owner, target, candidates, request["task"], request["after"])
             _require(result in _REQUESTED_PROJECT_TASK_RESULTS, _LAUNCH_UNKNOWN)
             _verify_project_journal(runtime, requested_chrome=saved,
                                     frozen_send_custody=lambda: frozen_custody_verified)
             _require(_read_requested_project_task(owner, target, candidates, request["task"], request["after"]) == result
-                     and absent_snapshot() == snapshot and read_requested()[0] == raw, _LAUNCH_UNKNOWN)
+                     and chrome._demand_target(owner, env) == (target, candidates), _LAUNCH_UNKNOWN)
+            _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root, runtime.path, sid)
+            _require(observe() == snapshot and read_requested(owned=owned)[0] == raw, _LAUNCH_UNKNOWN)
     except (OSError, acquisition.AcquisitionBlocked, acquisition._Clean9444Hold, acquisition._EnrollmentHold,
             acquisition._Lifecycle9444Hold, subprocess.SubprocessError):
         raise RuntimeHold(_LAUNCH_UNKNOWN) from None
@@ -12386,8 +12405,14 @@ def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], deskto
     local, _, sid = owner
     _require(not cold_project_start or same_journal, "PROJECT_JOURNAL_CONFLICT")
     chrome.sender.project_context = (owner, desktop)
-    _require(not acquisition._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
+    _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
+    retain = (allow_retained_requested_launch and same_journal and not cold_project_start
+              and frozen_send_custody is not None)
+    if acquisition._clean_launch_pending():
+        _require(retain, _LAUNCH_UNKNOWN)
+        _verify_retained_requested_launch(chrome, owner, desktop, frozen_send_custody, pending=True)
+        return
     snapshot = chrome.sender.lifecycle_snapshot(hostops=True)
     _require(snapshot[0] in ("OWNED", "ABSENT") and chrome.sender._matches_owner(snapshot, owner, desktop),
              "PROJECT_CHROME_UNVERIFIED")
@@ -12410,11 +12435,9 @@ def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], deskto
         _verify_project_journal(chrome.runtime, replacement_browser=browser if snapshot[0] == "OWNED" else None,
                                 frozen_send_custody=frozen_send_custody, cold_project_start=cold_project_start)
     except RuntimeHold as exc:
-        if (cold_project_start or str(exc) != _LAUNCH_UNKNOWN
-                or not allow_retained_requested_launch or snapshot[0] != "ABSENT"
-                or frozen_send_custody is None):
+        if not retain or str(exc) != _LAUNCH_UNKNOWN:
             raise
-        _verify_retained_requested_launch(chrome, owner, desktop, frozen_send_custody)
+        _verify_retained_requested_launch(chrome, owner, desktop, frozen_send_custody, pending=False)
     _require(not acquisition._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
 
