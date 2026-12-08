@@ -165,6 +165,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         self.assertEqual(workflow, "81cad912cf6d645629e5b56f7987a309120a0004")
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
+            self.assertIn((workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
             self.assertIn((workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
             self.assertIn((workflow, "352c0e06e915b1e721f33b546dac04ecfadebbfb"), pairs)
             self.assertIn((workflow, "cb24b87c102bd629212fa416d5331d77211d7b9c"), pairs)
@@ -5063,7 +5064,7 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.assertIn("TASK_LOGON_INTERACTIVE_TOKEN", argv[-1])
         self.assertNotIn("AI-Commerce-WakeHub-9444-Clean", argv[-1])
         self.assertEqual(env["AI_COMMERCE_SUPERVISOR_SID"], self.owner[2])
-        self.assertEqual(env["AI_COMMERCE_SUPERVISOR_SESSION"], "7")
+        self.assertEqual(env["AI_COMMERCE_SUPERVISOR_SESSION"], str(self.owner[1]))
         self.assertEqual(env["AI_COMMERCE_SUPERVISOR_IMAGE"], str(self.executable))
         action = env["AI_COMMERCE_SUPERVISOR_ARGUMENTS"]
         self.assertTrue(action.endswith(" $(Arg0)"))
@@ -5171,7 +5172,7 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.active.return_value = True
         self.values["Health"] = json.dumps({
             "source_sha": self.sha, "source_digest": self.source, "config_digest": self.config_pin,
-            "desktop": self.desktop, "nonce": self.nonce, "session": 7, "pid": 123, "created": 456,
+            "desktop": self.desktop, "nonce": self.nonce, "session": self.owner[1], "pid": 123, "created": 456,
             "observed_ns": 99_000_000_000, "health": "CHROME_ABSENT", **overrides,
         })
 
@@ -7256,6 +7257,276 @@ $out | ConvertTo-Json -Compress
         self.retirement_custody.assert_not_called()
         self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
         self.assertEqual({key: self.values[key] for key in mailbox}, mailbox)
+
+    def stage_stopped_direct_project(self, *, new_desktop=False, new_session=False):
+        journal, _, _ = self.stage_same_source_project_transition(idle=True, browser_absent=True)
+        _, legacy = self.stage_project_transition_journals(journal)
+        runtime = self.runtime
+        self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000)
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, observed_ns=1)
+        self.active.return_value = False
+        self.values.update(self.project_transition_mailbox("orphan-terminal"))
+        chrome, _ = self.read_observe_config(self.config, self.workspace, self.owner, lambda: False, protected=True)
+        config = chrome.runtime
+        self.assertTrue(config.project.direct_project)
+        env = chrome.sender.environment
+        scope = runtime._chrome_scope(self.owner[0], self.owner[2], env)
+        browser = (runtime.digest([scope, self.desktop]), "b" * 64, 125)
+        with closing(sqlite3.connect(journal)) as db:
+            txn, first = self.stage_project_transition_packet(config, db)
+            txn.write_chrome({"scope": scope, "process": "b" * 64, "launch": None}, migrate=True)
+            demand = config.journal._read_decision_demand(db, first.decision_id)
+            for index in range(19):
+                packet = first
+                if index:
+                    with txn.execution_write(decisions=True, continuity=True):
+                        related = replace(demand, obligation=f"historical-review-{index}")
+                        config.journal._record_decision_demand(db, config.registration, related)
+                        packet, _ = config.journal._continuity_projection(
+                            db, config.registration, first.execution_id, related.decision_id, True)
+                doorbell = runtime._ProjectDoorbell.compact_for_packet(
+                    config.registration.binding, config.project, runtime._ProjectReservation.id_for(packet, config.project),
+                    packet, continuation=runtime._project_wake_preview(db, config.registration, packet))
+                row = runtime._ProjectReservation(
+                    config.project, "PRE_SEND" if 11 <= index < 14 else "SEND_RESERVED",
+                    document=runtime.digest(index), opening=True, native_staging=True, browser=browser,
+                    payload_sha256=runtime.bytes_digest(doorbell.canonical_bytes))
+                runtime._write_project_wake(txn, packet, row, start=True)
+                if index == 18:
+                    diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+                    files = SimpleNamespace(write=lambda value: diagnostic.write_bytes(
+                        runtime._continuity_json(value).encode("ascii")))
+                    with patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files))):
+                        runtime._ProjectWakeDiagnostic(txn, doorbell, packet, row).record_phase(
+                            "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 8150})
+        if new_session:
+            self.owner = self.owner[0], self.owner[1] + 1, self.owner[2]
+        if new_desktop or new_session:
+            self.desktop = "9" * 64
+            self.owner_session.return_value = self.owner, self.desktop
+            runtime.NativeChrome9444.lifecycle_snapshot.return_value = (
+                "ABSENT", (*self.owner, env, ((), ()), self.desktop), False)
+        return journal, legacy
+
+    def check_stopped_direct_project_start(self, *, new_desktop=False, new_session=False):
+        runtime = self.runtime
+        process_exited = runtime._supervisor_process_exited
+        journal, legacy = self.stage_stopped_direct_project(new_desktop=new_desktop, new_session=new_session)
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        send = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui", side_effect=AssertionError)
+        acquire = self.mock(runtime._SupervisorChrome, "_acquire_chrome", side_effect=AssertionError)
+        held = set()
+
+        @contextmanager
+        def slot(name):
+            self.assertNotIn(name, held)
+            held.add(name)
+            try:
+                yield
+            finally:
+                held.remove(name)
+
+        runtime._supervisor_slot.side_effect = slot
+        original_start = self.launch.side_effect
+
+        def start(nonce):
+            self.assertEqual(held, {runtime._SUPERVISOR_DEPLOY_MUTEX})
+            self.assertIsNone(self.values["Run"])
+            self.assertIsNone(self.values["Health"])
+            self.assertIsNone(self.values.get("UpgradePending"))
+            return original_start(nonce)
+
+        self.launch.side_effect = start
+        original_store = self.store.side_effect
+
+        def store(key, value):
+            if key == "StartPending" and value is not None and "instance" not in json.loads(value):
+                self.assertEqual(held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
+            original_store(key, value)
+
+        self.store.side_effect = store
+        if new_session:
+            # The old PID now names a different process. Exercise the production identity comparison.
+            kernel = SimpleNamespace(WaitForSingleObject=Mock(side_effect=AssertionError("Different process")))
+            handle = self.mock(runtime, "_supervisor_process_handle", side_effect=lambda _: nullcontext((kernel, 1, 457)))
+            self.exited.side_effect = process_exited
+        with redirect_stderr(io.StringIO()) as log:
+            receipt = self.dispatch()
+        self.assertEqual(receipt["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED", log.getvalue())
+        self.assertFalse(receipt["wake_sent"])
+        self.assertEqual([mode for mode in self.modes if mode in {"install", "migrate", "start"}], ["start"])
+        self.launch.assert_called_once()
+        self.stop.assert_not_called()
+        self.spawn.assert_not_called()
+        send.assert_not_called()
+        acquire.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertIsNone(self.values["StartPending"])
+        run = json.loads(self.values["Run"])
+        self.assertEqual((run["session"], run["desktop"], run["sid"]), (self.owner[1], self.desktop, self.owner[2]))
+        self.assertEqual(self.exited.call_args_list, [call(123, 456)] * 2)
+        if new_session:
+            self.assertEqual(handle.call_args_list, [call(123)] * 2)
+            kernel.WaitForSingleObject.assert_not_called()
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        self.launch.assert_called_once()
+
+    def test_stopped_direct_project_retains_native_send_custody_with_new_logon(self):
+        self.check_stopped_direct_project_start(new_desktop=True)
+
+    def test_stopped_direct_project_retains_native_send_custody_with_chrome_absent(self):
+        self.check_stopped_direct_project_start()
+
+    def test_stopped_direct_project_retains_native_send_custody_after_pid_reuse(self):
+        self.check_stopped_direct_project_start(new_session=True)
+
+    def test_direct_project_live_predecessor_cannot_retire_across_sessions(self):
+        journal, _ = self.stage_stopped_direct_project(new_session=True)
+        self.state = self.instance
+        self.active.return_value = True
+        self.values.pop(self.runtime._ENROLLMENT_INTENT)
+        self.values.pop(self.runtime._ENROLLMENT_RECEIPT)
+        before, registry = journal.read_bytes(), dict(self.values)
+
+        def stop(pid, created, executable, owner, reserve):
+            self.assertEqual((pid, created, executable, owner), (
+                123, 456, self.executable, (self.owner[0], self.prior["session"], self.owner[2])))
+            reserve()
+            self.stop_effect(pid, created)
+
+        self.stop.side_effect = stop
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.stop.assert_called_once()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        self.store.assert_not_called()
+        self.assertEqual((journal.read_bytes(), self.values), (before, registry))
+
+    def test_stopped_direct_project_holds_when_predecessor_or_authority_is_unproven(self):
+        journal, _ = self.stage_stopped_direct_project(new_desktop=True)
+        runtime = self.runtime
+        before = dict(self.values)
+        original = journal.read_bytes()
+        health = json.loads(before["Health"])
+        registry_faults = {
+            "missing health": {"Health": None},
+            "malformed health": {"Health": "{"},
+            "foreign health": {"Health": json.dumps(dict(health, nonce="0" * 32))},
+            "wrong pin": {"Health": json.dumps(dict(health, desktop=self.desktop))},
+            "foreign SID": {"Run": json.dumps(dict(self.prior, sid=self.owner[2] + "5"))},
+            "pending start": {"StartPending": json.dumps(self.deployment_intent("1" * 32))},
+            "malformed upgrade": {"UpgradePending": "{"},
+            "unresolved enrollment": self.project_transition_mailbox("orphan-unknown"),
+            "project setup": {runtime._PROJECT_SETUP_START: "unresolved"},
+        }
+        for fault, changes in registry_faults.items():
+            with self.subTest(fault=fault):
+                self.values.clear()
+                self.values.update(before | changes)
+                self.assertEqual(self.dispatch()["status"], "HOLD")
+                self.assertEqual(self.values, before | changes)
+
+        self.values.clear()
+        self.values.update(before)
+        for mock, values in (
+            (self.exited, [False, [True, False]]),
+            (self.active, [True]),
+            (self.owner_session, [[(self.owner, self.desktop)] * 2 + [(self.owner, "8" * 64)]]),
+            (acquisition._clean_launch_pending, [True]),
+            (acquisition._clean_pending, [True]),
+            (hostops._persistent_clean_source, [[self.source] * 3 + ["8" * 64]]),
+        ):
+            for value in values:
+                with self.subTest(probe=mock._mock_name, value=value):
+                    previous = mock.side_effect
+                    try:
+                        mock.side_effect = value if isinstance(value, list) else lambda *_a, **_k: value
+                        self.assertEqual(self.dispatch()["status"], "HOLD")
+                    finally:
+                        mock.side_effect = previous
+                    self.assertEqual(self.values, before)
+        self.state = "BUSY"
+        self.assertEqual(self.dispatch()["status"], "HOLD")
+        self.state = "READY"
+
+        @contextmanager
+        def busy_tick(name):
+            if name == runtime._SUPERVISOR_TICK_MUTEX:
+                raise runtime.RuntimeHold("SUPERVISOR_ACTIVE")
+            yield
+
+        with patch.object(runtime, "_supervisor_slot", side_effect=busy_tick):
+            self.assertEqual(self.dispatch()["status"], "HOLD")
+        # Change the selected configuration after the initial custody read.
+        deployments = count()
+
+        def drifting_config(*args):
+            if next(deployments) >= 3:
+                return "8" * 64, True
+            return self.read_deployment_config(*args)
+
+        with patch.object(runtime, "_deployment_config", side_effect=drifting_config):
+            self.assertEqual(self.dispatch()["code"], "LOCAL_CONFIG_CHANGED")
+        self.approval["comment"]["user"]["login"] = "different-user"
+        self.assertEqual(self.dispatch()["status"], "BLOCKED")
+        self.assertEqual(self.values, before)
+        self.assertEqual(journal.read_bytes(), original)
+        self.store.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_stopped_direct_project_holds_for_journal_or_launch_custody_conflicts(self):
+        journal, _ = self.stage_stopped_direct_project()
+        runtime = self.runtime
+        before = dict(self.values)
+        original = journal.read_bytes()
+        with closing(sqlite3.connect(journal)) as db:
+            decision_id, raw = db.execute("SELECT decision_id, record FROM project_wakes ORDER BY rowid").fetchone()
+            execution_id, = db.execute("SELECT execution_id FROM execution_requests").fetchone()
+            chrome, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
+        saved = runtime._ProjectReservation.read(raw, None)
+        config = runtime._read_runtime_config(self.config, self.workspace)
+        with self.assertRaisesRegex(runtime.RuntimeHold, "^PROJECT_JOURNAL_CONFLICT$"):
+            runtime._verify_project_journal(config, replacement_browser=lambda: ("1" * 64, "2" * 64, 125),
+                                            frozen_send_custody=lambda: True)
+        target = saved.selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
+        mutations = [
+            ("UPDATE project_wakes SET record=? WHERE decision_id=?", (record, decision_id))
+            for record in (
+                replace(saved, payload_sha256="f" * 64).record(),
+                replace(saved, selection=runtime.ProjectSelection("g-p-other")).record(),
+                replace(saved, opening=False).record(),
+                replace(saved, browser=None).record(),
+                runtime._ProjectReservation(saved.selection, "CREATE_RESERVED").record(),
+                json.dumps(dict(json.loads(raw), document="invalid")),
+            )
+        ] + [
+            ("UPDATE project_wakes SET record=?, chat_id=? WHERE decision_id=?", (
+                runtime._ProjectReservation(saved.selection, "TARGET_BOUND", chat_url=target).record(),
+                saved.selection.chat_id(target), decision_id)),
+            ("UPDATE project_wakes SET packet_id=? WHERE decision_id=?", ("0" * 64, decision_id)),
+            ("DELETE FROM decision_demands WHERE decision_id=?", (decision_id,)),
+            ("UPDATE identity SET registration=?", (json.dumps(asdict(replace(
+                self.project_registration, source_sha="f" * 40)), sort_keys=True),)),
+            ("UPDATE chrome_lifecycle SET record=?", (json.dumps(dict(
+                json.loads(chrome), process=None, launch="REQUESTED",
+                request={"desktop": self.desktop, "task": "f" * 64, "after": 1})),)),
+            ("INSERT INTO decision_outbox VALUES (?, ?, NULL, ?, 'UNKNOWN')", ("fixture", execution_id, "{}")),
+        ]
+        for statement, args in mutations:
+            with self.subTest(statement=statement, args=args):
+                with closing(sqlite3.connect(journal)) as db, db:
+                    db.execute(statement, args)
+                modified = journal.read_bytes()
+                self.assertEqual(self.dispatch()["status"], "HOLD")
+                self.assertEqual(self.values, before)
+                self.assertEqual(journal.read_bytes(), modified)
+                journal.write_bytes(original)
+        self.store.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
 
     def stage_project_ef02_deployment(self):
         journal, _, _ = self.stage_same_source_project_transition()
