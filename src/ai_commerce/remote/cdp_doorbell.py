@@ -1517,6 +1517,13 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("PROJECT_POST_SEND_CLOCK_UNPROVEN")
                     return clock
 
+                def reject_post_send_route(code: str, step: str) -> ValueError:
+                    try:
+                        record(step)
+                    except Exception:
+                        pass  # Optional timing cannot replace the route failure after Send.
+                    return ValueError(code)
+
                 def post_send_observed_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN"):
                     origin = "https://chatgpt.com"
                     # Validate the raw URL before stripping decorations for observation.
@@ -1526,29 +1533,30 @@ class LocalChromeDoorbellAdapter:
                         rf"https://chatgpt\.com(?P<path>/[a-zA-Z0-9._~!$&'()*+,=:@/-]*)?"
                         rf"(?:\?{url_component})?(?:#{url_component})?", url) if type(url) is str else None
                     if match is None:
-                        raise ValueError(code)
+                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
                     raw_path = match["path"] or ""
                     path = raw_path.removesuffix("/")
                     segments = path.split("/")[1:]
                     if "//" in raw_path or any(segment in (".", "..") for segment in segments):
-                        raise ValueError(code)
+                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
                     first = segments[0].lower() if segments else ""
                     route = origin + path
                     if first == "g":
                         chat_id = selection.reserved_chat_id(route)
                         if chat_id is not None:
                             return chat_id
-                        if route in (start_url, f"{origin}/g/{selection.project_id}-ai-commerce/project"):
+                        if route in (start_url, f"{origin}/g/{selection.project_id}-ai-commerce/project",
+                                     f"{origin}/g/{selection.project_id}", f"{origin}/g/{selection.project_id}-ai-commerce"):
                             return None
-                        raise ValueError(code)
+                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_PROJECT")
                     if first == "c":
                         if route.startswith(origin + "/c/") and (generic := _CHAT.fullmatch(route)):
                             return generic[1]
-                        raise ValueError(code)
+                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_GENERIC")
                     if (first in {"auth", "login", "log-in", "logout", "log-out", "signup", "sign-up", "signin",
                                   "sign-in", "signout", "sign-out", "account", "accounts", "workspace", "workspaces"}
                             or (first == "api" and len(segments) > 1 and segments[1].lower() == "auth")):
-                        raise ValueError(code)
+                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_AUTH")
                     return None
 
                 def pin_conversation(*chat_ids):

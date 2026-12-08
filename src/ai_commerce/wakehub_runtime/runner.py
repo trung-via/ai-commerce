@@ -117,6 +117,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -143,6 +144,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -9155,7 +9157,9 @@ _PROJECT_WAKE_STEPS = (
     "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
     "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
-    "T08_SEND_DISPATCH_WITNESSED", "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
+    "T08_SEND_DISPATCH_WITNESSED", "T08_ROUTE_REJECT_RAW_URL", "T08_ROUTE_REJECT_PATH", "T08_ROUTE_REJECT_PROJECT",
+    "T08_ROUTE_REJECT_GENERIC", "T08_ROUTE_REJECT_AUTH",
+    "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
 )
 _PROJECT_NATIVE_READBACK_FAILURES = frozenset({
     "PROJECT_USER_TURN_UNVERIFIED", "PROJECT_ALIAS_RECONCILE_REQUIRED", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
@@ -9329,7 +9333,8 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
     try:
         yield record, finish
     finally:
-        steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items())
+        steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
+                         if ms is not None or not step.startswith("T08_ROUTE_REJECT_"))
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
         except Exception:
