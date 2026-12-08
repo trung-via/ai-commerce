@@ -169,6 +169,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             self.assertIn((workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
             self.assertIn((workflow, "352c0e06e915b1e721f33b546dac04ecfadebbfb"), pairs)
             self.assertIn((workflow, "cb24b87c102bd629212fa416d5331d77211d7b9c"), pairs)
+            self.assertIn((workflow, "bf2c3619aabf2068910d7e639dba5e8626101068"), pairs)
             self.assertNotIn(("13fe5a097a60b2ad88061eed128468a688d28d64", producer), pairs)
 
     def test_bound_native_receipts_through_actual_protected_workflow(self):
@@ -9127,8 +9128,9 @@ $out | ConvertTo-Json -Compress
         for reviewed in ((event_sha, self.sha) if predecessor == "historical" else (prior_sha,)):
             self.assertTrue(hostops._prior_project_agy_job(self.workspace, reviewed))
         if predecessor == "final":
-            prior_main = "2abf507437e3e778d2b0d925a04698da15c8265f"
-            self.assertTrue(hostops._prior_project_agy_job(self.workspace, prior_main))
+            for prior_main in ("2abf507437e3e778d2b0d925a04698da15c8265f",
+                               "1da6df8e946e08c513e70cbe422368de13962a56"):
+                self.assertTrue(hostops._prior_project_agy_job(self.workspace, prior_main))
             deployed = "056952b06077957618793bbf25994a888986b751"
             for path in ("wakehub_runtime/runner.py", "remote/cdp_doorbell.py"):
                 def mixed_history(root, args, *, stdin_bytes=None):
