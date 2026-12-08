@@ -7309,19 +7309,7 @@ $out | ConvertTo-Json -Compress
             self.sha = self.env["GITHUB_SHA"] = "c1ceff3027b4748cb1f05f505c45fd765a58b9a6"
             self.source = hostops._persistent_clean_source.return_value = (
                 "83e9729e8ce8d0170667b7ed3bd9e7e39aad1ceb4de7965d6e17e93b5a295cbe")
-
-            def transport(argv, **kwargs):
-                if argv[0] != "git":
-                    return self.task_transport(argv, **kwargs)
-                self.assertEqual(argv[1:4], ["--no-replace-objects", "-C", str(self.workspace)])
-                kwargs["env"] = {**os.environ, **kwargs["env"]}
-                with patch.object(subprocess, "Popen", self.git_popen):
-                    return self.git_run(
-                        ["git", "--no-replace-objects", "--no-lazy-fetch", "-C", str(MODULE.parents[3]), *argv[4:]],
-                        **kwargs,
-                    )
-
-            subprocess.run.side_effect = transport
+            subprocess.run.side_effect = self.project_history_transport
         if new_session:
             self.owner = self.owner[0], self.owner[1] + 1, self.owner[2]
         if new_desktop or new_session:
@@ -7330,6 +7318,257 @@ $out | ConvertTo-Json -Compress
             runtime.NativeChrome9444.lifecycle_snapshot.return_value = (
                 "ABSENT", (*self.owner, env, ((), ()), self.desktop), False)
         return journal, legacy
+
+    def project_history_transport(self, argv, **kwargs):
+        if argv[0] != "git":
+            return self.task_transport(argv, **kwargs)
+        self.assertEqual(argv[1:4], ["--no-replace-objects", "-C", str(self.workspace)])
+        kwargs["env"] = {**os.environ, **kwargs["env"]}
+        with patch.object(subprocess, "Popen", self.git_popen):
+            return self.git_run(
+                ["git", "--no-replace-objects", "--no-lazy-fetch", "-C", str(MODULE.parents[3]), *argv[4:]],
+                **kwargs,
+            )
+
+    def stage_live_direct_project_replacement(self, *, chrome_owned=False):
+        # Exact #2118 predecessor and #2123 target Git history, using LF manifests.
+        self.sha = "ff16e2987cfd5d3573ae1ce5ad879fbfe35d0db7"
+        self.source = "2c8b953fc8e8c59e57340ba66e1c81b187a72609529af9a0363fd76750f9ef01"
+        journal, legacy = self.stage_stopped_direct_project()
+        runtime = self.runtime
+        snapshot = runtime.NativeChrome9444.lifecycle_snapshot
+        with closing(sqlite3.connect(journal)) as db, db:
+            raw, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
+            lifecycle = dict(json.loads(raw), request=None)
+            if chrome_owned:
+                _, (local, session, sid, env, _, desktop), pending = snapshot.return_value
+                inventory = ((("127.0.0.1", 9444, 700),), ((700, "2026-12-07T07:00:00Z"),))
+                snapshot.return_value = "OWNED", (local, session, sid, env, inventory, desktop), pending
+                lifecycle["process"], _ = runtime._owned_chrome_process(inventory, desktop)
+            db.execute("UPDATE chrome_lifecycle SET record=?", (json.dumps(lifecycle, sort_keys=True),))
+        self.state = self.instance
+        self.supervisor_mode = runtime._OPERATIONAL_TICK_V1
+        self.publish_health(mode=self.supervisor_mode, health="CHROME_OWNED" if chrome_owned else "CHROME_ABSENT")
+        self.retirement_custody.side_effect = self.read_retirement_custody
+        self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
+        self.sha = self.env["GITHUB_SHA"] = "2f463517c4ced2a0901c99a19e5f96270d2b0196"
+        self.source = hostops._persistent_clean_source.return_value = (
+            "aa0d281e68b9e2266745d8b0499447e18ff67df6d6c0c4cb449e0d1dc12d3ff2")
+        subprocess.run.side_effect = self.project_history_transport
+        return journal, legacy
+
+    def test_live_direct_project_replacement_carries_nineteen_frozen_rows_with_chrome_absent(self):
+        self.check_live_direct_project_replacement()
+
+    def test_live_direct_project_replacement_carries_frozen_rows_with_different_owned_chrome(self):
+        self.check_live_direct_project_replacement(chrome_owned=True)
+
+    def check_live_direct_project_replacement(self, *, chrome_owned=False):
+        journal, legacy = self.stage_live_direct_project_replacement(chrome_owned=chrome_owned)
+        runtime = self.runtime
+        browser_health = "CHROME_OWNED" if chrome_owned else "CHROME_ABSENT"
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        with closing(sqlite3.connect(journal)) as db:
+            rows = db.execute("SELECT record FROM project_wakes ORDER BY rowid").fetchall()
+            saved = [runtime._ProjectReservation.read(record, None) for record, in rows]
+            lifecycle, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
+        self.assertEqual(sorted(row.phase for row in saved), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 16)
+        self.assertTrue(all(row.native_staging and row.opening and row.browser and row.payload_sha256 for row in saved))
+        if chrome_owned:
+            current_process = json.loads(lifecycle)["process"]
+            self.assertTrue(all(row.browser[1] != current_process for row in saved))
+        self.assertEqual(json.loads(before[diagnostic])["phases"]["NATIVE_SEND"]["status"],
+                         "PROJECT_POST_SEND_ROUTE_UNPROVEN")
+
+        held = set()
+
+        @contextmanager
+        def slot(name=runtime._SUPERVISOR_MUTEX):
+            self.assertNotIn(name, held)
+            held.add(name)
+            try:
+                yield
+            finally:
+                held.remove(name)
+
+        runtime._supervisor_slot.side_effect = slot
+        fingerprint = hostops._prior_project_agy_job
+        proof_states = []
+
+        def prove(root, sha):
+            self.assertEqual(held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
+            self.assertEqual((root, sha), (self.workspace, self.prior["source_sha"]))
+            proof_states.append(self.state)
+            return fingerprint(root, sha)
+
+        self.mock(hostops, "_prior_project_agy_job", side_effect=prove)
+        acquire = self.mock(runtime._SupervisorChrome, "_acquire_chrome", side_effect=AssertionError("Chrome launch"))
+        ui = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui", side_effect=AssertionError("CDP"))
+        send = self.mock(runtime, "_deliver_project_wake", side_effect=AssertionError("Project delivery"))
+        self.mock(acquisition, "_enrollment_operator", return_value=self.owner)
+        self.mock(runtime, "_supervised_desktop", return_value=self.desktop)
+        self.mock(runtime, "_deployment_health", return_value=(Mock(), Mock()))
+
+        def start(nonce):
+            self.assertEqual(proof_states, [self.instance, "READY"])
+            self.assertEqual(held, {runtime._SUPERVISOR_DEPLOY_MUTEX})
+            self.exited.assert_any_call(123, 456)
+            state = self.start_replacement(nonce)
+            self.publish_health(nonce=nonce, pid=124, created=999, mode=self.supervisor_mode, health=browser_health)
+            return state
+
+        self.launch.side_effect = start
+        with redirect_stderr(io.StringIO()) as log:
+            receipt = self.dispatch()
+        self.assertEqual(receipt["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED",
+                         f"{log.getvalue()} Stop={self.stop_effect.call_count}, RunEx={self.launch.call_count}")
+        self.assertFalse(receipt["wake_sent"])
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.launch.assert_called_once()
+        self.assertEqual([mode for mode in self.modes if mode in {"install", "migrate", "start"}], ["start"])
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        run = json.loads(self.values["Run"])
+        health = json.loads(self.values["Health"])
+        for key in ("source_sha", "source_digest", "session", "desktop", "nonce"):
+            self.assertEqual(run[key], health[key])
+        self.assertEqual((run["source_sha"], health["pid"], health["health"]), (self.sha, 124, browser_health))
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+        def open_fixture_file(name, flags):
+            return os.open(journal.parent / name, flags | getattr(os, "O_BINARY", 0))
+
+        files = SimpleNamespace(open=open_fixture_file)
+        fixture_os = SimpleNamespace(**dict(vars(os), environ=self.env))
+        run.pop("instance")
+        with (patch.object(runtime, "os", fixture_os),
+              patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
+            outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
+        self.assertEqual((outcome.status, outcome.code, outcome.chrome_health), (
+            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", browser_health))
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        with closing(sqlite3.connect(journal)) as db:
+            self.assertEqual(db.execute("SELECT record FROM project_wakes ORDER BY rowid").fetchall(), rows)
+            self.assertEqual(db.execute("SELECT count(*) FROM decision_demands").fetchone(), (19,))
+        acquire.assert_not_called()
+        ui.assert_not_called()
+        send.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_live_direct_project_replacement_holds_when_historical_sender_proof_is_lost(self):
+        journal, legacy = self.stage_live_direct_project_replacement()
+        runtime = self.runtime
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        registry = dict(self.values)
+        read_history = hostops._git_bytes
+        sender_blob = ("cat-file", "blob", f"{self.prior['source_sha']}:src/ai_commerce/wakehub_runtime/runner.py")
+        for fault in ("wrong-sender", "missing-sender", "missing-after-stop"):
+            def history(root, args, **kwargs):
+                raw = read_history(root, args, **kwargs)
+                if args == sender_blob and (fault != "missing-after-stop" or self.state == "READY"):
+                    if fault == "wrong-sender":
+                        return raw.replace(b"def _protected_operational_tick(", b"def _protected_operational_tick( ", 1)
+                    raise hostops.Denied("GIT_READ_FAILED")
+                return raw
+
+            with self.subTest(fault=fault), patch.object(hostops, "_git_bytes", side_effect=history):
+                self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+                self.assertEqual({path: path.read_bytes() for path in before}, before)
+                self.launch.assert_not_called()
+                if fault == "missing-after-stop":
+                    self.stop_effect.assert_called_once_with(123, 456)
+                    self.exited.assert_any_call(123, 456)
+                    self.assertIsNone(self.values.get("StartPending"))
+                    pending = self.values["UpgradePending"]
+                    self.store.assert_called_once_with("UpgradePending", pending)
+                    upgrade = json.loads(pending)
+                    self.assertEqual((upgrade["pid"], upgrade["created"], upgrade["run"], upgrade["target_sha"]),
+                                     (123, 456, registry["Run"], self.sha))
+                    self.assertEqual(self.values, registry | {"UpgradePending": pending})
+                else:
+                    self.stop_effect.assert_not_called()
+                    self.store.assert_not_called()
+                    self.assertEqual(self.values, registry)
+
+    def test_live_direct_project_replacement_rejects_incomplete_reservation_and_conflicting_lifecycle(self):
+        journal, _ = self.stage_live_direct_project_replacement()
+        runtime = self.runtime
+        config = runtime._read_runtime_config(self.config, self.workspace)
+        original = journal.read_bytes()
+        registry = dict(self.values)
+        with self.assertRaisesRegex(runtime.RuntimeHold, "^PROJECT_JOURNAL_CONFLICT$"):
+            runtime._verify_project_journal(config)
+        with closing(sqlite3.connect(journal)) as db:
+            decision_id, raw = db.execute("SELECT decision_id, record FROM project_wakes ORDER BY rowid").fetchone()
+            lifecycle, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
+        saved = runtime._ProjectReservation.read(raw, None)
+        rows = "UPDATE project_wakes SET record=? WHERE decision_id=?"
+        invalid = "PROJECT_RESERVATION_INVALID"
+        for statement, args, reason, code in (
+            (rows, (replace(saved, selection=runtime.ProjectSelection("g-p-other")).record(), decision_id),
+             "PROJECT_JOURNAL_CONFLICT", "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+            (rows, (replace(saved, payload_sha256="f" * 64).record(), decision_id),
+             invalid, "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+            (rows, (runtime._continuity_json(dict(json.loads(raw), document="invalid")), decision_id),
+             invalid, "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+            (rows, (runtime._continuity_json(dict(json.loads(raw), payload_sha256=None)), decision_id),
+             invalid, "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+            (rows, (replace(saved, browser=None).record(), decision_id),
+             "PROJECT_JOURNAL_CONFLICT", "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+            ("UPDATE chrome_lifecycle SET record=?", (json.dumps(dict(json.loads(lifecycle), launch="UNKNOWN")),),
+             None, runtime._LAUNCH_UNKNOWN),
+        ):
+            with self.subTest(reason=reason, args=args):
+                with closing(sqlite3.connect(journal)) as db, db:
+                    db.execute(statement, args)
+                modified = journal.read_bytes()
+                with redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(self.dispatch()["code"], code, log.getvalue())
+                if reason is not None:
+                    self.assertIn(f"SUPERVISOR_PROJECT_CUSTODY {reason}", log.getvalue().splitlines())
+                self.assertEqual(journal.read_bytes(), modified)
+                self.assertEqual(self.values, registry)
+                journal.write_bytes(original)
+
+        with patch.object(acquisition, "_clean_launch_pending", return_value=True):
+            self.assertEqual(self.dispatch()["code"], runtime._LAUNCH_UNKNOWN)
+        snapshot = runtime.NativeChrome9444.lifecycle_snapshot
+        with patch.object(snapshot, "return_value", ("CONFLICT", *snapshot.return_value[1:])):
+            with redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+            self.assertIn("SUPERVISOR_PROJECT_CUSTODY PROJECT_CHROME_UNVERIFIED", log.getvalue().splitlines())
+        config_bytes = self.config.read_bytes()
+        self.config.write_text(json.dumps(dict(json.loads(config_bytes), chrome_lifecycle="paused")), encoding="utf-8")
+        with patch.dict(self.values, {runtime._ENROLLMENT_RECEIPT: None}):
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_MODE_UNVERIFIED")
+            self.assertIsNone(self.values[runtime._ENROLLMENT_RECEIPT])
+        self.assertEqual(self.values, registry)
+        self.assertEqual(journal.read_bytes(), original)
+        self.store.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_live_direct_project_journal_retains_browser_matching_for_nonopening_native_row(self):
+        journal, _ = self.stage_live_direct_project_replacement()
+        runtime = self.runtime
+        config = runtime._read_runtime_config(self.config, self.workspace)
+        with closing(sqlite3.connect(journal)) as db, db:
+            decision_id, raw = db.execute("SELECT decision_id, record FROM project_wakes ORDER BY rowid").fetchone()
+            saved = runtime._ProjectReservation.read(raw, None)
+            db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                       (replace(saved, opening=False).record(), decision_id))
+        before = journal.read_bytes()
+        proof = Mock(return_value=True)
+        with self.assertRaisesRegex(runtime.RuntimeHold, "^PROJECT_JOURNAL_CONFLICT$"):
+            runtime._verify_project_journal(config, frozen_send_custody=proof)
+        proof.assert_not_called()
+        matching_browser = Mock(return_value=saved.browser)
+        runtime._verify_project_journal(config, replacement_browser=matching_browser, frozen_send_custody=proof)
+        matching_browser.assert_called_once_with()
+        proof.assert_called_once_with()
+        self.assertEqual(journal.read_bytes(), before)
 
     def stopped_direct_project_archive(self, *, provenance="CURRENT_SOURCE_EXACT"):
         archive = json.dumps({
@@ -7758,8 +7997,7 @@ $out | ConvertTo-Json -Compress
         saved = runtime._ProjectReservation.read(raw, None)
         config = runtime._read_runtime_config(self.config, self.workspace)
         with self.assertRaisesRegex(runtime.RuntimeHold, "^PROJECT_JOURNAL_CONFLICT$"):
-            runtime._verify_project_journal(config, replacement_browser=lambda: ("1" * 64, "2" * 64, 125),
-                                            frozen_send_custody=lambda: True)
+            runtime._verify_project_journal(config, replacement_browser=lambda: ("1" * 64, "2" * 64, 125))
         target = saved.selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
         mutations = [
             ("UPDATE project_wakes SET record=? WHERE decision_id=?", (record, decision_id))
@@ -8075,7 +8313,7 @@ $out | ConvertTo-Json -Compress
         self.sha = self.env["GITHUB_SHA"] = "f" * 40
         self.source = hostops._persistent_clean_source.return_value = "f" * 64
         history = self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
-        self.mock(hostops, "_prior_project_agy_job", return_value=False)
+        sender_proof = self.mock(hostops, "_prior_project_agy_job", return_value=False)
         self.mock(runtime, "_owned_chrome_process", return_value=("b" * 64, 125))
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
@@ -8101,7 +8339,14 @@ $out | ConvertTo-Json -Compress
             db.execute("PRAGMA user_version=3")
             db.execute("INSERT INTO chrome_lifecycle VALUES (1, ?)",
                        (json.dumps({"scope": None, "process": None, "launch": "UNKNOWN"}),))
+        before_stop = dict(self.values)
         before = journal.read_bytes(), legacy.read_bytes()
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+        self.assertEqual(self.values, before_stop)
+        self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        sender_proof.return_value = True
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
         history.assert_called_with(self.workspace, prior_sha, "d" * 64, self.sha, self.source,
                                    require_rehashed=True, require_tick=True)

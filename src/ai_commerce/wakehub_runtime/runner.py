@@ -10171,7 +10171,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                 frozen = (frozen_send_custody is not None and saved.browser is not None
                           and saved.payload_sha256 is not None
                           and ((saved.phase == "SEND_RESERVED" and not saved.native_staging)
-                               or (saved.phase == "SEND_RESERVED" and cold_project_start and saved.native_staging
+                               or (saved.phase == "SEND_RESERVED" and requested_chrome is None and saved.native_staging
                                    and saved.selection.direct_project and saved.opening and _chrome_digest(saved.document))
                                or (saved.phase == "PRE_SEND" and saved.native_staging
                                    and saved.selection.direct_project and saved.opening)))
