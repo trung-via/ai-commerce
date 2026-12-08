@@ -115,6 +115,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bef077f6b87e7731ab0ca087314a11157a6b0096"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "c410d1476989f50b4a4f2d66ef00d63fa581f71a"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -139,6 +141,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bef077f6b87e7731ab0ca087314a11157a6b0096"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "c410d1476989f50b4a4f2d66ef00d63fa581f71a"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -10104,9 +10108,15 @@ def _selected_project_enrollment(base: Path) -> Path:
 def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                             requested_chrome: dict | None = None,
                             replacement_browser: Callable[[], tuple[str, str, int]] | None = None,
-                            frozen_send_custody: Callable[[], bool] | None = None) -> None:
+                            frozen_send_custody: Callable[[], bool] | None = None,
+                            cold_project_start: bool = False) -> None:
     journal, registration, sid = runtime.journal, runtime.registration, runtime.principal
     retained_requested_launch = requested_chrome is not None and frozen_send_custody is not None
+    if cold_project_start:
+        _require(not rebind and requested_chrome is None and registration.project_only
+                 and runtime.project is not None and runtime.project.direct_project
+                 and frozen_send_custody is not None, "PROJECT_JOURNAL_CONFLICT")
+        _require(frozen_send_custody(), "SUPERVISOR_DELIVERY_UNRESOLVED")
     if retained_requested_launch:
         _require(not rebind and registration.project_only, "PROJECT_JOURNAL_CONFLICT")
         _require(frozen_send_custody(), "SUPERVISOR_DELIVERY_UNRESOLVED")
@@ -10116,6 +10126,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
     with journal._registered_snapshot(registration, sid) as (db, _, decisions, _):
         if db is None:
             _require(not retained_requested_launch, _LAUNCH_UNKNOWN)
+            _require(not cold_project_start, "JOURNAL_PROOF_MISSING")
             return
         if rebind:
             # Native markers cannot account for a lost RunEx reply held only in SQLite.
@@ -10139,7 +10150,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                                     "WHERE state IN ('RECEIVER_RESERVED', 'EFFECT_RESERVED', 'UNKNOWN') LIMIT 1"
                                     ).fetchone() is None, "PROJECT_JOURNAL_CONFLICT")
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
-            frozen_custody_verified = retained_requested_launch
+            frozen_custody_verified = retained_requested_launch or cold_project_start
             for decision_id, packet_id, chat_id, record in db.execute(
                     "SELECT decision_id, packet_id, chat_id, record FROM project_wakes"):
                 saved = _ProjectReservation.read(record, chat_id)
@@ -10155,6 +10166,8 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                 frozen = (frozen_send_custody is not None and saved.browser is not None
                           and saved.payload_sha256 is not None
                           and ((saved.phase == "SEND_RESERVED" and not saved.native_staging)
+                               or (saved.phase == "SEND_RESERVED" and cold_project_start and saved.native_staging
+                                   and saved.selection.direct_project and saved.opening and _chrome_digest(saved.document))
                                or (saved.phase == "PRE_SEND" and saved.native_staging
                                    and saved.selection.direct_project and saved.opening)))
                 if not frozen:
@@ -12349,10 +12362,12 @@ def _verify_retained_requested_launch(chrome: _SupervisorChrome, owner: tuple[Pa
 def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], desktop: str,
                                 chrome: _SupervisorChrome, *, same_journal: bool = False,
                                 frozen_send_custody: Callable[[], bool] | None = None,
-                                allow_retained_requested_launch: bool = False) -> None:
+                                allow_retained_requested_launch: bool = False,
+                                cold_project_start: bool = False) -> None:
     """Read the same Project and legacy effect custody used by activation."""
     acquisition = chrome_acquisition
     local, _, sid = owner
+    _require(not cold_project_start or same_journal, "PROJECT_JOURNAL_CONFLICT")
     chrome.sender.project_context = (owner, desktop)
     _require(not acquisition._clean_launch_pending() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
              and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
@@ -12376,9 +12391,10 @@ def _project_supervisor_custody(root: Path, owner: tuple[Path, int, str], deskto
 
     try:
         _verify_project_journal(chrome.runtime, replacement_browser=browser if snapshot[0] == "OWNED" else None,
-                                frozen_send_custody=frozen_send_custody)
+                                frozen_send_custody=frozen_send_custody, cold_project_start=cold_project_start)
     except RuntimeHold as exc:
-        if (str(exc) != _LAUNCH_UNKNOWN or not allow_retained_requested_launch or snapshot[0] != "ABSENT"
+        if (cold_project_start or str(exc) != _LAUNCH_UNKNOWN
+                or not allow_retained_requested_launch or snapshot[0] != "ABSENT"
                 or frozen_send_custody is None):
             raise
         _verify_retained_requested_launch(chrome, owner, desktop, frozen_send_custody)

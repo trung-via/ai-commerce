@@ -13673,7 +13673,9 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
 
 
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
-def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(ordinary_project_issue, monkeypatch):
+@pytest.mark.parametrize("cold_history", [False, True])
+def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
+        ordinary_project_issue, monkeypatch, cold_history):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
@@ -13691,14 +13693,15 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(ordi
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    history = [project_issue_row(issue, index - 52, index) for index in range(52)]
+    history_size = 55 if cold_history else 52
+    history = [project_issue_row(issue, index - history_size, index) for index in range(history_size)]
     admitted = history[::3]
     for index, old in enumerate(history):
         if index % 3 == 1:
             old["pull_request"] = {}
         if index % 3 == 2:
             old["state"] = "closed"
-    documents = frozenset(digest(index) for index in range(18))
+    documents = frozenset(digest(index) for index in range(len(admitted)))
     for index, (old, document) in enumerate(zip(admitted, sorted(documents), strict=True)):
         f.replies[old["url"]] = old
         list_project_issues(f, old)
@@ -13707,14 +13710,15 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(ordi
             db = txn.connection
             decision_id, = db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid DESC LIMIT 1").fetchone()
             packet = r._project_packet(txn, f.journal._read_decision_demand(db, decision_id))
-            doorbell = r._ProjectDoorbell.for_packet(
+            formatter = r._ProjectDoorbell.compact_for_packet if cold_history else r._ProjectDoorbell.for_packet
+            doorbell = formatter(
                 f.registration.binding, selection, r._ProjectReservation.id_for(packet, selection), packet,
                 continuation=r._project_wake_preview(db, f.registration, packet))
             saved = r._ProjectReservation(selection, "PRE_SEND" if 11 <= index < 14 else "SEND_RESERVED",
                                           document=document, opening=True, browser=browser, native_staging=True,
                                           payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
-            if index == 17:
+            if index == len(admitted) - 1:
                 r._ProjectWakeDiagnostic(txn, doorbell, packet, saved).record_phase(
                     "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 8150})
 
@@ -13731,7 +13735,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(ordi
 
     original = wake_rows()
     phases = [json.loads(row[3])["phase"] for row in original]
-    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 4
+    assert phases == ["SEND_RESERVED"] * 11 + ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * (len(admitted) - 14)
     assert all(json.loads(row[3])["native_staging"] for row in original)
     diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     historical_diagnostic = diagnostic_path.read_bytes()
@@ -13874,6 +13878,25 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(ordi
     history.append(issue)
     assert f.run(2).code == r._ISSUE_ACCEPTED
     assert pages[-1] == ("desc", 1) and f.calls[-1] == issue["url"]
+    if cold_history:
+        # Capture admission from the real source lane before entering delivery.
+        assert len(original) == 19 and wake_rows() == original
+        assert not connections and not effects and not diagnostic_writes
+        assert diagnostic_path.read_bytes() == historical_diagnostic
+        assert not {row["url"] for row in admitted}.intersection(f.calls)
+        with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
+            proof, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                                (identity.key,)).fetchone()
+            execution = json.loads(proof)["execution_id"]
+            decision_id, = db.execute(
+                "SELECT decision_id FROM decision_demands WHERE json_extract(contract, '$.execution_id')=?",
+                (execution,)).fetchone()
+            demand = f.journal._read_decision_demand(db, decision_id)
+            assert (demand.classification, demand.coverage[0].identity) == ("DECISION_NEEDED", identity)
+            assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (20,)
+            assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (20,)
+            assert db.execute("SELECT 1 FROM project_wakes WHERE decision_id=?", (decision_id,)).fetchone() is None
+        return
     result = f.run(1)
     assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
     assert len(connections) == 2
