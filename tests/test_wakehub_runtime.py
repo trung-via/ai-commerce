@@ -13694,6 +13694,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
     history_size = 55 if cold_history else 52
+    historical_click_elapsed = 6952 if cold_history else 8150
     history = [project_issue_row(issue, index - history_size, index) for index in range(history_size)]
     admitted = history[::3]
     for index, old in enumerate(history):
@@ -13720,7 +13721,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
             r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
             if index == len(admitted) - 1:
                 r._ProjectWakeDiagnostic(txn, doorbell, packet, saved).record_phase(
-                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 8150})
+                    "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": historical_click_elapsed})
 
     def wake_rows(journal=f.journal):
         with journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
@@ -13739,9 +13740,11 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     assert all(json.loads(row[3])["native_staging"] for row in original)
     diagnostic_path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     historical_diagnostic = diagnostic_path.read_bytes()
+    assert r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root, f.owner,
+                                           r.time_ns() // 1_000_000) == json.loads(historical_diagnostic)
     assert json.loads(historical_diagnostic)["phases"]["NATIVE_SEND"] == {
         "observed_at_ms": r.time_ns() // 1_000_000, "status": "PROJECT_POST_SEND_ROUTE_UNPROVEN",
-        "elapsed_ms": {"T08_CLICK_RETURNED": 8150},
+        "elapsed_ms": {"T08_CLICK_RETURNED": historical_click_elapsed},
     }
     journal_before_read = f.journal.path.read_bytes()
     assert f.journal._chrome_launch_observation(f.registration, f.owner) == "JL_CLEAR"
@@ -13750,7 +13753,8 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     sent, effects, connections, diagnostic_writes, reads = [], [], [], [], []
     chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
-    transient_url = "https://chatgpt.com/loading/status?next=%2F#latest"
+    transient_url = (selection.project_url.removesuffix("/project") + "-ai-commerce/?next=%2F#latest"
+                     if cold_history else "https://chatgpt.com/loading/status?next=%2F#latest")
     doorbell = r.cdp_doorbell
     adapter_time = 0.0
 
@@ -13896,7 +13900,6 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
             assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (20,)
             assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (20,)
             assert db.execute("SELECT 1 FROM project_wakes WHERE decision_id=?", (decision_id,)).fetchone() is None
-        return
     result = f.run(1)
     assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
     assert len(connections) == 2
@@ -13919,13 +13922,16 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     native = diagnostic_writes[-1][1]["NATIVE_SEND"]
     assert native["status"] == "UI_TURN_OBSERVED"
     assert {"T08_CLICK_RETURNED", "T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native["elapsed_ms"].keys()
+    assert not any(step.startswith("T08_ROUTE_REJECT_") for step in native["elapsed_ms"])
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
         "next_action": "REVIEW", "repository": r.REPOSITORY, "issue": issue["number"], "provenance": r._ISSUE_EVIDENCE,
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == 18
+    assert rows[:-1] == original and len(original) == (19 if cold_history else 18)
+    if cold_history:
+        assert manifest["decision_id"] == decision_id
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], selection.chat_id(chat_url))
     saved = json.loads(rows[-1][3])
     assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
@@ -13943,8 +13949,8 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         assert row["body_sha256"] == r.bytes_digest(issue["body"].encode())
         assert "DECISION_PLAN_UNAVAILABLE" in context["gaps"]
         assert all({"count", "sha256"} <= context[section].keys() for section in r._CONTINUITY_SECTIONS)
-        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (19,)
-        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (19,)
+        assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (len(original) + 1,)
+        assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (len(original) + 1,)
         assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM execution_source_events WHERE source_key=?",
                           (identity.key,)).fetchone() == (1,)
@@ -15782,15 +15788,16 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     assert json.loads(message.splitlines()[1])["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
 
 
-@pytest.mark.parametrize(("write_fails", "failure", "after_click", "phase_status"), [
-    (False, None, True, "UI_TURN_OBSERVED"),
-    (True, None, True, None),
-    (False, "SEND_BUTTON_UNPROVEN", False, "SEND_BUTTON_UNPROVEN"),
-    (False, "PROJECT_SEND_READY_TIMEOUT", False, "PROJECT_SEND_READY_TIMEOUT"),
-    (False, "PROJECT_USER_TURN_UNVERIFIED", False, "RETURNED"),
-    (False, "Private staged manifest text", False, "RETURNED"),
-    (False, "Private staged manifest text", True, "RETURNED"),
-    *[(False, reason, True, reason) for reason in (
+@pytest.mark.parametrize(("write_fails", "failure", "after_click", "phase_status", "route_marker"), [
+    (False, None, True, "UI_TURN_OBSERVED", None),
+    (True, None, True, None, None),
+    (False, "SEND_BUTTON_UNPROVEN", False, "SEND_BUTTON_UNPROVEN", None),
+    (False, "PROJECT_SEND_READY_TIMEOUT", False, "PROJECT_SEND_READY_TIMEOUT", None),
+    (False, "PROJECT_USER_TURN_UNVERIFIED", False, "RETURNED", None),
+    (False, "Private staged manifest text", False, "RETURNED", None),
+    (False, "Private staged manifest text", True, "RETURNED", None),
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_PROJECT"),
+    *[(False, reason, True, reason, None) for reason in (
         "PROJECT_USER_TURN_UNVERIFIED", "PROJECT_ALIAS_RECONCILE_REQUIRED", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
         "EXACT_CHAT_CDP_TARGET_UNPROVEN", "TARGET_PAGE_CHANGED", "PROJECT_CDP_UNAVAILABLE",
         "PROJECT_POST_SEND_PAGE_MISSING", "PROJECT_POST_SEND_CONTEXT_CHANGED", "PROJECT_POST_SEND_ROUTE_UNPROVEN",
@@ -15798,7 +15805,7 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     )],
 ])
 def test_direct_project_diagnostic_follows_call_boundaries_without_changing_custody(
-        project_wake, monkeypatch, capsys, write_fails, failure, after_click, phase_status):
+        project_wake, monkeypatch, capsys, write_fails, failure, after_click, phase_status, route_marker):
     f = project_wake
     f.save()
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
@@ -15836,6 +15843,8 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             note_step("T08_CLICK_CALL")
             note_step("T08_CLICK_RETURNED")
             reserved_record = raw_record(txn.connection)
+            if route_marker is not None:
+                note_step(route_marker)
         if failure is not None:
             return r.cdp_doorbell.LocalUISendResult(failure, staged=after_click)
         note_step("T10_EXACT_USER")
@@ -15874,6 +15883,8 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
     else:
         assert evidence["agy"] is None
         assert evidence["reservation_id"] == reservation_id and evidence["payload_sha256"] == saved["payload_sha256"]
+        log = capsys.readouterr().err
+        assert re.findall(r"(T08_ROUTE_REJECT_[A-Z_]+)=", log) == ([route_marker] if route_marker else [])
         serialized = json.dumps(evidence)
         assert all(private not in serialized for private in
                    (chat, "fixture-agy", "private stderr", "Private objective", "Private staged manifest text"))
@@ -15885,11 +15896,50 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             expected_steps.update(("T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED"))
         if failure is None:
             expected_steps.update(("T10_EXACT_USER", "T12_UI_FINISHED"))
+        if route_marker is not None:
+            expected_steps.add(route_marker)
         assert set(progress) == expected_steps
         assert set(evidence["phases"]) == {"PREFLIGHT", "NATIVE_SEND"}
         if phase_status == "RETURNED":
             phase["status"] = "PROJECT_POST_SEND_ARBITRARY"
             assert not r._valid_project_wake_diagnostic(evidence, r.time_ns() // 1_000_000)
+        if route_marker is not None:
+            from ai_commerce.hostops_v3 import personal
+
+            now = r.time_ns() // 1_000_000
+            journal = personal._wake_observe_journal(r, f.journal.path, f.journal.repository_root, f.owner, now)
+            assert journal["project_timing"] == "OBSERVED" and journal["project_diagnostic"] == evidence
+            receipt = {
+                "status": "OBSERVED", "operation": r._HOSTOPS_SNAPSHOT, "issue_number": 2401,
+                "source_sha": "a" * 40, "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE",
+                "remote_shell_enabled": False,
+                "wakehub_snapshot": {
+                    "schema": "WakeHubOperationalSnapshot.v1", "observed_at_ms": now, "journal": journal,
+                    "supervisor": {"status": "UNAVAILABLE", "task": None, "history": None, "log": None, "health": None},
+                    "cdp_9444": {"status": "UNKNOWN", "code": None, "infrastructure_ready": False, **dict.fromkeys((
+                        "listener_count", "loopback_count", "unexpected_binding_count", "chrome_owned_loopback_count",
+                        "same_session_chrome_count", "devtools_protocol_ok"))},
+                    "ef02": {"status": "UNAVAILABLE", "ef02_01": None, "ef02_02": None,
+                             "manifest_9444": "UNAVAILABLE", "manifest_9333": "UNAVAILABLE"},
+                },
+            }
+            public = personal._wake_json(personal._validate_wakehub_operational_snapshot(receipt))
+            assert route_marker in public and "https://" not in public and "Private objective" not in public
+            path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+            for step, wrong_phase in (("T08_ROUTE_REJECT_ARBITRARY", "NATIVE_SEND"), (route_marker, "PREFLIGHT")):
+                invalid = json.loads(serialized)
+                invalid["phases"][wrong_phase]["elapsed_ms"][step] = progress[route_marker]
+                with r._private_access(path, f.journal.repository_root, max_bytes=r._PROJECT_DIAGNOSTIC_LIMIT) as (
+                    owner, files,
+                ):
+                    assert owner == f.owner
+                    files.write(invalid)
+                assert read_diagnostic() is None
+                journal["project_diagnostic"] = invalid
+                with pytest.raises(personal.Denied, match="INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+                    personal._validate_wakehub_operational_snapshot(receipt)
+            with closing(sqlite3.connect(f.journal.path)) as db:
+                assert raw_record(db) == reserved_record
 
 
 @pytest.mark.parametrize("file_state", ["fresh", "expired", "malformed", "missing"])

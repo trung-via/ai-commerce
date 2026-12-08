@@ -449,6 +449,25 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
         ("settling-home-slash", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("settling-neutral-root", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("settling-neutral-loading", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("project-root-at-a", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("project-root-at-b", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("project-root-at-c", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("decorated-project-roots", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        ("persistent-project-root", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("persistent-slug-root", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("project-root-invalid-cdp", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
+        ("project-root-foreign", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
+        ("project-root-unknown-alias", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("project-root-auth", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("project-root-malformed-child", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("project-root-malformed-query", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("project-root-diagnostic-failure", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("project-root-uuid-conflict", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("project-root-document-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("project-root-context-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("project-root-target-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
+        ("project-root-competing-turn", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
+        ("project-root-wrong-payload", "PROJECT_USER_TURN_UNVERIFIED"),
         ("transient-three-way", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("transient-confirmation", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("transient-final-snapshot", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
@@ -530,6 +549,31 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     other_chat = OTHER.replace("/c/", f"/g/{selection.project_id}/c/")
     neutral_root = "https://chatgpt.com/"
     neutral_loading = neutral_root + "loading/status?next=%2F#latest"
+    project_root = selection.project_url.removesuffix("/project")
+    slug_root = project_root + "-ai-commerce"
+    project_root_samples = {
+        # A is the initial Playwright URL, B the CDP target URL, and C the next Playwright URL.
+        "project-root-at-a": (project_root, chat_url, slugged_chat),
+        "project-root-at-b": (chat_url, slug_root, chat_url),
+        "project-root-at-c": (slugged_chat, slugged_chat, project_root + "#latest"),
+        "decorated-project-roots": (project_root + "/?next=%2F#latest", slug_root + "#latest", slug_root + "/?q=1"),
+        "persistent-project-root": (project_root,) * 3,
+        "persistent-slug-root": (slug_root + "/?q=1#latest",) * 3,
+        "project-root-invalid-cdp": (project_root, None, slug_root),
+        "project-root-foreign": (project_root, foreign.rsplit("/c/", 1)[0], slug_root),
+        "project-root-unknown-alias": (project_root, slug_root, project_root + "-other"),
+        "project-root-auth": (project_root, slug_root, neutral_root + "auth/login"),
+        "project-root-malformed-child": (project_root + "/loading", slug_root, project_root),
+        "project-root-malformed-query": (project_root, slug_root, project_root + "?q=%2"),
+        "project-root-diagnostic-failure": (project_root, slug_root, slug_root + "/loading"),
+        "project-root-uuid-conflict": (URL, project_root, slug_root),
+        "project-root-document-change": (project_root, slug_root, project_root),
+        "project-root-context-change": (project_root, slug_root, project_root),
+        "project-root-target-change": (project_root, slug_root, project_root),
+        "project-root-competing-turn": (project_root, slug_root, project_root),
+        "project-root-wrong-payload": (project_root, slug_root, project_root),
+    }
+    root_transitions = {"project-root-at-a", "project-root-at-b", "project-root-at-c", "decorated-project-roots"}
     settling_routes = {
         "settling-query": slugged_chat + "?q=1",
         "settling-fragment": chat_url + "#latest",
@@ -554,7 +598,7 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
 const turn = candidate('fixture-turn');
 turn.textContent = turn.innerText = input.transcript;
 roles = ids = [turn];
-surfaceNodes.set(input.activity, [activityNodes.get(input.activity)]);
+if (input.activity) surfaceNodes.set(input.activity, [activityNodes.get(input.activity)]);
 console.log(JSON.stringify(eval(input.script)(args)));
 """, args=args, script=script, activity=selector, transcript=transcript))
 
@@ -563,8 +607,11 @@ console.log(JSON.stringify(eval(input.script)(args)));
         sleeps.append(seconds)
         elapsed_ms += round(seconds * 1000)
         if elapsed_ms == 1600:
-            if fault in settling_routes:
-                page.url = chat_url if fault == "settling-fragment" else slugged_chat
+            if fault in settling_routes or fault in root_transitions or fault in (
+                    "project-root-competing-turn", "project-root-wrong-payload"):
+                page.url = chat_url if fault in ("settling-fragment", "project-root-at-a") else slugged_chat
+            elif fault == "project-root-uuid-conflict":
+                page.url = project_root
             elif fault in ("transient-final-snapshot", "transient-chat-later-stable", "neutral-three-way",
                            "neutral-final-snapshot"):
                 page.url = slugged_chat
@@ -583,7 +630,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
                            "transient-chat-after-gap"):
                 page.url = selection.project_url
         if elapsed_ms == 1700:
-            if fault in ("changed-chat-after-gap", "changed-chat-after-neutral-gap"):
+            if fault in ("changed-chat-after-gap", "changed-chat-after-neutral-gap", "project-root-uuid-conflict"):
                 page.url = other_chat
             elif fault in ("changed-ref-after-gap", "changed-ref-after-neutral-gap", "route-flip-after-gap"):
                 page.url = chat_url
@@ -625,6 +672,11 @@ console.log(JSON.stringify(eval(input.script)(args)));
                 if activity:
                     assert self is page and calls[-1] == "click"
                     return read_active_dom(script, args, activity, message)
+                if fault in root_transitions:
+                    assert self is page and calls[-1] == "click"
+                    return read_active_dom(script, args, None, message)
+                if fault == "project-root-wrong-payload":
+                    return read_active_dom(script, args, None, message + " extra") if len(reads) == 1 else False
                 if fault == "wrong-payload" or (fault == "delayed-bubble" and len(reads) < 3):
                     return False
                 if fault == "duplicate-ref":
@@ -639,7 +691,8 @@ console.log(JSON.stringify(eval(input.script)(args)));
                 assert args["url"] == self.url and args["documentClock"] == self.clock
                 competition_reads.append(elapsed_ms)
                 return read_active_dom(script, args, activity or busy_selector,
-                                       message if fault == "competing-turn" else "unrelated turn")
+                                       message if fault in ("competing-turn", "project-root-competing-turn")
+                                       else "unrelated turn")
             if script == doorbell._PROJECT_NATIVE_READY_STATUS:
                 assert args["documentClock"] == self.clock
                 terminal.append(script)
@@ -677,7 +730,9 @@ console.log(JSON.stringify(eval(input.script)(args)));
             calls.append("click")
             if fault == "timeout":
                 raise TimeoutError()
-            if fault != "resume":
+            if fault in project_root_samples:
+                page.url = project_root_samples[fault][0]
+            elif fault != "resume":
                 page.url = {
                     "foreign-page": foreign, "canonical-to-slug": chat_url, "three-way": selection.project_url,
                     "changed-chat-after-transition": selection.project_url,
@@ -710,13 +765,13 @@ console.log(JSON.stringify(eval(input.script)(args)));
                 page.clock = float("nan")
             if fault == "new-document":
                 page.clock += 1
-            if fault == "new-context":
+            if fault in ("new-context", "project-root-context-change"):
                 page.context_id = "d" * 32
-            if fault == "new-target":
+            if fault in ("new-target", "project-root-target-change"):
                 page.target = "d" * 32
             if fault == "invalid-target-id":
                 page.target = "PRIVATE_CDP_TARGET"
-            if activity or fault == "competing-turn":
+            if activity or fault in ("competing-turn", "project-root-competing-turn"):
                 duplicate = Page()
                 duplicate.url, duplicate.target = other_chat, "d" * 32
                 context.pages.append(duplicate)
@@ -740,7 +795,9 @@ console.log(JSON.stringify(eval(input.script)(args)));
                 if fault == "conflicting-sample":
                     url = other_chat
                 if elapsed_ms == 1500:
-                    if fault == "canonical-to-slug":
+                    if fault in project_root_samples and candidate is page:
+                        _, url, candidate.url = project_root_samples[fault]
+                    elif fault == "canonical-to-slug":
                         url = slugged_chat
                     elif fault in ("three-way", "changed-chat-after-transition"):
                         url = chat_url
@@ -760,7 +817,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
                 if fault == "document-changes-during-sample":
                     candidate.clock += 1
                     url = selection.project_url
-                if fault == "transient-document-change":
+                if fault in ("transient-document-change", "project-root-document-change"):
                     candidate.clock += 1
                 if url != candidate.url:
                     disagreements.append(elapsed_ms)
@@ -794,12 +851,17 @@ console.log(JSON.stringify(eval(input.script)(args)));
                 "neutral-final-snapshot": neutral_loading,
             }.get(fault, page.url)
 
+    def note_step(step):
+        steps.append(step)
+        if fault == "project-root-diagnostic-failure" and step.startswith("T08_ROUTE_REJECT_"):
+            raise RuntimeError("Private diagnostic callback failure")
+
     outcome = adapter.project_decision_ui(
         binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
         revalidate=revalidate, document=document, before_stage=lambda: calls.append("stage"),
         before_send=lambda: calls.append("reserve"), native_send=True,
         resume_draft=fault in ("missing-staged-draft", "resume"),
-        note_step=steps.append, reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
+        note_step=note_step, reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
     )
     assert (outcome.code, outcome.staged, calls) == (code, "click" in effects, effects), (
         outcome.code, elapsed_ms, steps)
@@ -822,7 +884,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
                          "neutral-three-way": [1600, 1700], "neutral-confirmation": [1500, 1700, 1800],
                          "neutral-final-snapshot": [1500, 1600, 1700],
                          "delayed-bubble": [1500, 1600, 1700, 1800],
-                         **dict.fromkeys(settling_routes, [1600, 1700])}[fault]
+                         **dict.fromkeys(settling_routes.keys() | root_transitions, [1600, 1700])}[fault]
         if fault == "stable-turn":
             before = list(sleeps)
             readback = adapter.project_decision_ui(
@@ -840,12 +902,15 @@ console.log(JSON.stringify(eval(input.script)(args)));
         assert competition_reads == reads
     elif fault == "competing-turn":
         assert competition_reads == reads == [1500]
+    elif fault == "project-root-competing-turn":
+        assert competition_reads == reads == [1600]
     if fault in ("url-race", "canonical-to-slug", "three-way", "transient-three-way", "neutral-three-way"):
         assert disagreements == [1500]
     if fault == "changed-chat-after-transition":
         assert disagreements == [1500] and not reads and elapsed_ms == 1600
     if fault in ("resume", "persistent-race", "wrong-payload", "invalid-ref", "generic-chat", "query-route",
-                 "trailing-slash", "persistent-neutral", "persistent-neutral-confirmation"):
+                 "trailing-slash", "persistent-neutral", "persistent-neutral-confirmation",
+                 "persistent-project-root", "persistent-slug-root", "project-root-wrong-payload"):
         assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
     if fault in ("changed-chat-after-gap", "changed-ref-after-gap", "changed-chat-after-neutral-gap",
                  "changed-ref-after-neutral-gap"):
@@ -854,6 +919,28 @@ console.log(JSON.stringify(eval(input.script)(args)));
         assert not reads and min(disagreements) == 1500 and max(disagreements) < elapsed_ms
     if fault in ("generic-chat", "query-route", "trailing-slash", "persistent-neutral"):
         assert not reads and not disagreements and "T08_CLICK_RETURNED" in steps
+    if fault in ("persistent-project-root", "persistent-slug-root", "project-root-uuid-conflict"):
+        assert not reads and "T08_CLICK_RETURNED" in steps
+    if fault == "project-root-uuid-conflict":
+        assert elapsed_ms == 1700
+    if fault == "project-root-wrong-payload":
+        assert reads[0] == 1600
+    rejected_routes = {
+        **dict.fromkeys(("invalid-cdp-url", "encoded-route", "foreign-origin", "credentials", "port", "whitespace",
+                         "control", "backslash", "malformed-query", "malformed-fragment", "project-root-invalid-cdp",
+                         "project-root-malformed-query"), "RAW_URL"),
+        **dict.fromkeys(("double-slash", "dot-segment"), "PATH"),
+        **dict.fromkeys(("foreign-route", "foreign-page", "unknown-alias", "malformed-project-path",
+                         "invalid-route-in-final-snapshot", "project-root-foreign", "project-root-unknown-alias",
+                         "project-root-malformed-child", "project-root-diagnostic-failure"), "PROJECT"),
+        **dict.fromkeys(("invalid-uuid", "malformed-generic-path"), "GENERIC"),
+        **dict.fromkeys(("auth-route", "login-route", "logout-route", "signup-route", "account-route",
+                         "workspace-route", "project-root-auth"), "AUTH"),
+    }
+    route_markers = [step for step in steps if step.startswith("T08_ROUTE_REJECT_")]
+    assert route_markers == ([f"T08_ROUTE_REJECT_{rejected_routes[fault]}"] if fault in rejected_routes else [])
+    if route_markers:
+        assert steps[-1] == route_markers[0] and "T08_CLICK_RETURNED" in steps
     if fault == "persistent-neutral-confirmation":
         assert reads == [1500]
     if fault.startswith("transient-chat-"):
