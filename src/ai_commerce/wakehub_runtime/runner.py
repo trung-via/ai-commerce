@@ -118,6 +118,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "616f88f8e9bab1475e028278f2554c357e977592"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -145,6 +146,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "616f88f8e9bab1475e028278f2554c357e977592"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -13020,7 +13022,12 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 # Rotate only the selected key, retaining fairness across config
                 # reorderings. Removed keys leave no scheduler state behind.
                 retry = retries.pop(key)
-                retries[key] = retry.after(failed=not _normal_source_wait(result, chrome),
+                # Project-only delivery reports these frozen reservations without retrying their effects.
+                frozen_report = (key == project_key and runtime.registration.project_only and result.replayed
+                                 and result.code in ("PROJECT_RECONCILIATION_UNVERIFIED",
+                                                     "PROJECT_RESERVATION_SCOPE_CHANGED",
+                                                     "PROJECT_DRAFT_RECONCILE_REQUIRED"))
+                retries[key] = retry.after(failed=not (frozen_report or _normal_source_wait(result, chrome)),
                                            idle=idle_seconds, cap=max_backoff_seconds)
         if chrome.code in _CHROME_READY or chrome.code in (
                 "CHROME_ACQUISITION_NOT_READY", "PAUSED_BY_HUMAN", "INTERACTIVE_9444_START_GRANT_REQUIRED"):

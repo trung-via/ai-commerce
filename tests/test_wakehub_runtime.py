@@ -13862,32 +13862,20 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         ef02_workflow: {"id": ef02_workflow_id, "path": r._HOSTOPS_WORKFLOW, "state": "active"},
         ef02_listing: {"workflow_runs": []},
     }
-    ef02_reads = []
+    clock = SimpleNamespace(now=0)
+    ef02_polls = []
 
     def read_ef02(url, token, *, timeout):
         assert token == "fixture-read-only-token" and 0 < timeout <= 60
-        ef02_reads.append(url)
+        if url == ef02_listing:
+            ef02_polls.append(clock.now)
         return ef02_replies[url]
 
     monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json", staticmethod(read_ef02))
     pages = project_issue_pages(f, monkeypatch, history)
     f.calls.clear()
-    assert f.run(4).code == "NO_EVENT"
-    assert pages == [("desc", 1), ("asc", 1)]
-    assert ef02_listing in ef02_reads
-    assert not connections and not effects and not diagnostic_writes and wake_rows() == original
-    assert diagnostic_path.read_bytes() == historical_diagnostic
-    assert wake_rows(f.runtime().journal) == original
 
-    history.append(issue)
-    assert f.run(2).code == r._ISSUE_ACCEPTED
-    assert pages[-1] == ("desc", 1) and f.calls[-1] == issue["url"]
-    if cold_history:
-        # Capture admission from the real source lane before entering delivery.
-        assert len(original) == 19 and wake_rows() == original
-        assert not connections and not effects and not diagnostic_writes
-        assert diagnostic_path.read_bytes() == historical_diagnostic
-        assert not {row["url"] for row in admitted}.intersection(f.calls)
+    def admitted_decision():
         with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
             proof, = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
                                 (identity.key,)).fetchone()
@@ -13897,15 +13885,49 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
                 (execution,)).fetchone()
             demand = f.journal._read_decision_demand(db, decision_id)
             assert (demand.classification, demand.coverage[0].identity) == ("DECISION_NEEDED", identity)
-            assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (20,)
-            assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (20,)
+            assert db.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (len(original) + 1,)
+            assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (len(original) + 1,)
             assert db.execute("SELECT 1 FROM project_wakes WHERE decision_id=?", (decision_id,)).fetchone() is None
-    result = f.run(1)
-    assert (result.status, result.code, result.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
-    assert len(connections) == 2
-    ef02_before_idle = len(ef02_reads)
-    assert f.run(5).status == "UNKNOWN_EFFECT"
-    assert ef02_listing in ef02_reads[ef02_before_idle:]
+            return decision_id
+
+    project_results = {}
+    run_project = r._run_project_wake
+    decision_id = None
+
+    def project_tick(chrome, health):
+        result = run_project(chrome, health)
+        project_results[clock.now] = result
+        return result
+
+    def wait(seconds):
+        nonlocal decision_id
+        assert seconds == 30
+        if clock.now == 90:
+            assert pages == [("desc", 1), ("asc", 1)]
+        if clock.now in (90, 390):
+            assert not connections and not effects and not diagnostic_writes
+            assert diagnostic_path.read_bytes() == historical_diagnostic
+            assert wake_rows(f.runtime().journal) == original
+            assert not {row["url"] for row in admitted}.intersection(f.calls)
+        if clock.now == 390:
+            # The real Issue lane admits the new source before the next Project tick.
+            assert pages[-1] == ("desc", 1) and f.calls[-1] == issue["url"]
+            decision_id = admitted_decision()
+        clock.now += seconds
+        if clock.now == 360:
+            history.append(issue)
+        return False
+
+    monkeypatch.setattr(r, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    monkeypatch.setattr(r, "_run_project_wake", project_tick)
+    final = r.run_supervisor(f.config_path, f.root, max_ticks=17, idle_seconds=30, max_backoff_seconds=300)
+    assert list(project_results) == ef02_polls == list(range(0, 481, 60))
+    assert len(pages) == 8
+    delivered = project_results.pop(420)
+    assert (delivered.status, delivered.code, delivered.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
+    assert all((outcome.status, outcome.code, outcome.replayed) == (
+        "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True) for outcome in (*project_results.values(), final))
     assert effects == ["load", "stage", "click"] and len(connections) == 2 and reads == [slugged_chat] * 2
     assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
@@ -13930,8 +13952,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     }
     rows = wake_rows()
     assert rows[:-1] == original and len(original) == (19 if cold_history else 18)
-    if cold_history:
-        assert manifest["decision_id"] == decision_id
+    assert manifest["decision_id"] == decision_id
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], selection.chat_id(chat_url))
     saved = json.loads(rows[-1][3])
     assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
@@ -13954,6 +13975,34 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM execution_source_events WHERE source_key=?",
                           (identity.key,)).fetchone() == (1,)
+
+
+@pytest.mark.parametrize(("status", "code", "replayed", "project_ticks"), [
+    ("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", True, (0, 2, 4, 6, 8)),
+    ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", True, (0, 2, 4, 6, 8)),
+    ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", False, (0, 2, 4, 8)),
+    ("UNKNOWN_EFFECT", "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, (0, 2, 4, 8)),
+])
+def test_project_retry_cadence_distinguishes_frozen_reports_from_send_errors(
+        ordinary_project_issue, monkeypatch, status, code, replayed, project_ticks):
+    f, _, _ = ordinary_project_issue
+    list_project_issues(f)
+    lanes = []
+    stage_issue = r._stage_project_issue
+
+    def issue_tick(*args):
+        lanes.append("issue")
+        return stage_issue(*args)
+
+    def project_tick(*_):
+        lanes.append("project")
+        return r.Result(status, code, f.registration.evidence_type, replayed=replayed)
+
+    monkeypatch.setattr(r, "_stage_project_issue", issue_tick)
+    monkeypatch.setattr(r, "_run_project_wake", project_tick)
+    result = f.run(9)
+    assert (result.status, result.code, result.replayed) == (status, code, replayed)
+    assert lanes == ["project" if tick in project_ticks else "issue" for tick in range(9)]
 
 
 def test_project_issue_sweep_revisits_failed_and_shifted_candidates(ordinary_project_issue, monkeypatch):
@@ -14419,6 +14468,9 @@ def test_registered_tick_uses_composed_hostops_producer_for_observations(project
     receipt = f.publish(pin, composed_source=fault != "historical")
     if fault == "mixed":
         receipt.blobs[0]["sha"] = "9910b6f249f50dbf21110f445cb0b40d6ea56a8b"
+        pair = tuple(blob["sha"] for blob in receipt.blobs)
+        assert pair not in r._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
+        assert pair not in r._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS
     elif fault == "partial":
         del receipt.row["wakehub_snapshot"]["cdp_9444"]
         receipt.refresh()

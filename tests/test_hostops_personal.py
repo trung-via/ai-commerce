@@ -7385,7 +7385,8 @@ $out | ConvertTo-Json -Compress
 
         @contextmanager
         def slot(name=runtime._SUPERVISOR_MUTEX):
-            self.assertNotIn(name, held)
+            if name in held:
+                raise runtime.RuntimeHold("SUPERVISOR_ACTIVE")
             held.add(name)
             try:
                 yield
@@ -7419,8 +7420,24 @@ $out | ConvertTo-Json -Compress
             return state
 
         self.launch.side_effect = start
-        with redirect_stderr(io.StringIO()) as log:
-            receipt = self.dispatch()
+        elapsed = 0.0
+        with ExitStack() as predecessor, redirect_stderr(io.StringIO()) as log:
+            predecessor.enter_context(slot(runtime._SUPERVISOR_TICK_MUTEX))
+
+            def wait_for_predecessor(seconds):
+                nonlocal elapsed
+                self.assertEqual(seconds, 0.25)
+                self.assertEqual(held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
+                self.store.assert_not_called()
+                self.stop.assert_not_called()
+                self.launch.assert_not_called()
+                elapsed += seconds
+                if elapsed == 0.5:
+                    predecessor.close()
+
+            with patch.object(hostops, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=wait_for_predecessor)):
+                receipt = self.dispatch()
+        self.assertEqual(elapsed, 0.5)
         self.assertEqual(receipt["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED",
                          f"{log.getvalue()} Stop={self.stop_effect.call_count}, RunEx={self.launch.call_count}")
         self.assertFalse(receipt["wake_sent"])
@@ -9347,9 +9364,22 @@ $out | ConvertTo-Json -Compress
         self.runtime._supervisor_slot.side_effect = slot
         active = Mock(side_effect=lambda: self.dispatch()["code"])
         observe = Mock(return_value="read-only")
-        self.assertEqual(self.runtime._protected_operational_tick(active, observe), "SUPERVISOR_OPERATIONAL_TICK_ACTIVE")
+        elapsed = 0.0
+
+        def wait_for_tick(seconds):
+            nonlocal elapsed
+            self.assertLessEqual(seconds, 0.25)
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(elapsed + seconds, 120)
+            elapsed += seconds
+
+        with patch.object(hostops, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=wait_for_tick)):
+            self.assertEqual(self.runtime._protected_operational_tick(active, observe),
+                             "SUPERVISOR_OPERATIONAL_TICK_ACTIVE")
+        self.assertEqual(elapsed, 120)
         self.store.assert_not_called()
         self.stop.assert_not_called()
+        self.launch.assert_not_called()
 
         def stop_with_fence(*args):
             self.assertEqual(self.runtime._protected_operational_tick(active, observe).code, "SUPERVISOR_ACTIVE")
@@ -9363,12 +9393,67 @@ $out | ConvertTo-Json -Compress
         self.launch.side_effect = start_with_fence
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        hostops.time.sleep.assert_not_called()
         self.history.assert_not_called()
         self.browser.assert_not_called()
         active.assert_called_once()
         observe.assert_called_once()
         self.stop_effect.assert_called_once()
         self.launch.assert_called_once()
+
+    def test_live_upgrade_rechecks_custody_after_waiting_for_tick_slot(self):
+        self.stale_supervisor(operational=True)
+        runtime = self.runtime
+        original = dict(self.values)
+        config_pin = self.config_pin
+        for fault, code in (
+            ("slot", "SUPERVISOR_OPERATIONAL_TICK_ACTIVE"),
+            ("instance", "SUPERVISOR_ACTIVE_UNVERIFIED"),
+            ("config", "LOCAL_CONFIG_CHANGED"),
+            ("Run", "SUPERVISOR_ACTIVE_UNVERIFIED"),
+            ("StartPending", "SUPERVISOR_ACTIVE_UNVERIFIED"),
+            ("UpgradePending", "SUPERVISOR_ACTIVE_UNVERIFIED"),
+        ):
+            with self.subTest(fault=fault):
+                self.values.clear()
+                self.values.update(original)
+                self.state = self.instance
+                self.config_pin = config_pin
+                elapsed = 0.0
+                expected = dict(original)
+
+                @contextmanager
+                def slot(name):
+                    if name == runtime._SUPERVISOR_TICK_MUTEX and elapsed == 0:
+                        reason = "SUPERVISOR_SLOT_UNAVAILABLE" if fault == "slot" else "SUPERVISOR_ACTIVE"
+                        raise runtime.RuntimeHold(reason)
+                    yield
+
+                def wait(seconds):
+                    nonlocal elapsed
+                    self.assertNotEqual(fault, "slot")
+                    self.assertEqual(seconds, 0.25)
+                    self.assertEqual(elapsed, 0)
+                    self.store.assert_not_called()
+                    self.stop.assert_not_called()
+                    elapsed += seconds
+                    if fault == "instance":
+                        self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
+                    elif fault == "config":
+                        self.config_pin = "8" * 64
+                    else:
+                        expected[fault] = self.values[fault] = json.dumps(dict(self.prior, nonce="f" * 32))
+
+                with (patch.object(runtime, "_supervisor_slot", side_effect=slot),
+                      patch.object(hostops, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=wait))):
+                    receipt = self.dispatch()
+                self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", code))
+                self.assertEqual(elapsed, 0 if fault == "slot" else 0.25)
+                self.assertEqual(self.values, expected)
+                self.store.assert_not_called()
+                self.stop_effect.assert_not_called()
+                self.launch.assert_not_called()
+                self.stop.reset_mock()
 
     def test_upgrade_rejects_unproven_process_or_inflight_effects_but_allows_enrollment_preparation(self):
         self.stale_supervisor(health="CHROME_OBSERVATION_HOLD")
