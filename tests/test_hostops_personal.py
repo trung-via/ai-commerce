@@ -8386,17 +8386,33 @@ $out | ConvertTo-Json -Compress
     def test_project_deploy_retains_frozen_rows_from_the_deployed_native_sender(self):
         self._assert_project_deploy_retains_frozen_agy_rows("deployed-native")
 
-    def stage_requested_launch_replacement(self, *, task_probe=False):
-        journal, _, _ = self.stage_same_source_project_transition(browser_absent=True)
-        self.stage_project_transition_journals(journal)
+    def stage_requested_launch_replacement(self, *, task_probe=False, owned_pending=False):
         runtime = self.runtime
-        self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000,
-                          source_sha="f" * 40, source_digest="1" * 64)
-        self.values["Run"] = json.dumps(self.prior)
-        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, source_sha=self.prior["source_sha"],
-                            source_digest=self.prior["source_digest"])
-        self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
-        frozen = self.mock(hostops, "_prior_project_agy_job", return_value=True)
+        if owned_pending:
+            # Reuse the exact Git predecessor/target fixture and its real source and sender proofs.
+            lifecycle_snapshot = runtime.NativeChrome9444.lifecycle_snapshot
+            journal, _ = self.stage_live_direct_project_replacement(chrome_owned=True)
+            snapshot = runtime.NativeChrome9444.lifecycle_snapshot.return_value
+            self.mock(runtime.NativeChrome9444, "lifecycle_snapshot", new=lifecycle_snapshot)
+            self.chrome_owner = self.mock(runtime.NativeChrome9444, "_owner_snapshot", return_value=snapshot[:2])
+            self.launch_pending = True
+            acquisition._clean_launch_pending.side_effect = lambda: self.launch_pending
+            self.launch_marker = self.mock(acquisition, "_clean_pending_marker", side_effect=lambda name: (
+                "PRESENT" if self.launch_pending else "ABSENT") if name == "LaunchPending" else "ABSENT")
+            self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, health="CHROME_OBSERVATION_HOLD",
+                                source_sha=self.prior["source_sha"], source_digest=self.prior["source_digest"])
+            frozen = self.mock(hostops, "_prior_project_agy_job", wraps=hostops._prior_project_agy_job)
+        else:
+            journal, _, _ = self.stage_same_source_project_transition(browser_absent=True)
+            self.stage_project_transition_journals(journal)
+            self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000,
+                              source_sha="f" * 40, source_digest="1" * 64)
+            self.values["Run"] = json.dumps(self.prior)
+            self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, source_sha=self.prior["source_sha"],
+                                source_digest=self.prior["source_digest"])
+            self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
+            self.mock(acquisition, "_clean_pending_marker", return_value="ABSENT")
+            frozen = self.mock(hostops, "_prior_project_agy_job", return_value=True)
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
         env = chrome.sender.environment
@@ -8407,6 +8423,10 @@ $out | ConvertTo-Json -Compress
         self.mock(acquisition, "_clean_supervisor_task_pins", return_value={})
         pin = acquisition._clean_demand_action_pin(gui, arguments)
         after = runtime.time_ns() // 100 + 116444736000000000 - 10_000_000
+        if owned_pending:
+            _, created = runtime._owned_chrome_process(snapshot[1][4], self.desktop)
+            after = created - 10_000_000
+            self.mock(runtime, "time_ns", return_value=(created + 10_000_000 - 116444736000000000) * 100)
         scope = runtime._chrome_scope(self.owner[0], self.owner[2], env)
         saved = {"scope": scope, "process": None, "launch": "REQUESTED",
                  "request": {"desktop": self.desktop, "task": pin, "after": after}}
@@ -8432,6 +8452,8 @@ $out | ConvertTo-Json -Compress
         task_read = Mock(return_value=b"READY HIST_EXIT_0 SUCCESS")
 
         def transport(argv, *, input=None, env, **kwargs):
+            if argv[0] == "git" and owned_pending:
+                return self.project_history_transport(argv, input=input, env=env, **kwargs)
             if input == acquisition._CLEAN_9444_PROJECT_TASK_READ.encode():
                 self.assertIn("chrome-launch", slots)
                 self.assertEqual(argv[0], str(shell))
@@ -8449,6 +8471,18 @@ $out | ConvertTo-Json -Compress
         self.mock(acquisition.subprocess, "run", side_effect=transport)
         with closing(sqlite3.connect(journal)) as db:
             config = chrome.runtime
+            if owned_pending:
+                # Carry a separate admitted demand whose fixture source has no current standing scope.
+                txn = runtime._SQLiteTransaction(db, config.journal, config.registration, config.principal,
+                                                True, True, True, True, False)
+                first, = db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid LIMIT 1").fetchone()
+                demand = replace(config.journal._read_decision_demand(db, first),
+                                 obligation=runtime._PROJECT_EF02_OBLIGATION, revision="retained-request")
+                with txn.execution_write(decisions=True):
+                    config.journal._record_decision_demand(db, config.registration, demand)
+                saved["attribution"] = {"decision_id": demand.decision_id, "obligation_key": demand.obligation_key}
+                txn.write_chrome(saved)
+                return journal, task_read, frozen
             txn, first = self.stage_project_transition_packet(config, db)
             txn.write_chrome(saved, migrate=True)
             demand = config.journal._read_decision_demand(db, first.decision_id)
@@ -8670,6 +8704,245 @@ $out | ConvertTo-Json -Compress
         ui.assert_not_called()
         self.assertEqual(journal.read_bytes(), before)
 
+    def test_project_deploy_carries_owned_requested_launch_and_nineteen_native_rows(self):
+        self.check_owned_requested_launch_replacement()
+
+    def test_project_deploy_resumes_owned_requested_launch_after_ambiguous_stop(self):
+        self.check_owned_requested_launch_replacement(ambiguous_stop=True)
+
+    def check_owned_requested_launch_replacement(self, *, ambiguous_stop=False):
+        journal, task_read, frozen = self.stage_requested_launch_replacement(owned_pending=True)
+        runtime = self.runtime
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before = journal.read_bytes(), diagnostic.read_bytes()
+        chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False, protected=True)
+
+        def records():
+            with closing(sqlite3.connect(journal)) as db:
+                raw, = db.execute("SELECT CAST(record AS BLOB) FROM chrome_lifecycle").fetchone()
+                history = db.execute("SELECT * FROM project_wakes ORDER BY rowid").fetchall()
+                payloads = [runtime._project_request(
+                    db, chrome.runtime.registration, chrome.runtime.journal._read_continuity_packet(db, packet_id),
+                    runtime._ProjectReservation.read(record, chat_id)).canonical_bytes
+                    for _, packet_id, chat_id, record in history]
+                return raw, (history, payloads,
+                             db.execute("SELECT * FROM continuity_packets ORDER BY rowid").fetchall(),
+                             db.execute("SELECT * FROM decision_demands ORDER BY rowid").fetchall())
+
+        original_raw, original_rows = records()
+        requested = json.loads(original_raw)
+        rows = [json.loads(row[3]) for row in original_rows[0]]
+        self.assertEqual(sorted(row["phase"] for row in rows), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 16)
+        self.assertTrue(all(row["native_staging"] for row in rows))
+        self.assertEqual(len(original_rows[-1]), 20)
+        self.mock(acquisition, "_enrollment_operator", return_value=self.owner)
+        self.mock(runtime, "_supervised_desktop", return_value=self.desktop)
+        acquire = self.mock(runtime._SupervisorChrome, "_acquire_chrome", side_effect=AssertionError("Chrome launch"))
+        ui = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui", side_effect=AssertionError("CDP"))
+        wake = self.mock(runtime, "_run_project_wake", wraps=runtime._run_project_wake)
+        held_proof = self.mock(runtime, "_verify_retained_requested_launch", wraps=runtime._verify_retained_requested_launch)
+        publish_health = runtime._deployment_health
+
+        def running_process_health(intent):
+            publish, _ = publish_health(intent)
+            return publish, lambda *_: None  # The simulated new process remains alive after its first tick.
+
+        self.mock(runtime, "_deployment_health", side_effect=running_process_health)
+        fixture_os = SimpleNamespace(**dict(vars(os), environ=self.env, getpid=lambda: 124))
+
+        def clear(name, value):
+            self.assertEqual((name, value, self.launch_pending), ("LaunchPending", False, True))
+            self.assertIsNone(self.values["UpgradePending"])
+            self.assertIsNone(self.values["StartPending"])
+            self.assertEqual(records(), (original_raw, original_rows))
+            self.launch_pending = False
+
+        clear_marker = self.mock(acquisition, "_clean_record_pending", side_effect=clear)
+
+        def start(nonce):
+            self.assertEqual(task_read.call_args_list, [call(self.instance)] * 2 + [call("READY")] * 2)
+            self.assertEqual((held_proof.call_count, frozen.call_count), (2, 2))
+            self.assertIsNotNone(self.values["UpgradePending"])
+            self.assertIsNone(self.values["Run"])
+            intent = json.loads(self.values["StartPending"])
+            self.assertEqual(intent["nonce"], nonce)
+            self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
+            self.active.return_value = True
+            with patch.object(runtime, "os", fixture_os):
+                observed = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=intent)
+            self.assertEqual((observed.status, observed.code), ("HOLD", runtime._LAUNCH_UNKNOWN))
+            health = json.loads(self.values["Health"])
+            self.assertEqual((health["nonce"], health["pid"], health["health"]), (nonce, 124, "CHROME_OBSERVATION_HOLD"))
+            self.assertTrue(self.launch_pending)
+            self.assertEqual((journal.read_bytes(), diagnostic.read_bytes()), before)
+            wake.assert_not_called()
+            clear_marker.assert_not_called()
+            return self.state
+
+        self.launch.side_effect = start
+        if ambiguous_stop:
+            native_exit = self.exited.side_effect
+            self.exited.side_effect = lambda *_: False
+
+            def lost_stop(*args):
+                self.stop_stale_supervisor(*args)
+                raise OSError("Lost stop reply")
+
+            self.stop.side_effect = lost_stop
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STOP_UNKNOWN")
+            self.launch.assert_not_called()
+            self.assertTrue(self.launch_pending)
+            self.assertEqual((journal.read_bytes(), diagnostic.read_bytes()), before)
+            self.exited.side_effect = native_exit
+            self.approval["comment"]["id"] += 1
+
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertTrue(self.launch_pending)
+        self.assertEqual((journal.read_bytes(), diagnostic.read_bytes()), before)
+        run = json.loads(self.values["Run"])
+        self.assertEqual(run.pop("instance"), self.state)
+
+        def open_fixture_file(name, flags):
+            return os.open(journal.parent / name, flags | getattr(os, "O_BINARY", 0))
+
+        files = SimpleNamespace(open=open_fixture_file)
+        with (patch.object(runtime, "os", fixture_os),
+              patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
+            outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
+        self.assertEqual((outcome.code, outcome.chrome_health), ("PROJECT_RECONCILIATION_UNVERIFIED", "CHROME_OWNED"))
+        clear_marker.assert_called_once_with("LaunchPending", False)
+        self.assertFalse(self.launch_pending)
+        final_raw, final_rows = records()
+        final = json.loads(final_raw)
+        self.assertEqual(final_rows, original_rows)
+        self.assertEqual(final["retired"], [{"core": requested, "sha256": runtime.bytes_digest(
+            runtime._continuity_json(requested).encode("ascii")), "outcome": ["READY", "HIST_EXIT_0", "SUCCESS"]}])
+        self.assertEqual(json.dumps(final["retired"][0]["core"], sort_keys=True).encode("ascii"), original_raw)
+        self.assertIsNone(final["launch"])
+        self.assertEqual(diagnostic.read_bytes(), before[1])
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.launch.assert_called_once()
+        acquire.assert_not_called()
+        ui.assert_not_called()
+
+    def test_project_deploy_holds_owned_requested_launch_when_custody_is_unproven(self):
+        journal, task_read, _ = self.stage_requested_launch_replacement(owned_pending=True)
+        runtime = self.runtime
+        original, config_bytes = journal.read_bytes(), self.config.read_bytes()
+        observed = self.chrome_owner.return_value
+        state, provenance = observed
+        history = task_read.return_value
+        clear = self.mock(acquisition, "_clean_record_pending", side_effect=AssertionError("LaunchPending was cleared"))
+        ui = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui", side_effect=AssertionError("CDP"))
+
+        for fault in ("missing-history", "active-task", "changed-history", "changed-marker", "task-pending", "setup-pending",
+                      "absent", "wrong-session", "wrong-owner", "wrong-process-age", "changed-process", "unknown-launch",
+                      "missing-attribution", "wrong-attribution", "wrong-task", "malformed-row", "wrong-payload",
+                      "missing-opening", "changed-raw", "changed-config"):
+            with self.subTest(fault=fault):
+                registry = dict(self.values)
+                if fault == "missing-history":
+                    task_read.return_value = b"READY HIST_NEVER_RAN UNKNOWN"
+                elif fault == "active-task":
+                    task_read.return_value = b"ACTIVE HIST_RUNNING UNKNOWN"
+                elif fault == "changed-history":
+                    task_read.side_effect = [history, b"READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"]
+                elif fault == "changed-marker":
+                    self.launch_marker.side_effect = ["PRESENT", "UNVERIFIED"]
+                elif fault == "task-pending":
+                    acquisition._clean_pending.return_value = True
+                elif fault == "setup-pending":
+                    self.values[runtime._PROJECT_SETUP_START] = "pending"
+                elif fault == "absent":
+                    self.chrome_owner.return_value = ("ABSENT", provenance)
+                elif fault == "wrong-session":
+                    self.chrome_owner.return_value = (state, (provenance[0], provenance[1] + 1, *provenance[2:]))
+                elif fault == "wrong-owner":
+                    self.chrome_owner.return_value = (state, (*provenance[:2], "S-1-5-18", *provenance[3:]))
+                elif fault in {"wrong-process-age", "changed-process"}:
+                    listeners, _ = provenance[4]
+                    stamp = "2026-12-07T06:59:58Z" if fault == "wrong-process-age" else "2026-12-07T07:00:00.5Z"
+                    inventory = (listeners, ((700, stamp),))
+                    changed = (state, (*provenance[:4], inventory, provenance[5]))
+                    if fault == "wrong-process-age":
+                        self.chrome_owner.return_value = changed
+                    else:
+                        self.chrome_owner.side_effect = [observed, observed, changed, changed]
+                elif fault in {"unknown-launch", "missing-attribution", "wrong-attribution", "wrong-task"}:
+                    with closing(sqlite3.connect(journal)) as db, db:
+                        raw, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
+                        saved = json.loads(raw)
+                        if fault == "unknown-launch":
+                            saved["launch"] = "UNKNOWN"
+                        elif fault == "missing-attribution":
+                            del saved["attribution"]
+                        elif fault == "wrong-attribution":
+                            saved["attribution"]["obligation_key"] = "f" * 64
+                        else:
+                            saved["request"]["task"] = "f" * 64
+                        db.execute("UPDATE chrome_lifecycle SET record=?", (json.dumps(saved, sort_keys=True),))
+                elif fault in {"malformed-row", "wrong-payload", "missing-opening"}:
+                    with closing(sqlite3.connect(journal)) as db, db:
+                        decision, raw = db.execute("SELECT decision_id, record FROM project_wakes ORDER BY rowid").fetchone()
+                        row = json.loads(raw)
+                        row.update({"malformed-row": {"document": None}, "wrong-payload": {"payload_sha256": "f" * 64},
+                                    "missing-opening": {"opening": False}}[fault])
+                        db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (json.dumps(row), decision))
+                else:
+                    def drift(_):
+                        if fault == "changed-raw":
+                            # Change the bytes on the repeated read while retaining the same decoded record.
+                            if task_read.call_count == 2:
+                                with closing(sqlite3.connect(journal)) as db, db:
+                                    db.execute("UPDATE chrome_lifecycle SET record=record || ' '")
+                        else:
+                            self.config.write_text(json.dumps(dict(json.loads(config_bytes), chrome_lifecycle="paused")),
+                                                   encoding="utf-8")
+                        return history
+
+                    task_read.side_effect = drift
+
+                receipt = self.dispatch()
+                self.assertNotEqual(receipt["status"], "OBSERVED")
+                self.assertFalse(receipt["wake_sent"])
+                self.assertIsNone(self.values.get("UpgradePending"))
+                self.stop_effect.assert_not_called()
+                self.launch.assert_not_called()
+                clear.assert_not_called()
+                ui.assert_not_called()
+                self.assertTrue(self.launch_pending)
+                journal.write_bytes(original)
+                self.config.write_bytes(config_bytes)
+                self.values.clear()
+                self.values.update(registry)
+                self.chrome_owner.side_effect = None
+                self.chrome_owner.return_value = observed
+                self.launch_marker.side_effect = lambda _: "PRESENT"
+                acquisition._clean_pending.return_value = False
+                task_read.reset_mock(side_effect=True)
+                task_read.return_value = history
+
+        chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False, protected=True)
+        with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+            with self.assertRaisesRegex(runtime.RuntimeHold, f"^{runtime._LAUNCH_UNKNOWN}$"):
+                runtime._project_supervisor_custody(self.workspace, self.owner, self.desktop, chrome, same_journal=True,
+                                                    frozen_send_custody=lambda: True)
+        task_read.assert_not_called()
+        self.assertEqual(journal.read_bytes(), original)
+
+        # An already-absent marker still requires the exact owned REQUESTED proof.
+        self.launch_pending = False
+        self.launch_marker.side_effect = lambda _: "ABSENT"
+        with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+            runtime._project_supervisor_custody(self.workspace, self.owner, self.desktop, chrome, same_journal=True,
+                                                frozen_send_custody=lambda: True, allow_retained_requested_launch=True)
+        self.assertEqual(task_read.call_args_list, [call(self.instance)] * 2)
+        self.assertEqual(journal.read_bytes(), original)
+        clear.assert_not_called()
+
     def test_requested_launch_deploy_holds_before_stop_and_after_ambiguous_stop(self):
         journal, task_read, frozen = self.stage_requested_launch_replacement()
         runtime = self.runtime
@@ -8695,7 +8968,7 @@ $out | ConvertTo-Json -Compress
             decision_id, raw = db.execute("SELECT decision_id, record FROM project_wakes ORDER BY rowid").fetchone()
             row = runtime._ProjectReservation.read(raw, None)
             db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
-                       (replace(row, native_staging=True).record(), decision_id))
+                       (replace(row, native_staging=True, opening=False).record(), decision_id))
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
         self.stop_effect.assert_not_called()
         self.launch.assert_not_called()
