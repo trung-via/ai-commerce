@@ -47,7 +47,7 @@ _PROJECT_SEND_READINESS_FAILURES = frozenset({
     "PROJECT_SEND_READY_TIMEOUT", "PROJECT_CDP_UNAVAILABLE",
 })
 _PROJECT_NATIVE_SETTLE_SECONDS = 1.5
-_PROJECT_NATIVE_CLICK_MS = 3000
+_PROJECT_NATIVE_CLICK_MS = 10_000
 _PROJECT_USER_OBSERVE_SECONDS = 30
 _PROJECT_POLL_SECONDS = 0.1
 _LOCAL_UI_REF_PREFIX = "localui-"
@@ -1889,10 +1889,23 @@ class LocalChromeDoorbellAdapter:
                         return LocalUISendResult("SEND_BLOCKED")
                     record("T08_CLICK_CALL")
                     possible_send = True
-                    button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
-                    record("T08_CLICK_RETURNED")
-                    return observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True,
-                                        sent_page=page if selection.direct_project else None)
+                    click_error = None
+                    click_step = None
+                    try:
+                        button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
+                    except Exception as exc:
+                        click_error, click_step = self._native_click_failure(exc, browser)
+                    if click_error is None:
+                        record("T08_CLICK_RETURNED")
+                    else:
+                        record(click_step)
+                        if click_step == "T08_CLICK_DISCONNECTED":
+                            return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=True)
+                    result = observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True,
+                                          sent_page=page if selection.direct_project else None)
+                    if click_error is not None and result.code == "PROJECT_USER_TURN_UNVERIFIED":
+                        return LocalUISendResult(click_error, staged=possible_send)
+                    return result
                 record("T08_CLICK_CALL")
                 possible_send = True
                 click = page.evaluate(_CLICK, args)
@@ -1937,6 +1950,37 @@ class LocalChromeDoorbellAdapter:
                              check_page=check_page, revalidate=revalidate, before_stage=before_stage,
                              excluded_refs=excluded_refs, capture=capture, document=document,
                              account_id=account_id, standby_refs=standby_refs)
+
+    @staticmethod
+    def _native_click_failure(exc: Exception, browser) -> tuple[str, str]:
+        is_connected = getattr(browser, "is_connected", None)
+        if callable(is_connected):
+            try:
+                if is_connected() is False:
+                    return "PROJECT_CDP_UNAVAILABLE", "T08_CLICK_DISCONNECTED"
+            except Exception:
+                pass
+        try:
+            from playwright.sync_api import TimeoutError as playwright_timeout
+        except ImportError:
+            playwright_timeout = None
+        if isinstance(exc, TimeoutError) or (
+                isinstance(playwright_timeout, type) and issubclass(playwright_timeout, BaseException)
+                and isinstance(exc, playwright_timeout)):
+            return "PROJECT_NATIVE_CLICK_TIMEOUT", "T08_CLICK_TIMEOUT"
+        try:
+            from playwright.sync_api import Error as playwright_error
+        except ImportError:
+            playwright_error = None
+        if (isinstance(playwright_error, type) and issubclass(playwright_error, BaseException)
+                and isinstance(exc, playwright_error)):
+            try:
+                detail = str(exc)
+            except Exception:
+                detail = ""
+            if "Element is not attached to the DOM" in detail:
+                return "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", "T08_CLICK_ELEMENT_DETACHED"
+        return "PROJECT_NATIVE_CLICK_ERROR", "T08_CLICK_ERROR"
 
     @staticmethod
     def _surface_identity(context, page, clock: float, *, post_send=False) -> tuple[str, str | None]:

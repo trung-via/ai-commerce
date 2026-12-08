@@ -11765,7 +11765,8 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
 @pytest.mark.parametrize(("transport", "readback"), [
     *[("playwright", mode) for mode in ("local", "late", "ambiguous", "genuine", "wrong-document", "competing")],
     ("historical-agy", "local"), ("historical-agy", "wrong-document"),
-    ("playwright", "click-error"), ("historical-agy", "marker-only"),
+    ("playwright", "click-timeout-before"), ("playwright", "click-timeout-after"),
+    ("historical-agy", "marker-only"),
 ])
 def test_activated_project_operational_wake_observes_first_send_without_replay(
         project_wake, request, monkeypatch, capsys, transport, readback):
@@ -11805,8 +11806,27 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
     server = f.slugged.rsplit("/", 1)[0] + "/" + uuid
     canonical = f.link.rsplit("/", 1)[0] + "/" + uuid
     events = []
+    click_attempts = []
+    browser_connects = []
     late_visible = False
     checks = 0
+
+    original_inventory = doorbell._PlaywrightInventory
+
+    def tracked_inventory():
+        inv = original_inventory()
+        real_browser = inv._browser
+
+        @contextmanager
+        def counted_browser(endpoint):
+            browser_connects.append(endpoint)
+            with real_browser(endpoint) as attached:
+                yield attached
+
+        return SimpleNamespace(_browser=counted_browser)
+
+    monkeypatch.setattr(doorbell, "_PlaywrightInventory", tracked_inventory)
+    chrome.sender.adapter.inventory = tracked_inventory()
 
     class FreshPage:
         url = "about:blank"
@@ -11856,12 +11876,15 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             return SimpleNamespace(as_element=lambda: self)
 
         def click(self, *, timeout):
-            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
             assert saved_wake()["phase"] == "SEND_RESERVED"
             assert self.text and self.url == selection.project_url
+            click_attempts.append("click")
+            if readback == "click-timeout-before":
+                raise TimeoutError()
             events.append("send")
             self.url = server
-            if readback == "click-error":
+            if readback == "click-timeout-after":
                 raise TimeoutError()
             if readback == "wrong-document":
                 self.clock += 1
@@ -11924,11 +11947,15 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         result = r._run_project_wake(chrome, health)
 
     saved = saved_wake()
-    if readback not in ("local", "genuine"):
+    observed_modes = ("local", "genuine", "click-timeout-after")
+    click_timeout = readback in ("click-timeout-before", "click-timeout-after")
+    connects_after_run = len(browser_connects)
+    assert connects_after_run == 2
+    if readback not in observed_modes:
         code = {
             "late": "PROJECT_USER_TURN_UNVERIFIED",
             "marker-only": "PROJECT_USER_TURN_UNVERIFIED",
-            "click-error": "PROJECT_CDP_UNAVAILABLE",
+            "click-timeout-before": "PROJECT_NATIVE_CLICK_TIMEOUT",
             "wrong-document": "PROJECT_POST_SEND_DOCUMENT_CHANGED",
         }.get(readback, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
         assert (result.status, result.code) == ("UNKNOWN_EFFECT", code)
@@ -11936,33 +11963,60 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         retry = r._run_project_wake(chrome, health)
         assert (retry.status, retry.code, retry.replayed) == (
             "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+        assert len(browser_connects) == connects_after_run
         assert saved_wake() == saved
         if readback == "late":
             late_visible = True
             restarted = r._compose_supervisor_chrome(runtime, lambda: False)
             assert restarted.run_once(start_after=0).code == "CHROME_OWNED"
             assert r._run_project_wake(restarted, health) == retry
-    if readback in ("local", "genuine"):
+            assert len(browser_connects) == connects_after_run
+    if readback in observed_modes:
         assert result.status == "UI_TURN_OBSERVED"
         assert saved["phase"] == "UI_TURN_OBSERVED" and saved["chat_url"] == canonical
         expected_ref = ("first-project-turn" if readback == "genuine" else
                         doorbell._local_project_turn_ref(saved["document"], canonical, saved["payload_sha256"]))
         assert saved["turn_ref"] == expected_ref
         assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
-    assert saved_wake() == saved and events == ["load", "stage", "send"]
+        assert len(browser_connects) == connects_after_run
+    assert click_attempts == ["click"]
+    assert saved_wake() == saved and events == (
+        ["load", "stage"] if readback == "click-timeout-before" else ["load", "stage", "send"])
     assert sleeps.count(doorbell._PROJECT_POLL_SECONDS) >= 2
     assert sleeps.count(doorbell._PROJECT_NATIVE_SETTLE_SECONDS) == 1
     assert f.config.read_bytes() == config_bytes and old.draft == "owner draft"
     assert not f.visits and not f.supervisor.requests
     log = capsys.readouterr().err
     assert "T05_COMPOSER_READY=" in log and "T11_BRAIN_RESPONSE=UNKNOWN" in log
-    assert bool(re.search(r"\bT08_CLICK_RETURNED=\d+\b", log)) == (readback != "click-error")
+    assert bool(re.search(r"\bT08_CLICK_RETURNED=\d+\b", log)) == (not click_timeout)
+    assert bool(re.search(r"\bT08_CLICK_TIMEOUT=\d+\b", log)) == click_timeout
+    native_line = next(line for line in log.splitlines() if " NATIVE_SEND " in line)
     if readback == "wrong-document":
-        assert "T09_SCOPED_URL=UNKNOWN T10_EXACT_USER=UNKNOWN" in next(
-            line for line in log.splitlines() if " NATIVE_SEND " in line)
-    assert bool(re.search(r"\bT12_UI_FINISHED=\d+\b", log)) == (readback in ("local", "genuine"))
+        assert "T09_SCOPED_URL=UNKNOWN T10_EXACT_USER=UNKNOWN" in native_line
+    if readback == "click-timeout-before":
+        assert "T08_CLICK_RETURNED=UNKNOWN" in native_line
+        assert "T09_SCOPED_URL=UNKNOWN T10_EXACT_USER=UNKNOWN" in native_line
+    if readback == "click-timeout-after":
+        assert "T08_CLICK_RETURNED=UNKNOWN" in native_line
+        assert re.search(r"\bT09_SCOPED_URL=\d+\b", native_line)
+        assert re.search(r"\bT10_EXACT_USER=\d+\b", native_line)
+        assert re.search(r"\bT12_UI_FINISHED=\d+\b", native_line)
+    assert bool(re.search(r"\bT12_UI_FINISHED=\d+\b", log)) == (readback in observed_modes)
     assert "T12_UI_FINISHED=" in log and "T12_FINISHED=" not in log
     assert uuid not in log and canonical not in log and "[AI COMMERCE PROJECT DECISION WAKE]" not in log
+    if click_timeout:
+        diagnostic = r._read_project_wake_diagnostic(
+            runtime.journal.path, runtime.journal.repository_root, runtime.principal, r.time_ns() // 1_000_000)
+        assert diagnostic is not None
+        native_diag = diagnostic["phases"]["NATIVE_SEND"]
+        assert native_diag["status"] == (
+            "UI_TURN_OBSERVED" if readback == "click-timeout-after" else "PROJECT_NATIVE_CLICK_TIMEOUT")
+        assert "T08_CLICK_TIMEOUT" in native_diag["elapsed_ms"]
+        assert "T08_CLICK_RETURNED" not in native_diag["elapsed_ms"]
+        if readback == "click-timeout-after":
+            assert {"T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native_diag["elapsed_ms"].keys()
+        else:
+            assert not {"T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(native_diag["elapsed_ms"])
 
 
 @pytest.mark.parametrize("fault", ["stale-browser", "future-browser", "wrong-pin", "reserved", "active-task",
@@ -13727,7 +13781,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
             return True
 
         def click(self, *, timeout):
-            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
             before_click(page.text)
             sent.append(page.text)
             effects.append("click")
@@ -16020,16 +16074,26 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     assert json.loads(message.splitlines()[1])["target_sha256"] == digest([f.selection.identity(), f.selection.project_url])
 
 
-@pytest.mark.parametrize(("write_fails", "failure", "after_click", "phase_status", "route_marker"), [
-    (False, None, True, "UI_TURN_OBSERVED", None),
-    (True, None, True, None, None),
-    (False, "SEND_BUTTON_UNPROVEN", False, "SEND_BUTTON_UNPROVEN", None),
-    (False, "PROJECT_SEND_READY_TIMEOUT", False, "PROJECT_SEND_READY_TIMEOUT", None),
-    (False, "PROJECT_USER_TURN_UNVERIFIED", False, "RETURNED", None),
-    (False, "Private staged manifest text", False, "RETURNED", None),
-    (False, "Private staged manifest text", True, "RETURNED", None),
-    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_PROJECT"),
-    *[(False, reason, True, reason, None) for reason in (
+@pytest.mark.parametrize(("write_fails", "failure", "after_click", "phase_status", "route_marker", "click_marker"), [
+    (False, None, True, "UI_TURN_OBSERVED", None, "T08_CLICK_RETURNED"),
+    (False, None, True, "UI_TURN_OBSERVED", None, "T08_CLICK_TIMEOUT"),
+    (True, None, True, None, None, "T08_CLICK_RETURNED"),
+    (False, "SEND_BUTTON_UNPROVEN", False, "SEND_BUTTON_UNPROVEN", None, "T08_CLICK_RETURNED"),
+    (False, "PROJECT_SEND_READY_TIMEOUT", False, "PROJECT_SEND_READY_TIMEOUT", None, "T08_CLICK_RETURNED"),
+    (False, "PROJECT_USER_TURN_UNVERIFIED", False, "RETURNED", None, "T08_CLICK_RETURNED"),
+    (False, "PROJECT_NATIVE_CLICK_TIMEOUT", False, "RETURNED", None, "T08_CLICK_RETURNED"),
+    (False, "Private staged manifest text", False, "RETURNED", None, "T08_CLICK_RETURNED"),
+    (False, "Private staged manifest text", True, "RETURNED", None, "T08_CLICK_RETURNED"),
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_PROJECT",
+     "T08_CLICK_RETURNED"),
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_AUTH",
+     "T08_CLICK_ERROR"),
+    (False, "PROJECT_NATIVE_CLICK_TIMEOUT", True, "PROJECT_NATIVE_CLICK_TIMEOUT", None, "T08_CLICK_TIMEOUT"),
+    (False, "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", True, "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", None,
+     "T08_CLICK_ELEMENT_DETACHED"),
+    (False, "PROJECT_NATIVE_CLICK_ERROR", True, "PROJECT_NATIVE_CLICK_ERROR", None, "T08_CLICK_ERROR"),
+    (False, "PROJECT_CDP_UNAVAILABLE", True, "PROJECT_CDP_UNAVAILABLE", None, "T08_CLICK_DISCONNECTED"),
+    *[(False, reason, True, reason, None, "T08_CLICK_RETURNED") for reason in (
         "PROJECT_USER_TURN_UNVERIFIED", "PROJECT_ALIAS_RECONCILE_REQUIRED", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
         "EXACT_CHAT_CDP_TARGET_UNPROVEN", "TARGET_PAGE_CHANGED", "PROJECT_CDP_UNAVAILABLE",
         "PROJECT_POST_SEND_PAGE_MISSING", "PROJECT_POST_SEND_CONTEXT_CHANGED", "PROJECT_POST_SEND_ROUTE_UNPROVEN",
@@ -16037,7 +16101,7 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
     )],
 ])
 def test_direct_project_diagnostic_follows_call_boundaries_without_changing_custody(
-        project_wake, monkeypatch, capsys, write_fails, failure, after_click, phase_status, route_marker):
+        project_wake, monkeypatch, capsys, write_fails, failure, after_click, phase_status, route_marker, click_marker):
     f = project_wake
     f.save()
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
@@ -16073,7 +16137,7 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             note_step("T07_SEND_ENABLED")
             before_send()
             note_step("T08_CLICK_CALL")
-            note_step("T08_CLICK_RETURNED")
+            note_step(click_marker)
             reserved_record = raw_record(txn.connection)
             if route_marker is not None:
                 note_step(route_marker)
@@ -16117,6 +16181,8 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         assert evidence["reservation_id"] == reservation_id and evidence["payload_sha256"] == saved["payload_sha256"]
         log = capsys.readouterr().err
         assert re.findall(r"(T08_ROUTE_REJECT_[A-Z_]+)=", log) == ([route_marker] if route_marker else [])
+        expected_click_failure = [click_marker] if after_click and click_marker != "T08_CLICK_RETURNED" else []
+        assert re.findall(r"(T08_CLICK_(?:TIMEOUT|ELEMENT_DETACHED|ERROR|DISCONNECTED))=", log) == expected_click_failure
         serialized = json.dumps(evidence)
         assert all(private not in serialized for private in
                    (chat, "fixture-agy", "private stderr", "Private objective", "Private staged manifest text"))
@@ -16125,7 +16191,7 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         progress = phase["elapsed_ms"]
         expected_steps = {"T05_COMPOSER_READY", "T06_INSERTED", "FIXED_SETTLE_RETURNED"}
         if after_click:
-            expected_steps.update(("T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED"))
+            expected_steps.update(("T07_SEND_ENABLED", "T08_CLICK_CALL", click_marker))
         if failure is None:
             expected_steps.update(("T10_EXACT_USER", "T12_UI_FINISHED"))
         if route_marker is not None:
@@ -16135,7 +16201,7 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         if phase_status == "RETURNED":
             phase["status"] = "PROJECT_POST_SEND_ARBITRARY"
             assert not r._valid_project_wake_diagnostic(evidence, r.time_ns() // 1_000_000)
-        if route_marker is not None:
+        if route_marker is not None or click_marker != "T08_CLICK_RETURNED":
             from ai_commerce.hostops_v3 import personal
 
             now = r.time_ns() // 1_000_000
@@ -16156,11 +16222,33 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
                 },
             }
             public = personal._wake_json(personal._validate_wakehub_operational_snapshot(receipt))
-            assert route_marker in public and "https://" not in public and "Private objective" not in public
+            expected_marker = route_marker or click_marker
+            assert expected_marker in public and "https://" not in public and "Private objective" not in public
+            if click_marker != "T08_CLICK_RETURNED":
+                assert click_marker in public and "T08_CLICK_RETURNED" not in public
             path = f.journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
-            for step, wrong_phase in (("T08_ROUTE_REJECT_ARBITRARY", "NATIVE_SEND"), (route_marker, "PREFLIGHT")):
+            invalid_cases = []
+            if route_marker is not None:
+                invalid_cases.extend([
+                    ("T08_ROUTE_REJECT_ARBITRARY", "NATIVE_SEND", progress[route_marker], None),
+                    (route_marker, "PREFLIGHT", progress[route_marker], None),
+                ])
+            if click_marker != "T08_CLICK_RETURNED":
+                invalid_cases.extend([
+                    ("T08_CLICK_ARBITRARY", "NATIVE_SEND", progress[click_marker], None),
+                    (click_marker, "PREFLIGHT", progress[click_marker], None),
+                    ("T08_CLICK_RETURNED", "NATIVE_SEND", progress[click_marker], None),
+                ])
+                if phase_status in r._PROJECT_NATIVE_CLICK_FAILURES:
+                    invalid_cases.append((None, "READBACK", None, phase_status))
+            for step, wrong_phase, value, wrong_status in invalid_cases:
                 invalid = json.loads(serialized)
-                invalid["phases"][wrong_phase]["elapsed_ms"][step] = progress[route_marker]
+                if wrong_status is not None:
+                    invalid["phases"][wrong_phase] = {
+                        "observed_at_ms": now, "status": wrong_status, "elapsed_ms": {"T05_COMPOSER_READY": 1},
+                    }
+                else:
+                    invalid["phases"][wrong_phase]["elapsed_ms"][step] = value
                 with r._private_access(path, f.journal.repository_root, max_bytes=r._PROJECT_DIAGNOSTIC_LIMIT) as (
                     owner, files,
                 ):
@@ -16170,8 +16258,166 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
                 journal["project_diagnostic"] = invalid
                 with pytest.raises(personal.Denied, match="INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
                     personal._validate_wakehub_operational_snapshot(receipt)
-            with closing(sqlite3.connect(f.journal.path)) as db:
-                assert raw_record(db) == reserved_record
+            if failure is not None:
+                with closing(sqlite3.connect(f.journal.path)) as db:
+                    assert raw_record(db) == reserved_record
+
+
+@pytest.mark.parametrize("mode", ["click-timeout-after", "click-timeout-before", "detached-no-user"])
+def test_direct_project_native_click_progresses_beside_twenty_historical_unresolved_rows(
+        project_wake, request, monkeypatch, mode):
+    import sys
+    from itertools import count
+    from types import ModuleType
+
+    class FakePlaywrightError(Exception):
+        pass
+
+    class FakePlaywrightTimeoutError(FakePlaywrightError):
+        pass
+
+    fake_pkg = ModuleType("playwright")
+    fake_sync = ModuleType("playwright.sync_api")
+    fake_sync.Error = FakePlaywrightError
+    fake_sync.TimeoutError = FakePlaywrightTimeoutError
+    monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
+    monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
+
+    f = request.getfixturevalue("synthetic_project_activation")
+    doorbell = r.cdp_doorbell
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    selection = f.expected
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED"
+    browser_id = (digest([r._chrome_scope(f.owner[0], f.owner[2], chrome.sender.environment), f.desktop]),
+                  "b" * 64, 125)
+    base_demand = _seed_offline_project_demand(runtime, project_wake)
+
+    # Seed 20 historical unresolved rows: 17 SEND_RESERVED and 3 PRE_SEND.
+    for index in range(20):
+        old_demand = replace(base_demand, obligation=f"historical-unresolved-{index}")
+        runtime.journal.record_decision_demand(runtime.registration, old_demand, principal=runtime.principal)
+        with runtime.journal.locked(runtime.registration, execution_owner=runtime.principal) as (txn, _):
+            packet = r._project_packet(txn, old_demand)
+            req = r._ProjectDoorbell.compact_for_packet(
+                replace(runtime.registration.binding, chat_url=selection.project_url),
+                selection, r._ProjectReservation.id_for(packet, selection), packet,
+                continuation=r._project_wake_preview(txn.connection, runtime.registration, packet))
+            phase = "PRE_SEND" if index < 3 else "SEND_RESERVED"
+            row = r._ProjectReservation(
+                selection, phase, document=digest(["historical-doc", index]), opening=True,
+                browser=browser_id, native_staging=True, payload_sha256=r.bytes_digest(req.canonical_bytes))
+            r._write_project_wake(txn, packet, row, start=True, create_table=index == 0)
+
+    def raw_rows():
+        with closing(sqlite3.connect(runtime.journal.path)) as db:
+            return db.execute(
+                "SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) FROM project_wakes ORDER BY rowid"
+            ).fetchall()
+
+    historical_rows = raw_rows()
+    assert len(historical_rows) == 20
+    assert sorted(json.loads(row[3])["phase"] for row in historical_rows) == ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 17
+
+    fresh_demand = replace(base_demand, obligation=f"fresh-independent-{mode}")
+    runtime.journal.record_decision_demand(runtime.registration, fresh_demand, principal=runtime.principal)
+
+    uuid = "00000000-0000-0000-0000-000000000120"
+    server = f.slugged.rsplit("/", 1)[0] + "/" + uuid
+    canonical = f.link.rsplit("/", 1)[0] + "/" + uuid
+    browser_connects = []
+    click_attempts = []
+    original_inventory = doorbell._PlaywrightInventory
+
+    def tracked_inventory():
+        inv = original_inventory()
+        real_browser = inv._browser
+
+        @contextmanager
+        def counted_browser(endpoint):
+            browser_connects.append(endpoint)
+            with real_browser(endpoint) as attached:
+                yield SimpleNamespace(contexts=attached.contexts, is_connected=lambda: True)
+
+        return SimpleNamespace(_browser=counted_browser)
+
+    monkeypatch.setattr(doorbell, "_PlaywrightInventory", tracked_inventory)
+    chrome.sender.adapter.inventory = tracked_inventory()
+
+    class FreshPage:
+        url = "about:blank"
+        target_id = "c" * 32
+        clock = 2100
+        text = None
+
+        def goto(self, url, *, wait_until, timeout):
+            self.url = url
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT:
+                return self.text == args["text"]
+            if script == doorbell._INSERT:
+                self.text = args["text"]
+                return True
+            assert script == doorbell._EXISTING_USER_TURN and args["canonicalChatUrl"] == canonical
+            return doorbell._EXACT_BUBBLE_WITHOUT_REF
+
+        def evaluate_handle(self, script, args):
+            return SimpleNamespace(as_element=lambda: self)
+
+        def click(self, *, timeout):
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
+            click_attempts.append("click")
+            if mode == "click-timeout-after":
+                self.url = server
+                raise FakePlaywrightTimeoutError("Timeout 10000ms exceeded after dispatch")
+            if mode == "click-timeout-before":
+                raise FakePlaywrightTimeoutError("Timeout 10000ms exceeded before dispatch")
+            raise FakePlaywrightError("ElementHandle.click: Element is not attached to the DOM")
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
+
+    def new_page():
+        fresh = FreshPage()
+        f.context.pages.append(fresh)
+        return fresh
+
+    f.context.new_page = new_page
+    ticks = count(step=6)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_wake.project_ui)
+
+    result = r._run_project_wake(chrome, health)
+    all_rows = raw_rows()
+    assert len(all_rows) == 21
+    assert all_rows[:20] == historical_rows
+    fresh_saved = json.loads(all_rows[20][3])
+    assert click_attempts == ["click"]
+    connects_after = len(browser_connects)
+    assert connects_after == 2
+    if mode == "click-timeout-after":
+        assert (result.status, result.code) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED)
+        assert fresh_saved["phase"] == "UI_TURN_OBSERVED" and fresh_saved["chat_url"] == canonical
+    else:
+        expected_code = ("PROJECT_NATIVE_CLICK_TIMEOUT" if mode == "click-timeout-before"
+                         else "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED")
+        assert (result.status, result.code) == ("UNKNOWN_EFFECT", expected_code)
+        assert fresh_saved["phase"] == "SEND_RESERVED" and fresh_saved["chat_url"] is None
+    idle = r._run_project_wake(chrome, health)
+    assert (idle.status, idle.code, idle.replayed) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+    assert len(browser_connects) == connects_after
+    assert raw_rows() == all_rows
 
 
 @pytest.mark.parametrize("file_state", ["fresh", "expired", "malformed", "missing"])

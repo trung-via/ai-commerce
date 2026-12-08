@@ -119,6 +119,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2ebcbd42f1dbf487043492fd9985966147c47f98"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "bf2c3619aabf2068910d7e639dba5e8626101068"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -147,6 +148,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "2ebcbd42f1dbf487043492fd9985966147c47f98"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "bf2c3619aabf2068910d7e639dba5e8626101068"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -9169,15 +9171,24 @@ _PROJECT_WAKE_STEPS = (
     "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
     "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
+    "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
     "T08_SEND_DISPATCH_WITNESSED", "T08_ROUTE_REJECT_RAW_URL", "T08_ROUTE_REJECT_PATH", "T08_ROUTE_REJECT_PROJECT",
     "T08_ROUTE_REJECT_GENERIC", "T08_ROUTE_REJECT_AUTH",
     "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
 )
+_PROJECT_CLICK_FAILURE_STEPS = frozenset({
+    "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
+})
+_PROJECT_CLICK_OUTCOME_STEPS = frozenset({"T08_CLICK_RETURNED"}) | _PROJECT_CLICK_FAILURE_STEPS
+_PROJECT_NATIVE_CLICK_FAILURES = frozenset({
+    "PROJECT_NATIVE_CLICK_TIMEOUT", "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", "PROJECT_NATIVE_CLICK_ERROR",
+})
 _PROJECT_NATIVE_READBACK_FAILURES = frozenset({
     "PROJECT_USER_TURN_UNVERIFIED", "PROJECT_ALIAS_RECONCILE_REQUIRED", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
     "EXACT_CHAT_CDP_TARGET_UNPROVEN", "TARGET_PAGE_CHANGED", "PROJECT_CDP_UNAVAILABLE",
     "PROJECT_POST_SEND_PAGE_MISSING", "PROJECT_POST_SEND_CONTEXT_CHANGED", "PROJECT_POST_SEND_ROUTE_UNPROVEN",
     "PROJECT_POST_SEND_CLOCK_UNPROVEN", "PROJECT_POST_SEND_DOCUMENT_CHANGED", "PROJECT_POST_SEND_CONVERSATION_CHANGED",
+    *_PROJECT_NATIVE_CLICK_FAILURES,
 })
 _PROJECT_WAKE_PHASE_OUTCOMES = {
     "PREFLIGHT": ("READY", "HOLD", "EXCEPTION"), "STANDBY": ("READY", "HOLD", "EXCEPTION"),
@@ -9226,6 +9237,9 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
         steps = entry["elapsed_ms"]
         if ((phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
                 or "T11_BRAIN_RESPONSE" in steps
+                or len(_PROJECT_CLICK_OUTCOME_STEPS.intersection(steps)) > 1
+                or ("T08_CLICK_RETURNED" in steps and entry["status"] in _PROJECT_NATIVE_CLICK_FAILURES)
+                or ("T08_CLICK_DISCONNECTED" in steps and entry["status"] == "UI_TURN_OBSERVED")
                 or ("T12_UI_FINISHED" in steps) != (entry["status"] == "UI_TURN_OBSERVED")):
             return False
     if agy is None:
@@ -9346,7 +9360,8 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         yield record, finish
     finally:
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
-                         if ms is not None or not step.startswith("T08_ROUTE_REJECT_"))
+                         if ms is not None or (not step.startswith("T08_ROUTE_REJECT_")
+                                               and step not in _PROJECT_CLICK_FAILURE_STEPS))
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
         except Exception:
