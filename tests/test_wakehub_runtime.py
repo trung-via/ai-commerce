@@ -13727,7 +13727,7 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
 
 
 def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url, slugged_chat,
-                                     transient_url, before_click, *, fail_readback=False):
+                                     transient_url, before_click, *, fail_readback=False, settle=True):
     sent, effects, connections, reads = [], [], [], []
     doorbell = r.cdp_doorbell
     adapter_time = 0.0
@@ -13735,7 +13735,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
     def sleep(seconds):
         nonlocal adapter_time
         adapter_time += seconds
-        if page.url == transient_url:
+        if settle and page.url == transient_url:
             assert seconds == 0.1
             page.url = slugged_chat
 
@@ -13816,11 +13816,13 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
 
 
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
-@pytest.mark.parametrize(("cold_history", "fault"), [
-    (False, None), (True, None), (True, "staging"), (True, "resume"), (True, "send-readback"),
+@pytest.mark.parametrize(("cold_history", "fault", "decoration"), [
+    (False, None, None), (True, None, None), (True, "staging", None), (True, "resume", None),
+    (True, "send-readback", None),
+    (True, None, "settling"), (True, None, "persistent"), (True, None, "conflict"),
 ])
 def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
-        ordinary_project_issue, monkeypatch, cold_history, fault):
+        ordinary_project_issue, monkeypatch, cold_history, fault, decoration):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp("2026-12-05T00:00:59Z")) * 1_000_000_000)
@@ -13838,9 +13840,9 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         txn.write_chrome({"scope": scope, "process": process, "launch": None}, migrate=True)
 
-    history_size = 55 if cold_history else 52
+    history_size = 61 if decoration else 55 if cold_history else 52
     historical_click_elapsed = 6952 if cold_history else 8150
-    history = [project_issue_row(issue, index - history_size, index) for index in range(history_size)]
+    history = [project_issue_row(issue, index - history_size, min(index, 54)) for index in range(history_size)]
     admitted = history[::3]
     for index, old in enumerate(history):
         if index % 3 == 1:
@@ -13901,14 +13903,27 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     doorbell = r.cdp_doorbell
     transient_url = (selection.project_url.removesuffix("/project") + "-ai-commerce/?next=%2F#latest"
                      if cold_history else "https://chatgpt.com/loading/status?next=%2F#latest")
+    if decoration:
+        interim_chat = slugged_chat[:-1] + "8" if decoration == "conflict" else slugged_chat
+        transient_url = interim_chat + "?state=[pending]|%zz#\\latest"
+    readback_failure = {
+        "persistent": "PROJECT_USER_TURN_UNVERIFIED",
+        "conflict": "PROJECT_POST_SEND_CONVERSATION_CHANGED",
+    }.get(decoration)
+    if fault == "send-readback":
+        readback_failure = "EXACT_CHAT_CDP_TARGET_UNPROVEN"
+    reserved = []
+
     def before_click(message):
         rows = wake_rows()
-        assert rows[:-1] == original and json.loads(rows[-1][3])["phase"] == "SEND_RESERVED"
+        saved = json.loads(rows[-1][3])
+        assert rows[:-1] == original and saved["phase"] == "SEND_RESERVED" and saved["native_staging"]
         assert rows[-1][-1] == message.encode("ascii")
+        reserved.append(rows[-1])
 
     native = synthetic_native_project_browser(
         monkeypatch, selection, f.registration.binding.cdp_endpoint, chat_url, slugged_chat, transient_url,
-        before_click, fail_readback=fault == "send-readback")
+        before_click, fail_readback=fault == "send-readback", settle=decoration != "persistent")
     sent, effects, connections, reads = native.sent, native.effects, native.connections, native.reads
     page, context = native.page, native.context
 
@@ -14046,8 +14061,8 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         assert list(project_results) == ef02_polls == list(range(0, 481, 60))
         assert len(pages) == 8
     delivered = project_results.pop(540 if fault else 420)
-    if fault == "send-readback":
-        assert delivered == r.Result("UNKNOWN_EFFECT", "EXACT_CHAT_CDP_TARGET_UNPROVEN", f.registration.evidence_type)
+    if readback_failure:
+        assert delivered == r.Result("UNKNOWN_EFFECT", readback_failure, f.registration.evidence_type)
     else:
         assert (delivered.status, delivered.code, delivered.replayed) == (
             "UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, fault == "resume")
@@ -14060,7 +14075,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
             "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
     assert effects == (["stage", "click"] if fault == "resume" else ["load", "stage", "click"])
     assert len(connections) == (4 if fault == "resume" else 2)
-    assert reads == ([] if fault == "send-readback" else [slugged_chat] * 2)
+    assert reads == ([] if readback_failure else [slugged_chat] * 2)
     assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
     marker, line, guidance = message.splitlines()
@@ -14075,27 +14090,30 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     assert [decision_id for decision_id, _ in diagnostic_writes] == [manifest["decision_id"]] * (
         4 if fault == "resume" else 2)
     native = diagnostic_writes[-1][1]["NATIVE_SEND"]
-    if fault == "send-readback":
-        assert native["status"] == "EXACT_CHAT_CDP_TARGET_UNPROVEN"
-        assert "T08_CLICK_RETURNED" in native["elapsed_ms"] and "T10_EXACT_USER" not in native["elapsed_ms"]
+    if readback_failure:
+        assert native["status"] == readback_failure
+        assert "T08_CLICK_RETURNED" in native["elapsed_ms"]
+        assert not {"T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(native["elapsed_ms"])
     else:
         assert native["status"] == "UI_TURN_OBSERVED"
         assert {"T08_CLICK_RETURNED", "T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native["elapsed_ms"].keys()
-        assert not any(step.startswith("T08_ROUTE_REJECT_") for step in native["elapsed_ms"])
+    assert not any(step.startswith("T08_ROUTE_REJECT_") for step in native["elapsed_ms"])
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
         "next_action": "REVIEW", "repository": r.REPOSITORY, "issue": issue["number"], "provenance": r._ISSUE_EVIDENCE,
         "request_sha256": r.bytes_digest(issue["body"].encode()),
     }
     rows = wake_rows()
-    assert rows[:-1] == original and len(original) == (19 if cold_history else 18)
+    assert rows[:-1] == original and len(original) == (21 if decoration else 19 if cold_history else 18)
     assert manifest["decision_id"] == decision_id
     assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"],
-                           None if fault == "send-readback" else selection.chat_id(chat_url))
+                           None if readback_failure else selection.chat_id(chat_url))
     saved = json.loads(rows[-1][3])
     assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
-        "SEND_RESERVED" if fault == "send-readback" else "UI_TURN_OBSERVED",
-        None if fault == "send-readback" else "issue-turn", r.bytes_digest(message.encode("ascii")))
+        "SEND_RESERVED" if readback_failure else "UI_TURN_OBSERVED",
+        None if readback_failure else "issue-turn", r.bytes_digest(message.encode("ascii")))
+    if readback_failure:
+        assert rows[-1:] == reserved
     assert rows[-1][-1] == message.encode("ascii") and wake_rows(f.runtime().journal) == rows
     assert diagnostic_path.read_bytes() == historical_diagnostic
     with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
@@ -14597,6 +14615,7 @@ def test_current_bound_hostops_producer_requires_exact_run_and_reviewed_pair(pro
     (r._HOSTOPS_SNAPSHOT, None, r._ISSUE_ACCEPTED),
     (r._HOSTOPS_SNAPSHOT, "partial", "HOSTOPS_BOUND_RECEIPT_INVALID"),
     (r._HOSTOPS_SNAPSHOT, "mixed", "HOSTOPS_SOURCE_UNADOPTED"),
+    (r._HOSTOPS_SNAPSHOT, "mutated", "HOSTOPS_SOURCE_UNADOPTED"),
     (r._HOSTOPS_SNAPSHOT, "historical", "HOSTOPS_SOURCE_UNADOPTED"),
 ])
 def test_registered_tick_uses_composed_hostops_producer_for_observations(project_issue_supervisor, operation, fault, code):
@@ -14607,6 +14626,10 @@ def test_registered_tick_uses_composed_hostops_producer_for_observations(project
     receipt = f.publish(pin, composed_source=fault != "historical")
     if fault == "mixed":
         receipt.blobs[0]["sha"] = "9910b6f249f50dbf21110f445cb0b40d6ea56a8b"
+    elif fault == "mutated":
+        sha = receipt.blobs[1]["sha"]
+        receipt.blobs[1]["sha"] = ("0" if sha[0] != "0" else "1") + sha[1:]
+    if fault in ("mixed", "mutated"):
         pair = tuple(blob["sha"] for blob in receipt.blobs)
         assert pair not in r._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
         assert pair not in r._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS
@@ -16088,6 +16111,8 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
      "T08_CLICK_RETURNED"),
     (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_AUTH",
      "T08_CLICK_ERROR"),
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_ROUTE_REJECT_PATH",
+     "T08_CLICK_RETURNED"),
     (False, "PROJECT_NATIVE_CLICK_TIMEOUT", True, "PROJECT_NATIVE_CLICK_TIMEOUT", None, "T08_CLICK_TIMEOUT"),
     (False, "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", True, "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", None,
      "T08_CLICK_ELEMENT_DETACHED"),

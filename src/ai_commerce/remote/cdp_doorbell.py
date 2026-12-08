@@ -1526,15 +1526,15 @@ class LocalChromeDoorbellAdapter:
 
                 def post_send_observed_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN"):
                     origin = "https://chatgpt.com"
-                    # Validate the raw URL before stripping decorations for observation.
-                    # Path escapes and path parameters can obscure route segment boundaries.
-                    url_component = r"(?:[a-zA-Z0-9._~!$&'()*+,;=:@/?-]|%[a-fA-F0-9]{2})*"
-                    match = re.fullmatch(
-                        rf"https://chatgpt\.com(?P<path>/[a-zA-Z0-9._~!$&'()*+,=:@/-]*)?"
-                        rf"(?:\?{url_component})?(?:#{url_component})?", url) if type(url) is str else None
-                    if match is None:
+                    if type(url) is not str or re.search(r"[\x00-\x1f\x7f]", url):
                         raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
-                    raw_path = match["path"] or ""
+                    # Query and fragment metadata carry no conversation identity.
+                    route_prefix = re.split(r"[?#]", url, maxsplit=1)[0]
+                    if route_prefix != origin and not route_prefix.startswith(origin + "/"):
+                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
+                    raw_path = route_prefix[len(origin):]
+                    if not re.fullmatch(r"[a-zA-Z0-9._~!$&'()*+,=:@/-]*", raw_path):
+                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
                     path = raw_path.removesuffix("/")
                     segments = path.split("/")[1:]
                     if "//" in raw_path or any(segment in (".", "..") for segment in segments):
