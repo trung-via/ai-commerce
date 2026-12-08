@@ -181,14 +181,13 @@ const opaqueEnough = el => {
  }
  return true;
 };
-const authBlocked = () => visible(args.login).length || visible(args.work).length || visible(
-  'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"]'
-).length;
-const surfaceBlocked = () => visible('main').length !== 1 || visible(args.login).length ||
-  visible(args.work).length || (args.documentClock && (visible(
-    'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"], ' +
-    'main[aria-busy="true"], main [role="progressbar"]'
-  ).length || visible(
+const verificationSelector = 'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"]';
+const verificationAndActivity = readbackOnly => verificationSelector +
+  (readbackOnly ? '' : ', main[aria-busy="true"], main [role="progressbar"]');
+const authBlocked = () => visible(args.login).length || visible(args.work).length ||
+  visible(verificationSelector).length;
+const surfaceBlocked = (readbackOnly = false) => visible('main').length !== 1 || visible(args.login).length ||
+  visible(args.work).length || (args.documentClock && (visible(verificationAndActivity(readbackOnly)).length || visible(
     'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="alert"], iframe'
   ).some(el => {
     const rect = el.getBoundingClientRect();
@@ -404,16 +403,15 @@ _AGY_SURFACE_READY = "(args) => { " + _GUARD + """
    typeof inspect() !== 'string' && !matches().length;
 }"""
 _EXISTING_USER_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + """
+ const readbackOnly = args.reservedNewChat === true && args.project && args.directProject;
  if (!args.documentClock || document.readyState !== 'complete' ||
      document.querySelectorAll('*').length > 20000 ||
      (args.reservedNewChat && (!args.directProject || !args.project || !directProjectChat())) ||
-     (args.project ? (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() || surfaceBlocked() ||
+     (args.project ? (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() ||
+       surfaceBlocked(readbackOnly) ||
        !args.reservedNewChat && ![...document.querySelectorAll('nav a[href], aside a[href]')].some(
          a => a.href === args.url || a.href === args.canonicalChatUrl)) :
-       typeof inspect() === 'string') || visible(
-       'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"], ' +
-       'main[aria-busy="true"], main [role="progressbar"]'
-     ).length) return false;
+       typeof inspect() === 'string') || visible(verificationAndActivity(readbackOnly)).length) return false;
  const role = '[data-message-author-role]';
  const user = '[data-message-author-role="user"]';
  const nodes = document.querySelectorAll(`main ${role}, main [data-user-message-bubble]`);
@@ -465,7 +463,8 @@ _EXISTING_USER_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + """
 }"""
 
 _PROJECT_COMPETING_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + """
- return (args.projectHome && (!sameDocument() || !sameRoute() || surfaceBlocked() ||
+ const readbackOnly = args.reservedNewChat === true && args.project && args.directProject;
+ return (args.projectHome && (!sameDocument() || !sameRoute() || surfaceBlocked(readbackOnly) ||
    (!args.reservedNewChat && !projectMatches()))) ||
    document.readyState !== 'complete' || document.querySelectorAll('*').length > 20000 ||
    matches().length > 0 || [...document.querySelectorAll('main [data-message-author-role="user"]')].some(
