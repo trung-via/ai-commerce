@@ -8119,7 +8119,7 @@ def standing_ef02(flat05):
     i["responses"].update({api: repo, workflow_url: {"id": 19, "path": path, "state": "active"}})
     pages = {page: {"workflow_runs": []} for page in (1, 2)}
     for page, rows in pages.items():
-        i["responses"][f"{workflow_url}/runs?per_page=10&page={page}"] = rows
+        i["responses"][f"{workflow_url}/runs?per_page=10&page={page}&event=issues"] = rows
 
     def archive(run_id, artifact_id, name, files):
         stream = io.BytesIO()
@@ -8698,6 +8698,465 @@ def test_standing_ef02_reopens_cursor_and_delivers_later_source_without_a_run_fi
         "b" * 40, "c" * 40]
     assert f.s.run(3).code == "NO_EVENT"
     assert f.rows() == rows and f.ui.clicks == 2
+
+
+def _emulated_standing_ef02_runs_reader(
+    runs_prefix, mixed_history, calls, listing_requests, base_read_json, *,
+    injected_rows=(), fail_listing=(False,),
+):
+    # Static synthetic fixture emulating GitHub's 1000-result cap for event-filtered
+    # workflow run queries over one stable newest-first mixed history (not native proof).
+    def read_json(url, token, **kwargs):
+        if url.startswith(runs_prefix):
+            assert token == "fixture-read-only-token"
+            calls.append(url)
+            listing_requests.append(url)
+            if fail_listing[0]:
+                raise TimeoutError
+            query = parse_qs(urlsplit(url).query, strict_parsing=True)
+            per_page, page = int(query["per_page"][0]), int(query["page"][0])
+            if page * per_page <= 1000:
+                assert set(query) == {"per_page", "page", "event"} and query["event"] == ["issues"]
+                source_rows = [row for row in mixed_history if row.get("event") == "issues"][:1000]
+            else:
+                assert set(query) == {"per_page", "page"}
+                source_rows = mixed_history
+            start = (page - 1) * per_page
+            page_rows = [dict(row) for row in source_rows[start:start + per_page]]
+            if page == 1 and injected_rows:
+                page_rows = ([dict(row) for row in injected_rows] + page_rows)[:per_page]
+            return {"workflow_runs": page_rows}
+        return base_read_json(url, token, **kwargs)
+
+    return staticmethod(read_json)
+
+
+def test_project_ef02_filters_runs_by_issues_event_and_recovers_legacy_cursor(project_ef02_ingress, monkeypatch):
+    f = project_ef02_ingress
+    already = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+    runs_prefix = f.api + "/actions/workflows/19/runs?"
+    listing_requests = []
+    mixed_history = [already.run]
+    injected_rows = []
+    fail_listing = [False]
+
+    monkeypatch.setattr(
+        r.GitHubRestArtifactAuthority, "_read_json",
+        _emulated_standing_ef02_runs_reader(
+            runs_prefix, mixed_history, f.calls, listing_requests, base_read_json,
+            injected_rows=injected_rows, fail_listing=fail_listing,
+        ),
+    )
+
+    assert f.tick().code == "CHROME_NOT_READY"
+    journal, registration, owner = f.runtime.journal, f.runtime.registration, f.runtime.principal
+    pin = r._project_ef02_scope(registration, f.raw["ui_delivery"][r._STANDING_EF02])
+    already_identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 19, 1)
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        already_decision_id, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        already_demand = journal._read_decision_demand(db, already_decision_id)
+        already_source = db.execute(
+            "SELECT source_event FROM execution_source_events WHERE source_key=?", (already_identity.key,)).fetchone()
+        frozen_packet = r._project_packet(txn, already_demand)
+        frozen = r._ProjectReservation(f.runtime.project, "SEND_RESERVED", document="d" * 64,
+                                       payload_sha256="e" * 64)
+        r._write_project_wake(txn, frozen_packet, frozen, start=True, create_table=True)
+        txn.write_standing_cursor({"scope": pin, "page": 1, "offset": 8})
+    already_run_calls = f.calls.count(f.api + "/actions/runs/19")
+
+    # Add later runs after freezing `already` because the fixture shares `fixture-attempt`'s candidate branch ref.
+    injected_comment = f.add(116, "e" * 40, statuses=("EXECUTION_UNKNOWN",))
+    injected_dispatch = f.add(117, "f" * 40, statuses=("EXECUTION_UNKNOWN",))
+    later = f.add(22, "d" * 40, statuses=("CANDIDATE_READY",))
+    skipped_issue = f.skip(21, later.issue)
+
+    comment_runs = [
+        {**later.run, "id": run_id, "event": "issue_comment",
+         "conclusion": "skipped" if run_id % 2 else "success",
+         "display_title": f"{later.issue['title']} (#{later.issue['number']}, created)"}
+        for run_id in range(101, 113)
+    ]
+    dispatch_run = {**later.run, "id": 113, "event": "workflow_dispatch"}
+    unrelated_run = {**later.run, "id": 114, "display_title": "[OTHER] unrelated (#99, opened)"}
+    queued_run = {**later.run, "id": 115, "status": "queued"}
+    mixed_history[:] = [
+        *comment_runs[:6], unrelated_run, queued_run, skipped_issue,
+        *comment_runs[6:], dispatch_run, already.run, later.run,
+    ]
+
+    # Transient listing read failure keeps legacy cursor and frozen reservation intact.
+    fail_listing[0] = True
+    try:
+        assert f.tick().code == "GITHUB_READ_RETRY_EXHAUSTED"
+    finally:
+        fail_listing[0] = False
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0]) == {
+            "scope": pin, "page": 1, "offset": 8}
+        assert db.execute("SELECT record FROM project_wakes").fetchall() == [(frozen.record(),)]
+
+    # Legacy out-of-range offset on the shortened filtered page 1 wraps to (1, 0).
+    before = len(f.calls)
+    wrapped = f.tick()
+    assert (wrapped.status, wrapped.code) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
+    assert len(f.calls) - before == 3
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=1&event=issues")
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0]) == {
+            "scope": pin, "page": 1, "offset": 0}
+
+    # Legacy high page whose filtered page is empty also wraps to (1, 0).
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_standing_cursor({"scope": pin, "page": 2, "offset": 7})
+    before = len(f.calls)
+    wrapped = f.tick()
+    assert (wrapped.status, wrapped.code) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
+    assert len(f.calls) - before == 3
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=2&event=issues")
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0]) == {
+            "scope": pin, "page": 1, "offset": 0}
+
+    # Misbehaving API injecting non-issues rows is still blocked by the response guard,
+    # while valid eligible skipped/reconcile behavior and later eligible discovery remain intact.
+    injected_rows[:] = [
+        {**injected_comment.run, "event": "issue_comment"},
+        {**injected_dispatch.run, "event": "workflow_dispatch"},
+    ]
+    before = len(f.calls)
+    assert f.tick().code == "PROJECT_EF02_SKIP_RECONCILE_REQUIRED"
+    assert len(f.calls) - before <= 16
+
+    before = len(f.calls)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert len(f.calls) - before <= 16
+    assert f.calls.count(f.api + "/actions/runs/19") == already_run_calls
+
+    for _ in range(3):
+        before = len(f.calls)
+        assert f.tick().code == "CHROME_NOT_READY"
+        assert len(f.calls) - before <= 16
+
+    assert all(parse_qs(urlsplit(url).query, strict_parsing=True).get("event") == ["issues"]
+               for url in listing_requests)
+    assert all(f"/runs/{run_id}" not in url for run_id in range(101, 118) for url in f.calls)
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (2,)
+        assert db.execute("SELECT run_id FROM execution_attempts ORDER BY run_id").fetchall() == [(19,), (22,)]
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+        assert journal._read_decision_demand(db, already_decision_id) == already_demand
+        assert db.execute(
+            "SELECT source_event FROM execution_source_events WHERE source_key=?",
+            (already_identity.key,)).fetchone() == already_source
+        assert db.execute("SELECT record FROM project_wakes").fetchall() == [(frozen.record(),)]
+        assert journal._read_continuity_packet(db, frozen_packet.packet_id) == frozen_packet
+
+
+def test_standing_ef02_filters_runs_by_issues_event_and_recovers_legacy_cursor(standing_ef02, monkeypatch):
+    f = standing_ef02
+    first = f.standing.add(17, "b" * 40)
+    later = f.standing.add(18, "c" * 40)
+    injected_comment = f.standing.add(116, "e" * 40)
+    injected_dispatch = f.standing.add(117, "f" * 40)
+
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+    runs_prefix = f.sources.root_url + "/actions/workflows/19/runs?"
+    listing_requests = []
+    comment_runs = [
+        {**first.run, "id": run_id, "event": "issue_comment",
+         "conclusion": "skipped" if run_id % 2 else "success"}
+        for run_id in range(101, 113)
+    ]
+    dispatch_run = {**first.run, "id": 113, "event": "workflow_dispatch"}
+    mixed_history = [*comment_runs, dispatch_run, first.run]
+    injected_rows = [
+        {**injected_comment.run, "event": "issue_comment"},
+        {**injected_dispatch.run, "event": "workflow_dispatch"},
+    ]
+
+    monkeypatch.setattr(
+        r.GitHubRestArtifactAuthority, "_read_json",
+        _emulated_standing_ef02_runs_reader(
+            runs_prefix, mixed_history, f.i["calls"], listing_requests, base_read_json,
+            injected_rows=injected_rows,
+        ),
+    )
+
+    observed = "LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED"
+    assert f.s.run().code == observed
+    first_row = f.rows()[first.event["event_id"]]
+
+    # Simulate a newer eligible run at the head of page 1 while a legacy mixed-list cursor
+    # points past the shortened filtered list.
+    mixed_history.insert(0, later.run)
+    with r.Journal(f.s.path, f.i["root"]).locked(f.i["registration"]) as (txn, data):
+        txn.write_standing_cursor({**data["standing_ef02_cursor"], "page": 3, "offset": 5})
+
+    assert f.s.run().code == "NO_EVENT"
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=3&event=issues")
+    with closing(sqlite3.connect(f.s.path)) as db:
+        cursor = json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0])
+    assert (cursor["page"], cursor["offset"]) == (1, 0)
+
+    assert f.s.run().code == observed
+    rows = f.rows()
+    assert rows[first.event["event_id"]] == first_row
+    assert [rows[event["event_id"]]["event"]["source_sha"] for event in (first.event, later.event)] == [
+        "b" * 40, "c" * 40]
+    assert f.s.run(3).code == "NO_EVENT"
+    assert f.rows() == rows and f.ui.clicks == 2
+    assert all(parse_qs(urlsplit(url).query, strict_parsing=True).get("event") == ["issues"]
+               for url in listing_requests)
+    assert all(f"/runs/{run_id}" not in url for run_id in (*range(101, 114), 116, 117) for url in f.i["calls"])
+
+
+def test_project_ef02_resumes_unfiltered_after_filtered_cap_1000(project_ef02_ingress, monkeypatch):
+    """Static synthetic fixture proof for page 99/100/101 cap-1000 fallback (not native proof)."""
+    f = project_ef02_ingress
+    overlap = f.add(20, "c" * 40, statuses=("EXECUTION_UNKNOWN",))
+    comment_101 = f.add(116, "e" * 40, statuses=("EXECUTION_UNKNOWN",))
+    dispatch_101 = f.add(117, "f" * 40, statuses=("EXECUTION_UNKNOWN",))
+    older = f.add(22, "d" * 40, statuses=("CANDIDATE_READY",))
+    beyond_cutoff = f.add(23, "b" * 40, statuses=("EXECUTION_UNKNOWN",))
+
+    def synthetic_issue(run_id, *, queued=True, created_at="2026-11-16T03:00:00Z"):
+        row = {**overlap.run, "id": run_id, "created_at": created_at}
+        if queued:
+            row["status"] = "queued"
+        else:
+            row["display_title"] = f"[OTHER] unrelated (#{run_id}, opened)"
+        return row
+
+    def synthetic_non_issue(run_id, *, event="issue_comment"):
+        return {
+            **overlap.run, "id": run_id, "event": event,
+            "conclusion": "skipped" if run_id % 2 else "success",
+            "display_title": f"{overlap.issue['title']} (#{overlap.issue['number']}, created)",
+        }
+
+    # First 1000 unfiltered rows hold 6 interleaved non-issue rows and 994 synthetic issue rows.
+    # Unfiltered page 101 starts at index 1000: wrong-event rows, overlap (filtered index 994 on
+    # page 100), 5 synthetic issues (filtered indices 995..999), older (filtered index 1000, outside
+    # the 1000-row filtered cap), and one synthetic tail row; page 102 starts older than not_before.
+    mixed_history = [
+        *(synthetic_non_issue(2000 + idx) for idx in range(5)),
+        synthetic_non_issue(2005, event="workflow_dispatch"),
+        *(synthetic_issue(3000 + idx, queued=bool(idx % 2)) for idx in range(994)),
+        {**comment_101.run, "event": "issue_comment"},
+        {**dispatch_101.run, "event": "workflow_dispatch"},
+        overlap.run,
+        *(synthetic_issue(5000 + idx, queued=bool(idx % 2)) for idx in range(5)),
+        older.run,
+        synthetic_issue(5005, queued=True),
+        synthetic_issue(5006, queued=True, created_at="2026-11-14T23:59:59Z"),
+        beyond_cutoff.run,
+    ]
+    assert sum(1 for row in mixed_history if row["event"] == "issues") > 1000
+
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+    runs_prefix = f.api + "/actions/workflows/19/runs?"
+    listing_requests = []
+    fail_listing = [False]
+    monkeypatch.setattr(
+        r.GitHubRestArtifactAuthority, "_read_json",
+        _emulated_standing_ef02_runs_reader(
+            runs_prefix, mixed_history, f.calls, listing_requests, base_read_json,
+            fail_listing=fail_listing,
+        ),
+    )
+
+    journal, registration, owner = f.runtime.journal, f.runtime.registration, f.runtime.principal
+    pin = r._project_ef02_scope(registration, f.raw["ui_delivery"][r._STANDING_EF02])
+
+    def read_cursor():
+        with closing(sqlite3.connect(journal.path)) as db:
+            return json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0])
+
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_standing_cursor({"scope": pin, "page": 99, "offset": 0})
+
+    # Full filtered page 99 advances to filtered page 100 without extra reads.
+    before_calls, before_listings = len(f.calls), len(listing_requests)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert (len(f.calls) - before_calls, len(listing_requests) - before_listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=99&event=issues")
+    assert read_cursor() == {"scope": pin, "page": 100, "offset": 0}
+
+    # Filtered page 100 admits `overlap` once and persists offset 5.
+    before_calls, before_listings = len(f.calls), len(listing_requests)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert len(listing_requests) - before_listings == 1 and len(f.calls) - before_calls <= 16
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=100&event=issues")
+    assert read_cursor() == {"scope": pin, "page": 100, "offset": 5}
+    overlap_run_calls = f.calls.count(f.api + "/actions/runs/20")
+    assert overlap_run_calls > 0
+
+    # Remaining rows of full filtered page 100 advance to unfiltered page 101.
+    before_calls, before_listings = len(f.calls), len(listing_requests)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert (len(f.calls) - before_calls, len(listing_requests) - before_listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=100&event=issues")
+    assert read_cursor() == {"scope": pin, "page": 101, "offset": 0}
+
+    # Transient listing failure on unfiltered page 101 preserves the persisted cursor.
+    fail_listing[0] = True
+    try:
+        assert f.tick().code == "GITHUB_READ_RETRY_EXHAUSTED"
+    finally:
+        fail_listing[0] = False
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+    assert read_cursor() == {"scope": pin, "page": 101, "offset": 0}
+
+    # Unfiltered page 101 skips wrong-event rows, deduplicates `overlap`, and admits `older` once.
+    before_calls, before_listings = len(f.calls), len(listing_requests)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert len(listing_requests) - before_listings == 1 and len(f.calls) - before_calls <= 16
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+    assert read_cursor() == {"scope": pin, "page": 101, "offset": 9}
+    assert f.calls.count(f.api + "/actions/runs/20") == overlap_run_calls
+    older_run_calls = f.calls.count(f.api + "/actions/runs/22")
+    assert older_run_calls > 0
+
+    # Full unfiltered page 101 advances to unfiltered page 102.
+    before_calls, before_listings = len(f.calls), len(listing_requests)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert (len(f.calls) - before_calls, len(listing_requests) - before_listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+    assert read_cursor() == {"scope": pin, "page": 102, "offset": 0}
+
+    # Unfiltered page 102 stops early on `not_before` and wraps to (1, 0) without reading `beyond_cutoff`.
+    before_calls, before_listings = len(f.calls), len(listing_requests)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert (len(f.calls) - before_calls, len(listing_requests) - before_listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=102")
+    assert read_cursor() == {"scope": pin, "page": 1, "offset": 0}
+
+    # Revisiting unfiltered page 101 deduplicates both admitted runs without re-reading them.
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_standing_cursor({"scope": pin, "page": 101, "offset": 0})
+    before_calls, before_listings = len(f.calls), len(listing_requests)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert (len(f.calls) - before_calls, len(listing_requests) - before_listings) == (3, 1)
+    assert read_cursor() == {"scope": pin, "page": 102, "offset": 0}
+    assert f.calls.count(f.api + "/actions/runs/20") == overlap_run_calls
+    assert f.calls.count(f.api + "/actions/runs/22") == older_run_calls
+
+    read_run_ids = {int(match.group(1)) for url in f.calls if (match := re.search(r"/actions/runs/(\d+)", url))}
+    assert read_run_ids == {20, 22}
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (2,)
+        assert db.execute("SELECT run_id FROM execution_attempts ORDER BY run_id").fetchall() == [(20,), (22,)]
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+
+
+def test_standing_ef02_source_cap_1000_boundaries_and_wraps(project_ef02_ingress, monkeypatch):
+    """Static source-level boundary proof on shared GitHubEventSource.next_standing_event."""
+    f = project_ef02_ingress
+    last_of_1000 = f.add(25, "b" * 40)
+    after_cutoff = f.add(26, "c" * 40)
+
+    def synthetic_issue(run_id, *, created_at="2026-11-16T03:00:00Z"):
+        return {**last_of_1000.run, "id": run_id, "status": "queued", "created_at": created_at}
+
+    def synthetic_comment(run_id):
+        return {**last_of_1000.run, "id": run_id, "event": "issue_comment"}
+
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+    runs_prefix = f.api + "/actions/workflows/19/runs?"
+    listing_requests = []
+    mixed_history = []
+    monkeypatch.setattr(
+        r.GitHubRestArtifactAuthority, "_read_json",
+        _emulated_standing_ef02_runs_reader(
+            runs_prefix, mixed_history, f.calls, listing_requests, base_read_json,
+        ),
+    )
+
+    def scan(cursor, delivered=()):
+        before_calls, before_listings = len(f.calls), len(listing_requests)
+        source = r._compose_standing_ef02_source(f.reopen())
+        selected = source.next_standing_event(cursor, set(delivered))
+        return selected, len(f.calls) - before_calls, len(listing_requests) - before_listings
+
+    # Short filtered page 99 wraps to (1, 0).
+    mixed_history[:] = [*(synthetic_comment(2000 + i) for i in range(20)),
+                        *(synthetic_issue(3000 + i) for i in range(985))]
+    cursor = {"page": 99, "offset": 0}
+    selected, calls, listings = scan(cursor)
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=99&event=issues")
+    assert cursor == {"page": 1, "offset": 0}
+
+    # Short filtered page 100 wraps to (1, 0) without querying page 101.
+    mixed_history[:] = [*(synthetic_comment(2000 + i) for i in range(20)),
+                        *(synthetic_issue(3000 + i) for i in range(995))]
+    cursor = {"page": 100, "offset": 0}
+    selected, calls, listings = scan(cursor)
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=100&event=issues")
+    assert cursor == {"page": 1, "offset": 0}
+
+    # Exact 1000 issues: 1000th eligible row is selected on filtered page 100, full page 100
+    # advances to unfiltered page 101, and empty unfiltered page 101 wraps to (1, 0).
+    mixed_history[:] = [*(synthetic_issue(3000 + i) for i in range(999)), last_of_1000.run]
+    cursor = {"page": 100, "offset": 0}
+    selected, calls, listings = scan(cursor)
+    assert selected is not None and selected.event_id == last_of_1000.event["event_id"]
+    assert listings == 1 and calls <= 16
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=100&event=issues")
+    assert cursor == {"page": 100, "offset": 10}
+    last_identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 25, 1)
+    last_run_calls = f.calls.count(f.api + "/actions/runs/25")
+
+    selected, calls, listings = scan(cursor, {last_identity.key})
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=100&event=issues")
+    assert cursor == {"page": 101, "offset": 0}
+
+    selected, calls, listings = scan(cursor, {last_identity.key})
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+    assert cursor == {"page": 1, "offset": 0}
+
+    # Exact 1000 issues with 10 interleaved comments: unfiltered page 101 overlaps `last_of_1000`
+    # (deduplicated), advances to page 102, and empty unfiltered page 102 wraps to (1, 0).
+    mixed_history[:] = [*(synthetic_comment(2000 + i) for i in range(10)),
+                        *(synthetic_issue(3000 + i) for i in range(999)), last_of_1000.run]
+    cursor = {"page": 101, "offset": 0}
+    selected, calls, listings = scan(cursor, {last_identity.key})
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+    assert cursor == {"page": 102, "offset": 0}
+    assert f.calls.count(f.api + "/actions/runs/25") == last_run_calls
+
+    selected, calls, listings = scan(cursor, {last_identity.key})
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=102")
+    assert cursor == {"page": 1, "offset": 0}
+
+    # Short unfiltered page 101 wraps to (1, 0).
+    mixed_history[:] = [*(synthetic_issue(3000 + i) for i in range(1000)),
+                        *(synthetic_comment(2100 + i) for i in range(3))]
+    cursor = {"page": 101, "offset": 0}
+    selected, calls, listings = scan(cursor)
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+    assert cursor == {"page": 1, "offset": 0}
+
+    # Older than `not_before` stops early on unfiltered page 101 without reading `after_cutoff`.
+    mixed_history[:] = [*(synthetic_issue(3000 + i) for i in range(1000)),
+                        synthetic_issue(4000, created_at="2026-11-14T23:59:59Z"), after_cutoff.run]
+    cursor = {"page": 101, "offset": 0}
+    selected, calls, listings = scan(cursor)
+    assert selected is None and (calls, listings) == (3, 1)
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+    assert cursor == {"page": 1, "offset": 0}
+    assert all("/actions/runs/26" not in url for url in f.calls)
 
 
 @pytest.mark.parametrize("flat05", ["protected"], indirect=True)
@@ -13958,7 +14417,7 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
     monkeypatch.setattr(r._ProjectWakeDiagnostic, "_publish", record_diagnostic)
     ef02_root = issue["repository_url"]
     ef02_workflow = f"{ef02_root}/actions/workflows/{ef02_workflow_id}"
-    ef02_listing = ef02_workflow + f"/runs?per_page={r._STANDING_EF02_PAGE_SIZE}&page=1"
+    ef02_listing = ef02_workflow + f"/runs?per_page={r._STANDING_EF02_PAGE_SIZE}&page=1&event=issues"
     ef02_replies = {
         ef02_root: dict(f.repo, default_branch="main"),
         ef02_workflow: {"id": ef02_workflow_id, "path": r._HOSTOPS_WORKFLOW, "state": "active"},

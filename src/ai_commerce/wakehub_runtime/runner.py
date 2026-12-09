@@ -892,7 +892,10 @@ class GitHubEventSource:
         scope = self.standing
         size = _STANDING_EF02_PAGE_SIZE
         page, offset = cursor["page"], cursor["offset"]
-        listing = self.reader.read_json(f"{workflow_url}/runs?per_page={size}&page={page}", token)
+        listing_url = f"{workflow_url}/runs?per_page={size}&page={page}"
+        if page * size <= 1000:
+            listing_url += "&event=issues"
+        listing = self.reader.read_json(listing_url, token)
         runs = listing.get("workflow_runs")
         _require(type(runs) is list and len(runs) <= size, "RUN_LIST_INVALID")
         for index in range(offset, len(runs)):
