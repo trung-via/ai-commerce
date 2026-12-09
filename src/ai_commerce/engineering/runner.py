@@ -641,6 +641,29 @@ def _provider_events(data: bytes, *, require_complete: bool = False) -> list[dic
     return events if events and all(isinstance(event, dict) for event in events) else None
 
 
+def _agy_effort_rejected(stdout: bytes, stderr: bytes, selection: ExecutorSelection) -> bool:
+    """Recognize the witnessed AGY pre-turn selector rejection, not generic errors.
+
+    The caller must separately prove normal exit and unchanged source.
+    A partial stream, nonzero usage, or mismatched selector remains unknown.
+    """
+    events = _provider_events(stdout, require_complete=True)
+    if not events or len(events) != 1:
+        return False
+    event = events[0]
+    message = (f'invalid model selection (--model "{selection.model}" --effort "{selection.effort}"): '
+               f'--effort is not supported for model "{selection.model}"')
+    usage = event.get("usage")
+    return (event.get("status") == "ERROR" and event.get("finished_reason") == "error"
+            and event.get("conversation_id") == "" and event.get("response") == ""
+            and type(event.get("num_turns")) is int and event["num_turns"] == 0
+            and event.get("error") == message
+            and stderr.decode("utf-8", "replace").strip() == "error: " + message
+            and isinstance(usage, dict)
+            and all(type(usage.get(key)) is int and usage[key] == 0 for key in (
+                "input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")))
+
+
 def _provider_completed(data: bytes, executor: str) -> bool:
     events = _provider_events(data, require_complete=True)
     if not events:
@@ -956,7 +979,13 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
     # Never overwrite EXECUTOR_INTERRUPTED with a recoverable provider status.
     if (problem is None and inv["executor_exit_code"] is not None
             and inv["status"] != "EXECUTION_UNKNOWN"):
-        problem = _provider_problem(out) or _provider_problem(err)
+        if (selection.executor == "antigravity" and inv["executor_exit_code"] == 1
+                and after == before and "--effort" in command
+                and _agy_effort_rejected(out, err, selection)):
+            problem = ("MODEL_UNSUPPORTED", "AGY_MODEL_EFFORT_UNSUPPORTED")
+            inv["provider_failure_observed"] = problem[0]
+        else:
+            problem = _provider_problem(out) or _provider_problem(err)
     if problem:
         inv.update(status=problem[0], error_code=problem[1])
         return

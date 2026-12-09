@@ -78,6 +78,75 @@ def test_commands_exact_and_no_automatic_fallback(tmp_path):
     assert a[0] == "agy" and "--print" in a and a[a.index("--effort") + 1] == "high" and stdin is None
 
 
+@pytest.mark.parametrize("model,effort", [
+    ("gemini-4-neon-high", "high"),
+    ("gemini-4-neon-xhigh", "xhigh"),
+    ("gemini-4-neon-medium", "medium"),
+    ("gemini-4-neon-low", "low"),
+    ("gemini-4-carbon-medium", "medium"),
+    ("gemini-4-hydrogen-xhigh", "xhigh"),
+    ("claude-opus-5-5-high", "high"),
+])
+def test_agy_effort_qualified_model_uses_exact_selector(tmp_path, model, effort):
+    argv, stdin = command_for(ExecutorSelection("antigravity", model, effort), tmp_path, "change")
+    assert argv[argv.index("--model") + 1] == model
+    assert "--effort" not in argv
+    assert argv[argv.index("--mode") + 1] == "accept-edits"
+    assert argv[argv.index("--output-format") + 1] == "json"
+    assert stdin is None
+
+
+def test_agy_qualified_selector_mismatched_effort_rejected(tmp_path):
+    with pytest.raises(ValueError, match="AGY_MODEL_EFFORT_MISMATCH"):
+        command_for(ExecutorSelection("antigravity", "gemini-4-neon-high", "low"),
+                    tmp_path, "change")
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("exact", "MODEL_UNSUPPORTED"),
+    ("changed_source", "EXECUTION_UNKNOWN"),
+    ("nonzero_usage", "EXECUTION_UNKNOWN"),
+    ("mismatched_selector", "EXECUTION_UNKNOWN"),
+    ("interrupted", "EXECUTION_UNKNOWN"),
+])
+def test_agy_effort_rejection_requires_matching_zero_turn_and_unchanged_source(tmp_path, monkeypatch, case, expected):
+    monkeypatch.delenv("AI_COMMERCE_EF01_AGY_STREAM_PROFILE", raising=False)
+    repo = _repo(tmp_path)
+    model = "gemini-4-neon"
+    error_model = "other-model" if case == "mismatched_selector" else model
+    message = (f'invalid model selection (--model "{error_model}" --effort "high"): '
+               f'--effort is not supported for model "{error_model}"')
+    usage = dict(input_tokens=0, output_tokens=0, thinking_tokens=0,
+                 cache_read_tokens=0, total_tokens=0)
+    if case == "nonzero_usage":
+        usage.update(input_tokens=1, total_tokens=1)
+    payload = dict(conversation_id="", status="ERROR", response="", error=message,
+                   duration_seconds=0, num_turns=0, usage=usage, finished_reason="error")
+    mutate = "Path('README.md').write_text('partial', encoding='utf-8')" if case == "changed_source" else ""
+    binary = _fake_binary(tmp_path, "mock-agy-rejected", "\n".join([
+        "import sys",
+        "from pathlib import Path",
+        mutate,
+        f"print({json.dumps(payload)!r})",
+        f"print({'error: ' + message!r}, file=sys.stderr)",
+        f"sys.exit({130 if case == 'interrupted' else 1})",
+    ]))
+    result = execute_attempt(repo=repo, output_dir=tmp_path / "evidence",
+                             work_id="EF01-test", attempt_id="agy-rejected",
+                             selection=ExecutorSelection("antigravity", model, "high"),
+                             instruction="change README.md",
+                             verify_argv=[sys.executable, "-c", "raise AssertionError('must not verify')"],
+                             allowed_prefixes=["README.md"], antigravity_bin=binary)
+    assert result["status"] == expected
+    assert result["verify_completed"] is False
+    if case == "exact":
+        assert result["error_code"] == "AGY_MODEL_EFFORT_UNSUPPORTED"
+        assert result["changed_files"] == []
+    assert result["provider_return_determinate"] is False
+    boundary = json.loads((tmp_path / "evidence" / "provider_boundary.json").read_text())
+    assert boundary["replay_authorized"] is False
+
+
 @pytest.mark.parametrize("executor", ["codex", "antigravity"])
 def test_both_executor_subprocesses_and_normalized_result(tmp_path, executor):
     repo = _repo(tmp_path)
