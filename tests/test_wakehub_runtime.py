@@ -8119,7 +8119,7 @@ def standing_ef02(flat05):
     i["responses"].update({api: repo, workflow_url: {"id": 19, "path": path, "state": "active"}})
     pages = {page: {"workflow_runs": []} for page in (1, 2)}
     for page, rows in pages.items():
-        i["responses"][f"{workflow_url}/runs?per_page=10&page={page}"] = rows
+        i["responses"][f"{workflow_url}/runs?per_page=10&page={page}&event=issues"] = rows
 
     def archive(run_id, artifact_id, name, files):
         stream = io.BytesIO()
@@ -8698,6 +8698,211 @@ def test_standing_ef02_reopens_cursor_and_delivers_later_source_without_a_run_fi
         "b" * 40, "c" * 40]
     assert f.s.run(3).code == "NO_EVENT"
     assert f.rows() == rows and f.ui.clicks == 2
+
+
+def test_project_ef02_filters_runs_by_issues_event_and_recovers_legacy_cursor(project_ef02_ingress, monkeypatch):
+    f = project_ef02_ingress
+    already = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+    runs_prefix = f.api + "/actions/workflows/19/runs?"
+    listing_requests = []
+    mixed_history = [already.run]
+    injected_rows = []
+    fail_listing = [False]
+
+    def filtered_read_json(url, token, **kwargs):
+        if url.startswith(runs_prefix):
+            assert token == "fixture-read-only-token"
+            f.calls.append(url)
+            listing_requests.append(url)
+            if fail_listing[0]:
+                raise TimeoutError
+            query = parse_qs(urlsplit(url).query, strict_parsing=True)
+            assert query.get("event") == ["issues"]
+            per_page, page = int(query["per_page"][0]), int(query["page"][0])
+            filtered = [dict(row) for row in mixed_history if row.get("event") == query["event"][0]]
+            start = (page - 1) * per_page
+            page_rows = filtered[start:start + per_page]
+            if page == 1 and injected_rows:
+                page_rows = (list(injected_rows) + page_rows)[:per_page]
+            return {"workflow_runs": page_rows}
+        return base_read_json(url, token, **kwargs)
+
+    monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json", staticmethod(filtered_read_json))
+
+    assert f.tick().code == "CHROME_NOT_READY"
+    journal, registration, owner = f.runtime.journal, f.runtime.registration, f.runtime.principal
+    pin = r._project_ef02_scope(registration, f.raw["ui_delivery"][r._STANDING_EF02])
+    already_identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 19, 1)
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        already_decision_id, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        already_demand = journal._read_decision_demand(db, already_decision_id)
+        already_source = db.execute(
+            "SELECT source_event FROM execution_source_events WHERE source_key=?", (already_identity.key,)).fetchone()
+        frozen_packet = r._project_packet(txn, already_demand)
+        frozen = r._ProjectReservation(f.runtime.project, "SEND_RESERVED", document="d" * 64,
+                                       payload_sha256="e" * 64)
+        r._write_project_wake(txn, frozen_packet, frozen, start=True, create_table=True)
+        txn.write_standing_cursor({"scope": pin, "page": 1, "offset": 8})
+    already_run_calls = f.calls.count(f.api + "/actions/runs/19")
+
+    # Add later runs after freezing `already` because the fixture shares `fixture-attempt`'s candidate branch ref.
+    injected_comment = f.add(116, "e" * 40, statuses=("EXECUTION_UNKNOWN",))
+    injected_dispatch = f.add(117, "f" * 40, statuses=("EXECUTION_UNKNOWN",))
+    later = f.add(22, "d" * 40, statuses=("CANDIDATE_READY",))
+    skipped_issue = f.skip(21, later.issue)
+
+    comment_runs = [
+        {**later.run, "id": run_id, "event": "issue_comment",
+         "conclusion": "skipped" if run_id % 2 else "success",
+         "display_title": f"{later.issue['title']} (#{later.issue['number']}, created)"}
+        for run_id in range(101, 113)
+    ]
+    dispatch_run = {**later.run, "id": 113, "event": "workflow_dispatch"}
+    unrelated_run = {**later.run, "id": 114, "display_title": "[OTHER] unrelated (#99, opened)"}
+    queued_run = {**later.run, "id": 115, "status": "queued"}
+    mixed_history[:] = [
+        *comment_runs[:6], unrelated_run, queued_run, skipped_issue,
+        *comment_runs[6:], dispatch_run, already.run, later.run,
+    ]
+
+    # Transient listing read failure keeps legacy cursor and frozen reservation intact.
+    fail_listing[0] = True
+    try:
+        assert f.tick().code == "GITHUB_READ_RETRY_EXHAUSTED"
+    finally:
+        fail_listing[0] = False
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0]) == {
+            "scope": pin, "page": 1, "offset": 8}
+        assert db.execute("SELECT record FROM project_wakes").fetchall() == [(frozen.record(),)]
+
+    # Legacy out-of-range offset on the shortened filtered page 1 wraps to (1, 0).
+    before = len(f.calls)
+    wrapped = f.tick()
+    assert (wrapped.status, wrapped.code) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
+    assert len(f.calls) - before == 3
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=1&event=issues")
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0]) == {
+            "scope": pin, "page": 1, "offset": 0}
+
+    # Legacy high page whose filtered page is empty also wraps to (1, 0).
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_standing_cursor({"scope": pin, "page": 2, "offset": 7})
+    before = len(f.calls)
+    wrapped = f.tick()
+    assert (wrapped.status, wrapped.code) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
+    assert len(f.calls) - before == 3
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=2&event=issues")
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0]) == {
+            "scope": pin, "page": 1, "offset": 0}
+
+    # Misbehaving API injecting non-issues rows is still blocked by the response guard,
+    # while valid eligible skipped/reconcile behavior and later eligible discovery remain intact.
+    injected_rows[:] = [
+        {**injected_comment.run, "event": "issue_comment"},
+        {**injected_dispatch.run, "event": "workflow_dispatch"},
+    ]
+    before = len(f.calls)
+    assert f.tick().code == "PROJECT_EF02_SKIP_RECONCILE_REQUIRED"
+    assert len(f.calls) - before <= 16
+
+    before = len(f.calls)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert len(f.calls) - before <= 16
+    assert f.calls.count(f.api + "/actions/runs/19") == already_run_calls
+
+    for _ in range(3):
+        before = len(f.calls)
+        assert f.tick().code == "CHROME_NOT_READY"
+        assert len(f.calls) - before <= 16
+
+    assert all(parse_qs(urlsplit(url).query, strict_parsing=True).get("event") == ["issues"]
+               for url in listing_requests)
+    assert all(f"/runs/{run_id}" not in url for run_id in range(101, 118) for url in f.calls)
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (2,)
+        assert db.execute("SELECT run_id FROM execution_attempts ORDER BY run_id").fetchall() == [(19,), (22,)]
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+        assert journal._read_decision_demand(db, already_decision_id) == already_demand
+        assert db.execute(
+            "SELECT source_event FROM execution_source_events WHERE source_key=?",
+            (already_identity.key,)).fetchone() == already_source
+        assert db.execute("SELECT record FROM project_wakes").fetchall() == [(frozen.record(),)]
+        assert journal._read_continuity_packet(db, frozen_packet.packet_id) == frozen_packet
+
+
+def test_standing_ef02_filters_runs_by_issues_event_and_recovers_legacy_cursor(standing_ef02, monkeypatch):
+    f = standing_ef02
+    first = f.standing.add(17, "b" * 40)
+    later = f.standing.add(18, "c" * 40)
+    injected_comment = f.standing.add(116, "e" * 40)
+    injected_dispatch = f.standing.add(117, "f" * 40)
+
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+    runs_prefix = f.sources.root_url + "/actions/workflows/19/runs?"
+    listing_requests = []
+    comment_runs = [
+        {**first.run, "id": run_id, "event": "issue_comment",
+         "conclusion": "skipped" if run_id % 2 else "success"}
+        for run_id in range(101, 113)
+    ]
+    dispatch_run = {**first.run, "id": 113, "event": "workflow_dispatch"}
+    mixed_history = [*comment_runs, dispatch_run, first.run]
+    injected_rows = [
+        {**injected_comment.run, "event": "issue_comment"},
+        {**injected_dispatch.run, "event": "workflow_dispatch"},
+    ]
+
+    def filtered_read_json(url, token, **kwargs):
+        if url.startswith(runs_prefix):
+            assert token == "fixture-read-only-token"
+            f.i["calls"].append(url)
+            listing_requests.append(url)
+            query = parse_qs(urlsplit(url).query, strict_parsing=True)
+            assert query.get("event") == ["issues"]
+            per_page, page = int(query["per_page"][0]), int(query["page"][0])
+            filtered = [dict(row) for row in mixed_history if row.get("event") == query["event"][0]]
+            start = (page - 1) * per_page
+            page_rows = filtered[start:start + per_page]
+            if page == 1:
+                page_rows = (list(injected_rows) + page_rows)[:per_page]
+            return {"workflow_runs": page_rows}
+        return base_read_json(url, token, **kwargs)
+
+    monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json", staticmethod(filtered_read_json))
+
+    observed = "LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED"
+    assert f.s.run().code == observed
+    first_row = f.rows()[first.event["event_id"]]
+
+    # Simulate a newer eligible run at the head of page 1 while a legacy mixed-list cursor
+    # points past the shortened filtered list.
+    mixed_history.insert(0, later.run)
+    with r.Journal(f.s.path, f.i["root"]).locked(f.i["registration"]) as (txn, data):
+        txn.write_standing_cursor({**data["standing_ef02_cursor"], "page": 3, "offset": 5})
+
+    assert f.s.run().code == "NO_EVENT"
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=3&event=issues")
+    with closing(sqlite3.connect(f.s.path)) as db:
+        cursor = json.loads(db.execute("SELECT record FROM standing_ef02_cursor").fetchone()[0])
+    assert (cursor["page"], cursor["offset"]) == (1, 0)
+
+    assert f.s.run().code == observed
+    rows = f.rows()
+    assert rows[first.event["event_id"]] == first_row
+    assert [rows[event["event_id"]]["event"]["source_sha"] for event in (first.event, later.event)] == [
+        "b" * 40, "c" * 40]
+    assert f.s.run(3).code == "NO_EVENT"
+    assert f.rows() == rows and f.ui.clicks == 2
+    assert all(parse_qs(urlsplit(url).query, strict_parsing=True).get("event") == ["issues"]
+               for url in listing_requests)
+    assert all(f"/runs/{run_id}" not in url for run_id in (*range(101, 114), 116, 117) for url in f.i["calls"])
 
 
 @pytest.mark.parametrize("flat05", ["protected"], indirect=True)
@@ -13958,7 +14163,7 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
     monkeypatch.setattr(r._ProjectWakeDiagnostic, "_publish", record_diagnostic)
     ef02_root = issue["repository_url"]
     ef02_workflow = f"{ef02_root}/actions/workflows/{ef02_workflow_id}"
-    ef02_listing = ef02_workflow + f"/runs?per_page={r._STANDING_EF02_PAGE_SIZE}&page=1"
+    ef02_listing = ef02_workflow + f"/runs?per_page={r._STANDING_EF02_PAGE_SIZE}&page=1&event=issues"
     ef02_replies = {
         ef02_root: dict(f.repo, default_branch="main"),
         ef02_workflow: {"id": ef02_workflow_id, "path": r._HOSTOPS_WORKFLOW, "state": "active"},
