@@ -8474,12 +8474,16 @@ def test_project_ef02_admitted_demand_builds_project_doorbell_with_exact_refs(pr
     assert b"Fixture only" not in doorbell.canonical_bytes and b"attempt-1" not in doorbell.canonical_bytes
 
 
-@pytest.mark.parametrize("state", ["accepted", "merged", "superseded"])
+@pytest.mark.parametrize("state", ["accepted", "merged", "merged_ref_moved", "merged_ref_deleted"])
 @pytest.mark.parametrize("after_admission", [False, True])
 def test_project_ef02_withholds_resolved_candidate_review(project_ef02_ingress, state, after_admission):
     f = project_ef02_ingress
     selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
     candidate = selected.candidates["fixture-action"]
+    commit_url = f.api + f"/git/commits/{candidate.sha}"
+    compare_url = f.api + f"/compare/{candidate.sha}...main?per_page=1"
+    ref_url = f.api + f"/git/ref/heads/{candidate.branch}"
+    pull_url, = (url for url, data in f.responses.items() if data is candidate.pulls)
     if after_admission:
         assert f.tick().code == "CHROME_NOT_READY"
     if state == "accepted":
@@ -8493,14 +8497,186 @@ def test_project_ef02_withholds_resolved_candidate_review(project_ef02_ingress, 
         }]
     elif state == "merged":
         candidate.compare.update(status="ahead", behind_by=0, merge_base_commit={"sha": candidate.sha})
-    else:
+    elif state == "merged_ref_moved":
+        candidate.compare.update(status="identical", behind_by=0, merge_base_commit={"sha": candidate.sha})
         candidate.ref["object"]["sha"] = "f" * 40
+    else:
+        candidate.compare.update(status="ahead", behind_by=0, merge_base_commit={"sha": candidate.sha})
+        f.unavailable.add(ref_url)
+    before_commit, before_compare = f.calls.count(commit_url), f.calls.count(compare_url)
+    before_ref, before_pulls = f.calls.count(ref_url), f.calls.count(pull_url)
+    before_comments = sum(1 for url in f.calls if "/comments" in url)
+    before_calls = len(f.calls)
     assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert len(f.calls) - before_calls <= 16
+    assert f.calls.count(commit_url) - before_commit == 1
+    assert f.calls.count(compare_url) - before_compare == 1
+    if state != "accepted":
+        assert f.calls.count(ref_url) == before_ref
+        assert f.calls.count(pull_url) == before_pulls
+        assert sum(1 for url in f.calls if "/comments" in url) == before_comments
+    before_idle = len(f.calls)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert len(f.calls) - before_idle == 3
     with f.runtime.journal.locked(f.runtime.registration, execution_owner=f.runtime.principal) as (txn, _):
         db = txn.connection
         demands = [r.Journal._read_decision_demand(db, key) for key, in db.execute("SELECT decision_id FROM decision_demands")]
         assert sum(demand.classification == "RECORD_ONLY" for demand in demands) == 1
         assert all(r._project_packet(txn, demand) is None for demand in demands)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+
+
+@pytest.mark.parametrize("case", ["closed_unmerged", "closed_unmerged_after_pass", "open_hold_revokes_pass"])
+@pytest.mark.parametrize("after_admission", [False, True])
+def test_project_ef02_closed_unmerged_or_held_pr_retains_review_obligation(
+        project_ef02_ingress, case, after_admission):
+    f = project_ef02_ingress
+    selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    candidate = selected.candidates["fixture-action"]
+    base = selected.event["source_sha"]
+    comments_url = f.api + "/issues/41/comments?per_page=100"
+    if after_admission:
+        assert f.tick().code == "CHROME_NOT_READY"
+    if case.startswith("closed_unmerged"):
+        candidate.pulls.append({"number": 41, "state": "closed", "merged_at": None,
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+        if case == "closed_unmerged_after_pass":
+            f.responses[comments_url] = [{
+                "id": 312, "user": f.repo["owner"], "author_association": "OWNER",
+                "body": f"AI_COMMERCE_BRAIN_REVIEW_PASS_V1\npr=41\nhead_sha={candidate.sha}\nbase_sha={base}",
+            }]
+    else:
+        candidate.pulls.append({"number": 41, "state": "open", "merged_at": None,
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+        f.responses[comments_url] = [
+            {"id": 312, "user": f.repo["owner"], "author_association": "OWNER",
+             "body": f"AI_COMMERCE_BRAIN_REVIEW_PASS_V1\npr=41\nhead_sha={candidate.sha}\nbase_sha={base}"},
+            {"id": 313, "user": f.repo["owner"], "author_association": "OWNER",
+             "body": f"AI_COMMERCE_BRAIN_REVIEW_HOLD_V1\npr=41\nhead_sha={candidate.sha}\nbase_sha={base}"},
+        ]
+    before_calls, before_comments = len(f.calls), f.calls.count(comments_url)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert len(f.calls) - before_calls <= 16
+    if case.startswith("closed_unmerged"):
+        assert f.calls.count(comments_url) == before_comments
+    else:
+        assert f.calls.count(comments_url) - before_comments == 1
+    with f.runtime.journal.locked(f.runtime.registration, execution_owner=f.runtime.principal) as (txn, _):
+        db = txn.connection
+        demands = [r.Journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        assert len(demands) == 1 and demands[0].classification == "DECISION_NEEDED"
+        assert not demands[0].revision.endswith(":resolved")
+        packet = r._project_packet(txn, demands[0])
+        assert packet is not None
+        preview = r._project_wake_preview(db, txn.registration, packet)
+        assert preview["next_action"] == "REVIEW" and preview["candidate_ref"].endswith(candidate.sha)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+        assert db.execute("SELECT COUNT(*) FROM decision_outbox").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("stage", ["fresh", "stale"])
+@pytest.mark.parametrize("fault", [
+    "moved_unmerged_ref", "missing_ref", "mismatched_commit_even_if_merged",
+    "closed_merged_at_nonancestor", "open_merged_at_non_null", "missing_merged_at",
+    "malformed_pr_state", "foreign_pr_repo", "multiple_exact_pr",
+])
+def test_project_ef02_unproven_candidate_ref_commit_or_pr_defers_and_advances(project_ef02_ingress, stage, fault):
+    f = project_ef02_ingress
+    bad = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    good = f.add(20, "d" * 40, statuses=("QUOTA_EXHAUSTED",))
+    candidate = bad.candidates["fixture-action"]
+    base = bad.event["source_sha"]
+    commit_url = f.api + f"/git/commits/{candidate.sha}"
+    compare_url = f.api + f"/compare/{candidate.sha}...main?per_page=1"
+    ref_url = f.api + f"/git/ref/heads/{candidate.branch}"
+    pull_url, = (url for url, data in f.responses.items() if data is candidate.pulls)
+    good_issue_url = f.api + f"/issues/{good.issue['number']}"
+    if stage == "stale":
+        assert f.tick().code == "CHROME_NOT_READY"
+        assert f.tick().code == "CHROME_NOT_READY"
+
+    if fault == "moved_unmerged_ref":
+        candidate.ref["object"]["sha"] = "f" * 40
+    elif fault == "missing_ref":
+        f.unavailable.add(ref_url)
+    elif fault == "mismatched_commit_even_if_merged":
+        candidate.compare.update(status="ahead", behind_by=0, merge_base_commit={"sha": candidate.sha})
+        f.responses[commit_url]["message"] = "tampered commit without evidence"
+    elif fault == "closed_merged_at_nonancestor":
+        candidate.pulls.append({"number": 41, "state": "closed", "merged_at": "2026-12-09T00:00:00Z",
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+    elif fault == "open_merged_at_non_null":
+        candidate.pulls.append({"number": 41, "state": "open", "merged_at": "2026-12-09T00:00:00Z",
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+    elif fault == "missing_merged_at":
+        candidate.pulls.append({"number": 41, "state": "closed",
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+    elif fault == "malformed_pr_state":
+        candidate.pulls.append({"number": 41, "state": "merged", "merged_at": None,
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+    elif fault == "foreign_pr_repo":
+        candidate.pulls.append({"number": 41, "state": "open", "merged_at": None,
+                                "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": {**f.repo, "id": 999}},
+                                "base": {"ref": "main", "sha": base, "repo": f.repo}})
+    elif fault == "multiple_exact_pr":
+        candidate.pulls.extend([
+            {"number": number, "state": "open", "merged_at": None,
+             "head": {"ref": candidate.branch, "sha": candidate.sha, "repo": f.repo},
+             "base": {"ref": "main", "sha": base, "repo": f.repo}}
+            for number in (41, 42)
+        ])
+
+    before_calls = len(f.calls)
+    before_compare = f.calls.count(compare_url)
+    before_pulls = f.calls.count(pull_url)
+    before_good = f.calls.count(good_issue_url)
+    first = f.tick()
+    assert len(f.calls) - before_calls <= 16
+    if fault == "mismatched_commit_even_if_merged":
+        assert f.calls.count(compare_url) == before_compare
+    if fault in ("moved_unmerged_ref", "missing_ref", "mismatched_commit_even_if_merged"):
+        assert f.calls.count(pull_url) == before_pulls
+    if stage == "fresh":
+        assert first.code == "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN"
+        before_second = len(f.calls)
+        assert f.tick().code == "CHROME_NOT_READY"
+        assert len(f.calls) - before_second <= 16
+        assert f.calls.count(good_issue_url) - before_good == 1
+    else:
+        assert first.code == "CHROME_NOT_READY"
+        assert f.calls.count(good_issue_url) - before_good == 1
+
+    # Retiring the independent source confirms the unproven candidate never triggers a Send or :resolved.
+    good.issue["state"] = "closed"
+    good.issue["state_reason"] = "completed"
+    before_alone = len(f.calls)
+    alone = f.tick()
+    assert len(f.calls) - before_alone <= 16
+    assert alone.code != "CHROME_NOT_READY"
+    if stage == "stale":
+        assert alone.code == "PROJECT_DECISION_WAITING"
+
+    with f.runtime.journal.locked(f.runtime.registration, execution_owner=f.runtime.principal) as (txn, _):
+        db = txn.connection
+        demands = [r.Journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        run19_demands = [d for d in demands if d.coverage[0].identity.object_id == 19]
+        run20_demands = [d for d in demands if d.coverage[0].identity.object_id == 20]
+        assert any(d.classification == "DECISION_NEEDED" for d in run20_demands)
+        assert not any(d.classification == "RECORD_ONLY" for d in run19_demands)
+        assert not any(d.revision.endswith(":resolved") for d in run19_demands)
+        if stage == "fresh":
+            assert len(run19_demands) == 1 and run19_demands[0].classification == "UNCLASSIFIED"
+            assert r._project_packet(txn, run19_demands[0]) is None
+        else:
+            assert len(run19_demands) == 1 and run19_demands[0].classification == "DECISION_NEEDED"
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
 
 
@@ -8541,6 +8717,7 @@ def test_project_ef02_assesses_additional_candidates_within_the_same_read_budget
     ("admitted", "DECISION_NEEDED"),
     ("pending", "DECISION_NEEDED"),
     ("pending", "RECORD_ONLY"),
+    ("moved_ref", "UNCLASSIFIED"),
     ("unknown", "UNCLASSIFIED"),
     ("frozen", "UNCLASSIFIED"),
     ("foreign_scope", "UNCLASSIFIED"),
@@ -8549,6 +8726,7 @@ def test_project_ef02_recovers_candidate_evidence_in_the_exact_obligation(projec
     f = project_ef02_ingress
     selected = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
     candidate = selected.candidates["fixture-action"]
+    ref_url = f.api + f"/git/ref/heads/{candidate.branch}"
     pull_url, = (url for url, data in f.responses.items() if data is candidate.pulls)
     journal, registration, owner = f.runtime.journal, f.runtime.registration, f.runtime.principal
     identity = r.SourceIdentity(r._EF02, r.REPOSITORY, 19, 1)
@@ -8602,14 +8780,21 @@ def test_project_ef02_recovers_candidate_evidence_in_the_exact_obligation(projec
     if prior == "foreign_scope":
         f.raw["ui_delivery"][r._STANDING_EF02]["not_before"] = "2026-11-15T00:00:01Z"
     if outcome == "RECORD_ONLY":
+        candidate.compare.update(status="ahead", behind_by=0, merge_base_commit={"sha": candidate.sha})
+    if prior == "moved_ref":
         candidate.ref["object"]["sha"] = "f" * 40
     f.unavailable.clear()
     before = f.calls.count(pull_url)
+    before_ref = f.calls.count(ref_url)
     codes = [f.tick().code for _ in range(4)]
     if outcome == "DECISION_NEEDED":
         assert "CHROME_NOT_READY" in codes
     if outcome == "RECORD_ONLY":
         assert "PROJECT_DECISION_WAITING" in codes and "CHROME_NOT_READY" not in codes
+        assert f.calls.count(ref_url) == before_ref and f.calls.count(pull_url) == before
+    if prior == "moved_ref":
+        assert "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN" in codes and "CHROME_NOT_READY" not in codes
+        assert f.calls.count(ref_url) > before_ref and f.calls.count(pull_url) == before
     if prior == "foreign_scope":
         assert f.calls.count(pull_url) == before
     with journal.locked(registration, execution_owner=owner) as (txn, data):

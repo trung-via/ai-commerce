@@ -1205,7 +1205,11 @@ class GitHubEventSource:
         return items
 
     def project_candidate_obligation(self, completion: dict, action: dict) -> str:
-        """Check exact Git refs and the current, same-branch PR obligation using budgeted GETs."""
+        """Check exact candidate commit ancestry, branch ref, and same-branch PR obligation using budgeted GETs.
+
+        RECORD_ONLY means either the exact commit is already an ancestor of main or its open exact PR has
+        an accepted review PASS (the merge gate owns merge execution), never a source or native completion proof.
+        """
         root = f"{_API}/repos/{REPOSITORY}"
         token = self.reader.credential()
         read = self.reader.read_json
@@ -1214,12 +1218,6 @@ class GitHubEventSource:
         key = bytes_digest(f"{REPOSITORY}:{attempt_id}".encode("ascii"))[:32]
         branch = f"ef02/candidate/{key}"
         code = "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN"
-        ref = read(f"{root}/git/ref/heads/{branch}", token)
-        obj = ref.get("object")
-        _require(ref.get("ref") == "refs/heads/" + branch and type(obj) is dict and obj.get("type") == "commit"
-                 and type(obj.get("sha")) is str and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]), code)
-        if obj["sha"] != sha:
-            return "RECORD_ONLY"
         commit = read(f"{root}/git/commits/{sha}", token)
         _require(commit.get("sha") == sha and type(commit.get("message")) is str, code)
         proof = commit_evidence(commit["message"])
@@ -1237,9 +1235,15 @@ class GitHubEventSource:
                  and type(ancestor.get("sha")) is str and re.fullmatch(r"[0-9a-f]{40}", ancestor["sha"]), code)
         relation = comparison.get("status")
         if ancestor["sha"] == sha:
-            _require(relation in ("identical", "ahead") and comparison.get("behind_by") == 0, code)
+            _require(relation in ("identical", "ahead") and type(comparison.get("behind_by")) is int
+                     and comparison["behind_by"] == 0, code)
             return "RECORD_ONLY"
         _require(relation in ("behind", "diverged") and _github_id(comparison.get("behind_by")), code)
+        ref = read(f"{root}/git/ref/heads/{branch}", token)
+        obj = ref.get("object")
+        _require(ref.get("ref") == "refs/heads/" + branch and type(obj) is dict and obj.get("type") == "commit"
+                 and type(obj.get("sha")) is str and re.fullmatch(r"[0-9a-f]{40}", obj["sha"])
+                 and obj["sha"] == sha, code)
         query = urlencode({"state": "all", "head": "trung-via:" + branch, "base": "main", "per_page": 100})
         pulls = self._project_read_list(f"{root}/pulls?{query}", token)
         for pull in pulls:
@@ -1255,9 +1259,10 @@ class GitHubEventSource:
         pull = exact[0]
         number, base_sha = pull.get("number"), pull["base"].get("sha")
         _require(_github_id(number) and type(base_sha) is str and re.fullmatch(r"[0-9a-f]{40}", base_sha)
-                 and pull.get("state") in ("open", "closed") and "merged_at" in pull, code)
+                 and pull.get("state") in ("open", "closed") and "merged_at" in pull
+                 and pull["merged_at"] is None, code)
         if pull["state"] == "closed":
-            return "RECORD_ONLY"
+            return "DECISION_NEEDED"
         comments = self._project_read_list(f"{root}/issues/{number}/comments?per_page=100", token)
         directives = []
         for comment in comments:
