@@ -2025,12 +2025,14 @@ def test_710_g3_no_model_workflow_has_exact_protected_merge_review(gate):
     required = {"tests/test_ef02.py", "tests/test_ef02_scope_main_integration.py",
                 "tests/test_mt01_v21.py"}
     assert set(gate.REVIEWED_CONTROL_TESTS[path]) == required
-    reviewed = gate.reviewed_coverage_for_changed_files(
-        [{"filename": path, "status": "modified"}])
-    assert reviewed is not None
-    changed, witness = reviewed
-    assert changed == (path,)
-    assert required <= set(witness)
+    assert not (ROOT / path).exists()
+    for status in ("removed", "added", "modified"):
+        reviewed = gate.reviewed_coverage_for_changed_files(
+            [{"filename": path, "status": status}])
+        assert reviewed is not None
+        changed, witness = reviewed
+        assert changed == (path,)
+        assert required <= set(witness)
     assert gate.reviewed_coverage_for_changed_files(
         [{"filename": ".github/workflows/ef02-headless-unsafe.yml",
           "status": "added"}]) is None
@@ -2038,7 +2040,7 @@ def test_710_g3_no_model_workflow_has_exact_protected_merge_review(gate):
 
 
 def test_mcp_gateway_one_time_preflight_protected_control_is_explicit(gate):
-    """Trusted main must know the new owner-only control before its source PR."""
+    """Retirement and rollback retain exact protected control coverage."""
     path = ".github/workflows/mcp-gateway-bootstrap-preflight-once.yml"
     required = {
         "tests/test_hostops_personal.py",
@@ -2046,13 +2048,14 @@ def test_mcp_gateway_one_time_preflight_protected_control_is_explicit(gate):
         "tests/test_pr_merge_gate.py",
     }
     assert set(gate.REVIEWED_CONTROL_TESTS[path]) == required
-    reviewed = gate.reviewed_coverage_for_changed_files(
-        [{"filename": path, "status": "added"}]
-    )
-    assert reviewed is not None
-    changed, witness = reviewed
-    assert changed == (path,)
-    assert required <= set(witness)
+    assert not (ROOT / path).exists()
+    for status in ("removed", "added", "modified"):
+        reviewed = gate.reviewed_coverage_for_changed_files(
+            [{"filename": path, "status": status}])
+        assert reviewed is not None
+        changed, witness = reviewed
+        assert changed == (path,)
+        assert required <= set(witness)
     assert gate.reviewed_coverage_for_changed_files(
         [{"filename": ".github/workflows/mcp-gateway-arbitrary-shell.yml",
           "status": "added"}]

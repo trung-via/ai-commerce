@@ -1540,11 +1540,22 @@ def test_issue_ingress_and_skipped_cleanup_reviewed_safety_contract():
         "allowed.get(run.path) !== run.event",
         "Date.parse(run.updated_at) > cutoff",
         "jobs.jobs.every(job =>", "job.conclusion === 'skipped'",
-        "artifacts.total_count !== 0", "const maxDeletes = 500",
-        "const dryRun = process.env.DRY_RUN === 'true'",
-        "actions: write", "skipped-cleanup-receipt.json",
+        "artifacts.total_count !== 0", "const maxChecks = 500",
+        "const maxPages = 10", "audit.checked.length + audit.preserved.length",
+        "actions: read", "contents: read", "dry_run: true",
+        "deleted: []", "preview_matches: []",
+        "audit.preview_matches.push(id)", "skipped-cleanup-receipt.json",
+        "on:\n  workflow_dispatch:\n",
     ):
         assert required in cleanup, required
+    for forbidden in (
+        "  push:", "  schedule:", "actions: write", "deleteWorkflowRun",
+        "maxDeletes", "would_delete", "DRY_RUN", "setTimeout",
+        ".github/workflows/issue-ingress.yml",
+        ".github/workflows/ef02-batch.yml",
+        ".github/workflows/brain-pass-auto-merge.yml",
+    ):
+        assert forbidden not in cleanup, forbidden
 
 
 def _v22_two_baseline_owners_in_git(tmp_path, *, cyclic=False, ghost=False):
@@ -2598,7 +2609,7 @@ def test_ef02_897_fixed_source_restore_ingress_is_owner_and_source_pinned():
 
 
 def test_mcp_gateway_once_preflight_control_is_bounded_and_readonly():
-    """One-time cross-project bootstrap diagnostic cannot enroll, install, or mutate."""
+    """Retired one-shot workflow stays absent; historical mapping remains."""
     from ai_commerce.engineering.impact_v21 import CONTROL_TESTS
 
     path = ".github/workflows/mcp-gateway-bootstrap-preflight-once.yml"
@@ -2607,24 +2618,46 @@ def test_mcp_gateway_once_preflight_control_is_bounded_and_readonly():
         "tests/test_mt01_v21.py",
         "tests/test_pr_merge_gate.py",
     }
-    workflow = (Path(__file__).resolve().parents[1] / path).read_text(
-        encoding="utf-8"
-    )
-    assert "types: [opened]" in workflow
-    assert "github.repository == 'trung-via/ai-commerce'" in workflow
-    assert "github.actor == github.repository_owner" in workflow
-    assert "github.event.issue.user.login == github.repository_owner" in workflow
-    assert "[MCP GATEWAY BOOTSTRAP PREFLIGHT] once" in workflow
-    assert '"mode":"READ_ONLY"' in workflow
-    assert "runs-on: [self-hosted, Windows, X64, ai-commerce-hostops]" in workflow
-    assert "permissions:\n  contents: read" in workflow
-    assert "MCP_GATEWAY_BOOTSTRAP_EVENT_DENY" in workflow
-    assert "MCP_GATEWAY_BOOTSTRAP_PREFLIGHT_RECEIPT_V1" in workflow
-    assert "installed = $false" in workflow
-    for forbidden in (
-        "actions/checkout", "config.cmd", "--runasservice", "run.cmd",
-        "Register-ScheduledTask", "New-ScheduledTask", "Start-Service",
-        "New-Service", "Set-ItemProperty", "Remove-Item", "Start-Process",
-        "gh auth token", "Invoke-WebRequest", "workflow_dispatch",
-    ):
-        assert forbidden not in workflow
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / path).exists()
+    assert not (root / ".github/workflows/ef02-antigravity-headless-preflight.yml").exists()
+
+def test_retired_headless_preflight_selection_matches_independent_oracle(tmp_path):
+    """An absent reviewed workflow selects its exact tests; unknown paths hold."""
+    import runpy
+    from ai_commerce.engineering.impact_v21 import CONTROL_TESTS, select_impact
+
+    path = ".github/workflows/ef02-antigravity-headless-preflight.yml"
+    required = {
+        "tests/test_ef02.py", "tests/test_ef02_scope_main_integration.py",
+        "tests/test_mt01_v21.py",
+    }
+    assert set(CONTROL_TESTS[path]) == required
+    for p in required:
+        mk(tmp_path, p, "# synthetic regression witness\n")
+    assert not (tmp_path / path).exists()
+    plan = select_impact(root=tmp_path, changed_paths=[path], groups=())
+    assert plan.runnable, plan
+    assert set(plan.selected_tests) == required
+    assert "REVIEWED_CONTROL_CLOSURE" in plan.reason_codes
+    oracle = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                ".github/scripts/mt01_v21_oracle.py"))
+    assert oracle["CONTROL_TESTS"][path] == required
+    proof = {"version": 2, "changed_paths": [path],
+             "selected_tests": sorted(required), "selected_groups": []}
+    ok, reasons = oracle["check_selection"](
+        proof, base_groups=(), candidate_groups=(),
+        changed_paths={path}, present_paths=required)
+    assert ok, reasons
+    proof["selected_tests"] = sorted(required - {"tests/test_ef02.py"})
+    ok, reasons = oracle["check_selection"](
+        proof, base_groups=(), candidate_groups=(),
+        changed_paths={path}, present_paths=required)
+    assert not ok
+    assert "REQUIRED_TEST_OMITTED:tests/test_ef02.py" in reasons
+    unknown = ".github/workflows/unreviewed-headless-preflight.yml"
+    blocked = select_impact(root=tmp_path, changed_paths=[unknown], groups=())
+    assert not blocked.runnable
+    assert unknown + ":UNREVIEWED_CI_CONTROL" in blocked.missing_mapping
+
+
