@@ -123,7 +123,7 @@ def test_agy_effort_rejection_requires_matching_zero_turn_and_unchanged_source(t
     payload = dict(conversation_id="", status="ERROR", response="", error=message,
                    duration_seconds=0, num_turns=0, usage=usage, finished_reason="error")
     mutate = "Path('README.md').write_text('partial', encoding='utf-8')" if case == "changed_source" else ""
-    binary = _fake_binary(tmp_path, "mock-agy-rejected", "\\n".join([
+    binary = _fake_binary(tmp_path, "mock-agy-rejected", "\n".join([
         "import sys",
         "from pathlib import Path",
         mutate,
