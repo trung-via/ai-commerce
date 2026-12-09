@@ -1,23 +1,11 @@
-name: AI Commerce Actions skipped-run cleanup
-run-name: "Clean only skipped-only runs"
-# Prunes finished, all-jobs-skipped and artifact-free noise. Never touches active,
-# success, failure or cancelled runs, nor unrecognized workflow/event combinations.
+name: AI Commerce Actions skipped-run inventory
+run-name: "Preview historical skipped runs (read only)"
+# Inventory only. A skipped run is not proof that no unresolved obligation exists.
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/actions-skipped-cleanup.yml']
-  schedule:
-    - cron: '42 1 * * *'
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: 'Preview matches without deleting'
-        type: boolean
-        required: false
-        default: false
 
 permissions:
-  actions: write
+  actions: read
   contents: read
 
 concurrency:
@@ -29,10 +17,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - name: Prune only safely classified skipped runs
+      - name: Inventory historical skipped runs without mutation
         uses: actions/github-script@v7
-        env:
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         with:
           script: |
             const fs = require('fs');
@@ -43,14 +29,13 @@ jobs:
               return;
             }
 
-            const dryRun = process.env.DRY_RUN === 'true';
             const maxPages = 10;
-            const maxDeletes = 500;
+            const maxChecks = 500;
             const cutoff = Date.now() - 5 * 60 * 1000;
             const allowed = new Map([
-              ['.github/workflows/brain-pass-auto-merge.yml', 'issue_comment'],
-              ['.github/workflows/ef02-batch.yml', 'issues'],
-              ['.github/workflows/issue-ingress.yml', 'issues'],
+              // Historical only: active routing/merge workflows may own evidence.
+              ['.github/workflows/ef02-antigravity-headless-preflight.yml', 'issues'],
+              ['.github/workflows/mcp-gateway-bootstrap-preflight-once.yml', 'issues'],
               // Retired historical M0-R / Human queue flows; never run these again.
               ['.github/workflows/human-merge-queue.yml', 'issue_comment'],
               ['.github/workflows/ef02-m0r-worker-os-kill.yml', 'issues'],
@@ -62,9 +47,9 @@ jobs:
             ]);
             const audit = {
               schema: 'ai-commerce-actions-skipped-cleanup-v1',
-              dry_run: dryRun, repo: owner + '/' + repo,
+              dry_run: true, repo: owner + '/' + repo,
               run_id: context.runId, scanned: 0, candidates: 0,
-              checked: [], deleted: [], would_delete: [], preserved: []
+              checked: [], deleted: [], preview_matches: [], preserved: []
             };
             const save = () => fs.writeFileSync(
               'skipped-cleanup-receipt.json', JSON.stringify(audit, null, 2) + '\n'
@@ -92,7 +77,7 @@ jobs:
             audit.candidates = candidates.length;
             save();
             for (const candidate of candidates) {
-              if (audit.deleted.length + audit.would_delete.length >= maxDeletes) break;
+              if (audit.checked.length + audit.preserved.length >= maxChecks) break;
               const id = candidate.id;
               const jobs = (await github.rest.actions.listJobsForWorkflowRun({
                 owner, repo, run_id: id, per_page: 100
@@ -111,26 +96,16 @@ jobs:
                 continue;
               }
               audit.checked.push(id);
-              if (dryRun) {
-                audit.would_delete.push(id);
-              } else {
-                await github.rest.actions.deleteWorkflowRun({owner, repo, run_id: id});
-                audit.deleted.push(id);
-                // Stay below GitHub secondary rate limits.
-                await new Promise(resolve => setTimeout(resolve, 650));
-              }
+              audit.preview_matches.push(id);
               save();
             }
-            const heading = dryRun ? 'Skipped-run cleanup: DRY RUN' : 'Skipped-run cleanup';
-            await core.summary.addHeading(heading)
+            await core.summary.addHeading('Historical skipped-run inventory: READ ONLY')
               .addRaw('Scanned ' + audit.scanned + ' skipped runs; ' +
-                      audit.candidates + ' matched safe workflow/event criteria; ' +
-                      audit.deleted.length + ' deleted; ' +
-                      audit.would_delete.length + ' dry-run matches; ' +
-                      audit.preserved.length + ' preserved due to job/artifact evidence.')
+                      audit.candidates + ' matched historical workflow/event criteria; ' +
+                      audit.preview_matches.length + ' all-skipped artifact-free observations; ' +
+                      audit.preserved.length + ' other checked runs. No deletion authorized or attempted.')
               .write();
-            core.info('SKIPPED_CLEANUP deleted=' + audit.deleted.length +
-                      ' would_delete=' + audit.would_delete.length +
+            core.info('SKIPPED_INVENTORY preview_matches=' + audit.preview_matches.length +
                       ' preserved=' + audit.preserved.length);
       - name: Retain cleanup receipt
         if: always()
