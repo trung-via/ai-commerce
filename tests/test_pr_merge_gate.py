@@ -871,6 +871,19 @@ def test_mt01_windows_ci_does_not_rerun_selected_files_in_preflight():
     assert "run: python .github/scripts/ef02-pr-ci-tests.py" in workflow
 
 
+def test_retired_pr940_native_job_does_not_generate_skipped_jobs():
+    """Historical PR #940 proof remains in Git history, not in every PR run."""
+    workflow = (ROOT / ".github/workflows/ef02-tests.yml").read_text(encoding="utf-8")
+    assert "  atb-native-proof:" not in workflow
+    assert "github.event.pull_request.number == 940" not in workflow
+    assert "id-token: write" not in workflow
+    assert "AI_COMMERCE_WINDOWS_NATIVE_PROOF" not in workflow
+    assert "  tests:\n" in workflow
+    assert "MT-01 baseline closure oracle" in workflow
+    assert "MT-01 V2.1 upload verification receipt" in workflow
+    assert "node --test tests/ef02-watch.test.cjs tests/ef02-reconcile.test.cjs" in workflow
+
+
 def test_merge_queue_retains_same_approval_until_ci_finishes(gate):
     api = FakeGitHub(gate, ci="in_progress")
     first = gate.process(api, api.repo, _approval_event(gate))
