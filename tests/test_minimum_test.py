@@ -1869,6 +1869,14 @@ def real_plan(real_tree, monkeypatch, path, *, registry=None, acs=(), aggregate=
         registered_profiles=real_tree.registry if registry is None else registry, aggregate_sources=aggregate, env={})
 
 
+def _assert_import_chain(graph, chain, *, closure=None):
+    assert len(chain) >= 2
+    for src, dst in zip(chain, chain[1:]):
+        assert dst in graph.get(src, ()), f"missing import edge {src} -> {dst}"
+    if closure is not None:
+        assert set(chain) <= set(closure)
+
+
 def test_reviewed_map_contains_exact_real_paths_and_all_current_python_test_families(real_tree):
     declared = [p for g in real_tree.groups for p in (*g.paths, *g.tests, *g.consumers, *g.contracts)]
     assert set(declared) <= real_tree.files.keys()
@@ -1961,9 +1969,25 @@ def test_real_known_component_uses_exact_registered_companion(real_tree, monkeyp
     assert expected in groups
     # Newly committed declarative owners extend the true downstream closure;
     # every extra group must come from an independently validated base manifest.
-    assert groups - {expected} <= real_tree.persisted_names
     if path == "src/ai_commerce/remote/chrome_acquisition.py":
         assert "hostops-personal" in groups  # real reverse consumer of D5 Chrome
+        assert "ef02-scope" in groups
+        assert groups - {expected} <= real_tree.persisted_names | {"ef02-scope"}
+        scope_map = selected["consumer_map"]["ef02-scope"]
+        scope_chain = (
+            "tests/test_ef02_scope_main_integration.py",
+            "tests/test_ef02_cdp_doorbell.py",
+            "src/ai_commerce/wakehub_runtime/runner.py",
+            path,
+        )
+        assert scope_chain[0] in scope_map["tests"]
+        _assert_import_chain(real_tree.graph[0], scope_chain, closure=scope_map["closure"])
+        scope_entry = next(e for e in selected["groups"] if e["group"] == "ef02-scope")
+        assert scope_entry["selected_profile"] == scope_entry["binding"]["registered_profile"] == "mt01-ef02-scope-tests"
+        assert scope_entry["binding"]["argv"] == real_tree.registry["mt01-ef02-scope-tests"]
+        assert scope_entry["binding"]["candidate_files"][path] == real_tree.files[path]
+    else:
+        assert groups - {expected} <= real_tree.persisted_names
     for entry in selected["groups"]:
         profile = "mt01-" + entry["group"] + "-tests"
         assert entry["selected_profile"] == profile
@@ -2052,7 +2076,10 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     # The legacy planner follows all import depths, including ancestor
     # initializers and test imports. The bridge feeds the shared CLI and
     # orchestrator, and creative/v2.py links those paths to Media, B0 and
-    # BQ. These suites need no direct registration against M05 to be selected.
+    # BQ. Chrome acquisition also imports HostOps Personal, which reaches the
+    # opportunity initializer, while ef02-scope's integration test reaches
+    # wakehub_runtime/runner.py and the orchestrator. These suites need no
+    # direct registration against M05 to be selected.
     expected = {
         "a03", "a04", "a05", "a06", "a07", "a08", "a09", "a10", "a10-m02",
         "a11", "a12", "a13", "a14-e04", "a15", "a16", "a17-1", "a17-2", "a17-3",
@@ -2061,8 +2088,10 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         "b3-next-brief", "b3-operations-dashboard", "b3-portfolio", "b4-feed-readiness",
         "bq-01a", "bq-01b", "bq-02a", "bq-02b", "bq-03a", "bq-03b", "bq-04a",
         "bq-04b", "bq-05a", "bq-05b0", "bq-05b1", "bq-06a", "bq-06b", "cli",
+        "ef02-scope", "ef02-wake", "hostops-d5-control",
         "hostops-ef02-attempt-reconcile", "hostops-personal", "production-orchestration",
-        "wakehub-cdp-native", "wakehub-runtime",
+        "wakehub-cdp-native", "wakehub-g2-native", "wakehub-g2-private-broker",
+        "wakehub-g3-native-enrollment", "wakehub-runtime",
     }
     assert set(selected["selected_groups"]) == expected
     assert selected["reason_codes"] == []
@@ -2070,11 +2099,48 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     # through the legacy graph when the explicit A03 declaration is absent.
     assert set(select(without_a03_consumer)["selected_groups"]) == expected
     assert "src/ai_commerce/cli.py" in selected["affected_paths"]
-    unrelated = {"foundation", "a02", "ef02", "ef02-wake", "mt01"}
+    unrelated = {"foundation", "a02", "ef02", "mt01"}
     assert unrelated <= {g.name for g in real_tree.groups}
     assert not unrelated & set(selected["selected_groups"])
 
     by_name = {g.name: g for g in groups}
+    tail = (path,) if path == producer else ("src/ai_commerce/opportunity/bridge/__init__.py", path)
+    chrome_tail = (
+        "src/ai_commerce/remote/chrome_acquisition.py",
+        "src/ai_commerce/hostops_v3/personal.py",
+        "src/ai_commerce/opportunity/__init__.py",
+        *tail,
+    )
+    native_tail = ("src/ai_commerce/wakehub/native_runtime.py", *chrome_tail)
+    witnessed_extras = (
+        ("ef02-scope", "tests", (
+            "tests/test_ef02_scope_main_integration.py",
+            "tests/test_ef02_cdp_doorbell.py",
+            "src/ai_commerce/wakehub_runtime/runner.py",
+            "src/ai_commerce/production_orchestration/orchestrator.py",
+            *tail,
+        )),
+        ("ef02-wake", "paths", chrome_tail),
+        ("hostops-d5-control", "consumers", chrome_tail),
+        ("wakehub-g2-native", "paths", native_tail),
+        ("wakehub-g2-private-broker", "consumers", native_tail),
+        ("wakehub-g3-native-enrollment", "consumers", native_tail),
+    )
+    for owner, seed_field, chain in witnessed_extras:
+        mapping = selected["consumer_map"][owner]
+        assert chain[0] in mapping[seed_field]
+        _assert_import_chain(real_tree.graph[0], chain, closure=mapping["closure"])
+        entry = next(e for e in selected["groups"] if e["group"] == owner)
+        profile = f"mt01-{owner}-tests"
+        expected_argv = ["python", "-m", "pytest", *by_name[owner].tests, "-q", "-n", "12"]
+        assert profile in registry and registry[profile] == expected_argv
+        if owner in real_tree.persisted_names:
+            assert (ROOT / "work_items" / "mt01-components" / f"{owner}.json").is_file()
+        else:
+            assert current[profile] == expected_argv
+        assert entry["selected_profile"] == entry["binding"]["registered_profile"] == profile
+        assert entry["binding"]["argv"] == expected_argv
+        assert entry["binding"]["candidate_files"][path] == real_tree.files[path]
     assert by_name["a03"].consumers == (producer,)
     assert producer not in by_name["a03"].paths
     assert by_name["a10"].paths.count(producer) == 1
@@ -3686,16 +3752,78 @@ def test_mt01_project_model_policy_is_reviewed_ef01_consumer():
     assert "tests/test_ef01.py" in group.tests
 
 
-def test_pr_ci_real_a12_component_can_select_narrow_test_files(pr_ci_module):
-    import subprocess
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+def test_pr_ci_real_a12_component_can_select_narrow_test_files(pr_ci_module, real_tree, monkeypatch):
+    from ai_commerce.engineering.impact_v21 import select_impact
+
+    target = "src/ai_commerce/product/identity.py"
+    base = real_tree.sha
     result = pr_ci_module.choose(
         ROOT, event="pull_request", base=base,
-        paths={"src/ai_commerce/product/identity.py"},
+        paths={target},
     )
-    assert result[1] == "SELECTED_AFFECTED_INTEGRATION", result
-    assert "tests/test_a12_identity.py" in result[0]
-    assert "tests" not in result[0]
+    # Legacy choose enforces a fail-closed 100-file cap over the transitive graph.
+    # Independently materialize the real legacy plan to prove every selected path
+    # is valid, existing and registered, and fallback triggers solely from >100 files.
+    assert result == (
+        ("tests",), "FULL_PROJECT_REQUIRED",
+        ("SELECTED_TEST_PATH_UNSAFE_OR_MISSING",), (),
+    ), result
+    monkeypatch.setattr(mt, "import_graph", lambda *_: real_tree.graph)
+    legacy_plan = mt.select_plan(
+        repo=ROOT, base_sha=base, base_files=real_tree.files,
+        candidate_files=real_tree.files, changed_paths=[target],
+        required_acs=(), fallback_argv=("python", "-m", "pytest", "tests", "-q"),
+        groups=real_tree.groups, registered_only=False, env={},
+    )
+    assert not legacy_plan["fallback"] and not legacy_plan["reason_codes"]
+    assert legacy_plan["groups"] and all(
+        entry["state"] == "EXECUTE" and entry["execute"]
+        for entry in legacy_plan["groups"]
+    )
+    legacy_selected = tuple(sorted({
+        path for entry in legacy_plan["groups"]
+        for path in entry["binding"]["mapping"]["tests"]
+    }))
+    registered_tests = {test for group in real_tree.groups for test in group.tests}
+    assert len(legacy_selected) > 100
+    assert "tests/test_a12_identity.py" in legacy_selected
+    assert all(
+        (p.startswith("tests/") or p.startswith("src/ai_commerce/"))
+        and p.endswith(".py") and ".." not in p.split("/")
+        and (ROOT / p).is_file() and p in registered_tests
+        for p in legacy_selected
+    )
+
+    # Active V2.1 PR CI impact selection on the same real A12 component must
+    # remain runnable and narrow with exact registered owner/consumer closure.
+    v21 = select_impact(
+        root=ROOT, changed_paths=[target], groups=real_tree.groups,
+        base_sha=base, candidate_sha=base,
+    )
+    assert v21.runnable is True
+    assert v21.mode == "AFFECTED"
+    assert v21.reason_codes == ("SCOPED_CONSUMER_CLOSURE",)
+    assert v21.missing_mapping == ()
+    expected_v21_groups = ("a12", "a13", "a14-e04", "a16", "b4-feed-readiness", "cli")
+    assert v21.selected_groups == expected_v21_groups
+    by_name = {group.name: group for group in real_tree.groups}
+    expected_v21_tests = tuple(sorted({
+        test for name in expected_v21_groups for test in by_name[name].tests
+    }))
+    assert v21.selected_tests == expected_v21_tests
+    assert "tests/test_a12_identity.py" in v21.selected_tests
+    assert "tests" not in v21.selected_tests
+    assert len(v21.selected_tests) <= 100
+    assert all((ROOT / p).is_file() for p in v21.selected_tests)
+    current = json.loads((ROOT / ".github/ef02/verify-profiles.json").read_text())
+    for name in expected_v21_groups:
+        profile = f"mt01-{name}-tests"
+        expected_argv = ["python", "-m", "pytest", *by_name[name].tests, "-q", "-n", "12"]
+        assert real_tree.registry[profile] == expected_argv
+        if name in real_tree.persisted_names:
+            assert (ROOT / "work_items" / "mt01-components" / f"{name}.json").is_file()
+        else:
+            assert current[profile] == expected_argv
 
 
 
@@ -3931,9 +4059,23 @@ def test_hostops_v3_script_and_schema_change_select_registered_group(real_tree, 
         assert not selected["fallback"]
         owners = set(selected["selected_groups"])
         assert "hostops-v3" in owners
-        # EF02 WakeHub is an approved static owner in the current reverse consumer closure.
-        # Preserve all registered consumers instead of dropping required coverage.
-        assert owners - {"hostops-v3"} <= real_tree.persisted_names | {"ef02-wake"}
+        # EF02 WakeHub and EF02 Scope are approved static owners in the current
+        # reverse consumer closure. Preserve all registered consumers instead of
+        # dropping required coverage.
+        assert "ef02-scope" in owners
+        assert owners - {"hostops-v3"} <= real_tree.persisted_names | {"ef02-wake", "ef02-scope"}
+        scope_map = selected["consumer_map"]["ef02-scope"]
+        scope_chain = (
+            "tests/test_ef02_scope_main_integration.py",
+            "tests/test_ef02_cdp_doorbell.py",
+            "src/ai_commerce/wakehub_runtime/runner.py",
+            "src/ai_commerce/hostops_v3/__init__.py",
+        )
+        assert scope_chain[0] in scope_map["tests"]
+        _assert_import_chain(real_tree.graph[0], scope_chain, closure=scope_map["closure"])
+        assert scope_chain[-1] in selected["consumer_map"]["hostops-v3"]["paths"]
+        assert path in selected["consumer_map"]["hostops-v3"]["contracts"]
+        assert path in scope_map["closure"]
         assert any(entry["selected_profile"] == "mt01-hostops-v3-tests"
                    for entry in selected["groups"])
         for entry in selected["groups"]:
@@ -3953,9 +4095,22 @@ def test_hostops_v4_plan_requires_both_hostops_and_mt01_owner_tests(real_tree, m
     required = {"hostops-v3", "mt01"}
     actual = set(selected["selected_groups"])
     assert required <= actual
-    # HostOps V4 reaches EF02 WakeHub via the approved dependency graph.
-    # Only allow this exact statically reviewed supplemental owner.
-    assert actual - required <= real_tree.persisted_names | {"ef02-wake"}
+    # HostOps V4 reaches EF02 WakeHub and EF02 Scope via the approved dependency graph.
+    # Only allow these exact statically reviewed supplemental owners.
+    assert "ef02-scope" in actual
+    assert actual - required <= real_tree.persisted_names | {"ef02-wake", "ef02-scope"}
+    scope_map = selected["consumer_map"]["ef02-scope"]
+    scope_chain = (
+        "tests/test_ef02_scope_main_integration.py",
+        "tests/test_ef02_cdp_doorbell.py",
+        "src/ai_commerce/wakehub_runtime/runner.py",
+        "src/ai_commerce/hostops_v3/__init__.py",
+    )
+    assert scope_chain[0] in scope_map["tests"]
+    _assert_import_chain(real_tree.graph[0], scope_chain, closure=scope_map["closure"])
+    assert scope_chain[-1] in selected["consumer_map"]["hostops-v3"]["paths"]
+    assert changed in selected["consumer_map"]["hostops-v3"]["contracts"]
+    assert changed in scope_map["closure"]
     bindings = {entry["group"]: entry for entry in selected["groups"]}
     for group in actual:
         expected = real_tree.registry["mt01-" + group + "-tests"]
