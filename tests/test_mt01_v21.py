@@ -2424,52 +2424,18 @@ def test_protected_runtime_owner_canary_survives_companion_test_restore(monkeypa
         oracle.verify_committed_owner_runtime_canary(**kw)
 
 
-def test_ef02_904_origin_snapshot_ingress_is_fixed_and_non_replaying():
-    """Only the exact owner event can reach a read-only pinned source snapshot."""
-    import ast
-    import textwrap
-    from pathlib import Path
-
+def test_ef02_904_origin_snapshot_ingress_is_retired():
+    """#904 source recovered in #919 and integrated by #922; keep history, not ingress."""
     ingress = (Path(__file__).resolve().parents[1] /
                ".github/workflows/issue-ingress.yml").read_text(encoding="utf-8")
-    job = ingress.split("  hostops-ef02-904-origin-snapshot:\n", 1)
-    assert len(job) == 2
-    scoped = job[1]
-    for fixed in (
-        "github.actor == github.repository_owner",
-        "github.event.action == 'opened'",
-        "github.event.issue.title == '[HOSTOPS EF02 SNAPSHOT] #904 source-only'",
-        "runs-on: [self-hosted, Windows, ai-commerce-ef02]",
-        "RUNNER_NAME", "AI-COMMERCE-EF02-01", "wt-npcel0mt",
-        "GIT_OPTIONAL_LOCKS", "src/ai_commerce/hostops_v3/ef02_897_snapshot.py",
-        "6a00669e1d266633d2f59c9b3d52a0584fc82f50cc41b00a8c8136de688c7b4e",
-        "SOURCE_RECOVERY_UNVERIFIED", "ZipFile", "hashlib.sha256",
-        "artifact_id:ok ? id : null", "candidate_verified:false",
-        "native_sandbox_proven:false", "replay_authorized:false",
-    ):
-        assert fixed in scoped
-    source = scoped.split("          $script = @'\n", 1)[1].split("\n          '@\n          $script | python -B -", 1)[0]
-    py = textwrap.dedent(source)
-    tree = ast.parse(py)
-    assert "subprocess.run" in py and "shell=False" in py
-    assert "source_file_sha256" in py and "safe(path" in py
-    # Two bounded scheduling slots cover the existing identical-label EF02
-    # runners; only the exact origin runner may read private source bytes.
-    for required in (
-        "fail-fast: false", "max-parallel: 2", "slot: [one, two]",
-        "group: ef02-904-source-snapshot-${{ matrix.slot }}",
-        "ef02-904-origin-source-${{ github.run_id }}-${{ matrix.slot }}",
-        "actual_runner:",
-    ):
-        assert required in scoped
-    assert not any(isinstance(n, (ast.ImportFrom, ast.Import)) and (
-        any(alias.name.startswith(("requests", "socket", "urllib", "http")) for alias in n.names)
-        if isinstance(n, ast.Import) else (n.module or "").startswith(("requests", "socket", "urllib", "http"))
-    ) for n in ast.walk(tree))
-    for forbidden in ("shell=True", "git reset", "git clean", "git checkout",
-                      "git worktree prune", "os.system(", "eval(", "exec("):
-        assert forbidden not in py
-    assert "SOURCE_RECOVERY_UNVERIFIED" in py
+    assert "  hostops-ef02-904-origin-snapshot:" not in ingress
+    assert "[HOSTOPS EF02 SNAPSHOT] #904 source-only" not in ingress
+    assert "EF02_904_SOURCE_SNAPSHOT_READONLY" not in ingress
+    # Unresolved attempts remain reachable through their original routes.
+    for job in ("hostops-ef02-attempt-698-readonly", "hostops-ef02-698-r02-forensic",
+                "hostops-ef02-815-source-snapshot", "hostops-ef02-815-r02-readonly",
+                "hostops-ef02-815-forensic-readonly"):
+        assert "  " + job + ":" in ingress
 
 
 def test_pre_executor_uses_current_pinned_static_and_committed_owner_graph():
@@ -2548,64 +2514,20 @@ def test_pre_executor_pass_cannot_cover_wrong_actual_diff_or_smuggle_candidate_o
     assert smuggled["fallback"] is False
 
 
-def test_ef02_897_fixed_source_restore_ingress_is_owner_and_source_pinned():
-    """Only pre-authorized original three files can be snapshotted, no host mutation."""
-    import ast
-    import textwrap
-    from pathlib import Path
+def test_ef02_897_fixed_source_restore_ingress_is_retired():
+    """#897 original source recovered in #937; #940 merged. No replay/recovery claim."""
     ingress = (Path(__file__).resolve().parents[1] /
                ".github/workflows/issue-ingress.yml").read_text(encoding="utf-8")
-    boundary = ingress.split("  hostops-ef02-897-source-restore:\n", 1)
-    assert len(boundary) == 2
-    job = boundary[1]
-    assert "github.actor == github.repository_owner" in job
-    assert "github.event.action == 'opened'" in job
-    assert "runs-on: [self-hosted, Windows, ai-commerce-ef02]" in job
-    assert "max-parallel: 2" in job and "fail-fast: false" in job
-    assert "cancel-in-progress: false" in job
-    # No checkout credential persistence because no checkout step exists.
-    assert "persist-credentials:" not in job
-    assert "EF02_897_SOURCE_RECOVERY_HOLD" in job
-    # Native failure may expose only bounded stage codes, never host details.
-    for diagnostic_stage in (
-        "RUNNER_AUTH", "EVENT_AUTH", "CHECKOUT_PIN", "WORKTREE_PIN",
-        "ORIGIN_HEAD", "ORIGIN_STATUS",
-        "SOURCE_HASHES", "FINAL_RECHECK", "ARCHIVE",
-    ):
-        assert 'STAGE = "' + diagnostic_stage + '"' in job
-    assert 'print("EF02_897_SOURCE_RECOVERY_HOLD:" + STAGE)' in job
-    # Source-only snapshots MUST NOT perform an implicit destructive checkout.
-    assert "actions/checkout@v4" not in job
-    assert "git clean" not in job
-    assert 'checkout / ".local" / "ef02"' not in job
-    assert 'evidence_origin": "ARCHIVED_ARTIFACT_14117091201' in job
-    assert '"local_evidence_reread": False' in job
-    assert 'hashlib.sha256(data).hexdigest() == checksum' in job
-    assert 'print(type(' not in job and 'traceback.print_exc' not in job
-    assert "native_sandbox_proven:false" in job
-    source = job.split("          $script = @'\n", 1)[1].split("\n          '@\n          $script | python -B -", 1)[0]
-    py = textwrap.dedent(source)
-    tree = ast.parse(py)
-    assert "30cc5cb9866efa615c22eb09cd01cd875b9f08d5" in py
-    assert "wt-scdr9irs" in py
-    assert "AI-COMMERCE-EF02-01" in py
-    for checksum in (
-        "2d34cc5bf36960d9553cf104d2498e871e2dd2768a9feefb3fe78e4b5d929f14",
-        "a7e2590a456a59bcd08726c06d4efa5360a71b7aa5f51db66743a8597b8f401c",
-        "0cc298649669425099a9c2c8600b81d8ba2b86a03d6fb18dcb1ad0ed0894d883",
-        "322f177e0b3a34db30fe59ab2b726779f73859a34d887d4c93184a08606589a0",
-        "abca06633037f10f5a16610c0c02d84ebaa8da88665550d35a44fbca343025d5",
-    ):
-        assert checksum in py
-    for forbidden in ("shell=True", "git reset", "git clean", "git checkout",
-                      "git worktree prune", "os.system(", "eval(", "exec(",
-                      "Stop-Process", "Remove-Item", "Invoke-Expression"):
-        assert forbidden not in py
-    assert "GIT_OPTIONAL_LOCKS" in py and "core.fsmonitor=false" in py
-    assert "OUT = \"ef02-897-recovered-source.zip\"" in py
-    assert "replay_authorized" in py
-    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                   and n.func.id in {"eval", "exec"} for n in ast.walk(tree))
+    assert "  hostops-ef02-897-source-restore:" not in ingress
+    assert "[HOSTOPS EF02 SNAPSHOT] #897 source-only" not in ingress
+    assert "EF02_897_SOURCE_SNAPSHOT_READONLY" not in ingress
+    assert "  ef02:" in ingress
+    assert "uses: ./.github/workflows/ef02-batch.yml" in ingress
+    assert "  hostops-personal:" in ingress
+    assert "  hostops-exec:" in ingress
+    # Retire only the fixed source-salvage job, not the integrated provider.
+    assert (Path(__file__).resolve().parents[1] /
+            "src/ai_commerce/engineering/windows_collection_sandbox.py").is_file()
 
 
 def test_mcp_gateway_once_preflight_control_is_bounded_and_readonly():

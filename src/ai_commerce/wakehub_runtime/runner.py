@@ -123,6 +123,9 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e956b5ccd7b67f363513dbca364e76bc31137140"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
+    # GHA-R2B: only completed #904/#897 source salvage jobs retired;
+    # active HostOps producer and receipt sanitizer are byte-identical.
+    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -155,6 +158,9 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e956b5ccd7b67f363513dbca364e76bc31137140"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
+    # GHA-R2B: only completed #904/#897 source salvage jobs retired;
+    # active HostOps producer and receipt sanitizer are byte-identical.
+    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

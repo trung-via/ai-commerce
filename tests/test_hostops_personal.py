@@ -164,16 +164,19 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "81cad912cf6d645629e5b56f7987a309120a0004")
+        self.assertEqual(workflow, "da9b9c9e17c540fe0f2c9676d4fe6029e9888673")
+        historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
-            self.assertIn((workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
-            self.assertIn((workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
-            self.assertIn((workflow, "352c0e06e915b1e721f33b546dac04ecfadebbfb"), pairs)
-            self.assertIn((workflow, "cb24b87c102bd629212fa416d5331d77211d7b9c"), pairs)
-            self.assertIn((workflow, "bf2c3619aabf2068910d7e639dba5e8626101068"), pairs)
-            self.assertIn((workflow, "e956b5ccd7b67f363513dbca364e76bc31137140"), pairs)
-            self.assertIn((workflow, "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"), pairs)
+            self.assertIn((historical_workflow, producer), pairs)
+            self.assertNotIn((workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
+            self.assertIn((historical_workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
+            self.assertIn((historical_workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
+            self.assertIn((historical_workflow, "352c0e06e915b1e721f33b546dac04ecfadebbfb"), pairs)
+            self.assertIn((historical_workflow, "cb24b87c102bd629212fa416d5331d77211d7b9c"), pairs)
+            self.assertIn((historical_workflow, "bf2c3619aabf2068910d7e639dba5e8626101068"), pairs)
+            self.assertIn((historical_workflow, "e956b5ccd7b67f363513dbca364e76bc31137140"), pairs)
+            self.assertIn((historical_workflow, "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"), pairs)
             self.assertNotIn(("13fe5a097a60b2ad88061eed128468a688d28d64", producer), pairs)
             self.assertNotIn((workflow, mutated), pairs)
 
