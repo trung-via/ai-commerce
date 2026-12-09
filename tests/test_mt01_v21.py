@@ -2622,3 +2622,42 @@ def test_mcp_gateway_once_preflight_control_is_bounded_and_readonly():
     assert not (root / path).exists()
     assert not (root / ".github/workflows/ef02-antigravity-headless-preflight.yml").exists()
 
+def test_retired_headless_preflight_selection_matches_independent_oracle(tmp_path):
+    """An absent reviewed workflow selects its exact tests; unknown paths hold."""
+    import runpy
+    from ai_commerce.engineering.impact_v21 import CONTROL_TESTS, select_impact
+
+    path = ".github/workflows/ef02-antigravity-headless-preflight.yml"
+    required = {
+        "tests/test_ef02.py", "tests/test_ef02_scope_main_integration.py",
+        "tests/test_mt01_v21.py",
+    }
+    assert set(CONTROL_TESTS[path]) == required
+    for p in required:
+        mk(tmp_path, p, "# synthetic regression witness\n")
+    assert not (tmp_path / path).exists()
+    plan = select_impact(root=tmp_path, changed_paths=[path], groups=())
+    assert plan.runnable, plan
+    assert set(plan.selected_tests) == required
+    assert "REVIEWED_CONTROL_CLOSURE" in plan.reason_codes
+    oracle = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                ".github/scripts/mt01_v21_oracle.py"))
+    assert oracle["CONTROL_TESTS"][path] == required
+    proof = {"version": 2, "changed_paths": [path],
+             "selected_tests": sorted(required), "selected_groups": []}
+    ok, reasons = oracle["check_selection"](
+        proof, base_groups=(), candidate_groups=(),
+        changed_paths={path}, present_paths=required)
+    assert ok, reasons
+    proof["selected_tests"] = sorted(required - {"tests/test_ef02.py"})
+    ok, reasons = oracle["check_selection"](
+        proof, base_groups=(), candidate_groups=(),
+        changed_paths={path}, present_paths=required)
+    assert not ok
+    assert "REQUIRED_TEST_OMITTED:tests/test_ef02.py" in reasons
+    unknown = ".github/workflows/unreviewed-headless-preflight.yml"
+    blocked = select_impact(root=tmp_path, changed_paths=[unknown], groups=())
+    assert not blocked.runnable
+    assert unknown + ":UNREVIEWED_CI_CONTROL" in blocked.missing_mapping
+
+
