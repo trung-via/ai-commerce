@@ -11843,9 +11843,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             nonlocal checks
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            if script == doorbell._PROJECT_COMPETING_TURN:
-                return self.competing_turn(script, args)
-            assert self.url == args["url"] and args["documentClock"] == 1900
+            assert args["url"] == selection.project_url and args["documentClock"] == 1900
             assert args["directProject"] is True and args["reservedNewChat"] is True
             if script == doorbell._CHECK:
                 checks += 1
@@ -11860,11 +11858,12 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
                 self.text = args["text"]
                 events.append("stage")
                 return True
-            assert args["canonicalChatUrl"] == canonical and self.text == args["text"]
-            assert script == doorbell._EXISTING_USER_TURN
+            assert script == doorbell._EXISTING_USER_TURN and self.text == args["text"]
+            assert args["pinnedNativeReadback"] is True and "canonicalChatUrl" not in args
             if readback == "ambiguous":
                 return "AMBIGUOUS PROJECT TURN"
-            if readback == "marker-only" or readback == "late" and not late_visible:
+            if ("send" not in events or readback in ("marker-only", "competing") or
+                    readback == "late" and not late_visible):
                 return False
             if readback == "genuine":
                 return "first-project-turn"
@@ -11890,16 +11889,10 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
                 self.clock += 1
             elif readback == "competing":
                 competing = f.add_page(server[:-1] + "1", "e" * 32)
-                competing.evaluate = self.competing_turn
+                competing.evaluate = lambda *_: pytest.fail("readback examined another page")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
             assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
-
-        def competing_turn(self, script, args=None):
-            if script == doorbell._DOCUMENT_CLOCK:
-                return self.clock
-            assert script == doorbell._PROJECT_COMPETING_TURN and args["text"] == self.text
-            return readback in ("competing", "wrong-document")
 
     def new_page():
         assert not events
@@ -11955,6 +11948,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         code = {
             "late": "PROJECT_USER_TURN_UNVERIFIED",
             "marker-only": "PROJECT_USER_TURN_UNVERIFIED",
+            "competing": "PROJECT_USER_TURN_UNVERIFIED",
             "click-timeout-before": "PROJECT_NATIVE_CLICK_TIMEOUT",
             "wrong-document": "PROJECT_POST_SEND_DOCUMENT_CHANGED",
         }.get(readback, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
@@ -11973,9 +11967,8 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
             assert len(browser_connects) == connects_after_run
     if readback in observed_modes:
         assert result.status == "UI_TURN_OBSERVED"
-        assert saved["phase"] == "UI_TURN_OBSERVED" and saved["chat_url"] == canonical
-        expected_ref = ("first-project-turn" if readback == "genuine" else
-                        doorbell._local_project_turn_ref(saved["document"], canonical, saved["payload_sha256"]))
+        assert saved["phase"] == "UI_TURN_OBSERVED" and saved["chat_url"] is None
+        expected_ref = doorbell._local_project_turn_ref(saved["document"], None, saved["payload_sha256"])
         assert saved["turn_ref"] == expected_ref
         assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
         assert len(browser_connects) == connects_after_run
@@ -11998,7 +11991,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         assert "T09_SCOPED_URL=UNKNOWN T10_EXACT_USER=UNKNOWN" in native_line
     if readback == "click-timeout-after":
         assert "T08_CLICK_RETURNED=UNKNOWN" in native_line
-        assert re.search(r"\bT09_SCOPED_URL=\d+\b", native_line)
+        assert "T09_SCOPED_URL=UNKNOWN" in native_line
         assert re.search(r"\bT10_EXACT_USER=\d+\b", native_line)
         assert re.search(r"\bT12_UI_FINISHED=\d+\b", native_line)
     assert bool(re.search(r"\bT12_UI_FINISHED=\d+\b", log)) == (readback in observed_modes)
@@ -12014,7 +12007,8 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         assert "T08_CLICK_TIMEOUT" in native_diag["elapsed_ms"]
         assert "T08_CLICK_RETURNED" not in native_diag["elapsed_ms"]
         if readback == "click-timeout-after":
-            assert {"T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native_diag["elapsed_ms"].keys()
+            assert {"T10_EXACT_USER", "T12_UI_FINISHED"} <= native_diag["elapsed_ms"].keys()
+            assert "T09_SCOPED_URL" not in native_diag["elapsed_ms"]
         else:
             assert not {"T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(native_diag["elapsed_ms"])
 
@@ -13726,8 +13720,8 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
         assert db.execute("SELECT source_event FROM execution_source_events").fetchall() == [(proof,)]
 
 
-def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url, slugged_chat,
-                                     transient_url, before_click, *, fail_readback=False, settle=True):
+def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send_url, before_click, *,
+                                     fail_readback=False, show_user=True):
     sent, effects, connections, reads = [], [], [], []
     doorbell = r.cdp_doorbell
     adapter_time = 0.0
@@ -13735,9 +13729,6 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
     def sleep(seconds):
         nonlocal adapter_time
         adapter_time += seconds
-        if settle and page.url == transient_url:
-            assert seconds == 0.1
-            page.url = slugged_chat
 
     class FreshPage:
         url = "about:blank"
@@ -13752,7 +13743,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            assert args["url"] == self.url and args["documentClock"] == self.clock
+            assert args["url"] == selection.project_url and args["documentClock"] == self.clock
             assert args["nativeProjectSend"] and args["reservedNewChat"]
             if script == doorbell._CHECK:
                 return "READY"
@@ -13764,9 +13755,9 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
                 effects.append("stage")
                 return True
             assert script == doorbell._EXISTING_USER_TURN and self.text == args["text"]
-            assert self.url == slugged_chat and args["canonicalChatUrl"] == chat_url
+            assert args["pinnedNativeReadback"] is True and "canonicalChatUrl" not in args
             reads.append(self.url)
-            return "issue-turn"
+            return "issue-turn" if show_user and sent == [args["text"]] else False
 
         def wait_for_function(self, script, *, arg, timeout, polling):
             assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
@@ -13785,7 +13776,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
             before_click(page.text)
             sent.append(page.text)
             effects.append("click")
-            page.url = transient_url
+            page.url = post_send_url
 
     page, button = FreshPage(), SendButton()
 
@@ -13837,9 +13828,9 @@ def project_diagnostic_receipt(journal, now):
     (False, None, None, 18), (True, None, None, 19), (True, "staging", None, 19), (True, "resume", None, 19),
     (True, "send-readback", None, 19),
     (True, None, "settling", 21), (True, None, "persistent", 21), (True, None, "conflict", 21),
-    (True, None, "path", 22),
+    (True, None, "path", 23),
 ])
-def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
+def test_registered_issue_head_wakes_once_beside_frozen_reservations(
         ordinary_project_issue, monkeypatch, cold_history, fault, decoration, historical_count):
     f, issue, identity = ordinary_project_issue
     issue["created_at"] = "2026-12-05T00:00:55Z"
@@ -13862,7 +13853,7 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     historical_click_elapsed = 6952 if cold_history else 8150
     historical_elapsed = {"T08_CLICK_RETURNED": historical_click_elapsed}
     if decoration == "path":
-        historical_elapsed["T08_ROUTE_REJECT_PATH"] = 8367
+        historical_elapsed.update(T08_ROUTE_REJECT_PATH=8367, T08_ROUTE_PATH_A_PERCENT_OTHER=8367)
     history = [project_issue_row(issue, index - history_size, min(index, 54)) for index in range(history_size)]
     admitted = history[::3]
     for index, old in enumerate(history):
@@ -13925,15 +13916,11 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     transient_url = (selection.project_url.removesuffix("/project") + "-ai-commerce/?next=%2F#latest"
                      if cold_history else "https://chatgpt.com/loading/status?next=%2F#latest")
     if decoration == "path":
-        transient_url = "https://chatgpt.com/loading%2Ffixture-private-path?fixture-private-query#fixture-private-fragment"
+        transient_url = "https://chatgpt.com/loading%41fixture-private-path?fixture-private-query#fixture-private-fragment"
     elif decoration:
         interim_chat = slugged_chat[:-1] + "8" if decoration == "conflict" else slugged_chat
         transient_url = interim_chat + "?state=[pending]|%zz#\\latest"
-    readback_failure = {
-        "persistent": "PROJECT_USER_TURN_UNVERIFIED",
-        "conflict": "PROJECT_POST_SEND_CONVERSATION_CHANGED",
-        "path": "PROJECT_POST_SEND_ROUTE_UNPROVEN",
-    }.get(decoration)
+    readback_failure = "PROJECT_USER_TURN_UNVERIFIED" if decoration == "persistent" else None
     if fault == "send-readback":
         readback_failure = "EXACT_CHAT_CDP_TARGET_UNPROVEN"
     reserved = []
@@ -13946,8 +13933,8 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         reserved.append(rows[-1])
 
     native = synthetic_native_project_browser(
-        monkeypatch, selection, f.registration.binding.cdp_endpoint, chat_url, slugged_chat, transient_url,
-        before_click, fail_readback=fault == "send-readback", settle=decoration != "persistent")
+        monkeypatch, selection, f.registration.binding.cdp_endpoint, transient_url, before_click,
+        fail_readback=fault == "send-readback", show_user=decoration != "persistent")
     sent, effects, connections, reads = native.sent, native.effects, native.connections, native.reads
     page, context = native.page, native.context
 
@@ -14100,7 +14087,12 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
             "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
     assert effects == (["stage", "click"] if fault == "resume" else ["load", "stage", "click"])
     assert len(connections) == (4 if fault == "resume" else 2)
-    assert reads == ([] if readback_failure else [slugged_chat] * 2)
+    if fault == "send-readback":
+        assert not reads
+    elif readback_failure:
+        assert len(reads) > 2 and set(reads) == {transient_url}
+    else:
+        assert reads == [transient_url] * 2
     assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
     marker, line, guidance = message.splitlines()
@@ -14122,12 +14114,11 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         assert not {"T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(native["elapsed_ms"])
     else:
         assert native["status"] == "UI_TURN_OBSERVED"
-        assert {"T08_CLICK_RETURNED", "T09_SCOPED_URL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native["elapsed_ms"].keys()
+        assert {"T08_CLICK_RETURNED", "T10_EXACT_USER", "T12_UI_FINISHED"} <= native["elapsed_ms"].keys()
+        assert "T09_SCOPED_URL" not in native["elapsed_ms"]
     route_steps = {step for step in native["elapsed_ms"] if step.startswith(("T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))}
+    assert not route_steps
     if decoration == "path":
-        detail = "T08_ROUTE_PATH_A_PERCENT_SEPARATOR"
-        assert route_steps == {"T08_ROUTE_REJECT_PATH", detail}
-        assert native["elapsed_ms"]["T08_ROUTE_REJECT_PATH"] <= native["elapsed_ms"][detail]
         encoded = json.dumps(diagnostic, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
         assert len(encoded) <= r._PROJECT_DIAGNOSTIC_LIMIT
         from ai_commerce.hostops_v3 import personal
@@ -14145,11 +14136,14 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
             observation.setattr(r, "_private_access", read_captured_diagnostic)
             journal = personal._wake_observe_journal(r, f.journal.path, f.journal.repository_root, f.owner, now)
         assert journal["project_timing"] == "OBSERVED" and journal["project_diagnostic"] == diagnostic
+        assert journal["status"] == "OBSERVED" and journal["recent"][0]["phase"] == "UI_TURN_OBSERVED"
+        assert journal["recent"][0]["turn_ref_present"]
+        assert journal["unresolved"] == {"scanned": 24, "malformed": 0, "truncated": False,
+                                        "counts": {"PRE_SEND": 3, "CREATE_RESERVED": 0, "TARGET_BOUND": 0,
+                                                   "SEND_RESERVED": 20}}
         receipt = project_diagnostic_receipt(journal, now)
         public = personal._wake_json(personal._validate_wakehub_operational_snapshot(receipt))
-        assert detail in public and "https://" not in public and "fixture-private-" not in public
-    else:
-        assert not route_steps
+        assert "https://" not in public and "fixture-private-" not in public
     assert manifest["authority"] == "PENDING_AUTHORITY"
     assert manifest["continuation"] == {
         "next_action": "REVIEW", "repository": r.REPOSITORY, "issue": issue["number"], "provenance": r._ISSUE_EVIDENCE,
@@ -14158,12 +14152,14 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     rows = wake_rows()
     assert rows[:-1] == original and len(original) == historical_count
     assert manifest["decision_id"] == decision_id
-    assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"],
-                           None if readback_failure else selection.chat_id(chat_url))
+    assert rows[-1][:3] == (manifest["decision_id"], manifest["packet_id"], None)
     saved = json.loads(rows[-1][3])
+    assert saved["chat_url"] is None
+    expected_ref = None if readback_failure else doorbell._local_project_turn_ref(
+        saved["document"], None, saved["payload_sha256"])
     assert (saved["phase"], saved["turn_ref"], saved["payload_sha256"]) == (
         "SEND_RESERVED" if readback_failure else "UI_TURN_OBSERVED",
-        None if readback_failure else "issue-turn", r.bytes_digest(message.encode("ascii")))
+        expected_ref, r.bytes_digest(message.encode("ascii")))
     if readback_failure:
         assert rows[-1:] == reserved
     assert rows[-1][-1] == message.encode("ascii") and wake_rows(f.runtime().journal) == rows
@@ -15282,18 +15278,13 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
                 r._ISSUE, r.REPOSITORY, rows[0]["id"], repository_id=ef02.repo["id"])
             assert db.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (20,)
 
-        # Exercise the real adapter against a simulated browser and exact USER readback.
-        chat_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
-        slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
-
         def before_click(message):
             records = read_rows()
             assert records[:-1] == original_rows and json.loads(records[-1][3])["phase"] == "SEND_RESERVED"
             assert records[-1][-1] == message.encode("ascii") and records[-1][0] == decision_id
 
         native_browser = synthetic_native_project_browser(
-            monkeypatch, selection, f.env.endpoint, chat_url, slugged_chat,
-            "https://chatgpt.com/loading/status?next=%2F#latest", before_click)
+            monkeypatch, selection, f.env.endpoint, "https://chatgpt.com/loading/status?next=%2F#latest", before_click)
         monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=native_browser.browser))
         monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", work.project_ui)
         clears = []
@@ -15327,16 +15318,18 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
         assert json.dumps(final["retired"][0]["core"], sort_keys=True).encode("ascii") == requested_raw
         assert clears == ["LaunchPending"] and len(launches) == len(s.requests) == 1 and len(histories) == 3
         assert native_browser.effects == ["load", "stage", "click"]
-        assert native_browser.reads == [slugged_chat] * 2
+        assert native_browser.reads == ["https://chatgpt.com/loading/status?next=%2F#latest"] * 2
         new_rows = read_rows()
         assert new_rows[:-1] == original_rows and new_rows[-1][0] == decision_id
-        assert json.loads(new_rows[-1][3])["turn_ref"] == "issue-turn"
+        saved = r._ProjectReservation.read(new_rows[-1][3], new_rows[-1][2])
+        assert saved.chat_url is None and new_rows[-1][2] is None
+        assert saved.turn_ref == r.cdp_doorbell._local_project_turn_ref(saved.document, None, saved.payload_sha256)
         latest = json.loads(diagnostic.read_bytes())
         assert latest["decision_id"] == decision_id
         assert "T10_EXACT_USER" in latest["phases"]["NATIVE_SEND"]["elapsed_ms"]
         run(3)
         assert len(launches) == len(s.requests) == len(native_browser.sent) == 1 and read_rows() == new_rows
-        assert native_browser.reads == [slugged_chat] * 2
+        assert len(native_browser.reads) == 2
         return
 
     rows.clear()
@@ -15414,31 +15407,25 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
     if fault == "owned-unknown":
         s.slot.owned_history = "READY HIST_EXIT_OTHER PROJECT_LAUNCHER_UNKNOWN_EFFECT"
     now += 2_000_000_000
-    sent = []
-
-    def ui(_adapter, *, observe=False, **kwargs):
-        assert held and not observe
-        kwargs["revalidate"]()
-        message = kwargs["message"]
+    def before_click(message):
+        assert held
         assert json.loads(message.splitlines()[1])["decision_id"] == a["decision_id"]
-        if kwargs.get("capture") is not None:
-            kwargs["before_open"]()
-            kwargs["capture"](r.cdp_doorbell.LocalUISurface("d" * 64, 1, ()))
-            return r.cdp_doorbell.LocalUISendResult("READY")
-        kwargs["before_stage"]()
-        kwargs["before_send"]()
-        sent.append(message)
-        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref="r6-fixture-turn",
-                                               chat_url=selection.project_url.removesuffix("/project")
-                                               + "/c/00000000-0000-0000-0000-000000000069")
+        assert json.loads(read_rows()[-1][3])["phase"] == "SEND_RESERVED"
 
-    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", ui)
+    post_send_url = "https://chatgpt.com/loading%41ef02"
+    native_browser = synthetic_native_project_browser(monkeypatch, selection, f.env.endpoint, post_send_url, before_click)
+    monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=native_browser.browser))
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", work.project_ui)
     assert run().code == r._UI_TURN_OBSERVED
     final = json.loads(read_chrome())
     assert final["launch"] is None and final["retired"][:2] == launches[1]["retired"]
     assert final["retired"][2]["core"]["attribution"] == b and len(final["retired"]) == 3
     assert final["retired"][2]["outcome"] == s.slot.owned_history.split()
-    assert len(sent) == 1 and read_rows()[:-1] == original_rows
+    rows_after_send = read_rows()
+    assert rows_after_send[:-1] == original_rows
+    fresh = r._ProjectReservation.read(rows_after_send[-1][3], rows_after_send[-1][2])
+    assert fresh.phase == "UI_TURN_OBSERVED" and fresh.chat_url is None
+    assert native_browser.effects == ["load", "stage", "click"] and native_browser.reads == [post_send_url] * 2
     assert journal._chrome_launch_observation(registration, sid) == "JL_CLEAR"
     duplicate = dict(final, retired=final["retired"] + final["retired"][-1:])
     bad_digest = dict(final, retired=[*final["retired"][:2], dict(final["retired"][2], sha256="f" * 64)])
@@ -15447,7 +15434,7 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
             r._validate_chrome(invalid)
     s.set_owned(False)
     run(3)
-    assert len(launches) == 2 and len(histories) == 6 and len(sent) == 1
+    assert len(launches) == 2 and len(histories) == 6 and len(native_browser.sent) == 1
     assert json.loads(read_chrome())["retired"] == final["retired"]
 
 
@@ -15590,10 +15577,23 @@ def test_project_wake_leaves_late_verified_alias_frozen_on_source_ticks(project_
     assert len(f.sent) == 1
 
 
-def test_project_idle_tick_skips_the_write_lock_for_completed_and_record_only_demands(project_wake, monkeypatch):
+@pytest.mark.parametrize("url_independent", [False, True])
+def test_project_idle_tick_skips_the_write_lock_for_completed_and_record_only_demands(
+        project_wake, monkeypatch, url_independent):
     f = project_wake
     f.save()
     assert f.run().status == "UI_TURN_OBSERVED"
+    if url_independent:
+        with closing(sqlite3.connect(f.journal.path)) as db, db:
+            raw, = db.execute("SELECT record FROM project_wakes").fetchone()
+            historical = json.loads(raw)
+            selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+            document = historical["document"]
+            payload = r.bytes_digest(f.sent[-1].encode("ascii"))
+            turn_ref = r.cdp_doorbell._local_project_turn_ref(document, None, payload)
+            final = r._ProjectReservation(selection, "UI_TURN_OBSERVED", document=document,
+                                          payload_sha256=payload, native_staging=True, turn_ref=turn_ref)
+            db.execute("UPDATE project_wakes SET chat_id=NULL, record=?", (final.record(),))
     f.save(replace(f.demand, revision="review-only", classification="RECORD_ONLY"))
     original = f.journal.path.read_bytes()
 
@@ -15604,6 +15604,46 @@ def test_project_idle_tick_skips_the_write_lock_for_completed_and_record_only_de
     assert f.run().code == "PROJECT_DECISION_WAITING"
     assert f.journal.path.read_bytes() == original
     assert len(f.sent) == 1
+
+
+def test_url_independent_project_final_requires_native_send_evidence(monkeypatch):
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    document, payload = "a" * 64, "b" * 64
+    turn_ref = r.cdp_doorbell._local_project_turn_ref(document, None, payload)
+    saved = r._ProjectReservation(selection, "SEND_RESERVED", document=document, native_staging=True,
+                                  payload_sha256=payload)
+    writes = []
+    monkeypatch.setattr(r, "_write_project_wake", lambda _txn, _packet, record: writes.append(record))
+    observed = r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref=turn_ref)
+    for bad_saved, bad_observed in (
+        (saved, replace(observed, code=r._UI_TURN_RECONCILED)),
+        (saved, replace(observed, staged=False)),
+        (saved, replace(observed, turn_ref="server-ref")),
+        (replace(saved, native_staging=False), observed),
+        (replace(saved, phase="PRE_SEND"), observed),
+        (replace(saved, payload_sha256="c" * 64), observed),
+        (replace(saved, selection=r.ProjectSelection("g-p-test-project", "test-account")), observed),
+    ):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_USER_TURN_UNVERIFIED$"):
+            r._complete_project_wake(None, None, bad_saved, bad_observed)
+    assert not writes
+    r._complete_project_wake(None, None, saved, observed)
+    final, = writes
+    assert r._ProjectReservation.read(final.record(), None) == final
+    raw = json.loads(final.record())
+    legacy = {key: value for key, value in raw.items() if key not in {"native_staging", "payload_sha256", "opening"}}
+    for fields, chat_id in (
+        (dict(raw, selection={"project_id": "g-p-test-project", "account_id": "test-account"}), None),
+        (dict(raw, native_staging=False), None),
+        (dict(raw, turn_ref="server-ref"), None),
+        (dict(raw, payload_sha256="c" * 64), None),
+        (dict(raw, document=None), None),
+        (dict(raw, prior_refs=["prior-turn"]), None),
+        (legacy, None),
+        (raw, "00000000-0000-0000-0000-000000000123"),
+    ):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+            r._ProjectReservation.read(r._continuity_json(fields), chat_id)
 
 
 def test_project_wake_binds_exact_demand_packet_without_plan_and_preserves_existing_plans(project_wake):
@@ -16228,7 +16268,9 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
         if failure is not None:
             return r.cdp_doorbell.LocalUISendResult(failure, staged=after_click)
         note_step("T10_EXACT_USER")
-        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref="fixture-turn", chat_url=chat)
+        payload = json.loads(reserved_record)["payload_sha256"]
+        ref = r.cdp_doorbell._local_project_turn_ref(surface.document, None, payload)
+        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref=ref)
 
     def denied_write(*_):
         raise OSError("fixture diagnostic write failure")
@@ -16245,6 +16287,7 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
     saved = f.rows()[f.demand.decision_id]
     if failure is None:
         assert result.status == "UI_TURN_OBSERVED" and saved["phase"] == "UI_TURN_OBSERVED"
+        assert saved["chat_url"] is None
     elif after_click:
         assert (result.status, result.code) == ("UNKNOWN_EFFECT", failure)
         assert saved["phase"] == "SEND_RESERVED" and saved["native_staging"] and saved["turn_ref"] is None
@@ -16361,8 +16404,8 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
                     assert raw_record(db) == reserved_record
 
 
-@pytest.mark.parametrize("mode", ["click-timeout-after", "click-timeout-before", "detached-no-user"])
-def test_direct_project_native_click_progresses_beside_twenty_historical_unresolved_rows(
+@pytest.mark.parametrize("mode", ["click-returned", "click-timeout-after", "click-timeout-before", "detached-no-user"])
+def test_direct_project_native_click_progresses_beside_twenty_three_historical_unresolved_rows(
         project_wake, request, monkeypatch, mode):
     import sys
     from itertools import count
@@ -16394,8 +16437,9 @@ def test_direct_project_native_click_progresses_beside_twenty_historical_unresol
                   "b" * 64, 125)
     base_demand = _seed_offline_project_demand(runtime, project_wake)
 
-    # Seed 20 historical unresolved rows: 17 SEND_RESERVED and 3 PRE_SEND.
-    for index in range(20):
+    # Retain 23 unresolved reservations and one completed URL-bearing record.
+    legacy_url = selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000119"
+    for index in range(24):
         old_demand = replace(base_demand, obligation=f"historical-unresolved-{index}")
         runtime.journal.record_decision_demand(runtime.registration, old_demand, principal=runtime.principal)
         with runtime.journal.locked(runtime.registration, execution_owner=runtime.principal) as (txn, _):
@@ -16409,6 +16453,10 @@ def test_direct_project_native_click_progresses_beside_twenty_historical_unresol
                 selection, phase, document=digest(["historical-doc", index]), opening=True,
                 browser=browser_id, native_staging=True, payload_sha256=r.bytes_digest(req.canonical_bytes))
             r._write_project_wake(txn, packet, row, start=True, create_table=index == 0)
+            if index == 23:
+                legacy_ref = doorbell._local_project_turn_ref(row.document, legacy_url, row.payload_sha256)
+                r._complete_project_wake(txn, packet, row, doorbell.LocalUISendResult(
+                    r._UI_TURN_OBSERVED, staged=True, chat_url=legacy_url, turn_ref=legacy_ref))
 
     def raw_rows():
         with closing(sqlite3.connect(runtime.journal.path)) as db:
@@ -16417,17 +16465,18 @@ def test_direct_project_native_click_progresses_beside_twenty_historical_unresol
             ).fetchall()
 
     historical_rows = raw_rows()
-    assert len(historical_rows) == 20
-    assert sorted(json.loads(row[3])["phase"] for row in historical_rows) == ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 17
+    assert len(historical_rows) == 24
+    assert [json.loads(row[3])["phase"] for row in historical_rows] == (
+        ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 20 + ["UI_TURN_OBSERVED"])
 
     fresh_demand = replace(base_demand, obligation=f"fresh-independent-{mode}")
     runtime.journal.record_decision_demand(runtime.registration, fresh_demand, principal=runtime.principal)
 
-    uuid = "00000000-0000-0000-0000-000000000120"
-    server = f.slugged.rsplit("/", 1)[0] + "/" + uuid
-    canonical = f.link.rsplit("/", 1)[0] + "/" + uuid
+    post_send_url = "https://chatgpt.com/loading%41fixture"
+    delivered = mode in ("click-returned", "click-timeout-after")
     browser_connects = []
     click_attempts = []
+    user_samples = []
     original_inventory = doorbell._PlaywrightInventory
 
     def tracked_inventory():
@@ -16450,6 +16499,7 @@ def test_direct_project_native_click_progresses_beside_twenty_historical_unresol
         target_id = "c" * 32
         clock = 2100
         text = None
+        user_text = None
 
         def goto(self, url, *, wait_until, timeout):
             self.url = url
@@ -16466,8 +16516,10 @@ def test_direct_project_native_click_progresses_beside_twenty_historical_unresol
             if script == doorbell._INSERT:
                 self.text = args["text"]
                 return True
-            assert script == doorbell._EXISTING_USER_TURN and args["canonicalChatUrl"] == canonical
-            return doorbell._EXACT_BUBBLE_WITHOUT_REF
+            assert script == doorbell._EXISTING_USER_TURN and args["documentClock"] == self.clock
+            assert args["pinnedNativeReadback"] is True and "canonicalChatUrl" not in args
+            user_samples.append(self.user_text)
+            return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.user_text == args["text"] else False
 
         def evaluate_handle(self, script, args):
             return SimpleNamespace(as_element=lambda: self)
@@ -16475,8 +16527,12 @@ def test_direct_project_native_click_progresses_beside_twenty_historical_unresol
         def click(self, *, timeout):
             assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
             click_attempts.append("click")
+            if delivered:
+                self.url = post_send_url
+                self.user_text, self.text = self.text, None
+            if mode == "click-returned":
+                return
             if mode == "click-timeout-after":
-                self.url = server
                 raise FakePlaywrightTimeoutError("Timeout 10000ms exceeded after dispatch")
             if mode == "click-timeout-before":
                 raise FakePlaywrightTimeoutError("Timeout 10000ms exceeded before dispatch")
@@ -16498,24 +16554,83 @@ def test_direct_project_native_click_progresses_beside_twenty_historical_unresol
 
     result = r._run_project_wake(chrome, health)
     all_rows = raw_rows()
-    assert len(all_rows) == 21
-    assert all_rows[:20] == historical_rows
-    fresh_saved = json.loads(all_rows[20][3])
+    assert len(all_rows) == 25 and all_rows[:-1] == historical_rows
+    fresh_saved = r._ProjectReservation.read(all_rows[-1][3].decode(), all_rows[-1][2])
+    assert all_rows[-1][2] is None and fresh_saved.chat_url is None
     assert click_attempts == ["click"]
     connects_after = len(browser_connects)
     assert connects_after == 2
-    if mode == "click-timeout-after":
+    if delivered:
         assert (result.status, result.code) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED)
-        assert fresh_saved["phase"] == "UI_TURN_OBSERVED" and fresh_saved["chat_url"] == canonical
+        assert fresh_saved.phase == "UI_TURN_OBSERVED"
+        assert fresh_saved.turn_ref == doorbell._local_project_turn_ref(fresh_saved.document, None,
+                                                                       fresh_saved.payload_sha256)
     else:
         expected_code = ("PROJECT_NATIVE_CLICK_TIMEOUT" if mode == "click-timeout-before"
                          else "PROJECT_NATIVE_CLICK_ELEMENT_DETACHED")
         assert (result.status, result.code) == ("UNKNOWN_EFFECT", expected_code)
-        assert fresh_saved["phase"] == "SEND_RESERVED" and fresh_saved["chat_url"] is None
-    idle = r._run_project_wake(chrome, health)
+        assert fresh_saved.phase == "SEND_RESERVED" and fresh_saved.turn_ref is None
+        assert user_samples and set(user_samples) == {None}
+
+    reopened = r._read_runtime_config(f.config, f.root)
+    before = reopened.journal.path.read_bytes()
+    with reopened.journal._registered_snapshot(reopened.registration, reopened.principal) as (db, _, _, _):
+        schema, = db.execute("SELECT sql FROM sqlite_master WHERE name='project_wakes'").fetchone()
+        assert schema == r._PROJECT_WAKE_TABLE
+        legacy = r._ProjectReservation.read(historical_rows[-1][3].decode(), historical_rows[-1][2])
+        assert legacy.chat_url == legacy_url and legacy.turn_ref == legacy_ref
+        assert len(list(r._unfinished_project_wakes(db))) == (23 if delivered else 24)
+        assert list(r._unreserved_project_demands(db, True)) == []
+        packet = reopened.journal._read_continuity_packet(db, all_rows[-1][1])
+        txn = SimpleNamespace(connection=db, journal=reopened.journal, registration=reopened.registration)
+        assert r._project_launch_completed(txn, fresh_demand) is delivered
+        request = r._project_request(db, reopened.registration, packet, fresh_saved)
+        assert r.bytes_digest(request.canonical_bytes) == fresh_saved.payload_sha256
+        if delivered:
+            assert user_samples == [request.canonical_bytes.decode("ascii")] * 2
+    r._verify_project_journal(reopened, cold_project_start=True, frozen_send_custody=lambda: True)
+    restarted = r._compose_supervisor_chrome(reopened, lambda: False)
+    with monkeypatch.context() as idle_only:
+        idle_only.setattr(r.Journal, "locked", lambda *_a, **_k: pytest.fail("idle acquired the journal write lock"))
+        idle_only.setattr(r, "_project_request", lambda *_a, **_k: pytest.fail("idle reconstructed a wake payload"))
+        idle = r._run_project_wake(restarted, health)
     assert (idle.status, idle.code, idle.replayed) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
-    assert len(browser_connects) == connects_after
-    assert raw_rows() == all_rows
+    assert len(browser_connects) == connects_after and click_attempts == ["click"]
+    assert raw_rows() == all_rows and reopened.journal.path.read_bytes() == before
+
+    if delivered:
+        wrong_payload = "f" * 64
+        wrong_ref = doorbell._local_project_turn_ref(fresh_saved.document, None, wrong_payload)
+        forged = replace(fresh_saved, payload_sha256=wrong_payload, turn_ref=wrong_ref)
+        with closing(sqlite3.connect(":memory:")) as copy, closing(sqlite3.connect(reopened.journal.path)) as db:
+            db.backup(copy)
+            copy.execute("PRAGMA foreign_keys=OFF")  # Seed an orphan only in the disposable copy.
+            txn = SimpleNamespace(connection=copy, journal=reopened.journal, registration=reopened.registration)
+            for column, value in (("packet_id", historical_rows[0][1]), ("record", forged.record())):
+                copy.execute("SAVEPOINT changed_record")
+                copy.execute(f"UPDATE project_wakes SET {column}=? WHERE decision_id=?", (value, fresh_demand.decision_id))
+                with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+                    r._project_launch_completed(txn, fresh_demand)
+                copy.execute("ROLLBACK TO changed_record")
+                copy.execute("RELEASE changed_record")
+            for sql, args, error in (
+                ("UPDATE project_wakes SET chat_id=NULL WHERE decision_id=?", (historical_rows[-1][0],), r.RuntimeHold),
+                ("UPDATE project_wakes SET decision_id=? WHERE decision_id=?", ("0" * 64, historical_rows[0][0]),
+                 r.RuntimeHold),
+                ("UPDATE project_wakes SET record=? WHERE decision_id=?", ("invalid JSON", historical_rows[0][0]),
+                 json.JSONDecodeError),
+            ):
+                copy.execute("SAVEPOINT changed_record")
+                copy.execute(sql, args)
+                with pytest.raises(error):
+                    list(r._unfinished_project_wakes(copy))
+                copy.execute("ROLLBACK TO changed_record")
+                copy.execute("RELEASE changed_record")
+
+    independent = replace(base_demand, obligation=f"next-independent-{mode}")
+    reopened.journal.record_decision_demand(reopened.registration, independent, principal=reopened.principal)
+    with reopened.journal._registered_snapshot(reopened.registration, reopened.principal) as (db, _, _, _):
+        assert list(r._unreserved_project_demands(db, True)) == [(independent.decision_id,)]
 
 
 @pytest.mark.parametrize("file_state", ["fresh", "expired", "malformed", "missing"])

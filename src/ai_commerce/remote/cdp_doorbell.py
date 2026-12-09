@@ -404,10 +404,12 @@ _AGY_SURFACE_READY = "(args) => { " + _GUARD + """
 }"""
 _EXISTING_USER_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + """
  const readbackOnly = args.reservedNewChat === true && args.project && args.directProject;
+ const pinnedReadback = readbackOnly && args.pinnedNativeReadback === true;
  if (!args.documentClock || document.readyState !== 'complete' ||
      document.querySelectorAll('*').length > 20000 ||
-     (args.reservedNewChat && (!args.directProject || !args.project || !directProjectChat())) ||
-     (args.project ? (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() ||
+     (!pinnedReadback && args.reservedNewChat && (!args.directProject || !args.project || !directProjectChat())) ||
+     (args.project ? (!sameDocument() || (pinnedReadback ? location.origin !== 'https://chatgpt.com' :
+       !sameRoute() || !projectMatches()) || !accountMatches() ||
        surfaceBlocked(readbackOnly) ||
        !args.reservedNewChat && ![...document.querySelectorAll('nav a[href], aside a[href]')].some(
          a => a.href === args.url || a.href === args.canonicalChatUrl)) :
@@ -1353,9 +1355,11 @@ class ProjectSelection:
         return None
 
 
-def _local_project_turn_ref(document: str, canonical_chat: str, payload_sha256: str) -> str:
+def _local_project_turn_ref(document: str, canonical_chat: str | None, payload_sha256: str) -> str:
     """Commit to local UI evidence only, without assigning a server turn ID."""
-    evidence = "\0".join(("ai-commerce:project-local-ui-turn:v1", document, canonical_chat, payload_sha256))
+    fields = (("ai-commerce:project-local-ui-payload-turn:v1", document, payload_sha256) if canonical_chat is None
+              else ("ai-commerce:project-local-ui-turn:v1", document, canonical_chat, payload_sha256))
+    evidence = "\0".join(fields)
     return _LOCAL_UI_REF_PREFIX + hashlib.sha256(evidence.encode("ascii")).hexdigest()[:56]
 
 
@@ -1456,7 +1460,7 @@ class LocalChromeDoorbellAdapter:
                             note_step: Callable[[str], None] | None = None,
                             revalidate_connected: Callable[[], None] | None = None,
                             native_send: bool = False) -> LocalUISendResult:
-        """Bind New Chat at its Project surface and observe the first real conversation after Send."""
+        """Bind New Chat at its Project surface and observe the exact USER turn after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
                 or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
                 or not _is_windows()):
@@ -1499,7 +1503,6 @@ class LocalChromeDoorbellAdapter:
                 if len(browser.contexts) != 1:
                     return LocalUISendResult("EXACT_CHAT_CONTEXT_AMBIGUOUS")
                 context = browser.contexts[0]
-                pinned_chat_id = None
 
                 def post_send_page(page):
                     if browser.contexts != [context]:
@@ -1517,107 +1520,20 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("PROJECT_POST_SEND_CLOCK_UNPROVEN")
                     return clock
 
-                def reject_post_send_route(code: str, step: str) -> ValueError:
+                def pinned_native_witness(page):
+                    post_send_page(page)
+                    clock = post_send_clock(page)
                     try:
-                        record(step)
-                    except Exception:
-                        pass  # Optional timing cannot replace the route failure after Send.
-                    return ValueError(code)
-
-                def post_send_observed_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN", *, sample):
-                    origin = "https://chatgpt.com"
-                    if type(url) is not str or re.search(r"[\x00-\x1f\x7f]", url):
-                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
-                    # Query and fragment metadata carry no conversation identity.
-                    route_prefix = re.split(r"[?#]", url, maxsplit=1)[0]
-                    if route_prefix != origin and not route_prefix.startswith(origin + "/"):
-                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
-                    raw_path = route_prefix[len(origin):]
-                    if not re.fullmatch(r"[a-zA-Z0-9._~!$&'()*+,=:@/-]*", raw_path):
-                        failure = reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
-                        try:
-                            if re.search(r"%(?:2f|5c)", raw_path, re.IGNORECASE):
-                                kind = "PERCENT_SEPARATOR"
-                            elif "%" in raw_path:
-                                kind = "PERCENT_OTHER"
-                            elif ";" in raw_path:
-                                kind = "SEMICOLON"
-                            elif "[" in raw_path or "]" in raw_path:
-                                kind = "BRACKET"
-                            elif "\\" in raw_path:
-                                kind = "BACKSLASH"
-                            else:
-                                kind = "OTHER_CHAR"
-                            record(f"T08_ROUTE_PATH_{sample}_{kind}")
-                        except Exception:
-                            pass
-                        raise failure
-                    path = raw_path.removesuffix("/")
-                    segments = path.split("/")[1:]
-                    if "//" in raw_path or any(segment in (".", "..") for segment in segments):
-                        failure = reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
-                        try:
-                            kind = "DOUBLE_SLASH" if "//" in raw_path else "DOT_SEGMENT"
-                            record(f"T08_ROUTE_PATH_{sample}_{kind}")
-                        except Exception:
-                            pass
-                        raise failure
-                    first = segments[0].lower() if segments else ""
-                    route = origin + path
-                    if first == "g":
-                        chat_id = selection.reserved_chat_id(route)
-                        if chat_id is not None:
-                            return chat_id
-                        if route in (start_url, f"{origin}/g/{selection.project_id}-ai-commerce/project",
-                                     f"{origin}/g/{selection.project_id}", f"{origin}/g/{selection.project_id}-ai-commerce"):
-                            return None
-                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_PROJECT")
-                    if first == "c":
-                        if route.startswith(origin + "/c/") and (generic := _CHAT.fullmatch(route)):
-                            return generic[1]
-                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_GENERIC")
-                    if (first in {"auth", "login", "log-in", "logout", "log-out", "signup", "sign-up", "signin",
-                                  "sign-in", "signout", "sign-out", "account", "accounts", "workspace", "workspaces"}
-                            or (first == "api" and len(segments) > 1 and segments[1].lower() == "auth")):
-                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_AUTH")
-                    return None
-
-                def pin_conversation(*chat_ids):
-                    nonlocal pinned_chat_id
-                    conversations = {chat_id for chat_id in (pinned_chat_id, *chat_ids) if chat_id is not None}
-                    if len(conversations) > 1:
-                        raise ValueError("PROJECT_POST_SEND_CONVERSATION_CHANGED")
-                    if conversations:
-                        pinned_chat_id, = conversations
+                        commitment, _ = self._surface_identity(context, page, clock, post_send=True)
+                    except ValueError:
+                        post_send_page(page)
+                        raise
+                    post_send_page(page)
+                    if commitment != document:
+                        raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    return commitment, clock
 
                 def witness(page, url, *, sent=False):
-                    if sent and reserved_new_chat:
-                        post_send_page(page)
-                        clock = post_send_clock(page)
-                        try:
-                            commitment, target_url = self._surface_identity(context, page, clock, post_send=True)
-                        except ValueError:
-                            post_send_page(page)
-                            raise
-                        post_send_page(page)
-                        if commitment != document:
-                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                        current_url = page.url
-                        if target_url == url == current_url and (chat_id := selection.reserved_chat_id(url)) is not None:
-                            pin_conversation(chat_id)
-                            return commitment, clock
-                        current_clock = post_send_clock(page)
-                        post_send_page(page)
-                        if current_clock != clock:
-                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                        # Inconclusive samples still bind any conversation ID across the readback window.
-                        pin_conversation(
-                            post_send_observed_chat_id(url, sample="A"),
-                            post_send_observed_chat_id(current_url, sample="C"),
-                            post_send_observed_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN", sample="B"),
-                        )
-                        return None
-
                     clock = page.evaluate(_DOCUMENT_CLOCK)
                     if type(clock) not in (float, int) or not 0 < clock < 2**53:
                         raise ValueError("TARGET_PAGE_CHANGED")
@@ -1654,12 +1570,6 @@ class LocalChromeDoorbellAdapter:
                     return candidates
 
                 def sent_page_url(pages, sent_page):
-                    if reserved_new_chat:
-                        post_send_page(sent_page)
-                        for page, url in pages:
-                            if page is sent_page:
-                                return url
-                        raise ValueError("PROJECT_POST_SEND_PAGE_MISSING")
                     url = next((url for page, url in pages if page is sent_page), None)
                     if browser.contexts != [context] or (url != start_url and chat_id_for(url) is None):
                         raise ValueError("TARGET_PAGE_CHANGED")
@@ -1667,8 +1577,20 @@ class LocalChromeDoorbellAdapter:
 
                 def correlate(sent_page):
                     revalidate()
-                    if reserved_new_chat and sent_page is not None:
-                        post_send_page(sent_page)
+                    if reserved_new_chat and native_send and sent_page is not None:
+                        identity, clock = pinned_native_witness(sent_page)
+                        read_args = {**args, "documentClock": clock, "pinnedNativeReadback": True}
+                        ref = sent_page.evaluate(_EXISTING_USER_TURN, read_args)
+                        if ref == "AMBIGUOUS PROJECT TURN":
+                            raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                        if type(ref) is not str or (ref != _EXACT_BUBBLE_WITHOUT_REF and
+                                                   (not _UI_TURN_REF.fullmatch(ref) or ref in prior_refs)):
+                            return None, False
+                        revalidate()
+                        if pinned_native_witness(sent_page) != (identity, clock):
+                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        return (sent_page, None, identity, None, ref), False
+
                     pages = [(page, page.url) for page in context.pages]
                     pinned = None
                     if sent_page is not None:
@@ -1708,8 +1630,7 @@ class LocalChromeDoorbellAdapter:
                                      "canonicalChatUrl": f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"}
                         known_matches = known_url is None or (
                             chat_id == chat_id_for(known_url) if reserved_new_chat else url == known_url)
-                        if (identity != document or not known_matches
-                                or (reserved_new_chat and sent_page is not None and page is not sent_page)):
+                        if identity != document or not known_matches:
                             if (page.evaluate(_PROJECT_COMPETING_TURN, read_args) is not False or
                                     any(other is not page and other_id == chat_id
                                         for other, _, other_id in server_pages)):
@@ -1740,14 +1661,9 @@ class LocalChromeDoorbellAdapter:
                             else:
                                 unverified_alias = True
                     revalidate()
-                    if reserved_new_chat and sent_page is not None:
-                        post_send_page(sent_page)
                     current_pages = [(page, page.url) for page in context.pages]
                     if sent_page is not None:
-                        current_url = sent_page_url(current_pages, sent_page)
-                        if reserved_new_chat and current_url != sent_url:
-                            witness(sent_page, current_url, sent=True)
-                            return None, False
+                        sent_page_url(current_pages, sent_page)
                     if pages != current_pages or browser.contexts != [context]:
                         return None, False
                     if len(matches) > 1:
@@ -1755,11 +1671,6 @@ class LocalChromeDoorbellAdapter:
                     return (matches[0] if matches else None), unverified_alias
 
                 def observe_turn(code, *, wait, sent_page=None):
-                    def route_transition(previous, current):
-                        # Semantic equality can only rule out a conflict. Success still needs exact samples.
-                        return (reserved_new_chat and sent_page is not None and previous[0] is current[0]
-                                and previous[2:] == current[2:])
-
                     timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
                     deadline = time.monotonic() + (timeout if wait else 0)
                     # Keep the last positive for contradictions across gaps. Proof
@@ -1770,26 +1681,23 @@ class LocalChromeDoorbellAdapter:
                         result, unverified_alias = correlate(sent_page)
                         if result is not None:
                             if observed is not None and observed != result:
-                                if not route_transition(observed, result):
-                                    return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
-                                observed = result
-                            else:
-                                observed = result
-                                if wait:
-                                    time.sleep(0.1)
+                                return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
+                            observed = result
+                            if wait:
+                                time.sleep(0.1)
+                            if sent_page is not None and time.monotonic() >= deadline:
+                                break
+                            confirmed, _ = correlate(sent_page)
+                            if confirmed == result:
                                 if sent_page is not None and time.monotonic() >= deadline:
                                     break
-                                confirmed, _ = correlate(sent_page)
-                                if confirmed == result:
-                                    if sent_page is not None and time.monotonic() >= deadline:
-                                        break
-                                    _, _, _, chat_url, ref = result
-                                    record("T10_EXACT_USER")
-                                    return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
-                                if confirmed is not None:
-                                    if not route_transition(result, confirmed):
-                                        return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
-                                    observed = confirmed
+                                _, _, identity, chat_url, ref = result
+                                if chat_url is None:
+                                    ref = _local_project_turn_ref(identity, None, reserved_payload_sha256)
+                                record("T10_EXACT_USER")
+                                return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
+                            if confirmed is not None:
+                                return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
                         if time.monotonic() >= deadline:
                             break
                         time.sleep(0.1)

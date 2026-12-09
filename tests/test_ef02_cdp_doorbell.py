@@ -414,36 +414,11 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
                       if connected else ["full"] * 6)
 
 
-_PATH_SAMPLE_FAULTS = {
-    f"path-{sample}-{kind}": ({sample: path}, sample, kind)
-    for sample in "ABC"
-    for kind, path in (
-        ("PERCENT_SEPARATOR", "/sample%2Fchild"),
-        ("PERCENT_OTHER", "/sample%41child"),
-        ("SEMICOLON", "/sample;child"),
-        ("BRACKET", "/sample[child]"),
-        ("BACKSLASH", "/sample\\child"),
-        ("OTHER_CHAR", "/sämple/child"),
-        ("DOUBLE_SLASH", "/sample//child"),
-        ("DOT_SEGMENT", "/sample/../child"),
-    )
-}
-_PATH_SAMPLE_FAULTS.update({
-    "path-mixed-percent-separator": ({"B": "/sample//%41%5C;[\\"}, "B", "PERCENT_SEPARATOR"),
-    "path-mixed-percent-other": ({"C": "/sample//%41;[\\"}, "C", "PERCENT_OTHER"),
-    "path-mixed-semicolon": ({"A": "/sample;]\\"}, "A", "SEMICOLON"),
-    "path-mixed-bracket": ({"B": "/sample]\\"}, "B", "BRACKET"),
-    "path-before-c-and-b": ({"A": "/sample;", "B": "/sample%41", "C": "/sample//"}, "A", "SEMICOLON"),
-    "path-c-before-b": ({"B": "/sample%41", "C": "/sample//../child"}, "C", "DOUBLE_SLASH"),
-    "path-old-marker-failure": ({"A": "/sample%2fchild"}, "A", "PERCENT_SEPARATOR"),
-    "path-detail-failure": ({"A": "/sample%2fchild"}, "A", "PERCENT_SEPARATOR"),
-})
-
-
 @pytest.mark.parametrize("fault, code, effects", [
     ("human-draft", "DRAFT_PRESENT", []),
     ("missing-staged-draft", "PROJECT_DRAFT_RECONCILE_REQUIRED", []),
     ("moved-target", "PROJECT_SURFACE_UNVERIFIED", []),
+    ("foreign-project-before-send", "PROJECT_SURFACE_UNVERIFIED", []),
     ("no-validated-button", "SEND_BLOCKED", ["stage", "insert"]),
     ("changed-element", "SEND_BLOCKED", ["stage", "insert", "reserve"]),
     ("wait-draft", "DRAFT_PRESENT", ["stage", "insert"]),
@@ -451,125 +426,35 @@ _PATH_SAMPLE_FAULTS.update({
     ("wait-unavailable", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert"]),
     ("wait-page-changed", "TARGET_PAGE_CHANGED", ["stage", "insert"]),
     ("wait-error", "PROJECT_CDP_UNAVAILABLE", ["stage", "insert"]),
-    ("timeout", "PROJECT_NATIVE_CLICK_TIMEOUT", ["stage", "insert", "reserve", "click"]),
     ("resume", "PROJECT_USER_TURN_UNVERIFIED", ["reserve", "click"]),
-    *[(fault, outcome, ["stage", "insert", "reserve", "click"]) for fault, outcome in (
-        ("stable-turn", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("post-send-busy", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("post-send-progressbar", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("url-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("confirmation-race", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("canonical-to-slug", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("three-way", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("positive-route-flip", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("route-flip-after-gap", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("final-route-flip", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("delayed-bubble", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-query", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-fragment", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-slash", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-generic", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-slug-home", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-home-query", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-home-fragment", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-home-slash", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-neutral-root", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-neutral-loading", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("settling-browser-decoration", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("project-root-at-a", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("project-root-at-b", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("project-root-at-c", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("decorated-project-roots", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("decorated-three-way", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("decorated-confirmation", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("decorated-final-snapshot", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("decorated-uuid-conflict", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("persistent-project-root", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("persistent-slug-root", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("project-root-invalid-cdp", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("project-root-foreign", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("project-root-unknown-alias", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("project-root-auth", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("project-root-malformed-child", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("project-root-malformed-query", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("project-root-diagnostic-failure", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("project-root-uuid-conflict", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("project-root-document-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
-        ("project-root-context-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
-        ("project-root-target-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
-        ("project-root-competing-turn", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
-        ("project-root-wrong-payload", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("transient-three-way", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("transient-confirmation", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("transient-final-snapshot", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("neutral-three-way", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("neutral-confirmation", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("neutral-final-snapshot", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
-        ("persistent-neutral", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("persistent-neutral-confirmation", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("persistent-race", "PROJECT_USER_TURN_UNVERIFIED"),
+    *[(fault, doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, ["stage", "insert", "reserve", "click"])
+      for fault in ("stable-turn", "encoded-route", "unknown-project-slug", "generic-chat", "neutral-route",
+                    "different-project", "different-conversation", "route-flip", "invalid-cdp-url",
+                    "post-send-busy", "post-send-progressbar", "delayed-bubble", "no-ref-bubble")],
+    *[(fault, code, ["stage", "insert", "reserve", "click"]) for fault, code in (
         ("lost-page", "PROJECT_POST_SEND_PAGE_MISSING"),
+        ("replaced-page", "PROJECT_POST_SEND_PAGE_MISSING"),
         ("context-list-changed", "PROJECT_POST_SEND_CONTEXT_CHANGED"),
         ("invalid-clock", "PROJECT_POST_SEND_CLOCK_UNPROVEN"),
         ("new-document", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
         ("document-changes-during-sample", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
-        ("transient-document-change", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
         ("transient-page-loss", "PROJECT_POST_SEND_PAGE_MISSING"),
         ("transient-context-loss", "PROJECT_POST_SEND_CONTEXT_CHANGED"),
         ("new-context", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
         ("new-target", "PROJECT_POST_SEND_DOCUMENT_CHANGED"),
-        ("conflicting-sample", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("changed-chat-after-transition", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("changed-chat-stable", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("changed-chat-after-gap", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("changed-chat-in-final-snapshot", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("transient-conflicting-sample", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("transient-chat-after-gap", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("transient-chat-later-stable", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
-        ("changed-chat-after-neutral-gap", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
         ("invalid-target-id", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("invalid-target-type", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("foreign-route", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("invalid-cdp-url", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("foreign-page", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("unknown-alias", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("generic-chat", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("auth-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("query-route", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("trailing-slash", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("invalid-uuid", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("encoded-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("double-slash", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("dot-segment", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("malformed-project-path", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("malformed-generic-path", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("login-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("logout-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("signup-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("account-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("workspace-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("foreign-origin", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("credentials", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("port", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("whitespace", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("control", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("path-backslash", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("backslash", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("malformed-query", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("malformed-fragment", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("invalid-route-in-final-snapshot", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("competing-turn", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
+        ("duplicate-user", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
         ("duplicate-ref", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
         ("changed-ref", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
         ("changed-ref-after-gap", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
-        ("changed-ref-after-neutral-gap", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
+        ("changed-ref-to-no-ref", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"),
         ("guard-lost", "PROJECT_OWNER_UNPROVEN"),
-        ("wrong-payload", "PROJECT_USER_TURN_UNVERIFIED"),
-        ("invalid-ref", "PROJECT_USER_TURN_UNVERIFIED"),
         ("read-failure", "PROJECT_CDP_UNAVAILABLE"),
+        *((fault, "PROJECT_USER_TURN_UNVERIFIED") for fault in (
+            "wrong-payload", "assistant-echo", "hidden-user", "composer-draft", "auth-surface",
+            "foreign-origin", "invalid-ref", "no-user", "unstable-sample", "other-tab-only")),
     )],
-    *[(fault, "EXACT_CHAT_CDP_TARGET_UNPROVEN" if sample == "B" else "PROJECT_POST_SEND_ROUTE_UNPROVEN",
-       ["stage", "insert", "reserve", "click"]) for fault, (_, sample, _) in _PATH_SAMPLE_FAULTS.items()],
 ])
 def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch, fault, code, effects):
     import json
@@ -577,174 +462,125 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
     message = "[AI COMMERCE PROJECT DECISION WAKE]\nExact manifest"
+    payload = hashlib.sha256(message.encode("ascii")).hexdigest()
     chat_url = URL.replace("/c/", f"/g/{selection.project_id}/c/")
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
-    foreign = chat_url.replace(selection.project_id, "g-p-foreign")
-    other_chat = OTHER.replace("/c/", f"/g/{selection.project_id}/c/")
-    neutral_root = "https://chatgpt.com/"
-    neutral_loading = neutral_root + "loading/status?next=%2F#latest"
-    project_root = selection.project_url.removesuffix("/project")
-    slug_root = project_root + "-ai-commerce"
-    project_root_samples = {
-        # A is the initial Playwright URL, B the CDP target URL, and C the next Playwright URL.
-        "project-root-at-a": (project_root, chat_url, slugged_chat),
-        "project-root-at-b": (chat_url, slug_root, chat_url),
-        "project-root-at-c": (slugged_chat, slugged_chat, project_root + "#latest"),
-        "decorated-project-roots": (project_root + "/?next=%2F#latest", slug_root + "#latest", slug_root + "/?q=1"),
-        # These decorations are literal outputs of Chromium URL serialization.
-        "decorated-three-way": (URL + "?a=[1,2]", slugged_chat + "?x={test}", project_root + "?x=foo|bar"),
-        "decorated-uuid-conflict": (URL + "?x=%zz|[first]", project_root, slug_root),
-        "persistent-project-root": (project_root,) * 3,
-        "persistent-slug-root": (slug_root + "/?q=1#latest",) * 3,
-        "project-root-invalid-cdp": (project_root, None, slug_root),
-        "project-root-foreign": (project_root, foreign.rsplit("/c/", 1)[0] + "?x=%zz", slug_root),
-        "project-root-unknown-alias": (project_root, slug_root, project_root + "-other"),
-        "project-root-auth": (project_root, slug_root, neutral_root + "auth/login#section[2]"),
-        "project-root-malformed-child": (project_root + "/loading", slug_root, project_root),
-        "project-root-malformed-query": (project_root, slug_root, project_root + "?q=%2"),
-        "project-root-diagnostic-failure": (project_root, slug_root, slug_root + "/loading"),
-        "project-root-uuid-conflict": (URL, project_root, slug_root),
-        "project-root-document-change": (project_root, slug_root, project_root),
-        "project-root-context-change": (project_root, slug_root, project_root),
-        "project-root-target-change": (project_root, slug_root, project_root),
-        "project-root-competing-turn": (project_root, slug_root, project_root),
-        "project-root-wrong-payload": (project_root, slug_root, project_root),
+    foreign_project = selection.project_url.replace(selection.project_id, "g-p-foreign")
+    post_send_paths = {
+        "encoded-route": "https://chatgpt.com/loading%41fixture?private=query",
+        "unknown-project-slug": slugged_chat.replace("-ai-commerce/", "-other/"),
+        "generic-chat": URL,
+        "neutral-route": "https://chatgpt.com/",
+        "different-project": foreign_project,
+        "different-conversation": slugged_chat[:-1] + "2",
+        "auth-surface": "https://chatgpt.com/auth/login",
+        "foreign-origin": "https://chatgpt.example/",
     }
-    if fault in _PATH_SAMPLE_FAULTS:
-        invalid_paths, _, _ = _PATH_SAMPLE_FAULTS[fault]
-        project_root_samples[fault] = tuple(
-            f"https://chatgpt.com{invalid_paths[sample]}?private=fixture#latest" if sample in invalid_paths else project_root
-            for sample in "ABC"
-        )
-    root_transitions = {"project-root-at-a", "project-root-at-b", "project-root-at-c", "decorated-project-roots",
-                        "project-root-malformed-query", "decorated-three-way"}
-    root_conflicts = {"project-root-uuid-conflict", "decorated-uuid-conflict"}
-    settling_routes = {
-        "settling-query": slugged_chat + "?q=1",
-        "settling-fragment": chat_url + "#latest",
-        "settling-slash": slugged_chat + "/",
-        "settling-generic": URL + "/?q=1#latest",
-        "settling-slug-home": selection.project_url.replace("/project", "-ai-commerce/project"),
-        "settling-home-query": selection.project_url + "?q=1",
-        "settling-home-fragment": selection.project_url + "#latest",
-        "settling-home-slash": selection.project_url.replace("/project", "-ai-commerce/project/") + "?q=1#latest",
-        "settling-neutral-root": neutral_root,
-        "settling-neutral-loading": neutral_loading,
-        "settling-browser-decoration": slugged_chat + "?state=[pending]",
-    }
-    calls, sleeps, steps, connections, terminal = [], [], [], [], []
-    reads, disagreements = [], []
-    post_send_cdp = []
-    competition_reads = []
-    busy_selector = 'main[aria-busy="true"]'
-    activity = {"post-send-busy": busy_selector, "post-send-progressbar": 'main [role="progressbar"]'}.get(fault)
+    calls, steps, connections, reads, post_send_urls, targets, historical_reads = [], [], [], [], [], [], []
     elapsed_ms = 0
-
-    def read_active_dom(script, args, selector, transcript):
-        return json.loads(_run_doorbell_dom(r"""
-const turn = candidate('fixture-turn');
-turn.textContent = turn.innerText = input.transcript;
-roles = ids = [turn];
-if (input.activity) surfaceNodes.set(input.activity, [activityNodes.get(input.activity)]);
-console.log(JSON.stringify(eval(input.script)(args)));
-""", args=args, script=script, activity=selector, transcript=transcript))
+    explicit_observe = False
 
     def sleep(seconds):
         nonlocal elapsed_ms
-        sleeps.append(seconds)
         elapsed_ms += round(seconds * 1000)
-        if elapsed_ms == 1600:
-            if fault in settling_routes or fault in root_transitions or fault in (
-                    "project-root-competing-turn", "project-root-wrong-payload"):
-                page.url = chat_url if fault in ("settling-fragment", "project-root-at-a") else slugged_chat
-            elif fault in root_conflicts:
-                page.url = project_root
-            elif fault in ("transient-final-snapshot", "transient-chat-later-stable", "neutral-three-way",
-                           "neutral-final-snapshot", "decorated-final-snapshot"):
-                page.url = slugged_chat
-            elif fault == "transient-confirmation":
-                page.url = URL
-            elif fault == "decorated-confirmation":
-                page.url = slugged_chat + "#\\latest"
-            elif fault in ("neutral-confirmation", "persistent-neutral-confirmation",
-                           "changed-chat-after-neutral-gap", "changed-ref-after-neutral-gap"):
-                page.url = neutral_loading
-            elif fault in ("canonical-to-slug", "three-way"):
-                page.url = slugged_chat
-            elif fault == "positive-route-flip":
-                page.url = chat_url
-            elif fault in ("changed-chat-stable", "changed-chat-after-transition"):
-                page.url = other_chat
-            elif fault in ("changed-chat-after-gap", "changed-ref-after-gap", "route-flip-after-gap",
-                           "transient-chat-after-gap"):
-                page.url = selection.project_url
-        if elapsed_ms == 1700:
-            if fault in ("changed-chat-after-gap", "changed-chat-after-neutral-gap") or fault in root_conflicts:
-                page.url = other_chat
-            elif fault in ("changed-ref-after-gap", "changed-ref-after-neutral-gap", "route-flip-after-gap"):
-                page.url = chat_url
-            elif fault in ("transient-confirmation", "neutral-confirmation", "decorated-confirmation"):
-                page.url = slugged_chat
-            elif fault == "transient-chat-after-gap":
-                page.url = OTHER + "#latest"
+        if fault == "route-flip" and "click" in calls:
+            page.route = post_send_paths["encoded-route"]
 
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
 
+    def read_dom(args, route, variant, *, clock=100):
+        return json.loads(_run_doorbell_dom(r"""
+const href = input.route;
+performance.timeOrigin = input.clock;
+globalThis.location = {
+  origin: new URL(href).origin,
+  get href() {
+    if (args.pinnedNativeReadback) throw Error('pinned readback inspected location.href');
+    return href;
+  },
+};
+forbidSidebar = true;
+const variant = input.variant;
+const turn = candidate(variant === 'invalid-ref' ? 'not a ref' :
+                       variant === 'changed-ref' ? 'another-turn' : 'fixture-turn');
+if (variant === 'wrong-payload') turn.textContent = turn.innerText = args.text + ' extra';
+if (variant === 'assistant-echo') turn.role = 'assistant';
+if (variant === 'hidden-user') turn.hidden = true;
+if (variant === 'composer-draft') turn.draft = true;
+if (variant === 'auth-surface') login = [node()];
+if (variant === 'post-send-busy') surfaceNodes.set('main[aria-busy="true"]', [main]);
+if (variant === 'post-send-progressbar') surfaceNodes.set('main [role="progressbar"]', [node()]);
+if (variant === 'no-ref-bubble') {
+  turn.matches = selector => selector === '[data-user-message-bubble]';
+  turn.closest = () => null;
+  bubbles = [turn];
+} else if (variant !== 'no-user') {
+  roles = ids = [turn];
+  if (variant === 'duplicate-user') roles = [...roles, candidate('duplicate')];
+  if (variant === 'duplicate-ref') ids = [...ids, candidate('fixture-turn')];
+}
+console.log(JSON.stringify(eval(input.script)(args)));
+""", args=args, route=route, variant=variant, clock=clock, script=doorbell._EXISTING_USER_TURN))
+
+    cached_negatives = set()
+
     class Page:
-        url = selection.project_url
+        route = selection.project_url
         clock = 100
         target = "a" * 32
         context_id = "b" * 32
         post_send_clocks = 0
 
+        @property
+        def url(self):
+            if "click" in calls and not explicit_observe:
+                post_send_urls.append(self)
+            return self.route
+
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
-                if "click" in calls:
+                if "click" in calls and not explicit_observe:
                     self.post_send_clocks += 1
-                    if self.post_send_clocks == 2:
-                        if fault == "transient-page-loss":
-                            context.pages.clear()
-                        elif fault == "transient-context-loss":
-                            attached.contexts.append(SimpleNamespace())
+                    if self.post_send_clocks == 2 and fault == "transient-page-loss":
+                        context.pages.clear()
+                    if self.post_send_clocks == 2 and fault == "transient-context-loss":
+                        attached.contexts.append(SimpleNamespace())
                 return self.clock
             assert args["text"] == message
-            assert args["nativeProjectSend"] or script == doorbell._EXISTING_USER_TURN
+            if script == doorbell._EXISTING_USER_TURN:
+                if explicit_observe:
+                    assert "pinnedNativeReadback" not in args and args["canonicalChatUrl"] == chat_url
+                    historical_reads.append(self.route)
+                    return read_dom(args, self.route, "stable-turn")
+                assert self is page and calls[-1] == "click"
+                assert args["pinnedNativeReadback"] is True and args["documentClock"] == 100
+                assert args["url"] == selection.project_url and "canonicalChatUrl" not in args
+                reads.append(elapsed_ms)
+                sample = len(reads)
+                variant = fault
+                if fault in ("resume", "other-tab-only") or (fault == "delayed-bubble" and sample <= 2):
+                    variant = "no-user"
+                elif fault == "unstable-sample" and sample > 1:
+                    variant = "no-user"
+                elif fault == "changed-ref-after-gap":
+                    variant = {1: "stable-turn", 2: "no-user"}.get(sample, "changed-ref")
+                elif fault == "changed-ref":
+                    variant = "stable-turn" if sample == 1 else "changed-ref"
+                elif fault == "changed-ref-to-no-ref" and sample > 1:
+                    variant = "no-ref-bubble"
+                key = (self.route, self.clock, variant)
+                if key in cached_negatives:
+                    return False
+                result = read_dom(args, self.route, variant, clock=self.clock)
+                if result is False:
+                    cached_negatives.add(key)
+                return result
+            assert "pinnedNativeReadback" not in args
             if script == doorbell._CHECK:
                 return "DRAFT_PRESENT" if fault in ("human-draft", "resume") else "READY"
             if script == doorbell._PRE_STAGE_REFS:
                 return []
-            if script == doorbell._EXISTING_USER_TURN:
-                assert args["url"] == self.url and args["documentClock"] == self.clock
-                assert self.url in (chat_url, slugged_chat)
-                assert args["canonicalChatUrl"] == chat_url and args["reservedNewChat"]
-                reads.append(elapsed_ms)
-                if activity:
-                    assert self is page and calls[-1] == "click"
-                    return read_active_dom(script, args, activity, message)
-                if fault in root_transitions:
-                    assert self is page and calls[-1] == "click"
-                    return read_active_dom(script, args, None, message)
-                if fault == "project-root-wrong-payload":
-                    return read_active_dom(script, args, None, message + " extra") if len(reads) == 1 else False
-                if fault == "wrong-payload" or (fault == "delayed-bubble" and len(reads) < 3):
-                    return False
-                if fault == "duplicate-ref":
-                    return "AMBIGUOUS PROJECT TURN"
-                if fault == "invalid-ref":
-                    return "not a turn reference"
-                if fault in ("changed-ref", "changed-ref-after-gap", "changed-ref-after-neutral-gap") and len(reads) > 1:
-                    return "another-turn"
-                return "fixture-turn"
-            if script == doorbell._PROJECT_COMPETING_TURN:
-                assert self is not page and self.url == other_chat and args["reservedNewChat"]
-                assert args["url"] == self.url and args["documentClock"] == self.clock
-                competition_reads.append(elapsed_ms)
-                return read_active_dom(script, args, activity or busy_selector,
-                                       message if fault in ("competing-turn", "project-root-competing-turn")
-                                       else "unrelated turn")
             if script == doorbell._PROJECT_NATIVE_READY_STATUS:
-                assert args["documentClock"] == self.clock
-                terminal.append(script)
                 if fault == "wait-unavailable":
                     raise RuntimeError("private DOM unavailable")
                 return "DRAFT_PRESENT" if fault == "wait-draft" else "READY"
@@ -760,7 +596,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
             if fault == "wait-error":
                 raise RuntimeError("private DOM error")
             if fault == "wait-page-changed":
-                self.url += "?changed=1"
+                self.route += "?changed=1"
             if fault.startswith("wait-"):
                 raise TimeoutError()
 
@@ -772,106 +608,51 @@ console.log(JSON.stringify(eval(input.script)(args)));
         def evaluate(self, script, args):
             assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
             assert args["documentClock"] == page.clock and calls[-1] == "reserve"
+            assert "pinnedNativeReadback" not in args
             return fault != "changed-element"
 
         def click(self, *, timeout):
             assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000 and calls[-1] == "reserve"
             calls.append("click")
-            if fault == "timeout":
-                raise TimeoutError()
-            if fault in project_root_samples:
-                page.url = project_root_samples[fault][0]
-            elif fault != "resume":
-                page.url = {
-                    "foreign-page": foreign, "canonical-to-slug": chat_url, "three-way": selection.project_url,
-                    "changed-chat-after-transition": selection.project_url,
-                    "unknown-alias": slugged_chat.replace("-ai-commerce/", "-other/"), "generic-chat": URL,
-                    "auth-route": "https://chatgpt.com/auth/login", "query-route": chat_url + "?q=1",
-                    "login-route": neutral_root + "login", "logout-route": neutral_root + "logout",
-                    "signup-route": neutral_root + "signup/", "account-route": neutral_root + "account/select",
-                    "workspace-route": neutral_root + "workspace/select",
-                    "trailing-slash": chat_url + "/",
-                    "transient-three-way": slugged_chat + "?q=1", "transient-document-change": URL,
-                    "transient-page-loss": URL, "transient-context-loss": URL,
-                    "transient-conflicting-sample": slugged_chat + "?q=1", "transient-chat-after-gap": URL,
-                    "transient-chat-later-stable": OTHER,
-                    "invalid-uuid": URL[:-1] + "A?latest", "encoded-route": slugged_chat.replace("/c/", "/%63/"),
-                    "double-slash": slugged_chat + "//", "dot-segment": neutral_root + "loading/../status",
-                    "malformed-project-path": selection.project_url + "/loading",
-                    "malformed-generic-path": URL + "/loading",
-                    "neutral-three-way": neutral_root, "persistent-neutral": neutral_loading,
-                    "foreign-origin": URL.replace("chatgpt.com", "chatgpt.example") + "#section[2]",
-                    "credentials": URL.replace("chatgpt.com", "owner@chatgpt.com"),
-                    "port": URL.replace("chatgpt.com", "chatgpt.com:443"),
-                    "whitespace": " " + URL, "control": URL + "?q=\x01", "backslash": URL + "#\\latest",
-                    "path-backslash": slugged_chat.replace("/c/", "/c\\") + "?x=%zz",
-                    "malformed-query": slugged_chat + "?x=%zz", "malformed-fragment": neutral_root + "#%xz",
-                }.get(fault, settling_routes.get(fault, slugged_chat))
+            page.route = post_send_paths.get(fault, slugged_chat)
             if fault == "lost-page":
                 context.pages.clear()
+            if fault == "replaced-page":
+                context.pages[:] = [Page()]
             if fault == "context-list-changed":
                 attached.contexts.append(SimpleNamespace())
             if fault == "invalid-clock":
                 page.clock = float("nan")
             if fault == "new-document":
                 page.clock += 1
-            if fault in ("new-context", "project-root-context-change"):
+            if fault == "new-context":
                 page.context_id = "d" * 32
-            if fault in ("new-target", "project-root-target-change"):
+            if fault == "new-target":
                 page.target = "d" * 32
             if fault == "invalid-target-id":
                 page.target = "PRIVATE_CDP_TARGET"
-            if activity or fault in ("competing-turn", "project-root-competing-turn"):
-                duplicate = Page()
-                duplicate.url, duplicate.target = other_chat, "d" * 32
-                context.pages.append(duplicate)
+            if fault in ("other-tab-only", "post-send-busy", "post-send-progressbar"):
+                other = Page()
+                other.route, other.target = chat_url, "d" * 32
+                other.evaluate = lambda *_: pytest.fail("readback examined another page")
+                context.pages.append(other)
 
     page, button = Page(), Send()
 
     def session(candidate):
         def send(method):
-            assert method == "Target.getTargetInfo"
-            url = candidate.url
-            kind = "page"
-            if "click" in calls:
-                post_send_cdp.append(elapsed_ms)
+            assert method == "Target.getTargetInfo" and candidate is page
+            kind, url = "page", candidate.route
+            if "click" in calls and not explicit_observe:
+                targets.append(elapsed_ms)
                 if fault == "read-failure":
-                    raise ValueError("PRIVATE_TRANSPORT_FAILURE")
+                    raise OSError("CDP disconnected")
                 if fault == "invalid-target-type":
                     kind = "iframe"
-                if fault == "foreign-route":
-                    url = foreign
                 if fault == "invalid-cdp-url":
                     url = None
-                if fault == "conflicting-sample":
-                    url = other_chat
-                if elapsed_ms == 1500:
-                    if fault in project_root_samples and candidate is page:
-                        _, url, candidate.url = project_root_samples[fault]
-                    elif fault == "canonical-to-slug":
-                        url = slugged_chat
-                    elif fault in ("three-way", "changed-chat-after-transition"):
-                        url = chat_url
-                        candidate.url = slugged_chat
-                    elif fault == "transient-three-way":
-                        url = URL
-                        candidate.url = slugged_chat
-                    elif fault == "neutral-three-way":
-                        url = neutral_loading
-                        candidate.url = slugged_chat
-                    elif fault == "transient-conflicting-sample":
-                        url = OTHER + "#latest"
-                if (fault in ("url-race", "new-document", "new-context", "new-target") and elapsed_ms == 1500
-                        or fault == "confirmation-race" and elapsed_ms == 1600
-                        or fault == "persistent-race"):
-                    url = selection.project_url  # Playwright has advanced; this CDP sample still reports home.
                 if fault == "document-changes-during-sample":
                     candidate.clock += 1
-                    url = selection.project_url
-                if fault in ("transient-document-change", "project-root-document-change"):
-                    candidate.clock += 1
-                if url != candidate.url:
-                    disagreements.append(elapsed_ms)
             return {"targetInfo": dict(type=kind, targetId=candidate.target,
                                        browserContextId=candidate.context_id, url=url)}
 
@@ -890,138 +671,65 @@ console.log(JSON.stringify(eval(input.script)(args)));
     document = adapter._surface_commitment(context, page, page.clock)
     if fault == "moved-target":
         page.target = "c" * 32
+    if fault == "foreign-project-before-send":
+        page.route = foreign_project
 
     def revalidate():
-        if fault == "guard-lost" and calls[-1:] == ["click"]:
+        if fault == "guard-lost" and "click" in calls:
             raise ValueError("PROJECT_OWNER_UNPROVEN")
-        if reads == [1500] and elapsed_ms == 1500:
-            page.url = {
-                "final-route-flip": chat_url, "changed-chat-in-final-snapshot": other_chat,
-                "invalid-route-in-final-snapshot": foreign,
-                "transient-final-snapshot": slugged_chat + "#latest",
-                "neutral-final-snapshot": neutral_loading,
-                "decorated-final-snapshot": slugged_chat + "?x=%",
-            }.get(fault, page.url)
 
-    def note_step(step):
-        steps.append(step)
-        if fault == "project-root-diagnostic-failure" and step.startswith("T08_ROUTE_REJECT_"):
-            raise RuntimeError("Private diagnostic callback failure")
-        if ((fault == "path-old-marker-failure" and step == "T08_ROUTE_REJECT_PATH")
-                or (fault == "path-detail-failure" and step.startswith("T08_ROUTE_PATH_"))):
-            raise RuntimeError("Private diagnostic callback failure")
-
+    binding = replace(BIND, chat_url=selection.project_url)
     outcome = adapter.project_decision_ui(
-        binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
-        revalidate=revalidate, document=document, before_stage=lambda: calls.append("stage"),
-        before_send=lambda: calls.append("reserve"), native_send=True,
+        binding=binding, selection=selection, message=message, revalidate=revalidate, document=document,
+        before_stage=lambda: calls.append("stage"), before_send=lambda: calls.append("reserve"), native_send=True,
         resume_draft=fault in ("missing-staged-draft", "resume"),
-        note_step=note_step, reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
+        note_step=steps.append, reserved_payload_sha256=payload,
     )
     assert (outcome.code, outcome.staged, calls) == (code, "click" in effects, effects), (
         outcome.code, elapsed_ms, steps)
-    assert sleeps[:1] == ([doorbell._PROJECT_NATIVE_SETTLE_SECONDS] if effects else [])
-    assert all(seconds == 0.1 for seconds in sleeps[1:])
     assert connections == [BIND.cdp_endpoint]
-    assert steps.count("T09_SCOPED_URL") == len(reads)
+    assert not post_send_urls and not any(step.startswith("T08_ROUTE_") for step in steps)
+    assert "T09_SCOPED_URL" not in steps and outcome.chat_url is None
     if code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED:
-        assert (outcome.chat_url, outcome.turn_ref) == (chat_url, "fixture-turn")
+        commitment = hashlib.sha256(
+            f"ai-commerce:project-local-ui-payload-turn:v1\0{document}\0{payload}".encode("ascii")
+        ).hexdigest()[:56]
+        assert outcome.turn_ref == "localui-" + commitment
         assert steps.count("T10_EXACT_USER") == 1
-        assert reads == {"stable-turn": [1500, 1600], "url-race": [1600, 1700],
-                         "post-send-busy": [1500, 1600], "post-send-progressbar": [1500, 1600],
-                         "confirmation-race": [1500, 1700, 1800],
-                         "canonical-to-slug": [1600, 1700], "three-way": [1600, 1700],
-                         "positive-route-flip": [1500, 1600, 1700, 1800],
-                         "route-flip-after-gap": [1500, 1700, 1800, 1900],
-                         "final-route-flip": [1500, 1600, 1700],
-                         "transient-three-way": [1600, 1700], "transient-confirmation": [1500, 1700, 1800],
-                         "transient-final-snapshot": [1500, 1600, 1700],
-                         "neutral-three-way": [1600, 1700], "neutral-confirmation": [1500, 1700, 1800],
-                         "neutral-final-snapshot": [1500, 1600, 1700],
-                         "decorated-confirmation": [1500, 1700, 1800],
-                         "decorated-final-snapshot": [1500, 1600, 1700],
-                         "delayed-bubble": [1500, 1600, 1700, 1800],
-                         **dict.fromkeys(settling_routes.keys() | root_transitions, [1600, 1700])}[fault]
+        assert reads == ([1500, 1600, 1700, 1800] if fault == "delayed-bubble" else [1500, 1600])
+        assert targets[-4:] == [reads[-2]] * 2 + [reads[-1]] * 2
+    else:
+        assert outcome.turn_ref is None
+        assert not {"T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(steps)
+    if code == "PROJECT_USER_TURN_UNVERIFIED":
+        assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
+    if fault == "changed-ref-after-gap":
+        assert reads == [1500, 1600, 1700]
+    if fault == "encoded-route":
+        historical_args = {**doorbell._ARGS, **selection.page_witness(), "project": True, "priorRefs": [],
+                           "reservedNewChat": True, "documentClock": 100, "text": message,
+                           "url": page.route, "canonicalChatUrl": chat_url}
+        assert read_dom(historical_args, page.route, "stable-turn") is False
+        legacy_hash = hashlib.sha256(
+            f"ai-commerce:project-local-ui-turn:v1\0{document}\0{chat_url}\0{payload}".encode("ascii")
+        ).hexdigest()[:56]
+        assert doorbell._local_project_turn_ref(document, chat_url, payload) == "localui-" + legacy_hash
+    if fault in ("stable-turn", "encoded-route"):
+        explicit_observe = True
+        before = elapsed_ms
+        readback = adapter.project_decision_ui(
+            binding=binding, selection=selection, message=message, revalidate=revalidate,
+            document=document, observe=True, known_url=chat_url, reserved_payload_sha256=payload,
+        )
         if fault == "stable-turn":
-            before = list(sleeps)
-            readback = adapter.project_decision_ui(
-                binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
-                revalidate=revalidate, document=document, observe=True, known_url=chat_url,
-                reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
-            )
             assert (readback.code, readback.chat_url, readback.turn_ref, readback.staged) == (
                 doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED, chat_url, "fixture-turn", False)
-            assert calls == effects and sleeps == before
-    else:
-        assert (outcome.chat_url, outcome.turn_ref) == (None, None)
-        assert not {"T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(steps)
-    if activity:
-        assert competition_reads == reads
-    elif fault == "competing-turn":
-        assert competition_reads == reads == [1500]
-    elif fault == "project-root-competing-turn":
-        assert competition_reads == reads == [1600]
-    if fault in ("url-race", "canonical-to-slug", "three-way", "transient-three-way", "neutral-three-way"):
-        assert disagreements == [1500]
-    if fault == "changed-chat-after-transition":
-        assert disagreements == [1500] and not reads and elapsed_ms == 1600
-    persistent_routes = {"generic-chat", "query-route", "trailing-slash", "persistent-neutral", "backslash",
-                         "malformed-query", "malformed-fragment"}
-    if fault in persistent_routes or fault in (
-                 "timeout", "resume", "persistent-race", "wrong-payload", "invalid-ref", "persistent-neutral-confirmation",
-                 "persistent-project-root", "persistent-slug-root", "project-root-wrong-payload"):
-        assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
-    if fault == "timeout":
-        assert "T08_CLICK_TIMEOUT" in steps
-        assert not {"T08_CLICK_RETURNED", "T08_SEND_DISPATCH_WITNESSED"}.intersection(steps)
-    if fault in ("changed-chat-after-gap", "changed-ref-after-gap", "changed-chat-after-neutral-gap",
-                 "changed-ref-after-neutral-gap"):
-        assert elapsed_ms == 1700
-    if fault == "persistent-race":
-        assert not reads and min(disagreements) == 1500 and max(disagreements) < elapsed_ms
-    if fault in persistent_routes:
-        assert not reads and not disagreements and "T08_CLICK_RETURNED" in steps
-    if fault in ("persistent-project-root", "persistent-slug-root") or fault in root_conflicts:
-        assert not reads and "T08_CLICK_RETURNED" in steps
-    if fault in root_conflicts:
-        assert elapsed_ms == 1700
-    if fault == "project-root-wrong-payload":
-        assert reads[0] == 1600
-    rejected_routes = {
-        **dict.fromkeys(("invalid-cdp-url", "foreign-origin", "credentials", "port", "whitespace",
-                         "control", "project-root-invalid-cdp"), "RAW_URL"),
-        **dict.fromkeys(("encoded-route", "double-slash", "dot-segment", "path-backslash"), "PATH"),
-        **dict.fromkeys(_PATH_SAMPLE_FAULTS, "PATH"),
-        **dict.fromkeys(("foreign-route", "foreign-page", "unknown-alias", "malformed-project-path",
-                         "invalid-route-in-final-snapshot", "project-root-foreign", "project-root-unknown-alias",
-                         "project-root-malformed-child", "project-root-diagnostic-failure"), "PROJECT"),
-        **dict.fromkeys(("invalid-uuid", "malformed-generic-path"), "GENERIC"),
-        **dict.fromkeys(("auth-route", "login-route", "logout-route", "signup-route", "account-route",
-                         "workspace-route", "project-root-auth"), "AUTH"),
-    }
-    path_detail = {"encoded-route": "A_PERCENT_OTHER", "double-slash": "A_DOUBLE_SLASH",
-                   "dot-segment": "A_DOT_SEGMENT", "path-backslash": "A_BACKSLASH"}.get(fault)
-    if fault in _PATH_SAMPLE_FAULTS:
-        _, sample, kind = _PATH_SAMPLE_FAULTS[fault]
-        path_detail = f"{sample}_{kind}"
-    details = [f"T08_ROUTE_PATH_{path_detail}"] if path_detail else []
-    assert [step for step in steps if step.startswith("T08_ROUTE_PATH_")] == details
-    route_markers = [step for step in steps if step.startswith("T08_ROUTE_REJECT_")]
-    assert route_markers == ([f"T08_ROUTE_REJECT_{rejected_routes[fault]}"] if fault in rejected_routes else [])
-    if route_markers:
-        expected_tail = route_markers + details
-        assert steps[-len(expected_tail):] == expected_tail and "T08_CLICK_RETURNED" in steps
-    if path_detail:
-        assert sleeps == [doorbell._PROJECT_NATIVE_SETTLE_SECONDS] and not reads and not competition_reads
-        assert post_send_cdp == [1500] and page.post_send_clocks == 2
-    if fault == "persistent-neutral-confirmation":
-        assert reads == [1500]
-    if fault.startswith("transient-chat-"):
-        assert not reads and elapsed_ms == (1700 if fault == "transient-chat-after-gap" else 1600)
-    assert len(terminal) == (1 if fault in ("wait-draft", "wait-ready", "wait-unavailable") else 0)
-    if fault.startswith("wait-"):
-        assert "FIXED_SETTLE_RETURNED" in steps
-        assert not {"T07_SEND_ENABLED", "T08_CLICK_CALL", "T10_EXACT_USER"}.intersection(steps)
+            assert historical_reads == [slugged_chat] * 2
+        else:
+            assert (readback.code, readback.chat_url, readback.turn_ref, readback.staged) == (
+                "PROJECT_USER_TURN_UNVERIFIED", None, None, False)
+            assert not historical_reads
+        assert calls == effects and elapsed_ms == before
 
 
 @pytest.mark.parametrize(("case", "expected_code", "expected_step", "observed_turn"), [
@@ -1030,7 +738,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
     ("builtin-timeout-before", "PROJECT_NATIVE_CLICK_TIMEOUT", "T08_CLICK_TIMEOUT", False),
     ("pw-timeout-before", "PROJECT_NATIVE_CLICK_TIMEOUT", "T08_CLICK_TIMEOUT", False),
     ("pw-timeout-after-user", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_TIMEOUT", True),
-    ("error-after-wrong-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN", "T08_CLICK_ERROR", False),
+    ("error-after-auth-surface", "PROJECT_NATIVE_CLICK_ERROR", "T08_CLICK_ERROR", False),
     ("error-after-wrong-document", "PROJECT_POST_SEND_DOCUMENT_CHANGED", "T08_CLICK_ERROR", False),
     ("error-after-authority-lost", "PROJECT_OWNER_UNPROVEN", "T08_CLICK_ERROR", False),
     ("error-after-competing", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", "T08_CLICK_ERROR", False),
@@ -1067,7 +775,6 @@ def test_project_native_click_budget_classification_and_post_click_readback(
     message = "[AI COMMERCE PROJECT DECISION WAKE]\nExact manifest"
     chat_url = URL.replace("/c/", f"/g/{selection.project_id}/c/")
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
-    other_chat = OTHER.replace("/c/", f"/g/{selection.project_id}/c/")
     secret_url = "https://private.internal/secret-route"
 
     calls, sleeps, steps, connections, reads = [], [], [], [], []
@@ -1101,11 +808,11 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             if script == doorbell._READY:
                 return True
             if script == doorbell._EXISTING_USER_TURN:
-                assert self.url == slugged_chat and args["canonicalChatUrl"] == chat_url
+                assert args["pinnedNativeReadback"] is True and "canonicalChatUrl" not in args
                 reads.append(elapsed_ms)
-                return "fixture-turn"
-            if script == doorbell._PROJECT_COMPETING_TURN:
-                return case == "error-after-competing"
+                if case == "error-after-competing":
+                    return "AMBIGUOUS PROJECT TURN"
+                return "fixture-turn" if observed_turn else False
             raise AssertionError(f"unexpected script: {script}")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
@@ -1138,7 +845,7 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             if case == "pw-timeout-after-user":
                 page.url = slugged_chat
                 raise FakePlaywrightTimeoutError("ElementHandle.click: Timeout 10000ms exceeded")
-            if case == "error-after-wrong-route":
+            if case == "error-after-auth-surface":
                 page.url = "https://chatgpt.com/auth/login"
                 raise RuntimeError(f"ambiguous error {secret_url}")
             if case == "error-after-wrong-document":
@@ -1150,9 +857,6 @@ def test_project_native_click_budget_classification_and_post_click_readback(
                 raise FakePlaywrightError(f"ambiguous {secret_url}")
             if case == "error-after-competing":
                 page.url = slugged_chat
-                duplicate = Page()
-                duplicate.url, duplicate.target = other_chat, "d" * 32
-                context.pages.append(duplicate)
                 raise FakePlaywrightError("ambiguous click error")
             if case == "detached-no-user":
                 raise FakePlaywrightError(
@@ -1233,9 +937,11 @@ def test_project_native_click_budget_classification_and_post_click_readback(
     )]
     assert click_markers == [expected_step]
     assert "T08_SEND_DISPATCH_WITNESSED" not in steps
+    assert "T09_SCOPED_URL" not in steps
     if observed_turn:
-        assert (outcome.chat_url, outcome.turn_ref) == (chat_url, "fixture-turn")
-        assert "T09_SCOPED_URL" in steps and steps.count("T10_EXACT_USER") == 1
+        payload = hashlib.sha256(message.encode("ascii")).hexdigest()
+        assert (outcome.chat_url, outcome.turn_ref) == (None, doorbell._local_project_turn_ref(document, None, payload))
+        assert steps.count("T10_EXACT_USER") == 1
         assert len(reads) == 2
         if case == "slow-return":
             assert elapsed_ms == 1500 + 5000 + 100
@@ -1244,11 +950,9 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         assert "T10_EXACT_USER" not in steps
     if case in ("disconnected", "disconnected-on-timeout"):
         assert not reads and elapsed_ms == 1500
-    if case == "error-after-wrong-route":
-        assert "T08_ROUTE_REJECT_AUTH" in steps
-    if case in ("builtin-timeout-before", "pw-timeout-before", "detached-no-user",
+    if case in ("builtin-timeout-before", "pw-timeout-before", "detached-no-user", "error-after-auth-surface",
                 "non-pw-detached-text", "nonbool-connected-no-user"):
-        assert not reads and elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
+        assert reads and elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
 
 
 def _run_doorbell_dom(program, **fixture):

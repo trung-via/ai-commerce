@@ -122,6 +122,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bf2c3619aabf2068910d7e639dba5e8626101068"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e956b5ccd7b67f363513dbca364e76bc31137140"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -153,6 +154,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("81cad912cf6d645629e5b56f7987a309120a0004", "bf2c3619aabf2068910d7e639dba5e8626101068"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e956b5ccd7b67f363513dbca364e76bc31137140"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"),
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -8274,8 +8276,15 @@ class _ProjectReservation:
                                                                            "UI_TURN_OBSERVED")
                      and not self.prior_refs
                      and (_chrome_digest(self.document) or self.phase == "PRE_SEND" and self.document is None)
-                     and (self.selection.chat_id(self.chat_url) is not None if final else self.chat_url is None),
+                     and (final or self.chat_url is None),
                      "PROJECT_RESERVATION_INVALID")
+            if final:
+                if self.chat_url is None:
+                    _require(self.selection.direct_project and self.native_staging
+                             and self.turn_ref == cdp_doorbell._local_project_turn_ref(
+                                 self.document, None, self.payload_sha256), "PROJECT_RESERVATION_INVALID")
+                else:
+                    _require(self.selection.chat_id(self.chat_url) is not None, "PROJECT_RESERVATION_INVALID")
         else:
             # Retained records keep their original payload, phase and target.
             _require(not self.opening and not self.native_staging and self.phase in ("CREATE_RESERVED", "TARGET_BOUND", "SEND_RESERVED",
@@ -8333,8 +8342,8 @@ class _ProjectReservation:
 
 
 def _unfinished_project_wakes(db):
-    # A completed reservation has both an observed phase and a bound chat.
-    # Invalid JSON, missing chat IDs and orphaned rows still need validation.
+    # Validate rows with missing chat IDs, invalid JSON or missing demands.
+    # A valid URL-independent final is read here and skipped as completed.
     rows = db.execute(
         "SELECT decision_id, obligation_key, packet_id, chat_id, record "
         "FROM project_wakes w LEFT JOIN decision_demands USING(decision_id) "
@@ -9151,10 +9160,17 @@ def _project_request(db, registration: Registration, packet: ContinuityPacket,
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
                            observed: cdp_doorbell.LocalUISendResult) -> None:
+    direct_reservation = saved.selection.direct_project and saved.payload_sha256 is not None
+    if observed.chat_url is None:
+        _require(saved.phase == "SEND_RESERVED" and direct_reservation and saved.native_staging
+                 and observed.staged is True and observed.code == _UI_TURN_OBSERVED and not saved.prior_refs
+                 and observed.turn_ref == cdp_doorbell._local_project_turn_ref(
+                     saved.document, None, saved.payload_sha256), "PROJECT_USER_TURN_UNVERIFIED")
+        _write_project_wake(txn, packet, replace(saved, phase="UI_TURN_OBSERVED", turn_ref=observed.turn_ref))
+        return
     chat_id = saved.selection.chat_id(observed.chat_url)
     _require(saved.phase == "SEND_RESERVED" and chat_id is not None,
              "PROJECT_USER_TURN_UNVERIFIED")
-    direct_reservation = saved.selection.direct_project and saved.payload_sha256 is not None
     canonical = f"https://chatgpt.com/g/{saved.selection.project_id}/c/{chat_id}"
     _require(not direct_reservation or observed.chat_url == canonical, "PROJECT_USER_TURN_UNVERIFIED")
     if type(observed.turn_ref) is str and cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(observed.turn_ref):
