@@ -162,6 +162,8 @@ class BoundPersonalReceiptTests(unittest.TestCase):
 
         workflow = blob(MODULE.parents[3] / runner._HOSTOPS_WORKFLOW)
         producer = blob(MODULE)
+        changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
+        mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
         self.assertEqual(workflow, "81cad912cf6d645629e5b56f7987a309120a0004")
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
@@ -171,7 +173,9 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             self.assertIn((workflow, "cb24b87c102bd629212fa416d5331d77211d7b9c"), pairs)
             self.assertIn((workflow, "bf2c3619aabf2068910d7e639dba5e8626101068"), pairs)
             self.assertIn((workflow, "e956b5ccd7b67f363513dbca364e76bc31137140"), pairs)
+            self.assertIn((workflow, "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"), pairs)
             self.assertNotIn(("13fe5a097a60b2ad88061eed128468a688d28d64", producer), pairs)
+            self.assertNotIn((workflow, mutated), pairs)
 
     def test_bound_native_receipts_through_actual_protected_workflow(self):
         import shutil
@@ -2452,6 +2456,31 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertEqual(self.collect(), receipt)
         self.assertEqual(tuple(path.read_bytes() for path in paths), before)
         self.assertEqual({path.name for path in self.local.iterdir()}, names)
+
+    def test_url_independent_final_is_read_as_completed(self):
+        self.selection = self.runtime.ProjectSelection(self.runtime.cdp_doorbell._OWNER_PROJECT_ID)
+        document, payload = "b" * 64, "c" * 64
+        turn_ref = self.runtime.cdp_doorbell._local_project_turn_ref(document, None, payload)
+        for number in range(23):
+            phase = "PRE_SEND" if number < 3 else "SEND_RESERVED"
+            self.write_reservation(f"{number:064x}", f"{number + 32:064x}", phase, document=document,
+                                   payload_sha256=payload, opening=True, native_staging=True)
+        self.write_reservation("d" * 64, "e" * 64, "UI_TURN_OBSERVED", document=document,
+                               payload_sha256=payload, native_staging=True, turn_ref=turn_ref)
+        original = self.path.read_bytes()
+        receipt = self.collect()
+        journal = receipt["wakehub_snapshot"]["journal"]
+        self.assertEqual(journal["status"], "OBSERVED")
+        self.assertEqual(journal["recent"][0]["phase"], "UI_TURN_OBSERVED")
+        self.assertTrue(journal["recent"][0]["turn_ref_present"])
+        self.assertEqual(journal["unresolved"], {
+            "scanned": 24, "malformed": 0, "truncated": False,
+            "counts": {"PRE_SEND": 3, "CREATE_RESERVED": 0, "TARGET_BOUND": 0, "SEND_RESERVED": 20},
+        })
+        public = hostops._wake_json(receipt)
+        for value in (document, payload, turn_ref, self.selection.project_url):
+            self.assertNotIn(value, public)
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_exact_packet_decision_operation_and_source_event_correlation(self):
         r = self.runtime
@@ -9131,7 +9160,8 @@ $out | ConvertTo-Json -Compress
         if predecessor == "final":
             for prior_main in ("2abf507437e3e778d2b0d925a04698da15c8265f",
                                "1da6df8e946e08c513e70cbe422368de13962a56",
-                               "86d831db5040686fbb94cdd1c8fcc31ef3d0cab8"):
+                               "86d831db5040686fbb94cdd1c8fcc31ef3d0cab8",
+                               "2bb10ca3e771fe804058158cfd17036d5b229c43"):
                 self.assertTrue(hostops._prior_project_agy_job(self.workspace, prior_main))
             deployed = "056952b06077957618793bbf25994a888986b751"
             for path in ("wakehub_runtime/runner.py", "remote/cdp_doorbell.py"):
