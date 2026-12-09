@@ -76,6 +76,14 @@ _PROJECT_EF02_OBLIGATION = "ef02-action-assessment"
 _PROJECT_EF02_CANDIDATES = frozenset({"CANDIDATE_READY", REVIEW_STATUS})
 _PROJECT_EF02_RECONCILE = frozenset({"EXECUTION_UNKNOWN", "PRESPAWN_CHECKPOINT_UNCONFIRMED"})
 _PROJECT_EF02_UNBOUND = frozenset({"DUPLICATE_CLAIM_NO_REEXECUTION", "ATTEMPT_ID_CONFLICT", "BLOCKED_DEPENDENCY"})
+_PROJECT_EF02_DETERMINATE_FAILURES = frozenset({
+    "QUOTA_EXHAUSTED", "MODEL_AT_CAPACITY", "MODEL_UNSUPPORTED",
+    "EXECUTOR_UNAVAILABLE", "EXECUTOR_PERMISSION_DENIED",
+    "NO_CODE_CHANGE", "EXECUTOR_FAILED",
+})
+_PROJECT_EF02_ORDINARY_REVIEW = (
+    _PROJECT_EF02_CANDIDATES | _PROJECT_EF02_DETERMINATE_FAILURES | frozenset({"VERIFICATION_FAILED"})
+)
 _ISSUE_EVIDENCE = "GITHUB_ISSUE_AUTHENTICATED"
 _ISSUE_ACCEPTED = "ISSUE_CREATED_SOURCE_ACCEPTED"
 _ISSUE_ROUTE_DEPENDENCY = "ISSUE_CREATED_ROUTE_AUTHORITY_UNAVAILABLE"
@@ -126,6 +134,10 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # GHA-R2B: only completed #904/#897 source salvage jobs retired;
     # active HostOps producer and receipt sanitizer are byte-identical.
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
+    # AOI-02.01C-R3A: personal.py only adds the reviewed R2 direct predecessor pair
+    # in _prior_project_agy_job; HostOps producer and receipt sanitizer are unchanged.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "fec9d049b6bb31483381a2822e86bdffd095505d"),
+    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "fec9d049b6bb31483381a2822e86bdffd095505d"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -161,6 +173,10 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # GHA-R2B: only completed #904/#897 source salvage jobs retired;
     # active HostOps producer and receipt sanitizer are byte-identical.
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
+    # AOI-02.01C-R3A: personal.py only adds the reviewed R2 direct predecessor pair
+    # in _prior_project_agy_job; HostOps producer and receipt sanitizer are unchanged.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "fec9d049b6bb31483381a2822e86bdffd095505d"),
+    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "fec9d049b6bb31483381a2822e86bdffd095505d"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -859,6 +875,70 @@ class EventSource(Protocol):
     def next_event(self) -> Event | SourceEvent | None: ...
 
 
+@dataclass(frozen=True, repr=False)
+class _ProjectIssueLifecycle:
+    """Ephemeral same-tick Issue lifecycle observation bound to one validated request."""
+
+    repository: str
+    repository_id: int
+    creator_id: int
+    issue_number: int
+    request_fingerprint: str
+    action_slots: frozenset[str]
+    state: str | None
+    state_reason: str | None
+    lifecycle: Literal["OPEN", "CLOSED", "UNCLASSIFIED"]
+    issue: dict | None = None
+
+    def matches(self, *, repository: str, repository_id: int, creator_id: int,
+                issue_number: int, request_fingerprint: str, slot: str) -> bool:
+        return (self.repository == repository
+                and self.repository_id == repository_id
+                and self.creator_id == creator_id
+                and self.issue_number == issue_number
+                and self.request_fingerprint == request_fingerprint
+                and slot in self.action_slots)
+
+
+def _project_ef02_issue_lifecycle(issue: object) -> Literal["OPEN", "CLOSED", "UNCLASSIFIED"]:
+    if type(issue) is not dict or "pull_request" in issue or "state_reason" not in issue:
+        return "UNCLASSIFIED"
+    state = issue.get("state")
+    reason = issue.get("state_reason")
+    if state == "open":
+        return "OPEN" if reason is None or (type(reason) is str and reason == "reopened") else "UNCLASSIFIED"
+    if state == "closed":
+        return "CLOSED" if type(reason) is str and reason in ("completed", "not_planned") else "UNCLASSIFIED"
+    return "UNCLASSIFIED"
+
+
+def _project_ef02_issue_observation(
+    issue: object, *, root: str, repository: str, repository_id: int, creator_id: int,
+    issue_number: int, request_fingerprint: str, action_slots: frozenset[str],
+) -> _ProjectIssueLifecycle:
+    lifecycle = _project_ef02_issue_lifecycle(issue)
+    if type(issue) is dict:
+        if (type(issue.get("number")) is not int or issue["number"] != issue_number
+                or issue.get("html_url") != f"https://github.com/{repository}/issues/{issue_number}"
+                or ("url" in issue and issue["url"] != f"{root}/issues/{issue_number}")
+                or ("repository_url" in issue and issue["repository_url"] != root)
+                or not _github_actor(issue.get("user"), creator_id, repository.split("/")[0], "User")):
+            lifecycle = "UNCLASSIFIED"
+    return _ProjectIssueLifecycle(
+        repository=repository,
+        repository_id=repository_id,
+        creator_id=creator_id,
+        issue_number=issue_number,
+        request_fingerprint=request_fingerprint,
+        action_slots=action_slots,
+        state=issue.get("state") if type(issue) is dict and type(issue.get("state")) is str else None,
+        state_reason=(issue.get("state_reason")
+                      if type(issue) is dict and type(issue.get("state_reason")) is str else None),
+        lifecycle=lifecycle,
+        issue=issue if type(issue) is dict else None,
+    )
+
+
 class GitHubEventSource:
     """Compose the existing exact-run reader and independent D5 authentication.
 
@@ -876,6 +956,8 @@ class GitHubEventSource:
         self.project_request_fingerprint: str | None = None
         self.project_report: dict | None = None
         self.project_diagnostic: str | None = None
+        self.project_issue_lifecycle: _ProjectIssueLifecycle | None = None
+        self._authorized_issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] = {}
 
     def next_event(self) -> Event | None:
         self.verified_event = None
@@ -888,6 +970,8 @@ class GitHubEventSource:
                             project_completed_requests: set[tuple[int, str]] | None = None) -> Event | None:
         self.verified_event = None
         self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
+        self.project_issue_lifecycle = None
+        self._authorized_issue_snapshots.clear()
         root, token, workflow_url, path, repository = self._standing_workflow(project_ingress=project_ingress)
         scope = self.standing
         size = _STANDING_EF02_PAGE_SIZE
@@ -926,10 +1010,15 @@ class GitHubEventSource:
                 reader=reader, repository_root=self.repository_root, scope=scope,
                 repository=repository, workflow_path=path, run_id=row["id"], attempt=row["run_attempt"])
             if resolved is None:
+                self.project_request_fingerprint = self.project_issue_lifecycle = None
                 return None
             target, event, report, artifact_id, artifact_digest = resolved
-            selected = self._authenticate(target, event, report, artifact_id=artifact_id,
-                                          artifact_digest=artifact_digest)
+            try:
+                selected = self._authenticate(target, event, report, artifact_id=artifact_id,
+                                              artifact_digest=artifact_digest)
+            except Exception:
+                self.project_request_fingerprint = self.project_issue_lifecycle = None
+                raise
             if project_ingress:
                 self.project_report = report
             return selected
@@ -961,11 +1050,23 @@ class GitHubEventSource:
 
     def _project_registrar(self, root: str, run_id: int):
         source = self
+        captured_issue: dict[str, object] = {}
 
         class ProjectRegistrar(IssueRunRegistrar):
             def _issue_request(self, **kwargs):
+                issue_url = f"{root}/issues/{self.intent.issue_number}"
+                captured_issue.clear()
                 request = super()._issue_request(**kwargs)
+                issue = captured_issue.get(issue_url)
                 source.project_request_fingerprint = self.intent.request_fingerprint
+                source.project_issue_lifecycle = _project_ef02_issue_observation(
+                    issue, root=root, repository=self.intent.repository,
+                    repository_id=source.standing["repository_id"],
+                    creator_id=source.standing["creator_id"],
+                    issue_number=self.intent.issue_number,
+                    request_fingerprint=self.intent.request_fingerprint,
+                    action_slots=frozenset(item["action_id"] for item in request["actions"]),
+                )
                 return request
 
         # Registration reads these twice during the same resolution. D3 still
@@ -973,16 +1074,61 @@ class GitHubEventSource:
         reader = copy(self.reader)
         run = f"{root}/actions/runs/{run_id}"
         snapshot = dict.fromkeys((run, run + "/artifacts?per_page=100"))
+        issue_prefix = f"{root}/issues/"
 
         def read_json(url, token):
             if url not in snapshot:
-                return self.reader.read_json(url, token)
+                value = self.reader.read_json(url, token)
+                if url.startswith(issue_prefix) and url[len(issue_prefix):].isdigit():
+                    captured_issue[url] = deepcopy(value)
+                return value
             if snapshot[url] is None:
                 snapshot[url] = self.reader.read_json(url, token)
             return snapshot[url]
 
         reader.read_json = read_json
         return ProjectRegistrar, reader
+
+    def project_issue_lifecycle_check(
+        self, *, issue_number: int, expected_fingerprint: str, expected_slot: str,
+        expected_batch_id: str, expected_source_sha: str, expected_attempt_id: str,
+    ) -> _ProjectIssueLifecycle:
+        """Authenticate one exact Issue snapshot with one budgeted GET."""
+        code = "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN"
+        scope = self.standing
+        _require(type(scope) is dict and _github_id(issue_number)
+                 and _chrome_digest(expected_fingerprint), code)
+        root = f"{_API}/repos/{REPOSITORY}"
+        url = f"{root}/issues/{issue_number}"
+        issue = self.reader.read_json(url, self.reader.credential())
+        _require(type(issue) is dict and type(issue.get("number")) is int
+                 and issue["number"] == issue_number and "pull_request" not in issue
+                 and issue.get("html_url") == f"https://github.com/{REPOSITORY}/issues/{issue_number}"
+                 and ("url" not in issue or issue["url"] == url)
+                 and ("repository_url" not in issue or issue["repository_url"] == root)
+                 and _github_actor(issue.get("user"), scope["creator_id"], REPOSITORY.split("/")[0], "User")
+                 and type(issue.get("title")) is str and issue["title"].startswith(scope["title_prefix"])
+                 and type(issue.get("body")) is str
+                 and len(issue["body"].encode("utf-8")) <= _MAX_JSON, code)
+        text = issue["body"].strip()
+        if text.startswith("~~~json") and text.endswith("~~~"):
+            text = text[7:-3].strip()
+        request = _decode_unique(text)
+        _require(type(request) is dict and fingerprint(request) == expected_fingerprint
+                 and request.get("batch_id") == expected_batch_id
+                 and type(expected_batch_id) is str and expected_batch_id.startswith(scope["batch_prefix"])
+                 and request.get("source_sha") == expected_source_sha, code)
+        actions = request.get("actions")
+        _require(type(actions) is list and all(type(item) is dict and type(item.get("action_id")) is str
+                                               for item in actions)
+                 and any(item["action_id"] == expected_slot and item.get("attempt_id") == expected_attempt_id
+                         for item in actions), code)
+        return _project_ef02_issue_observation(
+            deepcopy(issue), root=root, repository=REPOSITORY,
+            repository_id=scope["repository_id"], creator_id=scope["creator_id"],
+            issue_number=issue_number, request_fingerprint=expected_fingerprint,
+            action_slots=frozenset(item["action_id"] for item in actions),
+        )
 
     def _project_skipped_run(self, root: str, token: str, path: str, row: dict,
                              completed_requests: set[tuple[int, str]]) -> str | None:
@@ -8446,6 +8592,21 @@ def _project_ef02_assess(source: GitHubEventSource, identity: SourceIdentity, as
     _require(type(completion) is dict and type(report) is dict
              and _chrome_digest(source.project_request_fingerprint), "SOURCE_PROOF_MISSING")
     reports = {item["action_id"]: item for item in report["actions"]}
+    scope = source.standing
+    observation = source.project_issue_lifecycle
+
+    def slot_lifecycle(slot: str) -> Literal["OPEN", "CLOSED", "UNCLASSIFIED"]:
+        if (observation is not None and type(scope) is dict
+                and observation.matches(
+                    repository=completion["repository"],
+                    repository_id=scope["repository_id"],
+                    creator_id=scope["creator_id"],
+                    issue_number=completion["issue_number"],
+                    request_fingerprint=source.project_request_fingerprint,
+                    slot=slot)):
+            return observation.lifecycle
+        return "UNCLASSIFIED"
+
     fresh, retry = [], []
     for action in completion["actions"]:
         revision = _project_ef02_revision(identity.key, action["action_id"])
@@ -8457,23 +8618,44 @@ def _project_ef02_assess(source: GitHubEventSource, identity: SourceIdentity, as
 
         shuffle(retry)
     outcomes, failed, deferred = {}, set(), set()
+    report_untrusted = report.get("receipt_status_untrusted") not in (None, False)
     for action in fresh + retry:
         slot, status = action["action_id"], action["status"]
         detail = reports[slot]
-        if status in _PROJECT_EF02_CANDIDATES and detail.get("reused_verified") is not True:
-            if source.reader.read_budget.remaining < 5:
-                deferred.add(slot)
-                continue
-            try:
-                outcomes[slot] = source.project_candidate_obligation(completion, action)
-            except (GitHubReadBlocked, RuntimeHold, TypeError, ValueError, KeyError):
-                failed.add(slot)
-        elif status in _PROJECT_EF02_RECONCILE:
+        detail_untrusted = report_untrusted or detail.get("receipt_status_untrusted") not in (None, False)
+        if status in _PROJECT_EF02_RECONCILE:
             outcomes[slot] = "DECISION_NEEDED"
+        elif status in _PROJECT_EF02_CANDIDATES and detail.get("reused_verified") is not True:
+            lifecycle = slot_lifecycle(slot)
+            if lifecycle == "CLOSED":
+                outcomes[slot] = "RECORD_ONLY"
+            elif lifecycle != "OPEN":
+                failed.add(slot)
+            elif source.reader.read_budget.remaining < 5:
+                deferred.add(slot)
+            else:
+                try:
+                    outcomes[slot] = source.project_candidate_obligation(completion, action)
+                except (GitHubReadBlocked, RuntimeHold, TypeError, ValueError, KeyError):
+                    failed.add(slot)
         elif (status == "VERIFICATION_FAILED" and detail.get("repair_stop_reason") == "REPAIR_ROUNDS_EXHAUSTED"
               and _github_id(detail.get("repair_rounds_used")) and _github_id(detail.get("verify_exit_code"))
-              and detail.get("receipt_status_untrusted") is not True):
-            outcomes[slot] = "DECISION_NEEDED"
+              and not detail_untrusted):
+            lifecycle = slot_lifecycle(slot)
+            if lifecycle == "OPEN":
+                outcomes[slot] = "DECISION_NEEDED"
+            elif lifecycle == "CLOSED":
+                outcomes[slot] = "RECORD_ONLY"
+            else:
+                failed.add(slot)
+        elif status in _PROJECT_EF02_DETERMINATE_FAILURES and not detail_untrusted:
+            lifecycle = slot_lifecycle(slot)
+            if lifecycle == "OPEN":
+                outcomes[slot] = "DECISION_NEEDED"
+            elif lifecycle == "CLOSED":
+                outcomes[slot] = "RECORD_ONLY"
+            else:
+                failed.add(slot)
         elif status in structural:
             outcomes[slot] = "UNCLASSIFIED"
         else:
@@ -8572,6 +8754,9 @@ def _stage_project_ef02(chrome: _SupervisorChrome, checked: dict[str, str],
         _require(not chrome.stop(), "SUPERVISOR_STOPPED")
         if selected is not None:
             authority.authorize(event, registration)
+            if source.project_issue_lifecycle is not None:
+                obs = source.project_issue_lifecycle
+                source._authorized_issue_snapshots[(obs.issue_number, obs.request_fingerprint)] = obs
             identity = event.identity
             key = selected.key(registration)
             encoded = asdict(selected)
@@ -8668,8 +8853,40 @@ def _stage_project_ef02(chrome: _SupervisorChrome, checked: dict[str, str],
     return waiting
 
 
-def _current_project_ef02_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
-                                 checked: dict[str, str], source: Callable[[], GitHubEventSource]) -> bool:
+def _project_ef02_can_resolve(txn: _SQLiteTransaction, demand: DecisionDemand) -> bool:
+    db, journal = txn.connection, txn.journal
+    if journal._current_decision_revision(db, demand.obligation_key) != demand.decision_id:
+        return False
+    try:
+        journal._check_decision_source_custody(db, txn.registration, demand)
+    except RuntimeHold as exc:
+        if str(exc) in ("DECISION_SOURCE_CUSTODY_UNRESOLVED", "DECISION_SOURCE_CUSTODY_UNVERIFIED"):
+            return False
+        raise
+    has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_wakes'").fetchone()
+    locked = (
+        ("decision_demands", "obligation_key=? AND decision_id<>?", (demand.obligation_key, demand.decision_id)),
+        ("decision_proposals", "decision_id=?", (demand.decision_id,)),
+        ("decision_checkpoints", "obligation_key=?", (demand.obligation_key,)),
+        ("decision_outbox", "execution_id=?", (demand.execution_id,)),
+    )
+    if txn.continuity_tables:
+        locked += (("continuity_packets", "execution_id=? OR decision_id=?", (demand.execution_id, demand.decision_id)),)
+    if txn.owner_decision_tables:
+        locked += (("owner_decision_revisions", "obligation_key=?", (demand.obligation_key,)),
+                   ("owner_decision_receipts", "obligation_key=?", (demand.obligation_key,)))
+    if has_wakes:
+        locked += (("project_wakes", "decision_id=?", (demand.decision_id,)),)
+    return not any(db.execute(f"SELECT 1 FROM {table} WHERE {condition} LIMIT 1", args).fetchone()
+                   for table, condition, args in locked)
+
+
+def _current_project_ef02_demand(
+    txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
+    checked: dict[str, str], source: Callable[[], GitHubEventSource], *,
+    issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] | None = None,
+    allow_resolve: bool = True,
+) -> bool:
     if demand.obligation != _PROJECT_EF02_OBLIGATION:
         return True
     if len(demand.coverage) != 1:
@@ -8678,7 +8895,8 @@ def _current_project_ef02_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfi
     coverage, = demand.coverage
     if coverage.identity.kind != _EF02:
         return False
-    revision = _project_ef02_revision(coverage.identity.key, coverage.selector.parts[2])
+    slot = coverage.selector.parts[2]
+    revision = _project_ef02_revision(coverage.identity.key, slot)
     if scope is None or demand.revision != f"{_project_ef02_scope(txn.registration, scope)}:{revision}":
         return False
     resolved = replace(demand, revision=demand.revision + ":resolved", classification="RECORD_ONLY")
@@ -8689,19 +8907,66 @@ def _current_project_ef02_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfi
     completion = _decode_unique(saved[0])
     action, = (item for item in completion["actions"] if (item["action_id"], item["attempt_id"]) ==
                coverage.selector.parts[2:])
-    if action["status"] not in _PROJECT_EF02_CANDIDATES:
+    status = action["status"]
+    if status not in _PROJECT_EF02_ORDINARY_REVIEW:
         return True
+    is_candidate = status in _PROJECT_EF02_CANDIDATES
     classification = checked.get(revision)
     if classification is None:
         try:
+            issue_number = completion.get("issue_number")
+            exec_request = journal._read_execution_request(db, demand.execution_id)
+            parts = exec_request.key.split(":")
+            _require(completion.get("repository") == REPOSITORY
+                     and _github_id(issue_number)
+                     and len(parts) == 5 and parts[0] == "ef02"
+                     and parts[1] == str(scope["repository_id"])
+                     and parts[2] == str(issue_number)
+                     and _chrome_digest(parts[3])
+                     and parts[4] == slot
+                     and exec_request.consumer == "ef02"
+                     and exec_request.operation_slot == slot
+                     and exec_request.objective == f"https://github.com/{REPOSITORY}/issues/{issue_number}"
+                     and demand.consumer == "ef02",
+                     "PROJECT_EF02_CURRENT_OBLIGATION_UNPROVEN")
+            expected_fingerprint = parts[3]
             reader = source()
-            if reader.reader.read_budget.remaining < 5:
-                return False
-            classification = reader.project_candidate_obligation(completion, action)
-        except (GitHubReadBlocked, RuntimeHold, ValueError, TypeError, KeyError):
+            obs = None
+            if issue_snapshots is not None:
+                cached = issue_snapshots.get((issue_number, expected_fingerprint))
+                if cached is not None and cached.matches(
+                        repository=REPOSITORY, repository_id=scope["repository_id"],
+                        creator_id=scope["creator_id"], issue_number=issue_number,
+                        request_fingerprint=expected_fingerprint, slot=slot):
+                    obs = cached
+            if obs is None:
+                needed = 6 if is_candidate else 1
+                if reader.reader.read_budget.remaining < needed:
+                    return False
+                obs = reader.project_issue_lifecycle_check(
+                    issue_number=issue_number,
+                    expected_fingerprint=expected_fingerprint,
+                    expected_slot=slot,
+                    expected_batch_id=completion["batch_id"],
+                    expected_source_sha=completion["source_sha"],
+                    expected_attempt_id=action["attempt_id"],
+                )
+                if issue_snapshots is not None:
+                    issue_snapshots[(issue_number, expected_fingerprint)] = obs
+            if obs.lifecycle == "CLOSED":
+                classification = "RECORD_ONLY"
+            elif obs.lifecycle != "OPEN":
+                classification = "UNCLASSIFIED"
+            elif is_candidate:
+                if reader.reader.read_budget.remaining < 5:
+                    return False
+                classification = reader.project_candidate_obligation(completion, action)
+            else:
+                classification = "DECISION_NEEDED"
+        except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError, KeyError):
             classification = "UNCLASSIFIED"
         checked[revision] = classification
-    if classification == "RECORD_ONLY":
+    if classification == "RECORD_ONLY" and allow_resolve and _project_ef02_can_resolve(txn, demand):
         with txn.execution_write(decisions=True) as db:
             journal._record_decision_demand(db, txn.registration, resolved)
     return classification == "DECISION_NEEDED"
@@ -8760,7 +9025,8 @@ def _current_project_issue_demand(txn: _SQLiteTransaction, runtime: _RuntimeConf
 
 def _project_launch_has_fresh_source(txn: _SQLiteTransaction, demand: DecisionDemand, cutover: str,
                                      issues: dict[str, IssueCreated | None], ef02_issues: dict[int, IssueCreated | None],
-                                     source: Callable[[], GitHubEventSource]) -> bool:
+                                     source: Callable[[], GitHubEventSource], *,
+                                     issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] | None = None) -> bool:
     if len(demand.coverage) != 1:
         return False
     coverage, = demand.coverage
@@ -8786,7 +9052,21 @@ def _project_launch_has_fresh_source(txn: _SQLiteTransaction, demand: DecisionDe
                 reader, scope = verified.reader, verified.standing
                 root = f"{_API}/repos/{REPOSITORY}"
                 url = f"{root}/issues/{number}"
-                issue = reader.read_json(url, reader.credential())
+                issue = None
+                if issue_snapshots is not None:
+                    exec_request = journal._read_execution_request(db, demand.execution_id)
+                    parts = exec_request.key.split(":")
+                    if (len(parts) == 5 and parts[0] == "ef02"
+                            and parts[1] == str(scope["repository_id"])
+                            and parts[2] == str(number) and _chrome_digest(parts[3])):
+                        obs = issue_snapshots.get((number, parts[3]))
+                        if obs is not None and obs.matches(
+                                repository=REPOSITORY, repository_id=scope["repository_id"],
+                                creator_id=scope["creator_id"], issue_number=number,
+                                request_fingerprint=parts[3], slot=parts[4]):
+                            issue = obs.issue
+                if issue is None:
+                    issue = reader.read_json(url, reader.credential())
                 _require(type(issue) is dict and (issue.get("url"), issue.get("repository_url"), issue.get("html_url"))
                          == (url, root, f"https://github.com/{REPOSITORY}/issues/{number}")
                          and _github_actor(issue.get("user"), scope["creator_id"], "trung-via", "User"),
@@ -8830,6 +9110,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         return Result("HOLD", "PAUSED_BY_HUMAN", evidence)
     checked = {}
     checked_issues = {}
+    ef02_issue_snapshots = {}
     candidate_source = None
 
     def current_source():
@@ -8861,6 +9142,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     try:
         if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
             waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
+            if candidate_source is not None and candidate_source._authorized_issue_snapshots:
+                ef02_issue_snapshots.update(candidate_source._authorized_issue_snapshots)
         first_failure = waiting if registration.project_only and not _normal_source_wait(waiting, health) else None
         if not journal.path.exists():
             return waiting
@@ -8927,11 +9210,14 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 prior.decision_id != demand.decision_id and has_wakes and _project_launch_completed(txn, prior)
                 for prior in attempted.get(demand.obligation_key, ())))
 
-        def source_eligible(demand: DecisionDemand) -> bool:
+        def source_eligible(demand: DecisionDemand, *, allow_resolve: bool = True) -> bool:
             return (_current_project_issue_demand(txn, runtime, demand, checked_issues)
-                    and _current_project_ef02_demand(txn, runtime, demand, checked, current_source)
+                    and _current_project_ef02_demand(
+                        txn, runtime, demand, checked, current_source,
+                        issue_snapshots=ef02_issue_snapshots, allow_resolve=allow_resolve)
                     and (cutover is None or _project_launch_has_fresh_source(
-                        txn, demand, cutover, checked_issues, ef02_issues, current_source)))
+                        txn, demand, cutover, checked_issues, ef02_issues, current_source,
+                        issue_snapshots=ef02_issue_snapshots)))
 
         for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
@@ -8941,7 +9227,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if ((not launch or not protected) and saved.phase == "PRE_SEND"
                     and saved._withdrawn_scope is None and saved.selection == selection):
                 demand = journal._read_decision_demand(db, frozen.decision_id)
-                if (launch_eligible(demand) and _project_packet(txn, demand) == frozen and source_eligible(demand)):
+                if (launch_eligible(demand) and _project_packet(txn, demand) == frozen
+                        and source_eligible(demand, allow_resolve=False)):
                     eligible.append((frozen, saved))
                     continue
             unfinished.append(saved)

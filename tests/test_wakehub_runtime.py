@@ -8131,7 +8131,8 @@ def standing_ef02(flat05):
         return {"id": artifact_id, "name": name, "expired": False,
                 "workflow_run": {"id": run_id}, "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
 
-    def add(run_id, source_sha, *, page=1, statuses=("EXECUTOR_FAILED",), repair_exhausted=False):
+    def add(run_id, source_sha, *, page=1, statuses=("EXECUTOR_FAILED",), repair_exhausted=False,
+            untrusted_actions=(), report_untrusted=False):
         number = run_id + 6
         batch = f"fixture-{run_id}"
         title = scope["title_prefix"] + str(number)
@@ -8150,7 +8151,8 @@ def standing_ef02(flat05):
                                 "instruction": "Fixture only", "allowed_paths": ["src/ai_commerce/remote"],
                                 "verification_profile": "project-tests", "depends_on": []}]}
         issue = {"number": number, "html_url": f"https://github.com/{r.REPOSITORY}/issues/{number}",
-                 "title": title, "user": repo["owner"], "body": json.dumps(request), "state": "open"}
+                 "title": title, "user": repo["owner"], "body": json.dumps(request), "state": "open",
+                 "state_reason": None}
         _, report = github_candidate()
         candidates = {}
         for index, status in enumerate(statuses):
@@ -8196,6 +8198,8 @@ def standing_ef02(flat05):
                                                                     branch=branch, pulls=pulls)
             if status == "VERIFICATION_FAILED" and repair_exhausted:
                 result.update(repair_stop_reason="REPAIR_ROUNDS_EXHAUSTED", repair_rounds_used=1, verify_exit_code=1)
+            if action["action_id"] in untrusted_actions:
+                result["receipt_status_untrusted"] = True
             if index:
                 report["actions"].append(result)
             else:
@@ -8205,6 +8209,8 @@ def standing_ef02(flat05):
         report.update(batch_id=batch, source_sha=source_sha, github_workflow_run_id=str(run_id),
                       github_issue_number=number, total=len(statuses), succeeded=succeeded,
                       status="COMPLETE" if succeeded == len(statuses) else "PARTIAL_OR_FAILED")
+        if report_untrusted:
+            report["receipt_status_untrusted"] = True
         event = build_completion_event(report, repository=r.REPOSITORY, run_id=run_id,
                                        run_attempt=1, issue_number=number)
         report["wake_event_id"] = event["event_id"]
@@ -8264,6 +8270,14 @@ def project_ef02_ingress(standing_ef02, monkeypatch):
         pass
 
     unavailable = set()
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+
+    def read_json(url, token, **kwargs):
+        if url in unavailable:
+            assert token == "fixture-read-only-token"
+            i["calls"].append(url)
+            raise TimeoutError
+        return base_read_json(url, token, **kwargs)
 
     def read_list(url, token, **kwargs):
         assert token == "fixture-read-only-token"
@@ -8272,6 +8286,7 @@ def project_ef02_ingress(standing_ef02, monkeypatch):
             raise TimeoutError
         return json.dumps(i["responses"][url]).encode("utf-8")
 
+    monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json", staticmethod(read_json))
     monkeypatch.setattr(r, "_fetch", read_list)
 
     def tick():
@@ -8332,7 +8347,7 @@ def test_project_ef02_reassesses_an_existing_source_after_crash_before_demand(pr
 
 def test_project_ef02_resumes_after_source_commit_before_cursor(project_ef02_ingress, monkeypatch):
     f = project_ef02_ingress
-    f.add(19, "c" * 40)
+    f.add(19, "c" * 40, statuses=("SOURCE_MISMATCH",))
 
     def interrupted(txn, cursor):
         raise SimulatedWakeHubCrash()
@@ -9157,6 +9172,388 @@ def test_standing_ef02_source_cap_1000_boundaries_and_wraps(project_ef02_ingress
     assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
     assert cursor == {"page": 1, "offset": 0}
     assert all("/actions/runs/26" not in url for url in f.calls)
+
+
+@pytest.mark.parametrize("status", [
+    "QUOTA_EXHAUSTED", "MODEL_AT_CAPACITY", "MODEL_UNSUPPORTED",
+    "EXECUTOR_UNAVAILABLE", "EXECUTOR_PERMISSION_DENIED",
+    "NO_CODE_CHANGE", "EXECUTOR_FAILED", "VERIFICATION_FAILED",
+])
+def test_project_ef02_determinate_failures_route_review_and_ignore_blocked_dependents(project_ef02_ingress, status):
+    f = project_ef02_ingress
+    exhausted = status == "VERIFICATION_FAILED"
+    selected = f.add(19, "c" * 40, statuses=(status, "BLOCKED_DEPENDENCY"), repair_exhausted=exhausted)
+    untrusted = f.add(20, "d" * 40, statuses=(status,), repair_exhausted=exhausted,
+                      untrusted_actions=("fixture-action",))
+    report_untrusted = f.add(21, "e" * 40, statuses=(status,), repair_exhausted=exhausted, report_untrusted=True)
+
+    issue_url = f.api + f"/issues/{selected.issue['number']}"
+    before_issue_calls = f.calls.count(issue_url)
+    assert f.tick().code == "CHROME_NOT_READY"
+    # Discovery reuses the single Issue GET inside IssueRunRegistrar._issue_request.
+    assert f.calls.count(issue_url) - before_issue_calls == 1
+
+    # Subsequent ticks discover untrusted runs as RECORD_ONLY without adding new wakes.
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.tick().code == "CHROME_NOT_READY"
+
+    runtime = f.reopen()
+    journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        demands = [journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        by_run = {demand.coverage[0].identity.object_id: demand for demand in demands}
+        assert set(by_run) == {19, 20, 21}
+        assert by_run[19].classification == "DECISION_NEEDED"
+        assert by_run[20].classification == "RECORD_ONLY"
+        assert by_run[21].classification == "RECORD_ONLY"
+        # BLOCKED_DEPENDENCY slot is never admitted as an execution attempt or demand.
+        assert db.execute("SELECT run_id, action_id FROM execution_attempts ORDER BY run_id").fetchall() == [
+            (19, "fixture-action"), (20, "fixture-action"), (21, "fixture-action"),
+        ]
+        packet = r._project_packet(txn, by_run[19])
+        assert packet is not None
+        preview = r._project_wake_preview(db, registration, packet)
+        assert preview["next_action"] == "REVIEW"
+        assert preview["result_status"] == status
+        assert preview["objective_ref"] == selected.issue["html_url"]
+        assert preview["run_ref"].endswith("/runs/19/attempts/1")
+        assert preview["action_id"] == "fixture-action" and preview["attempt_id"] == "fixture-attempt"
+        direct = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+        direct_binding = replace(registration.binding, chat_url=direct.project_url)
+        compact = r._ProjectDoorbell.compact_for_packet(
+            direct_binding, direct, r._ProjectReservation.id_for(packet, direct), packet, continuation=preview)
+        compact_preview = json.loads(compact.canonical_bytes.splitlines()[1])["continuation"]
+        assert compact_preview["next_action"] == "REVIEW" and compact_preview["result_status"] == status
+        assert compact_preview["issue"] == selected.issue["number"]
+        assert r._project_packet(txn, by_run[20]) is None and r._project_packet(txn, by_run[21]) is None
+    assert untrusted.issue["number"] != selected.issue["number"] != report_untrusted.issue["number"]
+
+
+@pytest.mark.parametrize("reason", ["completed", "not_planned"])
+@pytest.mark.parametrize("after_admission", [False, True])
+@pytest.mark.parametrize("kind", ["candidate", "determinate_failure", "exhausted_verification"])
+def test_project_ef02_closed_issue_suppresses_ordinary_review_before_and_after_admission(
+        project_ef02_ingress, reason, after_admission, kind):
+    f = project_ef02_ingress
+    status = {"candidate": "CANDIDATE_READY", "determinate_failure": "QUOTA_EXHAUSTED",
+              "exhausted_verification": "VERIFICATION_FAILED"}[kind]
+    selected = f.add(19, "c" * 40, statuses=(status,), repair_exhausted=(kind == "exhausted_verification"))
+    issue_url = f.api + f"/issues/{selected.issue['number']}"
+    if after_admission:
+        assert f.tick().code == "CHROME_NOT_READY"
+    selected.issue["state"] = "closed"
+    selected.issue["state_reason"] = reason
+
+    before_git_reads = sum(1 for url in f.calls if "/git/" in url or "/compare/" in url or "/pulls?" in url)
+    before_issue_calls = f.calls.count(issue_url)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    after_git_reads = sum(1 for url in f.calls if "/git/" in url or "/compare/" in url or "/pulls?" in url)
+    # Explicit closure skips unnecessary candidate Git reads both before and after admission.
+    assert after_git_reads == before_git_reads
+    assert f.calls.count(issue_url) - before_issue_calls == 1
+
+    # Silent Idle: previously assessed work triggers zero extra lifecycle or candidate calls.
+    before_idle = len(f.calls)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert len(f.calls) - before_idle == 3
+
+    # Reopening a previously durably assessed historical identity does not rearm it across restart.
+    selected.issue["state"] = "open"
+    selected.issue["state_reason"] = "reopened"
+    before_reopened = len(f.calls)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert len(f.calls) - before_reopened == 3
+
+    with f.runtime.journal.locked(f.runtime.registration, execution_owner=f.runtime.principal) as (txn, _):
+        db = txn.connection
+        demands = [r.Journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        assert sum(demand.classification == "RECORD_ONLY" for demand in demands) == 1
+        assert all(r._project_packet(txn, demand) is None for demand in demands)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+
+
+def test_project_ef02_reopened_never_assessed_reviews_and_closed_preserves_reconcile_and_unknown_custody(
+        project_ef02_ingress):
+    f = project_ef02_ingress
+    reopened = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    reopened.issue["state"] = "open"
+    reopened.issue["state_reason"] = "reopened"
+
+    reconcile_run = f.add(20, "d" * 40, statuses=(
+        "EXECUTION_UNKNOWN", "CANDIDATE_READY", "PRESPAWN_CHECKPOINT_UNCONFIRMED",
+        "DUPLICATE_CLAIM_NO_REEXECUTION", "ATTEMPT_ID_CONFLICT",
+    ))
+    reconcile_run.issue["state"] = "closed"
+    reconcile_run.issue["state_reason"] = "not_planned"
+
+    # Tick 1 admits reopened never-assessed candidate as REVIEW.
+    assert f.tick().code == "CHROME_NOT_READY"
+    # Tick 2 admits run 20: candidate closed->RECORD_ONLY (no Git reads), reconcile slots stay RECONCILE,
+    # duplicate/conflict remain UNBOUND.
+    before_run20_calls = len(f.calls)
+    assert f.tick().code == "CHROME_NOT_READY"
+    # Only reopened's stale candidate recheck could touch Git; run 20's candidate ref was never read.
+    run20_branch = reconcile_run.candidates["action-1"].branch
+    assert all(run20_branch not in url for url in f.calls[before_run20_calls:])
+
+    runtime = f.reopen()
+    journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
+    with journal.locked(registration, execution_owner=owner) as (txn, data):
+        db = txn.connection
+        demands = [journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        by_key = {(d.coverage[0].identity.object_id, d.coverage[0].selector.parts[2]): d for d in demands}
+        assert set(by_key) == {(19, "fixture-action"), (20, "fixture-action"), (20, "action-1"), (20, "action-2")}
+        assert by_key[(19, "fixture-action")].classification == "DECISION_NEEDED"
+        assert by_key[(20, "action-1")].classification == "RECORD_ONLY"
+        assert by_key[(20, "fixture-action")].classification == "DECISION_NEEDED"
+        assert by_key[(20, "action-2")].classification == "DECISION_NEEDED"
+        for slot in ("fixture-action", "action-2"):
+            packet = r._project_packet(txn, by_key[(20, slot)])
+            assert packet is not None
+            preview = r._project_wake_preview(db, registration, packet)
+            assert preview["next_action"] == "RECONCILE"
+
+        # Mark reopened's journal event as UNKNOWN_EFFECT custody and close its Issue:
+        # closure must NEVER suppress ambiguous custody with a :resolved RECORD_ONLY demand.
+        reopened_demand = by_key[(19, "fixture-action")]
+        data["events"][reopened_demand.coverage[0].event_key].update(
+            status="UNKNOWN_EFFECT", code="SEND_OUTCOME_UNKNOWN", history=["PENDING", "RESERVED", "UNKNOWN_EFFECT"])
+        txn.write(data)
+    reopened.issue["state"] = "closed"
+    reopened.issue["state_reason"] = "completed"
+
+    reconcile_issue_url = f.api + f"/issues/{reconcile_run.issue['number']}"
+    before_reconcile_issue = f.calls.count(reconcile_issue_url)
+    # Reconcile slots on closed not_planned run 20 remain eligible with 0 extra lifecycle GETs.
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.calls.count(reconcile_issue_url) == before_reconcile_issue
+
+    with journal.locked(registration, execution_owner=owner) as (txn, data):
+        db = txn.connection
+        demands_after = [journal._read_decision_demand(db, key)
+                         for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        assert len(demands_after) == 4
+        assert not any(d.revision.endswith(":resolved") for d in demands_after)
+        assert data["events"][reopened_demand.coverage[0].event_key]["status"] == "UNKNOWN_EFFECT"
+
+
+@pytest.mark.parametrize("stage", ["discovery", "stale"])
+@pytest.mark.parametrize("fault", [
+    "missing_state", "open_no_reason", "closed_no_reason", "closed_duplicate",
+    "open_completed", "closed_reopened", "body_edited", "foreign_issue", "read_failure",
+])
+def test_project_ef02_unverified_or_malformed_lifecycle_defers_without_suppression_and_advances(
+        project_ef02_ingress, stage, fault):
+    f = project_ef02_ingress
+    bad = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    good = f.add(20, "d" * 40, statuses=("QUOTA_EXHAUSTED",))
+    bad_issue_url = f.api + f"/issues/{bad.issue['number']}"
+    good_issue_url = f.api + f"/issues/{good.issue['number']}"
+
+    if stage == "stale":
+        assert f.tick().code == "CHROME_NOT_READY"  # Admit run 19 while valid and OPEN.
+        assert f.tick().code == "CHROME_NOT_READY"  # Admit independent run 20 while valid and OPEN.
+
+    if fault == "missing_state":
+        bad.issue.pop("state", None)
+    elif fault == "open_no_reason":
+        bad.issue["state"] = "open"
+        bad.issue.pop("state_reason", None)
+    elif fault == "closed_no_reason":
+        bad.issue["state"] = "closed"
+        bad.issue.pop("state_reason", None)
+    elif fault == "closed_duplicate":
+        bad.issue["state"] = "closed"
+        bad.issue["state_reason"] = "duplicate"
+    elif fault == "open_completed":
+        bad.issue["state"] = "open"
+        bad.issue["state_reason"] = "completed"
+    elif fault == "closed_reopened":
+        bad.issue["state"] = "closed"
+        bad.issue["state_reason"] = "reopened"
+    elif fault == "body_edited":
+        edited = json.loads(bad.issue["body"])
+        edited["authorization_ref"] = "edited-body-after-run"
+        bad.issue["body"] = json.dumps(edited)
+    elif fault == "foreign_issue":
+        bad.issue["user"] = {**bad.issue["user"], "id": 999}
+    elif fault == "read_failure":
+        f.unavailable.add(bad_issue_url)
+
+    # First tick handles run 19 without sending or suppressing it as RECORD_ONLY;
+    # independent eligible run 20 still advances and is selected.
+    before_bad, before_good = f.calls.count(bad_issue_url), f.calls.count(good_issue_url)
+    first = f.tick()
+    if stage == "discovery":
+        assert first.code != "CHROME_NOT_READY"
+        assert f.tick().code == "CHROME_NOT_READY"
+    else:
+        assert first.code == "CHROME_NOT_READY"
+        assert f.calls.count(bad_issue_url) > before_bad
+        assert f.calls.count(good_issue_url) - before_good == 1
+
+    with f.runtime.journal.locked(f.runtime.registration, execution_owner=f.runtime.principal) as (txn, _):
+        db = txn.connection
+        demands = [r.Journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        run19_demands = [d for d in demands if d.coverage[0].identity.object_id == 19]
+        run20_demands = [d for d in demands if d.coverage[0].identity.object_id == 20]
+        assert len(run20_demands) == 1 and run20_demands[0].classification == "DECISION_NEEDED"
+        assert r._project_packet(txn, run20_demands[0]) is not None
+        assert not any(d.classification == "RECORD_ONLY" for d in run19_demands)
+        if stage == "discovery":
+            if fault in ("body_edited", "foreign_issue", "read_failure"):
+                assert run19_demands == []
+            else:
+                assert len(run19_demands) == 1 and run19_demands[0].classification == "UNCLASSIFIED"
+                assert r._project_packet(txn, run19_demands[0]) is None
+        else:
+            assert len(run19_demands) == 1 and run19_demands[0].classification == "DECISION_NEEDED"
+            assert not any(d.revision.endswith(":resolved") for d in run19_demands)
+
+
+@pytest.mark.parametrize("kind", ["pre_send", "staged_draft", "send_reserved"])
+@pytest.mark.parametrize("reason", ["completed", "not_planned"])
+def test_project_ef02_frozen_reservations_stay_byte_identical_on_closure_and_allow_independent_work(
+        project_ef02_ingress, kind, reason):
+    f = project_ef02_ingress
+    frozen_run = f.add(19, "c" * 40, statuses=("CANDIDATE_READY",))
+    assert f.tick().code == "CHROME_NOT_READY"
+
+    runtime = f.reopen()
+    journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
+    selection = runtime.project
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        decision_id, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        admitted = journal._read_decision_demand(db, decision_id)
+        packet = r._project_packet(txn, admitted)
+        preview = r._project_wake_preview(db, registration, packet)
+        doorbell = r._ProjectDoorbell.for_packet(
+            registration.binding, selection, r._ProjectReservation.id_for(packet, selection), packet,
+            continuation=preview)
+        payload_sha = r.bytes_digest(doorbell.canonical_bytes)
+        if kind == "pre_send":
+            saved = r._ProjectReservation(selection, "PRE_SEND", payload_sha256=payload_sha)
+        elif kind == "staged_draft":
+            saved = r._ProjectReservation(selection, "PRE_SEND", document="d" * 64,
+                                          native_staging=True, payload_sha256=payload_sha)
+        else:
+            saved = r._ProjectReservation(selection, "SEND_RESERVED", document="d" * 64,
+                                          payload_sha256=payload_sha)
+        r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+
+    def snapshot_frozen():
+        with closing(sqlite3.connect(journal.path)) as db:
+            return (
+                db.execute("SELECT * FROM project_wakes ORDER BY rowid").fetchall(),
+                db.execute("SELECT * FROM continuity_packets ORDER BY rowid").fetchall(),
+                db.execute("SELECT * FROM decision_demands WHERE decision_id=? ORDER BY rowid", (decision_id,)).fetchall(),
+                db.execute("SELECT * FROM decision_outbox ORDER BY rowid").fetchall(),
+            )
+
+    before_frozen = snapshot_frozen()
+    frozen_run.issue["state"] = "closed"
+    frozen_run.issue["state_reason"] = reason
+
+    # With no independent work, even with CHROME_OWNED health, frozen PRE_SEND/staged draft/SEND_RESERVED
+    # is never selected for Send (would fail if browser path ran) and stays byte-identical.
+    chrome_owned_result = r._registered_result(
+        lambda: r._run_project_wake(SimpleNamespace(runtime=f.reopen(), stop=lambda: False),
+                                    r.Result("HOLD", "CHROME_OWNED", "FIXTURE")))
+    expected_outcome = {
+        "pre_send": ("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED"),
+        "staged_draft": ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED"),
+        "send_reserved": ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED"),
+    }[kind]
+    assert (chrome_owned_result.status, chrome_owned_result.code) == expected_outcome
+    assert snapshot_frozen() == before_frozen
+    with closing(sqlite3.connect(journal.path)) as db:
+        # Never add a :resolved decision demand just to suppress a frozen reservation.
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (1,)
+
+    # Independent new eligible source alongside frozen history still advances cleanly.
+    f.add(20, "d" * 40, statuses=("MODEL_AT_CAPACITY",))
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert snapshot_frozen() == before_frozen
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        demands = [journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        assert len(demands) == 2
+        assert demands[0].decision_id == decision_id
+        assert demands[1].coverage[0].identity.object_id == 20
+        assert demands[1].classification == "DECISION_NEEDED"
+        assert r._project_packet(txn, demands[1]) is not None
+
+
+def test_project_ef02_multislot_budget_cap_1000_and_same_tick_snapshot_reuse(project_ef02_ingress, monkeypatch):
+    f = project_ef02_ingress
+    multi = f.add(20, "c" * 40, statuses=("CANDIDATE_READY", "QUOTA_EXHAUSTED", "BLOCKED_DEPENDENCY"))
+    url = f.api + f"/issues/{multi.issue['number']}"
+    multi.issue.update(id=20020, url=url, repository_url=f.api, created_at="2026-12-07T06:54:00Z")
+
+    def synthetic_issue(run_id):
+        return {**multi.run, "id": run_id, "status": "queued"}
+
+    mixed_history = [*(synthetic_issue(3000 + idx) for idx in range(1000)), multi.run]
+    base_read_json = r.GitHubRestArtifactAuthority._read_json
+    runs_prefix = f.api + "/actions/workflows/19/runs?"
+    listing_requests = []
+    monkeypatch.setattr(
+        r.GitHubRestArtifactAuthority, "_read_json",
+        _emulated_standing_ef02_runs_reader(runs_prefix, mixed_history, f.calls, listing_requests, base_read_json),
+    )
+
+    journal, registration, owner = f.runtime.journal, f.runtime.registration, f.runtime.principal
+    pin = r._project_ef02_scope(registration, f.raw["ui_delivery"][r._STANDING_EF02])
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_standing_cursor({"scope": pin, "page": 101, "offset": 0})
+
+    # Discovery on unfiltered page 101: exact 1 Issue GET across all slots, <= 16 reads total.
+    before_calls, before_issue = len(f.calls), f.calls.count(url)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert len(f.calls) - before_calls <= 16
+    assert f.calls.count(url) - before_issue == 1
+    assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=101")
+
+    # Stale tick: at most 1 additional Issue GET for selected stale ordinary demand, <= 16 reads total.
+    before_calls, before_issue = len(f.calls), f.calls.count(url)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert len(f.calls) - before_calls <= 16
+    assert f.calls.count(url) - before_issue == 1
+
+    # Same-tick Issue snapshot reuse between stale demand selection and _project_launch_has_fresh_source:
+    # exactly 1 Issue GET across both checks and across both slots on the same Issue.
+    runtime = f.reopen()
+    source = r._compose_standing_ef02_source(runtime)
+    checked, ef02_issues, snapshots = {}, {}, {}
+    before_issue = f.calls.count(url)
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        demands = [journal._read_decision_demand(db, key)
+                   for key, in db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid")]
+        assert len(demands) == 2
+        for demand in demands:
+            assert r._current_project_ef02_demand(
+                txn, runtime, demand, checked, lambda: source, issue_snapshots=snapshots)
+            assert r._project_launch_has_fresh_source(
+                txn, demand, "2026-12-07T06:50:00Z", {}, ef02_issues, lambda: source, issue_snapshots=snapshots)
+    assert f.calls.count(url) - before_issue == 1
+
+    # Closing the multi-slot Issue suppresses BOTH unreserved slots with 1 shared Issue GET, then Silent Idle.
+    multi.issue["state"] = "closed"
+    multi.issue["state_reason"] = "completed"
+    before_issue = f.calls.count(url)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert f.calls.count(url) - before_issue == 1
+    before_idle = len(f.calls)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert len(f.calls) - before_idle == 3 and f.calls.count(url) == before_issue + 1
 
 
 @pytest.mark.parametrize("flat05", ["protected"], indirect=True)
