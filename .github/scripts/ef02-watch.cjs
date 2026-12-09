@@ -10,29 +10,48 @@ const RUNNING_ADVISORY_MS = 2 * 60 * 60 * 1000;
 // failures. A grace period lets normal event delivery and worker comments win.
 const TERMINAL_GRACE_MS = 5 * 60 * 1000;
 const TERMINAL_LOOKBACK_MS = 24 * 60 * 60 * 1000;
-const TARGET_FILE = 'ef02-batch.yml';
+// Same existing observer and cadence; issue ingress is the actual parent run.
+const TARGET_FILES = ['issue-ingress.yml', 'ef02-batch.yml'];
+const OBSERVED_STATUSES = ['queued', 'in_progress', 'failure', 'cancelled', 'timed_out'];
+const MAX_PAGES = 2; // bounded per lane/status; saturation is reported, not silently ignored
 const reconcile = require('./ef02-reconcile.cjs');
 
 function issueNumber(run, repoFullName) {
-  // GitHub overrides run.name with run-name; watcher workflow/event already scopes the workflow.
   if (!run || run.head_repository?.full_name !== repoFullName) return null;
-  const match = /^EF02 Issue #(\d+)$/.exec(run.display_title || '');
-  if (!match) return null;
-  const id = Number(match[1]);
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
+  const title = run.display_title || '';
+  let match;
+  if (run.path === '.github/workflows/issue-ingress.yml' && run.event === 'issues') {
+    match = /^(\[EF02\].*) \(#([1-9]\d*), (opened|labeled)\)$/.exec(title);
+    if (!match || /\b(?:EPWO|WP0[1-6])\b/i.test(match[1])) return null;
+    return Number.isSafeInteger(Number(match[2])) ? Number(match[2]) : null;
+  }
+  if (run.path !== '.github/workflows/ef02-batch.yml' ||
+      !['workflow_dispatch', 'issues'].includes(run.event)) return null;
+  match = /^EF02 Issue #([1-9]\d*)$/.exec(title);
+  return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : null;
+}
+
+function ef02Jobs(run, jobs) {
+  const prefix = run.path === '.github/workflows/issue-ingress.yml' ? 'ef02 / ' : '';
+  // Never use an unrelated HostOps job or pick the first ambiguous match.
+  const select = name => {
+    const matches = jobs.filter(j => j.name === prefix + name);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  return {validate: select('validate'), execute: select('execute')};
 }
 
 function classifyTerminal(run, jobs) {
-  if (run.status !== 'completed' || run.conclusion === 'success') return null;
-  const validate = jobs.find(j => j.name === 'validate');
-  const execute = jobs.find(j => j.name === 'execute');
-  if (validate?.conclusion === 'failure' && execute?.conclusion === 'skipped') {
+  if (run.status !== 'completed' || !['failure', 'cancelled', 'timed_out'].includes(run.conclusion)) return null;
+  const {validate, execute} = ef02Jobs(run, jobs);
+  // A later attempt cannot prove the earlier attempt had no effect.
+  if (run.run_attempt === 1 && validate?.conclusion === 'failure' && execute?.conclusion === 'skipped') {
     return {code: 'HOSTED_INGRESS_REJECTED', detail:
       'Hosted validation/ingress failed and Windows execution was skipped. ' +
       'This workflow did not invoke the Windows executor.'};
   }
-  if (run.conclusion === 'cancelled' &&
-      validate?.conclusion === 'skipped' && execute?.conclusion === 'skipped' &&
+  if (run.run_attempt === 1 && run.path === '.github/workflows/ef02-batch.yml' &&
+      run.conclusion === 'cancelled' && validate?.conclusion === 'skipped' && execute?.conclusion === 'skipped' &&
       jobs.some(j => j.name === 'm0r_pre_executor_cancel')) {
     return {code: 'WORKFLOW_CANCELLED_PRE_EXECUTOR_NO_WINDOWS', detail:
       'Owner-authorized hosted cancellation probe. GitHub jobs confirm that both ' +
@@ -59,9 +78,9 @@ function classifyQueued(run, jobs, nowMs) {
   if (run.status !== 'queued' && run.status !== 'in_progress') return null;
   const age = nowMs - Date.parse(run.created_at || '');
   if (!Number.isFinite(age) || age < AGE_MS) return null;
-  const validated = jobs.some(j => j.name === 'validate' && j.conclusion === 'success');
-  if (!validated) return null;
-  if (jobs.some(j => j.name === 'execute' && j.status === 'queued')) {
+  const {validate, execute} = ef02Jobs(run, jobs);
+  if (validate?.conclusion !== 'success') return null;
+  if (execute?.status === 'queued') {
     return {code: 'WINDOWS_JOB_WAITING_UNCONFIRMED', detail:
       'Windows execute job has remained QUEUED after hosted validation. ' +
       'Runner offline is NOT established; possible causes include busy runner or capacity. ' +
@@ -71,7 +90,6 @@ function classifyQueued(run, jobs, nowMs) {
   // unreachable. GitHub's job status alone cannot prove the host is online.
   // Use the EXECUTE job start timestamp, never overall workflow creation
   // time, so slow hosted validation does not count as Windows runtime.
-  const execute = jobs.find(j => j.name === 'execute');
   if (run.status !== 'in_progress' || execute?.status !== 'in_progress') return null;
   const runningAgeMs = nowMs - Date.parse(execute.started_at || '');
   if (!Number.isFinite(runningAgeMs) || runningAgeMs < RUNNING_ADVISORY_MS) return null;
@@ -87,7 +105,11 @@ function classifyQueued(run, jobs, nowMs) {
 async function notify({github, context, core}, run, status, issue) {
   const owner = context.repo.owner, repo = context.repo.repo;
   const {data: target} = await github.rest.issues.get({owner, repo, issue_number: issue});
-  if (target.pull_request || !target.title?.startsWith('[EF02]')) return false;
+  if (target.pull_request || !target.title?.startsWith('[EF02]') ||
+      /\b(?:EPWO|WP0[1-6])\b/i.test(target.title) ||
+      (run.path === '.github/workflows/issue-ingress.yml' &&
+       !['opened', 'labeled'].some(action =>
+         run.display_title === target.title + ' (#' + issue + ', ' + action + ')'))) return false;
   const marker = 'EF02_OBSERVER run=' + run.id + ' code=' + status.code;
   const comments = await github.paginate(github.rest.issues.listComments, {
     owner, repo, issue_number: issue, per_page: 100
@@ -147,55 +169,93 @@ async function notify({github, context, core}, run, status, issue) {
   return true;
 }
 
+// Exact attempt readback avoids classifying a later rerun using an earlier
+// listing. Unknown or incomplete job inventory is not a no-execution receipt.
+async function readJobs(github, context, run) {
+  if (!Number.isSafeInteger(run.id) || run.id <= 0 ||
+      !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) return [];
+  const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt({
+    owner: context.repo.owner, repo: context.repo.repo,
+    run_id: run.id, attempt_number: run.run_attempt, per_page: 100
+  });
+  if (!Array.isArray(data.jobs) || data.total_count !== data.jobs.length ||
+      data.jobs.length > 100 || data.jobs.some(j =>
+        j.run_id !== run.id || j.run_attempt !== run.run_attempt)) return [];
+  return data.jobs;
+}
+
 async function observe({github, context, core}, {nowMs = Date.now()} = {}) {
   const repoFullName = context.repo.owner + '/' + context.repo.repo;
   const event = context.eventName;
   if (event === 'workflow_run') {
     const run = context.payload?.workflow_run;
     const issue = issueNumber(run, repoFullName);
-    if (!issue || run.status !== 'completed' || run.conclusion === 'success') return 0;
-    const {data} = await github.rest.actions.listJobsForWorkflowRun({
-      owner: context.repo.owner, repo: context.repo.repo, run_id: run.id, per_page: 100
-    });
-    const status = classifyTerminal(run, data.jobs || []);
-    if (!status) return 0;
-    return (await notify({github, context, core}, run, status, issue)) ? 1 : 0;
+    if (!issue || run.status !== 'completed' ||
+        !['failure', 'cancelled', 'timed_out'].includes(run.conclusion)) return 0;
+    const status = classifyTerminal(run, await readJobs(github, context, run));
+    return status && await notify({github, context, core}, run, status, issue) ? 1 : 0;
   }
   if (event !== 'schedule') return 0;
-  const {data} = await github.rest.actions.listWorkflowRuns({
-    owner: context.repo.owner, repo: context.repo.repo,
-    workflow_id: TARGET_FILE, per_page: 100
-  });
   let reported = 0;
-  for (const run of data.workflow_runs || []) {
-    const issue = issueNumber(run, repoFullName);
-    if (!issue) continue;
-    let status;
-    if (run.status === 'completed' &&
-        ['failure', 'cancelled', 'timed_out'].includes(run.conclusion)) {
-      // The terminal timestamp, not creation time: legitimate long-running
-      // jobs can finish many hours after starting. Unknown time => no guess.
-      const age = nowMs - Date.parse(run.updated_at || '');
-      if (!Number.isFinite(age) || age < TERMINAL_GRACE_MS ||
-          age > TERMINAL_LOOKBACK_MS) continue;
-      const {data: jobs} = await github.rest.actions.listJobsForWorkflowRun({
-        owner: context.repo.owner, repo: context.repo.repo,
-        run_id: run.id, per_page: 100
-      });
-      status = classifyTerminal(run, jobs.jobs || []);
-    } else if (run.status === 'queued' || run.status === 'in_progress') {
-      const age = nowMs - Date.parse(run.created_at || '');
-      if (!Number.isFinite(age) || age < AGE_MS) continue;
-      const {data: jobs} = await github.rest.actions.listJobsForWorkflowRun({
-        owner: context.repo.owner, repo: context.repo.repo,
-        run_id: run.id, per_page: 100
-      });
-      status = classifyQueued(run, jobs.jobs || [], nowMs);
-    } else {
-      continue; // Successful/skipped workflows do not need recovery comments.
+  const seen = new Set();
+  let incomplete = false;
+  // Filter at the API, not after a mixed first page: ordinary comments and
+  // successful/skipped runs must not crowd out pending or failed EF02.
+  for (const workflow_id of TARGET_FILES) {
+    for (const statusFilter of OBSERVED_STATUSES) {
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        let rows;
+        try {
+          const {data} = await github.rest.actions.listWorkflowRuns({
+            owner: context.repo.owner, repo: context.repo.repo, workflow_id,
+            ...(workflow_id === 'issue-ingress.yml' ? {event: 'issues'} : {}),
+            status: statusFilter, per_page: 100, page
+          });
+          if (!Array.isArray(data.workflow_runs)) throw new Error('invalid run list');
+          rows = data.workflow_runs;
+        } catch (_) {
+          incomplete = true;
+          core.warning('EF02 observer list unavailable: ' + workflow_id + ' ' + statusFilter);
+          break; // independent lanes still progress
+        }
+        for (const run of rows) {
+          if (run.path !== '.github/workflows/' + workflow_id) continue;
+          const issue = issueNumber(run, repoFullName);
+          if (!issue || !Number.isSafeInteger(run.id) || run.id <= 0 ||
+              !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) continue;
+          const key = run.id + ':' + run.run_attempt;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          let terminal = false;
+          if (run.status === 'completed' &&
+              ['failure', 'cancelled', 'timed_out'].includes(run.conclusion)) {
+            const age = nowMs - Date.parse(run.updated_at || '');
+            if (!Number.isFinite(age) || age < TERMINAL_GRACE_MS ||
+                age > TERMINAL_LOOKBACK_MS) continue;
+            terminal = true;
+          } else if (run.status === 'queued' || run.status === 'in_progress') {
+            const age = nowMs - Date.parse(run.created_at || '');
+            if (!Number.isFinite(age) || age < AGE_MS) continue;
+          } else continue;
+          try {
+            const jobs = await readJobs(github, context, run);
+            const status = terminal ? classifyTerminal(run, jobs) : classifyQueued(run, jobs, nowMs);
+            if (status && await notify({github, context, core}, run, status, issue)) reported++;
+          } catch (_) {
+            incomplete = true;
+            core.warning('EF02 observer read/report unconfirmed: run ' + run.id);
+          }
+        }
+        if (rows.length < 100) break;
+        if (page === MAX_PAGES) {
+          incomplete = true;
+          core.warning('EF02 observer bounded scan saturated: ' + workflow_id + ' ' + statusFilter);
+        }
+      }
     }
-    if (status && await notify({github, context, core}, run, status, issue)) reported++;
   }
+  // Make incomplete coverage visible without retrying any uncertain action.
+  if (incomplete) core.setFailed('EF02_OBSERVER_SCAN_INCOMPLETE');
   return reported;
 }
 
