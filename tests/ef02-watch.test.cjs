@@ -5,7 +5,8 @@ const observe = require('../.github/scripts/ef02-watch.cjs');
 
 const owner = 'trung-via', repo = 'ai-commerce';
 function run(overrides = {}) {
-  return {id: 555, name: 'EF02 Issue #19',
+  return {id: 555, run_attempt: 1, path: '.github/workflows/ef02-batch.yml',
+    event: 'workflow_dispatch', name: 'EF02 Issue #19',
     head_repository: {full_name: 'trung-via/ai-commerce'},
     display_title: 'EF02 Issue #19', status: 'completed',
     conclusion: 'cancelled', created_at: '2026-10-28T08:00:00Z',
@@ -13,8 +14,9 @@ function run(overrides = {}) {
     ...overrides};
 }
 function fake({event = 'workflow_run', result = run(), jobs = [],
-  comments = [], workflowRuns = [], title = '[EF02] M0-R check'} = {}) {
-  const posted = [];
+  comments = [], workflowRuns = [], title = '[EF02] M0-R check',
+  listError, jobsByRun = {}} = {}) {
+  const posted = [], listed = [], reads = [], warnings = [], failed = [];
   const api = {
     rest: {
       issues: {
@@ -23,15 +25,29 @@ function fake({event = 'workflow_run', result = run(), jobs = [],
         createComment: async x => { posted.push(x); return {data: {}}; }
       },
       actions: {
-        listJobsForWorkflowRun: async () => ({data: {jobs}}),
-        listWorkflowRuns: async () => ({data: {workflow_runs: workflowRuns}})
+        listJobsForWorkflowRunAttempt: async args => {
+          reads.push(args);
+          const rows = (jobsByRun[args.run_id] || jobs).map(j =>
+            ({run_id: args.run_id, run_attempt: args.attempt_number, ...j}));
+          return {data: {jobs: rows, total_count: rows.length}};
+        },
+        listWorkflowRuns: async args => {
+          listed.push(args);
+          if (listError && listError(args)) throw new Error('synthetic API failure');
+          const matching = workflowRuns.filter(r =>
+            r.path === '.github/workflows/' + args.workflow_id &&
+            (!args.event || r.event === args.event) &&
+            (r.status === args.status || r.conclusion === args.status));
+          return {data: {workflow_runs: matching.slice((args.page - 1) * 100, args.page * 100)}};
+        }
       }
     },
     paginate: async (_method, _args) => comments
   };
   const context = {repo: {owner, repo}, eventName: event,
     payload: {workflow_run: result}};
-  return {api, context, posted, core: {info: () => {}}};
+  return {api, context, posted, listed, reads, warnings, failed,
+    core: {info: () => {}, warning: x => warnings.push(x), setFailed: x => failed.push(x)}};
 }
 
 test('bind only a numbered EF02 run in the expected repository', () => {
@@ -410,4 +426,102 @@ test('known terminal report prevents later advisory but not via arbitrary links'
       body:'EF02_OBSERVER run=555 code=WORKFLOW_CANCELLED_EXECUTION_UNCERTAIN'}]});
   assert.equal(await observe({github:x.api,context:x.context,core:x.core},
     {nowMs:Date.parse('2026-10-28T09:10:00Z')}),0);
+});
+
+
+// GHA-R2A fixtures reproduce the real parent run #2190/#2192 structure;
+// no live effects or executor invocation are involved.
+function ingress(overrides = {}) {
+  return run({id: 48233870791, path: '.github/workflows/issue-ingress.yml',
+    event: 'issues', display_title: '[EF02] GHA-R1 (#2190, opened)',
+    conclusion: 'failure', updated_at: '2026-10-28T08:55:00Z', ...overrides});
+}
+const ingressJobs = [{name: 'ef02 / validate', conclusion: 'failure'},
+  {name: 'hostops-exec', conclusion: 'skipped'},
+  {name: 'ef02 / execute', conclusion: 'skipped'}];
+const scanNow = {nowMs: Date.parse('2026-10-28T09:10:00Z')};
+const invoke = x => observe({github: x.api, context: x.context, core: x.core}, scanNow);
+
+test('actual ingress parent and child job names recover rejection without broad workflow callback', async () => {
+  const x = fake({event: 'schedule', workflowRuns: [ingress()], jobs: ingressJobs,
+    title: '[EF02] GHA-R1'});
+  assert.equal(await invoke(x), 1);
+  assert.equal(x.posted[0].issue_number, 2190);
+  assert.match(x.posted[0].body, /HOSTED_INGRESS_REJECTED/);
+  assert.equal(x.reads[0].attempt_number, 1);
+  assert.equal(x.reads[0].run_id, 48233870791);
+  assert.ok(x.listed.some(q => q.workflow_id === 'issue-ingress.yml' &&
+    q.event === 'issues' && q.status === 'failure'));
+});
+
+test('ingress success, skipped, ordinary PR comments, foreign paths, wrong action and retired WP do not report', async () => {
+  const x = fake({event: 'schedule', title: '[EF02] GHA-R1', workflowRuns: [
+    ingress({id: 1, conclusion: 'success'}), ingress({id: 2, conclusion: 'skipped'}),
+    ingress({id: 3, event: 'issue_comment', display_title: '[EF02] GHA-R1 (#2190, created)'}),
+    ingress({id: 4, display_title: 'Ordinary issue (#2190, opened)'}),
+    ingress({id: 5, display_title: '[EF02] WP01 (#2190, opened)'}),
+    ingress({id: 6, path: '.github/workflows/other.yml'}),
+    ingress({id: 7, head_repository: {full_name: 'other/fork'}}),
+    ingress({id: 8, display_title: '[EF02] GHA-R1 (#2190, edited)'})
+  ]});
+  assert.equal(await invoke(x), 0);
+  assert.equal(x.reads.length, 0);
+});
+
+test('current Issue title must match ingress run; existing canonical feedback wins', async () => {
+  const renamed = fake({event: 'schedule', workflowRuns: [ingress()], jobs: ingressJobs,
+    title: '[EF02] Different request'});
+  assert.equal(await invoke(renamed), 0);
+  const reported = fake({event: 'schedule', workflowRuns: [ingress()], jobs: ingressJobs,
+    title: '[EF02] GHA-R1', comments: [{user: {login: 'github-actions[bot]'},
+      body: 'EF02 request REJECTED before Windows execution.\nReason: TEST\nWorkflow: https://github.com/trung-via/ai-commerce/actions/runs/48233870791'}]});
+  assert.equal(await invoke(reported), 0);
+});
+
+test('rerun, ambiguous child jobs and incomplete attempt inventory never prove no execution', async () => {
+  assert.equal(observe.classifyTerminal(ingress({run_attempt: 2}), ingressJobs).code,
+    'WORKFLOW_NONPASS_UNRECONCILED');
+  assert.equal(observe.classifyTerminal(ingress(), [...ingressJobs, ingressJobs[0]]).code,
+    'WORKFLOW_NONPASS_UNRECONCILED');
+  const x = fake({event: 'schedule', workflowRuns: [ingress()], title: '[EF02] GHA-R1',
+    jobs: ingressJobs.map(j => ({...j, run_attempt: 2}))});
+  assert.equal(await invoke(x), 1);
+  assert.match(x.posted[0].body, /WORKFLOW_NONPASS_UNRECONCILED/);
+  assert.doesNotMatch(x.posted[0].body, /HOSTED_INGRESS_REJECTED/);
+});
+
+test('API status/event filters avoid crowded first page and both source lanes progress', async () => {
+  const clutter = Array.from({length: 110}, (_, i) => ingress({id: 1000 + i,
+    event: 'issue_comment', conclusion: 'skipped'}));
+  const direct = run({id: 888, conclusion: 'failure', updated_at: '2026-10-28T08:55:00Z'});
+  const x = fake({event: 'schedule', workflowRuns: [...clutter, ingress(), direct],
+    title: '[EF02] GHA-R1', jobsByRun: {48233870791: ingressJobs,
+      888: [{name: 'validate', conclusion: 'failure'}, {name: 'execute', conclusion: 'skipped'}]}});
+  assert.equal(await invoke(x), 2);
+  assert.equal(x.reads.length, 2);
+  assert.equal(x.failed.length, 0);
+});
+
+test('one list failure does not block independent lane and is visible as incomplete', async () => {
+  const direct = run({id: 888, conclusion: 'failure', updated_at: '2026-10-28T08:55:00Z'});
+  const x = fake({event: 'schedule', workflowRuns: [direct],
+    jobs: [{name: 'validate', conclusion: 'failure'}, {name: 'execute', conclusion: 'skipped'}],
+    listError: q => q.workflow_id === 'issue-ingress.yml' && q.status === 'failure'});
+  assert.equal(await invoke(x), 1);
+  assert.deepEqual(x.failed, ['EF02_OBSERVER_SCAN_INCOMPLETE']);
+});
+
+test('ingress active Windows advisory and cancelled outcome preserve uncertainty', async () => {
+  const x = fake({event: 'schedule', title: '[EF02] GHA-R1',
+    workflowRuns: [ingress({status: 'in_progress', conclusion: null})],
+    jobs: [{name: 'ef02 / validate', conclusion: 'success'},
+      {name: 'ef02 / execute', status: 'in_progress', started_at: '2026-10-28T06:00:00Z'}]});
+  assert.equal(await invoke(x), 1);
+  assert.match(x.posted[0].body, /WINDOWS_EXECUTION_LONG_RUNNING_UNCONFIRMED/);
+  const y = fake({event: 'schedule', title: '[EF02] GHA-R1',
+    workflowRuns: [ingress({conclusion: 'cancelled'})],
+    jobs: [{name: 'ef02 / validate', conclusion: 'success'},
+      {name: 'ef02 / execute', conclusion: 'cancelled'}]});
+  assert.equal(await invoke(y), 1);
+  assert.match(y.posted[0].body, /WORKFLOW_CANCELLED_EXECUTION_UNCERTAIN/);
 });
