@@ -42,9 +42,13 @@ function fake(actions, entries = {}, options = {}) {
       createComment: async arg => { posted.push(arg); return {data:{}}; }
     },
     git,
-    actions: {listJobsForWorkflowRun: async () =>
-      ({data:{jobs:[{name:'validate',conclusion:'success'},
-        {name:'execute',status:'completed',conclusion:'cancelled'}]}})}
+    actions: {listJobsForWorkflowRunAttempt: async ({run_id,attempt_number}) => {
+      const prefix = options.ingress ? 'ef02 / ' : '';
+      const jobs = [{name:prefix+'validate',conclusion:'success'},
+        {name:prefix+'execute',status:'completed',conclusion:'cancelled'}]
+        .map(job => ({...job,run_id,run_attempt:attempt_number}));
+      return {data:{jobs,total_count:jobs.length}};
+    }}
   }, paginate:async()=>[]};
   return {api, accesses, posted};
 }
@@ -178,24 +182,40 @@ test('large request produces a partial bounded read and labels all uninspected a
 
 test('terminal cancellation observer includes read-only reconciliation and never writes ref', async () => {
   const observe = require('../.github/scripts/ef02-watch.cjs');
-  const a = action('interrupted'), entries={};
-  bind(entries,a,{candidate:false});
-  const x = fake([a],entries);
-  const context = {
-    repo:{owner,repo:repoName}, eventName:'workflow_run',
-    payload:{workflow_run:{
-      id:9999, name:'EF02 Issue #8', display_title:'EF02 Issue #8',
+  for (const ingress of [false,true]) {
+    const a = action('interrupted'), entries={};
+    bind(entries,a,{candidate:false});
+    const x = fake([a],entries,{ingress});
+    const title = ingress ? '[EF02] fixture (#8, opened)' : 'EF02 Issue #8';
+    const run = {
+      id:9999, run_attempt:1, name:title, display_title:title,
+      path:ingress ? '.github/workflows/issue-ingress.yml' : '.github/workflows/ef02-batch.yml',
+      event:ingress ? 'issues' : 'workflow_dispatch',
       head_repository:{full_name:repo}, status:'completed', conclusion:'cancelled',
-      html_url:'https://github.com/trung-via/ai-commerce/actions/runs/9999'
-    }}
-  };
-  const count = await observe({github:x.api,context,core:{info:()=>{}}});
-  assert.equal(count,1);
-  assert.equal(x.posted.length,1);
-  assert.match(x.posted[0].body,/WORKFLOW_CANCELLED_EXECUTION_UNCERTAIN/);
-  assert.match(x.posted[0].body,/CLAIM_REF_VERIFIED/);
-  assert.match(x.posted[0].body,/NO_CANDIDATE_REF_OBSERVED/);
-  assert.equal(x.accesses.every(([op])=>op==='getRef'||op==='getCommit'),true);
+      html_url:'https://github.com/trung-via/ai-commerce/actions/runs/9999',
+      updated_at:'2026-10-28T08:55:00Z'
+    };
+    const context = {
+      repo:{owner,repo:repoName}, eventName:ingress?'schedule':'workflow_run',
+      payload:{workflow_run:run}
+    };
+    // Direct dispatch retains its callback; ingress must be discovered by
+    // the existing scheduled scan, not an invented broad callback.
+    x.api.rest.actions.listWorkflowRuns = async q => ({data:{workflow_runs:
+      q.workflow_id==='issue-ingress.yml' && q.event==='issues' &&
+      q.status==='cancelled' && q.page===1 ? [run] : []}});
+    const count = await observe({github:x.api,context,core:{
+      info:()=>{},warning:()=>{},setFailed:message=>assert.fail(message)
+    }},{nowMs:Date.parse('2026-10-28T09:10:00Z')});
+    assert.equal(count,1);
+    assert.equal(x.posted.length,1);
+    assert.equal(x.posted[0].issue_number,8);
+    assert.match(x.posted[0].body,/WORKFLOW_CANCELLED_EXECUTION_UNCERTAIN/);
+    assert.match(x.posted[0].body,/CLAIM_REF_VERIFIED/);
+    assert.match(x.posted[0].body,/NO_CANDIDATE_REF_OBSERVED/);
+    assert.ok(x.accesses.length>0);
+    assert.equal(x.accesses.every(([op])=>op==='getRef'||op==='getCommit'),true);
+  }
 });
 
 
