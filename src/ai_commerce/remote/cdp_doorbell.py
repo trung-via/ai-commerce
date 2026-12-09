@@ -1524,7 +1524,7 @@ class LocalChromeDoorbellAdapter:
                         pass  # Optional timing cannot replace the route failure after Send.
                     return ValueError(code)
 
-                def post_send_observed_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN"):
+                def post_send_observed_chat_id(url, code="PROJECT_POST_SEND_ROUTE_UNPROVEN", *, sample):
                     origin = "https://chatgpt.com"
                     if type(url) is not str or re.search(r"[\x00-\x1f\x7f]", url):
                         raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
@@ -1534,11 +1534,34 @@ class LocalChromeDoorbellAdapter:
                         raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
                     raw_path = route_prefix[len(origin):]
                     if not re.fullmatch(r"[a-zA-Z0-9._~!$&'()*+,=:@/-]*", raw_path):
-                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
+                        failure = reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
+                        try:
+                            if re.search(r"%(?:2f|5c)", raw_path, re.IGNORECASE):
+                                kind = "PERCENT_SEPARATOR"
+                            elif "%" in raw_path:
+                                kind = "PERCENT_OTHER"
+                            elif ";" in raw_path:
+                                kind = "SEMICOLON"
+                            elif "[" in raw_path or "]" in raw_path:
+                                kind = "BRACKET"
+                            elif "\\" in raw_path:
+                                kind = "BACKSLASH"
+                            else:
+                                kind = "OTHER_CHAR"
+                            record(f"T08_ROUTE_PATH_{sample}_{kind}")
+                        except Exception:
+                            pass
+                        raise failure
                     path = raw_path.removesuffix("/")
                     segments = path.split("/")[1:]
                     if "//" in raw_path or any(segment in (".", "..") for segment in segments):
-                        raise reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
+                        failure = reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
+                        try:
+                            kind = "DOUBLE_SLASH" if "//" in raw_path else "DOT_SEGMENT"
+                            record(f"T08_ROUTE_PATH_{sample}_{kind}")
+                        except Exception:
+                            pass
+                        raise failure
                     first = segments[0].lower() if segments else ""
                     route = origin + path
                     if first == "g":
@@ -1588,8 +1611,11 @@ class LocalChromeDoorbellAdapter:
                         if current_clock != clock:
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
                         # Inconclusive samples still bind any conversation ID across the readback window.
-                        pin_conversation(post_send_observed_chat_id(url), post_send_observed_chat_id(current_url),
-                                         post_send_observed_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN"))
+                        pin_conversation(
+                            post_send_observed_chat_id(url, sample="A"),
+                            post_send_observed_chat_id(current_url, sample="C"),
+                            post_send_observed_chat_id(target_url, "EXACT_CHAT_CDP_TARGET_UNPROVEN", sample="B"),
+                        )
                         return None
 
                     clock = page.evaluate(_DOCUMENT_CLOCK)
