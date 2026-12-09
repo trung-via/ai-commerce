@@ -42,11 +42,20 @@ def command_for(selection: ExecutorSelection, repo: Path, instruction: str,
         if not evidence.is_dir() or not (evidence / "instruction.txt").is_file():
             raise ValueError("AGY_EVIDENCE_DIR_NOT_PREPARED")
         evidence_args = ["--add-dir", str(evidence)]
+    # AGY 1.5.27 exposes effort-qualified model identifiers. Keep the exact
+    # requested identifier and avoid a second, conflicting effort selector.
+    # Legacy unqualified identifiers retain their original argv.
+    model_prefix, _, embedded_effort = selection.model.rpartition("-")
+    effort_args = ["--effort", selection.effort]
+    if model_prefix and embedded_effort in ("none", "low", "medium", "high", "xhigh", "max"):
+        if embedded_effort != selection.effort:
+            raise ValueError("AGY_MODEL_EFFORT_MISMATCH")
+        effort_args = []
     # Put the source repo LAST among workspace roots. In #837 AGY used the
     # final (agy_input) root as its command cwd, outside the Git worktree.
     # The input mirror remains accessible but must not be the working tree.
     return [
         antigravity_bin, "--print", instruction, *evidence_args,
-        "--add-dir", str(repo), "--model", selection.model, "--effort", selection.effort,
+        "--add-dir", str(repo), "--model", selection.model, *effort_args,
         "--mode", "accept-edits", "--disable-slash-commands", "--output-format", "json",
     ], None
