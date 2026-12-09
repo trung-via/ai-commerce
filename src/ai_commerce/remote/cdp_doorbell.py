@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 from contextlib import contextmanager
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from typing import Callable, Protocol
 from pathlib import Path
 
@@ -1533,47 +1533,57 @@ class LocalChromeDoorbellAdapter:
                     if route_prefix != origin and not route_prefix.startswith(origin + "/"):
                         raise reject_post_send_route(code, "T08_ROUTE_REJECT_RAW_URL")
                     raw_path = route_prefix[len(origin):]
-                    if not re.fullmatch(r"[a-zA-Z0-9._~!$&'()*+,=:@/-]*", raw_path):
+
+                    def reject_path(kind: str | None = None) -> ValueError:
                         failure = reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
                         try:
-                            if re.search(r"%(?:2f|5c)", raw_path, re.IGNORECASE):
-                                kind = "PERCENT_SEPARATOR"
-                            elif "%" in raw_path:
-                                kind = "PERCENT_OTHER"
-                            elif ";" in raw_path:
-                                kind = "SEMICOLON"
-                            elif "[" in raw_path or "]" in raw_path:
-                                kind = "BRACKET"
-                            elif "\\" in raw_path:
-                                kind = "BACKSLASH"
-                            else:
-                                kind = "OTHER_CHAR"
+                            if kind is None:
+                                if re.search(r"%(?:2f|5c)", raw_path, re.IGNORECASE):
+                                    kind = "PERCENT_SEPARATOR"
+                                elif "%" in raw_path:
+                                    kind = "PERCENT_OTHER"
+                                elif ";" in raw_path:
+                                    kind = "SEMICOLON"
+                                elif "[" in raw_path or "]" in raw_path:
+                                    kind = "BRACKET"
+                                elif "\\" in raw_path:
+                                    kind = "BACKSLASH"
+                                else:
+                                    kind = "OTHER_CHAR"
                             record(f"T08_ROUTE_PATH_{sample}_{kind}")
                         except Exception:
                             pass
-                        raise failure
-                    path = raw_path.removesuffix("/")
-                    segments = path.split("/")[1:]
-                    if "//" in raw_path or any(segment in (".", "..") for segment in segments):
-                        failure = reject_post_send_route(code, "T08_ROUTE_REJECT_PATH")
-                        try:
-                            kind = "DOUBLE_SLASH" if "//" in raw_path else "DOT_SEGMENT"
-                            record(f"T08_ROUTE_PATH_{sample}_{kind}")
-                        except Exception:
-                            pass
-                        raise failure
-                    first = segments[0].lower() if segments else ""
-                    route = origin + path
+                        return failure
+
+                    # Decode each path segment once for observation. Final proof uses the raw URLs.
+                    if "//" in raw_path:
+                        raise reject_path("DOUBLE_SLASH")
+                    try:
+                        segments = [unquote(segment, encoding="utf-8", errors="strict")
+                                    for segment in raw_path.removesuffix("/").split("/")[1:]]
+                    except UnicodeDecodeError:
+                        raise reject_path() from None
+                    if any(segment in (".", "..") for segment in segments):
+                        raise reject_path("DOT_SEGMENT")
+                    if any(not segment or re.search(r"[/\\%;?#\x00-\x1f\x7f]", segment) for segment in segments):
+                        raise reject_path()
+
+                    label = segments[0] if segments else ""
+                    first = label.lower()
                     if first == "g":
-                        chat_id = selection.reserved_chat_id(route)
-                        if chat_id is not None:
-                            return chat_id
-                        if route in (start_url, f"{origin}/g/{selection.project_id}-ai-commerce/project",
-                                     f"{origin}/g/{selection.project_id}", f"{origin}/g/{selection.project_id}-ai-commerce"):
-                            return None
+                        if label == "g" and len(segments) >= 2:
+                            project = segments[1]
+                            slug_prefix = selection.project_id + "-"
+                            if (project == selection.project_id
+                                    or (project.startswith(slug_prefix) and len(project) > len(slug_prefix))):
+                                if len(segments) == 2 or segments[2:] == ["project"]:
+                                    return None
+                                if (len(segments) == 4 and segments[2] == "c"
+                                        and (chat := _CHAT.fullmatch(f"{origin}/c/{segments[3]}"))):
+                                    return chat[1]
                         raise reject_post_send_route(code, "T08_ROUTE_REJECT_PROJECT")
                     if first == "c":
-                        if route.startswith(origin + "/c/") and (generic := _CHAT.fullmatch(route)):
+                        if label == "c" and len(segments) == 2 and (generic := _CHAT.fullmatch(f"{origin}/c/{segments[1]}")):
                             return generic[1]
                         raise reject_post_send_route(code, "T08_ROUTE_REJECT_GENERIC")
                     if (first in {"auth", "login", "log-in", "logout", "log-out", "signup", "sign-up", "signin",

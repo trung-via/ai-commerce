@@ -13727,8 +13727,8 @@ def test_registered_tick_auto_admits_one_ordinary_issue_review(ordinary_project_
 
 
 def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url, slugged_chat,
-                                     transient_url, before_click, *, fail_readback=False, settle=True):
-    sent, effects, connections, reads = [], [], [], []
+                                     transient_url, before_click, *, fail_readback=False, settle=True, gap_url=None):
+    sent, effects, connections, reads, cdp_samples = [], [], [], [], []
     doorbell = r.cdp_doorbell
     adapter_time = 0.0
 
@@ -13736,6 +13736,9 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
         nonlocal adapter_time
         adapter_time += seconds
         if settle and page.url == transient_url:
+            assert seconds == 0.1
+            page.url = gap_url if gap_url is not None else slugged_chat
+        elif page.url == gap_url:
             assert seconds == 0.1
             page.url = slugged_chat
 
@@ -13797,8 +13800,10 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
     def session(candidate):
         assert candidate is page
         details = dict(type="page", targetId="a" * 32, browserContextId="b" * 32, url=page.url)
-        if fail_readback and sent:
-            details["targetId"] = None
+        if sent:
+            cdp_samples.append(page.url)
+            if fail_readback:
+                details["targetId"] = None
         return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
 
     context = SimpleNamespace(pages=[], new_page=new_page, new_cdp_session=session)
@@ -13812,7 +13817,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, chat_url,
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: adapter_time, sleep=sleep))
     return SimpleNamespace(sent=sent, effects=effects, connections=connections, reads=reads,
-                           page=page, context=context, browser=browser_inventory)
+                           cdp_samples=cdp_samples, page=page, context=context, browser=browser_inventory)
 
 
 def project_diagnostic_receipt(journal, now):
@@ -13837,7 +13842,8 @@ def project_diagnostic_receipt(journal, now):
     (False, None, None, 18), (True, None, None, 19), (True, "staging", None, 19), (True, "resume", None, 19),
     (True, "send-readback", None, 19),
     (True, None, "settling", 21), (True, None, "persistent", 21), (True, None, "conflict", 21),
-    (True, None, "path", 22),
+    (True, None, "path", 23), (True, None, "encoded-slug", 23), (True, None, "encoded-neutral", 23),
+    (True, None, "encoded-persistent", 23), (True, None, "encoded-conflict", 23),
 ])
 def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         ordinary_project_issue, monkeypatch, cold_history, fault, decoration, historical_count):
@@ -13861,8 +13867,9 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     history_size = historical_count * 3 - 2
     historical_click_elapsed = 6952 if cold_history else 8150
     historical_elapsed = {"T08_CLICK_RETURNED": historical_click_elapsed}
-    if decoration == "path":
-        historical_elapsed["T08_ROUTE_REJECT_PATH"] = 8367
+    if historical_count == 23:
+        historical_elapsed.update({"T08_CLICK_CALL": historical_click_elapsed - 400,
+                                   "T08_ROUTE_REJECT_PATH": 8367, "T08_ROUTE_PATH_A_PERCENT_OTHER": 8367})
     history = [project_issue_row(issue, index - history_size, min(index, 54)) for index in range(history_size)]
     admitted = history[::3]
     for index, old in enumerate(history):
@@ -13924,14 +13931,26 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     doorbell = r.cdp_doorbell
     transient_url = (selection.project_url.removesuffix("/project") + "-ai-commerce/?next=%2F#latest"
                      if cold_history else "https://chatgpt.com/loading/status?next=%2F#latest")
+    encoded_neutral = "https://chatgpt.com/loading/Ti%E1%BA%BFng?next=%2F#latest"
+    encoded_slug = slugged_chat.replace("-ai-commerce/", "-Ti%E1%BA%BFng%20Vi%E1%BB%87t/")
+    gap_url = None
     if decoration == "path":
         transient_url = "https://chatgpt.com/loading%2Ffixture-private-path?fixture-private-query#fixture-private-fragment"
+    elif decoration == "encoded-neutral":
+        transient_url = encoded_neutral
+    elif decoration in ("encoded-slug", "encoded-persistent", "encoded-conflict"):
+        transient_url = encoded_slug
+        if decoration == "encoded-conflict":
+            transient_url = transient_url[:-1] + "8"
+            gap_url = encoded_neutral
     elif decoration:
         interim_chat = slugged_chat[:-1] + "8" if decoration == "conflict" else slugged_chat
         transient_url = interim_chat + "?state=[pending]|%zz#\\latest"
     readback_failure = {
         "persistent": "PROJECT_USER_TURN_UNVERIFIED",
+        "encoded-persistent": "PROJECT_USER_TURN_UNVERIFIED",
         "conflict": "PROJECT_POST_SEND_CONVERSATION_CHANGED",
+        "encoded-conflict": "PROJECT_POST_SEND_CONVERSATION_CHANGED",
         "path": "PROJECT_POST_SEND_ROUTE_UNPROVEN",
     }.get(decoration)
     if fault == "send-readback":
@@ -13943,11 +13962,13 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
         saved = json.loads(rows[-1][3])
         assert rows[:-1] == original and saved["phase"] == "SEND_RESERVED" and saved["native_staging"]
         assert rows[-1][-1] == message.encode("ascii")
+        assert diagnostic_path.read_bytes() == historical_diagnostic
         reserved.append(rows[-1])
 
     native = synthetic_native_project_browser(
         monkeypatch, selection, f.registration.binding.cdp_endpoint, chat_url, slugged_chat, transient_url,
-        before_click, fail_readback=fault == "send-readback", settle=decoration != "persistent")
+        before_click, fail_readback=fault == "send-readback", settle=decoration not in ("persistent", "encoded-persistent"),
+        gap_url=gap_url)
     sent, effects, connections, reads = native.sent, native.effects, native.connections, native.reads
     page, context = native.page, native.context
 
@@ -14101,6 +14122,14 @@ def test_registered_issue_head_wakes_once_with_eighteen_frozen_reservations(
     assert effects == (["stage", "click"] if fault == "resume" else ["load", "stage", "click"])
     assert len(connections) == (4 if fault == "resume" else 2)
     assert reads == ([] if readback_failure else [slugged_chat] * 2)
+    if decoration in ("encoded-slug", "encoded-neutral"):
+        assert native.cdp_samples == [transient_url, *([slugged_chat] * 4)]
+    elif decoration == "encoded-conflict":
+        assert native.cdp_samples == [transient_url, encoded_neutral, slugged_chat]
+    elif decoration == "encoded-persistent":
+        assert len(native.cdp_samples) > 1 and set(native.cdp_samples) == {transient_url}
+    elif decoration == "path":
+        assert native.cdp_samples == [transient_url]
     assert not {row["url"] for row in admitted}.intersection(f.calls)
     message, = sent
     marker, line, guidance = message.splitlines()
@@ -16167,6 +16196,8 @@ def test_legacy_project_selection_keeps_alias_with_retired_agy_transport(project
      ("T08_ROUTE_REJECT_PATH",), "T08_CLICK_RETURNED"),
     (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN",
      ("T08_ROUTE_REJECT_PATH", "T08_ROUTE_PATH_C_DOUBLE_SLASH"), "T08_CLICK_RETURNED"),
+    (False, "PROJECT_POST_SEND_ROUTE_UNPROVEN", True, "PROJECT_POST_SEND_ROUTE_UNPROVEN",
+     ("T08_ROUTE_REJECT_PATH", "T08_ROUTE_PATH_A_PERCENT_OTHER"), "T08_CLICK_RETURNED"),
     (False, "EXACT_CHAT_CDP_TARGET_UNPROVEN", True, "EXACT_CHAT_CDP_TARGET_UNPROVEN",
      ("T08_ROUTE_REJECT_PATH", "T08_ROUTE_PATH_B_PERCENT_SEPARATOR"), "T08_CLICK_RETURNED"),
     (False, "PROJECT_NATIVE_CLICK_TIMEOUT", True, "PROJECT_NATIVE_CLICK_TIMEOUT", None, "T08_CLICK_TIMEOUT"),

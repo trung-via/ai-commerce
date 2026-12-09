@@ -419,25 +419,31 @@ _PATH_SAMPLE_FAULTS = {
     for sample in "ABC"
     for kind, path in (
         ("PERCENT_SEPARATOR", "/sample%2Fchild"),
-        ("PERCENT_OTHER", "/sample%41child"),
+        ("PERCENT_OTHER", "/sample%child"),
         ("SEMICOLON", "/sample;child"),
-        ("BRACKET", "/sample[child]"),
+        ("BRACKET", "/sample[child]\\tail"),
         ("BACKSLASH", "/sample\\child"),
-        ("OTHER_CHAR", "/sämple/child"),
         ("DOUBLE_SLASH", "/sample//child"),
         ("DOT_SEGMENT", "/sample/../child"),
     )
 }
 _PATH_SAMPLE_FAULTS.update({
-    "path-mixed-percent-separator": ({"B": "/sample//%41%5C;[\\"}, "B", "PERCENT_SEPARATOR"),
-    "path-mixed-percent-other": ({"C": "/sample//%41;[\\"}, "C", "PERCENT_OTHER"),
+    "path-mixed-percent-separator": ({"B": "/sample/%41%5C;[\\"}, "B", "PERCENT_SEPARATOR"),
+    "path-mixed-percent-other": ({"C": "/sample/%41;[\\"}, "C", "PERCENT_OTHER"),
     "path-mixed-semicolon": ({"A": "/sample;]\\"}, "A", "SEMICOLON"),
     "path-mixed-bracket": ({"B": "/sample]\\"}, "B", "BRACKET"),
-    "path-before-c-and-b": ({"A": "/sample;", "B": "/sample%41", "C": "/sample//"}, "A", "SEMICOLON"),
-    "path-c-before-b": ({"B": "/sample%41", "C": "/sample//../child"}, "C", "DOUBLE_SLASH"),
+    "path-before-c-and-b": ({"A": "/sample;", "B": "/sample%", "C": "/sample//"}, "A", "SEMICOLON"),
+    "path-c-before-b": ({"B": "/sample%", "C": "/sample//%2f/../child"}, "C", "DOUBLE_SLASH"),
     "path-old-marker-failure": ({"A": "/sample%2fchild"}, "A", "PERCENT_SEPARATOR"),
     "path-detail-failure": ({"A": "/sample%2fchild"}, "A", "PERCENT_SEPARATOR"),
+    "path-encoded-dot": ({"C": "/sample/%2E%2e/child"}, "C", "DOT_SEGMENT"),
 })
+_PATH_SAMPLE_FAULTS.update({
+    f"path-percent-{escape}": ({"A": f"/sample%{escape}/child"}, "A", "PERCENT_OTHER")
+    for escape in ("", "2", "25", "252f", "3b", "3f", "23", "00", "1f", "7f", "ff", "c3")
+})
+
+_ENCODED_TRANSITIONS = {"encoded-at-a", "encoded-at-b", "encoded-at-c", "encoded-neutral"}
 
 
 @pytest.mark.parametrize("fault, code, effects", [
@@ -476,6 +482,13 @@ _PATH_SAMPLE_FAULTS.update({
         ("settling-neutral-root", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("settling-neutral-loading", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("settling-browser-decoration", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
+        *[(case, doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED) for case in sorted(_ENCODED_TRANSITIONS)],
+        ("persistent-encoded-slug", "PROJECT_USER_TURN_UNVERIFIED"),
+        ("encoded-foreign-b", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
+        ("encoded-auth-c", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("encoded-api-auth", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("encoded-uuid-conflict", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
+        ("encoded-conflict-after-gap", "PROJECT_POST_SEND_CONVERSATION_CHANGED"),
         ("project-root-at-a", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("project-root-at-b", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("project-root-at-c", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
@@ -488,7 +501,7 @@ _PATH_SAMPLE_FAULTS.update({
         ("persistent-slug-root", "PROJECT_USER_TURN_UNVERIFIED"),
         ("project-root-invalid-cdp", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("project-root-foreign", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("project-root-unknown-alias", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("project-root-unknown-alias", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
         ("project-root-auth", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("project-root-malformed-child", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("project-root-malformed-query", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED),
@@ -532,13 +545,13 @@ _PATH_SAMPLE_FAULTS.update({
         ("foreign-route", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("invalid-cdp-url", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
         ("foreign-page", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("unknown-alias", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("unknown-alias", "PROJECT_USER_TURN_UNVERIFIED"),
         ("generic-chat", "PROJECT_USER_TURN_UNVERIFIED"),
         ("auth-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("query-route", "PROJECT_USER_TURN_UNVERIFIED"),
         ("trailing-slash", "PROJECT_USER_TURN_UNVERIFIED"),
         ("invalid-uuid", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
-        ("encoded-route", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
+        ("encoded-route", "PROJECT_USER_TURN_UNVERIFIED"),
         ("double-slash", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("dot-segment", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
         ("malformed-project-path", "PROJECT_POST_SEND_ROUTE_UNPROVEN"),
@@ -585,8 +598,24 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
     neutral_loading = neutral_root + "loading/status?next=%2F#latest"
     project_root = selection.project_url.removesuffix("/project")
     slug_root = project_root + "-ai-commerce"
+    # Percent escapes match browser-serialized paths from the offline model.
+    unicode_chat = slugged_chat.replace("-ai-commerce/", "-Ti%E1%BA%BFng/")
+    space_chat = slugged_chat.replace("-ai-commerce/", "-AI%20Commerce/")
+    unicode_home = project_root + "-Ti%E1%BA%BFng/project"
+    encoded_uuid = URL.replace("/c/0", "/%63/%30")
+    encoded_neutral = neutral_root + "loading/Ti%E1%BA%BFng"
     project_root_samples = {
         # A is the initial Playwright URL, B the CDP target URL, and C the next Playwright URL.
+        "encoded-at-a": (unicode_chat, unicode_home, project_root),
+        "encoded-at-b": (neutral_root, space_chat, project_root),
+        "encoded-at-c": (chat_url, encoded_uuid, unicode_chat.replace("/g/", "/%67/")),
+        "encoded-neutral": (encoded_neutral, neutral_root + "sample[child]", neutral_root + "sämple/sample%41child"),
+        "persistent-encoded-slug": (unicode_chat,) * 3,
+        "encoded-foreign-b": (encoded_neutral, foreign.replace("/g/g-", "/%67/%67-"), neutral_root),
+        "encoded-auth-c": (encoded_neutral, chat_url, neutral_root + "%61uth/login"),
+        "encoded-api-auth": (neutral_root + "%61pi/%61uth/session", chat_url, neutral_root),
+        "encoded-uuid-conflict": (encoded_neutral, chat_url, OTHER.replace("/c/0", "/%63/%30")),
+        "encoded-conflict-after-gap": (unicode_chat, unicode_home, encoded_neutral),
         "project-root-at-a": (project_root, chat_url, slugged_chat),
         "project-root-at-b": (chat_url, slug_root, chat_url),
         "project-root-at-c": (slugged_chat, slugged_chat, project_root + "#latest"),
@@ -616,9 +645,11 @@ def test_project_native_click_stays_with_the_pinned_draft_and_button(monkeypatch
             f"https://chatgpt.com{invalid_paths[sample]}?private=fixture#latest" if sample in invalid_paths else project_root
             for sample in "ABC"
         )
-    root_transitions = {"project-root-at-a", "project-root-at-b", "project-root-at-c", "decorated-project-roots",
-                        "project-root-malformed-query", "decorated-three-way"}
-    root_conflicts = {"project-root-uuid-conflict", "decorated-uuid-conflict"}
+    root_transitions = _ENCODED_TRANSITIONS | {
+        "project-root-at-a", "project-root-at-b", "project-root-at-c", "decorated-project-roots",
+        "project-root-unknown-alias", "project-root-malformed-query", "decorated-three-way",
+    }
+    root_conflicts = {"project-root-uuid-conflict", "decorated-uuid-conflict", "encoded-conflict-after-gap"}
     settling_routes = {
         "settling-query": slugged_chat + "?q=1",
         "settling-fragment": chat_url + "#latest",
@@ -656,9 +687,9 @@ console.log(JSON.stringify(eval(input.script)(args)));
         if elapsed_ms == 1600:
             if fault in settling_routes or fault in root_transitions or fault in (
                     "project-root-competing-turn", "project-root-wrong-payload"):
-                page.url = chat_url if fault in ("settling-fragment", "project-root-at-a") else slugged_chat
+                page.url = chat_url if fault in ("settling-fragment", "project-root-at-a", "encoded-at-a") else slugged_chat
             elif fault in root_conflicts:
-                page.url = project_root
+                page.url = encoded_neutral if fault == "encoded-conflict-after-gap" else project_root
             elif fault in ("transient-final-snapshot", "transient-chat-later-stable", "neutral-three-way",
                            "neutral-final-snapshot", "decorated-final-snapshot"):
                 page.url = slugged_chat
@@ -966,7 +997,8 @@ console.log(JSON.stringify(eval(input.script)(args)));
     if fault == "changed-chat-after-transition":
         assert disagreements == [1500] and not reads and elapsed_ms == 1600
     persistent_routes = {"generic-chat", "query-route", "trailing-slash", "persistent-neutral", "backslash",
-                         "malformed-query", "malformed-fragment"}
+                         "malformed-query", "malformed-fragment", "unknown-alias", "persistent-encoded-slug",
+                         "encoded-route"}
     if fault in persistent_routes or fault in (
                  "timeout", "resume", "persistent-race", "wrong-payload", "invalid-ref", "persistent-neutral-confirmation",
                  "persistent-project-root", "persistent-slug-root", "project-root-wrong-payload"):
@@ -987,19 +1019,28 @@ console.log(JSON.stringify(eval(input.script)(args)));
         assert elapsed_ms == 1700
     if fault == "project-root-wrong-payload":
         assert reads[0] == 1600
+    if fault in _ENCODED_TRANSITIONS:
+        assert post_send_cdp == [1500, 1600, 1600, 1700, 1700] and page.post_send_clocks == 6
+    if fault == "persistent-encoded-slug":
+        assert post_send_cdp == list(range(1500, elapsed_ms, 100))
+        assert page.post_send_clocks == 2 * len(post_send_cdp)
+    if fault in {"encoded-uuid-conflict", "encoded-conflict-after-gap", "encoded-foreign-b",
+                 "encoded-auth-c", "encoded-api-auth"}:
+        assert not reads and not competition_reads
+        assert post_send_cdp == ([1500, 1600, 1700] if fault == "encoded-conflict-after-gap" else [1500])
     rejected_routes = {
         **dict.fromkeys(("invalid-cdp-url", "foreign-origin", "credentials", "port", "whitespace",
                          "control", "project-root-invalid-cdp"), "RAW_URL"),
-        **dict.fromkeys(("encoded-route", "double-slash", "dot-segment", "path-backslash"), "PATH"),
+        **dict.fromkeys(("double-slash", "dot-segment", "path-backslash"), "PATH"),
         **dict.fromkeys(_PATH_SAMPLE_FAULTS, "PATH"),
-        **dict.fromkeys(("foreign-route", "foreign-page", "unknown-alias", "malformed-project-path",
-                         "invalid-route-in-final-snapshot", "project-root-foreign", "project-root-unknown-alias",
+        **dict.fromkeys(("foreign-route", "foreign-page", "encoded-foreign-b", "malformed-project-path",
+                         "invalid-route-in-final-snapshot", "project-root-foreign",
                          "project-root-malformed-child", "project-root-diagnostic-failure"), "PROJECT"),
         **dict.fromkeys(("invalid-uuid", "malformed-generic-path"), "GENERIC"),
         **dict.fromkeys(("auth-route", "login-route", "logout-route", "signup-route", "account-route",
-                         "workspace-route", "project-root-auth"), "AUTH"),
+                         "workspace-route", "project-root-auth", "encoded-auth-c", "encoded-api-auth"), "AUTH"),
     }
-    path_detail = {"encoded-route": "A_PERCENT_OTHER", "double-slash": "A_DOUBLE_SLASH",
+    path_detail = {"double-slash": "A_DOUBLE_SLASH",
                    "dot-segment": "A_DOT_SEGMENT", "path-backslash": "A_BACKSLASH"}.get(fault)
     if fault in _PATH_SAMPLE_FAULTS:
         _, sample, kind = _PATH_SAMPLE_FAULTS[fault]
