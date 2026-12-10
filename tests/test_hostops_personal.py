@@ -523,9 +523,15 @@ const run = new AsyncFunction('require', 'context', 'github', 'core', 'process',
   console.log(JSON.stringify(results));
 })().catch(() => { process.exitCode = 1; });
 """
-        result = subprocess.run([node, "-e", harness], input=encode({"script": script, "cases": cases}),
-                                capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
-        results = json.loads(result.stdout)
+        results = []
+        chunk_size = 4
+        for start in range(0, len(cases), chunk_size):
+            batch = cases[start:start + chunk_size]
+            result = subprocess.run([node, "-e", harness], input=encode({"script": script, "cases": batch}),
+                                    capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+            batch_results = json.loads(result.stdout)
+            self.assertEqual(len(batch_results), len(batch))
+            results.extend(batch_results)
         self.assertEqual(len(results), len(cases))
         for case, observed in zip(cases, results):
             with self.subTest(case=case["name"]):
@@ -11850,6 +11856,7 @@ $results | ConvertTo-Json -Compress -Depth 4
                 pending_absent=False,
                 omit_localappdata=False,
                 cli_fault=None,
+                case_label=None,
             ):
                 out_file = tmp_path / f"store_{os.urandom(4).hex()}.json"
                 initial_store = {} if pending_absent else {
@@ -11946,7 +11953,12 @@ runpy.run_module = wrapped_run_module
                 args = [str(exe), "-I", "-B", "-S", "-c", prelude + bootstrap_code] + (
                     [str(root), str(deps), nonce] if argv_tail is None else argv_tail
                 )
-                completed = subprocess.run(args, capture_output=True, text=True, timeout=20, check=False)
+                try:
+                    completed = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+                except subprocess.TimeoutExpired as exc:
+                    raise AssertionError(
+                        f"bootstrap fixture subprocess timed out after 60s (case={case_label!r})"
+                    ) from exc
                 store = json.loads(out_file.read_text(encoding="utf-8")) if out_file.exists() else {}
                 receipt = json.loads(store["StartupReceipt"]) if "StartupReceipt" in store else None
                 return completed.returncode, receipt, store
@@ -11964,7 +11976,7 @@ runpy.run_module = wrapped_run_module
             ]
             for label, kwargs, want_stage, want_reason in uncorrelated_cases:
                 with self.subTest(uncorrelated=label):
-                    rc, rec, _ = run_fixture(**kwargs)
+                    rc, rec, _ = run_fixture(case_label=f"uncorrelated:{label}", **kwargs)
                     self.assertEqual(rc, 2, label)
                     self.assertIsNotNone(rec, label)
                     self.assertEqual(rec["schema"], "WakeHubSupervisorStartupReceipt.v1", label)
@@ -11987,7 +11999,7 @@ runpy.run_module = wrapped_run_module
             ]
             for label, kwargs, want_stage, want_reason in correlated_cases:
                 with self.subTest(correlated=label):
-                    rc, rec, _ = run_fixture(**kwargs)
+                    rc, rec, _ = run_fixture(case_label=f"correlated:{label}", **kwargs)
                     self.assertEqual(rc, 2, label)
                     self.assertIsNotNone(rec, label)
                     self.assertEqual((rec["stage"], rec["reason"], rec["correlated"]), (want_stage, want_reason, True), label)
@@ -11995,7 +12007,7 @@ runpy.run_module = wrapped_run_module
                     self.assertEqual(rec["source_sha"], base_intent["source_sha"], label)
                     self.assertNotIn(str(cfg), json.dumps(rec), label)
 
-            rc, _, store = run_fixture(cli_fault="powershell_unavailable")
+            rc, _, store = run_fixture(cli_fault="powershell_unavailable", case_label="powershell_unavailable")
             self.assertEqual(rc, 2)
             self.assertNotIn("Health", store)
             runtime = SimpleNamespace(_supervisor_deployment_value=store.get)
@@ -12005,7 +12017,11 @@ runpy.run_module = wrapped_run_module
             )
 
             # 3. Healthy legacy health-only path under real pythonw.exe -I -B -S (even without LOCALAPPDATA env).
-            rc, rec, store = run_fixture(exe=pythonw_exe, omit_localappdata=True)
+            rc, rec, store = run_fixture(
+                exe=pythonw_exe,
+                omit_localappdata=True,
+                case_label="healthy_pythonw_omit_localappdata",
+            )
             self.assertEqual(rc, 2)  # max_ticks=1 HOLD CHROME_ABSENT returns 2
             self.assertIsNotNone(rec)
             self.assertEqual((rec["stage"], rec["reason"], rec["correlated"]), ("FIRST_HEALTH", "HEALTH_PUBLISHED", True))

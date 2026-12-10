@@ -398,6 +398,73 @@ _PROVE = "(args) => { " + _GUARD + """
 _PRE_STAGE_REFS = "(args) => { " + _GUARD + """
  return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
 }"""
+_PROJECT_RECOVERY_PROBE = "(args) => { " + _GUARD + """
+ if (args.recoveryMode === 'blank') {
+   if (!sameDocument() || location.href !== 'about:blank') return 'TARGET_PAGE_CHANGED';
+   if (history.length !== 1 || window.opener || document.readyState !== 'complete' ||
+       !document.head || document.head.childNodes.length ||
+       !document.body || document.body.childNodes.length ||
+       (document.body.textContent || '') !== '' ||
+       document.querySelectorAll('*').length > 20000) return 'UNRECOVERABLE';
+   return 'RECOVERABLE_BLANK';
+ }
+ if (args.recoveryMode !== 'project') return 'UNRECOVERABLE';
+ if (!sameDocument() || !sameRoute()) return 'TARGET_PAGE_CHANGED';
+ if (!projectMatches()) return 'UNRECOVERABLE';
+ if (!accountMatches()) return 'ACCOUNT_UNPROVEN';
+ if (args.directProject && authBlocked()) return 'PROJECT_AUTH_SURFACE';
+ if (!args.directProject && authBlocked()) return 'UNRECOVERABLE';
+ if (document.querySelectorAll('*').length > 20000) return 'UNRECOVERABLE';
+ if (visible(args.stop).length || document.querySelectorAll(args.stop).length) return 'GENERATION_ACTIVE';
+ const editableDrafts = [
+   ...document.querySelectorAll(composerSel),
+   ...document.querySelectorAll('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], textarea'),
+ ];
+ if (editableDrafts.some(el => (el.textContent || '') !== '' ||
+     (typeof el.value === 'string' && el.value !== ''))) return 'DRAFT_PRESENT';
+ if ([...document.querySelectorAll('input[type="file"]')].some(
+     input => input.files && input.files.length)) return 'DRAFT_PRESENT';
+ if (document.querySelectorAll(
+     'form img, form video, form audio, form object, form embed, form canvas').length) return 'DRAFT_PRESENT';
+ const formNodes = new Set([...document.querySelectorAll('form')]);
+ for (const el of editableDrafts) {
+   for (let p = el.parentElement; p; p = p.parentElement) if (p.tagName === 'FORM') formNodes.add(p);
+ }
+ for (const form of formNodes) {
+   if ([...form.querySelectorAll('input[type="file"]')].some(
+       input => input.files && input.files.length)) return 'DRAFT_PRESENT';
+   if ([...form.querySelectorAll(sendSel)].some(
+       b => !b.disabled && b.getAttribute('aria-disabled') !== 'true')) return 'DRAFT_PRESENT';
+ }
+ if (turnNodes().length ||
+     document.querySelector('main [data-message-author-role], main [data-user-message-bubble]') ||
+     document.querySelector('[data-message-author-role], [data-user-message-bubble]') ||
+     matches().length) return 'UNRECOVERABLE';
+ const modalBlocked = visible(
+   'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="alert"], iframe'
+ ).some(el => {
+   const rect = el.getBoundingClientRect();
+   return rect.width > 1 && rect.height > 1 && opaqueEnough(el);
+ });
+ if (modalBlocked) return 'UNRECOVERABLE';
+ const mains = visible('main');
+ if (mains.length > 1) return 'UNRECOVERABLE';
+ const boxes = visible(composerSel);
+ if (boxes.length > 1) return 'UNRECOVERABLE';
+ const composerReady = (() => {
+   if (boxes.length !== 1 || boxes[0].getAttribute('aria-disabled') === 'true' ||
+       !editableComposer(boxes[0])) return false;
+   const forms = [];
+   for (let p = boxes[0].parentElement; p; p = p.parentElement) if (p.tagName === 'FORM') forms.push(p);
+   return forms.length === 1;
+ })();
+ const notComplete = document.readyState !== 'complete';
+ const loadingProgress = mains.length === 1
+   ? visible('main[aria-busy="true"], main [role="progressbar"]').length > 0
+   : visible('[aria-busy="true"], [role="progressbar"]').length > 0;
+ if (notComplete || (loadingProgress && !composerReady)) return 'RECOVERABLE_LOADING';
+ return 'UNRECOVERABLE';
+}"""
 _AGY_SURFACE_READY = "(args) => { " + _GUARD + """
  return document.readyState === 'complete' && document.querySelectorAll('*').length <= 20000 &&
    typeof inspect() !== 'string' && !matches().length;
@@ -1711,6 +1778,11 @@ class LocalChromeDoorbellAdapter:
                 # A fresh reservation gets its own direct load. Existing Project
                 # tabs can carry SPA remnants or drafts and remain untouched.
                 fresh_page = None
+                fresh_target = None
+                can_recover = (selection.direct_project and before_open is not None and capture is not None
+                               and document is None and not resume_draft and not observe and before_send is None)
+                recovered = False
+                nav_failure = None
                 if before_open is not None:
                     check_connected()
                     existing = [(page, page.url) for page in context.pages]
@@ -1727,20 +1799,139 @@ class LocalChromeDoorbellAdapter:
                     revalidate()
                     if page.url != "about:blank" or page not in context.pages or browser.contexts != [context]:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    if can_recover:
+                        ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, page)
+                        if tgt_url != "about:blank":
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        fresh_target = (ctx_id, tgt_id)
                     record("T04_NAVIGATION_BEGIN")
                     if selection.direct_project:
-                        page.goto(start_url, wait_until="domcontentloaded", timeout=_PROJECT_NAVIGATION_MS)
+                        try:
+                            page.goto(start_url, wait_until="domcontentloaded", timeout=_PROJECT_NAVIGATION_MS)
+                            record("T04_NAVIGATION_RETURNED")
+                        except Exception as exc:
+                            if not can_recover:
+                                raise
+                            nav_failure = self._classify_navigation_failure(exc, browser)
+                            if nav_failure is None:
+                                raise
                     else:
                         page.goto(start_url, wait_until="load", timeout=10000)
-                    record("T04_NAVIGATION_RETURNED")
+                        record("T04_NAVIGATION_RETURNED")
                     fresh_page = page
-                    if page.url != start_url or page not in context.pages:
+
+                def same_fresh_target(expected_url: str) -> bool:
+                    if (browser.contexts != [context] or fresh_page not in context.pages
+                            or fresh_page.url != expected_url):
+                        return False
+                    ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, fresh_page)
+                    return (ctx_id, tgt_id) == fresh_target and tgt_url == expected_url
+
+                def recovery_hold(code: str) -> LocalUISendResult:
+                    return LocalUISendResult(code if code in {
+                        "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
+                        "PROJECT_AUTH_SURFACE", "TARGET_PAGE_CHANGED",
+                    } else "PROJECT_SURFACE_UNVERIFIED")
+
+                def attempt_recovery(mode: str, prior_clock: float) -> LocalUISendResult | None:
+                    nonlocal recovered
+                    if not can_recover or recovered:
                         return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
-                matching = new_chat_candidates(fresh_page)
-                if len(matching) != 1:
-                    return LocalUISendResult("PROJECT_SURFACE_AMBIGUOUS" if matching else "PROJECT_SURFACE_UNVERIFIED")
-                page, identity, clock = matching[0]
-                args["documentClock"] = clock
+                    expected_url = "about:blank" if mode == "blank" else start_url
+                    revalidate()
+                    if not same_fresh_target(expected_url):
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    probe_args = {**args, "url": expected_url, "documentClock": prior_clock, "recoveryMode": mode}
+                    probe = fresh_page.evaluate(_PROJECT_RECOVERY_PROBE, probe_args)
+                    expected_ok = "RECOVERABLE_BLANK" if mode == "blank" else "RECOVERABLE_LOADING"
+                    if probe != expected_ok:
+                        return recovery_hold(probe) if type(probe) is str else LocalUISendResult(
+                            "PROJECT_SURFACE_UNVERIFIED")
+                    revalidate()
+                    if not same_fresh_target(expected_url) or fresh_page.evaluate(_DOCUMENT_CLOCK) != prior_clock:
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    recovered = True
+                    try:
+                        if mode == "blank":
+                            fresh_page.goto(start_url, wait_until="domcontentloaded", timeout=_PROJECT_NAVIGATION_MS)
+                        else:
+                            fresh_page.reload(wait_until="domcontentloaded", timeout=_PROJECT_NAVIGATION_MS)
+                        record("T04_NAVIGATION_RETURNED")
+                    except Exception as exc:
+                        if self._classify_navigation_failure(exc, browser) is not None:
+                            return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                        raise
+                    return None
+
+                stale_clock = None
+                stale_identity = None
+                already_checked_ready = None
+                if nav_failure is not None:
+                    revalidate()
+                    if browser.contexts != [context] or fresh_page not in context.pages:
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    current_url = fresh_page.url
+                    ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, fresh_page)
+                    if (ctx_id, tgt_id) != fresh_target or tgt_url != current_url:
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    if current_url == "about:blank":
+                        blank_clock = fresh_page.evaluate(_DOCUMENT_CLOCK)
+                        if type(blank_clock) not in (float, int) or not 0 < blank_clock < 2**53:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        stale_clock = blank_clock
+                        hold = attempt_recovery("blank", blank_clock)
+                        if hold is not None:
+                            return hold
+                    elif current_url == start_url:
+                        matching = new_chat_candidates(fresh_page)
+                        if len(matching) != 1:
+                            return LocalUISendResult("PROJECT_SURFACE_AMBIGUOUS" if matching
+                                                     else "PROJECT_SURFACE_UNVERIFIED")
+                        page, identity, clock = matching[0]
+                        expected_id = hashlib.sha256(
+                            f"{fresh_target[0]}:{fresh_target[1]}:{float(clock).hex()}".encode("ascii")
+                        ).hexdigest()
+                        if identity != expected_id:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        args["documentClock"] = clock
+                        ready = page.evaluate(_CHECK, args)
+                        if ready == "READY":
+                            already_checked_ready = (page, identity, clock, ready)
+                        elif ready != "SURFACE_UNPROVEN":
+                            return recovery_hold(ready)
+                        else:
+                            stale_clock, stale_identity = clock, identity
+                            args.pop("documentClock", None)
+                            hold = attempt_recovery("project", clock)
+                            if hold is not None:
+                                return hold
+                    else:
+                        return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+
+                def acquire_surface(*, require_fresh: bool = False):
+                    if fresh_page is not None:
+                        if require_fresh and (browser.contexts != [context] or fresh_page not in context.pages):
+                            return None, LocalUISendResult("TARGET_PAGE_CHANGED")
+                        if fresh_page.url != start_url or fresh_page not in context.pages:
+                            return None, LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                        if require_fresh and not same_fresh_target(start_url):
+                            return None, LocalUISendResult("TARGET_PAGE_CHANGED")
+                    found = new_chat_candidates(fresh_page)
+                    if len(found) != 1:
+                        return None, LocalUISendResult(
+                            "PROJECT_SURFACE_AMBIGUOUS" if found else "PROJECT_SURFACE_UNVERIFIED")
+                    candidate, cand_identity, cand_clock = found[0]
+                    if require_fresh:
+                        expected_id = hashlib.sha256(
+                            f"{fresh_target[0]}:{fresh_target[1]}:{float(cand_clock).hex()}".encode("ascii")
+                        ).hexdigest()
+                        if (cand_identity != expected_id
+                                or (stale_clock is not None and cand_clock == stale_clock)
+                                or (stale_identity is not None and cand_identity == stale_identity)):
+                            return None, LocalUISendResult("TARGET_PAGE_CHANGED")
+                    return (candidate, cand_identity, cand_clock), None
+
+                page = identity = clock = None
 
                 def guard(*, effect=False):
                     (revalidate if effect else check_connected)()
@@ -1752,14 +1943,33 @@ class LocalChromeDoorbellAdapter:
                     elif new_chat_candidates(fresh_page) != [(page, identity, clock)]:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
-                guard()
-                ready = page.evaluate(_CHECK, args)
-                if selection.direct_project and fresh_page is not None and ready == "SURFACE_UNPROVEN":
-                    deadline = time.monotonic() + _PROJECT_READY_SECONDS
-                    while ready == "SURFACE_UNPROVEN" and time.monotonic() < deadline:
-                        time.sleep(_PROJECT_POLL_SECONDS)
+                while True:
+                    if already_checked_ready is not None:
+                        page, identity, clock, ready = already_checked_ready
+                        already_checked_ready = None
+                        args["documentClock"] = clock
+                    else:
+                        surface, hold = acquire_surface(require_fresh=recovered)
+                        if hold is not None:
+                            return hold
+                        page, identity, clock = surface
+                        args["documentClock"] = clock
                         guard()
                         ready = page.evaluate(_CHECK, args)
+                        if selection.direct_project and fresh_page is not None and ready == "SURFACE_UNPROVEN":
+                            deadline = time.monotonic() + _PROJECT_READY_SECONDS
+                            while ready == "SURFACE_UNPROVEN" and time.monotonic() < deadline:
+                                time.sleep(_PROJECT_POLL_SECONDS)
+                                guard()
+                                ready = page.evaluate(_CHECK, args)
+                    if ready == "SURFACE_UNPROVEN" and can_recover and not recovered:
+                        stale_clock, stale_identity = clock, identity
+                        args.pop("documentClock", None)
+                        hold = attempt_recovery("project", clock)
+                        if hold is not None:
+                            return hold
+                        continue
+                    break
                 # Recover a draft only on the document already pinned before staging, and only for the exact payload.
                 staged = resume_draft and document is not None and ready == "DRAFT_PRESENT" and (
                     page.evaluate(_READY, args) is True)
@@ -1885,6 +2095,64 @@ class LocalChromeDoorbellAdapter:
                              excluded_refs=excluded_refs, capture=capture, document=document,
                              account_id=account_id, standby_refs=standby_refs)
 
+    _TRANSIENT_NAV_ERRORS = (
+        "net::ERR_TIMED_OUT",
+        "net::ERR_CONNECTION_TIMED_OUT",
+        "net::ERR_CONNECTION_RESET",
+        "net::ERR_CONNECTION_CLOSED",
+        "net::ERR_CONNECTION_ABORTED",
+        "net::ERR_NETWORK_CHANGED",
+        "net::ERR_EMPTY_RESPONSE",
+        "net::ERR_HTTP2_PROTOCOL_ERROR",
+        "net::ERR_QUIC_PROTOCOL_ERROR",
+        "net::ERR_ABORTED",
+    )
+    _CLOSED_TARGET_ERRORS = (
+        "Target page, context or browser has been closed",
+        "Target closed",
+        "Browser has been closed",
+        "Context closed",
+    )
+
+    @staticmethod
+    def _is_playwright_timeout(exc: Exception) -> bool:
+        if isinstance(exc, TimeoutError):
+            return True
+        try:
+            from playwright.sync_api import TimeoutError as playwright_timeout
+        except ImportError:
+            return False
+        return (isinstance(playwright_timeout, type)
+                and issubclass(playwright_timeout, BaseException)
+                and isinstance(exc, playwright_timeout))
+
+    @classmethod
+    def _classify_navigation_failure(cls, exc: Exception, browser) -> str | None:
+        is_connected = getattr(browser, "is_connected", None)
+        if callable(is_connected):
+            try:
+                if is_connected() is False:
+                    return None
+            except Exception:
+                pass
+        if cls._is_playwright_timeout(exc):
+            return "timeout"
+        try:
+            from playwright.sync_api import Error as playwright_error
+        except ImportError:
+            playwright_error = None
+        if (isinstance(playwright_error, type) and issubclass(playwright_error, BaseException)
+                and isinstance(exc, playwright_error)):
+            try:
+                detail = str(exc)
+            except Exception:
+                detail = ""
+            if any(closed in detail for closed in cls._CLOSED_TARGET_ERRORS):
+                return None
+            if any(token in detail for token in cls._TRANSIENT_NAV_ERRORS):
+                return "transient"
+        return None
+
     @staticmethod
     def _native_click_failure(exc: Exception, browser) -> tuple[str, str]:
         is_connected = getattr(browser, "is_connected", None)
@@ -1917,7 +2185,7 @@ class LocalChromeDoorbellAdapter:
         return "PROJECT_NATIVE_CLICK_ERROR", "T08_CLICK_ERROR"
 
     @staticmethod
-    def _surface_identity(context, page, clock: float, *, post_send=False) -> tuple[str, str | None]:
+    def _cdp_target_info(context, page, *, post_send=False) -> tuple[str, str, str | None]:
         try:
             session = context.new_cdp_session(page)
             try:
@@ -1938,9 +2206,14 @@ class LocalChromeDoorbellAdapter:
         if (info.get("type") != "page" or any(type(ref) is not str or
                 not re.fullmatch(r"[a-fA-F0-9]{32}", ref) for ref in (target, context_id))):
             raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
-        commitment = hashlib.sha256(f"{context_id}:{target}:{float(clock).hex()}".encode("ascii")).hexdigest()
         url = info.get("url")
-        return commitment, url if type(url) is str else None
+        return context_id, target, url if type(url) is str else None
+
+    @staticmethod
+    def _surface_identity(context, page, clock: float, *, post_send=False) -> tuple[str, str | None]:
+        context_id, target, url = LocalChromeDoorbellAdapter._cdp_target_info(context, page, post_send=post_send)
+        commitment = hashlib.sha256(f"{context_id}:{target}:{float(clock).hex()}".encode("ascii")).hexdigest()
+        return commitment, url
 
     @staticmethod
     def _surface_commitment(context, page, clock: float, *, expected_url: str | None = None) -> str:
