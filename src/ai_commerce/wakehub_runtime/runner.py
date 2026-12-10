@@ -168,6 +168,9 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
     # AOI-02-R2 protected publisher: exact legacy and completion selectors only.
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
+    # AOI-02-R2.1: cold broad-selector activation in _deploy_protected_supervisor;
+    # HostOps producer and receipt sanitizer semantics are unchanged.
+    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "c543d56dc05321c3c6be46ac45e5b4e08d28b605"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -213,6 +216,9 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
     # AOI-02-R2 protected publisher: exact legacy and completion selectors only.
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
+    # AOI-02-R2.1: cold broad-selector activation in _deploy_protected_supervisor;
+    # HostOps producer and receipt sanitizer semantics are unchanged.
+    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "c543d56dc05321c3c6be46ac45e5b4e08d28b605"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

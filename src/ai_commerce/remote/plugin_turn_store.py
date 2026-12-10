@@ -6,6 +6,7 @@ It records intent, never authorizes or performs a ChatGPT message submission.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from ._private_state import PrivateJsonState
@@ -29,14 +30,15 @@ class TurnSessionStore:
             raise TurnHandoffError("TURN_STORE_LOCATION_INVALID")
         self._owner()
 
-    def _owner(self) -> str:
+    def _owner(self, *, include_leaf: bool = True) -> str:
         # Reuse the already-reviewed native Windows SID+DACL or POSIX 0700 guard.
         try:
             principal = _private_identity(self.state.path.parent)
-            for path in (self.state.path,
-                         self.state.path.with_name(self.state.path.name + ".lock")):
-                if (path.exists() or path.is_symlink()) and _private_identity(path) != principal:
-                    raise TurnHandoffError("TURN_STORE_OWNER_MISMATCH")
+            if include_leaf:
+                for path in (self.state.path,
+                             self.state.path.with_name(self.state.path.name + ".lock")):
+                    if (path.exists() or path.is_symlink()) and _private_identity(path) != principal:
+                        raise TurnHandoffError("TURN_STORE_OWNER_MISMATCH")
             return principal
         except TurnHandoffError:
             raise
@@ -44,9 +46,11 @@ class TurnSessionStore:
             raise TurnHandoffError("TURN_STORE_PERMISSIONS_INVALID") from None
 
     def _operate(self, transform):
-        principal = self._owner()
+        principal = self._owner(include_leaf=False)
+        if os.name == "nt" and not (isinstance(principal, str) and principal.startswith("S-1-")):
+            raise TurnHandoffError("TURN_STORE_OWNER_MISMATCH")
         with self.state.locked(
-                new_file_owner_sid=principal if __import__("os").name == "nt" else None) as txn:
+                new_file_owner_sid=principal if os.name == "nt" else None) as txn:
             if self._owner() != principal:
                 raise TurnHandoffError("TURN_STORE_OWNER_MISMATCH")
             existing = txn.read({})
@@ -70,9 +74,11 @@ class TurnSessionStore:
         return self._operate(apply)
 
     def read(self) -> dict:
-        principal = self._owner()
+        principal = self._owner(include_leaf=False)
+        if os.name == "nt" and not (isinstance(principal, str) and principal.startswith("S-1-")):
+            raise TurnHandoffError("TURN_STORE_OWNER_MISMATCH")
         with self.state.locked(
-                new_file_owner_sid=principal if __import__("os").name == "nt" else None) as txn:
+                new_file_owner_sid=principal if os.name == "nt" else None) as txn:
             if self._owner() != principal:
                 raise TurnHandoffError("TURN_STORE_OWNER_MISMATCH")
             raw = txn.read({})

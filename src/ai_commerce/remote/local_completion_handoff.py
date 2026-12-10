@@ -230,17 +230,20 @@ class HandoffStore:
             raise HandoffBlocked("HANDOFF_LOCATION_INVALID")
         self._permissions()
 
-    def _permissions(self):
+    def _permissions(self, *, include_leaf: bool = True):
         principal = _private_identity(self.state.path.parent)
-        for path in (self.state.path, self.state.path.with_name(self.state.path.name + ".lock")):
-            if path.exists() or path.is_symlink():
-                if _private_identity(path) != principal:
-                    raise HandoffBlocked("HANDOFF_OWNER_MISMATCH")
+        if include_leaf:
+            for path in (self.state.path, self.state.path.with_name(self.state.path.name + ".lock")):
+                if path.exists() or path.is_symlink():
+                    if _private_identity(path) != principal:
+                        raise HandoffBlocked("HANDOFF_OWNER_MISMATCH")
         return principal
 
     @contextmanager
     def locked(self, *, wait_seconds=5):
-        principal = self._permissions()
+        principal = self._permissions(include_leaf=False)
+        if os.name == "nt" and not (isinstance(principal, str) and principal.startswith("S-1-")):
+            raise HandoffBlocked("HANDOFF_OWNER_MISMATCH")
         # The private directory's owner was independently authenticated above.
         # New lock/state files must use that exact SID even with elevated Windows
         # tokens, without ever repairing or trusting an existing wrong owner.

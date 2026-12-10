@@ -167,10 +167,15 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         self.assertEqual(workflow, "33bb73dc6c236ebcc8eb5d83955896c1265880bf")
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
+        previous_producer = "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
-            self.assertIn((historical_workflow, producer), pairs)
-            self.assertIn((previous_workflow, producer), pairs)
+            self.assertIn((workflow, producer), runner._HOSTOPS_PRODUCER_PAIRS)
+            self.assertNotIn((historical_workflow, producer), pairs)
+            self.assertNotIn((previous_workflow, producer), pairs)
+            self.assertIn((workflow, previous_producer), pairs)
+            self.assertIn((previous_workflow, previous_producer), pairs)
+            self.assertIn((historical_workflow, previous_producer), pairs)
             self.assertNotIn((previous_workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
             self.assertNotIn((workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
             self.assertIn((historical_workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
@@ -7362,14 +7367,24 @@ $out | ConvertTo-Json -Compress
         self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
         self.assertEqual({key: self.values[key] for key in mailbox}, mailbox)
 
-    def stage_stopped_direct_project(self, *, new_desktop=False, new_session=False, cross_source=False):
+    def stage_stopped_direct_project(self, *, new_desktop=False, new_session=False, cross_source=False,
+                                     frozen_count=19, prior_source=None, target_source=None, standing_ef02=None):
         if cross_source:
-            # #2105's original Git tree and LF source manifest.
-            self.sha = "159627b732b465146d57b4555249769dbd13fad6"
-            self.source = "487faaa5c733a444e98d3819cb167bc30a23770d3e04a10a23a6ca1606b200af"
+            if prior_source is None:
+                # #2105's original Git tree and LF source manifest.
+                self.sha = "159627b732b465146d57b4555249769dbd13fad6"
+                self.source = "487faaa5c733a444e98d3819cb167bc30a23770d3e04a10a23a6ca1606b200af"
+            else:
+                self.sha, self.source = prior_source
         journal, _, _ = self.stage_same_source_project_transition(idle=True, browser_absent=True)
         _, legacy = self.stage_project_transition_journals(journal)
         runtime = self.runtime
+        if standing_ef02 is not None:
+            raw = json.loads(self.config.read_bytes())
+            raw["ui_delivery"]["standing_ef02"] = dict(standing_ef02)
+            # Use non-normalized pretty JSON to prove unrelated bytes stay untouched across cutoff splice.
+            self.config.write_bytes(json.dumps(raw, indent=2, sort_keys=False).encode("utf-8") + b"\n")
+            self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
         self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000)
         self.values["Run"] = json.dumps(self.prior)
         self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, observed_ns=1)
@@ -7386,7 +7401,7 @@ $out | ConvertTo-Json -Compress
             txn, first = self.stage_project_transition_packet(config, db)
             txn.write_chrome({"scope": scope, "process": "b" * 64, "launch": None}, migrate=True)
             demand = config.journal._read_decision_demand(db, first.decision_id)
-            for index in range(19):
+            for index in range(frozen_count):
                 packet = first
                 if index:
                     with txn.execution_write(decisions=True, continuity=True):
@@ -7402,7 +7417,7 @@ $out | ConvertTo-Json -Compress
                     document=runtime.digest(index), opening=True, native_staging=True, browser=browser,
                     payload_sha256=runtime.bytes_digest(doorbell.canonical_bytes))
                 runtime._write_project_wake(txn, packet, row, start=True)
-                if index == 18:
+                if index == frozen_count - 1:
                     diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
                     files = SimpleNamespace(write=lambda value: diagnostic.write_bytes(
                         runtime._continuity_json(value).encode("ascii")))
@@ -7410,9 +7425,13 @@ $out | ConvertTo-Json -Compress
                         runtime._ProjectWakeDiagnostic(txn, doorbell, packet, row).record_phase(
                             "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 8150})
         if cross_source:
-            self.sha = self.env["GITHUB_SHA"] = "c1ceff3027b4748cb1f05f505c45fd765a58b9a6"
-            self.source = hostops._persistent_clean_source.return_value = (
-                "83e9729e8ce8d0170667b7ed3bd9e7e39aad1ceb4de7965d6e17e93b5a295cbe")
+            if target_source is None:
+                self.sha = self.env["GITHUB_SHA"] = "c1ceff3027b4748cb1f05f505c45fd765a58b9a6"
+                self.source = hostops._persistent_clean_source.return_value = (
+                    "83e9729e8ce8d0170667b7ed3bd9e7e39aad1ceb4de7965d6e17e93b5a295cbe")
+            else:
+                self.sha = self.env["GITHUB_SHA"] = target_source[0]
+                self.source = hostops._persistent_clean_source.return_value = target_source[1]
             subprocess.run.side_effect = self.project_history_transport
         if new_session:
             self.owner = self.owner[0], self.owner[1] + 1, self.owner[2]
@@ -8513,6 +8532,516 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_called_once()
         self.publish_delta.assert_called_once()
         self.launch.assert_called_once()
+
+    def stage_stopped_direct_project_broad_ef02(self, *, already_broad=False, with_legacy=True,
+                                                new_session=True, cross_source=True, frozen_count=23,
+                                                cutoff="2026-12-09T00:00:01Z"):
+        runtime = self.runtime
+        legacy_scope = dict(hostops._PROJECT_EF02_SELECTION, not_before="2026-12-04T00:00:01Z")
+        existing_scope = None
+        if with_legacy:
+            existing_scope = dict(legacy_scope)
+            if already_broad:
+                existing_scope["completion_not_before"] = "2026-12-08T12:00:00Z"
+        # Reviewed historical 75af63a1 predecessor -> e6a0a3cb target with LF .py manifests.
+        prior_source = (
+            "75af63a1b0e092682a8a18c5bc7eae0c6c3cbccd",
+            "bd352c3901c214e92805bdc002a9be058a6c4afb2e55acfbb1e5df5dd07f0e36",
+        )
+        target_source = (
+            "e6a0a3cbb9496dabcb65c1ac76182a33be9a1304",
+            "cbdb6cc39aad75a4081cd3cf80aed366eecfb6c745d36b115f9ebf7458c2f570",
+        )
+        journal, legacy = self.stage_stopped_direct_project(
+            new_session=new_session, cross_source=cross_source, frozen_count=frozen_count,
+            prior_source=prior_source if cross_source else None,
+            target_source=target_source if cross_source else None,
+            standing_ef02=existing_scope,
+        )
+        generic_sel = dict(hostops._PROJECT_WORKFLOW_COMPLETION_SELECTION)
+        approval = self.approval = event("write", self.op, {"standing_ef02": generic_sel})
+        owner = generic_sel["creator_id"]
+        approval["repository"].update(id=generic_sel["repository_id"], default_branch="main")
+        approval["repository"]["owner"]["id"] = owner
+        approval["issue"]["id"] = 77
+        for user in (approval["issue"]["user"], approval["comment"]["user"], approval["sender"]):
+            user["id"] = owner
+        approval["comment"].update(id=1001, created_at=cutoff, updated_at=cutoff)
+        self.approval_proof = self.mock(runtime, "_verify_owner_write_issue")
+        self.env["AI_COMMERCE_GITHUB_READ_TOKEN"] = "PRIVATE fixture credential"
+        repo = f"{runtime._API}/repos/{runtime.REPOSITORY}"
+        self.provider = self.mock(runtime.GitHubRestArtifactAuthority, "_read_json", side_effect=lambda url, *_a, **_k: {
+            repo: {"id": generic_sel["repository_id"], "owner": {"id": owner, "login": hostops.OWNER},
+                   "full_name": runtime.REPOSITORY, "default_branch": "main"},
+            f"{repo}/actions/workflows/{generic_sel['workflow_id']}": {
+                "id": generic_sel["workflow_id"], "state": "active", "path": ".github/workflows/issue-ingress.yml"},
+        }[url])
+
+        def snapshot(path, *_):
+            content = path.read_bytes()
+            return json.loads(content), content
+
+        self.mock(runtime, "_read_owned_json_snapshot", side_effect=snapshot)
+        self.held = set()
+
+        @contextmanager
+        def slot(name):
+            self.assertNotIn(name, self.held)
+            self.held.add(name)
+            try:
+                yield
+            finally:
+                self.held.remove(name)
+
+        runtime._supervisor_slot.side_effect = slot
+        real_install = runtime._install_project_file
+        self.published_installs = []
+
+        def install_project_file(path, root, sid, payload, authorize, **kwargs):
+            self.assertEqual(self.held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
+            for attr in ("O_WRONLY", "O_CREAT", "O_EXCL", "fdopen", "fstat", "fsync", "stat", "replace"):
+                self.assertTrue(hasattr(os, attr), f"missing os.{attr}")
+            prior_access = runtime._private_access
+            prior_identity = runtime._private_identity
+            prior_os = runtime.os
+            opened_temps = []
+            fsynced = []
+            replaced = []
+            authorize_calls = 0
+
+            def open_file(name, flags):
+                self.assertTrue(name.startswith(f"{path.name}.") and name.endswith(".part"))
+                self.assertEqual(flags, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                temp = path.parent / name
+                opened_temps.append(temp)
+                return os.open(temp, flags | getattr(os, "O_BINARY", 0))
+
+            def real_fsync(fd):
+                fsynced.append(fd)
+                return os.fsync(fd)
+
+            def real_replace(src, dst, *args, **replace_kwargs):
+                replaced.append((src, dst))
+                return os.replace(src, dst, *args, **replace_kwargs)
+
+            def checked_authorize():
+                nonlocal authorize_calls
+                authorize_calls += 1
+                if opened_temps:
+                    self.assertEqual(len(opened_temps), 1)
+                    self.assertTrue(opened_temps[0].is_file())
+                    self.assertEqual(opened_temps[0].read_bytes(), payload)
+                    self.assertEqual(replaced, [])
+                return authorize()
+
+            def private_access(target, access_root, *args, **access_kwargs):
+                if target == path and access_root == root:
+                    return nullcontext((sid, files))
+                return prior_access(target, access_root, *args, **access_kwargs)
+
+            def private_identity(target, *args, **identity_kwargs):
+                if target in opened_temps:
+                    return sid
+                return prior_identity(target, *args, **identity_kwargs)
+
+            files = SimpleNamespace(open=open_file, directory_fd=None)
+            install_os = SimpleNamespace(**{
+                **vars(os), "name": prior_os.name, "environ": self.env,
+                "fsync": real_fsync, "replace": real_replace,
+            })
+            self.assertEqual(install_os.name, "nt")
+            self.assertIs(install_os.environ, self.env)
+            self.assertIsNot(install_os.environ, os.environ)
+            with (patch.object(runtime, "os", new=install_os),
+                  patch.object(runtime, "_private_access", side_effect=private_access),
+                  patch.object(runtime, "_private_identity", side_effect=private_identity)):
+                real_install(path, root, sid, payload, checked_authorize, **kwargs)
+            self.assertIs(runtime.os, prior_os)
+            self.assertEqual(len(opened_temps), 1)
+            temp = opened_temps[0]
+            self.assertEqual(len(fsynced), 1)
+            self.assertEqual(replaced, [(temp, path)])
+            self.assertEqual(authorize_calls, 1 if kwargs.get("authorize_prepare") is not None else 2)
+            self.assertFalse(temp.exists())
+            self.assertEqual(path.read_bytes(), payload)
+            self.published_installs.append((temp, path))
+            self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+
+        self.publish_delta = self.mock(runtime, "_install_project_file", side_effect=install_project_file)
+        self.cold_acquire = self.mock(runtime._SupervisorChrome, "_acquire_chrome", side_effect=AssertionError("Chrome"))
+        self.cold_ui = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui", side_effect=AssertionError("CDP"))
+        self.cold_send = self.mock(runtime, "_deliver_project_wake", side_effect=AssertionError("Send"))
+        return journal, legacy, legacy_scope
+
+    def test_cold_stopped_direct_project_broad_activation_with_23_frozen_rows_old_source_and_pid_reuse(self):
+        runtime = self.runtime
+        process_exited = runtime._supervisor_process_exited
+        cutoff = "2026-12-09T00:00:01Z"
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(cutoff=cutoff)
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_config = self.config.read_bytes()
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        archive_key, archive = self.stopped_direct_project_archive(provenance="GIT_HISTORY_REHASHED")
+
+        with closing(sqlite3.connect(journal)) as db:
+            rows = [runtime._ProjectReservation.read(raw, None)
+                    for raw, in db.execute("SELECT record FROM project_wakes ORDER BY rowid")]
+        self.assertEqual(sorted(row.phase for row in rows), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 20)
+        self.assertEqual(len(rows), 23)
+        self.assertEqual(json.loads(before_files[diagnostic])["phases"]["NATIVE_SEND"]["status"],
+                         "PROJECT_POST_SEND_ROUTE_UNPROVEN")
+
+        # Exercise production PID-reuse identity comparison (old PID now belongs to created=457 != 456).
+        kernel = SimpleNamespace(WaitForSingleObject=Mock(side_effect=AssertionError("Different process")))
+        handle = self.mock(runtime, "_supervisor_process_handle", side_effect=lambda _: nullcontext((kernel, 1, 457)))
+        self.exited.side_effect = process_exited
+
+        original_start = self.launch.side_effect
+
+        def start(nonce):
+            self.assertEqual(self.held, {runtime._SUPERVISOR_DEPLOY_MUTEX})
+            self.assertIsNone(self.values["Run"])
+            self.assertIsNone(self.values["Health"])
+            self.assertEqual(self.values[archive_key], archive)
+            self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"],
+                             dict(legacy_scope, completion_not_before=cutoff))
+            upgrade = hostops._parse_supervisor_upgrade(runtime, self.values["UpgradePending"])
+            self.assertEqual(upgrade["nonce"], nonce)
+            self.assertEqual(upgrade["project_ef02_before"], runtime.bytes_digest(before_config))
+            return original_start(nonce)
+
+        self.launch.side_effect = start
+        receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED"))
+        self.assertFalse(receipt["wake_sent"])
+        published = self.config.read_bytes()
+        self.assertNotEqual(published, before_config)
+        self.assertIn(b'\n  "schema": "WakeHubRuntimeR1.v1"', published)
+        self.assertEqual(json.loads(published)["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before=cutoff))
+        self.publish_delta.assert_called_once()
+        self.assertEqual(len(self.published_installs), 1)
+        self.assertEqual(self.published_installs[0][1], self.config)
+        self.assertEqual(list(self.config.parent.glob(f"{self.config.name}.*.part")), [])
+        self.stop.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_called_once()
+        self.spawn.assert_not_called()
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual(self.values[archive_key], archive)
+        run = json.loads(self.values["Run"])
+        health = json.loads(self.values["Health"])
+        self.assertEqual((run["source_sha"], run["config_digest"], run["comment"]),
+                         (self.sha, self.config_pin, 1001))
+        self.assertEqual((run["session"], run["desktop"], run["sid"]), (self.owner[1], self.desktop, self.owner[2]))
+        for key in ("source_sha", "source_digest", "config_digest", "session", "desktop", "nonce"):
+            self.assertEqual(run[key], health[key])
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.assertGreaterEqual(handle.call_count, 3)
+        kernel.WaitForSingleObject.assert_not_called()
+
+        # Repeated broad request on the now-live supervisor reuses without rewriting config or restarting.
+        self.approval["comment"].update(id=1002, created_at="2026-12-10T00:00:01Z", updated_at="2026-12-10T00:00:01Z")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual(self.config.read_bytes(), published)
+        self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"]["completion_not_before"],
+                         cutoff)
+        self.publish_delta.assert_called_once()
+        self.launch.assert_called_once()
+
+    def test_cold_stopped_direct_project_broad_no_delta_preserves_cutoff_and_archives_without_upgrade(self):
+        runtime = self.runtime
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(
+            already_broad=True, cutoff="2026-12-10T00:00:01Z")
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_config = self.config.read_bytes()
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        archive_key, archive = self.stopped_direct_project_archive(provenance="GIT_HISTORY_REHASHED")
+
+        receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED"))
+        self.assertFalse(receipt["wake_sent"])
+        self.publish_delta.assert_not_called()
+        self.stop.assert_not_called()
+        self.launch.assert_called_once()
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before="2026-12-08T12:00:00Z"))
+        self.assertNotIn("UpgradePending", self.values)
+        self.assertIsNone(self.values["StartPending"])
+        self.assertEqual(self.values[archive_key], archive)
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
+
+    def test_cold_stopped_direct_project_legacy_selector_delta_still_requires_live_supervisor(self):
+        self.stage_stopped_direct_project_broad_ef02(with_legacy=False, new_session=False, cross_source=False)
+        self.approval["issue"]["body"] = event(
+            "write", self.op, {"standing_ef02": hostops._PROJECT_EF02_SELECTION})["issue"]["body"]
+        legacy_before = self.config.read_bytes(), dict(self.values)
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+        self.assertEqual((self.config.read_bytes(), self.values), legacy_before)
+        self.publish_delta.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_cold_stopped_direct_project_broad_fault_before_publication_recovers_only_original_approval(self):
+        runtime = self.runtime
+        cutoff = "2026-12-09T00:00:01Z"
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(cutoff=cutoff)
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_config = self.config.read_bytes()
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        real_publish = self.publish_delta.side_effect
+        self.publish_delta.side_effect = OSError("interrupted before publication")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED")
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertIsNotNone(self.values.get("UpgradePending"))
+        self.assertIsNone(self.values.get("StartPending"))
+        self.launch.assert_not_called()
+
+        held_values = dict(self.values)
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_APPROVAL_UNVERIFIED")
+        self.assertEqual(self.values, held_values)
+        self.approval["comment"]["id"] -= 1
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.config.write_bytes(before_config + b" ")
+        self.assertEqual(self.dispatch()["code"], "LOCAL_CONFIG_CHANGED")
+        self.config.write_bytes(before_config)
+        self.publish_delta.side_effect = real_publish
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before=cutoff))
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.stop.assert_not_called()
+        self.launch.assert_called_once()
+
+    def test_cold_stopped_direct_project_broad_fault_after_publication_not_attempted_and_lost_start_reply(self):
+        runtime = self.runtime
+        cutoff = "2026-12-09T00:00:01Z"
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(cutoff=cutoff)
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        archive_key, archive = self.stopped_direct_project_archive(provenance="GIT_HISTORY_REHASHED")
+        real_publish = self.publish_delta.side_effect
+
+        def interrupt_after_publish(*args, **kwargs):
+            real_publish(*args, **kwargs)
+            raise OSError("interrupted after publication before reserve_start")
+
+        self.publish_delta.side_effect = interrupt_after_publish
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED")
+        published = self.config.read_bytes()
+        self.assertEqual(json.loads(published)["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before=cutoff))
+        self.assertIsNotNone(self.values.get("UpgradePending"))
+        self.assertIsNone(self.values.get("StartPending"))
+        self.assertIsNotNone(self.values.get("Run"))
+        self.assertIsNotNone(self.values.get("Health"))
+        self.launch.assert_not_called()
+
+        reserved = dict(self.values)
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_APPROVAL_UNVERIFIED")
+        self.assertEqual(self.values, reserved)
+        self.approval["comment"]["id"] -= 1
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.values["Health"] = json.dumps(dict(json.loads(reserved["Health"]), pid=999))
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.values["Health"] = reserved["Health"]
+
+        # Definite NOT_ATTEMPTED after reserve_start restores Run & Health, keeps UpgradePending & archive.
+        real_start = self.launch.side_effect
+        self.launch.side_effect = lambda _nonce: "NOT_ATTEMPTED"
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_START_NOT_ATTEMPTED")
+        self.assertEqual(self.values["Run"], reserved["Run"])
+        self.assertEqual(self.values["Health"], reserved["Health"])
+        self.assertEqual(self.values[archive_key], archive)
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNotNone(self.values["UpgradePending"])
+        self.publish_delta.assert_called_once()
+        self.launch.assert_called_once()
+
+        # Exact original approval retries once, reuses archive without rewriting, and reconciles lost RunEx reply.
+        def lose_reply(nonce):
+            real_start(nonce)
+            raise OSError("lost RunEx reply after start")
+
+        self.launch.side_effect = lose_reply
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_START_UNKNOWN")
+        self.assertIsNotNone(self.values["StartPending"])
+        self.assertIsNotNone(self.values["UpgradePending"])
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual(self.values[archive_key], archive)
+        self.assertEqual(self.config.read_bytes(), published)
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.publish_delta.assert_called_once()
+        self.assertEqual(self.launch.call_count, 2)
+        self.stop.assert_not_called()
+
+    def test_cold_stopped_direct_project_broad_uncertain_start_holds_without_extra_launch(self):
+        self.stage_stopped_direct_project_broad_ef02(cutoff="2026-12-09T00:00:01Z")
+        self.launch.side_effect = OSError("uncertain RunEx")
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_START_UNKNOWN")
+        self.assertIsNotNone(self.values["StartPending"])
+        held = dict(self.values)
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_START_UNKNOWN")
+        self.assertEqual(self.values, held)
+        self.launch.assert_called_once()
+        self.stop.assert_not_called()
+
+    def test_cold_stopped_direct_project_broad_rejects_missing_legacy_scope(self):
+        self.stage_stopped_direct_project_broad_ef02(with_legacy=False)
+        before_config, before_values = self.config.read_bytes(), dict(self.values)
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+        self.assertEqual((self.config.read_bytes(), self.values), (before_config, before_values))
+        self.publish_delta.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_cold_stopped_direct_project_broad_rejects_stale_cutoff(self):
+        self.stage_stopped_direct_project_broad_ef02(cutoff="2026-12-04T00:00:01Z")
+        before_config, before_values = self.config.read_bytes(), dict(self.values)
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFLICT")
+        self.assertEqual((self.config.read_bytes(), self.values), (before_config, before_values))
+        self.publish_delta.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_cold_stopped_direct_project_broad_no_delta_same_logon_rejects_missing_health(self):
+        runtime = self.runtime
+        self.stage_stopped_direct_project_broad_ef02(already_broad=True, new_session=False, cross_source=False)
+        self.values["Health"] = None
+        before_config, before_values = self.config.read_bytes(), dict(self.values)
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ENROLLMENT_UNRESOLVED")
+        self.assertEqual((self.config.read_bytes(), self.values), (before_config, before_values))
+        self.values[runtime._ENROLLMENT_RECEIPT] = None
+        clean_values = dict(self.values)
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.assertEqual((self.config.read_bytes(), self.values), (before_config, clean_values))
+        self.publish_delta.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_cold_stopped_direct_project_broad_rejects_unproved_predecessor_and_conflicts(self):
+        runtime = self.runtime
+        journal, legacy, _ = self.stage_stopped_direct_project_broad_ef02()
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_config = self.config.read_bytes()
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        original = dict(self.values)
+        health = json.loads(original["Health"])
+        for fault, changes, expected in (
+            ("missing health", {"Health": None}, "SUPERVISOR_ENROLLMENT_UNRESOLVED"),
+            ("missing health clean mailbox", {"Health": None, runtime._ENROLLMENT_RECEIPT: None},
+             "SUPERVISOR_ACTIVE_UNVERIFIED"),
+            ("wrong health pin", {"Health": json.dumps(dict(health, desktop=self.desktop))},
+             "SUPERVISOR_ENROLLMENT_UNRESOLVED"),
+            ("wrong health pin clean mailbox", {
+                "Health": json.dumps(dict(health, desktop=self.desktop)),
+                runtime._ENROLLMENT_RECEIPT: None,
+            }, "SUPERVISOR_ACTIVE_UNVERIFIED"),
+            ("wrong project", {"Run": json.dumps(dict(self.prior, config=str(self.config.with_name("other.json"))))},
+             "PROJECT_EF02_EXISTING_PROJECT_REQUIRED"),
+            ("wrong sid", {"Run": json.dumps(dict(self.prior, sid=self.owner[2] + "9"))},
+             "PROJECT_EF02_EXISTING_PROJECT_REQUIRED"),
+            ("old source digest mismatch", {
+                "Run": json.dumps(dict(self.prior, source_digest="0" * 64)),
+                "Health": json.dumps(dict(health, source_digest="0" * 64)),
+            }, "SOURCE_CUSTODY_UNVERIFIED"),
+            ("preexisting pending", {"StartPending": json.dumps(self.deployment_intent("1" * 32))},
+             "PROJECT_EF02_EXISTING_PROJECT_REQUIRED"),
+            ("preexisting unrelated upgrade", {"UpgradePending": json.dumps({
+                "issue": 1, "comment": 1, "start_comment": 1, "run": original["Run"],
+                "pid": 123, "created": 456, "target": "0" * 64, "target_sha": self.sha,
+            })}, "SUPERVISOR_ACTIVE_UNVERIFIED"),
+        ):
+            with self.subTest(fault=fault):
+                self.values.clear()
+                self.values.update(original | changes)
+                self.assertEqual(self.dispatch()["code"], expected)
+                self.assertEqual(self.values, original | changes)
+                self.assertEqual(self.config.read_bytes(), before_config)
+
+        self.values.clear()
+        self.values.update(original)
+        self.state = "BUSY"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+        self.state = "READY"
+        previous_exited = self.exited.side_effect
+        self.exited.side_effect = lambda *_: False
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.exited.side_effect = previous_exited
+
+        transport = subprocess.run.side_effect
+        prior_runner = f"{self.prior['source_sha']}:src/ai_commerce/wakehub_runtime/runner.py"
+
+        def bad_sender(argv, **kwargs):
+            result = transport(argv, **kwargs)
+            if argv[4:] == ["cat-file", "blob", prior_runner]:
+                result.stdout = result.stdout.replace(b"def _protected_operational_tick(",
+                                                      b"def _protected_operational_tick( ", 1)
+            return result
+
+        with patch.object(subprocess, "run", side_effect=bad_sender):
+            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+
+        with closing(sqlite3.connect(journal)) as db, db:
+            chrome_raw, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
+            db.execute("UPDATE chrome_lifecycle SET record=?", (json.dumps(dict(
+                json.loads(chrome_raw), process=None, launch="REQUESTED",
+                request={"desktop": self.desktop, "task": "f" * 64, "after": 1})),))
+        self.assertEqual(self.dispatch()["status"], "HOLD")
+        journal.write_bytes(before_files[journal])
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual(self.values, original)
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.publish_delta.assert_not_called()
+        self.stop.assert_not_called()
+        self.launch.assert_not_called()
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
+
+    def test_live_direct_project_broad_activation_regression_with_23_frozen_rows(self):
+        runtime = self.runtime
+        cutoff = "2026-12-09T00:00:01Z"
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(
+            new_session=False, cross_source=True, frozen_count=23, cutoff=cutoff)
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        self.state = self.instance
+        self.active.return_value = True
+        self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
+
+        def stop(pid, created, executable, owner, reserve):
+            self.assertEqual((pid, created), (123, 456))
+            reserve()
+            self.stop_effect(pid, created)
+            self.state = "READY"
+            self.active.return_value = False
+
+        self.stop.side_effect = stop
+        receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED"))
+        self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before=cutoff))
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.publish_delta.assert_called_once()
+        self.launch.assert_called_once()
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
 
     def test_project_next_source_preserves_native_reservation_and_unrelated_unknown_history(self):
         journal, _, _ = self.stage_same_source_project_transition()
