@@ -62,6 +62,10 @@ _PROJECT_EF02_SELECTION = {
     "repository_id": _REPOSITORY_ID, "creator_id": _OWNER_ID, "workflow_id": 405242924,
     "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_",
 }
+_PROJECT_WORKFLOW_COMPLETION_SELECTION = {
+    "repository_id": _REPOSITORY_ID, "creator_id": _OWNER_ID, "workflow_id": 405242924,
+    "title_prefix": "[EF02] ", "batch_prefix": "",
+}
 _SUPERVISOR_RECOVER_HEALTH_ONLY = "recover_wakehub_supervisor_health_only"
 _SUPERVISOR_ENROLL_CHAT = "enroll_wakehub_chat"
 _SUPERVISOR_PREPARE_CHAT = "prepare_wakehub_chat_enrollment"
@@ -287,9 +291,15 @@ def parse_event(event, mode):
                     runtime._project_issue_config_selection(params, "INVALID_PARAMETERS")
                 except runtime.RuntimeHold:
                     deny("INVALID_PARAMETERS")
-            elif params and (params != {"standing_ef02": _PROJECT_EF02_SELECTION}
-                           or any(type(params["standing_ef02"][key]) is not type(value)
-                                  for key, value in _PROJECT_EF02_SELECTION.items())):
+            elif params and not (
+                params.keys() == {"standing_ef02"}
+                and type(params["standing_ef02"]) is dict
+                and any(
+                    params["standing_ef02"] == allowed
+                    and all(type(params["standing_ef02"][key]) is type(value) for key, value in allowed.items())
+                    for allowed in (_PROJECT_EF02_SELECTION, _PROJECT_WORKFLOW_COMPLETION_SELECTION)
+                )
+            ):
                 deny("INVALID_PARAMETERS")
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
