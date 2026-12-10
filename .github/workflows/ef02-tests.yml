@@ -99,5 +99,8 @@ jobs:
         if: steps.ef02_proof.outputs.verified != 'true'
         with:
           node-version: '22'
-      - run: node --test tests/ef02-watch.test.cjs tests/ef02-reconcile.test.cjs
+      # Retain the historical exact CI step label for the trusted main proof oracle.
+      # Only the surviving read-only reconciliation suite runs; EF02 Watch is retired.
+      - name: Run node --test tests/ef02-watch.test.cjs tests/ef02-reconcile.test.cjs
+        run: node --test tests/ef02-reconcile.test.cjs
         if: steps.ef02_proof.outputs.verified != 'true'

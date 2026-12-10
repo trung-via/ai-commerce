@@ -1408,7 +1408,7 @@ class GitHubAPI:
             return json.load(response)
 
 
-def candidates(api: Callable, repo: str, event: dict) -> list[tuple[int, str | None]]:
+def candidates(api: Callable, repo: str, event: dict, *, audit: dict | None = None) -> list[tuple[int, str | None]]:
     """Only a canonical owner PR review wake or matching PR CI completion.
 
     Review is a SIGNAL, not an approval source. verify_one() independently
@@ -1467,15 +1467,23 @@ def candidates(api: Callable, repo: str, event: dict) -> list[tuple[int, str | N
     if not isinstance(head, str) or not SHA.fullmatch(head):
         return []
     prs = api(f"/repos/{repo}/pulls?state=open&per_page=100")
-    if not isinstance(prs, list) or len(prs) == 100:
+    if not isinstance(prs, list) or len(prs) >= 100:
         return []
-    return [(p["number"], head) for p in prs if isinstance(p, dict) and
-            type(p.get("number")) is int and p.get("head", {}).get("sha") == head]
+    matches = [(p["number"], head) for p in prs if isinstance(p, dict) and
+               type(p.get("number")) is int and p.get("head", {}).get("sha") == head]
+    # Empty is a notification no-op only after a complete, well-formed open PR inventory.
+    # Missing/malformed/capped evidence must remain visible to Brain.
+    if audit is not None and not matches and all(
+            isinstance(p, dict) and type(p.get("number")) is int and p["number"] > 0
+            and p.get("state") == "open" and isinstance(p.get("head"), dict)
+            and SHA.fullmatch(str(p["head"].get("sha"))) for p in prs):
+        audit["verified_empty_ci"] = True
+    return matches
 
 
-def process(api: GitHubAPI, repository: str, event: dict) -> list[dict]:
+def process(api: GitHubAPI, repository: str, event: dict, *, audit: dict | None = None) -> list[dict]:
     results: list[dict] = []
-    for number, event_head in candidates(api, repository, event):
+    for number, event_head in candidates(api, repository, event, audit=audit):
         try:
             decision = verify_one(api, repository, number, event_head=event_head)
             outcome = decision.as_dict()
@@ -1528,6 +1536,20 @@ def process(api: GitHubAPI, repository: str, event: dict) -> list[dict]:
     return results
 
 
+def _wake_outcome(event: dict, decisions: list[dict], audit: dict) -> str:
+    """Notification only: never substitute for canonical Brain PASS or merge proof."""
+    if not decisions:
+        return "NOOP" if audit.get("verified_empty_ci") is True else "UNKNOWN"
+    pr = event.get("pull_request")
+    if isinstance(pr, dict) and len(decisions) == 1:
+        decision = decisions[0]
+        if (decision.get("status") == "MERGED" and decision.get("pr") == pr.get("number")
+                and decision.get("head_sha") == pr.get("head", {}).get("sha")
+                and SHA.fullmatch(str(decision.get("merge_sha")))):
+            return "MERGED"
+    return "DECISION"
+
+
 def main() -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     token = os.environ.get("GH_TOKEN", "")
@@ -1535,12 +1557,17 @@ def main() -> int:
         api = GitHubAPI(repo, token)
         event_path = Path(os.environ["GITHUB_EVENT_PATH"])
         event = json.loads(event_path.read_text(encoding="utf-8"))
-        decisions = process(api, repo, event)
+        audit = {}
+        decisions = process(api, repo, event, audit=audit)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "HOLD", "reason": "MERGE_GATE_INPUT_UNPROVEN_" + type(exc).__name__}))
         return 1
     for decision in decisions:
         print("AI_COMMERCE_MERGE_GATE=" + json.dumps(decision, sort_keys=True))
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as stream:
+            stream.write("wake_outcome=" + _wake_outcome(event, decisions, audit) + "\n")
     return 0
 
 

@@ -88,6 +88,19 @@ _STANDING_ISSUE = "standing_issue"
 _STANDING_EF02 = "standing_ef02"
 _STANDING_SOURCES = (_STANDING_ISSUE, _STANDING_EF02)
 _STANDING_EF02_PAGE_SIZE = 10
+# A narrow, best-effort notification reduction for the existing CI/merge pair.
+# No new scheduler, history sweep, or change to any authority/effect identity.
+_GHA02_CI_PATH = ".github/workflows/ef02-tests.yml"
+_GHA02_GATE_PATH = ".github/workflows/brain-pass-auto-merge.yml"
+_GHA02_CI_TITLE = re.compile(r"GHA-02 CI ([1-9]\d*)/([1-9]\d*) ([0-9a-f]{40})\Z")
+_GHA02_PR_TITLE = re.compile(r"GHA-02 PR ([1-9]\d*) ([0-9a-f]{40})\Z")
+_GHA02_GRACE_SECONDS = 120
+_GHA02_GATE_STEP = "Verify pinned Brain PASS and reusable EF02 or exact-head CI before merge"
+_GHA02_OUTCOME_STEPS = {
+    "WakeHub verified empty CI gate": "NOOP",
+    "WakeHub verified PR merged": "MERGED",
+    "WakeHub decision available": "DECISION",
+}
 _PROJECT_EF02_OBLIGATION = "ef02-action-assessment"
 _PROJECT_EF02_CANDIDATES = frozenset({"CANDIDATE_READY", REVIEW_STATUS})
 _PROJECT_EF02_RECONCILE = frozenset({"EXECUTION_UNKNOWN", "PRESPAWN_CHECKPOINT_UNCONFIRMED"})
@@ -1022,6 +1035,7 @@ class GitHubEventSource:
         self.verified_event: dict | None = None
         self.project_request_fingerprint: str | None = None
         self.project_report: dict | None = None
+        self.workflow_completion_record_only = False
         self.project_diagnostic: str | None = None
         self.project_issue_lifecycle: _ProjectIssueLifecycle | None = None
         self._authorized_issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] = {}
@@ -1109,8 +1123,134 @@ class GitHubEventSource:
                  "STANDING_EF02_REPOSITORY_UNPROVEN")
         return root, token, repository
 
+    def _gha02_gate_outcome(self, root: str, token: str, proof: dict) -> str | None:
+        """Only the exact successful trusted merge job can substantiate a marker."""
+        if (proof["workflow_path"] != _GHA02_GATE_PATH or proof["conclusion"] != "success"):
+            return None
+        data = self.reader.read_json(
+            f"{root}/actions/runs/{proof['run_id']}/attempts/{proof['run_attempt']}/jobs", token)
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, list) or len(jobs) != 1 or data.get("total_count") != 1:
+            return None
+        job = jobs[0]
+        if (not isinstance(job, dict) or job.get("name") != "merge-brain-pass"
+                or job.get("run_id") != proof["run_id"] or job.get("run_attempt") != proof["run_attempt"]
+                or job.get("head_sha") != proof["head_sha"] or job.get("status") != "completed"
+                or job.get("conclusion") != "success" or not isinstance(job.get("steps"), list)):
+            return None
+        steps = job["steps"]
+        if any(not isinstance(step, dict) or not isinstance(step.get("name"), str) for step in steps):
+            return None
+        names = [step["name"] for step in steps]
+        if len(set(names)) != len(names):
+            return None
+        conclusions = {step["name"]: step.get("conclusion") for step in steps}
+        if conclusions.get(_GHA02_GATE_STEP) != "success":
+            return None
+        markers = [value for name, value in _GHA02_OUTCOME_STEPS.items()
+                   if conclusions.get(name) == "success"]
+        return markers[0] if len(markers) == 1 else None
+
+    def _gha02_completion_disposition(self, root: str, token: str, proof: dict,
+                                      exact_row: dict, runs: list,
+                                      admitted_runs: set[tuple[int, int]], cutover_ts: float) -> str:
+        """Wake by default. Retain durable RECORD_ONLY only for proven overlap/no-op."""
+        wake = "DECISION_NEEDED"
+        if proof["conclusion"] != "success":
+            return wake
+        path, event = proof["workflow_path"], proof["event"]
+        title = exact_row.get("display_title")
+        errors = (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError, KeyError)
+        if (path == _GHA02_GATE_PATH and event == "workflow_run"
+                and isinstance(title, str) and _GHA02_CI_TITLE.fullmatch(title)):
+            try:
+                if self._gha02_gate_outcome(root, token, proof) == "NOOP":
+                    return "RECORD_ONLY"
+            except errors:
+                pass
+            return wake
+        if path != _GHA02_CI_PATH or event != "pull_request":
+            return wake
+
+        # A successful CI can be represented by its already-admitted exact CI gate,
+        # or an already-admitted exact PR merge using independent original proof.
+        # Match source event identity, NOT the gate run's own (often main) head SHA.
+        ci_title = f"GHA-02 CI {proof['run_id']}/{proof['run_attempt']} {proof['head_sha']}"
+        def matching(row):
+            if not isinstance(row, dict):
+                return False
+            candidate = _extract_workflow_completed_proof(row, proof["repository_id"])
+            if (candidate is None or candidate["workflow_path"] != _GHA02_GATE_PATH
+                    or candidate["conclusion"] != "success"
+                    or (candidate["run_id"], candidate["run_attempt"]) not in admitted_runs
+                    or _timestamp(candidate["created_at"]) < cutover_ts):
+                return False
+            label = row.get("display_title")
+            if not isinstance(label, str):
+                return False
+            if candidate["event"] == "workflow_run":
+                return label == ci_title
+            match = _GHA02_PR_TITLE.fullmatch(label)
+            return (candidate["event"] == "pull_request_review" and match is not None
+                    and match[2] == proof["head_sha"])
+
+        try:
+            candidates = [row for row in runs if matching(row)]
+            if not candidates and admitted_runs and self.reader.read_budget.remaining >= 3:
+                # One bounded workflow-specific lookup handles a page boundary; no history scan.
+                listing = self.reader.read_json(
+                    f"{root}/actions/workflows/brain-pass-auto-merge.yml/runs?per_page=30", token)
+                rows = listing.get("workflow_runs") if isinstance(listing, dict) else None
+                if isinstance(rows, list) and len(rows) <= 30:
+                    candidates = [row for row in rows if matching(row)]
+            # Exact CI-trigger linkage first, then the independently verified PR merge.
+            candidates.sort(key=lambda row: row["display_title"] != ci_title)
+            for row in candidates[:3]:
+                candidate = _extract_workflow_completed_proof(row, proof["repository_id"])
+                checked = self.reader.read_json(
+                    f"{root}/actions/runs/{candidate['run_id']}/attempts/{candidate['run_attempt']}", token)
+                if (_extract_workflow_completed_proof(checked, proof["repository_id"]) != candidate
+                        or checked.get("display_title") != row["display_title"]):
+                    continue
+                outcome = self._gha02_gate_outcome(root, token, candidate)
+                if row["display_title"] == ci_title and outcome == "DECISION":
+                    return "RECORD_ONLY"
+                if candidate["event"] != "pull_request_review" or outcome != "MERGED":
+                    continue
+                match = _GHA02_PR_TITLE.fullmatch(row["display_title"])
+                # GitHub may omit pull_requests from CI metadata. Prove the unique
+                # associated same-repo PR/head on main before using a review merge.
+                prs = self.reader.read_json(
+                    f"{root}/commits/{proof['head_sha']}/pulls?per_page=100", token)
+                if not isinstance(prs, list) or len(prs) >= 100:
+                    continue
+                exact = [pr for pr in prs if isinstance(pr, dict)
+                         and isinstance(pr.get("head"), dict) and isinstance(pr.get("base"), dict)
+                         and pr["head"].get("sha") == proof["head_sha"]
+                         and pr["base"].get("ref") == "main"]
+                if len(exact) != 1:
+                    continue
+                pr = exact[0]
+                if (pr.get("number") == int(match[1]) and pr.get("state") == "closed"
+                        and isinstance(pr.get("merged_at"), str) and pr["merged_at"]
+                        and (pr["head"].get("repo") or {}).get("full_name") == REPOSITORY
+                        and (pr["base"].get("repo") or {}).get("full_name") == REPOSITORY):
+                    return "RECORD_ONLY"
+        except errors:
+            pass
+        # Let the existing discovery cycle revisit a fresh CI while its gate settles.
+        # Never sleep, block another event, advance a cutover, or defer indefinitely.
+        try:
+            age = time.time() - _timestamp(exact_row.get("updated_at"))
+            if 0 <= age < _GHA02_GRACE_SECONDS:
+                return "DEFER"
+        except RegistrationBlocked:
+            pass
+        return wake
+
     def next_workflow_completion(self, cursor: dict, admitted_runs: set[tuple[int, int]]) -> SourceEvent | None:
         self.verified_event = None
+        self.workflow_completion_record_only = False
         self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
         self.project_issue_lifecycle = None
         self._authorized_issue_snapshots.clear()
@@ -1159,6 +1299,11 @@ class GitHubEventSource:
             if attempt_proof is None or attempt_proof != listed_proof:
                 continue
             _validate_workflow_completed_proof(attempt_proof, code="SOURCE_PROOF_MISSING")
+            disposition = self._gha02_completion_disposition(
+                root, token, attempt_proof, attempt_row, runs, admitted_runs, cutover_ts)
+            if disposition == "DEFER":
+                continue
+            self.workflow_completion_record_only = disposition == "RECORD_ONLY"
             identity = SourceIdentity(_WORKFLOW_COMPLETED, REPOSITORY, attempt_proof["run_id"],
                                       attempt_proof["run_attempt"], repository_id=repo_id)
             payload_sha = digest(attempt_proof)
@@ -9148,7 +9293,8 @@ def _project_workflow_completions_progress(
     return admitted, incomplete
 
 
-def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEvent, scope: dict) -> None:
+def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEvent, scope: dict,
+                                       *, record_only: bool = False) -> None:
     journal, registration, identity = txn.journal, txn.registration, event.identity
     request = _workflow_completion_request(identity)
     selector = ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt))
@@ -9162,7 +9308,7 @@ def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEve
             _WORKFLOW_COMPLETED_OBLIGATION,
             f"{scope_pin}:{identity.key}",
             (coverage,),
-            "DECISION_NEEDED",
+            "RECORD_ONLY" if record_only else "DECISION_NEEDED",
         )
         journal._record_decision_demand(db, registration, demand)
 
@@ -9221,7 +9367,8 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                     data["source_identities"][identity.key] = pin_source
                 if txn.stage_execution_source(data, selected, source.verified_event):
                     txn.write(data)
-                _admit_project_workflow_completion(txn, selected, scope)
+                _admit_project_workflow_completion(
+                    txn, selected, scope, record_only=source.workflow_completion_record_only)
         elif incomplete_generic:
             for identity in incomplete_generic:
                 raw_row = txn.connection.execute(

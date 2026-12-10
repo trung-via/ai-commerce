@@ -2314,7 +2314,7 @@ def test_component_local_m02_requires_profile_that_actually_collects_it(real_tre
     assert_proven_or_safe_hold(activated, real_tree.registry)
 
 
-@pytest.mark.parametrize("path", ["tests/ef02-watch.test.cjs", "tests/ef02-reconcile.test.cjs"])
+@pytest.mark.parametrize("path", ["tests/ef02-reconcile.test.cjs"])
 def test_python_registry_cannot_claim_javascript_suite_coverage(real_tree, monkeypatch, path):
     selected = real_plan(real_tree, monkeypatch, path)
     assert selected["groups"][0]["state"] == "UNPROVEN" and selected["unsupported_paths"] == [path]
