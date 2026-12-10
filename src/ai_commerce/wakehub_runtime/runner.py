@@ -166,6 +166,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # in parse_event; HostOps producer and receipt sanitizer are unchanged.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
+    # AOI-02-R2 protected publisher: exact legacy and completion selectors only.
+    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -209,6 +211,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # in parse_event; HostOps producer and receipt sanitizer are unchanged.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
+    # AOI-02-R2 protected publisher: exact legacy and completion selectors only.
+    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

@@ -327,7 +327,8 @@ jobs:
                   exactEnrollmentKeys(params, []) || (exactEnrollmentKeys(params, ['standing_ef02']) &&
                     exactEnrollmentKeys(scope, ['repository_id','creator_id','workflow_id','title_prefix','batch_prefix']) &&
                     scope.repository_id === repoId && scope.creator_id === ownerId && scope.workflow_id === 405242924 &&
-                    scope.title_prefix === '[EF02] [WAKE-01] ' && scope.batch_prefix === 'wake_') || issueScopeValid;
+                    ((scope.title_prefix === '[EF02] [WAKE-01] ' && scope.batch_prefix === 'wake_') ||
+                     (scope.title_prefix === '[EF02] ' && scope.batch_prefix === ''))) || issueScopeValid;
               if (process.env.HOSTOPS_BOUND_RECEIPT_FRESH !== 'true' ||
                   context.eventName !== eventName || action !== (read ? 'opened' : 'created') ||
                   context.ref !== 'refs/heads/main' || context.actor !== owner ||
