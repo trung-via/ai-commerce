@@ -7374,7 +7374,8 @@ $out | ConvertTo-Json -Compress
         self.assertEqual({key: self.values[key] for key in mailbox}, mailbox)
 
     def stage_stopped_direct_project(self, *, new_desktop=False, new_session=False, cross_source=False,
-                                     frozen_count=19, prior_source=None, target_source=None, standing_ef02=None):
+                                     frozen_count=19, prior_source=None, target_source=None, standing_ef02=None,
+                                     row_plan=None, chrome_owned=False):
         if cross_source:
             if prior_source is None:
                 # #2105's original Git tree and LF source manifest.
@@ -7393,7 +7394,8 @@ $out | ConvertTo-Json -Compress
             self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
         self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000)
         self.values["Run"] = json.dumps(self.prior)
-        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, observed_ns=1)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, observed_ns=1,
+                            health="CHROME_OWNED" if chrome_owned else "CHROME_ABSENT")
         self.prior_startup()
         self.active.return_value = False
         self.values.update(self.project_transition_mailbox("orphan-terminal"))
@@ -7402,12 +7404,30 @@ $out | ConvertTo-Json -Compress
         self.assertTrue(config.project.direct_project)
         env = chrome.sender.environment
         scope = runtime._chrome_scope(self.owner[0], self.owner[2], env)
-        browser = (runtime.digest([scope, self.desktop]), "b" * 64, 125)
+        if chrome_owned:
+            _, (local, session, sid, snap_env, _, snap_desktop), pending = (
+                runtime.NativeChrome9444.lifecycle_snapshot.return_value
+            )
+            inventory = ((("127.0.0.1", 9444, 700),), ((700, "2026-12-07T07:00:00Z"),))
+            runtime.NativeChrome9444.lifecycle_snapshot.return_value = (
+                "OWNED", (local, session, sid, snap_env, inventory, snap_desktop), pending,
+            )
+            chrome_process, current_created = runtime._owned_chrome_process(inventory, snap_desktop)
+            same_browser = (runtime.digest([scope, self.desktop]), chrome_process, current_created)
+            historical_browser = (runtime.digest([scope, self.desktop]), "a" * 64, 125)
+        else:
+            chrome_process = "b" * 64
+            same_browser = (runtime.digest([scope, self.desktop]), chrome_process, 125)
+            historical_browser = (runtime.digest([scope, self.desktop]), "a" * 64, 124)
+        self.same_browser = same_browser
+        self.historical_browser = historical_browser
+        browser = same_browser
+        total_rows = len(row_plan) if row_plan is not None else frozen_count
         with closing(sqlite3.connect(journal)) as db:
             txn, first = self.stage_project_transition_packet(config, db)
-            txn.write_chrome({"scope": scope, "process": "b" * 64, "launch": None}, migrate=True)
+            txn.write_chrome({"scope": scope, "process": chrome_process, "launch": None}, migrate=True)
             demand = config.journal._read_decision_demand(db, first.decision_id)
-            for index in range(frozen_count):
+            for index in range(total_rows):
                 packet = first
                 if index:
                     with txn.execution_write(decisions=True, continuity=True):
@@ -7415,6 +7435,48 @@ $out | ConvertTo-Json -Compress
                         config.journal._record_decision_demand(db, config.registration, related)
                         packet, _ = config.journal._continuity_projection(
                             db, config.registration, first.execution_id, related.decision_id, True)
+                if row_plan is not None:
+                    stage, browser_kind = row_plan[index]
+                    row_browser = same_browser if browser_kind == "same" else historical_browser
+                    doc = runtime.digest(index)
+                    diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+                    diag_files = SimpleNamespace(write=lambda value: diagnostic.write_bytes(
+                        runtime._continuity_json(value).encode("ascii")))
+
+                    class PlanAdapter:
+                        def __init__(self):
+                            self.calls = 0
+
+                        def project_decision_ui(self, **kwargs):
+                            self.calls += 1
+                            if self.calls == 1:
+                                if stage == "plain_pre_send":
+                                    return runtime.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                                kwargs["before_open"]()
+                                if stage == "before_open":
+                                    return runtime.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                                kwargs["capture"](runtime.cdp_doorbell.LocalUISurface(doc, 1.0, ()))
+                                return runtime.cdp_doorbell.LocalUISendResult("READY")
+                            if stage == "pinned_unstaged":
+                                return runtime.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                            kwargs["before_stage"]()
+                            if stage == "pinned_staged":
+                                return runtime.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                            kwargs["before_send"]()
+                            if stage == "send_reserved":
+                                return runtime.cdp_doorbell.LocalUISendResult(
+                                    "PROJECT_POST_SEND_ROUTE_UNPROVEN", staged=True)
+                            turn_ref = runtime.cdp_doorbell._local_project_turn_ref(
+                                doc, None, kwargs["reserved_payload_sha256"])
+                            return runtime.cdp_doorbell.LocalUISendResult(
+                                runtime._UI_TURN_OBSERVED, staged=True, turn_ref=turn_ref)
+
+                    with patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], diag_files))):
+                        runtime._deliver_project_wake(
+                            txn, PlanAdapter(), config.project, packet, None, lambda: None,
+                            row_browser, True, frozenset(),
+                        )
+                    continue
                 doorbell = runtime._ProjectDoorbell.compact_for_packet(
                     config.registration.binding, config.project, runtime._ProjectReservation.id_for(packet, config.project),
                     packet, continuation=runtime._project_wake_preview(db, config.registration, packet))
@@ -8541,7 +8603,8 @@ $out | ConvertTo-Json -Compress
 
     def stage_stopped_direct_project_broad_ef02(self, *, already_broad=False, with_legacy=True,
                                                 new_session=True, cross_source=True, frozen_count=23,
-                                                cutoff="2026-12-09T00:00:01Z"):
+                                                cutoff="2026-12-09T00:00:01Z", prior_source=None,
+                                                target_source=None, row_plan=None, chrome_owned=False):
         runtime = self.runtime
         legacy_scope = dict(hostops._PROJECT_EF02_SELECTION, not_before="2026-12-04T00:00:01Z")
         existing_scope = None
@@ -8549,20 +8612,22 @@ $out | ConvertTo-Json -Compress
             existing_scope = dict(legacy_scope)
             if already_broad:
                 existing_scope["completion_not_before"] = "2026-12-08T12:00:00Z"
-        # Reviewed historical 75af63a1 predecessor -> e6a0a3cb target with LF .py manifests.
-        prior_source = (
-            "75af63a1b0e092682a8a18c5bc7eae0c6c3cbccd",
-            "bd352c3901c214e92805bdc002a9be058a6c4afb2e55acfbb1e5df5dd07f0e36",
-        )
-        target_source = (
-            "e6a0a3cbb9496dabcb65c1ac76182a33be9a1304",
-            "cbdb6cc39aad75a4081cd3cf80aed366eecfb6c745d36b115f9ebf7458c2f570",
-        )
+        # Default reviewed historical 75af63a1 predecessor -> e6a0a3cb target with LF .py manifests.
+        if prior_source is None:
+            prior_source = (
+                "75af63a1b0e092682a8a18c5bc7eae0c6c3cbccd",
+                "bd352c3901c214e92805bdc002a9be058a6c4afb2e55acfbb1e5df5dd07f0e36",
+            )
+        if target_source is None:
+            target_source = (
+                "e6a0a3cbb9496dabcb65c1ac76182a33be9a1304",
+                "cbdb6cc39aad75a4081cd3cf80aed366eecfb6c745d36b115f9ebf7458c2f570",
+            )
         journal, legacy = self.stage_stopped_direct_project(
             new_session=new_session, cross_source=cross_source, frozen_count=frozen_count,
             prior_source=prior_source if cross_source else None,
             target_source=target_source if cross_source else None,
-            standing_ef02=existing_scope,
+            standing_ef02=existing_scope, row_plan=row_plan, chrome_owned=chrome_owned,
         )
         generic_sel = dict(hostops._PROJECT_WORKFLOW_COMPLETION_SELECTION)
         approval = self.approval = event("write", self.op, {"standing_ef02": generic_sel})
@@ -9037,6 +9102,216 @@ $out | ConvertTo-Json -Compress
         self.stop.side_effect = stop
         receipt = self.dispatch()
         self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED"))
+        self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before=cutoff))
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.publish_delta.assert_called_once()
+        self.launch.assert_called_once()
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
+
+    def test_live_direct_project_already_broad_replacement_carries_31_mixed_rows_with_before_open(self):
+        runtime = self.runtime
+        # Exact 97149ed5 predecessor -> bb07ae97 target with LF .py manifests.
+        prior_source = (
+            "97149ed5278df725fa1a38b69465e2645dbe8a60",
+            "ce798e5f9cc19725f0ee770db33c1bad93bd78762b00bf9b5606c387cb8c7325",
+        )
+        target_source = (
+            "bb07ae973fb7d2aedcaf07242ef9bfd111dd418b",
+            "e4e557e2341afa599a609a3ce168b69219b636be9b8661bb91b9810511f21819",
+        )
+        # 31 rows matching real journal cardinality: 8 PRE_SEND (3 before_open, 2 pinned unstaged,
+        # 2 pinned staged, 1 plain non-opening) + 22 SEND_RESERVED + 1 UI_TURN_OBSERVED.
+        row_plan = (
+            [("observed", "historical")]
+            + [("send_reserved", "historical" if i % 2 == 0 else "same") for i in range(22)]
+            + [
+                ("plain_pre_send", "same"),
+                ("pinned_staged", "historical"),
+                ("pinned_staged", "same"),
+                ("pinned_unstaged", "historical"),
+                ("pinned_unstaged", "same"),
+                ("before_open", "historical"),
+                ("before_open", "same"),
+                ("before_open", "historical"),
+            ]
+        )
+        self.assertEqual(len(row_plan), 31)
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(
+            already_broad=True, new_session=False, cross_source=True,
+            cutoff="2026-12-10T00:00:01Z", prior_source=prior_source, target_source=target_source,
+            row_plan=row_plan, chrome_owned=True,
+        )
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_config = self.config.read_bytes()
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        with closing(sqlite3.connect(journal)) as db:
+            rows = [runtime._ProjectReservation.read(raw, chat_id)
+                    for chat_id, raw in db.execute("SELECT chat_id, record FROM project_wakes ORDER BY rowid")]
+        self.assertEqual(len(rows), 31)
+        pre_send = [row for row in rows if row.phase == "PRE_SEND"]
+        before_open = [row for row in pre_send if row.opening and row.document is None and not row.native_staging]
+        self.assertEqual(len(pre_send), 8)
+        self.assertEqual(len(before_open), 3)
+        self.assertTrue(all(row.browser is not None and row.payload_sha256 is not None for row in before_open))
+        self.assertEqual({row.browser for row in before_open}, {self.same_browser, self.historical_browser})
+        self.assertEqual(sum(row.phase == "SEND_RESERVED" for row in rows), 22)
+        self.assertEqual(sum(row.phase == "UI_TURN_OBSERVED" for row in rows), 1)
+        self.assertEqual(json.loads(before_config)["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before="2026-12-08T12:00:00Z"))
+
+        self.state = self.instance
+        self.active.return_value = True
+        self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
+        custody_states = []
+        real_verify = runtime._verify_project_journal
+
+        def spy_verify(*args, **kwargs):
+            custody_states.append(self.state)
+            return real_verify(*args, **kwargs)
+
+        self.mock(runtime, "_verify_project_journal", side_effect=spy_verify)
+
+        def stop(pid, created, executable, owner, reserve):
+            self.assertEqual((pid, created), (123, 456))
+            reserve()
+            self.stop_effect(pid, created)
+            self.state = "READY"
+            self.active.return_value = False
+
+        self.stop.side_effect = stop
+        receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED"))
+        self.assertEqual(custody_states, [self.instance, "READY"])
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.publish_delta.assert_not_called()
+        self.launch.assert_called_once()
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
+
+    def test_live_direct_project_replacement_with_before_open_small_mixed_plain_deploy(self):
+        runtime = self.runtime
+        prior_source = (
+            "97149ed5278df725fa1a38b69465e2645dbe8a60",
+            "ce798e5f9cc19725f0ee770db33c1bad93bd78762b00bf9b5606c387cb8c7325",
+        )
+        target_source = (
+            "bb07ae973fb7d2aedcaf07242ef9bfd111dd418b",
+            "e4e557e2341afa599a609a3ce168b69219b636be9b8661bb91b9810511f21819",
+        )
+        small_plan = [
+            ("observed", "historical"),
+            ("send_reserved", "historical"),
+            ("send_reserved", "same"),
+            ("plain_pre_send", "same"),
+            ("pinned_staged", "historical"),
+            ("pinned_unstaged", "same"),
+            ("before_open", "historical"),
+            ("before_open", "same"),
+        ]
+        journal, legacy, _ = self.stage_stopped_direct_project_broad_ef02(
+            already_broad=True, new_session=False, cross_source=True,
+            prior_source=prior_source, target_source=target_source, row_plan=small_plan, chrome_owned=False,
+        )
+        self.approval = event("write", self.op, {})
+        self.approval["comment"]["id"] = 1001
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_config = self.config.read_bytes()
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        self.state = self.instance
+        self.active.return_value = True
+        self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
+        custody_states = []
+        real_verify = runtime._verify_project_journal
+
+        def spy_verify(*args, **kwargs):
+            custody_states.append(self.state)
+            return real_verify(*args, **kwargs)
+
+        self.mock(runtime, "_verify_project_journal", side_effect=spy_verify)
+
+        def stop(pid, created, executable, owner, reserve):
+            self.assertEqual((pid, created), (123, 456))
+            reserve()
+            self.stop_effect(pid, created)
+            self.state = "READY"
+            self.active.return_value = False
+
+        self.stop.side_effect = stop
+        receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "SUPERVISOR_STARTED_HEALTH_OBSERVED"))
+        self.assertEqual(custody_states, [self.instance, "READY"])
+        self.stop_effect.assert_called_once_with(123, 456)
+        self.publish_delta.assert_not_called()
+        self.launch.assert_called_once()
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
+
+    def test_live_direct_project_first_broad_activation_carries_before_open_small_mixed(self):
+        runtime = self.runtime
+        prior_source = (
+            "97149ed5278df725fa1a38b69465e2645dbe8a60",
+            "ce798e5f9cc19725f0ee770db33c1bad93bd78762b00bf9b5606c387cb8c7325",
+        )
+        target_source = (
+            "bb07ae973fb7d2aedcaf07242ef9bfd111dd418b",
+            "e4e557e2341afa599a609a3ce168b69219b636be9b8661bb91b9810511f21819",
+        )
+        small_plan = [
+            ("observed", "historical"),
+            ("send_reserved", "historical"),
+            ("send_reserved", "same"),
+            ("plain_pre_send", "same"),
+            ("pinned_staged", "historical"),
+            ("pinned_unstaged", "same"),
+            ("before_open", "historical"),
+            ("before_open", "same"),
+        ]
+        cutoff = "2026-12-10T00:00:01Z"
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(
+            already_broad=False, new_session=False, cross_source=True, cutoff=cutoff,
+            prior_source=prior_source, target_source=target_source, row_plan=small_plan, chrome_owned=True,
+        )
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        self.state = self.instance
+        self.active.return_value = True
+        self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
+        custody_states = []
+        real_verify = runtime._verify_project_journal
+
+        def spy_verify(*args, **kwargs):
+            custody_states.append(self.state)
+            return real_verify(*args, **kwargs)
+
+        self.mock(runtime, "_verify_project_journal", side_effect=spy_verify)
+
+        def stop(pid, created, executable, owner, reserve):
+            self.assertEqual((pid, created), (123, 456))
+            reserve()
+            self.stop_effect(pid, created)
+            self.state = "READY"
+            self.active.return_value = False
+
+        self.stop.side_effect = stop
+        receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED"))
+        self.assertEqual(custody_states, [self.instance, "READY", "READY", "READY"])
         self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"],
                          dict(legacy_scope, completion_not_before=cutoff))
         self.stop_effect.assert_called_once_with(123, 456)
