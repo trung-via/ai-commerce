@@ -79,12 +79,13 @@ class ChromeAttestationCache:
             path, checkout, label="D5_CHROME_CACHE", max_bytes=2048)
         self._private_owner()
 
-    def _private_owner(self):
+    def _private_owner(self, *, include_leaf: bool = True):
         principal = _private_identity(self.state.path.parent)
-        for path in (self.state.path,
-                     self.state.path.with_name(self.state.path.name + ".lock")):
-            if path.exists() and _private_identity(path) != principal:
-                raise ValueError("CACHE_OWNER_MISMATCH")
+        if include_leaf:
+            for path in (self.state.path,
+                         self.state.path.with_name(self.state.path.name + ".lock")):
+                if (path.exists() or path.is_symlink()) and _private_identity(path) != principal:
+                    raise ValueError("CACHE_OWNER_MISMATCH")
         return principal
 
     def _fingerprint(self) -> str:
@@ -96,15 +97,23 @@ class ChromeAttestationCache:
         return hashlib.sha256(raw).hexdigest()
 
     def _read(self) -> dict:
-        owner = self._private_owner()
+        owner = self._private_owner(include_leaf=False)
+        if os.name == "nt" and not (isinstance(owner, str) and owner.startswith("S-1-")):
+            raise ValueError("CACHE_OWNER_MISMATCH")
         with self.state.locked(
                 new_file_owner_sid=owner if os.name == "nt" else None) as tx:
+            if self._private_owner() != owner:
+                raise ValueError("CACHE_OWNER_MISMATCH")
             return tx.read({})
 
     def _write(self, record: dict):
-        owner = self._private_owner()
+        owner = self._private_owner(include_leaf=False)
+        if os.name == "nt" and not (isinstance(owner, str) and owner.startswith("S-1-")):
+            raise ValueError("CACHE_OWNER_MISMATCH")
         with self.state.locked(
                 new_file_owner_sid=owner if os.name == "nt" else None) as tx:
+            if self._private_owner() != owner:
+                raise ValueError("CACHE_OWNER_MISMATCH")
             tx.write(record)
 
     def _valid_live(self, identity) -> bool:

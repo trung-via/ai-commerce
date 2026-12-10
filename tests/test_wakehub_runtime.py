@@ -18592,3 +18592,40 @@ def test_project_workflow_completion_scope_delta_validation_predecessor_and_non_
         })}
         with pytest.raises(r.RuntimeHold, match="^HOSTOPS_REQUEST_SCOPE_UNPROVEN$"):
             r._bound_hostops_request(issue, binding)
+
+
+def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejection(project_issue_ingress):
+    repo_root = Path(r.__file__).resolve().parents[3]
+
+    def git_blob_sha(path: Path) -> str:
+        raw = path.read_bytes().replace(b"\r\n", b"\n")
+        return hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+
+    workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
+    personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
+    assert workflow_sha == "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
+    current_pair = (workflow_sha, personal_sha)
+    historical_pair = (workflow_sha, "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
+    for allowlist in (
+        r._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS,
+        r._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS,
+        r._HOSTOPS_PRODUCER_PAIRS,
+    ):
+        assert current_pair in allowlist
+        assert historical_pair in allowlist
+        assert ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", personal_sha) not in allowlist
+        assert ("81cad912cf6d645629e5b56f7987a309120a0004", personal_sha) not in allowlist
+        assert (workflow_sha, "0" * 40) not in allowlist
+
+    f = project_issue_ingress
+    probe = f.bind(operation=r._HOSTOPS_SNAPSHOT)
+    receipt = f.publish(probe, composed_source=True)
+    assert tuple(blob["sha"] for blob in receipt.blobs) == current_pair
+    accepted = probe.submit(receipt_comment_id=703)
+    assert accepted.classification == "RECORD_ONLY" and accepted.receipt_sha256
+
+    rejected = f.bind(number=1948, operation=r._HOSTOPS_SNAPSHOT)
+    bad = f.publish(rejected, composed_source=True)
+    bad.blobs[1]["sha"] = "0" * 40
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_SOURCE_UNADOPTED$"):
+        rejected.submit(receipt_comment_id=703)

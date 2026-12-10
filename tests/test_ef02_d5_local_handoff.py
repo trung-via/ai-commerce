@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 from threading import Event
 from types import SimpleNamespace
 import urllib.error
@@ -969,3 +970,286 @@ def test_wh07_registered_handoff_default_never_silently_selects_literal_test(
     assert listen(s, deliver=True, delivery=options, sender=fake_sender)["status"] == "UNKNOWN"
     assert len(captured) == 1
     assert "fixed_check_test" not in captured[0]
+
+
+def _track_handoff_lock(monkeypatch):
+    holder = [None]
+    contended = [False]
+    peer_contending = Event()
+    if os.name == "nt":
+        import msvcrt
+        orig_locking = msvcrt.locking
+
+        def tracked_locking(fd, mode, nbytes):
+            if mode == msvcrt.LK_UNLCK:
+                holder[0] = None
+                return orig_locking(fd, mode, nbytes)
+            try:
+                res = orig_locking(fd, mode, nbytes)
+            except OSError:
+                if mode == msvcrt.LK_NBLCK:
+                    contended[0] = True
+                    peer_contending.set()
+                raise
+            if mode == msvcrt.LK_NBLCK:
+                holder[0] = threading.get_ident()
+            return res
+
+        monkeypatch.setattr(msvcrt, "locking", tracked_locking)
+    else:
+        import fcntl
+        orig_flock = fcntl.flock
+
+        def tracked_flock(fd, op):
+            if op & fcntl.LOCK_UN:
+                holder[0] = None
+                return orig_flock(fd, op)
+            try:
+                res = orig_flock(fd, op)
+            except OSError:
+                if op & fcntl.LOCK_EX:
+                    contended[0] = True
+                    peer_contending.set()
+                raise
+            if op & fcntl.LOCK_EX:
+                holder[0] = threading.get_ident()
+            return res
+
+        monkeypatch.setattr(fcntl, "flock", tracked_flock)
+    return holder, contended, peer_contending
+
+
+def test_shared_lock_and_handoff_contending_boundary_defers_leaf_to_lock(setup, monkeypatch):
+    s = setup
+    enroll(s)
+    emit(s)
+    leaf = s.store.state.path
+    lock_path = leaf.with_name(leaf.name + ".lock")
+    store_b = handoff.HandoffStore(leaf, ROOT)
+
+    holder, contended, peer_contending = _track_handoff_lock(monkeypatch)
+    leaf_ops = []
+    identity_ops = []
+    location_ops = []
+
+    orig_lstat = Path.lstat
+    orig_exists = Path.exists
+    orig_resolve = Path.resolve
+    orig_is_symlink = Path.is_symlink
+
+    def spy_lstat(self, *args, **kwargs):
+        if self == leaf:
+            leaf_ops.append(("lstat", holder[0] == threading.get_ident()))
+        return orig_lstat(self, *args, **kwargs)
+
+    def spy_exists(self, *args, **kwargs):
+        if self == leaf:
+            leaf_ops.append(("exists", holder[0] == threading.get_ident()))
+        return orig_exists(self, *args, **kwargs)
+
+    def spy_resolve(self, *args, **kwargs):
+        if self == leaf:
+            leaf_ops.append(("resolve", holder[0] == threading.get_ident()))
+        return orig_resolve(self, *args, **kwargs)
+
+    def spy_is_symlink(self, *args, **kwargs):
+        if self == leaf:
+            leaf_ops.append(("is_symlink", holder[0] == threading.get_ident()))
+        return orig_is_symlink(self, *args, **kwargs)
+
+    orig_check_location = _private_state.PrivateJsonState._check_location
+
+    def spy_check_location(self, *, include_leaf=True):
+        location_ops.append((include_leaf, holder[0] == threading.get_ident()))
+        return orig_check_location(self, include_leaf=include_leaf)
+
+    orig_identity = handoff._private_identity
+
+    def spy_identity(path):
+        identity_ops.append((path, holder[0] == threading.get_ident()))
+        return orig_identity(path)
+
+    in_replace = Event()
+    orig_replace = _private_state.os.replace
+    paused_once = [False]
+
+    def coordinated_replace(*args, **kwargs):
+        if not paused_once[0]:
+            paused_once[0] = True
+            in_replace.set()
+            assert peer_contending.wait(5), "contending handoff peer did not reach OS lock"
+        return orig_replace(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", spy_lstat)
+    monkeypatch.setattr(Path, "exists", spy_exists)
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+    monkeypatch.setattr(Path, "is_symlink", spy_is_symlink)
+    monkeypatch.setattr(_private_state.PrivateJsonState, "_check_location", spy_check_location)
+    monkeypatch.setattr(handoff, "_private_identity", spy_identity)
+    monkeypatch.setattr(_private_state.os, "replace", coordinated_replace)
+
+    listen_kwargs = dict(
+        max_polls=3, interval_seconds=1, max_seconds=30,
+        reader_factory=lambda budget: s.source.reader(read_budget=budget),
+        wall_clock=lambda: s.clock.wall, clock=lambda: s.clock.mono, sleep=s.clock.sleep)
+
+    def listener_a():
+        try:
+            return handoff.listen(s.store, **listen_kwargs)
+        finally:
+            in_replace.set()
+
+    def listener_b():
+        assert in_replace.wait(5), "listener_a did not reach atomic replace"
+        try:
+            return handoff.listen(store_b, **listen_kwargs)
+        finally:
+            peer_contending.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(listener_a)
+        fut_b = pool.submit(listener_b)
+        res_a = fut_a.result()
+        res_b = fut_b.result()
+
+    assert contended[0] is True
+    assert res_a["status"] == res_b["status"] == "CANDIDATE_READY_NOT_SENT"
+    assert res_a["error_code"] == "OBSERVED"
+    assert res_b["error_code"] == "HANDOFF_ALREADY_CONSUMED"
+    assert leaf_ops and all(held is True for _, held in leaf_ops)
+    assert any(op == "lstat" and held for op, held in leaf_ops)
+    assert any(op == "resolve" and held for op, held in leaf_ops)
+    pre_lock_identities = [path for path, held in identity_ops if not held]
+    assert pre_lock_identities and all(path == s.private for path in pre_lock_identities)
+    assert any(path == leaf and held for path, held in identity_ops)
+    assert any(path == lock_path and held for path, held in identity_ops)
+    assert all(include_leaf is held for include_leaf, held in location_ops)
+    assert location_ops.count((False, False)) == 2
+    assert location_ops.count((True, True)) == 2
+
+
+def test_shared_lock_prelock_parent_and_underlock_leaf_owner_and_zero_wait(
+        setup, tmp_path, monkeypatch):
+    s = setup
+    enroll(s)
+    leaf = s.store.state.path
+    before = leaf.read_bytes()
+    wrong_principal = "S-1-5-21-999999" if os.name == "nt" else "uid:999999"
+
+    # 1. Pre-lock unsafe parent dir fails before touching/acquiring OS lock.
+    parent_stat = s.private.lstat()
+    real_linked = _private_state._linked
+    lock_attempts = []
+    if os.name == "nt":
+        import msvcrt
+        orig_lock = msvcrt.locking
+        monkeypatch.setattr(
+            msvcrt, "locking",
+            lambda *a, **kw: (lock_attempts.append(True), orig_lock(*a, **kw))[1])
+    else:
+        import fcntl
+        orig_lock = fcntl.flock
+        monkeypatch.setattr(
+            fcntl, "flock",
+            lambda *a, **kw: (lock_attempts.append(True), orig_lock(*a, **kw))[1])
+    monkeypatch.setattr(
+        _private_state, "_linked",
+        lambda info: (info.st_dev, info.st_ino) == (parent_stat.st_dev, parent_stat.st_ino)
+        or real_linked(info))
+    with pytest.raises(_private_state.PrivateStateError, match="LOCATION_INVALID"):
+        with s.store.state.locked():
+            pytest.fail("unsafe parent must not yield transaction")
+    assert not lock_attempts
+    assert leaf.read_bytes() == before
+
+    # 2. Under-lock leaf reparse point fails after acquiring lock without writing.
+    leaf_stat = leaf.lstat()
+    monkeypatch.setattr(
+        _private_state, "_linked",
+        lambda info: (info.st_dev, info.st_ino) == (leaf_stat.st_dev, leaf_stat.st_ino)
+        or real_linked(info))
+    with pytest.raises(_private_state.PrivateStateError, match="LOCATION_INVALID"):
+        with s.store.locked():
+            pytest.fail("reparse leaf must not yield transaction")
+    assert lock_attempts
+    assert leaf.read_bytes() == before
+    monkeypatch.setattr(_private_state, "_linked", real_linked)
+
+    # 3. Parent owner drift between pre-lock and under-lock fails without writing.
+    real_identity = handoff._private_identity
+    parent_calls = [0]
+
+    def drifting_identity(path):
+        if path == s.private:
+            parent_calls[0] += 1
+            if parent_calls[0] >= 2:
+                return wrong_principal
+        return real_identity(path)
+
+    monkeypatch.setattr(handoff, "_private_identity", drifting_identity)
+    with pytest.raises(handoff.HandoffBlocked, match="OWNER_MISMATCH"):
+        with s.store.locked():
+            pytest.fail("parent owner drift must not yield transaction")
+    assert parent_calls[0] >= 2
+    assert leaf.read_bytes() == before and not s.source.calls
+
+    # 4. Under-lock wrong leaf owner fails without writing.
+    monkeypatch.setattr(
+        handoff, "_private_identity",
+        lambda p: wrong_principal if p == leaf else real_identity(p))
+    with pytest.raises(handoff.HandoffBlocked, match="OWNER_MISMATCH"):
+        with s.store.locked():
+            pytest.fail("wrong leaf owner must not yield transaction")
+    assert leaf.read_bytes() == before and not s.source.calls
+    monkeypatch.setattr(handoff, "_private_identity", real_identity)
+
+    # 5. 0-second lock never waits when OS lock is already held.
+    real_time = _private_state.time
+    with s.store.state.locked():
+        monkeypatch.setattr(
+            _private_state, "time",
+            SimpleNamespace(monotonic=lambda: 0,
+                            sleep=lambda _x: pytest.fail("0-second lock must not sleep")))
+        with pytest.raises(_private_state.PrivateStateError, match="BUSY"):
+            with s.store.state.locked(wait_seconds=0):
+                pytest.fail("busy 0-second lock must not yield")
+    monkeypatch.setattr(_private_state, "time", real_time)
+    assert leaf.read_bytes() == before
+
+    # 6. Under-lock leaf symlink rejected without writing when OS permits symlinks.
+    sym_dir = provision(tmp_path / "sym-private")
+    target_dir = provision(tmp_path / "sym-target")
+    target_file = target_dir / "untouched.json"
+    write_private(target_file, {"untouched": True})
+    sym_store = handoff.HandoffStore(sym_dir / "handoff.json", ROOT)
+    try:
+        sym_store.state.path.symlink_to(target_file)
+    except OSError:
+        return
+    with pytest.raises(_private_state.PrivateStateError, match="LOCATION_INVALID"):
+        with sym_store.locked():
+            pytest.fail("symlink leaf must not yield transaction")
+    assert json.loads(target_file.read_bytes()) == {"untouched": True}
+
+
+def test_handoff_two_precreated_stores_concurrent_barrier_observe(setup):
+    s = setup
+    enroll(s)
+    emit(s)
+    store_b = handoff.HandoffStore(s.store.state.path, ROOT)
+    barrier = threading.Barrier(2)
+    listen_kwargs = dict(
+        max_polls=3, interval_seconds=1, max_seconds=30,
+        reader_factory=lambda budget: s.source.reader(read_budget=budget),
+        wall_clock=lambda: s.clock.wall, clock=lambda: s.clock.mono, sleep=s.clock.sleep)
+
+    def run_listener(store):
+        barrier.wait(timeout=5)
+        return handoff.listen(store, **listen_kwargs)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run_listener, (s.store, store_b)))
+
+    assert all(r["status"] == "CANDIDATE_READY_NOT_SENT" for r in results)
+    assert sorted(r["error_code"] for r in results) == ["HANDOFF_ALREADY_CONSUMED", "OBSERVED"]
+    assert read(s)["phase"] == "OBSERVED"

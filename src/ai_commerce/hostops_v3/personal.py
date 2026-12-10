@@ -4049,6 +4049,12 @@ def _deploy_protected_supervisor(event):
     issue_number = request["issue_number"]
     params = request["parameters"]
     selection = params.get("standing_ef02")
+    generic_selection = (
+        params.keys() == {"standing_ef02"}
+        and selection == _PROJECT_WORKFLOW_COMPLETION_SELECTION
+        and all(type(selection[key]) is type(value)
+                for key, value in _PROJECT_WORKFLOW_COMPLETION_SELECTION.items())
+    )
     issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress"})
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
@@ -4190,10 +4196,13 @@ def _deploy_protected_supervisor(event):
                     deny("SUPERVISOR_ENROLLMENT_UNRESOLVED")
 
             def check_project_custody(intent, pid, mode, *, live_health=None, exited_legacy=False,
-                                      exited_predecessor=False, plain_stopped_project=False):
+                                      exited_predecessor=False, plain_stopped_project=False,
+                                      cold_generic_project=False):
                 nonlocal cold_project_start, cold_source_provenance
-                cold_candidate = (plain_stopped_project and "comment" in intent
-                                  and mode != runtime._CHROME_HEALTH_ONLY)
+                cold_candidate = (
+                    (plain_stopped_project and mode != runtime._CHROME_HEALTH_ONLY or cold_generic_project)
+                    and "comment" in intent
+                )
                 same_logon = (intent["session"], intent["desktop"]) == (owner[1], desktop)
                 if intent["sid"] != owner[2] or (not same_logon and not (
                         cold_candidate and exited_predecessor and mode == runtime._OPERATIONAL_TICK_V1)):
@@ -4216,9 +4225,14 @@ def _deploy_protected_supervisor(event):
                 if chrome is None:
                     return False
                 cold_start = cold_candidate and chrome.runtime.project.direct_project
+                cold_config_matches = (
+                    custody_intent["config_digest"] == config_pin
+                    and (config_pin == pins["config_digest"]
+                         or (cold_generic_project and config_payload != config_snapshot))
+                )
                 if (not same_logon or cold_start) and not (
                         cold_start and exited_predecessor and mode == runtime._OPERATIONAL_TICK_V1
-                        and custody_intent["config_digest"] == config_pin == pins["config_digest"]):
+                        and cold_config_matches):
                     return False
                 same_project = intent["config"] == str(config)
                 if intent["source_sha"] != sha:
@@ -4250,7 +4264,9 @@ def _deploy_protected_supervisor(event):
                 )
                 custody = _supervisor_retirement_custody(
                     runtime, root, owner, intent, pid, config, project=(desktop, chrome), same_project=same_project,
-                    frozen_send_custody=frozen_send_custody if same_project and selection is None else None,
+                    frozen_send_custody=(
+                        frozen_send_custody if same_project and (selection is None or generic_selection) else None
+                    ),
                     allow_retained_requested_launch=allow_retained_requested_launch,
                     cold_project_start=cold_start)
                 if custody:
@@ -4306,7 +4322,11 @@ def _deploy_protected_supervisor(event):
                 failure = "PROJECT_EF02_APPROVAL_UNVERIFIED"
                 scope = _project_ef02_deploy_scope(runtime, event, request)
                 failure = "LOCAL_CONFIG_CHANGED"
-                if project_upgrade and (Path(prior["config"]) != config or "comment" not in prior):
+                if project_upgrade and (
+                        Path(prior["config"]) != config or "comment" not in prior
+                        or ("project_issue_config" in prior
+                            and ("sha256" not in prior["project_issue_config"]
+                                 or upgrade["project_ef02_before"] != prior["project_issue_config"]["sha256"]))):
                     deny(failure)
                 predecessor = (prior.get("project_issue_config", {}).get("digest", prior["config_digest"])
                                if project_upgrade else None)
@@ -4315,7 +4335,12 @@ def _deploy_protected_supervisor(event):
                 if project_upgrade and (upgrade["target"] != target(pins) or (config_payload != config_snapshot and
                         runtime.bytes_digest(config_snapshot) != upgrade["project_ef02_before"])):
                     deny(failure)
-                if config_payload != config_snapshot and not project_upgrade and (
+                cold_generic_preflight = (
+                    generic_selection and fresh and pending is None and upgrade is None
+                    and state == "READY" and run is not None and "comment" in run
+                    and run["sid"] == owner[2] and run["config"] == str(config)
+                )
+                if config_payload != config_snapshot and not project_upgrade and not cold_generic_preflight and (
                         run is None or "comment" not in run or not _SUPERVISOR_INSTANCE.fullmatch(state)):
                     deny("PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
                 recheck()
@@ -4599,6 +4624,9 @@ def _deploy_protected_supervisor(event):
                         if not runtime._supervisor_process_exited(health["pid"], health["created"]):
                             deny(failure)
                     same_stopped_project = stopped_run["config"] == str(config)
+                    pins_match = False
+                    cold_generic_project = False
+                    mode = None
                     if selected_project() and (upgrade is None or resuming_upgrade or same_stopped_project):
                         pins_match = health is not None and all(
                             health[key] == stopped_run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest"))
@@ -4615,21 +4643,58 @@ def _deploy_protected_supervisor(event):
                         # original journal custody must still independently match.
                         exited_legacy = (pins_match and upgrade is None and mode == runtime._CHROME_HEALTH_ONLY
                                          and stopped_run["source_sha"] == sha and stopped_run["source_digest"] == source)
+                        cold_generic_project = (
+                            generic_selection and state == "READY" and same_stopped_project
+                            and run is not None and stopped_run == run
+                            and ((raw_upgrade is None and fresh and pending is None)
+                                 or (project_upgrade and raw_run == upgrade["run"] and pins_match
+                                     and (health["pid"], health["created"]) == (upgrade["pid"], upgrade["created"])
+                                     and mode == upgrade.get("mode") == runtime._OPERATIONAL_TICK_V1))
+                        )
                         project_checked = (health is None or pins_match) and check_project_custody(
                             stopped_run, pid, mode, exited_legacy=exited_legacy,
                             exited_predecessor=pins_match or (upgrade is not None and same_stopped_project),
                             plain_stopped_project=(params == {} and state == "READY" and raw_upgrade is None
-                                                   and same_stopped_project))
+                                                   and same_stopped_project),
+                            cold_generic_project=cold_generic_project)
                         if not project_checked:
                             check_enrollment(stopped_run)
                             deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                     if config_payload != config_snapshot:
+                        if upgrade is None:
+                            if not (cold_project_start and cold_generic_project and pins_match
+                                    and health is not None and mode == runtime._OPERATIONAL_TICK_V1
+                                    and read("Run") == raw_run and read("Health") == raw_health
+                                    and read("StartPending") is None and read("UpgradePending") is None
+                                    and not runtime._supervisor_active()):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                            upgrade = {
+                                "issue": issue_number, "comment": approval, "start_comment": approval,
+                                "run": raw_run, "pid": health["pid"], "created": health["created"],
+                                "target": target(pins), "target_sha": sha,
+                                "mode": mode, "project_ef02_before": runtime.bytes_digest(config_snapshot),
+                            }
+                            prior = run
+                            remember_upgrade()
+
                         def authorize_config():
                             recheck()
                             if (runtime._supervisor_owner_session() != (owner, desktop)
                                     or read("Run") != raw_run or read("UpgradePending") != raw_upgrade
                                     or read("StartPending") is not None or not stopped(task())
-                                    or not check_project_custody(stopped_run, upgrade["pid"], upgrade["mode"])):
+                                    or runtime.bytes_digest(config_snapshot) != upgrade["project_ef02_before"]
+                                    or upgrade["target"] != target(pins)):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                            if cold_generic_project and (
+                                    read("Health") != raw_health
+                                    or (health["pid"], health["created"]) != (upgrade["pid"], upgrade["created"])):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                            if not check_project_custody(
+                                    stopped_run, upgrade["pid"], upgrade["mode"],
+                                    exited_predecessor=pins_match or (upgrade is not None and same_stopped_project),
+                                    cold_generic_project=cold_generic_project):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                            if cold_generic_project and not cold_project_start:
                                 deny("SUPERVISOR_ACTIVE_UNVERIFIED")
 
                         failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"

@@ -198,23 +198,27 @@ class PrivateJsonState:
         self.label, self.max_bytes = label, max_bytes
         self._check_location()
 
-    def _check_location(self):
+    def _check_location(self, *, include_leaf: bool = True):
         try:
             if (not self.path.is_absolute() or not self.repository_root.is_absolute() or
                     ".." in self.path.parts or self.path.drive.startswith("\\\\") or
                     ":" in self.path.name or self.path.name.endswith((".", " "))):
                 raise PrivateStateError("LOCATION_INVALID")
-            for part in [*reversed(self.path.parents), self.path]:
+            parts = ([*reversed(self.path.parents), self.path]
+                     if include_leaf else reversed(self.path.parents))
+            for part in parts:
                 try:
                     info = part.lstat()
                 except FileNotFoundError:
                     continue
                 if _linked(info):
                     raise PrivateStateError("LOCATION_INVALID")
-            resolved, root = self.path.resolve(), self.repository_root.resolve()
+            resolved = (self.path.resolve() if include_leaf
+                        else self.path.parent.resolve() / self.path.name)
+            root = self.repository_root.resolve()
             if resolved == root or root in resolved.parents:
                 raise PrivateStateError("LOCATION_INVALID")
-            if self.path.exists() and not _regular(self.path.lstat()):
+            if include_leaf and self.path.exists() and not _regular(self.path.lstat()):
                 raise PrivateStateError("LOCATION_INVALID")
         except (OSError, ValueError, RuntimeError):
             raise PrivateStateError(self.label + "_LOCATION_INVALID") from None
@@ -230,7 +234,7 @@ class PrivateJsonState:
             raise PrivateStateError(self.label + "_OWNER_PROVISION_INVALID")
         directories, lock_fd, unlock = [], None, None
         try:
-            self._check_location()
+            self._check_location(include_leaf=False)
             if os.name == "nt":
                 for part in reversed(self.path.parents):
                     directories.append(_windows_handle(part, 0, directory=True))
@@ -263,6 +267,7 @@ class PrivateJsonState:
                     if time.monotonic() >= deadline:
                         raise PrivateStateError("BUSY") from None
                     time.sleep(0.01)
+            self._check_location()
             yield transaction
         except PrivateStateError as exc:
             code = str(exc)
