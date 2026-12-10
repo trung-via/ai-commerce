@@ -18629,3 +18629,267 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
     bad.blobs[1]["sha"] = "0" * 40
     with pytest.raises(r.RuntimeHold, match="^HOSTOPS_SOURCE_UNADOPTED$"):
         rejected.submit(receipt_comment_id=703)
+
+
+def test_verify_project_journal_frozen_direct_pre_send_opening_and_invariants(
+    project_workflow_completion_ingress, monkeypatch,
+):
+    from unittest.mock import Mock
+
+    f = project_workflow_completion_ingress
+    journal, registration, owner = f.runtime.journal, f.registration, f.runtime.principal
+    scope = digest("scope")
+    browser = (digest([scope, "desktop"]), "b" * 64, 125)
+    other_browser = (digest([scope, "desktop"]), "c" * 64, 126)
+    doc = digest("pinned-doc")
+    diagnostic = journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+    diag_files = SimpleNamespace(write=lambda value: diagnostic.write_bytes(
+        r._continuity_json(value).encode("ascii")))
+
+    def stage_real_row(packet, *, stage: str, has_wakes: bool = False):
+        class Adapter:
+            def __init__(self):
+                self.calls = 0
+
+            def project_decision_ui(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    kwargs["before_open"]()
+                    if stage == "before_open":
+                        return r.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                    kwargs["capture"](r.cdp_doorbell.LocalUISurface(doc, 1.0, ()))
+                    return r.cdp_doorbell.LocalUISendResult("READY")
+                if stage == "pinned_staged":
+                    kwargs["before_stage"]()
+                return r.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+
+        with journal.locked(registration, execution_owner=owner) as (txn, _):
+            with monkeypatch.context() as patch:
+                patch.setattr(r, "_private_access", lambda *_a, **_k: nullcontext((owner, diag_files)))
+                result = r._deliver_project_wake(
+                    txn, Adapter(), f.selection, packet, None, lambda: None, browser, has_wakes, frozenset(),
+                )
+        assert result.status == "HOLD" and result.code == "PROJECT_SURFACE_UNVERIFIED"
+        with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+            chat_id, raw = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
+                                      (packet.decision_id,)).fetchone()
+            return r._ProjectReservation.read(raw, chat_id)
+
+    f.add_run(_workflow_completion_run(1301, created_at="2026-12-09T01:30:00Z", conclusion="success"), page=1)
+    assert f.tick().code == "CHROME_NOT_READY"
+
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_chrome({"scope": scope, "process": "b" * 64, "launch": None}, migrate=True)
+        did1, = txn.connection.execute("SELECT decision_id FROM decision_demands").fetchone()
+        demand1 = journal._read_decision_demand(txn.connection, did1)
+        demand2 = replace(demand1, obligation="historical-review-2")
+        with txn.execution_write(decisions=True, continuity=True) as db:
+            journal._record_decision_demand(db, registration, demand2)
+        packet1 = r._project_packet(txn, demand1)
+        packet2 = r._project_packet(txn, demand2)
+        assert packet1 is not None and packet2 is not None
+        with txn.execution_write(continuity=True) as db:
+            journal._save_continuity_packet(db, packet2)
+
+    reopened = f.reopen()
+    empty_journal = journal.path.read_bytes()
+
+    # 1. PRE_SEND before_open (no doc, unstaged): frozen callback passes; false/missing holds with no fallback.
+    before_open_saved = stage_real_row(packet1, stage="before_open")
+    assert (before_open_saved.phase, before_open_saved.opening, before_open_saved.document,
+            before_open_saved.native_staging, before_open_saved.browser) == ("PRE_SEND", True, None, False, browser)
+    assert before_open_saved.payload_sha256 is not None
+    before_open_bytes = journal.path.read_bytes()
+
+    for rep_browser in (None, lambda: other_browser, lambda: browser):
+        proof = Mock(return_value=True)
+        r._verify_project_journal(reopened, replacement_browser=rep_browser, frozen_send_custody=proof)
+        proof.assert_called_once_with()
+        assert journal.path.read_bytes() == before_open_bytes
+    for rep_browser in (None, lambda: browser):
+        denied = Mock(return_value=False)
+        with pytest.raises(r.RuntimeHold, match="^SUPERVISOR_DELIVERY_UNRESOLVED$"):
+            r._verify_project_journal(reopened, replacement_browser=rep_browser, frozen_send_custody=denied)
+        denied.assert_called_once_with()
+        assert journal.path.read_bytes() == before_open_bytes
+    for rep_browser in (None, lambda: browser, lambda: other_browser):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_JOURNAL_CONFLICT$"):
+            r._verify_project_journal(reopened, replacement_browser=rep_browser)
+        assert journal.path.read_bytes() == before_open_bytes
+
+    # 2. PRE_SEND pinned doc unstaged: frozen callback passes; false holds; missing callback preserves same-browser fallback.
+    journal.path.write_bytes(empty_journal)
+    pinned_unstaged = stage_real_row(packet1, stage="pinned_unstaged")
+    assert (pinned_unstaged.phase, pinned_unstaged.opening, pinned_unstaged.document,
+            pinned_unstaged.native_staging, pinned_unstaged.browser) == ("PRE_SEND", True, doc, False, browser)
+    pinned_unstaged_bytes = journal.path.read_bytes()
+
+    for rep_browser in (None, lambda: other_browser):
+        proof = Mock(return_value=True)
+        r._verify_project_journal(reopened, replacement_browser=rep_browser, frozen_send_custody=proof)
+        proof.assert_called_once_with()
+        assert journal.path.read_bytes() == pinned_unstaged_bytes
+    denied = Mock(return_value=False)
+    with pytest.raises(r.RuntimeHold, match="^SUPERVISOR_DELIVERY_UNRESOLVED$"):
+        r._verify_project_journal(reopened, replacement_browser=lambda: browser, frozen_send_custody=denied)
+    denied.assert_called_once_with()
+    matching = Mock(return_value=browser)
+    r._verify_project_journal(reopened, replacement_browser=matching)
+    matching.assert_called_once_with()
+    assert journal.path.read_bytes() == pinned_unstaged_bytes
+    for rep_browser in (None, lambda: other_browser):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_JOURNAL_CONFLICT$"):
+            r._verify_project_journal(reopened, replacement_browser=rep_browser)
+        assert journal.path.read_bytes() == pinned_unstaged_bytes
+
+    # 3. PRE_SEND pinned doc staged: frozen callback passes; false/missing holds with no fallback.
+    journal.path.write_bytes(empty_journal)
+    pinned_staged = stage_real_row(packet1, stage="pinned_staged")
+    assert (pinned_staged.phase, pinned_staged.opening, pinned_staged.document,
+            pinned_staged.native_staging, pinned_staged.browser) == ("PRE_SEND", True, doc, True, browser)
+    pinned_staged_bytes = journal.path.read_bytes()
+
+    proof = Mock(return_value=True)
+    r._verify_project_journal(reopened, replacement_browser=lambda: other_browser, frozen_send_custody=proof)
+    proof.assert_called_once_with()
+    denied = Mock(return_value=False)
+    with pytest.raises(r.RuntimeHold, match="^SUPERVISOR_DELIVERY_UNRESOLVED$"):
+        r._verify_project_journal(reopened, replacement_browser=lambda: browser, frozen_send_custody=denied)
+    denied.assert_called_once_with()
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_JOURNAL_CONFLICT$"):
+        r._verify_project_journal(reopened, replacement_browser=lambda: browser)
+    assert journal.path.read_bytes() == pinned_staged_bytes
+
+    # 4. Negative cases on before_open reservation: denied per existing semantics with zero state modification.
+    journal.path.write_bytes(before_open_bytes)
+    with closing(sqlite3.connect(journal.path)) as db:
+        raw_before_open, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?",
+                                      (packet1.decision_id,)).fetchone()
+        chrome_raw, = db.execute("SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()
+
+    rebind_proof = Mock(return_value=True)
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_JOURNAL_CONFLICT$"):
+        r._verify_project_journal(reopened, rebind=True, frozen_send_custody=rebind_proof)
+    rebind_proof.assert_not_called()
+    assert journal.path.read_bytes() == before_open_bytes
+
+    target_url = f.selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000099"
+    withdrawn = replace(before_open_saved, _withdrawn_scope=("00000000-0000-0000-0000-000000000001", "c" * 64))
+    stale_packet = r.ContinuityPacket(packet1.execution_id, packet1.decision_id, "e" * 64, packet1.context)
+    with closing(sqlite3.connect(journal.path)) as db:
+        stale_req = r._ProjectDoorbell.compact_for_packet(
+            replace(registration.binding, chat_url=f.selection.project_url), f.selection,
+            r._ProjectReservation.id_for(stale_packet, f.selection), stale_packet,
+            continuation=r._project_wake_preview(db, registration, stale_packet),
+        )
+    stale_saved = replace(before_open_saved, payload_sha256=r.bytes_digest(stale_req.canonical_bytes))
+
+    negative_mutations = (
+        ("wrong-selection",
+         [("UPDATE project_wakes SET record=? WHERE decision_id=?",
+           (replace(before_open_saved, selection=r.ProjectSelection("g-p-other")).record(), packet1.decision_id))],
+         "PROJECT_JOURNAL_CONFLICT"),
+        ("withdrawn-scope",
+         [("UPDATE project_wakes SET record=? WHERE decision_id=?", (withdrawn.record(), packet1.decision_id))],
+         "PROJECT_JOURNAL_CONFLICT"),
+        ("missing-browser",
+         [("UPDATE project_wakes SET record=? WHERE decision_id=?",
+           (replace(before_open_saved, browser=None).record(), packet1.decision_id))],
+         "PROJECT_JOURNAL_CONFLICT"),
+        ("missing-payload",
+         [("UPDATE project_wakes SET record=? WHERE decision_id=?",
+           (r._continuity_json(dict(json.loads(raw_before_open), payload_sha256=None)), packet1.decision_id))],
+         "PROJECT_RESERVATION_INVALID"),
+        ("mismatched-packet-other",
+         [("UPDATE project_wakes SET packet_id=? WHERE decision_id=?", (packet2.packet_id, packet1.decision_id))],
+         "PROJECT_RESERVATION_INVALID"),
+        ("mismatched-packet-missing",
+         [("UPDATE project_wakes SET packet_id=? WHERE decision_id=?", ("0" * 64, packet1.decision_id))],
+         "PROJECT_RESERVATION_INVALID"),
+        ("mismatched-payload-hash",
+         [("UPDATE project_wakes SET record=? WHERE decision_id=?",
+           (replace(before_open_saved, payload_sha256="f" * 64).record(), packet1.decision_id))],
+         "PROJECT_RESERVATION_INVALID"),
+        ("mismatched-checkpoint",
+         [("INSERT INTO continuity_packets VALUES (?, ?, ?, ?, ?)",
+           (stale_packet.packet_id, stale_packet.execution_id, stale_packet.decision_id,
+            stale_packet.checkpoint, stale_packet.context)),
+          ("UPDATE project_wakes SET packet_id=?, record=? WHERE decision_id=?",
+           (stale_packet.packet_id, stale_saved.record(), packet1.decision_id))],
+         "PROJECT_RESERVATION_INVALID"),
+        ("create-reserved",
+         [("UPDATE project_wakes SET record=? WHERE decision_id=?",
+           (r._ProjectReservation(f.selection, "CREATE_RESERVED").record(), packet1.decision_id))],
+         "PROJECT_JOURNAL_CONFLICT"),
+        ("target-bound",
+         [("UPDATE project_wakes SET record=?, chat_id=? WHERE decision_id=?",
+           (r._ProjectReservation(f.selection, "TARGET_BOUND", chat_url=target_url).record(),
+            f.selection.chat_id(target_url), packet1.decision_id))],
+         "PROJECT_JOURNAL_CONFLICT"),
+        ("malformed-document",
+         [("UPDATE project_wakes SET record=? WHERE decision_id=?",
+           (r._continuity_json(dict(json.loads(raw_before_open), document="not-a-sha256")), packet1.decision_id))],
+         "PROJECT_RESERVATION_INVALID"),
+        ("unresolved-chrome-requested",
+         [("UPDATE chrome_lifecycle SET record=?",
+           (json.dumps(dict(json.loads(chrome_raw), process=None, launch="REQUESTED",
+                            request={"desktop": "d" * 64, "task": "f" * 64, "after": 1})),))],
+         r._LAUNCH_UNKNOWN),
+        ("unresolved-chrome-unknown",
+         [("UPDATE chrome_lifecycle SET record=?",
+           (json.dumps(dict(json.loads(chrome_raw), process=None, launch="UNKNOWN")),))],
+         r._LAUNCH_UNKNOWN),
+    )
+
+    for label, statements, expected_code in negative_mutations:
+        journal.path.write_bytes(before_open_bytes)
+        with closing(sqlite3.connect(journal.path)) as db, db:
+            for sql, params in statements:
+                db.execute(sql, params)
+        mutated_bytes = journal.path.read_bytes()
+        cb = Mock(return_value=True)
+        with pytest.raises(r.RuntimeHold, match=f"^{expected_code}$"):
+            r._verify_project_journal(reopened, replacement_browser=lambda: browser, frozen_send_custody=cb)
+        cb.assert_not_called()
+        assert journal.path.read_bytes() == mutated_bytes, label
+
+    # 5. Non-direct selection PRE_SEND opening=True remains non-frozen even with callback.
+    journal.path.write_bytes(before_open_bytes)
+    non_direct = r.ProjectSelection("g-p-nondirect")
+    assert not non_direct.direct_project
+    non_direct_runtime = replace(
+        reopened,
+        raw={**reopened.raw, r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, "project_id": non_direct.project_id}},
+    )
+    assert non_direct_runtime.project == non_direct and not non_direct_runtime.project.direct_project
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        nd_req = r._ProjectDoorbell.for_packet(
+            replace(registration.binding, chat_url=non_direct.project_url), non_direct,
+            r._ProjectReservation.id_for(packet1, non_direct), packet1,
+            continuation=r._project_wake_preview(db, registration, packet1),
+        )
+        nd_no_doc = r._ProjectReservation(
+            non_direct, "PRE_SEND", document=None, opening=True, native_staging=False, browser=browser,
+            payload_sha256=r.bytes_digest(nd_req.canonical_bytes),
+        )
+        db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (nd_no_doc.record(), packet1.decision_id))
+    nd_bytes = journal.path.read_bytes()
+    cb = Mock(return_value=True)
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_JOURNAL_CONFLICT$"):
+        r._verify_project_journal(non_direct_runtime, replacement_browser=lambda: browser, frozen_send_custody=cb)
+    cb.assert_not_called()
+    assert journal.path.read_bytes() == nd_bytes
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        nd_pinned = replace(nd_no_doc, document=doc)
+        db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (nd_pinned.record(), packet1.decision_id))
+    nd_pinned_bytes = journal.path.read_bytes()
+    cb = Mock(return_value=True)
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_JOURNAL_CONFLICT$"):
+        r._verify_project_journal(non_direct_runtime, replacement_browser=lambda: other_browser, frozen_send_custody=cb)
+    cb.assert_not_called()
+    matching = Mock(return_value=browser)
+    r._verify_project_journal(non_direct_runtime, replacement_browser=matching, frozen_send_custody=cb)
+    matching.assert_called_once_with()
+    cb.assert_not_called()
+    assert journal.path.read_bytes() == nd_pinned_bytes
+

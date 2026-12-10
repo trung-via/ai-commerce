@@ -11210,7 +11210,7 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                           and ((saved.phase == "SEND_RESERVED" and not saved.native_staging)
                                or (saved.phase == "SEND_RESERVED" and saved.native_staging
                                    and saved.selection.direct_project and saved.opening and _chrome_digest(saved.document))
-                               or (saved.phase == "PRE_SEND" and saved.native_staging
+                               or (saved.phase == "PRE_SEND"
                                    and saved.selection.direct_project and saved.opening)))
                 if not frozen:
                     _require(not retained_requested_launch and replacement_browser is not None
