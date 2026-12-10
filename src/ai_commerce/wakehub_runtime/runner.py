@@ -8290,6 +8290,7 @@ class _SupervisorChrome:
     demand_health: Result | None = None
     hostops: bool = False
     _operational_custody: Callable[[], None] | None = field(default=None, init=False, repr=False)
+    _track_project_tab: Callable[[_PendingProjectTab], None] | None = field(default=None, init=False, repr=False)
 
     def _lifecycle_snapshot(self, **options) -> tuple:
         if self.hostops:
@@ -9695,6 +9696,61 @@ def _project_launch_completed(txn: _SQLiteTransaction, prior: DecisionDemand) ->
     return saved.payload_sha256 == bytes_digest(request.canonical_bytes)
 
 
+@dataclass(frozen=True, repr=False)
+class _PendingProjectTab:
+    decision_id: str
+    receipt: tuple[str, str | None, str]
+    tab: cdp_doorbell._FreshProjectTab
+    route: str
+    message: str
+    browser: tuple[str, str, int]
+    native_created: int
+    config_pin: str
+    previous: str | None = None
+
+
+def _sample_project_tab(chrome: _SupervisorChrome, pending: _PendingProjectTab) -> _PendingProjectTab | None:
+    runtime = chrome.runtime
+    registration = runtime.registration
+    selection = runtime.project
+    custody = chrome._operational_custody
+    if (custody is None or chrome.hostops or not registration.project_only or selection is None
+            or not selection.direct_project or runtime.chrome_lifecycle == "paused"
+            or pending.config_pin != digest([str(runtime.path), runtime.raw])):
+        return None
+    journal = runtime.journal
+    saved = _ProjectReservation.read(pending.receipt[2], pending.receipt[1])
+
+    def revalidate() -> None:
+        custody()
+        _require(not chrome.stop() and _supervisor_deployment_value(_PROJECT_SETUP_START) is None
+                 and not chrome_acquisition._clean_pending(chrome_acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
+        with journal._registered_snapshot(registration, runtime.principal) as (db, _, _, _):
+            _require(db is not None and db.execute(
+                "SELECT packet_id, chat_id, record FROM project_wakes WHERE decision_id=?",
+                (pending.decision_id,)).fetchone() == pending.receipt, "PROJECT_RESERVATION_INVALID")
+            lifecycle = _decode_unique(db.execute(
+                "SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()[0])
+            _validate_chrome(lifecycle)
+            _require(lifecycle["launch"] is None, _LAUNCH_UNKNOWN)
+        # Release the read snapshot before touching CDP.
+        state, snapshot, launching = chrome._lifecycle_snapshot()
+        _require(state == "OWNED" and not launching, "CHROME_OBSERVATION_CHANGED")
+        process, created = _owned_chrome_process(snapshot[4], snapshot[5])
+        _require(process == lifecycle["process"] and (
+            digest([lifecycle["scope"], snapshot[5]]), process, created) == pending.browser,
+            "CHROME_OBSERVATION_CHANGED")
+        _check_project_browser_generation(snapshot, created, native_created=pending.native_created)
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=chrome.sender.adapter.inventory)
+    state, sample = adapter._cleanup_project_tab(
+        binding=replace(registration.binding, chat_url=selection.project_url), selection=selection,
+        tab=pending.tab, route=pending.route, message=pending.message,
+        payload_sha256=saved.payload_sha256, turn_ref=saved.turn_ref,
+        previous=pending.previous, revalidate=revalidate)
+    return replace(pending, previous=sample) if state == "WAIT" else None
+
+
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -9909,6 +9965,13 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 if row.document is not None:
                     documents[decision_id] = row.document
         options = {"guard_connected": guard_connected} if registration.project_only else {}
+        if protected and chrome._track_project_tab is not None and native_created is not None:
+            def track(tab, route, packet, receipt, message):
+                chrome._track_project_tab(_PendingProjectTab(
+                    packet.decision_id, receipt, tab, route, message, browser, native_created,
+                    digest([str(runtime.path), runtime.raw])))
+
+            options["track_fresh_commit"] = track
         for index, (packet, saved) in enumerate(eligible):
             # A pinned document remains in its original custody, including on a temporary hold.
             unavailable = frozenset(document for decision_id, document in documents.items()
@@ -10318,7 +10381,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                           selection: ProjectSelection, packet: ContinuityPacket, saved: _ProjectReservation | None,
                           guard: Callable[[], None], browser: tuple[str, str, int],
                           has_wakes: bool, documents: frozenset[str], *,
-                          guard_connected: Callable[[], None] | None = None) -> Result:
+                          guard_connected: Callable[[], None] | None = None,
+                          track_fresh_commit: Callable | None = None) -> Result:
     evidence = txn.registration.evidence_type
     project_only = txn.registration.project_only
     replayed = saved is not None
@@ -10343,6 +10407,7 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
     if project_only:
         args["native_send"] = True
     diagnostic = None
+    fresh_tabs = []
     if selection.direct_project:
         args["reserved_payload_sha256"] = saved.payload_sha256
         diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
@@ -10385,11 +10450,13 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             update(opening=True, browser=browser, document=None)
 
         surfaces = []
+        ownership = ({"_fresh_tab": fresh_tabs.append} if track_fresh_commit is not None and not replayed
+                     and allow_open and project_only and selection.direct_project else {})
         result = inspect_ui(
             capture=surfaces.append, document=document,
             unavailable_documents=unavailable,
             resume_draft=saved.native_staging,
-            before_open=before_open if allow_open else None)
+            before_open=before_open if allow_open else None, **ownership)
         if result.code == "PROJECT_SURFACE_UNVERIFIED" and replayed:
             if saved.native_staging:
                 raise RuntimeHold("PROJECT_DRAFT_RECONCILE_REQUIRED")
@@ -10418,11 +10485,28 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
 
         with timing("NATIVE_SEND") as (note_step, finish):
             timed = {"note_step": note_step} if note_step is not None else {}
+            routes = []
+            if len(fresh_tabs) == 1:
+                timed["_pinned_user_route"] = routes.append
             outcome = adapter.project_decision_ui(**args, **timed, before_stage=lambda: update(native_staging=True),
                                                   before_send=before_send, document=surface.document,
                                                   resume_draft=saved.native_staging, unavailable_documents=documents)
             if outcome.code == _UI_TURN_OBSERVED:
                 _complete_project_wake(txn, packet, saved, outcome)
+                if len(fresh_tabs) == len(routes) == 1 and outcome.chat_url is None and project_only:
+                    try:
+                        tab, = fresh_tabs
+                        if (type(tab) is cdp_doorbell._FreshProjectTab and tab.document == saved.document
+                                and saved.browser == browser and not txn.connection.in_transaction):
+                            receipt = (packet.packet_id, None, replace(
+                                saved, phase="UI_TURN_OBSERVED", turn_ref=outcome.turn_ref).record())
+                            row = txn.connection.execute(
+                                "SELECT packet_id, chat_id, record FROM project_wakes WHERE decision_id=?",
+                                (packet.decision_id,)).fetchone()
+                            if row == receipt:
+                                track_fresh_commit(tab, routes[0], packet, receipt, args["message"])
+                    except Exception:
+                        pass  # Cleanup admission is independent of the committed USER result.
                 if note_step is not None:
                     note_step("T12_UI_FINISHED")
                     finish("UI_TURN_OBSERVED")
@@ -13880,9 +13964,17 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     publish_fn = publish if raw_publish is not None else None
     retries: dict[tuple[str, Path | str], _Retry] = {}
     issue_cursor = {}
+    project_tabs: dict[str, _PendingProjectTab] = {}
     chrome_retry = _Retry()
     next_source_at = float("-inf")
     wake_at = 0.0
+
+    def track_project_tab(pending: _PendingProjectTab) -> None:
+        if pending.decision_id in project_tabs:
+            return
+        if len(project_tabs) >= 16:
+            project_tabs.pop(next(iter(project_tabs)))
+        project_tabs[pending.decision_id] = pending
 
     def publish_health(code: str) -> None:
         nonlocal tick_startup_reported
@@ -13903,6 +13995,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     def registered_tick(*, upgrade_observation: bool = False, operational_scope: ExitStack | None = None) -> Result:
         nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
         nonlocal issue_config_seen, issue_config_scope
+        if observe_only or upgrade_observation:
+            project_tabs.clear()
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -14022,6 +14116,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
 
                         chrome_context._operational_custody = operational_custody
                         operational_scope.callback(setattr, chrome_context, "_operational_custody", None)
+                        chrome_context._track_project_tab = track_project_tab
+                        operational_scope.callback(setattr, chrome_context, "_track_project_tab", None)
 
         def chrome_tick() -> Result:
             nonlocal chrome_context
@@ -14033,6 +14129,11 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         publish_health(chrome.code)
         if stop.is_set():
             return chrome
+        if project_tabs and (not isinstance(chrome_context, _SupervisorChrome)
+                             or chrome_context._operational_custody is None or runtime.chrome_lifecycle == "paused"):
+            project_tabs.clear()
+        # Existing custody only: a newly committed tab starts on a later tick.
+        cleanup_key = next(iter(project_tabs), None)
 
         entries = {_target_key(entry): entry for entry in runtime.targets}
         project_key = (_PROJECT_WAKE, REPOSITORY)
@@ -14089,6 +14190,17 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 normal_wait = (not project_only or result.status != "UNKNOWN_EFFECT") and _normal_source_wait(result, chrome)
                 retries[key] = retry.after(failed=not (frozen_report or normal_wait),
                                            idle=idle_seconds, cap=max_backoff_seconds)
+        if cleanup_key is not None and chrome.code == "CHROME_OWNED" and not stop.is_set():
+            pending = project_tabs.pop(cleanup_key, None)
+            if pending is not None:
+                try:
+                    pending = _sample_project_tab(chrome_context, pending)
+                    if pending is not None:
+                        project_tabs[cleanup_key] = pending
+                except Exception:
+                    pass  # Retire ambiguous custody without affecting source or health.
+        elif chrome.code != "CHROME_OWNED":
+            project_tabs.clear()
         if chrome.code in _CHROME_READY or chrome.code in (
                 "CHROME_ACQUISITION_NOT_READY", "PAUSED_BY_HUMAN", "INTERACTIVE_9444_START_GRANT_REQUIRED"):
             chrome_retry = _Retry()

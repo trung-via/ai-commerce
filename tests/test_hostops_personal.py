@@ -10052,7 +10052,7 @@ $out | ConvertTo-Json -Compress
                 "base": "2b01adad7d85c2985e6e0fdd32b605262b755e02",
                 "bound-main": "2f17e3c73a55696a14601553a567af35710bd680",
                 "deployed-native": "056952b06077957618793bbf25994a888986b751",
-                "final": "f" * 40,
+                "final": "6ba44bec0ccee6c4793deb79f18bbf44e752ff63",
             }[predecessor]
             prior_digest = "d" * 64
         self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000,
@@ -10076,9 +10076,6 @@ $out | ConvertTo-Json -Compress
 
         def read_history(root, args, *, stdin_bytes=None):
             self.assertEqual(root, self.workspace)
-            if predecessor == "final" and args[:2] == ("cat-file", "blob") and args[2].startswith(f"{prior_sha}:"):
-                relative = args[2].split(":src/ai_commerce/", 1)[1]
-                return (MODULE.parents[1] / relative).read_bytes()
             with patch.object(subprocess, "Popen", self.git_popen):
                 return self.git_run(
                     ["git", "--no-replace-objects", "--no-lazy-fetch", "-C", str(MODULE.parents[3]), *args],
