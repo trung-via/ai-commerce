@@ -164,11 +164,14 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "da9b9c9e17c540fe0f2c9676d4fe6029e9888673")
+        self.assertEqual(workflow, "33bb73dc6c236ebcc8eb5d83955896c1265880bf")
+        previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
             self.assertIn((historical_workflow, producer), pairs)
+            self.assertIn((previous_workflow, producer), pairs)
+            self.assertNotIn((previous_workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
             self.assertNotIn((workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
             self.assertIn((historical_workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
             self.assertIn((historical_workflow, "7099ee603f4a3ab3241b0083430c86e2abbb67c1"), pairs)
@@ -258,6 +261,28 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                 else:
                     reject_case("forged_observed", lambda b: b.update(
                         raw=encode({**json.loads(b["raw"]), "status": "OBSERVED", "code": "UNRELATED_HOLD"})))
+
+        # Exercise the actual JS publisher for the new scope with a receipt
+        # bound to the exact request bytes, including negative selector pairs.
+        # Native broad-selector admission is separately covered by the deploy test.
+        old_scope_case = next(c for c in cases if c["name"] == "deploy_wakehub_supervisor_OBSERVED")
+        broad = dict(hostops._PROJECT_WORKFLOW_COMPLETION_SELECTION)
+        for name, selection, accept in (
+            ("completion", broad, True),
+            ("mixed_legacy_title", dict(broad, title_prefix="[EF02] [WAKE-01] "), False),
+            ("mixed_legacy_batch", dict(broad, batch_prefix="wake_"), False),
+            ("wrong_workflow", dict(broad, workflow_id=42), False),
+            ("wrong_repository", dict(broad, repository_id=42), False),
+            ("wrong_creator", dict(broad, creator_id=42), False),
+            ("unexpected_key", dict(broad, completion_not_before="2026-12-10T00:00:00Z"), False),
+            ("non_string_prefix", dict(broad, batch_prefix=None), False),
+        ):
+            case = copy.deepcopy(old_scope_case)
+            body = event("write", "deploy_wakehub_supervisor", {"standing_ef02": selection})["issue"]["body"]
+            case["ctx"]["payload"]["issue"]["body"] = body
+            row = dict(json.loads(case["raw"]), request_sha256=hashlib.sha256(body.encode()).hexdigest())
+            case.update(name="completion_publisher_" + name, accept=accept, raw=encode(row), expected=row)
+            cases.append(case)
 
         # Actual protected publisher: exact new configuration shapes and outcomes.
         grant = {"standing_issue": {"repository_id": self.REPO_ID, "creator_id": self.OWNER_ID,
