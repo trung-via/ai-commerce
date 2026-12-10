@@ -414,6 +414,656 @@ def test_project_first_binding_direct_loads_without_reusing_existing_project_tab
                       if connected else ["full"] * 6)
 
 
+def _install_fake_playwright(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    class FakePlaywrightError(Exception):
+        pass
+
+    class FakePlaywrightTimeoutError(FakePlaywrightError):
+        pass
+
+    fake_pkg = ModuleType("playwright")
+    fake_sync = ModuleType("playwright.sync_api")
+    fake_sync.Error = FakePlaywrightError
+    fake_sync.TimeoutError = FakePlaywrightTimeoutError
+    monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
+    return FakePlaywrightError, FakePlaywrightTimeoutError
+
+
+def _untouched_project_tab(url: str):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("historical Project tab must never be inspected or mutated")
+
+    return SimpleNamespace(
+        url=url, draft="historical tab",
+        evaluate=forbidden, goto=forbidden, reload=forbidden, click=forbidden,
+    )
+
+
+@pytest.mark.parametrize(("case", "expected_code", "expected_gotos", "expected_reloads", "expected_captures",
+                          "expected_clock"), [
+    ("normal-ready", "READY", 1, 0, 1, 1000),
+    ("nav-timeout-project-reload-ready", "READY", 1, 1, 1, 2000),
+    ("nav-transient-project-reload-ready", "READY", 1, 1, 1, 2000),
+    ("nav-timeout-pristine-blank-retry-ready", "READY", 2, 0, 1, 2000),
+    ("nav-timeout-already-ready", "READY", 1, 0, 1, 1000),
+    ("readiness-expiry-loading-reload-ready", "READY", 1, 1, 1, 2000),
+    ("repeated-nav-timeout-then-reload-timeout", "PROJECT_SURFACE_UNVERIFIED", 1, 1, 0, None),
+    ("repeated-nav-timeout-then-readiness-expiry", "PROJECT_SURFACE_UNVERIFIED", 1, 1, 0, None),
+    ("repeated-readiness-expiry-after-reload", "PROJECT_SURFACE_UNVERIFIED", 1, 1, 0, None),
+    ("repeated-blank-retry-then-readiness-expiry", "PROJECT_SURFACE_UNVERIFIED", 2, 0, 0, None),
+    ("stale-clock-after-reload", "TARGET_PAGE_CHANGED", 1, 1, 0, None),
+    ("target-changed-after-reload", "TARGET_PAGE_CHANGED", 1, 1, 0, None),
+])
+def test_project_fresh_capture_adaptive_recovery_adapter_flows(
+        monkeypatch, case, expected_code, expected_gotos, expected_reloads, expected_captures, expected_clock):
+    FakePlaywrightError, FakePlaywrightTimeoutError = _install_fake_playwright(monkeypatch)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = ResolvedBinding(BIND.route_id, BIND.generation, selection.project_url, BIND.cdp_endpoint)
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nAdaptive recovery fixture"
+    payload = hashlib.sha256(message.encode("ascii")).hexdigest()
+    old1 = _untouched_project_tab(selection.project_url)
+    old2 = _untouched_project_tab(selection.project_url)
+    elapsed_ms = 0
+
+    def sleep(seconds):
+        nonlocal elapsed_ms
+        elapsed_ms += round(seconds * 1000)
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
+
+    opens, reservations, captured, steps = [], [], [], []
+    post_reload_checks = 0
+
+    class FreshPage:
+        url = "about:blank"
+        clock = 1000
+        target_id = "a" * 32
+        context_id = "b" * 32
+        gotos = 0
+        reloads = 0
+        probes = 0
+
+        def goto(self, url, *, wait_until, timeout):
+            assert url == selection.project_url
+            assert (wait_until, timeout) == ("domcontentloaded", doorbell._PROJECT_NAVIGATION_MS)
+            self.gotos += 1
+            if self.gotos == 1:
+                if case in ("nav-timeout-pristine-blank-retry-ready", "repeated-blank-retry-then-readiness-expiry"):
+                    raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+                self.url = url
+                if case in ("nav-timeout-project-reload-ready", "nav-timeout-already-ready",
+                            "repeated-nav-timeout-then-reload-timeout",
+                            "repeated-nav-timeout-then-readiness-expiry",
+                            "stale-clock-after-reload", "target-changed-after-reload"):
+                    raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+                if case == "nav-transient-project-reload-ready":
+                    raise FakePlaywrightError("Page.goto: net::ERR_CONNECTION_RESET at https://chatgpt.com/")
+                return
+            self.url = url
+            self.clock = 2000
+
+        def reload(self, *, wait_until, timeout):
+            assert (wait_until, timeout) == ("domcontentloaded", doorbell._PROJECT_NAVIGATION_MS)
+            self.reloads += 1
+            if case == "repeated-nav-timeout-then-reload-timeout":
+                raise FakePlaywrightTimeoutError("Page.reload: Timeout 60000ms exceeded")
+            if case == "target-changed-after-reload":
+                self.clock = 2000
+                self.target_id = "c" * 32
+                return
+            if case != "stale-clock-after-reload":
+                self.clock = 2000
+
+        def evaluate(self, script, args=None):
+            nonlocal post_reload_checks
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            assert args["documentClock"] == self.clock
+            if script == doorbell._PROJECT_RECOVERY_PROBE:
+                self.probes += 1
+                if args["recoveryMode"] == "blank":
+                    assert self.url == "about:blank" and args["url"] == "about:blank"
+                    return "RECOVERABLE_BLANK"
+                assert args["recoveryMode"] == "project" and args["url"] == selection.project_url
+                return "RECOVERABLE_LOADING"
+            if script == doorbell._CHECK:
+                assert args["url"] == selection.project_url
+                if case in ("normal-ready", "nav-timeout-already-ready"):
+                    return "READY"
+                if case in ("nav-timeout-project-reload-ready", "nav-transient-project-reload-ready"):
+                    return "READY" if self.reloads == 1 else "SURFACE_UNPROVEN"
+                if case == "nav-timeout-pristine-blank-retry-ready":
+                    return "READY" if self.gotos == 2 else "SURFACE_UNPROVEN"
+                if case == "readiness-expiry-loading-reload-ready":
+                    if self.reloads == 0:
+                        return "SURFACE_UNPROVEN"
+                    post_reload_checks += 1
+                    return "SURFACE_UNPROVEN" if post_reload_checks == 1 else "READY"
+                return "SURFACE_UNPROVEN"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            raise AssertionError("capture must never run stage or Send scripts")
+
+    fresh = FreshPage()
+
+    def new_page():
+        opens.append(fresh)
+        context.pages.append(fresh)
+        return fresh
+
+    def session(candidate):
+        assert candidate is fresh
+        info = {"type": "page", "targetId": candidate.target_id, "browserContextId": candidate.context_id,
+                "url": candidate.url}
+        return SimpleNamespace(send=lambda method: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[old1, old2], new_page=new_page, new_cdp_session=session)
+    attached = SimpleNamespace(contexts=[context], is_connected=lambda: True)
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == BIND.cdp_endpoint
+        yield attached
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+    result = adapter.project_decision_ui(
+        binding=binding, selection=selection, message=message, revalidate=lambda: None,
+        capture=captured.append, before_open=lambda: reservations.append("opening"),
+        reserved_payload_sha256=payload, note_step=steps.append, native_send=True,
+    )
+    assert result.code == expected_code and result.staged is False
+    assert (len(reservations), len(opens), fresh.gotos, fresh.reloads, len(captured)) == (
+        1, 1, expected_gotos, expected_reloads, expected_captures)
+    assert context.pages == [old1, old2, fresh]
+    assert (old1.draft, old2.draft) == ("historical tab", "historical tab")
+    assert set(steps) <= {
+        "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
+        "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "T05_COMPOSER_READY",
+    }
+    assert ("T05_COMPOSER_READY" in steps) == (expected_code == "READY")
+    if expected_captures:
+        expected_identity = hashlib.sha256(
+            f"{fresh.context_id}:{fresh.target_id}:{float(expected_clock).hex()}".encode("ascii")
+        ).hexdigest()
+        assert captured[0] == doorbell.LocalUISurface(expected_identity, expected_clock, ())
+    if case == "nav-timeout-already-ready":
+        assert fresh.probes == 0
+
+
+@pytest.mark.parametrize(("case", "expected_code"), [
+    ("generic-nav-exception", "PROJECT_CDP_UNAVAILABLE"),
+    ("non-transient-pw-error", "PROJECT_CDP_UNAVAILABLE"),
+    ("disconnected-nav-timeout", "PROJECT_CDP_UNAVAILABLE"),
+    ("nav-timeout-auth-redirect", "PROJECT_SURFACE_UNVERIFIED"),
+    ("nav-timeout-foreign-redirect", "PROJECT_SURFACE_UNVERIFIED"),
+    ("nav-timeout-non-pristine-blank", "PROJECT_SURFACE_UNVERIFIED"),
+    ("nav-timeout-target-lost", "TARGET_PAGE_CHANGED"),
+    ("nav-timeout-target-id-drift", "TARGET_PAGE_CHANGED"),
+    ("nav-timeout-context-changed", "TARGET_PAGE_CHANGED"),
+    ("nav-timeout-cdp-url-mismatch", "TARGET_PAGE_CHANGED"),
+    ("nav-timeout-authority-lost", "CHROME_OBSERVATION_CHANGED"),
+    ("nav-timeout-auth-surface", "PROJECT_AUTH_SURFACE"),
+    ("nav-timeout-draft-present", "DRAFT_PRESENT"),
+    ("nav-timeout-generation-active", "GENERATION_ACTIVE"),
+    ("readiness-generic-surface-unproven", "PROJECT_SURFACE_UNVERIFIED"),
+    ("readiness-hidden-draft-or-attachment", "DRAFT_PRESENT"),
+    ("readiness-auth-surface", "PROJECT_AUTH_SURFACE"),
+    ("readiness-generation-active", "GENERATION_ACTIVE"),
+    ("readiness-no-draft-proof-exception", "PROJECT_CDP_UNAVAILABLE"),
+    ("readiness-no-draft-proof-invalid-return", "PROJECT_SURFACE_UNVERIFIED"),
+    ("readiness-authority-lost-before-reload", "SUPERVISOR_STOPPED"),
+    ("readiness-clock-drift-before-reload", "TARGET_PAGE_CHANGED"),
+    ("readiness-target-drift-before-reload", "TARGET_PAGE_CHANGED"),
+])
+def test_project_fresh_capture_recovery_fail_closed_never_reloads(monkeypatch, case, expected_code):
+    FakePlaywrightError, FakePlaywrightTimeoutError = _install_fake_playwright(monkeypatch)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = ResolvedBinding(BIND.route_id, BIND.generation, selection.project_url, BIND.cdp_endpoint)
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nFail-closed fixture"
+    payload = hashlib.sha256(message.encode("ascii")).hexdigest()
+    old1 = _untouched_project_tab(selection.project_url)
+    old2 = _untouched_project_tab(selection.project_url)
+    elapsed_ms = 0
+
+    def sleep(seconds):
+        nonlocal elapsed_ms
+        elapsed_ms += round(seconds * 1000)
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
+
+    connected = True
+    goto_failed = False
+    probe_called = False
+    cdp_url_override = None
+    captured, opens, reservations = [], [], []
+
+    class FreshPage:
+        url = "about:blank"
+        clock = 1000
+        target_id = "a" * 32
+        context_id = "b" * 32
+        gotos = 0
+        reloads = 0
+
+        def goto(self, url, *, wait_until, timeout):
+            nonlocal connected, goto_failed, cdp_url_override
+            self.gotos += 1
+            if self.gotos > 1:
+                raise AssertionError("forbidden retry goto on fail-closed case")
+            if case == "generic-nav-exception":
+                raise RuntimeError("arbitrary failure")
+            if case == "non-transient-pw-error":
+                raise FakePlaywrightError("Page.goto: net::ERR_CERT_AUTHORITY_INVALID")
+            if case == "disconnected-nav-timeout":
+                connected = False
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case == "nav-timeout-auth-redirect":
+                self.url = "https://chatgpt.com/auth/login"
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case == "nav-timeout-foreign-redirect":
+                self.url = "https://chatgpt.com/g/g-p-other/project"
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case == "nav-timeout-non-pristine-blank":
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case == "nav-timeout-target-lost":
+                self.url = url
+                context.pages.remove(self)
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case == "nav-timeout-target-id-drift":
+                self.url = url
+                self.target_id = "c" * 32
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case == "nav-timeout-context-changed":
+                self.url = url
+                attached.contexts.append(SimpleNamespace(pages=[]))
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case == "nav-timeout-cdp-url-mismatch":
+                self.url = url
+                cdp_url_override = "https://chatgpt.com/auth/login"
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            if case in ("nav-timeout-authority-lost", "nav-timeout-auth-surface",
+                        "nav-timeout-draft-present", "nav-timeout-generation-active"):
+                self.url = url
+                goto_failed = True
+                raise FakePlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded")
+            self.url = url
+
+        def reload(self, *, wait_until, timeout):
+            self.reloads += 1
+            raise AssertionError("reload forbidden for fail-closed case: " + case)
+
+        def evaluate(self, script, args=None):
+            nonlocal probe_called
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._CHECK:
+                if case == "nav-timeout-auth-surface":
+                    return "PROJECT_AUTH_SURFACE"
+                if case == "nav-timeout-draft-present":
+                    return "DRAFT_PRESENT"
+                if case == "nav-timeout-generation-active":
+                    return "GENERATION_ACTIVE"
+                return "SURFACE_UNPROVEN"
+            if script == doorbell._PROJECT_RECOVERY_PROBE:
+                probe_called = True
+                if case == "nav-timeout-non-pristine-blank":
+                    assert args["recoveryMode"] == "blank"
+                    return "UNRECOVERABLE"
+                if case == "readiness-generic-surface-unproven":
+                    return "UNRECOVERABLE"
+                if case == "readiness-hidden-draft-or-attachment":
+                    return "DRAFT_PRESENT"
+                if case == "readiness-auth-surface":
+                    return "PROJECT_AUTH_SURFACE"
+                if case == "readiness-generation-active":
+                    return "GENERATION_ACTIVE"
+                if case == "readiness-no-draft-proof-exception":
+                    raise RuntimeError("eval failed")
+                if case == "readiness-no-draft-proof-invalid-return":
+                    return {"ok": True}
+                if case == "readiness-clock-drift-before-reload":
+                    self.clock = 1500
+                    return "RECOVERABLE_LOADING"
+                if case == "readiness-target-drift-before-reload":
+                    self.target_id = "c" * 32
+                    return "RECOVERABLE_LOADING"
+                if case == "readiness-authority-lost-before-reload":
+                    return "RECOVERABLE_LOADING"
+            raise AssertionError("unexpected script in fail-closed test")
+
+    fresh = FreshPage()
+
+    def new_page():
+        opens.append(fresh)
+        context.pages.append(fresh)
+        return fresh
+
+    def session(candidate):
+        assert candidate is fresh
+        info = {"type": "page", "targetId": candidate.target_id, "browserContextId": candidate.context_id,
+                "url": cdp_url_override if cdp_url_override is not None else candidate.url}
+        return SimpleNamespace(send=lambda method: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[old1, old2], new_page=new_page, new_cdp_session=session)
+    attached = SimpleNamespace(contexts=[context], is_connected=lambda: connected)
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == BIND.cdp_endpoint
+        yield attached
+
+    def revalidate():
+        if case == "nav-timeout-authority-lost" and goto_failed:
+            raise ValueError("CHROME_OBSERVATION_CHANGED")
+        if case == "readiness-authority-lost-before-reload" and probe_called:
+            raise ValueError("SUPERVISOR_STOPPED")
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+    result = adapter.project_decision_ui(
+        binding=binding, selection=selection, message=message, revalidate=revalidate,
+        capture=captured.append, before_open=lambda: reservations.append("opening"),
+        reserved_payload_sha256=payload, native_send=True,
+    )
+    assert result.code == expected_code and result.staged is False
+    assert (len(reservations), len(opens), fresh.gotos, fresh.reloads, len(captured)) == (1, 1, 1, 0, 0)
+    assert (old1.draft, old2.draft) == ("historical tab", "historical tab")
+
+
+@pytest.mark.parametrize(("branch", "expected_code"), [
+    ("pinned-document-capture", "PROJECT_SURFACE_UNVERIFIED"),
+    ("existing-project-tab-replay-capture", "PROJECT_SURFACE_UNVERIFIED"),
+    ("staged-resume-draft-capture", "PROJECT_SURFACE_UNVERIFIED"),
+    ("non-direct-project-fresh-capture", "PROJECT_CDP_UNAVAILABLE"),
+    ("send-branch", "PROJECT_SURFACE_UNVERIFIED"),
+    ("observe-readback-branch", "PROJECT_USER_TURN_UNVERIFIED"),
+])
+def test_project_non_fresh_or_non_capture_branches_never_recover(monkeypatch, branch, expected_code):
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    direct = branch != "non-direct-project-fresh-capture"
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID if direct else "g-p-fixture")
+    binding = ResolvedBinding(BIND.route_id, BIND.generation, selection.project_url, BIND.cdp_endpoint)
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nOut-of-scope branch fixture"
+    payload = hashlib.sha256(message.encode("ascii")).hexdigest() if direct else None
+    chat_url = URL.replace("/c/", f"/g/{selection.project_id}/c/")
+    events, captured = [], []
+
+    class Page:
+        url = "about:blank" if branch == "non-direct-project-fresh-capture" else (
+            chat_url if branch == "observe-readback-branch" else selection.project_url)
+        clock = 1000
+        target_id = "a" * 32
+        context_id = "b" * 32
+        gotos = 0
+        reloads = 0
+        probes = 0
+
+        def goto(self, url, *, wait_until, timeout):
+            self.gotos += 1
+            raise TimeoutError("non-direct load timeout must not recover")
+
+        def reload(self, *, wait_until, timeout):
+            self.reloads += 1
+            raise AssertionError("reload forbidden outside fresh direct-project capture")
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._PROJECT_RECOVERY_PROBE:
+                self.probes += 1
+                raise AssertionError("recovery probe forbidden outside fresh direct-project capture")
+            if script == doorbell._CHECK:
+                return "SURFACE_UNPROVEN"
+            if script == doorbell._EXISTING_USER_TURN:
+                return False
+            raise AssertionError("unexpected script in out-of-scope branch")
+
+    page = Page()
+
+    def new_page():
+        context.pages.append(page)
+        return page
+
+    def session(candidate):
+        info = {"type": "page", "targetId": candidate.target_id, "browserContextId": candidate.context_id,
+                "url": candidate.url}
+        return SimpleNamespace(send=lambda method: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(
+        pages=[] if branch == "non-direct-project-fresh-capture" else [page],
+        new_page=new_page, new_cdp_session=session,
+    )
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == BIND.cdp_endpoint
+        yield SimpleNamespace(contexts=[context], is_connected=lambda: True)
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+    pinned_doc = adapter._surface_commitment(context, page, page.clock)
+    kwargs = dict(binding=binding, selection=selection, message=message, revalidate=lambda: None)
+    if payload is not None:
+        kwargs["reserved_payload_sha256"] = payload
+    if branch == "pinned-document-capture":
+        kwargs.update(capture=captured.append, document=pinned_doc)
+    elif branch == "existing-project-tab-replay-capture":
+        kwargs.update(capture=captured.append)
+    elif branch == "staged-resume-draft-capture":
+        kwargs.update(capture=captured.append, document=pinned_doc, resume_draft=True)
+    elif branch == "non-direct-project-fresh-capture":
+        kwargs.update(capture=captured.append, before_open=lambda: events.append("open"))
+    elif branch == "send-branch":
+        kwargs.update(before_stage=lambda: events.append("stage"), before_send=lambda: events.append("send"),
+                      document=pinned_doc, native_send=True)
+    elif branch == "observe-readback-branch":
+        kwargs.update(observe=True, document=pinned_doc)
+
+    result = adapter.project_decision_ui(**kwargs)
+    assert result.code == expected_code and result.staged is False
+    assert page.reloads == 0 and page.probes == 0 and captured == []
+    if branch == "non-direct-project-fresh-capture":
+        assert page.gotos == 1 and events == ["open"]
+    else:
+        assert page.gotos == 0 and events == []
+
+
+def test_project_recovery_probe_real_dom_semantics():
+    """Execute the actual production _PROJECT_RECOVERY_PROBE JS in Node.js."""
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    program = r"""
+const probe = eval(input.probe);
+Object.assign(args, input.directProject);
+args.project = true;
+args.url = location.href = args.projectHome;
+args.recoveryMode = 'project';
+globalThis.history = {length: 1};
+globalThis.window = {opener: null};
+document.head = {childNodes: []};
+document.body = {childNodes: [], textContent: ''};
+ids = [];
+roles = [];
+bubbles = [];
+forbidSidebar = true;
+forbidAccountLookup = true;
+
+const expect = (expected, label) => {
+  const actual = probe(args);
+  if (actual !== expected) throw Error(label + ': expected ' + expected + ', got ' + actual);
+};
+
+// Document not complete -> recoverable when clean.
+document.readyState = 'loading';
+expect('RECOVERABLE_LOADING', 'loading document');
+document.readyState = 'interactive';
+expect('RECOVERABLE_LOADING', 'interactive document');
+
+// Complete document without loading evidence -> UNRECOVERABLE (generic SURFACE_UNPROVEN).
+document.readyState = 'complete';
+composers = [];
+expect('UNRECOVERABLE', 'complete without composer or loading indicator');
+composers = [editor];
+expect('UNRECOVERABLE', 'complete with ready composer');
+
+// Obstructed composer without loading evidence -> UNRECOVERABLE.
+covered = editor;
+expect('UNRECOVERABLE', 'merely obstructed composer');
+covered = null;
+
+// Explicit loading progress with no composer ready -> RECOVERABLE_LOADING.
+surfaceNodes.set('main [role="progressbar"]', [node()]);
+expect('UNRECOVERABLE', 'progressbar while composer is ready');
+composers = [];
+expect('RECOVERABLE_LOADING', 'progressbar with no composer');
+surfaceNodes.delete('main [role="progressbar"]');
+
+composers = [editor];
+surfaceNodes.set('main[aria-busy="true"]', [main]);
+editor.closest = sel => sel.includes('[aria-busy="true"]') ? main : null;
+expect('RECOVERABLE_LOADING', 'main aria-busy with composer inside busy main');
+editor.closest = () => null;
+surfaceNodes.delete('main[aria-busy="true"]');
+
+mains = [];
+composers = [];
+surfaceNodes.set('[role="progressbar"]', [node()]);
+expect('RECOVERABLE_LOADING', 'top-level progressbar before main mounts');
+surfaceNodes.delete('[role="progressbar"]');
+mains = [main];
+composers = [editor];
+
+// All safety blockers must prevent reload even while document.readyState === 'loading'.
+document.readyState = 'loading';
+
+// Hidden nonempty editable composer, generic contenteditable, and textarea drafts.
+editor.hidden = true;
+editor.textContent = 'hidden draft';
+expect('DRAFT_PRESENT', 'hidden nonempty composer');
+editor.textContent = '';
+editor.hidden = false;
+
+const hiddenEditable = node('secret');
+hiddenEditable.hidden = true;
+surfaceNodes.set('[contenteditable="true"]', [hiddenEditable]);
+expect('DRAFT_PRESENT', 'hidden nonempty contenteditable');
+surfaceNodes.delete('[contenteditable="true"]');
+
+const hiddenTextarea = node();
+hiddenTextarea.hidden = true;
+hiddenTextarea.value = 'typed in fallback textarea';
+surfaceNodes.set('textarea', [hiddenTextarea]);
+expect('DRAFT_PRESENT', 'hidden nonempty textarea');
+surfaceNodes.delete('textarea');
+
+// File and form media attachments, plus enabled Send button.
+attachments = [{files: ['a.png']}];
+expect('DRAFT_PRESENT', 'form file attachment');
+attachments = [];
+surfaceNodes.set('input[type="file"]', [{files: ['b.png']}]);
+expect('DRAFT_PRESENT', 'standalone file attachment');
+surfaceNodes.delete('input[type="file"]');
+surfaceNodes.set('form img', [node()]);
+expect('DRAFT_PRESENT', 'form media attachment');
+surfaceNodes.delete('form img');
+buttons = [button];
+button.disabled = false;
+expect('DRAFT_PRESENT', 'enabled send button');
+button.disabled = true;
+buttons = [];
+
+// Existing turns, competing bubbles, generation, auth/verification, modals, ambiguity, oversized DOM.
+ids = [old];
+expect('UNRECOVERABLE', 'existing turn id');
+ids = [];
+roles = [fresh];
+expect('UNRECOVERABLE', 'existing user turn');
+roles = [];
+bubbles = [node('bubble')];
+expect('UNRECOVERABLE', 'existing user bubble');
+bubbles = [];
+surfaceNodes.set('[data-message-author-role]', [node('assistant')]);
+expect('UNRECOVERABLE', 'unmounted turn role');
+surfaceNodes.delete('[data-message-author-role]');
+
+const hiddenStop = node();
+hiddenStop.hidden = true;
+busy = [hiddenStop];
+expect('GENERATION_ACTIVE', 'hidden generation stop button');
+busy = [];
+
+login = [prompt];
+expect('PROJECT_AUTH_SURFACE', 'login surface');
+login = [];
+workspace = [prompt];
+expect('PROJECT_AUTH_SURFACE', 'workspace surface');
+workspace = [];
+surfaceNodes.set('input[type="password"]', [prompt]);
+expect('PROJECT_AUTH_SURFACE', 'verification password input');
+surfaceNodes.delete('input[type="password"]');
+
+surfaceNodes.set('dialog[open]', [prompt]);
+expect('UNRECOVERABLE', 'open dialog modal');
+surfaceNodes.delete('dialog[open]');
+surfaceNodes.set('iframe', [prompt]);
+expect('UNRECOVERABLE', 'opaque iframe');
+surfaceNodes.delete('iframe');
+
+composers = [editor, node()];
+expect('UNRECOVERABLE', 'ambiguous composers');
+composers = [editor];
+mains = [main, node()];
+expect('UNRECOVERABLE', 'ambiguous mains');
+mains = [main];
+
+totalNodes = Array(20001);
+expect('UNRECOVERABLE', 'oversized DOM');
+totalNodes = [];
+
+location.href = args.url + '?drift=1';
+expect('TARGET_PAGE_CHANGED', 'route drift');
+location.href = args.url;
+performance.timeOrigin++;
+expect('TARGET_PAGE_CHANGED', 'document clock drift');
+performance.timeOrigin--;
+
+// Pristine about:blank mode checks.
+args.recoveryMode = 'blank';
+args.url = location.href = 'about:blank';
+document.readyState = 'complete';
+expect('RECOVERABLE_BLANK', 'pristine about:blank');
+history.length = 2;
+expect('UNRECOVERABLE', 'blank with history');
+history.length = 1;
+window.opener = {};
+expect('UNRECOVERABLE', 'blank with opener');
+window.opener = null;
+document.body.childNodes = [node()];
+expect('UNRECOVERABLE', 'blank with body nodes');
+document.body.childNodes = [];
+document.body.textContent = 'nonempty';
+expect('UNRECOVERABLE', 'blank with body text');
+document.body.textContent = '';
+document.head.childNodes = [node()];
+expect('UNRECOVERABLE', 'blank with head nodes');
+document.head.childNodes = [];
+document.readyState = 'loading';
+expect('UNRECOVERABLE', 'incomplete blank');
+document.readyState = 'complete';
+location.href = args.projectHome;
+expect('TARGET_PAGE_CHANGED', 'blank route drift');
+"""
+    _run_doorbell_dom(program, **{
+        "probe": doorbell._PROJECT_RECOVERY_PROBE,
+        "directProject": selection.page_witness(),
+        "args": {**doorbell._ARGS, "url": URL, "documentClock": 100,
+                 "text": "[AI COMMERCE PROJECT DECISION WAKE]\nDOM recovery fixture"},
+    })
+
+
 @pytest.mark.parametrize("fault, code, effects", [
     ("human-draft", "DRAFT_PRESENT", []),
     ("missing-staged-draft", "PROJECT_DRAFT_RECONCILE_REQUIRED", []),
