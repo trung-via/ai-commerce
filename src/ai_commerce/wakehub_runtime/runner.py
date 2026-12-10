@@ -68,6 +68,22 @@ _LAUNCH_UNKNOWN = "CHROME_LAUNCH_RECONCILE_REQUIRED"
 _ACQUISITION_REPORTED = "CHROME_ACQUISITION_REPORTED"
 _EF02 = "ef02-completion"
 _ISSUE = "github-issue-created"
+_WORKFLOW_COMPLETED = "github-workflow-completed"
+_WORKFLOW_COMPLETED_PROOF = "github-workflow-completed.v1"
+_WORKFLOW_COMPLETED_ACCEPTED = "WORKFLOW_COMPLETED_SOURCE_ACCEPTED"
+_WORKFLOW_COMPLETED_OBLIGATION = "github-workflow-completion-notification"
+_WORKFLOW_COMPLETED_CONSUMER = "github-workflow-completion"
+_WORKFLOW_COMPLETED_SLOT = "notify"
+_WORKFLOW_COMPLETED_LINEAGE = "WORKFLOW_COMPLETION_BOUND"
+_WORKFLOW_COMPLETED_PROVENANCE = "GITHUB_AUTHENTICATED_WORKFLOW_COMPLETION"
+_COMPLETION_NOT_BEFORE = "completion_not_before"
+_WORKFLOW_COMPLETED_CONCLUSIONS = frozenset({
+    "success", "failure", "cancelled", "timed_out",
+    "action_required", "neutral", "stale", "startup_failure",
+})
+_WORKFLOW_PATH_RE = re.compile(r"\.github/workflows/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:yml|yaml)\Z")
+_WORKFLOW_REF_RE = re.compile(r"(?:refs/[A-Za-z0-9._/-]{1,200}|[0-9a-f]{40})\Z")
+_WORKFLOW_EVENT_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _STANDING_ISSUE = "standing_issue"
 _STANDING_EF02 = "standing_ef02"
 _STANDING_SOURCES = (_STANDING_ISSUE, _STANDING_EF02)
@@ -92,6 +108,14 @@ _HOSTOPS_RECEIPT_PREFIX = "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n"
 _HOSTOPS_REPOSITORY_ID = 1435558901
 _HOSTOPS_OWNER_ID = 301941572
 _HOSTOPS_WORKFLOW_ID = 405242924
+_PROJECT_EF02_LEGACY_SELECTION = {
+    "repository_id": _HOSTOPS_REPOSITORY_ID, "creator_id": _HOSTOPS_OWNER_ID,
+    "workflow_id": _HOSTOPS_WORKFLOW_ID, "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_",
+}
+_PROJECT_WORKFLOW_COMPLETION_SELECTION = {
+    "repository_id": _HOSTOPS_REPOSITORY_ID, "creator_id": _HOSTOPS_OWNER_ID,
+    "workflow_id": _HOSTOPS_WORKFLOW_ID, "title_prefix": "[EF02] ", "batch_prefix": "",
+}
 _HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
 # Reviewed producer and sanitizer must appear together at the authenticated run SHA.
 _HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
@@ -138,6 +162,10 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # in _prior_project_agy_job; HostOps producer and receipt sanitizer are unchanged.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "fec9d049b6bb31483381a2822e86bdffd095505d"),
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "fec9d049b6bb31483381a2822e86bdffd095505d"),
+    # AOI-02-R2: personal.py only adds the exact broad workflow-completion selector
+    # in parse_event; HostOps producer and receipt sanitizer are unchanged.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
+    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -177,6 +205,10 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # in _prior_project_agy_job; HostOps producer and receipt sanitizer are unchanged.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "fec9d049b6bb31483381a2822e86bdffd095505d"),
     ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "fec9d049b6bb31483381a2822e86bdffd095505d"),
+    # AOI-02-R2: personal.py only adds the exact broad workflow-completion selector
+    # in parse_event; HostOps producer and receipt sanitizer are unchanged.
+    ("81cad912cf6d645629e5b56f7987a309120a0004", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
+    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -334,8 +366,9 @@ class Event:
     evidence_type: Evidence
 
     def __post_init__(self) -> None:
-        _require(type(self.event_id) is str and re.fullmatch(r"ef02-completion-v1:[0-9a-f]{64}",
-                                                          self.event_id) is not None, "EVENT_INVALID")
+        _require(type(self.event_id) is str
+                 and re.fullmatch(r"(?:ef02-completion-v1|github-workflow-completed-v1):[0-9a-f]{64}",
+                                  self.event_id) is not None, "EVENT_INVALID")
         _require(type(self.source_sha) is str and re.fullmatch(r"[0-9a-f]{40}", self.source_sha)
                  is not None and type(self.attempt) is int and self.attempt > 0, "EVENT_INVALID")
         _require(type(self.payload_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", self.payload_sha256)
@@ -353,7 +386,7 @@ def _github_id(value: object) -> bool:
 
 @dataclass(frozen=True)
 class SourceIdentity:
-    kind: Literal["ef02-completion", "github-issue-created"]
+    kind: Literal["ef02-completion", "github-issue-created", "github-workflow-completed"]
     repository: str
     object_id: int  # GitHub run ID or global Issue ID
     attempt: int | None = None
@@ -367,7 +400,9 @@ class SourceIdentity:
                  and _github_id(self.object_id), "SOURCE_IDENTITY_INVALID")
         _require((self.kind == _EF02 and self.repository == REPOSITORY and _github_id(self.attempt)
                   and self.repository_id is None)
-                 or (self.kind == _ISSUE and self.attempt is None and _github_id(self.repository_id)),
+                 or (self.kind == _ISSUE and self.attempt is None and _github_id(self.repository_id))
+                 or (self.kind == _WORKFLOW_COMPLETED and self.repository == REPOSITORY
+                     and _github_id(self.repository_id) and _github_id(self.attempt)),
                  "SOURCE_IDENTITY_INVALID")
 
     @property
@@ -434,7 +469,15 @@ class SourceEvent:
                  and re.fullmatch(r"[0-9a-f]{64}", self.payload_sha256) is not None,
                  "SOURCE_EVENT_INVALID")
         if self.identity.kind == _EF02:
-            _require(type(self.payload) is Event and self.payload.evidence_type == "GITHUB_AUTHENTICATED"
+            _require(type(self.payload) is Event
+                     and self.payload.event_id.startswith("ef02-completion-v1:")
+                     and self.payload.evidence_type == "GITHUB_AUTHENTICATED"
+                     and self.payload.attempt == self.identity.attempt
+                     and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
+        elif self.identity.kind == _WORKFLOW_COMPLETED:
+            _require(type(self.payload) is Event
+                     and self.payload.event_id == "github-workflow-completed-v1:" + self.identity.key
+                     and self.payload.evidence_type == "GITHUB_AUTHENTICATED"
                      and self.payload.attempt == self.identity.attempt
                      and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
         else:
@@ -509,7 +552,8 @@ class ExecutionAttempt:
 class ExecutionLineage:
     alias: ExecutionAlias
     code: Literal["OWNER_REQUEST_PRODUCER_UNAVAILABLE", "EXECUTION_ALIAS_CONFLICT",
-                  "ATTEMPT_ACTIVATION_UNVERIFIED", "OWNER_ISSUE_REQUEST_BOUND"]
+                  "ATTEMPT_ACTIVATION_UNVERIFIED", "OWNER_ISSUE_REQUEST_BOUND",
+                  "WORKFLOW_COMPLETION_BOUND"]
     execution_id: str | None = None
     attempt_number: int | None = None
     parents: tuple[ExecutionAlias, ...] = ()
@@ -535,8 +579,13 @@ class DecisionCoverage:
     payload_sha256: str
 
     def __post_init__(self) -> None:
+        expected_selector = {
+            _EF02: "ef02_attempt",
+            _ISSUE: "github_issue",
+            _WORKFLOW_COMPLETED: "github_run_attempt",
+        }.get(self.identity.kind)
         _require(type(self.identity) is SourceIdentity and type(self.selector) is ExecutionAlias
-                 and self.selector.kind == ("ef02_attempt" if self.identity.kind == _EF02 else "github_issue")
+                 and self.selector.kind == expected_selector
                  and _chrome_digest(self.event_key) and _chrome_digest(self.payload_sha256),
                  "DECISION_COVERAGE_INVALID")
 
@@ -1025,6 +1074,83 @@ class GitHubEventSource:
         cursor.update(page=page + 1 if len(runs) == size else 1, offset=0)
         return None
 
+    def _standing_repository(self) -> tuple[str, str, dict]:
+        scope = self.standing
+        root = f"{_API}/repos/{REPOSITORY}"
+        token = self.reader.credential()
+        repository = self.reader.read_json(root, token)
+        owner = repository.get("owner")
+        _require(type(repository) is dict
+                 and repository.get("full_name") == REPOSITORY
+                 and _github_id(repository.get("id"))
+                 and repository["id"] == scope["repository_id"]
+                 and type(owner) is dict and _github_id(owner.get("id"))
+                 and owner["id"] == scope["creator_id"]
+                 and owner.get("login") == "trung-via"
+                 and repository.get("default_branch") == "main",
+                 "STANDING_EF02_REPOSITORY_UNPROVEN")
+        return root, token, repository
+
+    def next_workflow_completion(self, cursor: dict, admitted_runs: set[tuple[int, int]]) -> SourceEvent | None:
+        self.verified_event = None
+        self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
+        self.project_issue_lifecycle = None
+        self._authorized_issue_snapshots.clear()
+        scope = self.standing
+        _require(type(scope) is dict and _COMPLETION_NOT_BEFORE in scope, "STANDING_EF02_SCOPE_INVALID")
+        cutover_ts = _timestamp(scope[_COMPLETION_NOT_BEFORE])
+        root, token, repository = self._standing_repository()
+        repo_id = repository["id"]
+        size = _STANDING_EF02_PAGE_SIZE
+        page, offset = cursor["page"], cursor["offset"]
+        listing_url = f"{root}/actions/runs?per_page={size}&page={page}"
+        listing = self.reader.read_json(listing_url, token)
+        runs = listing.get("workflow_runs") if type(listing) is dict else None
+        _require(type(runs) is list and len(runs) <= size, "RUN_LIST_INVALID")
+        for index in range(offset, len(runs)):
+            row = runs[index]
+            cursor["offset"] = index + 1
+            if type(row) is not dict:
+                continue
+            raw_created = row.get("created_at")
+            if type(raw_created) is not str:
+                continue
+            try:
+                created_ts = _timestamp(raw_created)
+            except RegistrationBlocked:
+                continue
+            if created_ts < cutover_ts:
+                cursor.update(page=1, offset=0)
+                return None
+            if row.get("status") != "completed" or row.get("conclusion") == "skipped":
+                continue
+            listed_proof = _extract_workflow_completed_proof(row, repo_id)
+            if listed_proof is None:
+                continue
+            if (listed_proof["run_id"], listed_proof["run_attempt"]) in admitted_runs:
+                continue
+            if self.reader.read_budget.remaining < 1:
+                cursor["offset"] = index
+                return None
+            attempt_url = f"{root}/actions/runs/{listed_proof['run_id']}/attempts/{listed_proof['run_attempt']}"
+            try:
+                attempt_row = self.reader.read_json(attempt_url, token)
+            except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError):
+                continue
+            attempt_proof = _extract_workflow_completed_proof(attempt_row, repo_id)
+            if attempt_proof is None or attempt_proof != listed_proof:
+                continue
+            _validate_workflow_completed_proof(attempt_proof, code="SOURCE_PROOF_MISSING")
+            identity = SourceIdentity(_WORKFLOW_COMPLETED, REPOSITORY, attempt_proof["run_id"],
+                                      attempt_proof["run_attempt"], repository_id=repo_id)
+            payload_sha = digest(attempt_proof)
+            event = Event("github-workflow-completed-v1:" + identity.key, attempt_proof["head_sha"],
+                          attempt_proof["run_attempt"], payload_sha, "GITHUB_AUTHENTICATED")
+            self.verified_event = deepcopy(attempt_proof)
+            return SourceEvent(identity, payload_sha, event)
+        cursor.update(page=page + 1 if len(runs) == size else 1, offset=0)
+        return None
+
     def _standing_workflow(self, *, project_ingress: bool) -> tuple[str, str, str, str, dict]:
         scope = self.standing
         root = f"{_API}/repos/{REPOSITORY}"
@@ -1300,8 +1426,17 @@ class GitHubEventSource:
 
     def envelope(self, event: Event) -> SourceEvent:
         verified = self.verified_event
-        _require(verified is not None and
-                 (verified["event_id"], verified["source_sha"], digest(verified)) ==
+        _require(type(verified) is dict, "SOURCE_PROOF_MISSING")
+        if verified.get("schema") == _WORKFLOW_COMPLETED_PROOF:
+            _validate_workflow_completed_proof(verified, code="SOURCE_PROOF_MISSING")
+            identity = SourceIdentity(_WORKFLOW_COMPLETED, verified["repository"], verified["run_id"],
+                                      verified["run_attempt"], repository_id=verified["repository_id"])
+            _require((event.event_id, event.source_sha, event.attempt, event.evidence_type, event.payload_sha256)
+                     == ("github-workflow-completed-v1:" + identity.key, verified["head_sha"],
+                         verified["run_attempt"], "GITHUB_AUTHENTICATED", digest(verified)),
+                     "SOURCE_PROOF_MISSING")
+            return SourceEvent(identity, event.payload_sha256, event)
+        _require((verified["event_id"], verified["source_sha"], digest(verified)) ==
                  (event.event_id, event.source_sha, event.payload_sha256), "SOURCE_PROOF_MISSING")
         return SourceEvent(SourceIdentity(_EF02, verified["repository"], verified["run_id"],
                                           verified["run_attempt"]), event.payload_sha256, event)
@@ -1691,10 +1826,11 @@ def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple
     elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
         _project_issue_config_selection(params, code)
     else:
-        ef02 = {"repository_id": _HOSTOPS_REPOSITORY_ID, "creator_id": _HOSTOPS_OWNER_ID,
-                "workflow_id": _HOSTOPS_WORKFLOW_ID, "title_prefix": "[EF02] [WAKE-01] ", "batch_prefix": "wake_"}
         _require(operation == _HOSTOPS_DEPLOY and (not params or
-                 _continuity_json(params) == _continuity_json({"standing_ef02": ef02})), code)
+                 _continuity_json(params) in (
+                     _continuity_json({"standing_ef02": _PROJECT_EF02_LEGACY_SELECTION}),
+                     _continuity_json({"standing_ef02": _PROJECT_WORKFLOW_COMPLETION_SELECTION}),
+                 )), code)
     return operation, params
 
 
@@ -1852,7 +1988,8 @@ class SignedWakeAuthorization:
     operations: tuple[Literal["resolve_claim_route", "deliver_wake"], ...]
 
     def __post_init__(self) -> None:
-        _require(type(self.event) is Event and type(self.registration) is Registration
+        _require(type(self.event) is Event and self.event.event_id.startswith("ef02-completion-v1:")
+                 and type(self.registration) is Registration
                  and type(self.registry_sha256) is str
                  and re.fullmatch(r"[0-9a-f]{64}", self.registry_sha256) is not None
                  and _reference(self.principal) and _reference(self.caller_id)
@@ -1888,7 +2025,8 @@ class DoorbellRequest:
 
     @classmethod
     def for_event(cls, event: Event, registration: Registration) -> DoorbellRequest:
-        _require(type(event) is Event and event.source_sha == registration.source_sha
+        _require(type(event) is Event and event.event_id.startswith("ef02-completion-v1:")
+                 and event.source_sha == registration.source_sha
                  and event.evidence_type == registration.evidence_type, "DOORBELL_REQUEST_DRIFT")
         return cls(event.event_id, event.key(registration), registration.binding, registration.marker,
                    cdp_doorbell._doorbell_text(event.event_id, "trung-via/ai-commerce",
@@ -1906,6 +2044,7 @@ class DoorbellRequest:
             content = cdp_doorbell._doorbell_text(payload.event_id, identity.repository, send_only=True)
             return cls(payload.event_id, payload.key(registration), registration.binding,
                        registration.marker, content.encode("utf-8"), identity)
+        _require(identity.kind == _ISSUE, "DOORBELL_REQUEST_INVALID")
         event.payload.check_route(registration)
         event_id = "github-issue-created-v1:" + identity.key
         content = cdp_doorbell._doorbell_text(event_id, identity.repository, send_only=True)
@@ -2947,11 +3086,102 @@ def _continuity_section(rows, gaps: set[str], *, offset: int | None = None) -> t
     return {"count": count, "rows": preview, "sha256": committed.hexdigest()}, tuple(page)
 
 
+def _is_normalized_workflow_path(value: object) -> bool:
+    return (type(value) is str and value.isascii() and ".." not in value
+            and _WORKFLOW_PATH_RE.fullmatch(value) is not None)
+
+
+def _normalize_workflow_path(value: object) -> str | None:
+    if type(value) is not str or not value.isascii() or ".." in value or any(c.isspace() for c in value):
+        return None
+    if "@" in value:
+        base, ref = value.split("@", 1)
+        if ("@" in ref or "//" in ref or ref.endswith(("/", "."))
+                or _WORKFLOW_REF_RE.fullmatch(ref) is None):
+            return None
+    else:
+        base = value
+    return base if _is_normalized_workflow_path(base) else None
+
+
+def _validate_workflow_completed_proof(proof: object, *, code: str = "EXECUTION_LINEAGE_INVALID") -> None:
+    fields = {
+        "schema", "repository", "repository_id", "run_id", "run_attempt",
+        "workflow_id", "workflow_path", "head_sha", "created_at", "event", "conclusion",
+    }
+    _require(
+        type(proof) is dict
+        and proof.keys() == fields
+        and proof["schema"] == _WORKFLOW_COMPLETED_PROOF
+        and proof["repository"] == REPOSITORY
+        and all(_github_id(proof[key]) for key in ("repository_id", "run_id", "run_attempt", "workflow_id"))
+        and _is_normalized_workflow_path(proof["workflow_path"])
+        and type(proof["head_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}", proof["head_sha"]) is not None
+        and type(proof["created_at"]) is str
+        and type(proof["event"]) is str and _WORKFLOW_EVENT_RE.fullmatch(proof["event"]) is not None
+        and type(proof["conclusion"]) is str and proof["conclusion"] in _WORKFLOW_COMPLETED_CONCLUSIONS,
+        code,
+    )
+    try:
+        _timestamp(proof["created_at"])
+    except RegistrationBlocked:
+        raise RuntimeHold(code) from None
+
+
+def _extract_workflow_completed_proof(row: object, repository_id: int) -> dict | None:
+    if type(row) is not dict or row.get("status") != "completed":
+        return None
+    conclusion = row.get("conclusion")
+    if type(conclusion) is not str or conclusion not in _WORKFLOW_COMPLETED_CONCLUSIONS:
+        return None
+    for field in ("repository", "head_repository"):
+        repo = row.get(field)
+        if not (type(repo) is dict and _github_id(repo.get("id")) and repo["id"] == repository_id
+                and repo.get("full_name") == REPOSITORY):
+            return None
+    workflow_path = _normalize_workflow_path(row.get("path"))
+    if workflow_path is None:
+        return None
+    proof = {
+        "schema": _WORKFLOW_COMPLETED_PROOF,
+        "repository": REPOSITORY,
+        "repository_id": repository_id,
+        "run_id": row.get("id"),
+        "run_attempt": row.get("run_attempt"),
+        "workflow_id": row.get("workflow_id"),
+        "workflow_path": workflow_path,
+        "head_sha": row.get("head_sha"),
+        "created_at": row.get("created_at"),
+        "event": row.get("event"),
+        "conclusion": conclusion,
+    }
+    try:
+        _validate_workflow_completed_proof(proof)
+    except RuntimeHold:
+        return None
+    return proof
+
+
+def _workflow_completion_request(identity: SourceIdentity) -> ExecutionRequest:
+    _require(identity.kind == _WORKFLOW_COMPLETED and identity.repository == REPOSITORY
+             and _github_id(identity.repository_id) and _github_id(identity.object_id)
+             and _github_id(identity.attempt), "EXECUTION_REQUEST_INVALID")
+    return ExecutionRequest(
+        f"github-run:{identity.repository_id}:{identity.object_id}:{identity.attempt}",
+        f"https://github.com/{REPOSITORY}/actions/runs/{identity.object_id}/attempts/{identity.attempt}",
+        _WORKFLOW_COMPLETED_CONSUMER,
+        _WORKFLOW_COMPLETED_SLOT,
+    )
+
+
 def _execution_aliases(identity: SourceIdentity, source_event: dict) -> tuple[ExecutionAlias, ...]:
     if identity.kind == _ISSUE:
         if source_event:
             _validate_project_issue_proof(source_event)
         return (ExecutionAlias("github_issue", (identity.repository_id, identity.object_id)),)
+    if identity.kind == _WORKFLOW_COMPLETED:
+        _validate_workflow_completed_proof(source_event)
+        return (ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt)),)
     batch = (identity.repository, source_event["batch_id"])
     return tuple(ExecutionAlias("ef02_attempt", (*batch, action["action_id"], action["attempt_id"]))
                  for action in source_event["actions"])
@@ -3531,6 +3761,19 @@ def _validate_records(data: dict, registration: Registration) -> None:
                 saved = Event(**record["event"])
                 _require(saved.key(registration) == key and saved.event_id not in seen, "JOURNAL_INVALID")
                 seen.add(saved.event_id)
+                if saved.event_id.startswith("github-workflow-completed-v1:"):
+                    _require(registration.project_only and key in by_event, "JOURNAL_INVALID")
+                    identity = by_event[key]
+                    _require(identity.kind == _WORKFLOW_COMPLETED
+                             and saved.event_id == "github-workflow-completed-v1:" + identity.key
+                             and identity.attempt == saved.attempt
+                             and saved.evidence_type == "GITHUB_AUTHENTICATED"
+                             and record["status"] == "PENDING"
+                             and record["history"] == ["PENDING"]
+                             and record["code"] == _WORKFLOW_COMPLETED_ACCEPTED
+                             and record["evidence"] == {},
+                             "JOURNAL_INVALID")
+                    continue
                 if key in by_event:
                     identity = by_event[key]
                     _require(identity.kind == _EF02 and identity.attempt == saved.attempt
@@ -3622,6 +3865,16 @@ class _SQLiteTransaction:
         identity = event.identity
         if identity.kind == _EF02:
             _require(type(verified) is dict and digest(verified) == event.payload_sha256, "SOURCE_PROOF_MISSING")
+        elif identity.kind == _WORKFLOW_COMPLETED:
+            _require(self.registration.project_only and type(verified) is dict, "SOURCE_PROOF_MISSING")
+            _validate_workflow_completed_proof(verified, code="SOURCE_PROOF_MISSING")
+            _require((verified["repository"], verified["repository_id"], verified["run_id"], verified["run_attempt"])
+                     == (identity.repository, identity.repository_id, identity.object_id, identity.attempt)
+                     and verified["head_sha"] == event.payload.source_sha
+                     and verified["run_attempt"] == event.payload.attempt
+                     and event.payload.event_id == "github-workflow-completed-v1:" + identity.key
+                     and digest(verified) == event.payload_sha256,
+                     "SOURCE_PROOF_MISSING")
         else:
             _require(verified in (None, {}), "SOURCE_PROOF_MISSING")
         raw = json.dumps({} if verified is None else verified, sort_keys=True)
@@ -3986,6 +4239,23 @@ class Journal:
             custody = "EFFECT_RESERVED"
         elif _DELIVERY_STATES.intersection(record["history"]):
             custody = "OBSERVED_COMPLETION"
+        if stored.kind == _WORKFLOW_COMPLETED:
+            alias, = aliases
+            if selector not in (None, alias):
+                return ()
+            expected_request = _workflow_completion_request(stored)
+            req_row = db.execute("SELECT execution_id, contract FROM execution_requests WHERE request_key=?",
+                                 (expected_request.key,)).fetchone()
+            if req_row is None:
+                lineage = ExecutionLineage(alias, "OWNER_REQUEST_PRODUCER_UNAVAILABLE")
+            else:
+                execution_id, saved_contract = req_row
+                _require(_execution_id(execution_id)
+                         and saved_contract == cls._execution_contract(expected_request),
+                         "EXECUTION_LINEAGE_INVALID")
+                lineage = ExecutionLineage(alias, _WORKFLOW_COMPLETED_LINEAGE, execution_id)
+            coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
+            return (DecisionSourceEvidence(coverage, lineage, custody),)
         if stored.kind == _ISSUE:
             alias, = aliases
             if selector not in (None, alias):
@@ -4042,9 +4312,27 @@ class Journal:
                     _require(registration.project_only and stored == identity and history == ["PENDING"]
                              and record["code"] == _ISSUE_ACCEPTED and record["evidence"] == {},
                              "EXECUTION_LINEAGE_INVALID")
+            elif identity.kind == _WORKFLOW_COMPLETED:
+                event = Event(**raw)
+                _validate_workflow_completed_proof(source)
+                _require(registration.project_only
+                         and stored == identity
+                         and event.key(registration) == row[1]
+                         and event.evidence_type == "GITHUB_AUTHENTICATED"
+                         and event.event_id == "github-workflow-completed-v1:" + stored.key
+                         and event.attempt == stored.attempt
+                         and event.source_sha == source["head_sha"]
+                         and (source["repository"], source["repository_id"], source["run_id"], source["run_attempt"])
+                         == (stored.repository, stored.repository_id, stored.object_id, stored.attempt)
+                         and digest(source) == event.payload_sha256
+                         and history == ["PENDING"]
+                         and record["code"] == _WORKFLOW_COMPLETED_ACCEPTED
+                         and record["evidence"] == {},
+                         "EXECUTION_LINEAGE_INVALID")
             else:
                 event = Event(**raw)
-                _require(event.key(registration) == row[1] and event.evidence_type == "GITHUB_AUTHENTICATED"
+                _require(stored.kind == _EF02 and event.event_id.startswith("ef02-completion-v1:")
+                         and event.key(registration) == row[1] and event.evidence_type == "GITHUB_AUTHENTICATED"
                          and (source["repository"], source["run_id"], source["run_attempt"]) ==
                          (stored.repository, stored.object_id, stored.attempt)
                          and event.event_id == source["event_id"] and event.attempt == stored.attempt
@@ -4528,6 +4816,21 @@ class Journal:
                 continue
             _require(evidence[0].custody not in ("EFFECT_RESERVED", "UNKNOWN"),
                      "DECISION_SOURCE_CUSTODY_UNRESOLVED")
+        for coverage in demand.coverage:
+            if coverage.identity.kind != _WORKFLOW_COMPLETED:
+                continue
+            try:
+                evidence = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
+                            if evidence_for is None else evidence_for(coverage.identity, coverage.selector))
+            except RuntimeHold:
+                unverified = True
+                continue
+            if (len(evidence) != 1 or evidence[0].coverage != coverage
+                    or evidence[0].lineage.execution_id != demand.execution_id):
+                unverified = True
+                continue
+            _require(evidence[0].custody not in ("EFFECT_RESERVED", "UNKNOWN"),
+                     "DECISION_SOURCE_CUSTODY_UNRESOLVED")
         _require(not unverified, "DECISION_SOURCE_CUSTODY_UNVERIFIED")
 
     def record_decision_plan(self, registration: Registration, proposal: DecisionProposal, *,
@@ -4886,7 +5189,14 @@ class Journal:
         gaps = {"AC_UNAVAILABLE", "CAPTURE_INVENTORY_UNVERIFIED", "OWNER_POLICY_SOURCE_UNAVAILABLE",
                 "NATIVE_ORIGIN_AUTHORITY_UNAVAILABLE", "OWNER_REQUEST_PRODUCER_UNAVAILABLE",
                 "BRAIN_DECISION_INGRESS_UNAVAILABLE", "ATTEMPT_ACTIVATION_UNVERIFIED"}
-        if demand.obligation == _PROJECT_EF02_OBLIGATION or any(item.identity.kind == _ISSUE for item in demand.coverage):
+        if (demand.obligation == _PROJECT_EF02_OBLIGATION
+                or any(item.identity.kind == _ISSUE for item in demand.coverage)
+                or (demand.obligation == _WORKFLOW_COMPLETED_OBLIGATION
+                    and demand.consumer == _WORKFLOW_COMPLETED_CONSUMER
+                    and execution.consumer == _WORKFLOW_COMPLETED_CONSUMER
+                    and execution.operation_slot == _WORKFLOW_COMPLETED_SLOT
+                    and len(demand.coverage) == 1
+                    and demand.coverage[0].identity.kind == _WORKFLOW_COMPLETED)):
             gaps.remove("OWNER_REQUEST_PRODUCER_UNAVAILABLE")
         if plan is None:
             gaps.add("DECISION_PLAN_UNAVAILABLE")
@@ -4929,6 +5239,20 @@ class Journal:
                             evidence_for=None):
         covered = set(demand.coverage)
         for coverage in demand.coverage:
+            if coverage.identity.kind == _WORKFLOW_COMPLETED:
+                item, = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
+                         if evidence_for is None else evidence_for(coverage.identity, coverage.selector))
+                _require(item.coverage == coverage and item.lineage.execution_id == demand.execution_id,
+                         "DECISION_EXECUTION_SCOPE_UNPROVEN")
+                if item.custody in ("EFFECT_RESERVED", "UNKNOWN"):
+                    gaps.add("DECISION_SOURCE_CUSTODY_UNRESOLVED")
+                yield {
+                    "source": asdict(coverage.identity), "selector": asdict(coverage.selector),
+                    "event": asdict(coverage), "in_decision_coverage": True,
+                    "lineage": item.lineage.code, "custody": item.custody,
+                    "payload_sha256": coverage.payload_sha256,
+                }
+                continue
             if coverage.identity.kind != _ISSUE:
                 continue
             item, = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
@@ -6565,9 +6889,10 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
     if _STANDING_EF02 in consent:
         scope = consent[_STANDING_EF02]
         fields = {"repository_id", "creator_id", "workflow_id", "title_prefix", "batch_prefix", "not_before"}
+        optional = {_COMPLETION_NOT_BEFORE} if project_only else set()
         if not project_only:
             fields.add("account_id")
-        _require(type(scope) is dict and scope.keys() == fields
+        _require(type(scope) is dict and fields <= scope.keys() <= fields | optional
             and all(_github_id(scope[key]) for key in ("repository_id", "creator_id", "workflow_id"))
             and type(scope["title_prefix"]) is str
             and re.fullmatch(r"\[EF02\] [ -~]{0,88}", scope["title_prefix"]) is not None
@@ -6575,7 +6900,20 @@ def _validate_ui_delivery(consent: object, *, project_only: bool = False) -> Non
             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}[-_]", scope["batch_prefix"]) is not None
             and (bool(scope["title_prefix"][7:].strip()) if project_only else _reference(scope["account_id"])),
             "STANDING_EF02_SCOPE_INVALID")
-        _timestamp(scope["not_before"])
+        not_before_ts = _timestamp(scope["not_before"])
+        if _COMPLETION_NOT_BEFORE in scope:
+            _require(
+                project_only
+                and all(scope[key] == value and type(scope[key]) is type(value)
+                        for key, value in _PROJECT_EF02_LEGACY_SELECTION.items())
+                and type(scope[_COMPLETION_NOT_BEFORE]) is str,
+                "STANDING_EF02_SCOPE_INVALID",
+            )
+            try:
+                completion_ts = _timestamp(scope[_COMPLETION_NOT_BEFORE])
+            except RegistrationBlocked:
+                raise RuntimeHold("STANDING_EF02_SCOPE_INVALID") from None
+            _require(completion_ts >= not_before_ts, "STANDING_EF02_SCOPE_INVALID")
         if _STANDING_ISSUE in consent and not project_only:
             _require(scope["account_id"] == consent[_STANDING_ISSUE]["account_id"],
                      "LOCAL_UI_STANDING_ACCOUNT_DRIFT")
@@ -6637,15 +6975,23 @@ class _ProjectDoorbell:
         }
         if continuation is not None:
             manifest["continuation"] = continuation
-            verify = ("Use the exact GitHub Issue and request digest to verify the owner request. "
-                      if continuation.get("provenance") == _ISSUE_EVIDENCE else
-                      "Use the exact GitHub refs to verify the original request, final result and current "
-                      "review, merge or successor state. ")
-            guidance = (verify + "For additional private context, use the authorized "
-                        "owner-local reader with the checkpoint and packet IDs. Read at most "
-                        f"{_CONTINUITY_PAGE_SIZE} rows per page and follow the returned cursor. "
-                        "Report HOLD when the action requires missing evidence. Preserve the original scope "
-                        "and owner constraints. Keep private material local. This wake grants no continuation authority.")
+            if continuation.get("provenance") == _WORKFLOW_COMPLETED_PROVENANCE:
+                guidance = (
+                    "Verify the exact GitHub workflow run and attempt, and recover the original work and current state. "
+                    "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
+                    "without gratuitous GitHub writes. Keep private material local. "
+                    "This wake is a notification only and grants no authority."
+                )
+            else:
+                verify = ("Use the exact GitHub Issue and request digest to verify the owner request. "
+                          if continuation.get("provenance") == _ISSUE_EVIDENCE else
+                          "Use the exact GitHub refs to verify the original request, final result and current "
+                          "review, merge or successor state. ")
+                guidance = (verify + "For additional private context, use the authorized "
+                            "owner-local reader with the checkpoint and packet IDs. Read at most "
+                            f"{_CONTINUITY_PAGE_SIZE} rows per page and follow the returned cursor. "
+                            "Report HOLD when the action requires missing evidence. Preserve the original scope "
+                            "and owner constraints. Keep private material local. This wake grants no continuation authority.")
         else:
             guidance = ("Request the exact checkpoint-bound WakeHub continuity pages through the authorized owner-local "
                         "reader. Use the execution, decision, checkpoint and packet IDs above. Read at most "
@@ -6670,9 +7016,16 @@ class _ProjectDoorbell:
         _require(_chrome_digest(reservation_id), code)
         if continuation is not None:
             manifest["continuation"] = cls._compact_continuation(continuation)
-        guidance = ("Verify the exact GitHub request and evidence. Read private context only via the "
-                    f"authorized checkpoint/packet reader ({_CONTINUITY_PAGE_SIZE} rows/page, returned cursor). "
-                    "HOLD if evidence or authority is missing; preserve scope. This wake grants no continuation authority.")
+        if continuation is not None and continuation.get("provenance") == _WORKFLOW_COMPLETED_PROVENANCE:
+            guidance = (
+                "Verify the exact GitHub workflow run and attempt, and recover the original work and current state. "
+                "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
+                "without gratuitous GitHub writes. This wake is a notification only and grants no authority."
+            )
+        else:
+            guidance = ("Verify the exact GitHub request and evidence. Read private context only via the "
+                        f"authorized checkpoint/packet reader ({_CONTINUITY_PAGE_SIZE} rows/page, returned cursor). "
+                        "HOLD if evidence or authority is missing; preserve scope. This wake grants no continuation authority.")
         text = "[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n" + guidance
         _require(len(text) <= 8192 and text.isascii() and "://" not in text and "](" not in text, code)
         return cls(binding, selection, reservation_id, text.encode("ascii"))
@@ -6683,13 +7036,40 @@ class _ProjectDoorbell:
         _require(type(preview) is dict and type(preview.get("objective_ref")) is str, code)
         root = re.escape(f"https://github.com/{REPOSITORY}")
         positive_id = r"([1-9][0-9]{0,18})"
-        issue_ref = re.fullmatch(rf"{root}/issues/{positive_id}", preview["objective_ref"])
-        _require(issue_ref is not None and _github_id(int(issue_ref[1])), code)
         provenance = preview.get("provenance")
         action = preview.get("next_action")
+        common = {"objective_ref", "next_action", "provenance"}
+        if provenance == _WORKFLOW_COMPLETED_PROVENANCE:
+            required = common | {"run_ref", "workflow_id", "workflow_path", "head_sha", "conclusion"}
+            _require(preview.keys() == required
+                     and action == "REVIEW"
+                     and type(preview["run_ref"]) is str
+                     and preview["objective_ref"] == preview["run_ref"], code)
+            run_ref = re.fullmatch(rf"{root}/actions/runs/{positive_id}/attempts/{positive_id}", preview["run_ref"])
+            _require(run_ref is not None, code)
+            run_id, run_attempt = map(int, run_ref.groups())
+            _require(_github_id(run_id) and _github_id(run_attempt)
+                     and _github_id(preview["workflow_id"])
+                     and _is_normalized_workflow_path(preview["workflow_path"])
+                     and type(preview["head_sha"]) is str
+                     and re.fullmatch(r"[0-9a-f]{40}", preview["head_sha"]) is not None
+                     and type(preview["conclusion"]) is str
+                     and preview["conclusion"] in _WORKFLOW_COMPLETED_CONCLUSIONS, code)
+            return {
+                "repository": REPOSITORY,
+                "run_id": run_id,
+                "run_attempt": run_attempt,
+                "workflow_id": preview["workflow_id"],
+                "workflow_path": preview["workflow_path"],
+                "head_sha": preview["head_sha"],
+                "conclusion": preview["conclusion"],
+                "provenance": provenance,
+                "next_action": action,
+            }
+        issue_ref = re.fullmatch(rf"{root}/issues/{positive_id}", preview["objective_ref"])
+        _require(issue_ref is not None and _github_id(int(issue_ref[1])), code)
         result = {"repository": REPOSITORY, "issue": int(issue_ref[1]), "provenance": provenance,
                   "next_action": action}
-        common = {"objective_ref", "next_action", "provenance"}
         if provenance == _ISSUE_EVIDENCE:
             _require(preview.keys() == common | {"request_sha256"} and action == "REVIEW"
                      and _chrome_digest(preview["request_sha256"]), code)
@@ -8387,7 +8767,7 @@ def _project_packet(txn: _SQLiteTransaction, demand: DecisionDemand) -> Continui
     try:
         journal._check_decision_source_custody(db, registration, demand, evidence_for=evidence_for)
         for coverage in demand.coverage:
-            if coverage.identity.kind == _ISSUE and any(
+            if coverage.identity.kind in (_ISSUE, _WORKFLOW_COMPLETED) and any(
                     item.custody in ("EFFECT_RESERVED", "UNKNOWN")
                     for item in evidence_for(coverage.identity, coverage.selector)):
                 return None
@@ -8541,7 +8921,13 @@ def _project_ef02_revision(source_key: str, action: str) -> str:
 
 
 def _project_ef02_scope(registration: Registration, scope: dict) -> str:
-    return digest([_PROJECT_WAKE, registration.marker, scope])
+    legacy = {key: value for key, value in scope.items() if key != _COMPLETION_NOT_BEFORE}
+    return digest([_PROJECT_WAKE, registration.marker, legacy])
+
+
+def _project_workflow_completion_scope(registration: Registration, scope: dict) -> str:
+    _require(type(scope) is dict and _COMPLETION_NOT_BEFORE in scope, "STANDING_EF02_SCOPE_INVALID")
+    return digest([_PROJECT_WAKE, _WORKFLOW_COMPLETED, registration.marker, scope])
 
 
 def _project_ef02_progress(db, registration: Registration, pin: str, structural: frozenset[str], *,
@@ -8561,7 +8947,7 @@ def _project_ef02_progress(db, registration: Registration, pin: str, structural:
     finished, assessed, pending, siblings = set(), set(), set(), set()
     for key, raw in db.execute("SELECT source_key, source_event FROM execution_source_events"):
         proof = _decode_unique(raw)
-        if proof.get("schema") == _PROJECT_ISSUE_PROOF or proof.get("repository") != REPOSITORY:
+        if proof.get("schema") in (_PROJECT_ISSUE_PROOF, _WORKFLOW_COMPLETED_PROOF) or proof.get("repository") != REPOSITORY:
             continue
         actions = proof["actions"]
         revisions = [(_project_ef02_revision(key, action["action_id"]), action["status"]) for action in actions]
@@ -8701,9 +9087,151 @@ def _admit_project_ef02(txn: _SQLiteTransaction, source: GitHubEventSource, even
             journal._record_decision_demand(db, registration, demand)
 
 
+def _project_workflow_completions_progress(
+    db, registration: Registration, scope: dict, *, execution: bool, decisions: bool,
+) -> tuple[set[tuple[int, int]], list[SourceIdentity]]:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_identities'").fetchone() is None:
+        return set(), []
+    admitted: set[tuple[int, int]] = set()
+    incomplete: list[SourceIdentity] = []
+    for source_key, _, raw_identity in db.execute("SELECT source_key, event_key, identity FROM source_identities"):
+        identity = SourceIdentity(**_decode_unique(raw_identity))
+        _require(identity.key == source_key, "JOURNAL_INVALID")
+        if identity.kind == _EF02 and identity.repository == REPOSITORY:
+            admitted.add((identity.object_id, identity.attempt))
+            continue
+        if (identity.kind != _WORKFLOW_COMPLETED or identity.repository != REPOSITORY
+                or identity.repository_id != scope["repository_id"]):
+            continue
+        complete = False
+        if execution and decisions:
+            req = _workflow_completion_request(identity)
+            req_row = db.execute("SELECT execution_id, contract FROM execution_requests WHERE request_key=?",
+                                 (req.key,)).fetchone()
+            if req_row is not None:
+                execution_id, saved_contract = req_row
+                _require(_execution_id(execution_id) and saved_contract == Journal._execution_contract(req),
+                         "EXECUTION_LINEAGE_INVALID")
+                obligation_key = digest(["wakehub-obligation.v1", execution_id,
+                                         _WORKFLOW_COMPLETED_CONSUMER, _WORKFLOW_COMPLETED_OBLIGATION])
+                for (decision_id,) in db.execute("SELECT decision_id FROM decision_demands WHERE obligation_key=?",
+                                                 (obligation_key,)):
+                    demand = Journal._read_decision_demand(db, decision_id)
+                    if (demand is not None and demand.obligation == _WORKFLOW_COMPLETED_OBLIGATION
+                            and any(item.identity == identity for item in demand.coverage)):
+                        complete = True
+                        break
+        if complete:
+            admitted.add((identity.object_id, identity.attempt))
+        elif execution and db.execute("SELECT 1 FROM execution_source_events WHERE source_key=?",
+                                      (identity.key,)).fetchone() is not None:
+            incomplete.append(identity)
+    return admitted, incomplete
+
+
+def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEvent, scope: dict) -> None:
+    journal, registration, identity = txn.journal, txn.registration, event.identity
+    request = _workflow_completion_request(identity)
+    selector = ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt))
+    scope_pin = _project_workflow_completion_scope(registration, scope)
+    coverage = DecisionCoverage(identity, event.payload.key(registration), selector, event.payload_sha256)
+    with txn.execution_write(decisions=True) as db:
+        execution_id = journal._admit_execution(db, request)
+        demand = DecisionDemand(
+            execution_id,
+            request.consumer,
+            _WORKFLOW_COMPLETED_OBLIGATION,
+            f"{scope_pin}:{identity.key}",
+            (coverage,),
+            "DECISION_NEEDED",
+        )
+        journal._record_decision_demand(db, registration, demand)
+
+
+def _stage_project_workflow_completions(chrome: _SupervisorChrome,
+                                        current_source: Callable[[], GitHubEventSource]) -> Result:
+    runtime = chrome.runtime
+    journal, registration = runtime.journal, runtime.registration
+    waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
+    if not journal.path.exists():
+        return replace(waiting, code="PROJECT_EF02_JOURNAL_ABSENT")
+    _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+    source = current_source()
+    authority = _StandingWakeAuthority(source, registration, journal.repository_root, runtime.path,
+                                       _snapshots((runtime.path, runtime.raw)), runtime.principal)
+    authority.revalidate_local()
+    scope = source.standing
+    pin = _project_workflow_completion_scope(registration, scope)
+    with journal._registered_snapshot(registration, runtime.principal) as (db, execution, decisions, _):
+        _require(db is not None, "JOURNAL_PROOF_MISSING")
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='standing_ef02_cursor'").fetchone()
+        _require(schema in (None, (_STANDING_CURSOR_TABLE,)), "JOURNAL_SCHEMA_INCOMPATIBLE")
+        saved = _read_standing_cursor(db) if schema else {}
+        admitted_runs, incomplete_generic = _project_workflow_completions_progress(
+            db, registration, scope, execution=execution, decisions=decisions)
+    start = saved if saved.get("scope") == pin else {"scope": pin, "page": 1, "offset": 0}
+    cursor = dict(start)
+    try:
+        selected = source.next_workflow_completion(cursor, admitted_runs)
+    except (RegistrationBlocked, TriggerBlocked, ProvenanceError, GitHubReadBlocked) as exc:
+        waiting = Result("HOLD", _safe_code(exc, "SOURCE_PROOF_MISSING"), registration.evidence_type)
+        selected = None
+    if selected is None and cursor == start and not incomplete_generic:
+        return waiting
+    with journal.locked(registration, execution_owner=runtime.principal) as (txn, data):
+        authority.revalidate_local()
+        _require(data.get("standing_ef02_cursor", {}) == saved, "STANDING_EF02_CURSOR_CHANGED")
+        _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+        if selected is not None:
+            authority.authorize(selected, registration)
+            identity, event = selected.identity, selected.payload
+            historical_ef02 = SourceIdentity(_EF02, identity.repository, identity.object_id, identity.attempt)
+            if historical_ef02.key not in data["source_identities"]:
+                key = event.key(registration)
+                encoded = asdict(event)
+                pin_source = (key, asdict(identity))
+                if identity.key in data["source_identities"]:
+                    _require(data["source_identities"][identity.key] == pin_source
+                             and data["events"].get(key, {}).get("event") == encoded,
+                             "EVENT_IDENTITY_DRIFT")
+                else:
+                    _require(key not in data["events"], "EVENT_IDENTITY_DRIFT")
+                    data["events"][key] = {"event": encoded, "status": "PENDING",
+                                           "code": _WORKFLOW_COMPLETED_ACCEPTED,
+                                           "history": ["PENDING"], "evidence": {}}
+                    data["source_identities"][identity.key] = pin_source
+                if txn.stage_execution_source(data, selected, source.verified_event):
+                    txn.write(data)
+                _admit_project_workflow_completion(txn, selected, scope)
+        elif incomplete_generic:
+            for identity in incomplete_generic:
+                raw_row = txn.connection.execute(
+                    "SELECT source_event FROM execution_source_events WHERE source_key=?",
+                    (identity.key,)).fetchone()
+                if raw_row is None:
+                    continue
+                stored, event_key, record, _ = journal._read_execution_source(
+                    txn.connection, identity, registration, raw_row[0])
+                proof = _decode_unique(raw_row[0])
+                if (stored == identity and proof["repository_id"] == scope["repository_id"]
+                        and _timestamp(proof["created_at"]) >= _timestamp(scope[_COMPLETION_NOT_BEFORE])):
+                    recovered = Event(**record["event"])
+                    _require(recovered.key(registration) == event_key, "EXECUTION_LINEAGE_INVALID")
+                    _admit_project_workflow_completion(
+                        txn, SourceEvent(identity, recovered.payload_sha256, recovered), scope)
+                    break
+        if cursor != saved:
+            authority.revalidate_local()
+            txn.write_standing_cursor(cursor)
+    return waiting
+
+
 def _stage_project_ef02(chrome: _SupervisorChrome, checked: dict[str, str],
                         current_source: Callable[[], GitHubEventSource]) -> Result:
     """Admit the exact owner-scoped request and assess its verified EF02 completion."""
+    scope = chrome.runtime.raw.get("ui_delivery", {}).get(_STANDING_EF02)
+    if type(scope) is dict and _COMPLETION_NOT_BEFORE in scope:
+        return _stage_project_workflow_completions(chrome, current_source)
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
     waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
@@ -8886,12 +9414,53 @@ def _project_ef02_can_resolve(txn: _SQLiteTransaction, demand: DecisionDemand) -
                    for table, condition, args in locked)
 
 
+def _current_project_workflow_completion_demand(
+    txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
+) -> bool:
+    if (not txn.registration.project_only
+            or demand.obligation != _WORKFLOW_COMPLETED_OBLIGATION
+            or demand.consumer != _WORKFLOW_COMPLETED_CONSUMER
+            or len(demand.coverage) != 1):
+        return False
+    scope = runtime.raw.get("ui_delivery", {}).get(_STANDING_EF02)
+    if type(scope) is not dict or _COMPLETION_NOT_BEFORE not in scope:
+        return False
+    coverage, = demand.coverage
+    identity = coverage.identity
+    if (identity.kind != _WORKFLOW_COMPLETED or identity.repository != REPOSITORY
+            or identity.repository_id != scope["repository_id"]):
+        return False
+    try:
+        scope_pin = _project_workflow_completion_scope(txn.registration, scope)
+        if demand.revision != f"{scope_pin}:{identity.key}":
+            return False
+        db, journal = txn.connection, txn.journal
+        saved = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                           (identity.key,)).fetchone()
+        if saved is None:
+            return False
+        stored, event_key, record, aliases = journal._read_execution_source(db, identity, txn.registration, saved[0])
+        if (stored != identity or event_key != coverage.event_key or coverage.selector not in aliases
+                or record["event"]["payload_sha256"] != coverage.payload_sha256):
+            return False
+        exec_request = journal._read_execution_request(db, demand.execution_id)
+        if exec_request != _workflow_completion_request(identity):
+            return False
+        proof = _decode_unique(saved[0])
+        return _timestamp(proof["created_at"]) >= _timestamp(scope[_COMPLETION_NOT_BEFORE])
+    except (RuntimeHold, RegistrationBlocked, ValueError, TypeError, KeyError):
+        return False
+
+
 def _current_project_ef02_demand(
     txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
     checked: dict[str, str], source: Callable[[], GitHubEventSource], *,
     issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] | None = None,
     allow_resolve: bool = True,
 ) -> bool:
+    if (demand.obligation == _WORKFLOW_COMPLETED_OBLIGATION
+            or any(coverage.identity.kind == _WORKFLOW_COMPLETED for coverage in demand.coverage)):
+        return _current_project_workflow_completion_demand(txn, runtime, demand)
     if demand.obligation != _PROJECT_EF02_OBLIGATION:
         return True
     if len(demand.coverage) != 1:
@@ -9080,6 +9649,10 @@ def _project_launch_has_fresh_source(txn: _SQLiteTransaction, demand: DecisionDe
                 _require(creation.issue_number == number, _LAUNCH_UNKNOWN)
                 ef02_issues[number] = creation
             creation = ef02_issues[number]
+        elif identity.kind == _WORKFLOW_COMPLETED and demand.obligation == _WORKFLOW_COMPLETED_OBLIGATION:
+            proof = _decode_unique(row[0])
+            _validate_workflow_completed_proof(proof, code=_LAUNCH_UNKNOWN)
+            return _timestamp(proof["created_at"]) > _timestamp(cutover)
         else:
             return False
         return creation is not None and _timestamp(creation.created_at) > _timestamp(cutover)
@@ -9380,6 +9953,8 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
         identity = coverage.identity
         if identity.repository != REPOSITORY:
             continue
+        if identity.kind == _WORKFLOW_COMPLETED and context["decision"]["obligation"] != _WORKFLOW_COMPLETED_OBLIGATION:
+            continue
         if identity.kind == _ISSUE and context["decision"]["obligation"] != _PROJECT_ISSUE_OBLIGATION:
             continue  # Keep Issue coverage out of existing EF02 preview commitments.
         stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
@@ -9389,6 +9964,20 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
         _require(event_key == coverage.event_key and coverage.selector in aliases
                  and record["event"]["payload_sha256"] == coverage.payload_sha256, "DECISION_SOURCE_UNVERIFIED")
         proof = _decode_unique(stored[0])
+        if identity.kind == _WORKFLOW_COMPLETED:
+            _require(Journal._read_execution_request(db, packet.execution_id) == _workflow_completion_request(identity),
+                     "DECISION_EXECUTION_SCOPE_UNPROVEN")
+            run_ref = f"https://github.com/{REPOSITORY}/actions/runs/{proof['run_id']}/attempts/{proof['run_attempt']}"
+            return {
+                "next_action": "REVIEW",
+                "objective_ref": run_ref,
+                "run_ref": run_ref,
+                "workflow_id": proof["workflow_id"],
+                "workflow_path": proof["workflow_path"],
+                "head_sha": proof["head_sha"],
+                "conclusion": proof["conclusion"],
+                "provenance": _WORKFLOW_COMPLETED_PROVENANCE,
+            }
         if identity.kind == _ISSUE:
             _require(proof.get("execution_id") == packet.execution_id and proof["hostops"] is None,
                      "DECISION_EXECUTION_SCOPE_UNPROVEN")
@@ -10155,14 +10744,28 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
                 old, snapshot = _read_owned_json_snapshot(path, root)
                 if expected_issue_config_predecessor is None:
                     _require(snapshot == expected_standing_ef02_predecessor, "LOCAL_CONFIG_CHANGED")
-                    updated = _decode_unique(payload.decode("ascii"))
+                    updated = _decode_unique(payload.decode("utf-8"))
                     consent = updated.get("ui_delivery", {})
                     _validate_ui_delivery(consent, project_only=True)
-                    _require(_PROJECT_WAKE in old and _STANDING_EF02 not in old["ui_delivery"]
-                             and _STANDING_EF02 in consent
-                             and dict(updated, ui_delivery={key: value for key, value in consent.items()
-                                                            if key != _STANDING_EF02}) == old,
-                             "PROJECT_EF02_SCOPE_CONFLICT")
+                    if _STANDING_EF02 in old.get("ui_delivery", {}):
+                        old_ef02 = old["ui_delivery"][_STANDING_EF02]
+                        new_ef02 = consent.get(_STANDING_EF02)
+                        _require(_PROJECT_WAKE in old and type(new_ef02) is dict
+                                 and _COMPLETION_NOT_BEFORE not in old_ef02
+                                 and _COMPLETION_NOT_BEFORE in new_ef02
+                                 and {key: value for key, value in new_ef02.items()
+                                      if key != _COMPLETION_NOT_BEFORE} == old_ef02
+                                 and _timestamp(new_ef02[_COMPLETION_NOT_BEFORE]) > _timestamp(old_ef02["not_before"])
+                                 and dict(updated, ui_delivery=dict(consent, **{_STANDING_EF02: old_ef02})) == old
+                                 and payload == _project_standing_ef02_completion_payload(
+                                     snapshot, new_ef02[_COMPLETION_NOT_BEFORE]),
+                                 "PROJECT_EF02_SCOPE_CONFLICT")
+                    else:
+                        _require(_PROJECT_WAKE in old and _STANDING_EF02 in consent
+                                 and _COMPLETION_NOT_BEFORE not in consent[_STANDING_EF02]
+                                 and dict(updated, ui_delivery={key: value for key, value in consent.items()
+                                                                if key != _STANDING_EF02}) == old,
+                                 "PROJECT_EF02_SCOPE_CONFLICT")
                 else:
                     before, params, approved = expected_issue_config_predecessor
                     _require(snapshot == before, "LOCAL_CONFIG_CHANGED")
@@ -10264,6 +10867,17 @@ def _project_agy_consent(agy: dict) -> dict:
     return consent
 
 
+def _project_standing_ef02_completion_payload(snapshot: bytes, approved: str) -> bytes:
+    text = snapshot.decode("utf-8")
+    root_start = text.index("{")
+    ui_start, _ = _project_json_member(text, root_start, "ui_delivery")
+    _, ef02_end = _project_json_member(text, ui_start, _STANDING_EF02)
+    tail = json.dumps({_COMPLETION_NOT_BEFORE: approved}, sort_keys=True)[1:-1]
+    payload = (text[:ef02_end - 1] + "," + tail + text[ef02_end - 1:]).encode("utf-8")
+    _require(len(payload) <= 131072, "LOCAL_CONFIG_INVALID")
+    return payload
+
+
 def _project_standing_ef02_delta(config: Path, root: Path, owner: tuple[Path, int, str], scope: dict, *,
                                  predecessor: str | None = None) -> tuple[bytes, bytes, str]:
     """Validate and serialize the only config delta permitted by protected deploy."""
@@ -10276,24 +10890,65 @@ def _project_standing_ef02_delta(config: Path, root: Path, owner: tuple[Path, in
              "PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
     _require(raw == runtime.raw, "LOCAL_CONFIG_CHANGED")
     consent = raw["ui_delivery"]
-    new_consent = dict(consent, **{_STANDING_EF02: scope})
-    _validate_ui_delivery(new_consent, project_only=True)
     existing = consent.get(_STANDING_EF02)
-    if existing is not None:
-        _require({key: value for key, value in existing.items() if key != "not_before"}
-                 == {key: value for key, value in scope.items() if key != "not_before"},
-                 "PROJECT_EF02_SCOPE_CONFLICT")
-        if predecessor is not None:
-            old_consent = {key: value for key, value in consent.items() if key != _STANDING_EF02}
-            _require(existing == scope and digest([str(config), dict(raw, ui_delivery=old_consent)]) == predecessor
-                     and snapshot == (json.dumps(raw, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii"),
-                     "LOCAL_CONFIG_CHANGED")
-        target, payload = raw, snapshot
+    is_generic = (
+        type(scope) is dict
+        and scope.keys() == {*_PROJECT_WORKFLOW_COMPLETION_SELECTION, "not_before"}
+        and all(scope[key] == value and type(scope[key]) is type(value)
+                for key, value in _PROJECT_WORKFLOW_COMPLETION_SELECTION.items())
+    )
+    if is_generic:
+        _require(type(scope.get("not_before")) is str, "STANDING_EF02_SCOPE_INVALID")
+        try:
+            approved_ts = _timestamp(scope["not_before"])
+        except RegistrationBlocked:
+            raise RuntimeHold("STANDING_EF02_SCOPE_INVALID") from None
+        _require(existing is not None, "PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+        _require(
+            all(existing.get(key) == value and type(existing.get(key)) is type(value)
+                for key, value in _PROJECT_EF02_LEGACY_SELECTION.items()),
+            "PROJECT_EF02_SCOPE_CONFLICT",
+        )
+        existing_ts = _timestamp(existing["not_before"])
+        if _COMPLETION_NOT_BEFORE in existing:
+            if predecessor is not None:
+                old_scope = {key: value for key, value in existing.items() if key != _COMPLETION_NOT_BEFORE}
+                old_consent = dict(consent, **{_STANDING_EF02: old_scope})
+                _require(
+                    existing[_COMPLETION_NOT_BEFORE] == scope["not_before"]
+                    and _timestamp(existing[_COMPLETION_NOT_BEFORE]) > existing_ts
+                    and digest([str(config), dict(raw, ui_delivery=old_consent)]) == predecessor,
+                    "LOCAL_CONFIG_CHANGED",
+                )
+            target, payload = raw, snapshot
+        else:
+            _require(approved_ts > existing_ts, "PROJECT_EF02_SCOPE_CONFLICT")
+            _require(predecessor is None or digest([str(config), raw]) == predecessor, "LOCAL_CONFIG_CHANGED")
+            updated_scope = dict(existing, **{_COMPLETION_NOT_BEFORE: scope["not_before"]})
+            new_consent = dict(consent, **{_STANDING_EF02: updated_scope})
+            _validate_ui_delivery(new_consent, project_only=True)
+            target = dict(raw, ui_delivery=new_consent)
+            payload = _project_standing_ef02_completion_payload(snapshot, scope["not_before"])
+            _require(_decode_unique(payload.decode("utf-8")) == target, "LOCAL_CONFIG_INVALID")
     else:
-        _require(predecessor is None or digest([str(config), raw]) == predecessor, "LOCAL_CONFIG_CHANGED")
-        target = dict(raw, ui_delivery=new_consent)
-        payload = (json.dumps(target, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
-        _require(len(payload) <= 131072, "LOCAL_CONFIG_INVALID")
+        new_consent = dict(consent, **{_STANDING_EF02: scope})
+        _validate_ui_delivery(new_consent, project_only=True)
+        _require(_COMPLETION_NOT_BEFORE not in scope, "STANDING_EF02_SCOPE_INVALID")
+        if existing is not None:
+            _require({key: value for key, value in existing.items() if key not in ("not_before", _COMPLETION_NOT_BEFORE)}
+                     == {key: value for key, value in scope.items() if key != "not_before"},
+                     "PROJECT_EF02_SCOPE_CONFLICT")
+            if predecessor is not None:
+                old_consent = {key: value for key, value in consent.items() if key != _STANDING_EF02}
+                _require(existing == scope and digest([str(config), dict(raw, ui_delivery=old_consent)]) == predecessor
+                         and snapshot == (json.dumps(raw, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii"),
+                         "LOCAL_CONFIG_CHANGED")
+            target, payload = raw, snapshot
+        else:
+            _require(predecessor is None or digest([str(config), raw]) == predecessor, "LOCAL_CONFIG_CHANGED")
+            target = dict(raw, ui_delivery=new_consent)
+            payload = (json.dumps(target, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
+            _require(len(payload) <= 131072, "LOCAL_CONFIG_INVALID")
     _require(runtime.journal.path.exists(), "PROJECT_EF02_JOURNAL_ABSENT")
     if predecessor is None or payload != snapshot:
         source = _compose_standing_ef02_source(replace(runtime, raw=target))

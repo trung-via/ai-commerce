@@ -17933,3 +17933,662 @@ def test_project_browser_generation_requires_live_unique_ipv4_listener(monkeypat
     else:
         with pytest.raises(r.RuntimeHold, match="CHROME_OBSERVATION_CHANGED"):
             r._check_project_browser_generation(snapshot, created, native_created=created + 1)
+
+
+def _workflow_completion_run(
+    run_id: int,
+    *,
+    attempt: int = 1,
+    workflow_id: int = 7001,
+    path: str = ".github/workflows/ci.yml",
+    head_sha: str | None = None,
+    created_at: str = "2026-12-09T01:00:00Z",
+    event: str = "push",
+    status: str = "completed",
+    conclusion: str | None = "success",
+    repository: dict | None = None,
+    head_repository: dict | None = None,
+    actor: dict | None = None,
+    display_title: str = "Arbitrary Workflow Title",
+):
+    repo = repository if repository is not None else {
+        "id": r._HOSTOPS_REPOSITORY_ID, "full_name": r.REPOSITORY, "default_branch": "main",
+        "owner": {"id": r._HOSTOPS_OWNER_ID, "login": "trung-via", "type": "User"},
+    }
+    return {
+        "id": run_id,
+        "run_attempt": attempt,
+        "workflow_id": workflow_id,
+        "path": path,
+        "head_sha": head_sha or hashlib.sha1(f"run:{run_id}:{attempt}".encode("ascii")).hexdigest(),
+        "created_at": created_at,
+        "updated_at": created_at,
+        "event": event,
+        "status": status,
+        "conclusion": conclusion,
+        "display_title": display_title,
+        "repository": repo,
+        "head_repository": head_repository if head_repository is not None else repo,
+        "actor": actor or {"id": r._HOSTOPS_OWNER_ID, "login": "trung-via", "type": "User"},
+    }
+
+
+@pytest.fixture
+def project_workflow_completion_ingress(flat05, monkeypatch):
+    f = flat05
+    i = f.i
+    api = f.sources.root_url
+    path = i["config_path"].with_name("project-workflow-completion.json")
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
+    registration = replace(i["registration"], binding=binding)
+    scope = dict(
+        r._PROJECT_EF02_LEGACY_SELECTION,
+        not_before="2026-11-15T00:00:00Z",
+        completion_not_before="2026-12-09T00:00:00Z",
+    )
+    raw = {
+        "schema": "WakeHubRuntimeR1.v1",
+        "registration": asdict(registration),
+        "journal": str(path.with_name("project-workflow.sqlite3")),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT, "standing_ef02": scope},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity()},
+    }
+
+    def reopen():
+        i["save"](path, raw)
+        return r._read_runtime_config(path, i["root"])
+
+    runtime = reopen()
+    assert runtime.registration.project_only and runtime.project.direct_project
+    with runtime.journal.locked(registration):
+        pass
+
+    repo = {
+        "id": r._HOSTOPS_REPOSITORY_ID, "full_name": r.REPOSITORY, "default_branch": "main",
+        "owner": {"id": r._HOSTOPS_OWNER_ID, "login": "trung-via", "type": "User"},
+    }
+    pages: dict[int, list[dict]] = {1: []}
+    attempts: dict[tuple[int, int], dict | Exception] = {}
+    calls: list[str] = []
+
+    def add_run(row: dict, *, page: int = 1, attempt_row: dict | Exception | None = None):
+        pages.setdefault(page, []).append(row)
+        key = (row["id"], row["run_attempt"])
+        attempts[key] = row if attempt_row is None else attempt_row
+        return row
+
+    def read_json(url, token, **kwargs):
+        assert token == "fixture-read-only-token"
+        calls.append(url)
+        if url == api:
+            return repo
+        prefix = f"{api}/actions/runs?per_page=10&page="
+        if url.startswith(prefix):
+            page = int(url[len(prefix):])
+            return {"workflow_runs": list(pages.get(page, []))}
+        match = re.fullmatch(re.escape(api) + r"/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)", url)
+        if match is not None:
+            key = (int(match[1]), int(match[2]))
+            value = attempts.get(key)
+            if isinstance(value, Exception):
+                raise value
+            if value is None:
+                raise r.GitHubReadBlocked("GITHUB_READ_FAILED")
+            return value
+        raise AssertionError(f"Unexpected GitHub API call for generic workflow completion: {url}")
+
+    monkeypatch.setenv("AI_COMMERCE_GITHUB_READ_TOKEN", "fixture-read-only-token")
+    monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json", staticmethod(read_json))
+
+    def tick():
+        chrome = SimpleNamespace(runtime=reopen(), stop=lambda: False)
+        return r._registered_result(lambda: r._run_project_wake(chrome, r.Result("HOLD", "CHROME_NOT_READY", "FIXTURE")))
+
+    delivery_seq = [0]
+
+    def deliver_next():
+        current = reopen()
+        sent = []
+        with current.journal.locked(current.registration, execution_owner=current.principal) as (txn, _):
+            db = txn.connection
+            has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
+            demand = packet = None
+            for (did,) in r._unreserved_project_demands(db, has_wakes):
+                candidate = current.journal._read_decision_demand(db, did)
+                if candidate is not None and candidate.classification == "DECISION_NEEDED":
+                    pkt = r._project_packet(txn, candidate)
+                    if pkt is not None:
+                        demand, packet = candidate, pkt
+                        break
+            assert demand is not None and packet is not None
+            delivery_seq[0] += 1
+            seq = delivery_seq[0]
+            doc = digest(f"doc:{seq}:{demand.decision_id}")
+            chat_url = f"https://chatgpt.com/g/{selection.project_id}/c/69000000-0000-8000-8000-{seq:012d}"
+
+            def fake_ui(*, binding, selection, message, revalidate, **kwargs):
+                sent.append(message)
+                if "capture" in kwargs:
+                    kwargs["capture"](r.cdp_doorbell.LocalUISurface(doc, 1000.0 + seq, ()))
+                    return r.cdp_doorbell.LocalUISendResult("READY")
+                if "before_send" in kwargs:
+                    if kwargs.get("before_stage") is not None:
+                        kwargs["before_stage"]()
+                    kwargs["before_send"]()
+                    return r.cdp_doorbell.LocalUISendResult(
+                        r._UI_TURN_OBSERVED, staged=True, chat_url=chat_url,
+                        turn_ref=r.cdp_doorbell._local_project_turn_ref(doc, chat_url, kwargs["reserved_payload_sha256"]),
+                    )
+                raise AssertionError(f"Unexpected adapter call: {kwargs}")
+
+            adapter = SimpleNamespace(project_decision_ui=fake_ui)
+            browser = (digest("scope"), digest("proc"), 100)
+            result = r._deliver_project_wake(
+                txn, adapter, selection, packet, None, lambda: None, browser, has_wakes, frozenset(),
+                guard_connected=lambda: None,
+            )
+            return demand, packet, result, sent[-1]
+
+    return SimpleNamespace(
+        runtime=runtime, raw=raw, path=path, selection=selection, registration=registration,
+        pages=pages, attempts=attempts, calls=calls, add_run=add_run, reopen=reopen,
+        tick=tick, deliver_next=deliver_next, api=api, repo=repo, i=i,
+    )
+
+
+def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_skips_ineligible(
+    project_workflow_completion_ingress,
+):
+    f = project_workflow_completion_ingress
+    journal, registration, owner = f.runtime.journal, f.registration, f.runtime.principal
+
+    # Seed an already-admitted historical EF02 run (run_id=800, attempt=1) so generic skips same run/attempt.
+    hist_id = r.SourceIdentity(r._EF02, r.REPOSITORY, 800, 1)
+    hist_proof = {
+        "schema": "ef02-completion.v1", "event_id": "ef02-completion-v1:" + "1" * 64,
+        "repository": r.REPOSITORY, "run_id": 800, "run_attempt": 1, "issue_number": 42,
+        "batch_id": "wake_hist", "source_sha": "a" * 40,
+        "actions": [{"action_id": "act1", "attempt_id": "att1", "status": "EXECUTOR_FAILED"}],
+    }
+    hist_event = r.Event(hist_proof["event_id"], "a" * 40, 1, digest(hist_proof), "GITHUB_AUTHENTICATED")
+    hist_source = r.SourceEvent(hist_id, hist_event.payload_sha256, hist_event)
+    with journal.locked(registration, execution_owner=owner) as (txn, data):
+        ek = hist_event.key(registration)
+        data["events"][ek] = {"event": asdict(hist_event), "status": "PENDING", "code": "EVENT_PENDING",
+                              "history": ["PENDING"], "evidence": {}}
+        data["source_identities"][hist_id.key] = (ek, asdict(hist_id))
+        assert txn.stage_execution_source(data, hist_source, hist_proof)
+        txn.write(data)
+
+    # Idle check: only repo GET + page=1 listing GET, zero workflow/issue/PR/artifact/job calls.
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert f.calls == [f.api, f"{f.api}/actions/runs?per_page=10&page=1"]
+    f.calls.clear()
+
+    bot = {"id": 41898282, "login": "github-actions[bot]", "type": "Bot"}
+    foreign_repo = {"id": 999999, "full_name": "other/fork"}
+    eligible_specs = [
+        ("ef02-arbitrary", _workflow_completion_run(
+            901, workflow_id=405242924, path=".github/workflows/ef02-batch.yml", event="issues",
+            conclusion="success", display_title="[UNRELATED] arbitrary-batch-999")),
+        ("ci-pr", _workflow_completion_run(
+            902, workflow_id=7002, path=".github/workflows/ci.yml", event="pull_request",
+            conclusion="success", actor=bot)),
+        ("merge-push", _workflow_completion_run(
+            903, workflow_id=7003, path=".github/workflows/merge.yaml", event="push",
+            conclusion="success")),
+        ("hostops-ok", _workflow_completion_run(
+            904, workflow_id=405242924, path=".github/workflows/issue-ingress.yml@refs/heads/main",
+            event="issue_comment", conclusion="success")),
+        ("hostops-fail", _workflow_completion_run(
+            905, workflow_id=405242924, path=".github/workflows/issue-ingress.yml",
+            event="issue_comment", conclusion="failure")),
+        ("cancelled-bot", _workflow_completion_run(
+            906, workflow_id=7004, path=".github/workflows/nightly.yml", event="schedule",
+            conclusion="cancelled", actor=bot)),
+    ]
+    ineligible = [
+        _workflow_completion_run(800, attempt=1, path=".github/workflows/issue-ingress.yml"),  # historical EF02 dup
+        _workflow_completion_run(950, conclusion="skipped"),  # skipped
+        _workflow_completion_run(951, status="in_progress", conclusion=None),  # running
+        _workflow_completion_run(952, status="queued", conclusion=None),  # queued
+        _workflow_completion_run(953, head_repository=foreign_repo),  # foreign fork
+        _workflow_completion_run(954, path="https://evil.example/a.yml"),  # malformed path URL
+        _workflow_completion_run(955, path=".github/workflows/../secrets.yml"),  # traversal
+        _workflow_completion_run(956, conclusion="unknown_value"),  # unknown conclusion
+        _workflow_completion_run(957, created_at="2026-12-08T23:59:59Z"),  # pre-cutover
+    ]
+    for _, row in eligible_specs:
+        f.add_run(row, page=1)
+    for row in ineligible[:4]:
+        f.add_run(row, page=1)
+    for row in ineligible[4:]:
+        f.add_run(row, page=2)
+
+    delivered_runs = []
+    for _ in range(len(eligible_specs)):
+        assert f.tick().code == "CHROME_NOT_READY"
+        demand, packet, result, message = f.deliver_next()
+        assert result.status == "UI_TURN_OBSERVED"
+        assert demand.obligation == r._WORKFLOW_COMPLETED_OBLIGATION
+        assert demand.consumer == r._WORKFLOW_COMPLETED_CONSUMER
+        assert message.isascii() and len(message) <= 8192 and "://" not in message and "](" not in message
+        header, payload_json, guidance = message.split("\n", 2)
+        assert header == "[AI COMMERCE PROJECT DECISION WAKE]"
+        manifest = json.loads(payload_json)
+        cont = manifest["continuation"]
+        assert cont.keys() == {
+            "repository", "run_id", "run_attempt", "workflow_id", "workflow_path",
+            "head_sha", "conclusion", "provenance", "next_action",
+        }
+        assert cont["repository"] == r.REPOSITORY
+        assert cont["provenance"] == r._WORKFLOW_COMPLETED_PROVENANCE
+        assert cont["next_action"] == "REVIEW"
+        assert "@" not in cont["workflow_path"]
+        assert "gratuitous GitHub writes" in guidance and "notification only" in guidance
+        delivered_runs.append((cont["run_id"], cont["run_attempt"], cont["workflow_path"], cont["conclusion"]))
+
+    assert delivered_runs == [
+        (901, 1, ".github/workflows/ef02-batch.yml", "success"),
+        (902, 1, ".github/workflows/ci.yml", "success"),
+        (903, 1, ".github/workflows/merge.yaml", "success"),
+        (904, 1, ".github/workflows/issue-ingress.yml", "success"),
+        (905, 1, ".github/workflows/issue-ingress.yml", "failure"),
+        (906, 1, ".github/workflows/nightly.yml", "cancelled"),
+    ]
+
+    # Subsequent scans skip all ineligible & duplicate runs and wrap cleanly without creating identities.
+    for _ in range(3):
+        assert f.tick().code == "PROJECT_DECISION_WAITING"
+
+    # Zero candidate/Issue/PR/artifact/job/workflow calls; skipped/ineligible never fetched attempt GET.
+    for url in f.calls:
+        assert all(bad not in url for bad in ("/issues", "/pulls", "/artifacts", "/jobs", "/git/", "/compare", "/actions/workflows/"))
+    for skipped_id in (800, 950, 951, 952, 953, 954, 955, 956, 957):
+        assert all(f"/runs/{skipped_id}/" not in url for url in f.calls)
+
+    with closing(sqlite3.connect(journal.path)) as db:
+        # 1 historical EF02 + 6 generic runs
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (7,)
+        assert db.execute("SELECT count(*) FROM execution_requests").fetchone() == (6,)
+        assert db.execute("SELECT count(*) FROM execution_attempts").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (6,)
+        assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (6,)
+
+    # Verify lineage code, request key/objective, and non-project transport rejection.
+    sample_id = r.SourceIdentity(r._WORKFLOW_COMPLETED, r.REPOSITORY, 901, 1, repository_id=r._HOSTOPS_REPOSITORY_ID)
+    evidence = journal.decision_source_evidence(registration, sample_id, principal=owner)
+    assert len(evidence) == 1
+    assert evidence[0].lineage.code == r._WORKFLOW_COMPLETED_LINEAGE
+    req = journal.execution_request(registration, evidence[0].lineage.execution_id, principal=owner)
+    assert req == r.ExecutionRequest(
+        f"github-run:{r._HOSTOPS_REPOSITORY_ID}:901:1",
+        f"https://github.com/{r.REPOSITORY}/actions/runs/901/attempts/1",
+        r._WORKFLOW_COMPLETED_CONSUMER,
+        r._WORKFLOW_COMPLETED_SLOT,
+    )
+    generic_event = r.Event("github-workflow-completed-v1:" + sample_id.key, "a" * 40, 1, "b" * 64, "GITHUB_AUTHENTICATED")
+    generic_source = r.SourceEvent(sample_id, generic_event.payload_sha256, generic_event)
+    with pytest.raises(r.RuntimeHold, match="^DOORBELL_REQUEST_DRIFT$"):
+        r.DoorbellRequest.for_event(generic_event, registration)
+    with pytest.raises(r.RuntimeHold, match="^DOORBELL_REQUEST_INVALID$"):
+        r.DoorbellRequest.for_source(generic_source, registration)
+
+    # Custody gate: RESERVED or UNKNOWN generic coverage cannot build a packet or pass custody check.
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        db = txn.connection
+        did, = db.execute("SELECT decision_id FROM decision_demands LIMIT 1").fetchone()
+        demand = journal._read_decision_demand(db, did)
+        cov = demand.coverage[0]
+        for bad_custody in ("EFFECT_RESERVED", "UNKNOWN"):
+            fake_ev = lambda _id, _sel, c=bad_custody: (
+                r.DecisionSourceEvidence(cov, r.ExecutionLineage(cov.selector, r._WORKFLOW_COMPLETED_LINEAGE, demand.execution_id), c),
+            )
+            with pytest.raises(r.RuntimeHold, match="^DECISION_SOURCE_CUSTODY_UNRESOLVED$"):
+                journal._check_decision_source_custody(db, registration, demand, evidence_for=fake_ev)
+
+
+def test_generic_workflow_completion_distinct_attempt_proof_failure_yield_and_backlog_over_1000(
+    project_workflow_completion_ingress,
+):
+    f = project_workflow_completion_ingress
+    journal, registration, owner = f.runtime.journal, f.registration, f.runtime.principal
+
+    # Attempt 1 succeeds, attempt 2 wakes distinctly once, mismatched/failed attempt yields to later run.
+    run_bad_missing = _workflow_completion_run(1001, attempt=1)
+    run_bad_mismatch = _workflow_completion_run(1002, attempt=1, conclusion="success")
+    run_good_later = _workflow_completion_run(1003, attempt=1, conclusion="failure")
+    f.add_run(run_bad_missing, page=1, attempt_row=r.GitHubReadBlocked("GITHUB_READ_FAILED"))
+    f.add_run(run_bad_mismatch, page=1, attempt_row=dict(run_bad_mismatch, conclusion="failure"))
+    f.add_run(run_good_later, page=1)
+
+    # Exact proof failures on 1001 & 1002 must defer without creating source identities and let 1003 wake!
+    assert f.tick().code == "CHROME_NOT_READY"
+    demand1, _, res1, _ = f.deliver_next()
+    assert res1.status == "UI_TURN_OBSERVED"
+    assert demand1.coverage[0].identity.object_id == 1003 and demand1.coverage[0].identity.attempt == 1
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM source_identities").fetchone() == (1,)
+
+    # Add distinct attempt 2 for run 1003 -> wakes once.
+    f.pages[1].insert(0, _workflow_completion_run(1003, attempt=2, conclusion="success"))
+    f.attempts[(1003, 2)] = f.pages[1][0]
+    # Advance cursor to wrap back to page 1.
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert f.tick().code == "CHROME_NOT_READY"
+    demand2, _, res2, _ = f.deliver_next()
+    assert res2.status == "UI_TURN_OBSERVED"
+    assert (demand2.coverage[0].identity.object_id, demand2.coverage[0].identity.attempt) == (1003, 2)
+
+    # Backlog > 1000 (page 101 & 102): unfiltered /actions/runs?per_page=10&page=101 works with no 1000 cap.
+    scope = f.raw["ui_delivery"][r._STANDING_EF02]
+    pin = r._project_workflow_completion_scope(registration, scope)
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_standing_cursor({"scope": pin, "page": 101, "offset": 0})
+    f.pages[101] = [_workflow_completion_run(2000 + k, status="in_progress", conclusion=None) for k in range(10)]
+    deep_run = _workflow_completion_run(3001, path=".github/workflows/deep.yml", conclusion="neutral")
+    f.pages[102] = [deep_run]
+    f.attempts[(3001, 1)] = deep_run
+    f.calls.clear()
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert f"{f.api}/actions/runs?per_page=10&page=101" in f.calls
+    assert all("&event=" not in url for url in f.calls)
+    assert f.tick().code == "CHROME_NOT_READY"
+    demand3, _, res3, _ = f.deliver_next()
+    assert res3.status == "UI_TURN_OBSERVED"
+    assert demand3.coverage[0].identity.object_id == 3001
+
+
+def test_generic_workflow_completion_crash_recovery_and_ambiguous_proof_preservation(
+    project_workflow_completion_ingress, monkeypatch,
+):
+    f = project_workflow_completion_ingress
+    journal, registration, owner = f.runtime.journal, f.registration, f.runtime.principal
+    run = _workflow_completion_run(1101, attempt=1, path=".github/workflows/ci.yml", conclusion="success")
+    f.add_run(run, page=1)
+
+    # 1. Crash after source row before demand/cursor.
+    with monkeypatch.context() as patch:
+        patch.setattr(r, "_admit_project_workflow_completion", lambda *a, **k: (_ for _ in ()).throw(SimulatedWakeHubCrash()))
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='decision_demands'").fetchone() is None
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='standing_ef02_cursor'").fetchone() is None
+        saved_proof_before = db.execute("SELECT source_event FROM execution_source_events").fetchone()[0]
+
+    # 2. Ambiguous proof for same (run_id, attempt) must preserve original, not rekey/overwrite.
+    tampered = dict(run, conclusion="failure")
+    f.pages[1][0] = tampered
+    f.attempts[(1101, 1)] = tampered
+    assert f.tick().code == "EVENT_IDENTITY_DRIFT"
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT source_event FROM execution_source_events").fetchone()[0] == saved_proof_before
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='decision_demands'").fetchone() is None
+
+    # 3. Restore exact proof and simulate crash after demand before cursor commit.
+    f.pages[1][0] = run
+    f.attempts[(1101, 1)] = run
+    with monkeypatch.context() as patch:
+        patch.setattr(r._SQLiteTransaction, "write_standing_cursor",
+                      lambda *a, **k: (_ for _ in ()).throw(SimulatedWakeHubCrash()))
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM execution_requests").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (1,)
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='standing_ef02_cursor'").fetchone() is None
+        first_did, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+
+    # 4. Next tick resumes existing demand without duplicating request/demand or rewriting unchanged head cursor.
+    assert f.tick().code == "CHROME_NOT_READY"
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM execution_requests").fetchone() == (1,)
+        assert db.execute("SELECT decision_id FROM decision_demands").fetchall() == [(first_did,)]
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='standing_ef02_cursor'").fetchone() is None
+
+    # 5. Launch cutover fence applies to generic demands via stored created_at.
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        demand = journal._read_decision_demand(txn.connection, first_did)
+        assert r._project_launch_has_fresh_source(txn, demand, "2026-12-09T00:59:59Z", {}, {}, lambda: None) is True
+        assert r._project_launch_has_fresh_source(txn, demand, "2026-12-09T01:00:00Z", {}, {}, lambda: None) is False
+        assert r._project_launch_has_fresh_source(txn, demand, "2026-12-09T02:00:00Z", {}, {}, lambda: None) is False
+
+    demand, _, result, _ = f.deliver_next()
+    assert demand.decision_id == first_did and result.status == "UI_TURN_OBSERVED"
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+
+
+def test_generic_cutover_preserves_legacy_demands_frozen_packets_unknown_and_advances_independent_generic(
+    project_workflow_completion_ingress,
+):
+    f = project_workflow_completion_ingress
+    journal, registration, owner = f.runtime.journal, f.registration, f.runtime.principal
+    scope = f.raw["ui_delivery"][r._STANDING_EF02]
+    legacy_scope = {k: v for k, v in scope.items() if k != r._COMPLETION_NOT_BEFORE}
+    # Legacy scope pin must be bit-for-bit identical before and after adding completion_not_before.
+    assert r._project_ef02_scope(registration, legacy_scope) == r._project_ef02_scope(registration, scope)
+    assert r._project_workflow_completion_scope(registration, scope) != r._project_ef02_scope(registration, scope)
+
+    # Seed legacy EF02 demands + frozen reservations (PRE_SEND, staged PRE_SEND, SEND_RESERVED/UNKNOWN, UI_TURN_OBSERVED)
+    # and a legacy UNCLASSIFIED demand.
+    legacy_pin = r._project_ef02_scope(registration, legacy_scope)
+    legacy_rows = []
+    browser = (digest("scope"), digest("proc"), 100)
+    with journal.locked(registration, execution_owner=owner) as (txn, data):
+        for idx, (phase, native_staging, compact_mode, classification) in enumerate([
+            ("PRE_SEND", False, False, "DECISION_NEEDED"),
+            ("PRE_SEND", True, True, "DECISION_NEEDED"),
+            ("SEND_RESERVED", True, True, "DECISION_NEEDED"),
+            ("UI_TURN_OBSERVED", True, True, "DECISION_NEEDED"),
+            (None, False, False, "UNCLASSIFIED"),
+        ], start=1):
+            run_id = 700 + idx
+            ident = r.SourceIdentity(r._EF02, r.REPOSITORY, run_id, 1)
+            proof = {
+                "schema": "ef02-completion.v1",
+                "event_id": "ef02-completion-v1:" + digest(f"legacy:{idx}"),
+                "repository": r.REPOSITORY, "run_id": run_id, "run_attempt": 1,
+                "issue_number": 500 + idx, "batch_id": f"wake_{idx}", "source_sha": "a" * 40,
+                "actions": [{"action_id": f"act{idx}", "attempt_id": f"att{idx}", "status": "EXECUTION_UNKNOWN"}],
+            }
+            ev = r.Event(proof["event_id"], "a" * 40, 1, digest(proof), "GITHUB_AUTHENTICATED")
+            se = r.SourceEvent(ident, ev.payload_sha256, ev)
+            ek = ev.key(registration)
+            data["events"][ek] = {"event": asdict(ev), "status": "PENDING", "code": "EVENT_PENDING",
+                                  "history": ["PENDING"], "evidence": {}}
+            data["source_identities"][ident.key] = (ek, asdict(ident))
+            assert txn.stage_execution_source(data, se, proof)
+            txn.write(data)
+            sel = r.ExecutionAlias("ef02_attempt", (r.REPOSITORY, f"wake_{idx}", f"act{idx}", f"att{idx}"))
+            run_alias = r.ExecutionAlias("github_run_attempt", (r.REPOSITORY, run_id, 1))
+            req = r.ExecutionRequest(f"ef02:{r._HOSTOPS_REPOSITORY_ID}:{500+idx}:{digest(idx)}:act{idx}",
+                                     f"https://github.com/{r.REPOSITORY}/issues/{500+idx}", "ef02", f"act{idx}")
+            with txn.execution_write(decisions=True) as db:
+                eid = journal._admit_execution(db, req)
+                journal._record_execution_attempt(db, r.ExecutionAttempt(eid, 1, sel, run_alias))
+                cov = r.DecisionCoverage(ident, ek, sel, ev.payload_sha256)
+                rev = f"{legacy_pin}:{r._project_ef02_revision(ident.key, f'act{idx}')}"
+                demand = r.DecisionDemand(eid, "ef02", r._PROJECT_EF02_OBLIGATION, rev, (cov,), classification)
+                journal._record_decision_demand(db, registration, demand)
+            if phase is None:
+                continue
+            packet = r._project_packet(txn, demand)
+            assert packet is not None
+            preview = r._project_wake_preview(txn.connection, registration, packet)
+            fmt = r._ProjectDoorbell.compact_for_packet if compact_mode else r._ProjectDoorbell.for_packet
+            req_doorbell = fmt(replace(registration.binding, chat_url=f.selection.project_url),
+                               f.selection, r._ProjectReservation.id_for(packet, f.selection), packet,
+                               continuation=preview)
+            payload_sha = r.bytes_digest(req_doorbell.canonical_bytes)
+            doc = digest(f"legacy-doc:{idx}")
+            if phase == "PRE_SEND" and not native_staging:
+                saved = r._ProjectReservation(f.selection, "PRE_SEND", payload_sha256=payload_sha)
+            elif phase == "PRE_SEND" and native_staging:
+                saved = r._ProjectReservation(f.selection, "PRE_SEND", document=doc, payload_sha256=payload_sha,
+                                              opening=True, native_staging=True, browser=browser)
+            elif phase == "SEND_RESERVED":
+                saved = r._ProjectReservation(f.selection, "SEND_RESERVED", document=doc, payload_sha256=payload_sha,
+                                              opening=True, native_staging=True, browser=browser)
+            else:
+                turn_ref = r.cdp_doorbell._local_project_turn_ref(doc, None, payload_sha)
+                saved = r._ProjectReservation(f.selection, "UI_TURN_OBSERVED", document=doc, turn_ref=turn_ref,
+                                              payload_sha256=payload_sha, opening=True, native_staging=True, browser=browser)
+            r._write_project_wake(txn, packet, saved, start=True, create_table=(idx == 1))
+            legacy_rows.append((demand, packet, saved, req_doorbell.canonical_bytes))
+
+    # Add a pre-cutover run (ignored) and a new post-cutover generic run (advances independently).
+    f.add_run(_workflow_completion_run(1201, created_at="2026-12-09T01:30:00Z", conclusion="success"), page=1)
+    f.add_run(_workflow_completion_run(1200, created_at="2026-12-08T23:59:59Z", conclusion="success"), page=1)
+
+    # New generic run admits and delivers without touching legacy demands, frozen packets, or UNKNOWN.
+    assert f.tick().code == "CHROME_NOT_READY"
+    generic_demand, generic_packet, result, _ = f.deliver_next()
+    assert result.status == "UI_TURN_OBSERVED"
+    assert generic_demand.coverage[0].identity.object_id == 1201
+
+    with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+        for demand, packet, saved, expected_bytes in legacy_rows:
+            reconstructed = r._project_request(db, registration, packet, saved)
+            assert reconstructed.canonical_bytes == expected_bytes
+        # Historical UNCLASSIFIED demand remained UNCLASSIFIED and un-rearmed.
+        unclassified = db.execute(
+            "SELECT count(*) FROM decision_demands WHERE json_extract(contract, '$.classification')='UNCLASSIFIED'"
+        ).fetchone()[0]
+        assert unclassified == 1
+        # Pre-cutover run 1200 was not replayed (5 legacy + 1 generic = 6 total source rows).
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (6,)
+        # Historical SEND_RESERVED row remains preserved in SEND_RESERVED phase.
+        assert db.execute(
+            "SELECT count(*) FROM project_wakes WHERE json_extract(record, '$.phase')='SEND_RESERVED'"
+        ).fetchone() == (1,)
+        # Generic packet reconstructs cleanly too.
+        chat_id, raw_rec = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
+                                      (generic_demand.decision_id,)).fetchone()
+        generic_saved = r._ProjectReservation.read(raw_rec, chat_id)
+        generic_req = r._project_request(db, registration, generic_packet, generic_saved)
+        assert r.bytes_digest(generic_req.canonical_bytes) == generic_saved.payload_sha256
+    r._verify_project_journal(f.reopen(), cold_project_start=True, frozen_send_custody=lambda: True)
+
+
+def test_project_workflow_completion_scope_delta_validation_predecessor_and_non_normalization(
+    synthetic_project_activation, monkeypatch,
+):
+    from ai_commerce.hostops_v3.personal import _PROJECT_EF02_SELECTION, _PROJECT_WORKFLOW_COMPLETION_SELECTION
+
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    assert r._compose_supervisor_chrome(runtime, lambda: False).run_once(start_after=0).code == "CHROME_OWNED"
+    monkeypatch.setenv("AI_COMMERCE_GITHUB_READ_TOKEN", "fixture-project-credential")
+    repo = f"{r._API}/repos/{r.REPOSITORY}"
+    responses = {
+        repo: {"full_name": r.REPOSITORY, "id": r._HOSTOPS_REPOSITORY_ID, "default_branch": "main",
+               "owner": {"id": r._HOSTOPS_OWNER_ID, "login": "trung-via"}},
+        f"{repo}/actions/workflows/{r._HOSTOPS_WORKFLOW_ID}": {
+            "id": r._HOSTOPS_WORKFLOW_ID, "path": ".github/workflows/issue-ingress.yml", "state": "active"},
+    }
+    monkeypatch.setattr(r.GitHubRestArtifactAuthority, "_read_json",
+                        staticmethod(lambda url, token, **kwargs: responses[url]))
+
+    # 1. Generic activation requires existing legacy standing_ef02.
+    generic_scope = dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, not_before="2026-12-09T00:00:01Z")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_EF02_EXISTING_PROJECT_REQUIRED$"):
+        r._project_standing_ef02_delta(f.config, f.root, f.owner, generic_scope)
+
+    # 2. Legacy activation installs standing_ef02 without completion_not_before.
+    legacy_scope = dict(_PROJECT_EF02_SELECTION, not_before="2026-12-04T00:00:01Z")
+    old, target_legacy, _ = r._project_standing_ef02_delta(f.config, f.root, f.owner, legacy_scope)
+    assert r._COMPLETION_NOT_BEFORE not in json.loads(target_legacy)["ui_delivery"]["standing_ef02"]
+    r._install_project_file(f.config, f.root, f.owner[2], target_legacy, lambda: None,
+                            expected_standing_ef02_predecessor=old)
+
+    # Rewrite with custom non-normalized formatting (indented, unsorted keys) to prove no unrelated byte normalization!
+    pretty = json.dumps(json.loads(target_legacy), indent=2, sort_keys=False).encode("utf-8") + b"\n"
+    f.config.write_bytes(pretty)
+    before_generic_digest = r._deployment_config(f.config, f.root, f.owner)[0]
+
+    # 3. Cutoff <= original not_before rejected on first activation.
+    for stale in ("2026-12-04T00:00:01Z", "2026-12-04T00:00:00Z"):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_EF02_SCOPE_CONFLICT$"):
+            r._project_standing_ef02_delta(f.config, f.root, f.owner,
+                                           dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, not_before=stale))
+
+    # 4. Valid first generic activation splices ONLY completion_not_before without normalizing unrelated bytes.
+    snap, payload, after_digest = r._project_standing_ef02_delta(f.config, f.root, f.owner, generic_scope)
+    assert snap == pretty and payload != snap
+    assert b'\n  "schema": "WakeHubRuntimeR1.v1"' in payload  # formatting preserved verbatim
+    assert json.loads(payload)["ui_delivery"]["standing_ef02"] == dict(
+        legacy_scope, completion_not_before=generic_scope["not_before"])
+    r._install_project_file(f.config, f.root, f.owner[2], payload, lambda: None,
+                            expected_standing_ef02_predecessor=snap)
+    assert f.config.read_bytes() == payload
+
+    # 5. Recovery after publish requires exact original cutoff & exact predecessor hash.
+    assert r._project_standing_ef02_delta(f.config, f.root, f.owner, generic_scope,
+                                          predecessor=before_generic_digest) == (payload, payload, after_digest)
+    with pytest.raises(r.RuntimeHold, match="^LOCAL_CONFIG_CHANGED$"):
+        r._project_standing_ef02_delta(f.config, f.root, f.owner,
+                                       dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, not_before="2026-12-09T00:05:00Z"),
+                                       predecessor=before_generic_digest)
+    with pytest.raises(r.RuntimeHold, match="^LOCAL_CONFIG_CHANGED$"):
+        r._project_standing_ef02_delta(f.config, f.root, f.owner, generic_scope, predecessor="0" * 64)
+
+    # 6. Repeated generic selection retains original cutoff; legacy selection never downgrades it.
+    later_generic = dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, not_before="2026-12-10T00:00:00Z")
+    assert r._project_standing_ef02_delta(f.config, f.root, f.owner, later_generic) == (payload, payload, after_digest)
+    later_legacy = dict(_PROJECT_EF02_SELECTION, not_before="2026-12-10T00:00:00Z")
+    assert r._project_standing_ef02_delta(f.config, f.root, f.owner, later_legacy) == (payload, payload, after_digest)
+
+    # 7. _validate_ui_delivery rejects completion_not_before on non-project or invalid legacy shapes.
+    base_consent = {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT,
+                    "standing_ef02": dict(legacy_scope, completion_not_before="2026-12-04T00:00:01Z")}
+    r._validate_ui_delivery(base_consent, project_only=True)  # >= not_before permitted in validation
+    with pytest.raises(r.RuntimeHold, match="^STANDING_EF02_SCOPE_INVALID$"):
+        r._validate_ui_delivery(
+            dict(base_consent, standing_ef02=dict(legacy_scope, completion_not_before="2026-12-04T00:00:00Z")),
+            project_only=True)
+    with pytest.raises(r.RuntimeHold, match="^STANDING_EF02_SCOPE_INVALID$"):
+        r._validate_ui_delivery(
+            dict(base_consent, standing_ef02=dict(legacy_scope, batch_prefix="other_",
+                                                  completion_not_before="2026-12-09T00:00:00Z")),
+            project_only=True)
+    non_project_consent = {
+        "schema": r._UI_DELIVERY_SCHEMA, "chat_target": "https://chatgpt.com/c/69000000-0000-8000-8000-000000000001",
+        "transport": r._PLAYWRIGHT, "grants": [],
+        "standing_ef02": dict(legacy_scope, account_id="acc", completion_not_before="2026-12-09T00:00:00Z"),
+    }
+    with pytest.raises(r.RuntimeHold, match="^STANDING_EF02_SCOPE_INVALID$"):
+        r._validate_ui_delivery(non_project_consent, project_only=False)
+
+    # 8. _bound_hostops_request accepts exact legacy and exact generic selector, rejects invalid variants.
+    binding = r._OwnerDecisionBinding(
+        r.SourceIdentity(r._ISSUE, r.REPOSITORY, 77, repository_id=r._HOSTOPS_REPOSITORY_ID),
+        19, r._HOSTOPS_OWNER_ID, "a" * 32, "b" * 64, "c" * 64, "ef02", "d" * 64,
+    )
+    for valid_sel in (_PROJECT_EF02_SELECTION, _PROJECT_WORKFLOW_COMPLETION_SELECTION):
+        issue = {"title": "[HOSTOPS WRITE] scope", "body": json.dumps({
+            "schema": "ai-commerce.personal-hostops.v1",
+            "operation": "deploy_wakehub_supervisor",
+            "parameters": {"standing_ef02": valid_sel},
+        })}
+        assert r._bound_hostops_request(issue, binding) == ("deploy_wakehub_supervisor", {"standing_ef02": valid_sel})
+    for bad_sel in (
+        dict(_PROJECT_EF02_SELECTION, title_prefix="[EF02] "),
+        dict(_PROJECT_EF02_SELECTION, batch_prefix=""),
+        dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, batch_prefix="other_"),
+        dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, workflow_id=1),
+        dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, completion_not_before="2026-12-09T00:00:00Z"),
+    ):
+        issue = {"title": "[HOSTOPS WRITE] scope", "body": json.dumps({
+            "schema": "ai-commerce.personal-hostops.v1",
+            "operation": "deploy_wakehub_supervisor",
+            "parameters": {"standing_ef02": bad_sel},
+        })}
+        with pytest.raises(r.RuntimeHold, match="^HOSTOPS_REQUEST_SCOPE_UNPROVEN$"):
+            r._bound_hostops_request(issue, binding)

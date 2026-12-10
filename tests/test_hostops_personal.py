@@ -8396,6 +8396,99 @@ $out | ConvertTo-Json -Compress
         self.publish_delta.assert_not_called()
         self.launch.assert_not_called()
 
+    def test_project_workflow_completion_selector_parse_event_and_deploy_lifecycle(self):
+        journal, legacy_scope = self.stage_project_ef02_deployment()
+        generic_sel = dict(hostops._PROJECT_WORKFLOW_COMPLETION_SELECTION)
+
+        # 1. Source-level parse_event accepts exact legacy and exact broad selector, rejects all invalid variants.
+        for valid_sel in (hostops._PROJECT_EF02_SELECTION, generic_sel):
+            parsed = hostops.parse_event(event("write", self.op, {"standing_ef02": valid_sel}), "write")
+            self.assertEqual(parsed["parameters"], {"standing_ef02": valid_sel})
+        for bad_params in (
+            {"standing_ef02": dict(hostops._PROJECT_EF02_SELECTION, title_prefix="[EF02] ")},
+            {"standing_ef02": dict(hostops._PROJECT_EF02_SELECTION, batch_prefix="")},
+            {"standing_ef02": dict(generic_sel, batch_prefix="any_")},
+            {"standing_ef02": dict(generic_sel, title_prefix="[EF02] [OTHER] ")},
+            {"standing_ef02": dict(generic_sel, repository_id=1)},
+            {"standing_ef02": dict(generic_sel, creator_id=1)},
+            {"standing_ef02": dict(generic_sel, workflow_id=1)},
+            {"standing_ef02": dict(generic_sel, workflow_id=True)},
+            {"standing_ef02": dict(generic_sel, completion_not_before="2026-12-09T00:00:01Z")},
+            {"standing_ef02": {k: v for k, v in generic_sel.items() if k != "batch_prefix"}},
+            {"standing_ef02": generic_sel, "extra": True},
+            {"standing_ef02": "invalid"},
+        ):
+            with self.subTest(bad_params=bad_params), self.assertRaisesRegex(hostops.Denied, "INVALID_PARAMETERS"):
+                hostops.parse_event(event("write", self.op, bad_params), "write")
+
+        # 2. Generic activation before legacy standing_ef02 exists is rejected without mutating config.
+        before_no_legacy = self.config.read_bytes(), journal.read_bytes(), dict(self.values)
+        self.approval["issue"]["body"] = event("write", self.op, {"standing_ef02": generic_sel})["issue"]["body"]
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
+        self.assertEqual((self.config.read_bytes(), journal.read_bytes(), self.values), before_no_legacy)
+
+        # 3. Install legacy standing_ef02 with non-normalized formatting to verify unrelated bytes are preserved.
+        legacy_raw = json.loads(self.config.read_bytes())
+        legacy_raw["ui_delivery"]["standing_ef02"] = legacy_scope
+        pretty_legacy = json.dumps(legacy_raw, indent=2, sort_keys=False).encode("utf-8") + b"\n"
+        self.config.write_bytes(pretty_legacy)
+        self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+        self.prior.update(config=str(self.config), config_digest=self.config_pin, comment=1000)
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=self.runtime._OPERATIONAL_TICK_V1)
+
+        # 4. Old/equal cutoff (<= legacy not_before) is rejected without mutating config.
+        self.approval["comment"].update(id=1001, created_at=legacy_scope["not_before"],
+                                        updated_at=legacy_scope["not_before"])
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFLICT")
+        self.assertEqual(self.config.read_bytes(), pretty_legacy)
+
+        # 5. Fresh explicit generic activation: interrupted publication -> rejected wrong comment -> attempt 2 recovery.
+        cutoff = "2026-12-09T00:00:01Z"
+        self.approval["comment"].update(id=1001, created_at=cutoff, updated_at=cutoff)
+        journal_before = journal.read_bytes()
+
+        def interrupt(*args, **kwargs):
+            self.publish_project_ef02_delta(*args, **kwargs)
+            raise OSError("offline interruption after generic config publication")
+
+        self.publish_delta.side_effect = interrupt
+        self.assertNotEqual(self.dispatch()["status"], "OBSERVED")
+        published = self.config.read_bytes()
+        self.assertIn(b'\n  "schema": "WakeHubRuntimeR1.v1"', published)
+        self.assertEqual(json.loads(published)["ui_delivery"]["standing_ef02"],
+                         dict(legacy_scope, completion_not_before=cutoff))
+        self.assertEqual(journal.read_bytes(), journal_before)
+        self.launch.assert_not_called()
+
+        reserved = dict(self.values)
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_APPROVAL_UNVERIFIED")
+        self.assertEqual(self.values, reserved)
+        self.approval["comment"]["id"] -= 1
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual(json.loads(self.values["Run"])["config_digest"], self.config_pin)
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+
+        # 6. Repeated generic selection retains original cutoff; legacy selection never downgrades it.
+        self.env["GITHUB_RUN_ATTEMPT"] = "1"
+        self.approval["comment"].update(id=1002, created_at="2026-12-10T00:00:01Z", updated_at="2026-12-10T00:00:01Z")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual((self.config.read_bytes(), journal.read_bytes()), (published, journal_before))
+
+        self.approval["issue"]["body"] = event(
+            "write", self.op, {"standing_ef02": hostops._PROJECT_EF02_SELECTION})["issue"]["body"]
+        self.approval["comment"].update(id=1003, created_at="2026-12-10T01:00:01Z", updated_at="2026-12-10T01:00:01Z")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual(self.config.read_bytes(), published)
+        self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"]["completion_not_before"],
+                         cutoff)
+        self.stop_effect.assert_called_once()
+        self.publish_delta.assert_called_once()
+        self.launch.assert_called_once()
+
     def test_project_next_source_preserves_native_reservation_and_unrelated_unknown_history(self):
         journal, _, _ = self.stage_same_source_project_transition()
         _, legacy = self.stage_project_transition_journals(journal)
