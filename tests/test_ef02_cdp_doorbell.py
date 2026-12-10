@@ -29,6 +29,199 @@ BIND = ResolvedBinding(
 )
 
 
+@pytest.mark.parametrize("case", [
+    "closed", "changed-sample", "recheck-busy", "last", "missing", "wrong-context", "wrong-target",
+    "wrong-document", "navigated", "revoked", "bad-ref", "bad-payload", "close-error",
+    "rejected-close", "unconfirmed-close",
+])
+def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_target(monkeypatch, case):
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = replace(BIND, chat_url=selection.project_url)
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nfixture"
+    payload = hashlib.sha256(message.encode("ascii")).hexdigest()
+    context_id, target_id, clock = "a" * 32, "b" * 32, 1234
+    document = hashlib.sha256(f"{context_id}:{target_id}:{float(clock).hex()}".encode("ascii")).hexdigest()
+    tab = doorbell._FreshProjectTab(context_id, target_id, document)
+    route = selection.project_url
+    ref = doorbell._local_project_turn_ref(document, None, payload)
+    samples, closes, checks, attaches, close_reads = [], [], [], [], []
+    other = SimpleNamespace(target="c" * 32, url="about:blank")
+    page = SimpleNamespace(target="d" * 32 if case == "wrong-target" else target_id,
+                           url=OTHER if case == "navigated" else route)
+    context = SimpleNamespace(pages=[other, page])
+    if case == "last":
+        context.pages.remove(other)
+    if case == "missing":
+        context.pages.remove(page)
+
+    def evaluate(script, args=None):
+        if script == doorbell._DOCUMENT_CLOCK:
+            return clock + (case == "wrong-document")
+        assert script == doorbell._PROJECT_TERMINAL_REPLY
+        assert args["text"] == message and args["pinnedNativeReadback"] and args["url"] == route
+        samples.append(script)
+        if case == "recheck-busy" and len(samples) == 2:
+            return None
+        return ("f" if case == "changed-sample" else "e") * 64
+
+    def close(method, params=None):
+        if method == "Target.getTargets":
+            return {"targetInfos": [{"targetId": candidate.target} for candidate in context.pages]}
+        assert (method, params) == ("Target.closeTarget", {"targetId": page.target})
+        closes.append(page)
+        if case != "unconfirmed-close":
+            context.pages.remove(page)
+        if case == "close-error":
+            raise RuntimeError("fixture lost the close reply")
+        return {"success": case != "rejected-close"}
+
+    def is_closed():
+        close_reads.append(page)
+        return page not in context.pages
+
+    page.evaluate, page.is_closed = evaluate, is_closed
+
+    def session(candidate):
+        info = dict(type="page", targetId=candidate.target, url=candidate.url,
+                    browserContextId="0" * 32 if case == "wrong-context" else context_id)
+        return SimpleNamespace(send=lambda _: {"targetInfo": info}, detach=lambda: None)
+
+    context.new_cdp_session = session
+
+    @contextmanager
+    def browser(endpoint):
+        attaches.append(endpoint)
+        yield SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: SimpleNamespace(
+            send=close, detach=lambda: None))
+
+    def revalidate():
+        checks.append(True)
+        if case == "revoked" and len(checks) == 2:
+            raise ValueError("fixture custody revoked")
+
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    adapter = LocalChromeDoorbellAdapter(inventory=SimpleNamespace(_browser=browser), allow_submit=True)
+    result = adapter._cleanup_project_tab(
+        binding=binding, selection=selection, tab=tab, route=route,
+        message=message + (" changed" if case == "bad-payload" else ""), payload_sha256=payload,
+        turn_ref="other" if case == "bad-ref" else ref, previous="e" * 64, revalidate=revalidate)
+    if case == "closed":
+        assert result == ("CLOSED", None) and len(samples) == 2 and context.pages == [other]
+    elif case == "changed-sample":
+        assert result == ("WAIT", "f" * 64) and len(samples) == 1
+    elif case in {"last", "recheck-busy"}:
+        assert result == ("WAIT", None) and len(samples) == (0 if case == "last" else 2)
+    else:
+        assert result == ("RETIRED", None)
+    attempted = [page] if case in {"closed", "close-error", "rejected-close", "unconfirmed-close"} else []
+    assert closes == attempted and close_reads == ([page] if case == "close-error" else [])
+    assert len(attaches) == (0 if case in {"bad-ref", "bad-payload"} else 1)
+
+
+def test_project_terminal_dom_requires_exact_user_visible_reply_controls_and_quiet_composer():
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js not installed")
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    program = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {webcrypto} = require('node:crypto');
+const {script, args} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const style = () => ({visibility:'visible', display:'block', opacity:'1', pointerEvents:'auto'});
+function element(attrs = {}, parent = null, text = '') {
+  return {
+    parentElement:parent, textContent:text, innerText:text, childNodes:[],
+    getAttribute:key=>attrs[key] ?? null, hasAttribute:key=>key in attrs,
+    getClientRects:()=>[1], getBoundingClientRect:()=>({left:0, top:0, width:4, height:4}),
+    closest:selector=>selector === 'main' ? main : null,
+    contains(node) {
+      for (; node; node = node.parentElement) if (node === this) return true;
+      return false;
+    },
+    querySelectorAll:()=>[], querySelector:()=>null, matches:()=>false,
+  };
+}
+let main;
+async function probe(caseName) {
+  main = element();
+  const user = element({'data-turn':'user'}, main);
+  const reply = element({'data-turn':'assistant'}, main);
+  const other = element({'data-turn':'user'}, main);
+  const bubble = element({'data-user-message-bubble':''}, user,
+    caseName === 'wrong-user' ? args.text + ' other' : args.text);
+  bubble.matches = selector => selector === '[data-user-message-bubble]';
+  const message = element({'data-message-author-role':'assistant','data-message-id':'reply-id'},
+    caseName === 'wrong-assistant' ? user : reply);
+  const body = element({}, message, caseName === 'empty' ? '  ' :
+    (caseName === 'changed' ? 'A changed answer' : 'A terminal answer'));
+  message.querySelectorAll = selector => selector === '.markdown' ? [body] : [];
+  const form = element();
+  form.tagName = 'FORM';
+  const composer = element({}, form, caseName === 'draft' ? 'human text' : '');
+  composer.isContentEditable = true;
+  const controls = new Map(['copy-turn-action-button', 'good-response-turn-action-button',
+    'bad-response-turn-action-button'].map(id => [`button[data-testid="${id}"]`, element({}, reply)]));
+  reply.querySelectorAll = selector => {
+    if (caseName === 'incomplete' && selector.includes('good-response')) return [];
+    const control = controls.get(selector);
+    if (!control) return [];
+    if (caseName === 'ambiguous' && selector.includes('copy-turn')) return [control, element({}, reply)];
+    if (caseName === 'hidden-control' && selector.includes('copy-turn')) control.getClientRects = () => [];
+    return [control];
+  };
+  const roles = caseName === 'only-user' ? [bubble] : [bubble, message];
+  const busy = {thinking:'thinking', tool:'tool-call', streaming:'data-is-streaming',
+                busy:'aria-busy', stop:'stop-button'};
+  const document = {
+    readyState:'complete', hasFocus:()=>caseName === 'focused', activeElement:composer,
+    elementFromPoint:()=>composer,
+    querySelectorAll(selector) {
+      if (selector === 'main') return [main];
+      if (selector === args.composer || selector === '[contenteditable], textarea') return [composer];
+      if (selector === 'main article[data-turn]') {
+        if (caseName === 'only-user') return [user];
+        return caseName === 'later-user' ? [user,reply,other] : [user,reply];
+      }
+      if (selector.startsWith('main [data-message-author-role],')) return roles;
+      if (selector === 'main [data-user-message-bubble]') return [bubble];
+      if (selector === '[data-message-id], [data-turn-id]') return [message];
+      if (selector === 'input[type="file"]' && caseName === 'attachment') return [{files:[{}]}];
+      if (busy[caseName] && selector.includes(busy[caseName])) return [element()];
+      return [];
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  };
+  const location = {href:args.url, origin:'https://chatgpt.com'};
+  const performance = {timeOrigin:args.documentClock};
+  return new Function('document','location','performance','getComputedStyle','crypto','args',
+    'return ('+script+')(args)')(document,location,performance,style,webcrypto,args);
+}
+(async () => {
+  const positive = await probe('terminal');
+  assert.match(positive, /^[a-f0-9]{64}$/);
+  assert.equal(await probe('terminal'), positive);
+  assert.notEqual(await probe('changed'), positive);
+  for (const fault of ['only-user','wrong-user','wrong-assistant','empty','incomplete','ambiguous','hidden-control',
+    'thinking','tool','streaming','busy','stop','draft','attachment','later-user','focused']) {
+    assert.equal(await probe(fault), null, fault);
+  }
+})().catch(error=>{ console.error(error); process.exitCode=1; });
+"""
+    args = {**doorbell._ARGS, **selection.page_witness(), "url": selection.project_url,
+            "text": "[AI COMMERCE PROJECT DECISION WAKE]\nfixture",
+            "documentClock": 1234, "project": True, "priorRefs": [], "reservedNewChat": True,
+            "pinnedNativeReadback": True, "nativeProjectSend": True}
+    result = subprocess.run([node, "-e", program],
+                            input=json.dumps({"script": doorbell._PROJECT_TERMINAL_REPLY, "args": args}),
+                            text=True, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
 class FakePage:
     def __init__(self, url=URL, *, gate="READY", proof=True, fail_step=None):
         self.url = url

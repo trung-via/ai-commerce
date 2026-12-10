@@ -14015,7 +14015,8 @@ def project_wake(ingress, monkeypatch):
     def synthetic_ui(adapter, *, binding, selection, message, revalidate, capture=None, before_open=None,
                      before_stage=None, before_send=None, resume_draft=False,
                      document=None, observe=False, known_url=None, prior_refs=(), unavailable_documents=frozenset(),
-                     reserved_payload_sha256=None, note_step=None, revalidate_connected=None, native_send=False):
+                     reserved_payload_sha256=None, note_step=None, revalidate_connected=None, native_send=False,
+                     _fresh_tab=None, _pinned_user_route=None):
         assert adapter.inventory is inventory and binding.chat_url == selection.project_url
         revalidate()
         manifest = json.loads(message.splitlines()[1])
@@ -17443,6 +17444,208 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
             if failure is not None:
                 with closing(sqlite3.connect(f.journal.path)) as db:
                     assert raw_record(db) == reserved_record
+
+
+@pytest.mark.parametrize("fault", [
+    None, "failed-commit", "missing-receipt", "restart", "upgrade", "stop", "browser", "revoked",
+])
+def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
+        project_wake, request, monkeypatch, fault):
+    from itertools import count
+
+    # Use the synthetic Windows inventory and process handle for the same browser generation.
+    monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
+    f = request.getfixturevalue("synthetic_project_activation")
+    s, doorbell = f.supervisor, r.cdp_doorbell
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    journal, registration, principal = runtime.journal, runtime.registration, runtime.principal
+    selection = runtime.project
+    pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    deployment = dict(source_sha=registration.source_sha, source_digest="a" * 64, config_digest=pin,
+                      desktop=f.desktop, session=f.owner[1], sid=principal, config=str(f.config),
+                      nonce="a" * 32, comment=23, instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52")
+    f.deployment["Run"] = json.dumps(deployment)
+    monkeypatch.setattr(r, "_deployment_health", lambda *a, **k: (lambda _: None, lambda *_: None))
+    held = set()
+
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        assert name not in held
+        held.add(name)
+        try:
+            yield
+        finally:
+            held.remove(name)
+
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_wake.project_ui)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    cdp_clock = count(step=6)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(cdp_clock), sleep=lambda _: None))
+    base = _seed_offline_project_demand(runtime, project_wake)
+
+    def rows():
+        with closing(sqlite3.connect(journal.path)) as db:
+            return db.execute("SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) "
+                              "FROM project_wakes ORDER BY rowid").fetchall()
+
+    for index in range(31 if fault is None else 1):
+        old = replace(base, obligation=f"cleanup-history-{index}")
+        journal.record_decision_demand(registration, old, principal=principal)
+        with journal.locked(registration, execution_owner=principal) as (txn, _):
+            packet = r._project_packet(txn, old)
+            message = r._ProjectDoorbell.compact_for_packet(
+                registration.binding, selection, r._ProjectReservation.id_for(packet, selection), packet,
+                continuation=r._project_wake_preview(txn.connection, registration, packet))
+            phase = "PRE_SEND" if index == 0 else "SEND_RESERVED"
+            saved = r._ProjectReservation(selection, phase, document=digest(["old", index]),
+                                          opening=True, native_staging=True,
+                                          payload_sha256=r.bytes_digest(message.canonical_bytes))
+            r._write_project_wake(txn, packet, saved, start=True, create_table=index == 0)
+    historical = rows()
+    for index in range(2 if fault is None else 1):
+        journal.record_decision_demand(
+            registration, replace(base, obligation=f"cleanup-fresh-{index}"), principal=principal)
+
+    if fault in {"failed-commit", "missing-receipt"}:
+        def complete(*_):
+            if fault == "failed-commit":
+                raise sqlite3.OperationalError("fixture commit failed")
+
+        monkeypatch.setattr(r, "_complete_project_wake", complete)
+
+    other = SimpleNamespace(url="about:blank", target="d" * 32)
+    opened, sent, samples, closed, attaches = [], [], [], [], []
+    context = SimpleNamespace(pages=[other])
+
+    class Page:
+        url = "about:blank"
+        message = None
+        submitted = False
+
+        def __init__(self):
+            self.index = len(opened)
+            self.target = f"{self.index + 1:032x}"
+            self.clock = 1800 + self.index
+
+        def goto(self, url, **_):
+            assert url == selection.project_url
+            self.url = url  # The entire fixture works without a conversation URL.
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                self.message = args["text"]
+                return True
+            assert args["documentClock"] == self.clock and args["text"] == self.message
+            if script == doorbell._EXISTING_USER_TURN:
+                return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.submitted else False
+            assert script == doorbell._PROJECT_TERMINAL_REPLY and args["pinnedNativeReadback"]
+            receipt = json.loads(rows()[len(historical) + self.index][3])
+            assert receipt["phase"] == "UI_TURN_OBSERVED"
+            assert receipt["turn_ref"] == doorbell._local_project_turn_ref(
+                receipt["document"], None, digest_of(self.message))
+            samples.append((self.index, s.clock.now))
+            return None if fault is None and self.index == 0 else "f" * 64
+
+        def wait_for_function(self, script, **_):
+            assert script == doorbell._READY
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON
+            return SimpleNamespace(as_element=lambda: SimpleNamespace(
+                evaluate=lambda script, args: script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
+                click=self.send))
+
+        def send(self, *, timeout):
+            assert r._SUPERVISOR_TICK_MUTEX in held and not self.submitted
+            assert json.loads(rows()[len(historical) + self.index][3])["phase"] == "SEND_RESERVED"
+            self.submitted = True
+            sent.append(self)
+
+        def close(self):
+            assert r._SUPERVISOR_TICK_MUTEX in held and len(context.pages) > 1
+            closed.append(self)
+            context.pages.remove(self)
+
+        def is_closed(self):
+            return self not in context.pages
+
+    def digest_of(message):
+        return r.bytes_digest(message.encode("ascii"))
+
+    def new_page():
+        page = Page()
+        context.pages.append(page)
+        opened.append(page)
+        return page
+
+    def session(page):
+        return SimpleNamespace(send=lambda _: {"targetInfo": {
+            "type": "page", "targetId": page.target, "browserContextId": "b" * 32, "url": page.url}},
+            detach=lambda: None)
+
+    def close_target(method, params=None):
+        if method == "Target.getTargets":
+            return {"targetInfos": [{"targetId": candidate.target} for candidate in context.pages]}
+        assert method == "Target.closeTarget"
+        page, = (candidate for candidate in context.pages if candidate.target == params["targetId"])
+        page.close()
+        return {"success": True}
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == registration.binding.cdp_endpoint
+        attaches.append(s.clock.now)
+        yield SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: SimpleNamespace(
+            send=close_target, detach=lambda: None))
+
+    context.new_page, context.new_cdp_session = new_page, session
+    monkeypatch.setattr(doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=browser))
+
+    def run(ticks):
+        return r.run_supervisor(f.config, f.root, _deployment=deployment, max_ticks=ticks, idle_seconds=1)
+
+    if fault in {"upgrade", "stop", "browser", "revoked"}:
+        def interrupt(stop):
+            if s.clock.now == 2:
+                if fault == "upgrade":
+                    f.deployment["UpgradePending"] = "pending"
+                elif fault == "stop":
+                    stop.stopped = True
+                elif fault == "revoked":
+                    del f.deployment["Run"]
+                else:
+                    s.i["process"]["CreationDate"] = "2026-12-07T07:00:03Z"
+
+        s.clock.on_wait = interrupt
+
+    result = run(1 if fault == "restart" else 6)
+    assert rows()[:len(historical)] == historical
+    assert sent == opened and not s.requests
+    assert len(sent) == (2 if fault is None else 1), result
+    if fault is None:
+        assert closed == [opened[1]] and context.pages == [other, opened[0]]
+        assert samples == [(0, 1), (1, 2), (0, 3), (1, 4), (1, 4), (0, 5)]
+    else:
+        assert not closed
+        assert samples == ([(0, 1)] if fault in {"upgrade", "stop", "browser", "revoked"} else [])
+        phase = "SEND_RESERVED" if fault in {"failed-commit", "missing-receipt"} else "UI_TURN_OBSERVED"
+        assert json.loads(rows()[-1][3])["phase"] == phase
+
+    # Existing reservations, including a still-thinking tab, have no custody in another Supervisor.
+    s.clock.on_wait = None
+    f.deployment.pop("UpgradePending", None)
+    f.deployment["Run"] = json.dumps(deployment)
+    before, count = rows(), len(attaches)
+    run(3)
+    assert rows() == before and len(attaches) == count
 
 
 @pytest.mark.parametrize("mode", ["click-returned", "click-timeout-after", "click-timeout-before", "detached-no-user"])

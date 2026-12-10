@@ -1,8 +1,8 @@
 """Opt-in Chrome CDP doorbell for an already-authenticated, exact ChatGPT chat.
 
 Adapted as an independent AI Commerce component after reading the user's
-AIOS-Renew local_chat_wake.py source. No AIOS import, credentials, session data,
-browser launching, navigation, assistant scraping or automatic activation.
+AIOS-Renew local_chat_wake.py source. Direct Project tab cleanup uses bounded
+terminal UI observations without exporting assistant content.
 
 A witnessed browser user turn is only *UI evidence*, not an authenticated
 ChatGPT server receipt or proof of autonomous Brain continuation. D2 therefore
@@ -540,6 +540,69 @@ _PROJECT_COMPETING_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES +
      turn => turn.textContent.replace(/\\r\\n/g,'\\n') === collapsedText) ||
    (args.reservedNewChat === true && [...document.querySelectorAll(projectBubbles)].some(competingText));
 }"""
+
+# Positive evidence is specific to this DOM shape. Missing controls, an
+# alternate transcript layout, or contradictory activity never authorize close.
+_PROJECT_TERMINAL_REPLY = "(async (args) => { " + _GUARD + """
+ const exactUser = """ + _EXISTING_USER_TURN + """;
+ if (!sameDocument() || !sameRoute() || location.origin !== 'https://chatgpt.com' ||
+     document.querySelectorAll('*').length > 20000) return null;
+ const currentProject = projectLinks().filter(link => ['page', 'true'].includes(link.getAttribute('aria-current')));
+ if (!projectMatches() && !projectSelection(args.projectHome, currentProject)) return null;
+ const composer = inspect();
+ if (typeof composer === 'string' || (document.hasFocus() && composer.box.contains(document.activeElement)))
+   return null;
+ const busy = args.stop + ', [aria-busy="true"], [role="progressbar"], [role="status"], ' +
+     '[data-is-streaming="true"], [data-streaming="true"], .result-streaming, [data-is-thinking="true"], ' +
+     '[data-testid*="stop-generat" i], [data-testid*="stop-stream" i], ' +
+   '[data-testid*="thinking" i], [data-testid*="reasoning" i], [data-testid*="tool-call" i], ' +
+   '[data-testid*="streaming" i], [data-state="streaming"], [data-state="thinking"], ' +
+   '[data-state="running"], [data-state="pending"]';
+ if (document.querySelector(args.stop) || visible(busy).length) return null;
+ if ([...document.querySelectorAll('[contenteditable], textarea')].some(el =>
+       el !== composer.box && (el.textContent || el.value)) ||
+     [...document.querySelectorAll('input[type="file"]')].some(el => el.files?.length) ||
+     document.querySelector('form [data-testid*="attachment-chip" i], form [data-testid*="file-preview" i], ' +
+       'form [data-testid*="file-chip" i], form img, form video, form audio, form canvas, form object, form embed'))
+   return null;
+
+ const turns = [...document.querySelectorAll('main article[data-turn]')];
+ if (turns.length !== 2 || turns[0].getAttribute('data-turn') !== 'user' ||
+     turns[1].getAttribute('data-turn') !== 'assistant' ||
+     turns.some(turn => !visibleDraftNode(turn) || turn.parentElement?.closest('article[data-turn]'))) return null;
+ const [user, reply] = turns;
+ const roles = [...document.querySelectorAll('main [data-message-author-role], main [data-user-message-bubble]')];
+ const assistants = roles.filter(node => node.getAttribute('data-message-author-role') === 'assistant');
+ const users = roles.filter(node => node.getAttribute('data-message-author-role') === 'user');
+ const bubbles = roles.filter(node => node.hasAttribute('data-user-message-bubble'));
+ if (assistants.length !== 1 || !reply.contains(assistants[0]) ||
+     users.length > 1 || bubbles.length > 1 ||
+     (users.length && bubbles.length && !users[0].contains(bubbles[0])) ||
+     roles.some(node => node !== assistants[0] && (!user.contains(node) ||
+       (node.hasAttribute('data-message-author-role') && node.getAttribute('data-message-author-role') !== 'user'))))
+   return null;
+ const ref = exactUser(args);
+ if (typeof ref !== 'string' || ref === 'AMBIGUOUS PROJECT TURN' ||
+     matches().some(node => !user.contains(node))) return null;
+ const message = assistants[0];
+ const id = message.getAttribute('data-message-id');
+ if (!id || !/^[0-9a-zA-Z._-]{1,64}$/.test(id) || !visibleDraftNode(message) ||
+     [...turnNodes()].filter(node => node.getAttribute('data-message-id') === id ||
+       node.getAttribute('data-turn-id') === id).length !== 1) return null;
+ const bodies = [...message.querySelectorAll('.markdown')];
+ if (bodies.length !== 1 || !visibleDraftNode(bodies[0]) || !bodies[0].innerText?.trim()) return null;
+ const controls = ['copy-turn-action-button', 'good-response-turn-action-button', 'bad-response-turn-action-button'];
+ if (controls.some(testid => {
+   const buttons = [...reply.querySelectorAll(`button[data-testid="${testid}"]`)];
+   return buttons.length !== 1 || message.contains(buttons[0]) ||
+     !visibleDraftNode(buttons[0]) || !unobstructed(buttons[0], false);
+ })) return null;
+ // Only a stability digest crosses CDP. The response text stays in its document.
+ const sample = new TextEncoder().encode(JSON.stringify([id, args.url, bodies[0].innerText]));
+ if (sample.length > 262144) return null;
+ const bytes = await crypto.subtle.digest('SHA-256', sample);
+ return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+})"""
 
 _OBSERVER_CHECK = "(args) => { " + _GUARD + """
  if (location.href.replace(/\\/$/,'') !== args.url) return 'TARGET_PAGE_CHANGED';
@@ -1358,6 +1421,13 @@ class LocalUISurface:
 
 
 @dataclass(frozen=True, repr=False)
+class _FreshProjectTab:
+    context_id: str
+    target_id: str
+    document: str
+
+
+@dataclass(frozen=True, repr=False)
 class ProjectSelection:
     project_id: str
     account_id: str | None = None
@@ -1526,7 +1596,9 @@ class LocalChromeDoorbellAdapter:
                             reserved_payload_sha256: str | None = None,
                             note_step: Callable[[str], None] | None = None,
                             revalidate_connected: Callable[[], None] | None = None,
-                            native_send: bool = False) -> LocalUISendResult:
+                            native_send: bool = False,
+                            _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
+                            _pinned_user_route: Callable[[str], None] | None = None) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the exact USER turn after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
                 or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
@@ -1758,9 +1830,18 @@ class LocalChromeDoorbellAdapter:
                             if confirmed == result:
                                 if sent_page is not None and time.monotonic() >= deadline:
                                     break
-                                _, _, identity, chat_url, ref = result
+                                observed_page, _, identity, chat_url, ref = result
                                 if chat_url is None:
                                     ref = _local_project_turn_ref(identity, None, reserved_payload_sha256)
+                                    if _pinned_user_route is not None and sent_page is observed_page and native_send:
+                                        try:
+                                            clock = post_send_clock(sent_page)
+                                            current, route = self._surface_identity(context, sent_page, clock)
+                                            post_send_page(sent_page)
+                                            if current == identity and route is not None and route == sent_page.url:
+                                                _pinned_user_route(route)
+                                        except Exception:
+                                            pass  # An unsettled route leaves cleanup untracked.
                                 record("T10_EXACT_USER")
                                 return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
                             if confirmed is not None:
@@ -1985,6 +2066,12 @@ class LocalChromeDoorbellAdapter:
                 record("T05_COMPOSER_READY")
                 if capture is not None:
                     capture(LocalUISurface(identity, clock, ()))
+                    if _fresh_tab is not None and native_send and reserved_new_chat and fresh_page is page:
+                        try:
+                            if same_fresh_target(start_url) and witness(page, start_url) == (identity, clock):
+                                _fresh_tab(_FreshProjectTab(*fresh_target, identity))
+                        except Exception:
+                            pass  # Optional custody evidence cannot change delivery.
                     return LocalUISendResult("READY")
                 if not staged:
                     if before_stage is not None:
@@ -2221,6 +2308,100 @@ class LocalChromeDoorbellAdapter:
         if expected_url is not None and url != expected_url:
             raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
         return commitment
+
+    def _cleanup_project_tab(self, *, binding: ResolvedBinding, selection: ProjectSelection,
+                             tab: _FreshProjectTab, route: str, message: str, payload_sha256: str, turn_ref: str,
+                             previous: str | None, revalidate: Callable[[], None]) -> tuple[str, str | None]:
+        """Sample one owned target once per tick, with a fresh pre-close sample."""
+        retired = ("RETIRED", None)
+        if (not self.allow_submit or not _is_windows() or not selection.direct_project
+                or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
+                or hashlib.sha256(message.encode("ascii")).hexdigest() != payload_sha256
+                or turn_ref != _local_project_turn_ref(tab.document, None, payload_sha256)):
+            return retired
+
+        try:
+            revalidate()
+            with self.inventory._browser(binding.cdp_endpoint) as browser:
+                if len(browser.contexts) != 1:
+                    return retired
+                context = browser.contexts[0]
+
+                def targets():
+                    pages = context.pages
+                    if len(pages) > 64 or browser.contexts != [context]:
+                        raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
+                    found = {}
+                    for page in pages:
+                        context_id, target_id, _ = self._cdp_target_info(context, page)
+                        if context_id != tab.context_id or target_id in found:
+                            raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
+                        found[target_id] = page
+                    if browser.contexts != [context] or context.pages != pages:
+                        raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
+                    return found
+
+                def terminal(page):
+                    clock = page.evaluate(_DOCUMENT_CLOCK)
+                    if type(clock) not in (float, int) or not 0 < clock < 2**53:
+                        raise ValueError("PROJECT_CLEANUP_DOCUMENT_UNPROVEN")
+                    document, url = self._surface_identity(context, page, clock)
+                    if (document != tab.document or url != route or page.url != url
+                            or browser.contexts != [context] or page not in context.pages):
+                        raise ValueError("PROJECT_CLEANUP_DOCUMENT_UNPROVEN")
+                    chat_id = selection.reserved_chat_id(url)
+                    args = {**_ARGS, **selection.page_witness(), "url": url, "text": message,
+                            "project": True, "documentClock": clock, "priorRefs": [],
+                            "reservedNewChat": True, "pinnedNativeReadback": True,
+                            "nativeProjectSend": True}
+                    if chat_id is not None:
+                        args["canonicalChatUrl"] = f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"
+                    proof = page.evaluate(_PROJECT_TERMINAL_REPLY, args)
+                    if (page.url != url or page.evaluate(_DOCUMENT_CLOCK) != clock or
+                            self._surface_identity(context, page, clock) != (document, url)):
+                        raise ValueError("PROJECT_CLEANUP_DOCUMENT_UNPROVEN")
+                    return proof if type(proof) is str and re.fullmatch(r"[0-9a-f]{64}", proof) else None
+
+                pages = targets()
+                page = pages.get(tab.target_id)
+                if page is None:
+                    return retired
+                if len(pages) < 2:
+                    return "WAIT", None  # Closing the last page might end Chrome.
+                sample = terminal(page)
+                if sample is None or sample != previous:
+                    return "WAIT", sample
+
+                session = browser.new_browser_cdp_session()
+                try:
+                    revalidate()
+                    latest = targets()
+                    if latest.get(tab.target_id) is not page:
+                        return retired
+                    if len(latest) < 2 or terminal(page) != sample or browser.contexts != [context] or (
+                            context.pages != list(latest.values())):
+                        return "WAIT", None
+                    try:
+                        # CDP acknowledges the exact target. An already-closed
+                        # Page handle alone cannot attribute who closed it.
+                        reply = session.send("Target.closeTarget", {"targetId": tab.target_id})
+                    except Exception:
+                        page.is_closed()  # Observe only the original handle and retire.
+                        return retired
+                    if type(reply) is dict and reply.get("success") is True:
+                        readback = session.send("Target.getTargets")
+                        infos = readback.get("targetInfos") if type(readback) is dict else None
+                        if (type(infos) is list and 0 < len(infos) <= 512 and
+                                all(type(info) is dict and type(info.get("targetId")) is str for info in infos)):
+                            ids = {info["targetId"] for info in infos}
+                            if (len(ids) == len(infos) and tab.target_id not in ids
+                                    and ids.intersection(latest.keys() - {tab.target_id})):
+                                return "CLOSED", None
+                finally:
+                    session.detach()
+        except Exception:
+            pass  # Missing/changed identity, custody or CDP evidence retires the target.
+        return retired
 
     def _send_ui(self, binding: ResolvedBinding, doorbell: str, *,
                  check_page=None, revalidate=None, before_stage=None,
