@@ -17952,7 +17952,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
         close_steps = diagnostic["phases"]["TAB_CLOSE"]["elapsed_ms"]
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] == close_records[-1][1]
         if close_calls:
-            ack = "T14_CLOSE_ACK_UNKNOWN" if fault == "lost-close-ack" else "T14_CLOSE_ACK"
+            ack = "T14_CLOSE_ACK_UNKNOWN" if fault in {"lost-close-ack", "ambiguous-close"} else "T14_CLOSE_ACK"
             assert set(close_steps) == {
                 "T13_CLOSE_CALL", ack, "T15_TARGET_ABSENT" if closed else "T15_TARGET_PRESENT",
                 "T16_SURVIVOR_OBSERVED",
