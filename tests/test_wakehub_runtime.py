@@ -19106,6 +19106,17 @@ def test_project_workflow_completion_scope_delta_validation_predecessor_and_non_
             r._bound_hostops_request(issue, binding)
 
 
+def test_clear_pending_receipt_requires_scope_configured_not_health_only():
+    params = {"standing_ef02": dict(r._PROJECT_WORKFLOW_COMPLETION_SELECTION, clear_pending=True)}
+    expected = {"operation": r._HOSTOPS_DEPLOY}
+    row = dict(expected, status="OBSERVED", code="PROJECT_EF02_SCOPE_CONFIGURED",
+               arbitrary_shell_enabled=False, exact_chat_verified=False, wake_sent=False)
+    r._validate_bound_hostops_result(row, expected, params)
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_BOUND_RECEIPT_INVALID$"):
+        r._validate_bound_hostops_result(dict(row, code="SUPERVISOR_STARTED_HEALTH_OBSERVED"),
+                                         expected, params)
+
+
 def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejection(project_issue_ingress):
     repo_root = Path(r.__file__).resolve().parents[3]
 
