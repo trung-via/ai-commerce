@@ -172,6 +172,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
             self.assertIn((workflow, producer), runner._HOSTOPS_PRODUCER_PAIRS)
+            self.assertIn((workflow, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"), pairs)
             self.assertNotIn((historical_workflow, producer), pairs)
             self.assertNotIn((previous_workflow, producer), pairs)
             self.assertIn((last_workflow, previous_producer), pairs)
@@ -7740,7 +7741,7 @@ $out | ConvertTo-Json -Compress
               patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
             outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
         self.assertEqual((outcome.status, outcome.code, outcome.chrome_health), (
-            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", browser_health))
+            "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", browser_health))
         self.assertEqual({path: path.read_bytes() for path in before}, before)
         with closing(sqlite3.connect(journal)) as db:
             self.assertEqual(db.execute("SELECT record FROM project_wakes ORDER BY rowid").fetchall(), rows)
@@ -8597,7 +8598,7 @@ $out | ConvertTo-Json -Compress
         generic_sel = dict(hostops._PROJECT_WORKFLOW_COMPLETION_SELECTION)
 
         # 1. Source-level parse_event accepts exact legacy and exact broad selector, rejects all invalid variants.
-        for valid_sel in (hostops._PROJECT_EF02_SELECTION, generic_sel):
+        for valid_sel in (hostops._PROJECT_EF02_SELECTION, generic_sel, dict(generic_sel, clear_pending=True)):
             parsed = hostops.parse_event(event("write", self.op, {"standing_ef02": valid_sel}), "write")
             self.assertEqual(parsed["parameters"], {"standing_ef02": valid_sel})
         for bad_params in (
@@ -8613,6 +8614,11 @@ $out | ConvertTo-Json -Compress
             {"standing_ef02": {k: v for k, v in generic_sel.items() if k != "batch_prefix"}},
             {"standing_ef02": generic_sel, "extra": True},
             {"standing_ef02": "invalid"},
+            {"standing_ef02": dict(hostops._PROJECT_EF02_SELECTION, clear_pending=True)},
+            {"standing_ef02": dict(generic_sel, clear_pending=False)},
+            {"standing_ef02": dict(generic_sel, clear_pending=1)},
+            {"standing_ef02": dict(generic_sel, clear_pending="true")},
+            {"standing_ef02": dict(generic_sel, clear_pending=True, extra=True)},
         ):
             with self.subTest(bad_params=bad_params), self.assertRaisesRegex(hostops.Denied, "INVALID_PARAMETERS"):
                 hostops.parse_event(event("write", self.op, bad_params), "write")
@@ -9219,6 +9225,139 @@ $out | ConvertTo-Json -Compress
         sender_proof.assert_not_called()
         agy.assert_not_called()
 
+    def stage_approved_project_queue_clear(self, *, replacement):
+        runtime = self.runtime
+        verify = runtime._verify_owner_write_issue
+        journal, legacy, _ = self.stage_stopped_direct_project_broad_ef02(
+            already_broad=True, new_session=False, cross_source=replacement, frozen_count=35,
+            prior_source=self.DIRECT_PROJECT_PRIOR_SOURCE, target_source=self.DIRECT_PROJECT_TARGET_SOURCE)
+        self.state = self.instance
+        self.active.return_value = True
+        selected = dict(hostops._PROJECT_WORKFLOW_COMPLETION_SELECTION, clear_pending=True)
+        params = {"standing_ef02": selected}
+        self.approval["issue"]["body"] = event("write", self.op, params)["issue"]["body"]
+        self.approval_proof.side_effect = verify
+        api = f"{runtime._API}/repos/{runtime.REPOSITORY}"
+
+        def read_approval(url, _token, *, timeout):
+            issue, comment = self.approval["issue"], self.approval["comment"]
+            issue_url = f"{api}/issues/{issue['number']}"
+            comment_url = f"{api}/issues/comments/{comment['id']}"
+            self.assertEqual(timeout, 4)
+            if url == issue_url:
+                return dict(issue, url=url, repository_url=api, user=dict(issue["user"], type="User"))
+            self.assertEqual(url, comment_url)
+            return dict(comment, url=url, issue_url=issue_url, user=dict(comment["user"], type="User"))
+
+        self.mock(runtime.GitHubIssueCreatedSource, "_read_json", side_effect=read_approval)
+        fixture_os = SimpleNamespace(**dict(vars(os), environ=self.env))
+        self.mock(runtime, "os", new=fixture_os)
+        prior_access = runtime._private_access
+
+        def open_fixture_file(name, flags):
+            return os.open(journal.parent / name, flags | getattr(os, "O_BINARY", 0))
+
+        def journal_access(path, *args, **kwargs):
+            if path == journal:
+                files = SimpleNamespace(open=open_fixture_file, directory_fd=None)
+                return nullcontext((self.owner[2], files))
+            return prior_access(path, *args, **kwargs)
+
+        self.mock(runtime, "_private_access", side_effect=journal_access)
+        self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
+        project = runtime._read_runtime_config(self.config, self.workspace, registration_only=True)
+        return project, legacy, params
+
+    def test_current_project_queue_clear_requires_a_persisted_marker(self):
+        runtime = self.runtime
+        project, _, params = self.stage_approved_project_queue_clear(replacement=False)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        journal = project.journal.path
+        with patch.object(runtime._SQLiteTransaction, "write_standing_cursor", side_effect=OSError("blocked write")):
+            receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"))
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED")
+        with closing(sqlite3.connect(journal)) as db:
+            self.assertEqual(runtime._saved_standing_cursor(db), {})
+
+        self.env["GITHUB_RUN_ATTEMPT"] = "1"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        scope = project.raw["ui_delivery"][runtime._STANDING_EF02]
+        with closing(sqlite3.connect(journal)) as db:
+            self.assertEqual(runtime._read_standing_cursor(db), {
+                "scope": runtime._project_workflow_completion_scope(project.registration, scope),
+                "page": 1, "offset": 0, "clear": {"through": 35, "approval_comment_id": 1001},
+            })
+        self.assertEqual(self.approval_proof.call_args.args[1:3], (self.op, params))
+        self.stop.assert_not_called()
+        self.launch.assert_not_called()
+        self.publish_delta.assert_not_called()
+
+    def test_project_replacement_clears_once_before_start_and_reconciles_lost_reply(self):
+        runtime = self.runtime
+        project, legacy, params = self.stage_approved_project_queue_clear(replacement=True)
+        journal, registration, owner = project.journal, project.registration, project.principal
+        with journal.locked(registration, execution_owner=owner) as (txn, _):
+            db = txn.connection
+            decision, = db.execute("SELECT decision_id FROM decision_demands ORDER BY rowid LIMIT 1").fetchone()
+            seed = journal._read_decision_demand(db, decision)
+            with txn.execution_write(decisions=True):
+                journal._record_decision_demand(db, registration, replace(seed, obligation="clear-unreserved"))
+        config_bytes, legacy_bytes = self.config.read_bytes(), legacy.read_bytes()
+
+        def records():
+            with closing(sqlite3.connect(journal.path)) as db:
+                return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                        for table in ("decision_demands", "events", "source_identities", "execution_source_events",
+                                      "execution_attempts", "execution_requests", "project_wakes", "continuity_packets")}
+
+        original = records()
+        self.assertEqual(sum(json.loads(row[-1])["phase"] == "SEND_RESERVED" for row in original["project_wakes"]), 32)
+        marker = {"through": 36, "approval_comment_id": 1001}
+
+        def stop(pid, created, executable, owner, reserve):
+            reserve()
+            self.stop_effect(pid, created)
+            self.state = "READY"
+            self.active.return_value = False
+
+        self.stop.side_effect = stop
+        real_start = self.launch.side_effect
+
+        def lost_reply(nonce):
+            self.stop_effect.assert_called_once_with(123, 456)
+            with closing(sqlite3.connect(journal.path)) as db:
+                self.assertEqual(runtime._read_standing_cursor(db)["clear"], marker)
+                self.assertEqual(list(runtime._unfinished_project_wakes(db, through=36)), [])
+                self.assertEqual(list(runtime._unreserved_project_demands(db, True, through=36, project_only=True)), [])
+            self.assertEqual(records(), original)
+            real_start(nonce)
+            raise OSError("lost RunEx reply")
+
+        self.launch.side_effect = lost_reply
+        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_START_UNKNOWN")
+        self.assertIsNotNone(self.values["StartPending"])
+        fresh = replace(seed, obligation="post-clear-independent")
+        journal.record_decision_demand(registration, fresh, principal=owner)
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertIsNone(self.values["StartPending"])
+        self.assertIsNone(self.values["UpgradePending"])
+        self.approval["comment"]["id"] = 1000
+        self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
+        with closing(sqlite3.connect(journal.path)) as db:
+            self.assertEqual(runtime._read_standing_cursor(db)["clear"], marker)
+            self.assertEqual(list(runtime._unreserved_project_demands(db, True, through=36, project_only=True)),
+                             [(fresh.decision_id,)])
+        self.assertEqual({table: rows[:len(original[table])] for table, rows in records().items()}, original)
+        self.assertEqual((self.config.read_bytes(), legacy.read_bytes()), (config_bytes, legacy_bytes))
+        self.assertEqual(self.approval_proof.call_args.args[1:3], (self.op, params))
+        self.launch.assert_called_once()
+        self.cold_acquire.assert_not_called()
+        self.cold_ui.assert_not_called()
+        self.cold_send.assert_not_called()
+
     def test_live_direct_project_already_broad_replacement_carries_31_mixed_rows_with_before_open(self):
         runtime = self.runtime
         # Exact 97149ed5 predecessor -> bb07ae97 target with LF .py manifests.
@@ -9795,7 +9934,7 @@ $out | ConvertTo-Json -Compress
               patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
             outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
         self.assertEqual((outcome.status, outcome.code, outcome.chrome_health), (
-            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", "CHROME_ACQUISITION_NOT_READY"))
+            "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", "CHROME_ACQUISITION_NOT_READY"))
         wake.assert_called_once()
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
         self.stop_effect.assert_called_once_with(123, 456)
@@ -9912,7 +10051,7 @@ $out | ConvertTo-Json -Compress
         with (patch.object(runtime, "os", fixture_os),
               patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
             outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
-        self.assertEqual((outcome.code, outcome.chrome_health), ("PROJECT_RECONCILIATION_UNVERIFIED", "CHROME_OWNED"))
+        self.assertEqual((outcome.code, outcome.chrome_health), ("PROJECT_DRAFT_RECONCILE_REQUIRED", "CHROME_OWNED"))
         clear_marker.assert_called_once_with("LaunchPending", False)
         self.assertFalse(self.launch_pending)
         final_raw, final_rows = records()

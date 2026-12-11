@@ -187,6 +187,10 @@ def _relative_path(value, *, write=False):
     return segments
 
 
+def _project_ef02_deploy_selection(selection):
+    return {key: value for key, value in selection.items() if key != "clear_pending"}
+
+
 def parse_event(event, mode):
     event = _dict(event)
     repo = _dict(event.get("repository"))
@@ -291,16 +295,20 @@ def parse_event(event, mode):
                     runtime._project_issue_config_selection(params, "INVALID_PARAMETERS")
                 except runtime.RuntimeHold:
                     deny("INVALID_PARAMETERS")
-            elif params and not (
-                params.keys() == {"standing_ef02"}
-                and type(params["standing_ef02"]) is dict
-                and any(
-                    params["standing_ef02"] == allowed
-                    and all(type(params["standing_ef02"][key]) is type(value) for key, value in allowed.items())
-                    for allowed in (_PROJECT_EF02_SELECTION, _PROJECT_WORKFLOW_COMPLETION_SELECTION)
-                )
-            ):
-                deny("INVALID_PARAMETERS")
+            elif params:
+                if params.keys() != {"standing_ef02"} or type(params["standing_ef02"]) is not dict:
+                    deny("INVALID_PARAMETERS")
+                selection = params["standing_ef02"]
+                allowed = (_PROJECT_EF02_SELECTION, _PROJECT_WORKFLOW_COMPLETION_SELECTION)
+                if "clear_pending" in selection:
+                    if selection["clear_pending"] is not True:
+                        deny("INVALID_PARAMETERS")
+                    allowed = (_PROJECT_WORKFLOW_COMPLETION_SELECTION,)
+                    selection = _project_ef02_deploy_selection(selection)
+                if not any(selection == candidate
+                           and all(type(selection[key]) is type(value) for key, value in candidate.items())
+                           for candidate in allowed):
+                    deny("INVALID_PARAMETERS")
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
         elif operation in (*_CLEAN_TASK_WRITES, _SUPERVISOR_RECOVER_HEALTH_ONLY):
@@ -3946,7 +3954,8 @@ def _project_scope_deploy_approval(runtime, event, request, failure):
 
 def _project_ef02_deploy_scope(runtime, event, request):
     _, approved = _project_scope_deploy_approval(runtime, event, request, "PROJECT_EF02_APPROVAL_UNVERIFIED")
-    return dict(request["parameters"]["standing_ef02"], not_before=approved)
+    selection = _project_ef02_deploy_selection(request["parameters"]["standing_ef02"])
+    return dict(selection, not_before=approved)
 
 
 def _publish_project_issue_config(runtime, root, owner, config, params, proof, approved, *, fresh,
@@ -4051,12 +4060,11 @@ def _deploy_protected_supervisor(event):
     issue_number = request["issue_number"]
     params = request["parameters"]
     selection = params.get("standing_ef02")
-    generic_selection = (
-        params.keys() == {"standing_ef02"}
-        and selection == _PROJECT_WORKFLOW_COMPLETION_SELECTION
-        and all(type(selection[key]) is type(value)
-                for key, value in _PROJECT_WORKFLOW_COMPLETION_SELECTION.items())
-    )
+    clear_pending = selection is not None and selection.get("clear_pending") is True
+    generic_selection = (selection is not None
+                         and _project_ef02_deploy_selection(selection) == _PROJECT_WORKFLOW_COMPLETION_SELECTION)
+    clear_observed = False
+    clear_failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"
     issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress"})
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
@@ -4064,7 +4072,7 @@ def _deploy_protected_supervisor(event):
 
     def receipt(code):
         if selection is not None and code in {"SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED"}:
-            code = "PROJECT_EF02_SCOPE_CONFIGURED"
+            code = clear_failure if clear_pending and not clear_observed else "PROJECT_EF02_SCOPE_CONFIGURED"
         return _supervisor_receipt(code, issue_number, sha)
 
     receipt(failure)  # Check projection before native access.
@@ -4144,6 +4152,19 @@ def _deploy_protected_supervisor(event):
                     acquisition, executable, arguments, root, owner, {**intent, "instance": instance}, pid,
                     prior_arguments=prior_args if allow_prior else "",
                 )
+
+            def clear_backlog(*, apply):
+                nonlocal failure, clear_observed
+                previous_failure = failure
+                failure = clear_failure
+                recheck()
+                if (config_pin != pins["config_digest"]
+                        or runtime._supervisor_owner_session() != (owner, desktop)):
+                    deny(clear_failure)
+                runtime._clear_project_wake_backlog(config, root, owner, config_pin, journal_identity,
+                                                    approval, apply=apply)
+                clear_observed = True
+                failure = previous_failure
 
             def publish_issue_config(intent, instance):
                 nonlocal failure
@@ -4294,6 +4315,10 @@ def _deploy_protected_supervisor(event):
             if project_upgrade and (selection is None or (issue_number, approval, sha) != (
                     upgrade["issue"], upgrade["comment"], upgrade["target_sha"])):
                 deny("PROJECT_EF02_APPROVAL_UNVERIFIED")
+            clear_upgrade = clear_pending and upgrade is not None and not project_upgrade and (
+                upgrade["issue"], upgrade["comment"], upgrade.get("target_sha"), upgrade["start_comment"],
+                upgrade.get("mode"), prior["config"],
+            ) == (issue_number, approval, sha, approval, runtime._OPERATIONAL_TICK_V1, str(config))
             issue_upgrade = issue_change and upgrade is not None and (
                 upgrade["issue"], upgrade["comment"], upgrade.get("target_sha"), upgrade["start_comment"],
                 upgrade.get("mode"),
@@ -4318,12 +4343,16 @@ def _deploy_protected_supervisor(event):
                 # replacement has proved the new source and completed Run.
                 runtime._project_issue_config_delta(config, root, owner, params, approved)
             if selection is not None:
-                if upgrade is not None and not project_upgrade:
+                if upgrade is not None and not (project_upgrade or clear_upgrade):
                     deny(failure)
                 if config != project_config_path or state in {"MISSING", "PRIOR_READY"}:
                     deny("PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
                 failure = "PROJECT_EF02_APPROVAL_UNVERIFIED"
                 scope = _project_ef02_deploy_scope(runtime, event, request)
+                if clear_pending:
+                    failure = clear_failure
+                    info = config.with_name("journal.sqlite3").stat()
+                    journal_identity = info.st_dev, info.st_ino
                 failure = "LOCAL_CONFIG_CHANGED"
                 if project_upgrade and (
                         Path(prior["config"]) != config or "comment" not in prior
@@ -4337,6 +4366,8 @@ def _deploy_protected_supervisor(event):
                     config, root, owner, scope, predecessor=predecessor)
                 if project_upgrade and (upgrade["target"] != target(pins) or (config_payload != config_snapshot and
                         runtime.bytes_digest(config_snapshot) != upgrade["project_ef02_before"])):
+                    deny(failure)
+                if clear_upgrade and (upgrade["target"] != target(pins) or config_payload != config_snapshot):
                     deny(failure)
                 cold_generic_preflight = (
                     generic_selection and fresh and pending is None and upgrade is None
@@ -4374,6 +4405,15 @@ def _deploy_protected_supervisor(event):
                     return latest["health"]
                 if not prove_process(intent, instance, health["pid"]):
                     return code
+                if clear_pending and not historical and not clear_observed:
+                    with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+                        if (latest.get("mode") != runtime._OPERATIONAL_TICK_V1 or task() != instance
+                                or read("Run") != raw_run or read("StartPending") != pending
+                                or read("UpgradePending") != raw_upgrade
+                                or not prove_process(intent, instance, health["pid"])):
+                            deny(clear_failure)
+                        clear_backlog(apply=(fresh and pending is None and upgrade is None
+                                             and approval > intent.get("comment", 0)))
                 if pending is not None or upgrade is not None:
                     if not _complete_supervisor_start(runtime, intent, instance, pending, upgrade=raw_upgrade):
                         return code
@@ -4408,7 +4448,8 @@ def _deploy_protected_supervisor(event):
                         return receipt(complete(intent, state, historical=True) or failure)
                     deny(failure)
 
-            if (not fresh and not (project_upgrade or issue_upgrade)) or (
+            clear_before_start = clear_upgrade and "nonce" not in upgrade
+            if (not fresh and not (project_upgrade or issue_upgrade or clear_before_start)) or (
                     run is not None and approval <= run.get("comment", 0)):
                 deny("SUPERVISOR_START_NOT_ATTEMPTED")
             if state == "BUSY":
@@ -4513,7 +4554,7 @@ def _deploy_protected_supervisor(event):
             elif upgrade is not None:
                 if not stopped(state):
                     deny("SUPERVISOR_STOP_UNKNOWN")
-                if not (project_upgrade or issue_upgrade) and approval <= upgrade["start_comment"]:
+                if not (project_upgrade or issue_upgrade or clear_before_start) and approval <= upgrade["start_comment"]:
                     deny("SUPERVISOR_START_NOT_ATTEMPTED")
                 if raw_run not in (None, upgrade["run"]):
                     deny("SUPERVISOR_ACTIVE_UNVERIFIED")
@@ -4545,6 +4586,8 @@ def _deploy_protected_supervisor(event):
             def reserve_start():
                 nonlocal failure, archive_key, archive
                 failure = "SUPERVISOR_START_UNKNOWN"
+                if clear_pending and not clear_observed:
+                    deny(clear_failure)
                 if selection is not None:
                     recheck()
                     if pins["config_digest"] != config_pin:
@@ -4705,6 +4748,13 @@ def _deploy_protected_supervisor(event):
                                                       expected_standing_ef02_predecessor=config_snapshot)
                         config_snapshot, config_pin = config_payload, pins["config_digest"]
                         recheck()
+                    if clear_pending:
+                        if (mode != runtime._OPERATIONAL_TICK_V1 or not same_stopped_project
+                                or read("StartPending") is not None or read("Run") != raw_run
+                                or read("UpgradePending") != raw_upgrade
+                                or (upgrade is not None and not stopped(task()))):
+                            deny(clear_failure)
+                        clear_backlog(apply=fresh and not resuming_upgrade)
                     if cold_project_start:
                         reserved_start = reserve_start()
                     else:

@@ -9001,7 +9001,7 @@ def test_project_ef02_filters_runs_by_issues_event_and_recovers_legacy_cursor(pr
     # Legacy out-of-range offset on the shortened filtered page 1 wraps to (1, 0).
     before = len(f.calls)
     wrapped = f.tick()
-    assert (wrapped.status, wrapped.code) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
+    assert (wrapped.status, wrapped.code) == ("HOLD", "PROJECT_DECISION_WAITING")
     assert len(f.calls) - before == 3
     assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=1&event=issues")
     with closing(sqlite3.connect(journal.path)) as db:
@@ -9013,7 +9013,7 @@ def test_project_ef02_filters_runs_by_issues_event_and_recovers_legacy_cursor(pr
         txn.write_standing_cursor({"scope": pin, "page": 2, "offset": 7})
     before = len(f.calls)
     wrapped = f.tick()
-    assert (wrapped.status, wrapped.code) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED")
+    assert (wrapped.status, wrapped.code) == ("HOLD", "PROJECT_DECISION_WAITING")
     assert len(f.calls) - before == 3
     assert listing_requests[-1].endswith("/actions/workflows/19/runs?per_page=10&page=2&event=issues")
     with closing(sqlite3.connect(journal.path)) as db:
@@ -9653,7 +9653,7 @@ def test_project_ef02_frozen_reservations_stay_byte_identical_on_closure_and_all
     expected_outcome = {
         "pre_send": ("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED"),
         "staged_draft": ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED"),
-        "send_reserved": ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED"),
+        "send_reserved": ("HOLD", "PROJECT_DECISION_WAITING"),
     }[kind]
     assert (chrome_owned_result.status, chrome_owned_result.code) == expected_outcome
     assert snapshot_frozen() == before_frozen
@@ -12997,7 +12997,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
         assert saved["phase"] == "SEND_RESERVED" and saved["chat_url"] is None and saved["turn_ref"] is None
         retry = r._run_project_wake(chrome, health)
         assert (retry.status, retry.code, retry.replayed) == (
-            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+            "HOLD", "PROJECT_DECISION_WAITING", False)
         assert len(browser_connects) == connects_after_run
         assert saved_wake() == saved
         if readback == "late":
@@ -15127,10 +15127,10 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
     for when, outcome in project_results.items():
         if when not in failed_polls:
             assert (outcome.status, outcome.code, outcome.replayed) == (
-                "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+                "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", True)
     if fault != "send-readback":
         assert (final.status, final.code, final.replayed) == (
-            "UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+            "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", True)
     assert effects == (["stage", "click"] if fault == "resume" else ["load", "stage", "click"])
     assert len(connections) == (4 if fault == "resume" else 2)
     if fault == "send-readback":
@@ -17042,6 +17042,104 @@ def test_project_wake_five_frozen_agy_sends_leave_idle_ticks_silent_and_fresh_wo
     assert reservation_rows()[:len(original)] == original
 
 
+def test_project_queue_clear_preserves_history_and_delivers_post_clear_demand_once(
+        project_wake, synthetic_project_activation, monkeypatch):
+    f = synthetic_project_activation
+    monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
+    assert f.activate() == r._PROJECT_ACTIVATED
+
+    def reopen():
+        runtime = r._read_runtime_config(f.config, f.root)
+        chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+        health = chrome.run_once(start_after=0)
+        assert health.code == "CHROME_OWNED"
+        return runtime, chrome, health
+
+    runtime, chrome, health = reopen()
+    journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
+    demand = _seed_offline_project_demand(runtime, project_wake)
+    unreserved = replace(demand, obligation="old-unreserved")
+    record_only = replace(demand, obligation="old-record-only", classification="RECORD_ONLY")
+    possible_send = replace(demand, obligation="old-possible-send")
+    for pending in (demand, unreserved, record_only, possible_send):
+        journal.record_decision_demand(registration, pending, principal=owner)
+    cursor = {"scope": digest("legacy scope"), "page": 12, "offset": 5}
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        for pending, phase, document in ((demand, "PRE_SEND", None),
+                                         (possible_send, "SEND_RESERVED", digest("old send"))):
+            packet = r._project_packet(txn, pending)
+            wake = r._ProjectDoorbell.compact_for_packet(
+                registration.binding, runtime.project, r._ProjectReservation.id_for(packet, runtime.project), packet,
+                continuation=r._project_wake_preview(txn.connection, registration, packet))
+            saved = r._ProjectReservation(runtime.project, phase, document=document,
+                                          payload_sha256=r.bytes_digest(wake.canonical_bytes))
+            r._write_project_wake(txn, packet, saved, start=True, create_table=phase == "PRE_SEND")
+        txn.write_standing_cursor(cursor)
+        assert r._read_standing_cursor(txn.connection) == cursor
+        txn.write_standing_cursor(cursor, clear_approval=1002)
+        marker = {"through": 4, "approval_comment_id": 1002}
+        assert r._read_standing_cursor(txn.connection) == dict(cursor, clear=marker)
+        for invalid in (dict(marker, through=True), dict(marker, through=-1), dict(marker, approval_comment_id=True)):
+            with pytest.raises(r.RuntimeHold, match="^STANDING_EF02_CURSOR_INVALID$"):
+                r._validate_standing_cursor(dict(cursor, clear=invalid))
+
+    def history():
+        with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+            return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                    for table in ("decision_demands", "source_identities", "execution_requests", "execution_attempts",
+                                  "execution_source_events", "continuity_packets", "project_wakes")}
+
+    original = history()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cleared notification reached the write lock or browser")
+
+    def assert_idle():
+        with monkeypatch.context() as idle:
+            idle.setattr(r.Journal, "locked", forbidden)
+            idle.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+            assert r._run_project_wake(chrome, health).code == "PROJECT_DECISION_WAITING"
+
+    assert_idle()
+    _, chrome, health = reopen()
+    assert_idle()
+    assert history() == original
+
+    successor = replace(possible_send, revision="after-clear")
+    journal.record_decision_demand(registration, successor, principal=owner)
+    assert_idle()
+    fresh = replace(demand, obligation="post-clear-notification")
+    journal.record_decision_demand(registration, fresh, principal=owner)
+    updated_cursor = {"scope": digest("new scope"), "page": 1, "offset": 0}
+    with journal.locked(registration, execution_owner=owner) as (txn, _):
+        txn.write_standing_cursor(updated_cursor)
+        txn.write_standing_cursor(cursor, clear_approval=1002)
+        txn.write_standing_cursor(cursor, clear_approval=1001)
+        assert r._read_standing_cursor(txn.connection) == dict(updated_cursor, clear=marker)
+    clicked = []
+
+    def ui(adapter, *, message, capture=None, before_open=None, before_stage=None, before_send=None, **kwargs):
+        assert json.loads(message.splitlines()[1])["decision_id"] == fresh.decision_id
+        document = digest(fresh.decision_id)
+        if capture is not None:
+            before_open()
+            capture(r.cdp_doorbell.LocalUISurface(document, 1900, ()))
+            return r.cdp_doorbell.LocalUISendResult("READY")
+        before_stage()
+        before_send()
+        clicked.append(message)
+        turn = r.cdp_doorbell._local_project_turn_ref(document, None, kwargs["reserved_payload_sha256"])
+        return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref=turn)
+
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", ui)
+    assert r._run_project_wake(chrome, health).code == r._UI_TURN_OBSERVED
+    assert_idle()
+    current = history()
+    assert len(clicked) == 1
+    assert json.loads(current["project_wakes"][-1][-1])["phase"] == "UI_TURN_OBSERVED"
+    assert all(current[table][:len(rows)] == rows for table, rows in original.items())
+
+
 @pytest.mark.parametrize("historical_count", [0, 14, 15])
 def test_project_wake_frozen_staged_draft_is_silent_and_fresh_work_progresses(
         project_wake, request, monkeypatch, historical_count):
@@ -17089,8 +17187,7 @@ def test_project_wake_frozen_staged_draft_is_silent_and_fresh_work_progresses(
     assert json.loads(original[-1][3])["native_staging"]
     diagnostic_path = journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     diagnostic = diagnostic_path.read_bytes()
-    expected = (("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED") if historical else
-                ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED"))
+    expected = ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED")
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("Frozen Project work reached a write lock, Chrome, or diagnostics")
@@ -18051,7 +18148,7 @@ def test_direct_project_native_click_progresses_beside_twenty_three_historical_u
         idle_only.setattr(r.Journal, "locked", lambda *_a, **_k: pytest.fail("idle acquired the journal write lock"))
         idle_only.setattr(r, "_project_request", lambda *_a, **_k: pytest.fail("idle reconstructed a wake payload"))
         idle = r._run_project_wake(restarted, health)
-    assert (idle.status, idle.code, idle.replayed) == ("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", True)
+    assert (idle.status, idle.code, idle.replayed) == ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", True)
     assert len(browser_connects) == connects_after and click_attempts == ["click"]
     assert raw_rows() == all_rows and reopened.journal.path.read_bytes() == before
 
@@ -18871,8 +18968,9 @@ def test_generic_workflow_completion_crash_recovery_and_ambiguous_proof_preserva
     assert f.tick().code == "PROJECT_DECISION_WAITING"
 
 
+@pytest.mark.parametrize("clear_pending", [False, True])
 def test_generic_cutover_preserves_legacy_demands_frozen_packets_unknown_and_advances_independent_generic(
-    project_workflow_completion_ingress,
+    project_workflow_completion_ingress, clear_pending,
 ):
     f = project_workflow_completion_ingress
     journal, registration, owner = f.runtime.journal, f.registration, f.runtime.principal
@@ -18949,6 +19047,17 @@ def test_generic_cutover_preserves_legacy_demands_frozen_packets_unknown_and_adv
             r._write_project_wake(txn, packet, saved, start=True, create_table=(idx == 1))
             legacy_rows.append((demand, packet, saved, req_doorbell.canonical_bytes))
 
+    if clear_pending:
+        with journal.locked(registration, execution_owner=owner) as (txn, _):
+            legacy_cursor = {"scope": legacy_pin, "page": 9, "offset": 4}
+            txn.write_standing_cursor(legacy_cursor)
+            txn.write_standing_cursor(legacy_cursor, clear_approval=1001)
+            marker = {"approval_comment_id": 1001, "through": 5}
+            assert r._read_standing_cursor(txn.connection) == dict(legacy_cursor, clear=marker)
+        assert f.tick().code == "PROJECT_DECISION_WAITING"
+        with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+            assert r._read_standing_cursor(db) == dict(legacy_cursor, clear=marker)
+
     # Add a pre-cutover run (ignored) and a new post-cutover generic run (advances independently).
     f.add_run(_workflow_completion_run(1201, created_at="2026-12-09T01:30:00Z", conclusion="success"), page=1)
     f.add_run(_workflow_completion_run(1200, created_at="2026-12-08T23:59:59Z", conclusion="success"), page=1)
@@ -18960,6 +19069,11 @@ def test_generic_cutover_preserves_legacy_demands_frozen_packets_unknown_and_adv
     assert generic_demand.coverage[0].identity.object_id == 1201
 
     with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+        if clear_pending:
+            assert r._read_standing_cursor(db) == {
+                "scope": r._project_workflow_completion_scope(registration, scope),
+                "page": 1, "offset": 0, "clear": marker,
+            }
         for demand, packet, saved, expected_bytes in legacy_rows:
             reconstructed = r._project_request(db, registration, packet, saved)
             assert reconstructed.canonical_bytes == expected_bytes
@@ -19136,6 +19250,7 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
     ):
         assert current_pair in allowlist
         assert historical_pair in allowlist
+        assert (workflow_sha, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7") in allowlist
         assert ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", personal_sha) not in allowlist
         assert ("81cad912cf6d645629e5b56f7987a309120a0004", personal_sha) not in allowlist
         assert (workflow_sha, "0" * 40) not in allowlist
