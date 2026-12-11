@@ -305,6 +305,8 @@ jobs:
               const approvalTime = comment?.created_at;
               const sync = enrollmentOperation === 'git_sync_main';
               const scope = params?.standing_ef02;
+              const clearPending = exactEnrollmentKeys(scope, ['repository_id','creator_id','workflow_id','title_prefix','batch_prefix','clear_pending']) &&
+                scope.clear_pending === true && scope.title_prefix === '[EF02] ' && scope.batch_prefix === '';
               const issueScopeKind = enrollmentOperation === 'deploy_wakehub_supervisor' &&
                 (exactEnrollmentKeys(params, ['standing_issue']) ? 'standing_issue' :
                  exactEnrollmentKeys(params, ['owner_decision_ingress']) ? 'owner_decision_ingress' : null);
@@ -325,7 +327,7 @@ jobs:
                 sync ? exactEnrollmentKeys(params, ['expected_local_sha','target_sha']) &&
                   enrollmentHex(params.expected_local_sha, 40) && enrollmentHex(params.target_sha, 40) :
                   exactEnrollmentKeys(params, []) || (exactEnrollmentKeys(params, ['standing_ef02']) &&
-                    exactEnrollmentKeys(scope, ['repository_id','creator_id','workflow_id','title_prefix','batch_prefix']) &&
+                    (exactEnrollmentKeys(scope, ['repository_id','creator_id','workflow_id','title_prefix','batch_prefix']) || clearPending) &&
                     scope.repository_id === repoId && scope.creator_id === ownerId && scope.workflow_id === 405242924 &&
                     ((scope.title_prefix === '[EF02] [WAKE-01] ' && scope.batch_prefix === 'wake_') ||
                      (scope.title_prefix === '[EF02] ' && scope.batch_prefix === ''))) || issueScopeValid;
@@ -410,6 +412,7 @@ jobs:
               const observedValid = scopeCodeValid && (!observed || sync || snapshot || (typeof row.code === 'string' &&
                 (read ? ['TASK_READY','TASK_INSTANCE_PRESENT'].includes(row.code.split('+')[0]) :
                   issueScopeKind ? issueScopeValid && row.code === issueScopeCodes[issueScopeKind] :
+                  clearPending ? row.code === 'PROJECT_EF02_SCOPE_CONFIGURED' :
                   observedDeploy.includes(row.code.replace(/\+CHROME_CONTINUITY_SAME$/, '')))));
               if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
                   Object.entries(expected).some(([k,v]) => row[k] !== v) ||
