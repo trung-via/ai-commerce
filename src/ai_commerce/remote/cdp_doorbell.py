@@ -541,7 +541,7 @@ _PROJECT_COMPETING_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES +
    (args.reservedNewChat === true && [...document.querySelectorAll(projectBubbles)].some(competingText));
 }"""
 
-_PROJECT_PROMPT_RECEIVED = r"""(args) => {
+_PROJECT_RECEIPT_DOM = r"""
  const find = (selector, root = document) => [...root.querySelectorAll(selector)];
  const visible = el => {
    if (!el.getClientRects().length || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
@@ -552,71 +552,102 @@ _PROJECT_PROMPT_RECEIVED = r"""(args) => {
    }
    return true;
  };
- const editable = 'textarea, input, [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
- const drafts = args.composer + ', main textarea, main [contenteditable]:not([contenteditable="false"]), ' +
-   'main [role="textbox"]';
- if (find(drafts).some(el => visible(el) && (el.value ?? el.innerText ?? '').trim()) ||
+"""
+
+_PROJECT_HAS_DRAFT = r"""
+ const hasDraft = () => {
+   const drafts = args.composer + ', main textarea, main [contenteditable]:not([contenteditable="false"]), ' +
+     'main [role="textbox"]';
+   return find(drafts).some(el => visible(el) && (el.value ?? el.innerText ?? '').trim()) ||
      find('form input[type="file"]').some(el => el.files?.length) ||
      find('form :is([data-testid*="attachment-chip" i], [data-testid*="file-preview" i], ' +
-          '[data-testid*="file-chip" i], img, video, audio, canvas, object, embed)').some(visible))
-   return 'WAIT_DRAFT';
+          '[data-testid*="file-chip" i])').some(visible) ||
+     find(args.composer).some(el => {
+       const form = el.closest('form');
+       return form && find('img, video, audio, canvas, object, embed', form).some(visible);
+     });
+ };
+"""
 
- const bubble = '[data-user-message-bubble]';
- const userRole = '[data-message-author-role="user"]';
- const user = '[data-turn="user"], ' + userRole + ', ' + bubble;
+_PROJECT_DRAFT_PRESENT = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + "return hasDraft(); }"
+
+_PROJECT_PROMPT_RECEIVED = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + r"""
+ if (performance.timeOrigin !== args.documentClock) return 'WAIT_USER_RECEIPT';
  const assistant = '[data-turn="assistant"], [data-message-author-role="assistant"]';
- const excluded = editable + ', form, nav, header, button, [role="toolbar"]';
- const turns = find('main :is(' + user + ', ' + assistant + ')').filter(el => !el.closest(excluded));
- const userNodes = turns.filter(el => el.matches(user));
- const users = userNodes.filter(el => !el.parentElement?.closest(user) &&
-   (visible(el) || userNodes.some(child => el.contains(child) && visible(child))));
- const wakeUsers = users.filter(turn => {
-   const owned = userNodes.filter(el => turn.contains(el));
-   const bubbles = owned.filter(el => el.matches(bubble));
-   const candidates = bubbles.length ? bubbles : owned.filter(el => el.matches(userRole));
-   const leaves = candidates.filter(el => !candidates.some(other => el !== other && el.contains(other)));
-   if (leaves.length !== 1 || !visible(leaves[0]) || leaves[0].closest(assistant) ||
-       find(editable, leaves[0]).some(visible))
-     return false;
-   const text = leaves[0].innerText?.trim() ?? '';
-   return /^\[AI COMMERCE PROJECT DECISION WAKE\]\s*\{/.test(text) &&
-     text.match(/[{,]\s*"reservation_id"\s*:\s*"([0-9a-f]{64})"\s*[,}]/)?.[1] === args.reservationId;
- });
- const latest = users.at(-1);
- if (wakeUsers.length !== 1 || wakeUsers[0] !== latest) return 'WAIT_USER_RECEIPT';
- // A processing witness from this same target survives the end of generation.
- if (args.alreadyReceived) return 'RECEIVED';
-
- const follows = el => !latest.contains(el) && (latest.compareDocumentPosition(el) & 4) !== 0;
- const failure = '[role="alert"], [data-testid*="send-error" i], [data-testid*="stream-error" i], ' +
+ const excluded = 'form, nav, header, aside, button, [role="toolbar"], [contenteditable], [role="textbox"]';
+ const sendFailure = '[data-testid*="send-error" i], [data-testid="retry-send-button"]';
+ const failure = sendFailure + ', [data-testid*="stream-error" i], ' +
    '[data-testid*="response-error" i], [data-testid="conversation-turn-error"], [data-testid="retry-button"], ' +
-   '[data-testid="retry-send-button"], [data-testid="retry-response-button"], [data-state="error"], ' +
-   '[data-state="cancelled"], [data-message-status="error"]';
- if (find(failure).some(el => visible(el) && (latest.contains(el) || follows(el)) &&
-     !el.closest('nav, header'))) return 'WAIT_USER_RECEIPT';
+   '[data-testid="retry-response-button"], [data-state="error"], [data-state="cancelled"], [data-message-status="error"]';
  const progress = '[aria-busy="true"], [role="progressbar"], [data-is-thinking="true"], ' +
    '[data-is-streaming="true"], [data-state="thinking"], [data-state="running"], .result-streaming, ' +
    '[data-testid*="thinking" i], [data-testid*="tool-call" i]';
- if (turns.some(el => el.matches(assistant) && visible(el) && follows(el) && !el.closest(user) &&
-     (el.innerText?.trim() || el.matches(progress) || find(progress, el).some(visible)))) return 'RECEIVED';
+ const shows = (root, selector) => (root.matches(selector) && visible(root)) || find(selector, root).some(visible);
  const stop = args.stop + ', [data-testid="stop-generating-button"], [data-testid="stop-streaming-button"], ' +
    'button[aria-label="Stop generating" i], button[aria-label="Stop streaming" i], ' +
    'button[aria-label="Dừng tạo"], button[aria-label="Dừng tạo phản hồi"]';
- return find(stop).some(el => visible(el) && !el.closest(user + ', ' + assistant + ', nav, header, aside') &&
-     !el.disabled && el.getAttribute('aria-disabled') !== 'true') ? 'RECEIVED' : 'WAIT_USER_RECEIPT';
+ const composerForms = new Set(find(args.composer).map(el => el.closest('form')).filter(Boolean));
+ const activeStop = [...composerForms].some(form => find(stop, form).some(el =>
+   visible(el) && !el.closest(assistant + ', nav, header, aside') &&
+   !el.disabled && el.getAttribute('aria-disabled') !== 'true'));
+ const turns = new Map();
+ for (const el of find('main :is(' + assistant + ')')) {
+   if (!visible(el) || el.closest(excluded)) continue;
+   const turn = el.closest('[data-turn="assistant"]') ?? el;
+   // Prefer the assistant message itself when its turn wrapper has controls.
+   if (!turns.has(turn) || el.matches('[data-message-author-role="assistant"]')) turns.set(turn, el);
+ }
+ const activity = [...turns].map(([turn, el]) => {
+   const content = el.innerText?.trim() ?? '';
+   const processing = shows(turn, progress);
+   const failed = shows(turn, failure);
+   // Compare snapshots without returning assistant text to the executor.
+   let hash = 2166136261;
+   for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
+   return {content: content ? content.length + ':' + hash : null, processing, failed};
+ });
+ const sample = {
+   stop: activeStop,
+   content: activity.filter(turn => turn.content && !turn.failed).map(turn => turn.content),
+   processing: activity.filter(turn => turn.processing && !turn.failed).map(turn => turn.content),
+   failures: activity.filter(turn => turn.failed).map(turn => turn.content),
+ };
+ if (args.baseline === null) return sample;
+
+ const hasNew = (current, before) => {
+   const prior = before.slice();
+   return current.some(key => {
+     const index = prior.indexOf(key);
+     if (index < 0) return true;
+     prior.splice(index, 1);
+     return false;
+   });
+ };
+ if ([...composerForms].some(form => shows(form, failure)) ||
+     find('main :is(' + sendFailure + ')').some(el => visible(el) &&
+       !el.closest(assistant + ', nav, header, aside')) ||
+     hasNew(sample.failures, args.baseline.failures)) return 'WAIT_USER_RECEIPT';
+ if ((sample.stop && !args.baseline.stop) || hasNew(sample.content, args.baseline.content) ||
+     hasNew(sample.processing, args.baseline.processing)) return 'RECEIVED';
+ return hasDraft() ? 'WAIT_DRAFT' : 'WAIT_USER_RECEIPT';
 }"""
 
 
 _ProjectReceiptStatus = Literal["RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT", "PROBE_ERROR"]
 
 
-def _project_prompt_receipt(page, reservation_id: str, *, already_received: bool = False) -> _ProjectReceiptStatus:
-    result = page.evaluate(_PROJECT_PROMPT_RECEIVED, {
-        "composer": _COMPOSER, "stop": _STOP, "reservationId": reservation_id, "alreadyReceived": already_received,
+def _project_prompt_receipt(page, clock: float, baseline: dict | None) -> dict | _ProjectReceiptStatus:
+    return page.evaluate(_PROJECT_PROMPT_RECEIVED, {
+        "composer": _COMPOSER, "stop": _STOP, "documentClock": clock, "baseline": baseline,
     })
-    if result not in ("RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT"):
-        raise ValueError("PROJECT_RECEIPT_UNPROVEN")
+
+
+def _project_draft_present(page) -> bool:
+    result = page.evaluate(_PROJECT_DRAFT_PRESENT, {"composer": _COMPOSER})
+    if type(result) is not bool:
+        raise ValueError("PROJECT_DRAFT_CHECK_UNPROVEN")
     return result
+
 
 _OBSERVER_CHECK = "(args) => { " + _GUARD + """
  if (location.href.replace(/\\/$/,'') !== args.url) return 'TARGET_PAGE_CHANGED';
@@ -1614,7 +1645,7 @@ class LocalChromeDoorbellAdapter:
                             native_send: bool = False,
                             _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
                             _attached_browser=None,
-                            _receipt: tuple[_FreshProjectTab, str, Callable[[_ProjectReceiptStatus], None]] | None = None,
+                            _receipt: tuple[_FreshProjectTab, Callable[[_ProjectReceiptStatus], None]] | None = None,
                             ) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the exact USER turn after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
@@ -1837,7 +1868,7 @@ class LocalChromeDoorbellAdapter:
                     record("T10_EXACT_USER")
                     return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
 
-                def observe_turn(code, *, wait, sent_page=None, receipt=None):
+                def observe_turn(code, *, wait, sent_page=None, receipt=None, receipt_baseline=None):
                     timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
                     deadline = time.monotonic() + (timeout if wait else 0)
                     # Keep the last positive for contradictions across gaps. Proof
@@ -1845,13 +1876,25 @@ class LocalChromeDoorbellAdapter:
                     observed = None
                     unverified_alias = False
                     strict_proof = strict_error = previous = None
-                    receipt_status: _ProjectReceiptStatus | None = None
+                    receipt_status: _ProjectReceiptStatus = "WAIT_USER_RECEIPT"
                     while sent_page is None or time.monotonic() < deadline:
                         if receipt is not None:
-                            _, reservation_id, _ = receipt
-                            if receipt_status is None:
-                                receipt_status = "WAIT_USER_RECEIPT"
-                            if strict_error is None and strict_proof is None:
+                            # Sample the lifecycle before attempting durable readback on this iteration.
+                            try:
+                                post_send_page(sent_page)
+                                if receipt_baseline is None:
+                                    raise ValueError("PROJECT_RECEIPT_BASELINE_UNPROVEN")
+                                sample = _project_prompt_receipt(sent_page, clock, receipt_baseline)
+                                post_send_page(sent_page)
+                                if sample not in ("RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT"):
+                                    raise ValueError("PROJECT_RECEIPT_UNPROVEN")
+                            except Exception:
+                                receipt_status = "PROBE_ERROR"
+                            else:
+                                receipt_status = sample
+                            if receipt_status == "RECEIVED" or time.monotonic() >= deadline:
+                                break
+                            if strict_error is None:
                                 try:
                                     result, _ = correlate(sent_page)
                                     if result is not None:
@@ -1860,22 +1903,11 @@ class LocalChromeDoorbellAdapter:
                                         observed = result
                                         if result == previous and time.monotonic() < deadline:
                                             strict_proof = result
+                                            receipt_status = "RECEIVED"
+                                            break
                                     previous = result
                                 except Exception as exc:
                                     strict_error = exc
-                                    strict_proof = None
-                            if time.monotonic() >= deadline:
-                                break
-                            try:
-                                post_send_page(sent_page)
-                                sample = _project_prompt_receipt(sent_page, reservation_id)
-                                post_send_page(sent_page)
-                            except Exception:
-                                receipt_status = "PROBE_ERROR"
-                            else:
-                                receipt_status = sample
-                            if receipt_status == "RECEIVED":
-                                break
                             remaining = deadline - time.monotonic()
                             if remaining > 0:
                                 time.sleep(min(_PROJECT_POLL_SECONDS, remaining))
@@ -1899,8 +1931,8 @@ class LocalChromeDoorbellAdapter:
                         if time.monotonic() >= deadline:
                             break
                         time.sleep(0.1)
-                    if receipt is not None and receipt_status is not None:
-                        receipt[2](receipt_status)
+                    if receipt is not None:
+                        receipt[1](receipt_status)
                     if strict_error is not None:
                         raise strict_error
                     if strict_proof is not None:
@@ -2126,7 +2158,7 @@ class LocalChromeDoorbellAdapter:
                         _fresh_tab(_FreshProjectTab(*fresh_target, identity, page))
                     return LocalUISendResult("READY")
                 if _receipt is not None:
-                    tab, _, _ = _receipt
+                    tab, _ = _receipt
                     if (_attached_browser is not browser or not reserved_new_chat
                             or tab.page is not page or tab.document != identity):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
@@ -2173,6 +2205,14 @@ class LocalChromeDoorbellAdapter:
                 before_send()
                 guard(effect=True)
                 if native_send:
+                    receipt_baseline = None
+                    if _receipt is not None:
+                        try:
+                            baseline = _project_prompt_receipt(page, clock, None)
+                            if type(baseline) is dict:
+                                receipt_baseline = baseline
+                        except Exception:
+                            pass  # Strict USER evidence remains available if the lifecycle probe failed.
                     if button.evaluate(_PROJECT_NATIVE_BUTTON_CURRENT, args) is not True:
                         return LocalUISendResult("SEND_BLOCKED")
                     record("T08_CLICK_CALL")
@@ -2191,7 +2231,7 @@ class LocalChromeDoorbellAdapter:
                             return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=True)
                     result = observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True,
                                           sent_page=page if selection.direct_project else None,
-                                          receipt=_receipt)
+                                          receipt=_receipt, receipt_baseline=receipt_baseline)
                     if click_error is not None and result.code == "PROJECT_USER_TURN_UNVERIFIED":
                         return LocalUISendResult(click_error, staged=possible_send)
                     return result
@@ -2368,7 +2408,7 @@ class LocalChromeDoorbellAdapter:
         return commitment
 
     def _cleanup_project_tab(self, *, binding: ResolvedBinding, browser, tab: _FreshProjectTab,
-                             reservation_id: str, revalidate: Callable[[], bool]) -> str:
+                             revalidate: Callable[[], bool]) -> str:
         """Close the fresh target after a receipt, using the delivery connection."""
         if (not self.allow_submit or not _is_windows() or binding.cdp_endpoint != "http://127.0.0.1:9444"):
             return "RETIRED"
@@ -2404,9 +2444,8 @@ class LocalChromeDoorbellAdapter:
                 if latest[target] is not tab.page:
                     return "WAIT_BROWSER"
                 if len(latest) == 1:
-                    sample = _project_prompt_receipt(tab.page, reservation_id, already_received=True)
-                    if sample != "RECEIVED":
-                        return sample
+                    if _project_draft_present(tab.page):
+                        return "WAIT_DRAFT"
                     if not revalidate():
                         return "RETIRED"
                     try:
@@ -2428,9 +2467,8 @@ class LocalChromeDoorbellAdapter:
                 survivors = {target_id for _, target_id in latest if target_id != tab.target_id}
                 if not survivors:
                     return "WAIT_BROWSER"
-                sample = _project_prompt_receipt(tab.page, reservation_id, already_received=True)
-                if sample != "RECEIVED":
-                    return sample
+                if _project_draft_present(tab.page):
+                    return "WAIT_DRAFT"
                 if browser.contexts != [context] or context.pages != list(latest.values()):
                     return "WAIT_BROWSER"
 
