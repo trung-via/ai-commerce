@@ -19078,7 +19078,8 @@ def test_project_workflow_completion_scope_delta_validation_predecessor_and_non_
         r.SourceIdentity(r._ISSUE, r.REPOSITORY, 77, repository_id=r._HOSTOPS_REPOSITORY_ID),
         19, r._HOSTOPS_OWNER_ID, "a" * 32, "b" * 64, "c" * 64, "ef02", "d" * 64,
     )
-    for valid_sel in (_PROJECT_EF02_SELECTION, _PROJECT_WORKFLOW_COMPLETION_SELECTION):
+    for valid_sel in (_PROJECT_EF02_SELECTION, _PROJECT_WORKFLOW_COMPLETION_SELECTION,
+                      dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, clear_pending=True)):
         issue = {"title": "[HOSTOPS WRITE] scope", "body": json.dumps({
             "schema": "ai-commerce.personal-hostops.v1",
             "operation": "deploy_wakehub_supervisor",
@@ -19091,6 +19092,10 @@ def test_project_workflow_completion_scope_delta_validation_predecessor_and_non_
         dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, batch_prefix="other_"),
         dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, workflow_id=1),
         dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, completion_not_before="2026-12-09T00:00:00Z"),
+        dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, clear_pending=False),
+        dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, clear_pending=1),
+        dict(_PROJECT_EF02_SELECTION, clear_pending=True),
+        dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, clear_pending=True, unexpected=True),
     ):
         issue = {"title": "[HOSTOPS WRITE] scope", "body": json.dumps({
             "schema": "ai-commerce.personal-hostops.v1",
@@ -19110,9 +19115,9 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
 
     workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
     personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
-    assert workflow_sha == "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
+    assert workflow_sha == "1f9edf5c3cf662f158bbaf7c988688590b039cb8"
     current_pair = (workflow_sha, personal_sha)
-    historical_pair = (workflow_sha, "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
+    historical_pair = ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
     for allowlist in (
         r._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS,
         r._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS,
