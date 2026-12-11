@@ -189,6 +189,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # receipt sanitizer semantics are unchanged.
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "db7d06e8df3c36fb97ea4cfda03a24ae9cf532d5"),
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
+    # #2278 protected publisher accepts the exact explicit generic clear request.
+    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -242,6 +244,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # receipt sanitizer semantics are unchanged.
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "db7d06e8df3c36fb97ea4cfda03a24ae9cf532d5"),
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
+    # #2278 protected publisher accepts the exact explicit generic clear request.
+    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -2004,6 +2008,7 @@ def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple
                  _continuity_json(params) in (
                      _continuity_json({"standing_ef02": _PROJECT_EF02_LEGACY_SELECTION}),
                      _continuity_json({"standing_ef02": _PROJECT_WORKFLOW_COMPLETION_SELECTION}),
+                     _continuity_json({"standing_ef02": dict(_PROJECT_WORKFLOW_COMPLETION_SELECTION, clear_pending=True)}),
                  )), code)
     return operation, params
 
@@ -2056,6 +2061,9 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
         if operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
             kind, _ = _project_issue_config_selection(params, invalid)
             _require(code == _PROJECT_ISSUE_CONFIG_CODES[kind], invalid)
+            return
+        if operation == _HOSTOPS_DEPLOY and params.get("standing_ef02", {}).get("clear_pending") is True:
+            _require(code == "PROJECT_EF02_SCOPE_CONFIGURED", invalid)
             return
         allowed = {"SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED",
                    "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED",
