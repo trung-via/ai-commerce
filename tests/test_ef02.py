@@ -88,14 +88,22 @@ def validate(packet, issuer="trung-via", owner="trung-via", brain=()):
 
 
 def test_schema_and_authentication_are_not_just_actor_strings():
-    assert validate(batch([action("a")]))["batch_id"] == "sample-001"
-    with pytest.raises(RemoteRequestError, match="ISSUER_NOT_AUTHORIZED"):
-        validate(batch([action("a")]), issuer="someone-else")
-    p = batch([action("a")])
-    p["actor"] = "BRAIN"
-    assert validate(p, issuer="ai-commerce-bot", brain=("ai-commerce-bot",))
-    with pytest.raises(RemoteRequestError, match="ISSUER_NOT_AUTHORIZED"):
-        validate(p, issuer="trung-via")
+    human = batch([action("a")])
+    brain = {**human, "actor": "BRAIN"}
+    assert validate(human)["batch_id"] == "sample-001"
+    assert validate(human, issuer="Trung-Via", owner="TRUNG-VIA") == human
+    assert validate(brain, issuer="Trung-Via", owner="TRUNG-VIA") == brain
+    assert validate(brain) == brain
+    assert validate(brain, issuer="AI-Commerce-Bot", brain=("ai-commerce-bot",)) == brain
+    assert fingerprint(brain) != fingerprint(human)
+
+    for packet in (human, brain):
+        with pytest.raises(RemoteRequestError, match="^ISSUER_NOT_AUTHORIZED_FOR_ACTOR$"):
+            validate(packet, issuer="someone-else", brain=("ai-commerce-bot",))
+        with pytest.raises(RemoteRequestError, match="^ISSUER_NOT_AUTHORIZED_FOR_ACTOR$"):
+            validate(packet, issuer="", owner="", brain=("",))
+    with pytest.raises(RemoteRequestError, match="^ISSUER_NOT_AUTHORIZED_FOR_ACTOR$"):
+        validate(human, issuer="ai-commerce-bot", brain=("ai-commerce-bot",))
 
 
 @pytest.mark.parametrize("length", [256, 257, 512, 513])
@@ -679,6 +687,8 @@ def test_authenticated_human_full_is_distinct_from_default_profile(monkeypatch):
     brain["actor"] = "BRAIN"
     with pytest.raises(RemoteRequestError, match="HUMAN_FULL_REQUIRES_OWNER"):
         validate(brain, issuer="brain-bot", brain=("brain-bot",))
+    with pytest.raises(RemoteRequestError, match="HUMAN_FULL_REQUIRES_OWNER"):
+        validate(brain)
     narrow = copy.deepcopy(packet)
     narrow["actions"][0]["verification_profile"] = "ef02-tests"
     with pytest.raises(RemoteRequestError, match="HUMAN_FULL_REQUIRES_OWNER"):
@@ -1566,11 +1576,13 @@ def test_cli_keeps_issuer_reuse_and_exact_source_gates_ahead_of_scope(tmp_path, 
     assert len(calls) == 1 and calls[0][-3:] == ["cat-file", "-t", "b" * 40]
 
 
-def test_cli_valid_declaration_preserves_fingerprint_and_post_edit_requirement(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("actor", ["HUMAN", "BRAIN"])
+def test_cli_valid_declaration_preserves_fingerprint_and_post_edit_requirement(tmp_path, monkeypatch, capsys, actor):
     from ai_commerce.remote import __main__ as cli
     make_acceptance_repo(tmp_path, monkeypatch)
     item = scoped_action("a", [VALIDATION_SOURCE], ["EF02.action-and-fanin"])
     packet = batch([item])
+    packet["actor"] = actor
     original_hash = fingerprint(packet)
     request = tmp_path / "request.json"
     request.write_text(json.dumps(packet), encoding="utf-8")
@@ -2066,6 +2078,8 @@ def test_diagnostic_contract_is_owner_only_and_distinct_from_source_build():
     packet["actor"] = "BRAIN"
     with pytest.raises(RemoteRequestError, match="^DIAGNOSTIC_OWNER_HUMAN_REQUIRED$"):
         validate(packet, issuer="brain", brain=("brain",))
+    with pytest.raises(RemoteRequestError, match="^DIAGNOSTIC_OWNER_HUMAN_REQUIRED$"):
+        validate(packet)
 
 
 @pytest.mark.parametrize("field,value", [

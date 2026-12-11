@@ -30,52 +30,54 @@ BIND = ResolvedBinding(
 
 
 @pytest.mark.parametrize("case", [
-    "closed", "recheck-busy", "last", "last-at-recheck", "missing", "wrong-context", "wrong-target",
-    "wrong-document", "navigated", "revoked", "probe-error", "close-error", "readback-error",
-    "rejected-close", "unconfirmed-close",
+    "closed", "draft", "last", "last-at-recheck", "preserve-error", "missing", "wrong-context", "wrong-target",
+    "navigated", "revoked", "probe-error", "close-error", "readback-error", "rejected-close", "unconfirmed-close",
+    "replaced-page", "no-survivor", "draft-after-blank",
 ])
 def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_target(monkeypatch, case):
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
     binding = replace(BIND, chat_url=selection.project_url)
     reservation_id = "e" * 64
-    context_id, target_id, clock = "a" * 32, "b" * 32, 1234
-    document = hashlib.sha256(f"{context_id}:{target_id}:{float(clock).hex()}".encode("ascii")).hexdigest()
-    tab = doorbell._FreshProjectTab(context_id, target_id, document)
-    samples, closes, checks = [], [], []
+    context_id, target_id = "a" * 32, "b" * 32
+    samples, closes, checks, blanks, reads = [], [], [], [], []
     other = SimpleNamespace(target="c" * 32, url="about:blank")
     page = SimpleNamespace(target="d" * 32 if case == "wrong-target" else target_id,
                            url=selection.project_url)
+    tab = doorbell._FreshProjectTab(context_id, target_id, "0" * 64, page)
     context = SimpleNamespace(pages=[other, page])
-    if case == "last":
+    if case in {"last", "preserve-error", "draft-after-blank"}:
         context.pages.remove(other)
     if case == "missing":
         context.pages.remove(page)
+    if case == "replaced-page":
+        context.pages[-1] = SimpleNamespace(target=target_id, url=selection.project_url)
 
     def evaluate(script, args=None):
-        if script == doorbell._DOCUMENT_CLOCK:
-            return clock + (case == "wrong-document")
-        assert script == doorbell._PROJECT_TERMINAL_REPLY
+        assert script == doorbell._PROJECT_PROMPT_RECEIVED
         assert args == {"composer": doorbell._COMPOSER, "stop": doorbell._STOP,
-                        "reservationId": reservation_id, "documentClock": clock}
+                        "reservationId": reservation_id, "alreadyReceived": True}
         samples.append(script)
         if case == "probe-error" and len(samples) == 1:
             raise RuntimeError("fixture transient CDP error")
         if case == "navigated":
             page.url = OTHER
-        if case == "recheck-busy" and len(samples) == 2:
-            return False
-        return True
+        return "WAIT_DRAFT" if case == "draft" or (case == "draft-after-blank" and blanks) else "RECEIVED"
 
     def close(method, params=None):
         if method == "Target.getTargets":
+            reads.append(method)
             if case == "readback-error":
                 raise RuntimeError("fixture lost the target list")
-            return {"targetInfos": [{"targetId": candidate.target} for candidate in context.pages]}
+            return {"targetInfos": [{"targetId": candidate.target, "type": "page",
+                                     "browserContextId": "0" * 32 if case == "wrong-context" else context_id}
+                                    for candidate in context.pages]}
         assert (method, params) == ("Target.closeTarget", {"targetId": page.target})
         closes.append(page)
-        if case != "unconfirmed-close":
+        if case not in {"rejected-close", "unconfirmed-close"}:
             context.pages.remove(page)
-        if case == "close-error":
+        if case in {"close-error", "no-survivor"}:
+            if case == "no-survivor":
+                context.pages.clear()
             raise RuntimeError("fixture lost the close reply")
         return {"success": case != "rejected-close"}
 
@@ -86,13 +88,18 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
                     browserContextId="0" * 32 if case == "wrong-context" else context_id)
         return SimpleNamespace(send=lambda _: {"targetInfo": info}, detach=lambda: None)
 
-    context.new_cdp_session = session
+    def new_page():
+        blank = SimpleNamespace(url="about:blank", target="f" * 32)
+        blanks.append(blank)
+        if case == "preserve-error":
+            raise RuntimeError("fixture could not preserve the browser")
+        context.pages.append(blank)
+        return blank
 
-    @contextmanager
-    def browser(endpoint):
-        assert endpoint == BIND.cdp_endpoint
-        yield SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: SimpleNamespace(
-            send=close, detach=lambda: None))
+    context.new_cdp_session, context.new_page = session, new_page
+
+    browser = SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: SimpleNamespace(
+        send=close, detach=lambda: None))
 
     def revalidate():
         checks.append(True)
@@ -101,26 +108,35 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         return not (case == "revoked" and len(checks) == 2)
 
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    adapter = LocalChromeDoorbellAdapter(inventory=SimpleNamespace(_browser=browser), allow_submit=True)
-    def sample():
-        return adapter._cleanup_project_tab(
-            binding=binding, tab=tab, reservation_id=reservation_id, revalidate=revalidate)
-
-    if case == "probe-error":
-        assert sample() == "WAIT" and not closes
-    result = sample()
-    if case in {"closed", "navigated", "probe-error"}:
-        assert result == "CLOSED" and len(samples) == 2 + (case == "probe-error") and context.pages == [other]
-    elif case in {"last", "last-at-recheck", "recheck-busy"}:
-        assert result == "WAIT"
+    adapter = LocalChromeDoorbellAdapter(inventory=SimpleNamespace(), allow_submit=True)
+    result = adapter._cleanup_project_tab(
+        binding=binding, browser=browser, tab=tab, reservation_id=reservation_id, revalidate=revalidate)
+    if case in {"closed", "navigated", "last", "last-at-recheck", "close-error"}:
+        assert result == "CLOSED" and len(samples) == (2 if blanks else 1)
+        assert context.pages == (blanks or [other]) and len(context.pages) == 1
+        assert len(blanks) == (case in {"last", "last-at-recheck"})
+    elif case == "preserve-error":
+        assert result == "WAIT_BROWSER" and len(blanks) == 1 and context.pages == [page]
+    elif case in {"draft", "draft-after-blank"}:
+        assert result == "WAIT_DRAFT"
+        assert len(blanks) == (case == "draft-after-blank") and page in context.pages
+    elif case == "replaced-page":
+        assert result == "WAIT_BROWSER" and not samples
+    elif case == "revoked":
+        assert result == "RETIRED" and not samples
+    elif case == "probe-error":
+        assert result == "PROBE_ERROR" and len(samples) == 1
+    elif case in {"missing", "wrong-context", "wrong-target"}:
+        assert result == "TARGET_GONE"
     else:
-        assert result == "RETIRED"
-    attempted = {"closed", "navigated", "probe-error", "close-error", "readback-error",
-                 "rejected-close", "unconfirmed-close"}
+        assert result == "CLOSE_UNKNOWN" and len(samples) == 1
+    attempted = {"closed", "navigated", "last", "last-at-recheck", "close-error", "readback-error",
+                 "rejected-close", "unconfirmed-close", "no-survivor"}
     assert closes == ([page] if case in attempted else [])
+    assert len(reads) == (case in attempted - {"rejected-close"})
 
 
-def test_project_terminal_dom_matches_latest_wake_reply_and_its_completion_control():
+def _project_receipt_dom(script, args, message, cases):
     import json
     import shutil
     import subprocess
@@ -129,110 +145,126 @@ def test_project_terminal_dom_matches_latest_wake_reply_and_its_completion_contr
     if node is None:
         pytest.skip("Node.js not installed")
     program = r"""
-const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const {script, args} = JSON.parse(fs.readFileSync(0, 'utf8'));
-function probe(caseName) {
+const {script, args, message, cases} = JSON.parse(fs.readFileSync(0, 'utf8'));
+function probe(mode) {
   const nodes = [];
-  function element(attrs = {}, parent = null, text = '') {
+  function element(tag, attrs = {}, parent = null, text = '') {
     const node = {
-      parentElement: parent, innerText: text, textContent: text,
+      tag, parentElement: parent, children: [], disabled: false,
+      get innerText() { return [text, ...this.children.map(el => el.innerText)].join(''); },
       getAttribute: key => attrs[key] ?? null,
       getClientRects: () => [1],
+      compareDocumentPosition: other => nodes.indexOf(node) < nodes.indexOf(other) ? 4 : 2,
       matches(selector) {
-        return selector.split(', ').some(part => {
-          const match = part.match(/^\[([^=\]^]+)(?:(\^?=)"([^"]+)")?\]$/);
-          if (part === '.result-streaming') return attrs.class === 'result-streaming';
-          if (!match || !(match[1] in attrs)) return false;
-          if (!match[2]) return true;
-          return match[2] === '=' ? attrs[match[1]] === match[3] : attrs[match[1]].startsWith(match[3]);
+        return selector.split(/, (?![^()]*\))/).some(part => {
+          const scope = part.match(/^(main|form) (.*)$/);
+          if (scope) return !!parent?.closest(scope[1]) && this.matches(scope[2]);
+          if (part.startsWith(':is(')) return this.matches(part.slice(4, -1));
+          const negation = part.match(/^(.*):not\((.*)\)$/);
+          if (negation) return this.matches(negation[1]) && !this.matches(negation[2]);
+          if (part.startsWith('.')) return attrs.class === part.slice(1);
+          const name = part.match(/^[a-z][\w-]*/i)?.[0];
+          if (name && name !== tag) return false;
+          return [...part.matchAll(/\[([\w-]+)(?:(\*=|=)"([^"]*)"( i)?)?\]/g)].every(
+            ([, key, op, expected, insensitive]) => {
+              if (!(key in attrs)) return false;
+              const actual = insensitive ? attrs[key].toLowerCase() : attrs[key];
+              if (insensitive) expected = expected.toLowerCase();
+              return !op || (op === '=' ? actual === expected : actual.includes(expected));
+            });
         });
       },
       closest(selector) {
         for (let el = this; el; el = el.parentElement) if (el.matches(selector)) return el;
         return null;
       },
-      contains(node) {
-        for (; node; node = node.parentElement) if (node === this) return true;
+      contains(other) {
+        for (; other; other = other.parentElement) if (other === this) return true;
         return false;
       },
       querySelectorAll(selector) {
-        const descendants = nodes.filter(el => el !== this && this.contains(el));
-        if (selector === 'button[data-testid="copy-turn-action-button"]') {
-          return descendants.filter(el => el.getAttribute('data-testid') === 'copy-turn-action-button');
-        }
-        return descendants.filter(el => el.matches(selector));
+        return nodes.filter(el => el !== this && this.contains(el) && el.matches(selector));
       },
     };
     nodes.push(node);
+    if (parent) parent.children.push(node);
     return node;
   }
-  const main = element();
-  const old = element({'data-turn':'assistant'}, main);
-  element({'data-message-author-role':'assistant', 'data-is-thinking':'true'}, old, 'Historical reply');
-  element({'data-testid':'copy-turn-action-button'}, old);
-  const wakeText =
-    (caseName === 'wrong-marker' ? '[OTHER]' : '[AI COMMERCE PROJECT DECISION WAKE]') +
-    '\n{ "reservation_id" : "' + (caseName === 'wrong-reservation' ? 'b'.repeat(64) : args.reservationId) +
-    '" }\nRendered wake with reformatted content';
-  const user = element({'data-turn':'user'}, main, wakeText);
-  element({'data-user-message-bubble':''}, user, wakeText);
-  if (caseName === 'duplicate-wake') element({'data-message-author-role':'user'}, main, wakeText);
-  const turn = element({'data-testid':'conversation-turn-3'}, main);
-  if (caseName !== 'no-reply') {
-    const reply = element({'data-message-author-role':'assistant'}, turn, 'Finished reply');
-    element({class:'markdown'}, reply, 'First block');
-    element({'data-testid':'thinking', 'data-state':'complete'}, reply, 'Thought for a while');
-    element({'data-testid':'tool-call', 'role':'status'}, reply, 'Completed tool');
-    element({class:'markdown'}, reply, 'Second block');
-    if (caseName === 'streaming') element({'data-is-streaming':'true'}, reply);
-    if (caseName === 'running-tool') element({'data-state':'running'}, reply);
-    if (caseName === 'hidden-reply') reply.getClientRects = () => [];
-    if (caseName !== 'no-copy') {
-      const button = element({'data-testid':'copy-turn-action-button'},
-        caseName === 'copy-on-older-block' ? reply : turn);
-      if (caseName === 'hidden-copy') button.getClientRects = () => [];
-      button.disabled = caseName === 'disabled-copy';
-    }
-    if (caseName === 'copy-on-older-block') element({'data-message-author-role':'assistant'}, turn, 'New response');
-    if (caseName === 'newer-assistant') element({'data-turn':'assistant'}, main);
+  const body = element('body');
+  const main = element('main', {}, body);
+  const old = element('article', {'data-turn':'assistant'}, main);
+  element('div', {'data-message-author-role':'assistant'}, old, 'Historical reply');
+  element('button', {'data-testid':'stop-button'}, old);
+  let wakeText = message;
+  if (mode === 'wrong-marker') wakeText = wakeText.replace('PROJECT DECISION WAKE', 'OTHER');
+  if (mode === 'wrong-reservation') wakeText = wakeText.replace(args.reservationId, 'b'.repeat(64));
+  if (mode === 'collapsed') wakeText = wakeText.replace(/\n/g, '');
+  function addUser(text, hidden = false) {
+    const user = element('article', {'data-turn':'user', ...(hidden ? {hidden:''} : {})}, main,
+      mode === 'wrapper-text' ? wakeText : '');
+    if (mode === 'contents-wrapper') user.getClientRects = () => [];
+    const role = element('div', {'data-message-author-role':'user'}, user);
+    const nested = element('div', {'data-message-author-role':'user'}, role);
+    const bubble = mode === 'role-only' ? nested : element('div', {'data-user-message-bubble':''}, nested);
+    element('div', {}, bubble, text);
   }
-  if (caseName === 'later-user') element({'data-message-author-role':'user'}, main, 'Owner follow-up');
-  const composer = element({}, null, caseName === 'draft' ? 'Owner draft' : '');
-  const document = {
-    activeElement: composer,
-    querySelectorAll(selector) {
-      if (selector.startsWith('main :is(')) {
-        return main.querySelectorAll(selector.slice('main :is('.length, -1));
-      }
-      if (selector.startsWith(args.stop)) return caseName === 'stop' ? [element()] : [];
-      if (selector.startsWith(args.composer)) return [composer];
-      if (selector === 'input[type="file"]') return [{files: caseName === 'file' ? [{}] : []}];
-      throw new Error('Unexpected selector: ' + selector);
-    },
-    querySelector(selector) {
-      assert.match(selector, /attachment-chip/);
-      return caseName === 'attachment-chip' ? element() : null;
-    }
-  };
-  const performance = {timeOrigin: args.documentClock + (caseName === 'new-document')};
-  return new Function('document','performance','getComputedStyle','args',
-    'return ('+script+')(args)')(document,performance,()=>({visibility:'visible'}),args);
+  if (mode !== 'no-user') addUser(mode === 'wrapper-text' ? 'Other USER prompt' : wakeText, mode === 'hidden-user');
+  if (mode === 'duplicate') addUser(wakeText);
+  const reply = element('article', {'data-turn':'assistant', 'data-testid':'conversation-turn-3',
+                                    ...(mode === 'hidden-reply' ? {hidden:''} : {})}, main);
+  const assistant = element('div', {'data-message-author-role':'assistant'}, reply);
+  if (['finished', 'collapsed', 'role-only', 'contents-wrapper', 'hidden-reply', 'later-user', 'draft', 'file', 'attachment',
+       'failed', 'retry'].includes(mode)) element('div', {}, assistant, 'Assistant response');
+  if (mode === 'thinking') element('div', {'data-testid':'thinking-status', 'data-state':'thinking'}, assistant);
+  if (mode === 'tool') element('div', {'data-testid':'tool-call-status', 'data-state':'running'}, assistant);
+  if (mode === 'streaming') element('div', {'data-is-streaming':'true'}, assistant, 'Incomplete response');
+  if (mode === 'later-user') addUser('Owner follow-up');
+  const form = element('form', {}, main);
+  const composer = element('div', {id:'prompt-textarea', contenteditable:'true', role:'textbox'}, form);
+  if (mode === 'draft') element('p', {}, composer, 'Owner draft');
+  if (mode === 'file') element('input', {type:'file'}, form).files = [{}];
+  if (mode === 'attachment') element('div', {'data-testid':'attachment-chip'}, form);
+  if (mode === 'failed') element('div', {role:'alert', 'data-testid':'send-error'}, form, 'Could not send');
+  if (mode === 'retry') element('button', {'data-testid':'retry-button'}, reply);
+  if (['stop', 'wrong-marker', 'wrong-reservation', 'no-user', 'hidden-user', 'duplicate',
+       'wrapper-text', 'failed', 'local-stop', 'stop-variant'].includes(mode)) {
+    const attrs = mode === 'local-stop' ? {'aria-label':'Dừng tạo phản hồi'}
+      : {'data-testid': mode === 'stop-variant' ? 'stop-generating-button' : 'stop-button'};
+    element('button', attrs, form);
+  }
+  const document = {querySelectorAll: selector => body.querySelectorAll(
+    selector.replace(/#prompt-textarea/g, '[id="prompt-textarea"]'))};
+  return new Function('document', 'getComputedStyle', 'args', 'return ('+script+')(args)')(
+    document, () => ({visibility:'visible'}), args);
 }
-assert.equal(probe('terminal'), true);
-for (const fault of ['wrong-marker', 'wrong-reservation', 'duplicate-wake', 'no-reply', 'no-copy', 'hidden-copy',
-  'disabled-copy',
-  'hidden-reply', 'newer-assistant', 'copy-on-older-block', 'later-user', 'streaming', 'running-tool',
-  'stop', 'draft', 'file', 'attachment-chip', 'new-document']) {
-  assert.equal(probe(fault), false, fault);
-}
+process.stdout.write(JSON.stringify(cases.map(probe)));
 """
-    args = {"composer": doorbell._COMPOSER, "stop": doorbell._STOP,
-            "documentClock": 1234, "reservationId": "a" * 64}
     result = subprocess.run([node, "-e", program],
-                            input=json.dumps({"script": doorbell._PROJECT_TERMINAL_REPLY, "args": args}),
-                            text=True, capture_output=True, timeout=15)
+                            input=json.dumps({"script": script, "args": args, "message": message, "cases": cases}),
+                            encoding="utf-8", capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_project_prompt_receipt_matches_latest_submitted_wake_and_processing():
+    args = {"composer": doorbell._COMPOSER, "stop": doorbell._STOP, "reservationId": "a" * 64}
+    message = ('[AI COMMERCE PROJECT DECISION WAKE]\n'
+               '{"authority":"PENDING_AUTHORITY","reservation_id":"' + args["reservationId"] + '"}\nVerify context.')
+    expected = {
+        "stop": "RECEIVED", "local-stop": "RECEIVED", "stop-variant": "RECEIVED", "thinking": "RECEIVED",
+        "tool": "RECEIVED", "streaming": "RECEIVED", "finished": "RECEIVED", "collapsed": "RECEIVED",
+        "role-only": "RECEIVED", "contents-wrapper": "RECEIVED",
+        "draft": "WAIT_DRAFT", "file": "WAIT_DRAFT", "attachment": "WAIT_DRAFT",
+        **dict.fromkeys(("wrong-marker", "wrong-reservation", "duplicate", "click-only", "hidden-reply", "later-user",
+                         "hidden-user", "no-user", "wrapper-text", "failed", "retry"), "WAIT_USER_RECEIPT"),
+    }
+    assert _project_receipt_dom(doorbell._PROJECT_PROMPT_RECEIVED, args, message, list(expected)) == list(expected.values())
+    assert _project_receipt_dom(doorbell._PROJECT_PROMPT_RECEIVED, dict(args, alreadyReceived=True), message,
+                                ["failed", "no-user", "later-user", "draft"]) == [
+        "RECEIVED", "WAIT_USER_RECEIPT", "WAIT_USER_RECEIPT", "WAIT_DRAFT",
+    ]
+
 
 class FakePage:
     def __init__(self, url=URL, *, gate="READY", proof=True, fail_step=None):
@@ -1606,6 +1638,11 @@ console.log(JSON.stringify(eval(input.script)(args)));
     ("unreadable-connected-user", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_TIMEOUT", True),
     ("nonbool-connected-no-user", "PROJECT_NATIVE_CLICK_ERROR", "T08_CLICK_ERROR", False),
     ("record-step-fails", "PROJECT_CDP_UNAVAILABLE", "T08_CLICK_TIMEOUT", False),
+    ("receipt-observed", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
+    ("receipt-wait-draft", "PROJECT_USER_TURN_UNVERIFIED", "T08_CLICK_RETURNED", False),
+    ("receipt-probe-error", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", "T08_CLICK_RETURNED", False),
+    ("receipt-guard-failed", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
+    ("receipt-deadline", "PROJECT_USER_TURN_UNVERIFIED", "T08_CLICK_RETURNED", False),
 ])
 def test_project_native_click_budget_classification_and_post_click_readback(
         monkeypatch, case, expected_code, expected_step, observed_turn):
@@ -1632,6 +1669,15 @@ def test_project_native_click_budget_classification_and_post_click_readback(
     slugged_chat = chat_url.replace(f"/{selection.project_id}/", f"/{selection.project_id}-ai-commerce/")
     secret_url = "https://private.internal/secret-route"
 
+    expected_receipts = {
+        "receipt-observed": (3, ["WAIT_USER_RECEIPT"]),
+        "receipt-wait-draft": (3, ["WAIT_DRAFT"]),
+        "receipt-probe-error": (3, ["PROBE_ERROR"]),
+        "receipt-guard-failed": (2, ["PROBE_ERROR"]),
+        "receipt-deadline": (0, ["WAIT_USER_RECEIPT"]),
+        "disconnected": (0, []),
+    }
+    receipt_probes, terminal_receipts = [], []
     calls, sleeps, steps, connections, reads = [], [], [], [], []
     elapsed_ms = 0
 
@@ -1641,6 +1687,8 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         elapsed_ms += round(seconds * 1000)
 
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000, sleep=sleep))
+    if case.startswith("receipt-"):
+        monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.3)
 
     class Page:
         url = selection.project_url
@@ -1649,6 +1697,7 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         context_id = "b" * 32
 
         def evaluate(self, script, args=None):
+            nonlocal elapsed_ms
             if script == doorbell._DOCUMENT_CLOCK:
                 if case == "unreadable-connected-dead" and "click" in calls:
                     raise RuntimeError(f"dead CDP {secret_url}")
@@ -1665,9 +1714,23 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             if script == doorbell._EXISTING_USER_TURN:
                 assert args["pinnedNativeReadback"] is True and "canonicalChatUrl" not in args
                 reads.append(elapsed_ms)
-                if case == "error-after-competing":
+                if case in {"error-after-competing", "receipt-probe-error"}:
                     return "AMBIGUOUS PROJECT TURN"
+                if case == "receipt-deadline":
+                    elapsed_ms += 300
                 return "fixture-turn" if observed_turn else False
+            if script == doorbell._PROJECT_PROMPT_RECEIVED:
+                assert case in expected_receipts and args["reservationId"] == "a" * 64
+                assert args["alreadyReceived"] is False
+                receipt_probes.append(elapsed_ms)
+                if case == "receipt-probe-error":
+                    raise RuntimeError("receipt evaluation failed")
+                if case == "receipt-guard-failed" and len(receipt_probes) == 2:
+                    context.pages.remove(self)
+                    return "RECEIVED"
+                if case == "receipt-observed" and len(receipt_probes) > 1:
+                    return "WAIT_USER_RECEIPT"
+                return "WAIT_DRAFT"
             raise AssertionError(f"unexpected script: {script}")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
@@ -1686,6 +1749,8 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             nonlocal elapsed_ms
             assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
             calls.append("click")
+            if case.startswith("receipt-"):
+                return
             if case == "normal-return":
                 page.url = slugged_chat
                 return
@@ -1775,17 +1840,24 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         if case == "record-step-fails" and step == "T08_CLICK_TIMEOUT":
             raise RuntimeError("timing recorder failure")
 
+    ownership = {}
+    if case in expected_receipts:
+        tab = doorbell._FreshProjectTab(page.context_id, page.target, document, page)
+        ownership = {"_attached_browser": attached, "_receipt": (tab, "a" * 64, terminal_receipts.append)}
     outcome = adapter.project_decision_ui(
         binding=replace(BIND, chat_url=selection.project_url), selection=selection, message=message,
         revalidate=revalidate, document=document, before_stage=lambda: calls.append("stage"),
         before_send=lambda: calls.append("reserve"), native_send=True, note_step=note_step,
         reserved_payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
+        **ownership,
     )
 
     assert (outcome.code, outcome.staged) == (expected_code, True)
     assert secret_url not in outcome.code
     assert calls == ["stage", "insert", "reserve", "click"]
-    assert connections == [BIND.cdp_endpoint]
+    assert connections == ([] if ownership else [BIND.cdp_endpoint])
+    if ownership:
+        assert (len(receipt_probes), terminal_receipts) == expected_receipts[case]
     click_markers = [s for s in steps if s in (
         "T08_CLICK_RETURNED", "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED",
         "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
