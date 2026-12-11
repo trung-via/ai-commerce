@@ -10339,6 +10339,11 @@ _PROJECT_WAKE_PATH_DETAILS = {
     for kind in ("PERCENT_SEPARATOR", "PERCENT_OTHER", "SEMICOLON", "BRACKET", "BACKSLASH", "OTHER_CHAR",
                  "DOUBLE_SLASH", "DOT_SEGMENT")
 }
+_PROJECT_TAB_CLOSE_STEPS = (
+    "T13_CLOSE_CALL", "T14_CLOSE_ACK", "T14_CLOSE_ACK_UNKNOWN", "T14_CLOSE_REJECTED",
+    "T15_TARGET_ABSENT", "T15_TARGET_PRESENT", "T15_CLOSE_READBACK_FAILED",
+    "T16_SURVIVOR_OBSERVED", "T16_SURVIVOR_UNVERIFIED",
+)
 _PROJECT_WAKE_STEPS = (
     "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
@@ -10348,6 +10353,7 @@ _PROJECT_WAKE_STEPS = (
     "T08_ROUTE_REJECT_GENERIC", "T08_ROUTE_REJECT_AUTH",
     "T09_SCOPED_URL", "T10_EXACT_USER", "T11_BRAIN_RESPONSE", "T12_UI_FINISHED",
     *_PROJECT_WAKE_PATH_DETAILS,
+    *_PROJECT_TAB_CLOSE_STEPS,
 )
 _PROJECT_CLICK_FAILURE_STEPS = frozenset({
     "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
@@ -10410,7 +10416,8 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or not all(duration(ms) for ms in entry["elapsed_ms"].values())):
             return False
         steps = entry["elapsed_ms"]
-        if ((phase == "TAB_CLOSE" and steps)
+        if ((phase == "TAB_CLOSE" and not steps.keys() <= set(_PROJECT_TAB_CLOSE_STEPS))
+                or (phase != "TAB_CLOSE" and steps.keys() & set(_PROJECT_TAB_CLOSE_STEPS))
                 or (phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
                 or "T11_BRAIN_RESPONSE" in steps
                 or len(_PROJECT_CLICK_OUTCOME_STEPS.intersection(steps)) > 1
@@ -10550,7 +10557,8 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
     finally:
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
                          if ms is not None or (not step.startswith(("T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
-                                               and step not in _PROJECT_CLICK_FAILURE_STEPS))
+                                               and step not in _PROJECT_CLICK_FAILURE_STEPS
+                                               and step not in _PROJECT_TAB_CLOSE_STEPS))
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
         except Exception:
@@ -10720,10 +10728,13 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                 if receipt_status is not None and fresh_tab is not None:
                     status: str = receipt_status
                     if status == "RECEIVED":
-                        status = adapter._cleanup_project_tab(
-                            binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,
-                            revalidate=close_guard)
-                    diagnostic.record_phase("TAB_CLOSE", status, {})
+                        with timing("TAB_CLOSE") as (note_step, finish):
+                            status = adapter._cleanup_project_tab(
+                                binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,
+                                revalidate=close_guard, note_step=note_step)
+                            finish(status)
+                    else:
+                        diagnostic.record_phase("TAB_CLOSE", status, {})
     except Exception as exc:
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                       _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence, replayed=replayed)

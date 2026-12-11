@@ -17667,7 +17667,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
 
     def record_diagnostic(self, phase, status, elapsed):
         if phase == "TAB_CLOSE":
-            assert active and elapsed == {}
+            assert active
             close_records.append((self.value["reservation_id"], status))
         record_phase(self, phase, status, elapsed)
 
@@ -17949,8 +17949,17 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     if sent:
         assert all(diagnostic[key] == manifests[-1][key] for key in ("decision_id", "packet_id", "reservation_id"))
         assert diagnostic["payload_sha256"] == r.bytes_digest(sent[-1].message.encode("ascii"))
-        assert diagnostic["phases"]["TAB_CLOSE"]["elapsed_ms"] == {}
+        close_steps = diagnostic["phases"]["TAB_CLOSE"]["elapsed_ms"]
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] == close_records[-1][1]
+        if close_calls:
+            ack = "T14_CLOSE_ACK_UNKNOWN" if fault == "lost-close-ack" else "T14_CLOSE_ACK"
+            assert set(close_steps) == {
+                "T13_CLOSE_CALL", ack, "T15_TARGET_ABSENT" if closed else "T15_TARGET_PRESENT",
+                "T16_SURVIVOR_OBSERVED",
+            }
+            assert list(close_steps.values()) == sorted(close_steps.values())
+        else:
+            assert close_steps == {}
     if close_calls:
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] == ("CLOSED" if closed else "CLOSE_UNKNOWN")
         if fault is None:

@@ -115,8 +115,9 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
 
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     adapter = LocalChromeDoorbellAdapter(inventory=SimpleNamespace(), allow_submit=True)
+    signals = []
     result = adapter._cleanup_project_tab(
-        binding=binding, browser=browser, tab=tab, revalidate=revalidate)
+        binding=binding, browser=browser, tab=tab, revalidate=revalidate, note_step=signals.append)
     if case in {"closed", "navigated", "last", "last-at-recheck", "close-error",
                 "unrelated-cdp-error", "extra-context"}:
         assert result == "CLOSED" and len(samples) == 2
@@ -149,6 +150,19 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
     assert reads.count("post") == (case in attempted - {"rejected-close"})
     if case in attempted:
         assert reads.count("pre") == (2 if blanks else 1)
+        ack = ("T14_CLOSE_REJECTED" if case == "rejected-close" else
+               "T14_CLOSE_ACK_UNKNOWN" if case in {"close-error", "no-survivor"} else "T14_CLOSE_ACK")
+        expected = ["T13_CLOSE_CALL", ack]
+        if case == "readback-error":
+            expected.append("T15_CLOSE_READBACK_FAILED")
+        elif case != "rejected-close":
+            expected.extend([
+                "T15_TARGET_PRESENT" if case == "unconfirmed-close" else "T15_TARGET_ABSENT",
+                "T16_SURVIVOR_UNVERIFIED" if case == "no-survivor" else "T16_SURVIVOR_OBSERVED",
+            ])
+        assert signals == expected
+    else:
+        assert signals == []
 
 
 def _project_receipt_dom(cases, *, stream=False):

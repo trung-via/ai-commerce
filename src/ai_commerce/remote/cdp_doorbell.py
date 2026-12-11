@@ -2467,8 +2467,14 @@ class LocalChromeDoorbellAdapter:
         return commitment
 
     def _cleanup_project_tab(self, *, binding: ResolvedBinding, browser, tab: _FreshProjectTab,
-                             revalidate: Callable[[], bool]) -> str:
+                             revalidate: Callable[[], bool],
+                             note_step: Callable[[str], None] | None = None) -> str:
         """Close the fresh target after a receipt, using the delivery connection."""
+
+        def record(step: str) -> None:
+            if note_step is not None:
+                with suppress(Exception):
+                    note_step(step)
         if (not self.allow_submit or not _is_windows() or binding.cdp_endpoint != "http://127.0.0.1:9444"):
             return "RETIRED"
 
@@ -2534,18 +2540,25 @@ class LocalChromeDoorbellAdapter:
                     return "WAIT_BROWSER"
                 if _project_draft_present(tab.page):
                     return "WAIT_DRAFT"
+                record("T13_CLOSE_CALL")
                 try:
                     result = session.send("Target.closeTarget", {"targetId": tab.target_id})
                     if type(result) is dict and result.get("success") is False:
+                        record("T14_CLOSE_REJECTED")
                         return "CLOSE_UNKNOWN"
+                    record("T14_CLOSE_ACK" if type(result) is dict and result.get("success") is True
+                           else "T14_CLOSE_ACK_UNKNOWN")
                 except Exception:
-                    pass  # The request may have reached Chrome before the reply was lost.
+                    record("T14_CLOSE_ACK_UNKNOWN")  # The request may have reached Chrome.
                 try:
                     targets, remaining = live_targets()
+                    record("T15_TARGET_ABSENT" if tab.target_id not in targets else "T15_TARGET_PRESENT")
+                    record("T16_SURVIVOR_OBSERVED" if remaining - {tab.target_id}
+                           else "T16_SURVIVOR_UNVERIFIED")
                     if tab.target_id not in targets and remaining:
                         return "CLOSED"
                 except Exception:
-                    pass
+                    record("T15_CLOSE_READBACK_FAILED")
                 return "CLOSE_UNKNOWN"
             finally:
                 with suppress(Exception):

@@ -2682,14 +2682,16 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
 
         close_diagnostic = r._ProjectWakeDiagnostic(txn, request, packet, saved)
         send_steps = {"T08_CLICK_CALL": 100, "T08_CLICK_RETURNED": 120}
+        close_steps = {"T13_CLOSE_CALL": 0, "T14_CLOSE_ACK": 5,
+                       "T15_TARGET_ABSENT": 7, "T16_SURVIVOR_OBSERVED": 7}
         with patch.object(r, "_private_identity", return_value=owner), patch.object(r, "time_ns", return_value=now * 10**6):
             close_diagnostic.record_phase("NATIVE_SEND", "PROJECT_USER_TURN_UNVERIFIED", send_steps)
-            close_diagnostic.record_phase("TAB_CLOSE", "CLOSED", {})
+            close_diagnostic.record_phase("TAB_CLOSE", "CLOSED", close_steps)
         collected = hostops._validate_wakehub_operational_snapshot(self.collect(owner))
         after_close = collected["wakehub_snapshot"]["journal"]
         self.assertEqual(after_close["project_diagnostic"], close_diagnostic.value)
         self.assertEqual(after_close["project_diagnostic"]["phases"]["TAB_CLOSE"],
-                         {"observed_at_ms": now, "status": "CLOSED", "elapsed_ms": {}})
+                         {"observed_at_ms": now, "status": "CLOSED", "elapsed_ms": close_steps})
         self.assertEqual(after_close["recent"][0]["effect"], "SEND_FENCE")
         self.assertFalse(after_close["recent"][0]["turn_ref_present"])
 
@@ -2738,6 +2740,7 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
              {"T08_CLICK_CALL": 100, "T08_CLICK_ERROR": 250}),
             ("unknown-close-status", "TAB_CLOSE", "PROJECT_TAB_ARBITRARY", {}),
             ("close-with-native-timing", "TAB_CLOSE", "CLOSED", {"T02_CDP_CONNECTED": 12}),
+            ("close-step-in-send", "NATIVE_SEND", "RETURNED", {"T13_CLOSE_CALL": 12}),
         ):
             bad_diag = copy.deepcopy(evidence)
             bad_diag["agy"] = None
