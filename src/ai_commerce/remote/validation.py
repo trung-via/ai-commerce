@@ -156,7 +156,7 @@ def validate_batch(data: dict, *, schema: Path, registry: dict[str, list[str]],
     owner = bool(issuer_login and owner_login) and issuer_login.casefold() == owner_login.casefold()
     brain = issuer_login.casefold() in {v.casefold() for v in brain_issuers if v}
     if not ((data["actor"] == "HUMAN" and owner) or
-            (data["actor"] == "BRAIN" and brain)):
+            (data["actor"] == "BRAIN" and (owner or brain))):
         raise RemoteRequestError("ISSUER_NOT_AUTHORIZED_FOR_ACTOR")
     return _validate_actions(data, registry=registry, approved_reuse=approved_reuse)
 

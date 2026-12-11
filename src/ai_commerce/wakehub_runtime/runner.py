@@ -1154,7 +1154,7 @@ class GitHubEventSource:
         return markers[0] if len(markers) == 1 else None
 
     def _gha02_completion_disposition(self, root: str, token: str, proof: dict,
-                                      exact_row: dict, runs: list,
+                                      listed_row: dict, exact_row: dict, runs: list,
                                       admitted_runs: set[tuple[int, int]], cutover_ts: float) -> str:
         """Wake by default. Retain durable RECORD_ONLY only for proven overlap/no-op."""
         wake = "DECISION_NEEDED"
@@ -1164,7 +1164,8 @@ class GitHubEventSource:
         title = exact_row.get("display_title")
         errors = (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError, KeyError)
         if (path == _GHA02_GATE_PATH and event == "workflow_run"
-                and isinstance(title, str) and _GHA02_CI_TITLE.fullmatch(title)):
+                and isinstance(title, str) and title == listed_row.get("display_title")
+                and _GHA02_CI_TITLE.fullmatch(title)):
             try:
                 if self._gha02_gate_outcome(root, token, proof) == "NOOP":
                     return "RECORD_ONLY"
@@ -1211,10 +1212,12 @@ class GitHubEventSource:
                 candidate = _extract_workflow_completed_proof(row, proof["repository_id"])
                 checked = self.reader.read_json(
                     f"{root}/actions/runs/{candidate['run_id']}/attempts/{candidate['run_attempt']}", token)
-                if (_extract_workflow_completed_proof(checked, proof["repository_id"]) != candidate
+                checked_proof = _extract_workflow_completed_proof(checked, proof["repository_id"])
+                if (not _same_workflow_completion(candidate, checked_proof)
+                        or _timestamp(checked_proof["created_at"]) < cutover_ts
                         or checked.get("display_title") != row["display_title"]):
                     continue
-                outcome = self._gha02_gate_outcome(root, token, candidate)
+                outcome = self._gha02_gate_outcome(root, token, checked_proof)
                 if row["display_title"] == ci_title and outcome == "DECISION":
                     return "RECORD_ONLY"
                 if candidate["event"] != "pull_request_review" or outcome != "MERGED":
@@ -1262,57 +1265,63 @@ class GitHubEventSource:
         root, token, repository = self._standing_repository()
         repo_id = repository["id"]
         size = _STANDING_EF02_PAGE_SIZE
-        page, offset = cursor["page"], cursor["offset"]
-        listing_url = f"{root}/actions/runs?per_page={size}&page={page}"
-        listing = self.reader.read_json(listing_url, token)
-        runs = listing.get("workflow_runs") if type(listing) is dict else None
-        _require(type(runs) is list and len(runs) <= size, "RUN_LIST_INVALID")
-        for index in range(offset, len(runs)):
-            row = runs[index]
-            cursor["offset"] = index + 1
-            if type(row) is not dict:
-                continue
-            raw_created = row.get("created_at")
-            if type(raw_created) is not str:
-                continue
-            try:
-                created_ts = _timestamp(raw_created)
-            except RegistrationBlocked:
-                continue
-            if created_ts < cutover_ts:
-                cursor.update(page=1, offset=0)
+        saved_page = cursor["page"]
+        budget = self.reader.read_budget
+        pages = (1, saved_page) if saved_page > 1 else (1,)
+        for page in pages:
+            if budget.remaining < 1:
                 return None
-            if row.get("status") != "completed" or row.get("conclusion") == "skipped":
-                continue
-            listed_proof = _extract_workflow_completed_proof(row, repo_id)
-            if listed_proof is None:
-                continue
-            if (listed_proof["run_id"], listed_proof["run_attempt"]) in admitted_runs:
-                continue
-            if self.reader.read_budget.remaining < 1:
-                cursor["offset"] = index
+            listing = self.reader.read_json(f"{root}/actions/runs?per_page={size}&page={page}", token)
+            runs = listing.get("workflow_runs") if type(listing) is dict else None
+            _require(type(runs) is list and len(runs) <= size, "RUN_LIST_INVALID")
+            for row in runs:
+                if type(row) is not dict:
+                    continue
+                try:
+                    created_ts = _timestamp(row.get("created_at"))
+                except RegistrationBlocked:
+                    continue
+                if created_ts < cutover_ts:
+                    self.project_diagnostic = self.project_diagnostic or "WORKFLOW_COMPLETION_BEFORE_CUTOVER"
+                    cursor.update(page=1, offset=0)
+                    return None
+                listed_proof = _extract_workflow_completed_proof(row, repo_id)
+                if listed_proof is None or (listed_proof["run_id"], listed_proof["run_attempt"]) in admitted_runs:
+                    continue
+                if budget.remaining < 1:
+                    self.project_diagnostic = "WORKFLOW_COMPLETION_EXACT_READ_UNAVAILABLE"
+                    return None
+                attempt_url = f"{root}/actions/runs/{listed_proof['run_id']}/attempts/{listed_proof['run_attempt']}"
+                try:
+                    attempt_row = self.reader.read_json(attempt_url, token)
+                except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError) as exc:
+                    self.project_diagnostic = "WORKFLOW_COMPLETION_EXACT_READ_UNAVAILABLE"
+                    if str(exc) in ("READ_COUNT_EXHAUSTED", "READ_DEADLINE_EXHAUSTED"):
+                        return None
+                    continue
+                attempt_proof = _extract_workflow_completed_proof(attempt_row, repo_id)
+                if not _same_workflow_completion(listed_proof, attempt_proof):
+                    self.project_diagnostic = "WORKFLOW_COMPLETION_EXACT_PROOF_MISMATCH"
+                    continue
+                if _timestamp(attempt_proof["created_at"]) < cutover_ts:
+                    self.project_diagnostic = "WORKFLOW_COMPLETION_BEFORE_CUTOVER"
+                    continue
+                disposition = self._gha02_completion_disposition(
+                    root, token, attempt_proof, row, attempt_row, runs, admitted_runs, cutover_ts)
+                if disposition == "DEFER":
+                    continue
+                self.project_diagnostic = None
+                self.workflow_completion_record_only = disposition == "RECORD_ONLY"
+                identity = SourceIdentity(_WORKFLOW_COMPLETED, REPOSITORY, attempt_proof["run_id"],
+                                          attempt_proof["run_attempt"], repository_id=repo_id)
+                payload_sha = digest(attempt_proof)
+                event = Event("github-workflow-completed-v1:" + identity.key, attempt_proof["head_sha"],
+                              attempt_proof["run_attempt"], payload_sha, "GITHUB_AUTHENTICATED")
+                self.verified_event = deepcopy(attempt_proof)
+                cursor.update(offset=0)
+                return SourceEvent(identity, payload_sha, event)
+            if budget.remaining < 1:
                 return None
-            attempt_url = f"{root}/actions/runs/{listed_proof['run_id']}/attempts/{listed_proof['run_attempt']}"
-            try:
-                attempt_row = self.reader.read_json(attempt_url, token)
-            except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError):
-                continue
-            attempt_proof = _extract_workflow_completed_proof(attempt_row, repo_id)
-            if attempt_proof is None or attempt_proof != listed_proof:
-                continue
-            _validate_workflow_completed_proof(attempt_proof, code="SOURCE_PROOF_MISSING")
-            disposition = self._gha02_completion_disposition(
-                root, token, attempt_proof, attempt_row, runs, admitted_runs, cutover_ts)
-            if disposition == "DEFER":
-                continue
-            self.workflow_completion_record_only = disposition == "RECORD_ONLY"
-            identity = SourceIdentity(_WORKFLOW_COMPLETED, REPOSITORY, attempt_proof["run_id"],
-                                      attempt_proof["run_attempt"], repository_id=repo_id)
-            payload_sha = digest(attempt_proof)
-            event = Event("github-workflow-completed-v1:" + identity.key, attempt_proof["head_sha"],
-                          attempt_proof["run_attempt"], payload_sha, "GITHUB_AUTHENTICATED")
-            self.verified_event = deepcopy(attempt_proof)
-            return SourceEvent(identity, payload_sha, event)
         cursor.update(page=page + 1 if len(runs) == size else 1, offset=0)
         return None
 
@@ -3325,6 +3334,13 @@ def _extract_workflow_completed_proof(row: object, repository_id: int) -> dict |
     except RuntimeHold:
         return None
     return proof
+
+
+def _same_workflow_completion(listed: dict, attempt: dict | None) -> bool:
+    # The list and attempt endpoints can assign different creation times.
+    # Both callers check their own cutoff and keep the exact attempt intact.
+    return attempt is not None and listed.keys() == attempt.keys() and all(
+        listed[key] == attempt[key] for key in listed if key != "created_at")
 
 
 def _workflow_completion_request(identity: SourceIdentity) -> ExecutionRequest:
@@ -8437,7 +8453,6 @@ class _SupervisorChrome:
     demand_health: Result | None = None
     hostops: bool = False
     _operational_custody: Callable[[], None] | None = field(default=None, init=False, repr=False)
-    _track_project_tab: Callable[[_PendingProjectTab], None] | None = field(default=None, init=False, repr=False)
 
     def _lifecycle_snapshot(self, **options) -> tuple:
         if self.hostops:
@@ -9340,6 +9355,8 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
     cursor = dict(start)
     try:
         selected = source.next_workflow_completion(cursor, admitted_runs)
+        if selected is None and source.project_diagnostic is not None:
+            waiting = replace(waiting, code=source.project_diagnostic)
     except (RegistrationBlocked, TriggerBlocked, ProvenanceError, GitHubReadBlocked) as exc:
         waiting = Result("HOLD", _safe_code(exc, "SOURCE_PROOF_MISSING"), registration.evidence_type)
         selected = None
@@ -9845,45 +9862,6 @@ def _project_launch_completed(txn: _SQLiteTransaction, prior: DecisionDemand) ->
     return saved.payload_sha256 == bytes_digest(request.canonical_bytes)
 
 
-@dataclass(frozen=True, repr=False)
-class _PendingProjectTab:
-    tab: cdp_doorbell._FreshProjectTab
-    reservation_id: str
-    browser: tuple[str, str, int]
-    native_created: int
-
-
-def _sample_project_tab(chrome: _SupervisorChrome, pending: _PendingProjectTab) -> bool:
-    runtime = chrome.runtime
-    registration = runtime.registration
-    selection = runtime.project
-    custody = chrome._operational_custody
-    if (custody is None or chrome.hostops or not registration.project_only or selection is None
-            or not selection.direct_project or runtime.chrome_lifecycle == "paused"):
-        return False
-
-    def revalidate() -> bool:
-        if chrome.stop():
-            return False
-        custody()
-        _require(_supervisor_deployment_value(_PROJECT_SETUP_START) is None
-                 and not chrome_acquisition._clean_pending(chrome_acquisition._CLEAN_TASK_PENDING), _LAUNCH_UNKNOWN)
-        state, snapshot, launching = chrome._lifecycle_snapshot()
-        if state == "ABSENT":
-            return False
-        _require(state == "OWNED" and not launching, "CHROME_OBSERVATION_CHANGED")
-        process, created = _owned_chrome_process(snapshot[4], snapshot[5])
-        scope = _chrome_scope(snapshot[0], snapshot[2], snapshot[3])
-        if (digest([scope, snapshot[5]]), process, created) != pending.browser:
-            return False
-        return _check_project_browser_generation(snapshot, created) == pending.native_created
-
-    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=chrome.sender.adapter.inventory)
-    return adapter._cleanup_project_tab(
-        binding=registration.binding, tab=pending.tab, reservation_id=pending.reservation_id,
-        revalidate=revalidate) == "WAIT"
-
-
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -10098,11 +10076,23 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 if row.document is not None:
                     documents[decision_id] = row.document
         options = {"guard_connected": guard_connected} if registration.project_only else {}
-        if protected and chrome._track_project_tab is not None and native_created is not None:
-            def track(tab, reservation_id):
-                chrome._track_project_tab(_PendingProjectTab(tab, reservation_id, browser, native_created))
+        if protected and registration.project_only and selection.direct_project and not chrome.hostops:
+            def close_guard() -> bool:
+                if chrome.stop() or chrome._operational_custody is None:
+                    return False
+                chrome._operational_custody()
+                check_launch()
+                state, snapshot, launching = chrome._lifecycle_snapshot()
+                if state == "ABSENT":
+                    return False
+                _require(state == "OWNED" and not launching, "CHROME_OBSERVATION_CHANGED")
+                current_process, current_created = _owned_chrome_process(snapshot[4], snapshot[5])
+                scope = _chrome_scope(snapshot[0], snapshot[2], snapshot[3])
+                if (digest([scope, snapshot[5]]), current_process, current_created) != browser:
+                    return False
+                return _check_project_browser_generation(snapshot, current_created) == native_created
 
-            options["track_fresh_tab"] = track
+            options["close_guard"] = close_guard
         for index, (packet, saved) in enumerate(eligible):
             # A pinned document remains in its original custody, including on a temporary hold.
             unavailable = frozenset(document for decision_id, document in documents.items()
@@ -10325,6 +10315,8 @@ _PROJECT_WAKE_PHASE_OUTCOMES = {
     "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION",
                     *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES | _PROJECT_NATIVE_READBACK_FAILURES)),
     "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
+    "TAB_CLOSE": ("WAIT_USER_RECEIPT", "WAIT_DRAFT", "WAIT_BROWSER", "PROBE_ERROR",
+                  "TARGET_GONE", "RETIRED", "CLOSED", "CLOSE_UNKNOWN"),
 }
 _PROJECT_NATIVE_SEND_STEPS = frozenset(step for step in _PROJECT_WAKE_STEPS if step.startswith(("T06", "T07", "T08")))
 
@@ -10365,7 +10357,8 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or not all(duration(ms) for ms in entry["elapsed_ms"].values())):
             return False
         steps = entry["elapsed_ms"]
-        if ((phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
+        if ((phase == "TAB_CLOSE" and steps)
+                or (phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
                 or "T11_BRAIN_RESPONSE" in steps
                 or len(_PROJECT_CLICK_OUTCOME_STEPS.intersection(steps)) > 1
                 or ("T08_CLICK_RETURNED" in steps and entry["status"] in _PROJECT_NATIVE_CLICK_FAILURES)
@@ -10459,6 +10452,11 @@ class _ProjectWakeDiagnostic:
     def record_phase(self, phase: str, status: str, elapsed: dict) -> None:
         try:
             now = time_ns() // 1_000_000
+            if phase == "TAB_CLOSE":
+                phases = self.value["phases"]
+                for old in tuple(phases):
+                    if now - phases[old]["observed_at_ms"] > _PROJECT_DIAGNOSTIC_MAX_AGE_MS:
+                        del phases[old]
             self.value["phases"][phase] = {"observed_at_ms": now, "status": status, "elapsed_ms": {
                 step: ms for step, ms in elapsed.items() if ms is not None and 0 <= ms <= _PROJECT_DIAGNOSTIC_DURATION_MS
             }}
@@ -10513,7 +10511,7 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                           guard: Callable[[], None], browser: tuple[str, str, int],
                           has_wakes: bool, documents: frozenset[str], *,
                           guard_connected: Callable[[], None] | None = None,
-                          track_fresh_tab: Callable[[cdp_doorbell._FreshProjectTab, str], None] | None = None) -> Result:
+                          close_guard: Callable[[], bool] | None = None) -> Result:
     evidence = txn.registration.evidence_type
     project_only = txn.registration.project_only
     replayed = saved is not None
@@ -10538,7 +10536,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
     if project_only:
         args["native_send"] = True
     diagnostic = None
-    fresh_tabs = []
+    fresh_tab = None
+    scoped = close_guard is not None and not replayed and project_only and selection.direct_project
     if selection.direct_project:
         args["reserved_payload_sha256"] = saved.payload_sha256
         diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
@@ -10551,6 +10550,16 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
         with timing("PREFLIGHT") as (note_step, finish):
             if note_step is not None:
                 options["note_step"] = note_step
+            if scoped:
+                guard()
+                note_step("T02_CDP_CONNECT_BEGIN")
+                try:
+                    args["_attached_browser"] = connection.enter_context(adapter.inventory._browser(
+                        request.binding.cdp_endpoint))
+                except Exception:
+                    finish("HOLD")
+                    return cdp_doorbell.LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
+                note_step("T02_CDP_CONNECTED")
             result = adapter.project_decision_ui(**args, **options)
             if finish is not None:
                 finish("READY" if result.code == "READY" else "HOLD")
@@ -10561,6 +10570,10 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
         updated = replace(saved, **changes)
         _write_project_wake(txn, packet, updated)
         saved = updated
+
+    def capture_fresh_tab(tab: cdp_doorbell._FreshProjectTab) -> None:
+        nonlocal fresh_tab
+        fresh_tab = tab
 
     def inspect() -> cdp_doorbell.LocalUISurface:
         document = saved.document
@@ -10581,8 +10594,7 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             update(opening=True, browser=browser, document=None)
 
         surfaces = []
-        ownership = ({"_fresh_tab": fresh_tabs.append} if track_fresh_tab is not None and not replayed
-                     and allow_open and project_only and selection.direct_project else {})
+        ownership = {"_fresh_tab": capture_fresh_tab} if scoped and allow_open else {}
         result = inspect_ui(
             capture=surfaces.append, document=document,
             unavailable_documents=unavailable,
@@ -10610,42 +10622,52 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             guard()
         update(phase="SEND_RESERVED")
 
-    try:
-        surface = inspect()
-        _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
+    receipt_status: cdp_doorbell._ProjectReceiptStatus | None = None
 
-        with timing("NATIVE_SEND") as (note_step, finish):
-            timed = {"note_step": note_step} if note_step is not None else {}
-            outcome = adapter.project_decision_ui(**args, **timed, before_stage=lambda: update(native_staging=True),
-                                                  before_send=before_send, document=surface.document,
-                                                  resume_draft=saved.native_staging, unavailable_documents=documents)
-            if outcome.staged and len(fresh_tabs) == 1 and track_fresh_tab is not None:
-                tab, = fresh_tabs
-                try:
-                    # Native direct delivery sets staged when the click may have been invoked.
-                    if tab.document == surface.document:
-                        track_fresh_tab(tab, request.event_key)
-                except Exception:
-                    pass  # Tracking cannot affect the delivery result.
-            if outcome.code == _UI_TURN_OBSERVED:
-                _complete_project_wake(txn, packet, saved, outcome)
-                if note_step is not None:
-                    note_step("T12_UI_FINISHED")
-                    finish("UI_TURN_OBSERVED")
-                return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=replayed)
-            if finish is not None:
-                status = "RETURNED"
-                if project_only and type(outcome.code) is str:
-                    if outcome.staged and saved.phase == "SEND_RESERVED":
-                        if outcome.code in _PROJECT_NATIVE_READBACK_FAILURES:
-                            status = outcome.code
-                    elif not outcome.staged and outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES:
-                        status = outcome.code
-                finish(status)
-        if saved.phase == "SEND_RESERVED" and not outcome.staged:
-            update(phase="PRE_SEND")  # The native call proved it did not invoke Send.
-        return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
-                      outcome.code, evidence, replayed=replayed)
+    def record_receipt_status(status: cdp_doorbell._ProjectReceiptStatus) -> None:
+        nonlocal receipt_status
+        receipt_status = status
+
+    try:
+        with ExitStack() as connection:
+            surface = inspect()
+            _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
+
+            ownership = {"_receipt": (fresh_tab, request.event_key, record_receipt_status)} if fresh_tab is not None else {}
+            try:
+                with timing("NATIVE_SEND") as (note_step, finish):
+                    timed = {"note_step": note_step} if note_step is not None else {}
+                    outcome = adapter.project_decision_ui(
+                        **args, **timed, **ownership, before_stage=lambda: update(native_staging=True),
+                        before_send=before_send, document=surface.document, resume_draft=saved.native_staging,
+                        unavailable_documents=documents)
+                    if outcome.code == _UI_TURN_OBSERVED:
+                        _complete_project_wake(txn, packet, saved, outcome)
+                        if note_step is not None:
+                            note_step("T12_UI_FINISHED")
+                            finish("UI_TURN_OBSERVED")
+                        return Result("UI_TURN_OBSERVED", outcome.code, evidence, replayed=replayed)
+                    if finish is not None:
+                        status = "RETURNED"
+                        if project_only and type(outcome.code) is str:
+                            if outcome.staged and saved.phase == "SEND_RESERVED":
+                                if outcome.code in _PROJECT_NATIVE_READBACK_FAILURES:
+                                    status = outcome.code
+                            elif not outcome.staged and outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES:
+                                status = outcome.code
+                        finish(status)
+                if saved.phase == "SEND_RESERVED" and not outcome.staged:
+                    update(phase="PRE_SEND")  # The native call proved it did not invoke Send.
+                return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
+                              outcome.code, evidence, replayed=replayed)
+            finally:
+                if receipt_status is not None and fresh_tab is not None and saved.phase == "SEND_RESERVED":
+                    status: str = receipt_status
+                    if status == "RECEIVED":
+                        status = adapter._cleanup_project_tab(
+                            binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,
+                            reservation_id=request.event_key, revalidate=close_guard)
+                    diagnostic.record_phase("TAB_CLOSE", status, {})
     except Exception as exc:
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                       _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence, replayed=replayed)
@@ -13076,7 +13098,7 @@ def _normal_source_wait(result: Result, chrome: Result) -> bool:
     return (result.code == chrome.code or result.status in (
         "ACK", "UI_TURN_OBSERVED", "USER_TURN_AUTHENTICATED", "HOLD_DEPENDENCY")
         or result.code in ("NO_EVENT", "MISSING_GRANT", "PRELOAD_DRAFT_PRESENT", "PRELOAD_SURFACE_UNPROVEN")
-        or result.code == "PROJECT_DECISION_WAITING"
+        or result.code in ("PROJECT_DECISION_WAITING", "WORKFLOW_COMPLETION_BEFORE_CUTOVER")
         or result.code.startswith("EXACT_CHAT_"))
 
 
@@ -14086,13 +14108,9 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     publish_fn = publish if raw_publish is not None else None
     retries: dict[tuple[str, Path | str], _Retry] = {}
     issue_cursor = {}
-    project_tabs: dict[str, _PendingProjectTab] = {}
     chrome_retry = _Retry()
     next_source_at = float("-inf")
     wake_at = 0.0
-
-    def track_project_tab(pending: _PendingProjectTab) -> None:
-        project_tabs.setdefault(pending.tab.target_id, pending)
 
     def publish_health(code: str) -> None:
         nonlocal tick_startup_reported
@@ -14113,8 +14131,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     def registered_tick(*, upgrade_observation: bool = False, operational_scope: ExitStack | None = None) -> Result:
         nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
         nonlocal issue_config_seen, issue_config_scope
-        if observe_only or upgrade_observation or stop.is_set():
-            project_tabs.clear()
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -14234,8 +14250,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
 
                         chrome_context._operational_custody = operational_custody
                         operational_scope.callback(setattr, chrome_context, "_operational_custody", None)
-                        chrome_context._track_project_tab = track_project_tab
-                        operational_scope.callback(setattr, chrome_context, "_track_project_tab", None)
 
         def chrome_tick() -> Result:
             nonlocal chrome_context
@@ -14246,14 +14260,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         chrome = _registered_result(chrome_tick)
         publish_health(chrome.code)
         if stop.is_set():
-            project_tabs.clear()
             return chrome
-        if project_tabs and (not isinstance(chrome_context, _SupervisorChrome)
-                             or chrome_context._operational_custody is None or runtime.chrome_lifecycle == "paused"
-                             or chrome.code == "CHROME_ABSENT"):
-            project_tabs.clear()
-        # A newly tracked tab starts on a later tick.
-        cleanup_key = next(iter(project_tabs), None)
 
         entries = {_target_key(entry): entry for entry in runtime.targets}
         project_key = (_PROJECT_WAKE, REPOSITORY)
@@ -14310,18 +14317,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 normal_wait = (not project_only or result.status != "UNKNOWN_EFFECT") and _normal_source_wait(result, chrome)
                 retries[key] = retry.after(failed=not (frozen_report or normal_wait),
                                            idle=idle_seconds, cap=max_backoff_seconds)
-        if stop.is_set() or chrome.code == "CHROME_ABSENT":
-            project_tabs.clear()
-        elif cleanup_key is not None and chrome.code == "CHROME_OWNED":
-            pending = project_tabs.pop(cleanup_key, None)
-            if pending is not None:
-                waiting = True
-                try:
-                    waiting = _sample_project_tab(chrome_context, pending)
-                except Exception:
-                    pass  # An observation failure leaves the target pending.
-                if waiting:
-                    project_tabs[cleanup_key] = pending
         if chrome.code in _CHROME_READY or chrome.code in (
                 "CHROME_ACQUISITION_NOT_READY", "PAUSED_BY_HUMAN", "INTERACTIVE_9444_START_GRANT_REQUIRED"):
             chrome_retry = _Retry()
