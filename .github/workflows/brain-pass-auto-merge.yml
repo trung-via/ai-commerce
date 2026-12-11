@@ -1,4 +1,8 @@
 name: AI Commerce Brain PASS auto-merge
+run-name: >-
+  ${{ github.event_name == 'workflow_run' && format('GHA-02 CI {0}/{1} {2}', github.event.workflow_run.id, github.event.workflow_run.run_attempt, github.event.workflow_run.head_sha) ||
+      github.event_name == 'pull_request_review' && format('GHA-02 PR {0} {1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
+      'AI Commerce Brain PASS auto-merge' }}
 
 # Runs trusted main source; GitHub validates an exact, authenticated Brain PASS
 # receipt on the PR, exact HEAD/base and either independently checked original
@@ -60,7 +64,19 @@ jobs:
         with:
           python-version: '3.11'
       - name: Verify pinned Brain PASS and reusable EF02 or exact-head CI before merge
+        id: gate
         env:
           GH_TOKEN: ${{ github.token }}
           EF02_PROOF_TRACE: '1'
         run: python .github/scripts/pr-merge-gate.py
+
+      # Exact-attempt job metadata is the notification receipt; no new workflow or artifact.
+      - name: WakeHub verified empty CI gate
+        if: steps.gate.outputs.wake_outcome == 'NOOP'
+        run: Write-Output 'Verified empty CI gate'
+      - name: WakeHub verified PR merged
+        if: steps.gate.outputs.wake_outcome == 'MERGED'
+        run: Write-Output 'Verified exact PR merge'
+      - name: WakeHub decision available
+        if: steps.gate.outputs.wake_outcome == 'DECISION'
+        run: Write-Output 'Gate decision available'

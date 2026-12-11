@@ -18215,6 +18215,8 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
     pages: dict[int, list[dict]] = {1: []}
     attempts: dict[tuple[int, int], dict | Exception] = {}
     calls: list[str] = []
+    jobs: dict[tuple[int, int], dict] = {}
+    associated_prs: dict[str, list] = {}
 
     def add_run(row: dict, *, page: int = 1, attempt_row: dict | Exception | None = None):
         pages.setdefault(page, []).append(row)
@@ -18240,6 +18242,15 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
             if value is None:
                 raise r.GitHubReadBlocked("GITHUB_READ_FAILED")
             return value
+        match = re.fullmatch(re.escape(api) + r"/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)/jobs", url)
+        if match is not None:
+            return jobs.get((int(match[1]), int(match[2])), {"total_count": 0, "jobs": []})
+        if url == f"{api}/actions/workflows/brain-pass-auto-merge.yml/runs?per_page=30":
+            return {"workflow_runs": [row for rows in pages.values() for row in rows
+                                      if row["path"] == r._GHA02_GATE_PATH][:30]}
+        match = re.fullmatch(re.escape(api) + r"/commits/([0-9a-f]{40})/pulls\?per_page=100", url)
+        if match is not None:
+            return associated_prs.get(match[1], [])
         raise AssertionError(f"Unexpected GitHub API call for generic workflow completion: {url}")
 
     monkeypatch.setenv("AI_COMMERCE_GITHUB_READ_TOKEN", "fixture-read-only-token")
@@ -18297,6 +18308,7 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
     return SimpleNamespace(
         runtime=runtime, raw=raw, path=path, selection=selection, registration=registration,
         pages=pages, attempts=attempts, calls=calls, add_run=add_run, reopen=reopen,
+        jobs=jobs, associated_prs=associated_prs,
         tick=tick, deliver_next=deliver_next, api=api, repo=repo, i=i,
     )
 
@@ -19096,3 +19108,74 @@ def test_verify_project_journal_frozen_direct_pre_send_opening_and_invariants(
     cb.assert_not_called()
     assert journal.path.read_bytes() == nd_pinned_bytes
 
+
+
+@pytest.mark.parametrize("mode, expected", [
+    ("merged_then_noop", 1), ("exact_ci_gate", 1), ("unrelated_merge", 2),
+    ("missing_marker", 2), ("failed_gate", 2), ("failed_ci", 1),
+    ("no_gate", 1), ("wrong_ci_attempt", 2),
+])
+def test_gha02_existing_discovery_admission_counts(project_workflow_completion_ingress, mode, expected):
+    """Actual source discovery -> exact attempt -> durable demand, not pre-seeded demands."""
+    f = project_workflow_completion_ingress
+    head = "a" * 40
+    ci = _workflow_completion_run(300, path=r._GHA02_CI_PATH, event="pull_request",
+                                  head_sha=head, attempt=2 if mode == "wrong_ci_attempt" else 1,
+                                  conclusion="failure" if mode == "failed_ci" else "success")
+
+    def gate(run_id, event, title, marker, conclusion="success"):
+        row = f.add_run(_workflow_completion_run(run_id, path=r._GHA02_GATE_PATH,
+                         event=event, display_title=title, conclusion=conclusion))
+        steps = [{"name": r._GHA02_GATE_STEP, "conclusion": "success"}]
+        if marker:
+            steps.append({"name": marker, "conclusion": "success"})
+        f.jobs[(run_id, 1)] = {"total_count": 1, "jobs": [{
+            "name": "merge-brain-pass", "run_id": run_id, "run_attempt": 1,
+            "head_sha": row["head_sha"], "status": "completed", "conclusion": conclusion,
+            "steps": steps,
+        }]}
+        return row
+
+    if mode in ("merged_then_noop", "failed_ci"):
+        gate(302, "workflow_run", f"GHA-02 CI 300/1 {head}", "WakeHub verified empty CI gate")
+    if mode in ("merged_then_noop", "unrelated_merge"):
+        gate(301, "pull_request_review", f"GHA-02 PR 2241 {head if mode == 'merged_then_noop' else 'b' * 40}",
+             "WakeHub verified PR merged")
+        f.associated_prs[head] = [{"number": 2241, "state": "closed", "merged_at": "2026-12-09T01:00:01Z",
+            "head": {"sha": head, "repo": {"full_name": r.REPOSITORY}},
+            "base": {"ref": "main", "repo": {"full_name": r.REPOSITORY}}}]
+    if mode in ("exact_ci_gate", "missing_marker", "failed_gate", "wrong_ci_attempt"):
+        gate(302, "workflow_run", f"GHA-02 CI 300/1 {head}",
+             None if mode == "missing_marker" else "WakeHub decision available",
+             "failure" if mode == "failed_gate" else "success")
+    f.add_run(ci)
+
+    for _ in range(7):
+        f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        demands = [json.loads(value) for value, in db.execute("SELECT contract FROM decision_demands")]
+        assert len(demands) == len(f.pages[1])
+        assert sum(d["classification"] == "DECISION_NEEDED" for d in demands) == expected
+        if mode == "merged_then_noop":
+            assert [d["classification"] for d in demands] == ["RECORD_ONLY", "DECISION_NEEDED", "RECORD_ONLY"]
+    for _ in range(expected):
+        assert f.deliver_next()[2].status == "UI_TURN_OBSERVED"
+    for _ in range(3):
+        f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (expected,)
+
+
+def test_gha02_fresh_ci_defers_without_blocking_unrelated_work_and_expires(
+        project_workflow_completion_ingress, monkeypatch):
+    f = project_workflow_completion_ingress
+    ci = f.add_run(_workflow_completion_run(400, path=r._GHA02_CI_PATH, event="pull_request"))
+    f.add_run(_workflow_completion_run(401, path=".github/workflows/other.yml", conclusion="failure"))
+    clock = [r._timestamp(ci["updated_at"]) + 30]
+    monkeypatch.setattr(r.time, "time", lambda: clock[0])
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.deliver_next()[0].coverage[0].identity.object_id == 401
+    clock[0] += r._GHA02_GRACE_SECONDS
+    for _ in range(3):
+        f.tick()
+    assert f.deliver_next()[0].coverage[0].identity.object_id == 400

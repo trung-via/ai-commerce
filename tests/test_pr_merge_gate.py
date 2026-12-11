@@ -2074,3 +2074,35 @@ def test_mcp_gateway_one_time_preflight_protected_control_is_explicit(gate):
           "status": "added"}]
     ) is None
 
+
+
+def test_gha02_verified_noop_requires_complete_ci_inventory(gate):
+    event = _ci_event(gate)
+    audit = {}
+    assert gate.candidates(lambda _: [], FakeGitHub.repo, event, audit=audit) == []
+    assert gate._wake_outcome(event, [], audit) == "NOOP"
+    for rows in (None, [{"number": 2}], [{"number": i} for i in range(100)]):
+        audit = {}
+        assert gate.candidates(lambda _: rows, FakeGitHub.repo, event, audit=audit) == []
+        assert gate._wake_outcome(event, [], audit) == "UNKNOWN"
+    review = _approval_event(gate)
+    merged = {"status": "MERGED", "pr": FakeGitHub.pr, "head_sha": FakeGitHub.head, "merge_sha": "c" * 40}
+    assert gate._wake_outcome(review, [merged], {}) == "MERGED"
+    assert gate._wake_outcome(review, [dict(merged, head_sha="d" * 40)], {}) == "DECISION"
+    assert gate._wake_outcome(event, [{"status": "HOLD"}], {}) == "DECISION"
+
+
+def test_gha02_retired_observer_and_existing_reconciliation():
+    assert not (ROOT / ".github/workflows/ef02-watch.yml").exists()
+    assert not (ROOT / ".github/scripts/ef02-watch.cjs").exists()
+    assert not (ROOT / "tests/ef02-watch.test.cjs").exists()
+    assert (ROOT / ".github/scripts/ef02-reconcile.cjs").is_file()
+    assert (ROOT / ".github/workflows/ef02-reconcile-evidence.yml").is_file()
+    ci = (ROOT / ".github/workflows/ef02-tests.yml").read_text(encoding="utf-8")
+    assert "run: node --test tests/ef02-reconcile.test.cjs" in ci
+    assert "run: node --test tests/ef02-watch.test.cjs" not in ci
+    assert "name: Run node --test tests/ef02-watch.test.cjs tests/ef02-reconcile.test.cjs" in ci
+    gate = (ROOT / ".github/workflows/brain-pass-auto-merge.yml").read_text(encoding="utf-8")
+    assert "github.event.workflow_run.id, github.event.workflow_run.run_attempt" in gate
+    assert "WakeHub verified empty CI gate" in gate and "WakeHub verified PR merged" in gate
+    assert "WakeHub decision available" in gate
