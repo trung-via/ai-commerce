@@ -14016,7 +14016,7 @@ def project_wake(ingress, monkeypatch):
                      before_stage=None, before_send=None, resume_draft=False,
                      document=None, observe=False, known_url=None, prior_refs=(), unavailable_documents=frozenset(),
                      reserved_payload_sha256=None, note_step=None, revalidate_connected=None, native_send=False,
-                     _fresh_tab=None, _pinned_user_route=None):
+                     _fresh_tab=None):
         assert adapter.inventory is inventory and binding.chat_url == selection.project_url
         revalidate()
         manifest = json.loads(message.splitlines()[1])
@@ -17447,9 +17447,10 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
 
 
 @pytest.mark.parametrize("fault", [
-    None, "failed-commit", "missing-receipt", "restart", "upgrade", "stop", "browser", "revoked",
+    None, "observed", "failed-commit", "probe-error", "chrome-hold", "ambiguous-close", "pre-click",
+    "restart", "upgrade", "stop", "browser", "revoked",
 ])
-def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
+def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
         project_wake, request, monkeypatch, fault):
     from itertools import count
 
@@ -17508,16 +17509,36 @@ def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
         journal.record_decision_demand(
             registration, replace(base, obligation=f"cleanup-fresh-{index}"), principal=principal)
 
-    if fault in {"failed-commit", "missing-receipt"}:
+    if fault == "failed-commit":
         def complete(*_):
-            if fault == "failed-commit":
-                raise sqlite3.OperationalError("fixture commit failed")
+            raise sqlite3.OperationalError("fixture commit failed")
 
         monkeypatch.setattr(r, "_complete_project_wake", complete)
 
+    if fault == "chrome-hold":
+        run_chrome = r._SupervisorChrome.run_once
+
+        def intermittent_health(chrome, **options):
+            if s.clock.now == 1:
+                return r.Result("HOLD", "CHROME_OBSERVATION_UNKNOWN", registration.evidence_type)
+            return run_chrome(chrome, **options)
+
+        monkeypatch.setattr(r._SupervisorChrome, "run_once", intermittent_health)
+
+    interrupts = {"upgrade", "stop", "browser", "revoked"}
     other = SimpleNamespace(url="about:blank", target="d" * 32)
-    opened, sent, samples, closed, attaches = [], [], [], [], []
+    opened, sent, samples, closed, attaches, close_calls = [], [], [], [], [], []
     context = SimpleNamespace(pages=[other])
+    run_wake = r._run_project_wake
+    deliveries = {}
+
+    def record_delivery(chrome, health):
+        result = run_wake(chrome, health)
+        if len(sent) > len(deliveries):
+            deliveries[sent[-1].index] = (result, rows()[-1])
+        return result
+
+    monkeypatch.setattr(r, "_run_project_wake", record_delivery)
 
     class Page:
         url = "about:blank"
@@ -17531,7 +17552,7 @@ def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
 
         def goto(self, url, **_):
             assert url == selection.project_url
-            self.url = url  # The entire fixture works without a conversation URL.
+            self.url = url
 
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
@@ -17543,42 +17564,44 @@ def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
             if script == doorbell._INSERT:
                 self.message = args["text"]
                 return True
-            assert args["documentClock"] == self.clock and args["text"] == self.message
+            assert args["documentClock"] == self.clock
             if script == doorbell._EXISTING_USER_TURN:
-                return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.submitted else False
-            assert script == doorbell._PROJECT_TERMINAL_REPLY and args["pinnedNativeReadback"]
-            receipt = json.loads(rows()[len(historical) + self.index][3])
-            assert receipt["phase"] == "UI_TURN_OBSERVED"
-            assert receipt["turn_ref"] == doorbell._local_project_turn_ref(
-                receipt["document"], None, digest_of(self.message))
+                assert args["text"] == self.message
+                return (doorbell._EXACT_BUBBLE_WITHOUT_REF
+                        if self.submitted and fault in {"observed", "failed-commit"} else False)
+            assert script == doorbell._PROJECT_TERMINAL_REPLY
+            assert args["reservationId"] == json.loads(self.message.splitlines()[1])["reservation_id"]
+            assert rows()[len(historical) + self.index] == deliveries[self.index][1]
             samples.append((self.index, s.clock.now))
-            return None if fault is None and self.index == 0 else "f" * 64
+            if fault == "probe-error" and len(samples) == 1:
+                raise RuntimeError("fixture transient CDP error")
+            return not ((fault is None and self.index == 0) or (fault in interrupts and s.clock.now < 2))
 
         def wait_for_function(self, script, **_):
             assert script == doorbell._READY
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._PROJECT_NATIVE_BUTTON
+
+            def current(script, args):
+                assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                return fault != "pre-click"
+
             return SimpleNamespace(as_element=lambda: SimpleNamespace(
-                evaluate=lambda script, args: script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
-                click=self.send))
+                evaluate=current, click=self.send))
 
         def send(self, *, timeout):
             assert r._SUPERVISOR_TICK_MUTEX in held and not self.submitted
             assert json.loads(rows()[len(historical) + self.index][3])["phase"] == "SEND_RESERVED"
             self.submitted = True
             sent.append(self)
+            if fault is None and self.index == 1:
+                self.url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000050"
 
         def close(self):
             assert r._SUPERVISOR_TICK_MUTEX in held and len(context.pages) > 1
             closed.append(self)
             context.pages.remove(self)
-
-        def is_closed(self):
-            return self not in context.pages
-
-    def digest_of(message):
-        return r.bytes_digest(message.encode("ascii"))
 
     def new_page():
         page = Page()
@@ -17596,6 +17619,9 @@ def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
             return {"targetInfos": [{"targetId": candidate.target} for candidate in context.pages]}
         assert method == "Target.closeTarget"
         page, = (candidate for candidate in context.pages if candidate.target == params["targetId"])
+        close_calls.append(page)
+        if fault == "ambiguous-close":
+            raise RuntimeError("fixture lost the close reply while the target remained visible")
         page.close()
         return {"success": True}
 
@@ -17612,7 +17638,7 @@ def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
     def run(ticks):
         return r.run_supervisor(f.config, f.root, _deployment=deployment, max_ticks=ticks, idle_seconds=1)
 
-    if fault in {"upgrade", "stop", "browser", "revoked"}:
+    if fault in interrupts:
         def interrupt(stop):
             if s.clock.now == 2:
                 if fault == "upgrade":
@@ -17627,17 +17653,38 @@ def test_protected_supervisor_closes_only_fresh_committed_terminal_project_tab(
         s.clock.on_wait = interrupt
 
     result = run(1 if fault == "restart" else 6)
-    assert rows()[:len(historical)] == historical
-    assert sent == opened and not s.requests
-    assert len(sent) == (2 if fault is None else 1), result
-    if fault is None:
-        assert closed == [opened[1]] and context.pages == [other, opened[0]]
-        assert samples == [(0, 1), (1, 2), (0, 3), (1, 4), (1, 4), (0, 5)]
+    final_rows = rows()
+    assert final_rows[:len(historical)] == historical and not s.requests
+    if fault == "pre-click":
+        assert len(opened) == 1 and not sent and not samples and not close_calls
+        assert json.loads(final_rows[-1][3])["phase"] == "PRE_SEND"
+        assert len(attaches) == 2  # Capture and staging only, no cleanup connection.
     else:
-        assert not closed
-        assert samples == ([(0, 1)] if fault in {"upgrade", "stop", "browser", "revoked"} else [])
-        phase = "SEND_RESERVED" if fault in {"failed-commit", "missing-receipt"} else "UI_TURN_OBSERVED"
-        assert json.loads(rows()[-1][3])["phase"] == phase
+        assert sent == opened and len(sent) == (2 if fault is None else 1), result
+        for index, (delivery, row) in deliveries.items():
+            assert final_rows[len(historical) + index] == row
+            record = json.loads(row[3])
+            if fault == "observed":
+                assert delivery.status == record["phase"] == "UI_TURN_OBSERVED"
+                assert record["turn_ref"]
+            else:
+                assert delivery.status == "UNKNOWN_EFFECT" and record["phase"] == "SEND_RESERVED"
+                assert record.get("turn_ref") is None
+                if fault != "failed-commit":
+                    assert delivery.code == "PROJECT_USER_TURN_UNVERIFIED"
+
+    if fault is None:
+        assert close_calls == closed == [opened[1]] and context.pages == [other, opened[0]]
+        assert [index for index, _ in samples[:3]] == [0, 1, 1]
+    elif fault in {"observed", "failed-commit", "probe-error", "chrome-hold"}:
+        assert close_calls == closed == opened and context.pages == [other]
+        assert len(samples) == (3 if fault == "probe-error" else 2)
+    elif fault == "ambiguous-close":
+        assert close_calls == opened and not closed and context.pages == [other, *opened]
+        assert len(samples) == 2
+    else:
+        assert not close_calls
+        assert samples == ([(0, 1)] if fault in interrupts else [])
 
     # Existing reservations, including a still-thinking tab, have no custody in another Supervisor.
     s.clock.on_wait = None
