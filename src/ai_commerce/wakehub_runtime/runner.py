@@ -9851,6 +9851,12 @@ class _PendingProjectTab:
     reservation_id: str
     browser: tuple[str, str, int]
     native_created: int
+    diagnostic: _ProjectWakeDiagnostic
+    close: cdp_doorbell._ProjectTabClose = field(default_factory=cdp_doorbell._ProjectTabClose)
+
+    def record(self, status: str) -> None:
+        if self.diagnostic.value["phases"].get("TAB_CLOSE", {}).get("status") != status:
+            self.diagnostic.record_phase("TAB_CLOSE", status, {})
 
 
 def _sample_project_tab(chrome: _SupervisorChrome, pending: _PendingProjectTab) -> bool:
@@ -9879,9 +9885,12 @@ def _sample_project_tab(chrome: _SupervisorChrome, pending: _PendingProjectTab) 
         return _check_project_browser_generation(snapshot, created) == pending.native_created
 
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=chrome.sender.adapter.inventory)
-    return adapter._cleanup_project_tab(
+    status = adapter._cleanup_project_tab(
         binding=registration.binding, tab=pending.tab, reservation_id=pending.reservation_id,
-        revalidate=revalidate) == "WAIT"
+        close=pending.close, revalidate=revalidate)
+    pending.record(status)
+    return (status in {"WAIT_USER_RECEIPT", "WAIT_DRAFT", "WAIT_BROWSER", "PROBE_ERROR"}
+            or status == "CLOSE_UNKNOWN" and not pending.close.absence_observed)
 
 
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
@@ -10099,8 +10108,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     documents[decision_id] = row.document
         options = {"guard_connected": guard_connected} if registration.project_only else {}
         if protected and chrome._track_project_tab is not None and native_created is not None:
-            def track(tab, reservation_id):
-                chrome._track_project_tab(_PendingProjectTab(tab, reservation_id, browser, native_created))
+            def track(tab, reservation_id, diagnostic):
+                pending = _PendingProjectTab(tab, reservation_id, browser, native_created, diagnostic)
+                chrome._track_project_tab(pending)
+                return pending.close
 
             options["track_fresh_tab"] = track
         for index, (packet, saved) in enumerate(eligible):
@@ -10325,7 +10336,10 @@ _PROJECT_WAKE_PHASE_OUTCOMES = {
     "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION",
                     *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES | _PROJECT_NATIVE_READBACK_FAILURES)),
     "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
+    "TAB_CLOSE": ("WAIT_USER_RECEIPT", "WAIT_DRAFT", "WAIT_BROWSER", "PROBE_ERROR",
+                  "TARGET_GONE", "RETIRED", "CLOSED", "CLOSE_UNKNOWN"),
 }
+_PROJECT_TAB_CLOSE_RESULTS = frozenset({"CLOSED", "CLOSE_UNKNOWN"})
 _PROJECT_NATIVE_SEND_STEPS = frozenset(step for step in _PROJECT_WAKE_STEPS if step.startswith(("T06", "T07", "T08")))
 
 
@@ -10365,7 +10379,8 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or not all(duration(ms) for ms in entry["elapsed_ms"].values())):
             return False
         steps = entry["elapsed_ms"]
-        if ((phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
+        if ((phase == "TAB_CLOSE" and steps)
+                or (phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
                 or "T11_BRAIN_RESPONSE" in steps
                 or len(_PROJECT_CLICK_OUTCOME_STEPS.intersection(steps)) > 1
                 or ("T08_CLICK_RETURNED" in steps and entry["status"] in _PROJECT_NATIVE_CLICK_FAILURES)
@@ -10449,9 +10464,19 @@ class _ProjectWakeDiagnostic:
         if not _valid_project_wake_diagnostic(self.value, now):
             _project_wake_diagnostic_log("WRITE_INVALID")
             return
+        # Keep the most recent close result in the one-slot snapshot while
+        # other reservations are in delivery or still waiting on a receipt.
         with _private_access(path, self.journal.repository_root,
                              max_bytes=_PROJECT_DIAGNOSTIC_LIMIT) as (owner, files):
             if owner == self.owner:
+                close = self.value["phases"].get("TAB_CLOSE", {})
+                if close.get("status") not in _PROJECT_TAB_CLOSE_RESULTS:
+                    previous = None
+                    with suppress(PrivateStateError, OSError):
+                        previous = files.read(default=None)
+                    if (_valid_project_wake_diagnostic(previous, now)
+                            and previous["phases"].get("TAB_CLOSE", {}).get("status") in _PROJECT_TAB_CLOSE_RESULTS):
+                        return
                 files.write(self.value)
             else:
                 _project_wake_diagnostic_log("WRITE_FAILED")
@@ -10459,6 +10484,11 @@ class _ProjectWakeDiagnostic:
     def record_phase(self, phase: str, status: str, elapsed: dict) -> None:
         try:
             now = time_ns() // 1_000_000
+            if phase == "TAB_CLOSE":
+                phases = self.value["phases"]
+                for old in tuple(phases):
+                    if now - phases[old]["observed_at_ms"] > _PROJECT_DIAGNOSTIC_MAX_AGE_MS:
+                        del phases[old]
             self.value["phases"][phase] = {"observed_at_ms": now, "status": status, "elapsed_ms": {
                 step: ms for step, ms in elapsed.items() if ms is not None and 0 <= ms <= _PROJECT_DIAGNOSTIC_DURATION_MS
             }}
@@ -10513,7 +10543,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                           guard: Callable[[], None], browser: tuple[str, str, int],
                           has_wakes: bool, documents: frozenset[str], *,
                           guard_connected: Callable[[], None] | None = None,
-                          track_fresh_tab: Callable[[cdp_doorbell._FreshProjectTab, str], None] | None = None) -> Result:
+                          track_fresh_tab: Callable[[cdp_doorbell._FreshProjectTab, str, _ProjectWakeDiagnostic],
+                                                    cdp_doorbell._ProjectTabClose] | None = None) -> Result:
     evidence = txn.registration.evidence_type
     project_only = txn.registration.project_only
     replayed = saved is not None
@@ -10616,17 +10647,15 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
 
         with timing("NATIVE_SEND") as (note_step, finish):
             timed = {"note_step": note_step} if note_step is not None else {}
+            ownership = {}
+            if fresh_tabs:
+                tab, = fresh_tabs
+                ownership["_clicked_tab"] = (
+                    tab, request.event_key, lambda: track_fresh_tab(tab, request.event_key, diagnostic))
             outcome = adapter.project_decision_ui(**args, **timed, before_stage=lambda: update(native_staging=True),
                                                   before_send=before_send, document=surface.document,
-                                                  resume_draft=saved.native_staging, unavailable_documents=documents)
-            if outcome.staged and len(fresh_tabs) == 1 and track_fresh_tab is not None:
-                tab, = fresh_tabs
-                try:
-                    # Native direct delivery sets staged when the click may have been invoked.
-                    if tab.document == surface.document:
-                        track_fresh_tab(tab, request.event_key)
-                except Exception:
-                    pass  # Tracking cannot affect the delivery result.
+                                                  resume_draft=saved.native_staging, unavailable_documents=documents,
+                                                  **ownership)
             if outcome.code == _UI_TURN_OBSERVED:
                 _complete_project_wake(txn, packet, saved, outcome)
                 if note_step is not None:
@@ -14091,9 +14120,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     next_source_at = float("-inf")
     wake_at = 0.0
 
-    def track_project_tab(pending: _PendingProjectTab) -> None:
-        project_tabs.setdefault(pending.tab.target_id, pending)
-
     def publish_health(code: str) -> None:
         nonlocal tick_startup_reported
         if publish_fn is None:
@@ -14115,6 +14141,14 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         nonlocal issue_config_seen, issue_config_scope
         if observe_only or upgrade_observation or stop.is_set():
             project_tabs.clear()
+        clicked_targets = []
+
+        def track_project_tab(pending: _PendingProjectTab) -> None:
+            key = pending.tab.target_id
+            if key not in project_tabs:
+                project_tabs[key] = pending
+                clicked_targets.append(key)
+
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -14143,7 +14177,9 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                         _require(observation_pin is not None, "LOCAL_CONFIG_CHANGED")
                     else:
                         _require(not issue_config_seen, "LOCAL_CONFIG_CHANGED")
-                _require(_deployment_config(config_path, repository_root, owner)[0] == config_pin, "LOCAL_CONFIG_CHANGED")
+                if _deployment_config(config_path, repository_root, owner)[0] != config_pin:
+                    project_tabs.clear()
+                    raise RuntimeHold("LOCAL_CONFIG_CHANGED")
                 if upgrade_observation and not protected_project:
                     _require(chrome_acquisition._enrollment_operator(attended=False, protocol_only=True) == owner
                              and _supervised_desktop(owner[1], owner[2]) == _deployment["desktop"],
@@ -14252,7 +14288,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                              or chrome_context._operational_custody is None or runtime.chrome_lifecycle == "paused"
                              or chrome.code == "CHROME_ABSENT"):
             project_tabs.clear()
-        # A newly tracked tab starts on a later tick.
         cleanup_key = next(iter(project_tabs), None)
 
         entries = {_target_key(entry): entry for entry in runtime.targets}
@@ -14312,16 +14347,18 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                                            idle=idle_seconds, cap=max_backoff_seconds)
         if stop.is_set() or chrome.code == "CHROME_ABSENT":
             project_tabs.clear()
-        elif cleanup_key is not None and chrome.code == "CHROME_OWNED":
-            pending = project_tabs.pop(cleanup_key, None)
-            if pending is not None:
-                waiting = True
+        elif chrome.code == "CHROME_OWNED":
+            if cleanup_key is not None:
+                clicked_targets.append(cleanup_key)
+            for target in clicked_targets:
+                pending = project_tabs.pop(target)
                 try:
                     waiting = _sample_project_tab(chrome_context, pending)
                 except Exception:
-                    pass  # An observation failure leaves the target pending.
+                    pending.record("PROBE_ERROR")
+                    waiting = True
                 if waiting:
-                    project_tabs[cleanup_key] = pending
+                    project_tabs[target] = pending
         if chrome.code in _CHROME_READY or chrome.code in (
                 "CHROME_ACQUISITION_NOT_READY", "PAUSED_BY_HUMAN", "INTERACTIVE_9444_START_GRANT_REQUIRED"):
             chrome_retry = _Retry()

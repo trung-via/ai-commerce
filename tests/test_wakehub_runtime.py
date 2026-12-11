@@ -17446,12 +17446,33 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
                     assert raw_record(db) == reserved_record
 
 
+@pytest.fixture(scope="module")
+def project_receipt_dom_results():
+    from test_ef02_cdp_doorbell import _project_receipt_dom
+
+    # Run the real JS probe on synthetic DOM before the function-scoped audit
+    # hook denies process launches inside the protected supervisor test.
+    doorbell = r.cdp_doorbell
+    reservation_id = "a" * 64
+    manifest = {"authority": "PENDING_AUTHORITY", "reservation_id": reservation_id}
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\n" + json.dumps(manifest) + "\nVerify context."
+    modes = ("thinking", "click-only", "draft", "failed")
+    results = {}
+    for received in (False, True):
+        args = {"composer": doorbell._COMPOSER, "stop": doorbell._STOP,
+                "reservationId": reservation_id, "alreadyReceived": received}
+        outcomes = _project_receipt_dom(doorbell._PROJECT_PROMPT_RECEIVED, args, message, modes)
+        results[received] = dict(zip(modes, outcomes, strict=True))
+    return results
+
+
 @pytest.mark.parametrize("fault", [
-    None, "observed", "failed-commit", "probe-error", "chrome-hold", "ambiguous-close", "pre-click",
-    "restart", "upgrade", "stop", "browser", "revoked",
+    None, "observed", "failed-commit", "accepted-then-error", "probe-error", "chrome-hold",
+    "ambiguous-close", "lost-close-ack",
+    "last-page", "pre-click", "click-only", "draft", "restart", "pause", "upgrade", "stop", "browser", "revoked",
 ])
-def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
-        project_wake, request, monkeypatch, fault):
+def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receipt(
+        project_wake, request, monkeypatch, project_receipt_dom_results, fault):
     from itertools import count
 
     # Use the synthetic Windows inventory and process handle for the same browser generation.
@@ -17491,7 +17512,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
             return db.execute("SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) "
                               "FROM project_wakes ORDER BY rowid").fetchall()
 
-    for index in range(31 if fault is None else 1):
+    for index in range(33 if fault is None else 1):
         old = replace(base, obligation=f"cleanup-history-{index}")
         journal.record_decision_demand(registration, old, principal=principal)
         with journal.locked(registration, execution_owner=principal) as (txn, _):
@@ -17525,10 +17546,10 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
 
         monkeypatch.setattr(r._SupervisorChrome, "run_once", intermittent_health)
 
-    interrupts = {"upgrade", "stop", "browser", "revoked"}
+    interrupts = {"pause", "upgrade", "stop", "browser", "revoked"}
     other = SimpleNamespace(url="about:blank", target="d" * 32)
-    opened, sent, samples, closed, attaches, close_calls = [], [], [], [], [], []
-    context = SimpleNamespace(pages=[other])
+    opened, sent, samples, closed, attaches, close_calls, blanks = [], [], [], [], [], [], []
+    context = SimpleNamespace(pages=[] if fault == "last-page" else [other])
     run_wake = r._run_project_wake
     deliveries = {}
 
@@ -17549,6 +17570,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
             self.index = len(opened)
             self.target = f"{self.index + 1:032x}"
             self.clock = 1800 + self.index
+            self.native_samples = []
 
         def goto(self, url, **_):
             assert url == selection.project_url
@@ -17564,18 +17586,33 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
             if script == doorbell._INSERT:
                 self.message = args["text"]
                 return True
-            assert args["documentClock"] == self.clock
             if script == doorbell._EXISTING_USER_TURN:
+                assert args["documentClock"] == self.clock
                 assert args["text"] == self.message
                 return (doorbell._EXACT_BUBBLE_WITHOUT_REF
                         if self.submitted and fault in {"observed", "failed-commit"} else False)
-            assert script == doorbell._PROJECT_TERMINAL_REPLY
+            assert script == doorbell._PROJECT_PROMPT_RECEIVED and self.submitted
+            assert self.message.splitlines()[0] == "[AI COMMERCE PROJECT DECISION WAKE]"
             assert args["reservationId"] == json.loads(self.message.splitlines()[1])["reservation_id"]
-            assert rows()[len(historical) + self.index] == deliveries[self.index][1]
-            samples.append((self.index, s.clock.now))
-            if fault == "probe-error" and len(samples) == 1:
-                raise RuntimeError("fixture transient CDP error")
-            return not ((fault is None and self.index == 0) or (fault in interrupts and s.clock.now < 2))
+            assert (args["composer"], args["stop"]) == (doorbell._COMPOSER, doorbell._STOP)
+            cleanup = self.index in deliveries
+            if cleanup:
+                assert rows()[len(historical) + self.index] == deliveries[self.index][1]
+                assert (self.index, s.clock.now) not in samples  # One sample per target per protected tick.
+                samples.append((self.index, s.clock.now))
+                if fault == "probe-error" and len(samples) == 1:
+                    raise RuntimeError("fixture transient CDP error")
+            mode = "thinking"
+            if (fault in {"click-only", "restart"} or fault is None and self.index == 0
+                    or fault in interrupts and s.clock.now < 2 or fault == "chrome-hold" and s.clock.now < 2):
+                mode = "click-only"
+            if fault == "draft" and cleanup:
+                mode = "draft"
+            if fault == "accepted-then-error" and cleanup:
+                mode = "failed"
+            if not cleanup:
+                self.native_samples.append(mode)
+            return project_receipt_dom_results[args["alreadyReceived"]][mode]
 
         def wait_for_function(self, script, **_):
             assert script == doorbell._READY
@@ -17594,16 +17631,26 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
             assert r._SUPERVISOR_TICK_MUTEX in held and not self.submitted
             assert json.loads(rows()[len(historical) + self.index][3])["phase"] == "SEND_RESERVED"
             self.submitted = True
+            self.sent_tick = s.clock.now
             sent.append(self)
             if fault is None and self.index == 1:
                 self.url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000050"
+                self.clock += 100  # The same target received a new document.
 
         def close(self):
             assert r._SUPERVISOR_TICK_MUTEX in held and len(context.pages) > 1
+            assert rows()[len(historical) + self.index] == deliveries[self.index][1]
+            self.closed_tick = s.clock.now
             closed.append(self)
             context.pages.remove(self)
 
     def new_page():
+        if fault == "last-page" and opened:
+            assert context.pages == opened and opened[0].submitted
+            blank = SimpleNamespace(url="about:blank", target="e" * 32)
+            blanks.append(blank)
+            context.pages.append(blank)
+            return blank
         page = Page()
         context.pages.append(page)
         opened.append(page)
@@ -17616,13 +17663,16 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
 
     def close_target(method, params=None):
         if method == "Target.getTargets":
-            return {"targetInfos": [{"targetId": candidate.target} for candidate in context.pages]}
+            return {"targetInfos": [{"targetId": candidate.target, "type": "page", "browserContextId": "b" * 32}
+                                    for candidate in context.pages]}
         assert method == "Target.closeTarget"
         page, = (candidate for candidate in context.pages if candidate.target == params["targetId"])
         close_calls.append(page)
         if fault == "ambiguous-close":
             raise RuntimeError("fixture lost the close reply while the target remained visible")
         page.close()
+        if fault == "lost-close-ack":
+            raise RuntimeError("fixture lost the close reply after the target was closed")
         return {"success": True}
 
     @contextmanager
@@ -17643,6 +17693,8 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
             if s.clock.now == 2:
                 if fault == "upgrade":
                     f.deployment["UpgradePending"] = "pending"
+                elif fault == "pause":
+                    s.i["save"](f.config, dict(runtime.raw, chrome_lifecycle="paused"))
                 elif fault == "stop":
                     stop.stopped = True
                 elif fault == "revoked":
@@ -17670,24 +17722,47 @@ def test_protected_supervisor_closes_only_fresh_clicked_terminal_project_tab(
             else:
                 assert delivery.status == "UNKNOWN_EFFECT" and record["phase"] == "SEND_RESERVED"
                 assert record.get("turn_ref") is None
-                if fault != "failed-commit":
+                if fault is None and index == 1:
+                    assert delivery.code == "PROJECT_POST_SEND_DOCUMENT_CHANGED"
+                elif fault != "failed-commit":
                     assert delivery.code == "PROJECT_USER_TURN_UNVERIFIED"
 
     if fault is None:
         assert close_calls == closed == [opened[1]] and context.pages == [other, opened[0]]
-        assert [index for index, _ in samples[:3]] == [0, 1, 1]
-    elif fault in {"observed", "failed-commit", "probe-error", "chrome-hold"}:
-        assert close_calls == closed == opened and context.pages == [other]
-        assert len(samples) == (3 if fault == "probe-error" else 2)
+        assert opened[1].closed_tick == opened[1].sent_tick
+        assert {index for index, _ in samples} == {0, 1}
+    elif fault in {"observed", "failed-commit", "accepted-then-error", "probe-error", "chrome-hold", "last-page",
+                   "lost-close-ack"}:
+        assert close_calls == closed == opened and context.pages == (blanks if fault == "last-page" else [other])
+        assert len(blanks) == (fault == "last-page")
+        assert (opened[0].closed_tick > opened[0].sent_tick) == (fault in {"probe-error", "chrome-hold"})
     elif fault == "ambiguous-close":
         assert close_calls == opened and not closed and context.pages == [other, *opened]
-        assert len(samples) == 2
+        assert samples == [(0, opened[0].sent_tick)]
     else:
         assert not close_calls
-        assert samples == ([(0, 1)] if fault in interrupts else [])
+        if sent:
+            assert samples and samples[0] == (0, sent[0].sent_tick)
+
+    diagnostic = r._read_project_wake_diagnostic(journal.path, journal.repository_root, principal,
+                                                 r.time_ns() // 1_000_000)
+    if close_calls:
+        page = close_calls[0]
+        if fault not in {"probe-error", "chrome-hold"}:
+            assert page.native_samples == ["thinking"]
+        assert diagnostic["phases"]["TAB_CLOSE"]["status"] == ("CLOSED" if closed else "CLOSE_UNKNOWN")
+        manifest = json.loads(page.message.splitlines()[1])
+        assert all(diagnostic[key] == manifest[key] for key in ("decision_id", "packet_id", "reservation_id"))
+        assert diagnostic["payload_sha256"] == r.bytes_digest(page.message.encode("ascii"))
+    elif fault == "pre-click":
+        assert "TAB_CLOSE" not in diagnostic["phases"]
+    elif fault in {"draft", "click-only", "restart"}:
+        assert diagnostic["phases"]["TAB_CLOSE"]["status"] == ("WAIT_DRAFT" if fault == "draft" else "WAIT_USER_RECEIPT")
 
     # Existing reservations, including a still-thinking tab, have no custody in another Supervisor.
     s.clock.on_wait = None
+    if fault == "pause":
+        s.i["save"](f.config, runtime.raw)
     f.deployment.pop("UpgradePending", None)
     f.deployment["Run"] = json.dumps(deployment)
     before, count = rows(), len(attaches)
