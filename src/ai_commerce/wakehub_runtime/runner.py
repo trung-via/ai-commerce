@@ -191,6 +191,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
     # #2278 protected publisher accepts the exact explicit generic clear request.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
+    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -246,6 +247,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
     # #2278 protected publisher accepts the exact explicit generic clear request.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
+    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -3403,10 +3405,16 @@ def _validate_project_issue_proof(proof: dict) -> None:
 
 
 def _validate_standing_cursor(value: object) -> None:
-    _require(type(value) is dict and set(value) == {"scope", "page", "offset"}
+    invalid = "STANDING_EF02_CURSOR_INVALID"
+    _require(type(value) is dict and value.keys() - {"clear"} == {"scope", "page", "offset"}
              and _chrome_digest(value["scope"]) and _github_id(value["page"])
-             and type(value["offset"]) is int and 0 <= value["offset"] <= _STANDING_EF02_PAGE_SIZE,
-             "STANDING_EF02_CURSOR_INVALID")
+             and type(value["offset"]) is int and 0 <= value["offset"] <= _STANDING_EF02_PAGE_SIZE, invalid)
+    if "clear" in value:
+        clear = value["clear"]
+        _require(type(clear) is dict and clear.keys() == {"through", "approval_comment_id"}
+                 and type(clear["through"]) is int and 0 <= clear["through"] <= 2**63 - 1
+                 and _github_id(clear["approval_comment_id"]) and clear["approval_comment_id"] <= 2**53 - 1,
+                 invalid)
 
 
 def _read_standing_cursor(db) -> dict:
@@ -3415,6 +3423,17 @@ def _read_standing_cursor(db) -> dict:
     cursor = _decode_unique(rows[0][1])
     _validate_standing_cursor(cursor)
     return cursor
+
+
+def _saved_standing_cursor(db) -> dict:
+    schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='standing_ef02_cursor'").fetchone()
+    _require(schema in (None, (_STANDING_CURSOR_TABLE,)), "JOURNAL_SCHEMA_INCOMPATIBLE")
+    return _read_standing_cursor(db) if schema else {}
+
+
+def _standing_cursor_for_scope(saved: dict, pin: str) -> dict:
+    return (dict(saved) if saved.get("scope") == pin
+            else dict(saved, scope=pin, page=1, offset=0))
 
 
 _PROJECT_LAUNCH_SUCCESS = ("READY", "HIST_EXIT_0", "SUCCESS")
@@ -4194,18 +4213,37 @@ class _SQLiteTransaction:
             db.rollback()
             raise
 
-    def write_standing_cursor(self, cursor: dict) -> None:
+    def write_standing_cursor(self, cursor: dict, *, clear_approval: int | None = None) -> None:
         _validate_standing_cursor(cursor)
         self.journal._owner(self.owner)
         db = self.connection
         try:
             db.execute("BEGIN IMMEDIATE")
+            saved = _saved_standing_cursor(db)
+            marker = saved.get("clear")
+            if clear_approval is not None:
+                _require(_github_id(clear_approval) and clear_approval <= 2**53 - 1,
+                         "STANDING_EF02_CURSOR_INVALID")
+                if marker is not None and marker["approval_comment_id"] >= clear_approval:
+                    db.rollback()
+                    return
+                # Capture and persist one boundary while all journal writers are excluded.
+                through = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM decision_demands").fetchone()[0] \
+                    if self.decision_tables else 0
+                marker = {"through": through, "approval_comment_id": clear_approval}
+                cursor = saved or cursor
+            cursor = {key: value for key, value in cursor.items() if key != "clear"}
+            if marker is not None:
+                cursor["clear"] = marker
+            _validate_standing_cursor(cursor)
             db.execute(_STANDING_CURSOR_TABLE.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
             db.execute("INSERT INTO standing_ef02_cursor VALUES (1, ?) "
                        "ON CONFLICT(singleton) DO UPDATE SET record=excluded.record",
                        (json.dumps(cursor, sort_keys=True),))
             self.journal._owner(self.owner)
             db.commit()
+            if clear_approval is not None:
+                _require(_read_standing_cursor(db) == cursor, "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED")
         except BaseException:
             db.rollback()
             raise
@@ -6021,7 +6059,7 @@ class Runner:
         pin = digest([self.registration.marker, consent.get("registration_id"), consent.get("marker_digest"),
                       consent[_STANDING_EF02]])
         saved = data.get("standing_ef02_cursor", {})
-        cursor = dict(saved) if saved.get("scope") == pin else {"scope": pin, "page": 1, "offset": 0}
+        cursor = _standing_cursor_for_scope(saved, pin)
         delivered = {key for key, (event_key, _) in data["source_identities"].items()
                      if data["events"][event_key]["status"] == "UI_TURN_OBSERVED"}
         try:
@@ -9070,15 +9108,16 @@ class _ProjectReservation:
         return saved
 
 
-def _unfinished_project_wakes(db):
+def _unfinished_project_wakes(db, *, through: int | None = None):
     # Validate rows with missing chat IDs, invalid JSON or missing demands.
     # A valid URL-independent final is read here and skipped as completed.
     rows = db.execute(
         "SELECT decision_id, obligation_key, packet_id, chat_id, record "
-        "FROM project_wakes w LEFT JOIN decision_demands USING(decision_id) "
-        "WHERE chat_id IS NULL OR obligation_key IS NULL OR "
-        "CASE WHEN json_valid(record) THEN json_extract(record, '$.phase') END IS NOT 'UI_TURN_OBSERVED' "
-        "ORDER BY w.rowid")
+        "FROM project_wakes w LEFT JOIN decision_demands d USING(decision_id) "
+        "WHERE (? IS NULL OR d.rowid IS NULL OR d.rowid > ?) AND "
+        "(chat_id IS NULL OR obligation_key IS NULL OR "
+        "CASE WHEN json_valid(record) THEN json_extract(record, '$.phase') END IS NOT 'UI_TURN_OBSERVED') "
+        "ORDER BY w.rowid", (through, through))
     for decision_id, obligation_key, packet_id, chat_id, raw in rows:
         _require(obligation_key is not None, "PROJECT_RESERVATION_INVALID")
         saved = _ProjectReservation.read(raw, chat_id)
@@ -9097,12 +9136,20 @@ def _unresolved_project_wake_result(saved: _ProjectReservation, evidence: str) -
     return Result("UNKNOWN_EFFECT", code, evidence, replayed=True)
 
 
-def _unreserved_project_demands(db, has_wakes: bool):
+def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = None, project_only: bool = False):
     excluded = (" AND NOT EXISTS (SELECT 1 FROM project_wakes w WHERE w.decision_id=d.decision_id)"
                 if has_wakes else "")
-    return db.execute("SELECT decision_id FROM decision_demands d WHERE "
+    args = (through, through)
+    if has_wakes and project_only:
+        # Frozen reservations are quiet, but a successor for the same obligation is still fenced.
+        phase = "CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END"
+        excluded += (" AND NOT EXISTS (SELECT 1 FROM decision_demands prior JOIN project_wakes w USING(decision_id) "
+                     f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED' "
+                     f"AND (prior.rowid <= ? OR ({phase}) = 'SEND_RESERVED'))")
+        args += (through,)
+    return db.execute("SELECT decision_id FROM decision_demands d WHERE (? IS NULL OR d.rowid > ?) AND "
                       "CASE WHEN json_valid(contract) THEN json_extract(contract, '$.classification') END "
-                      "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid")
+                      "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid", args)
 
 
 def _project_ef02_revision(source_key: str, action: str) -> str:
@@ -9354,12 +9401,10 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
     pin = _project_workflow_completion_scope(registration, scope)
     with journal._registered_snapshot(registration, runtime.principal) as (db, execution, decisions, _):
         _require(db is not None, "JOURNAL_PROOF_MISSING")
-        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='standing_ef02_cursor'").fetchone()
-        _require(schema in (None, (_STANDING_CURSOR_TABLE,)), "JOURNAL_SCHEMA_INCOMPATIBLE")
-        saved = _read_standing_cursor(db) if schema else {}
+        saved = _saved_standing_cursor(db)
         admitted_runs, incomplete_generic = _project_workflow_completions_progress(
             db, registration, scope, execution=execution, decisions=decisions)
-    start = saved if saved.get("scope") == pin else {"scope": pin, "page": 1, "offset": 0}
+    start = _standing_cursor_for_scope(saved, pin)
     cursor = dict(start)
     try:
         selected = source.next_workflow_completion(cursor, admitted_runs)
@@ -9440,12 +9485,10 @@ def _stage_project_ef02(chrome: _SupervisorChrome, checked: dict[str, str],
                             "CANDIDATE_INTEGRITY_FAILED", "RESULT_PUBLICATION_FAILED"})
     with journal._registered_snapshot(registration, runtime.principal) as (db, execution, decisions, _):
         _require(db is not None, "JOURNAL_PROOF_MISSING")
-        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='standing_ef02_cursor'").fetchone()
-        _require(schema in (None, (_STANDING_CURSOR_TABLE,)), "JOURNAL_SCHEMA_INCOMPATIBLE")
-        saved = _read_standing_cursor(db) if schema else {}
+        saved = _saved_standing_cursor(db)
         finished, assessed, pending, siblings = _project_ef02_progress(
             db, registration, pin, structural, execution=execution, decisions=decisions)
-    start = saved if saved.get("scope") == pin else {"scope": pin, "page": 1, "offset": 0}
+    start = _standing_cursor_for_scope(saved, pin)
     cursor = dict(start)
     try:
         selected = source.next_standing_event(cursor, finished, project_ingress=True, project_completed_requests=siblings)
@@ -9901,12 +9944,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     def report_unfinished(rows, outcome):
         if registration.project_only and not _normal_source_wait(outcome, health):
             return outcome
-        # A possible Send takes precedence over a staged draft HOLD.
         for saved in rows:
             if outcome.status == "UNKNOWN_EFFECT":
                 break
-            if (not registration.project_only or outcome.code != "PROJECT_DRAFT_RECONCILE_REQUIRED"
-                    or saved.phase == "SEND_RESERVED"):
+            if not registration.project_only or outcome.code != "PROJECT_DRAFT_RECONCILE_REQUIRED":
                 outcome = unresolved_result(saved)
         return outcome
 
@@ -9923,11 +9964,16 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         with journal._registered_snapshot(registration, runtime.principal) as (db, _, decisions, _):
             if not decisions:
                 return waiting
+            through = (_saved_standing_cursor(db).get("clear", {}).get("through")
+                       if registration.project_only else None)
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
-            if _unreserved_project_demands(db, has_wakes).fetchone() is None:
+            if _unreserved_project_demands(db, has_wakes, through=through,
+                                           project_only=registration.project_only).fetchone() is None:
                 idle = waiting
                 # Historical Send reservations and staged Project drafts need no browser readback.
-                for _, _, saved in _unfinished_project_wakes(db) if has_wakes else ():
+                for _, _, saved in _unfinished_project_wakes(db, through=through) if has_wakes else ():
+                    if registration.project_only and saved.phase == "SEND_RESERVED":
+                        continue
                     if saved.phase != "SEND_RESERVED" and not staged_project_draft(saved):
                         break
                     if first_failure is None and idle.status != "UNKNOWN_EFFECT":
@@ -9943,8 +9989,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         if not txn.decision_tables:
             return waiting
         db = txn.connection
+        through = (data.get("standing_ef02_cursor", {}).get("clear", {}).get("through")
+                   if registration.project_only else None)
         has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
-        rows = _unfinished_project_wakes(db) if has_wakes else ()
+        rows = _unfinished_project_wakes(db, through=through) if has_wakes else ()
         unfinished = []
         unresolved = set()
         eligible = []
@@ -9992,6 +10040,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
         for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
+            if registration.project_only and saved.phase == "SEND_RESERVED":
+                continue
             if staged_project_draft(saved):
                 unfinished.append(saved)
                 continue
@@ -10004,7 +10054,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     continue
             unfinished.append(saved)
 
-        for decision_id, in _unreserved_project_demands(db, has_wakes):
+        for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
+                                                       project_only=registration.project_only):
             demand = journal._read_decision_demand(db, decision_id)
             if demand.obligation_key in unresolved or not launch_eligible(demand):
                 continue
@@ -11214,6 +11265,38 @@ def _project_standing_ef02_delta(config: Path, root: Path, owner: tuple[Path, in
         except (OSError, ValueError):
             raise RuntimeHold("PROJECT_EF02_PROVIDER_READ_BLOCKED") from None
     return snapshot, payload, digest([str(config), target])
+
+
+def _clear_project_wake_backlog(config: Path, root: Path, owner: tuple[Path, int, str], config_pin: str,
+                                journal_identity: tuple[int, int], approval_comment_id: int, *, apply: bool) -> None:
+    """Apply or verify the approved watermark in the enrolled Project journal."""
+    failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"
+    runtime = _read_runtime_config(config, root, registration_only=True)
+    journal, registration = runtime.journal, runtime.registration
+    scope = runtime.raw["ui_delivery"].get(_STANDING_EF02)
+    _require(runtime.principal == owner[2] and registration.project_only
+             and journal.path == config.with_name("journal.sqlite3")
+             and digest([str(config), runtime.raw]) == config_pin
+             and type(scope) is dict and _COMPLETION_NOT_BEFORE in scope
+             and _github_id(approval_comment_id) and approval_comment_id <= 2**53 - 1, failure)
+
+    def check_journal_identity():
+        info = journal.path.stat()
+        _require((info.st_dev, info.st_ino) == journal_identity, failure)
+
+    with journal.locked(registration, execution_owner=owner[2]) as (txn, data):
+        check_journal_identity()
+        _revalidate_owned(_snapshots((config, runtime.raw)), root, config, owner[2])
+        saved = data.get("standing_ef02_cursor", {})
+        marker = saved.get("clear")
+        if marker is None or marker["approval_comment_id"] < approval_comment_id:
+            _require(apply, failure)
+            pin = _project_workflow_completion_scope(registration, scope)
+            txn.write_standing_cursor(saved or _standing_cursor_for_scope(saved, pin),
+                                      clear_approval=approval_comment_id)
+            marker = _read_standing_cursor(txn.connection).get("clear", {})
+            _require(marker.get("approval_comment_id") == approval_comment_id, failure)
+        check_journal_identity()
 
 
 def _project_json_member(text: str, start: int, name: str) -> tuple[int, int]:
