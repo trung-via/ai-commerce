@@ -10139,17 +10139,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             def close_guard() -> bool:
                 if chrome.stop() or chrome._operational_custody is None:
                     return False
+                # Custody revalidates deployed owner/config; the connected guard
+                # verifies the exact native process generation and live 9444 listener.
                 chrome._operational_custody()
-                check_launch()
-                state, snapshot, launching = chrome._lifecycle_snapshot()
-                if state == "ABSENT":
-                    return False
-                _require(state == "OWNED" and not launching, "CHROME_OBSERVATION_CHANGED")
-                current_process, current_created = _owned_chrome_process(snapshot[4], snapshot[5])
-                scope = _chrome_scope(snapshot[0], snapshot[2], snapshot[3])
-                if (digest([scope, snapshot[5]]), current_process, current_created) != browser:
-                    return False
-                return _check_project_browser_generation(snapshot, current_created) == native_created
+                guard_connected()
+                return True
 
             options["close_guard"] = close_guard
         for index, (packet, saved) in enumerate(eligible):
@@ -10596,7 +10590,9 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
         args["native_send"] = True
     diagnostic = None
     fresh_tab = None
-    scoped = close_guard is not None and not replayed and project_only and selection.direct_project
+    # Only the protected direct Project path supplies close_guard.
+    # Resumed reservations have no in-memory fresh-target custody.
+    scoped = close_guard is not None and not replayed
     if selection.direct_project:
         args["reserved_payload_sha256"] = saved.payload_sha256
         diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)

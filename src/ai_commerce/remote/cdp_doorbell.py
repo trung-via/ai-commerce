@@ -556,23 +556,21 @@ _PROJECT_RECEIPT_DOM = r"""
 
 _PROJECT_HAS_DRAFT = r"""
  const hasDraft = () => {
-   const drafts = args.composer + ', main textarea, main [contenteditable]:not([contenteditable="false"]), ' +
-     'main [role="textbox"]';
-   return find(drafts).some(el => visible(el) && (el.value ?? el.innerText ?? '').trim()) ||
-     find('form input[type="file"]').some(el => el.files?.length) ||
-     find('form :is([data-testid*="attachment-chip" i], [data-testid*="file-preview" i], ' +
-          '[data-testid*="file-chip" i])').some(visible) ||
-     find(args.composer).some(el => {
-       const form = el.closest('form');
-       return form && find('img, video, audio, canvas, object, embed', form).some(visible);
-     });
+   const composers = find(args.composer);
+   const forms = new Set(composers.map(el => el.closest('form')).filter(Boolean));
+   const hasText = el => visible(el) && (el.value ?? el.innerText ?? '').trim();
+   return composers.some(hasText) || [...forms].some(form =>
+     find('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]', form).some(hasText) ||
+     find('input[type="file"]', form).some(el => el.files?.length) ||
+     find(':is([data-testid*="attachment-chip" i], [data-testid*="file-preview" i], ' +
+          '[data-testid*="file-chip" i])', form).some(visible) ||
+     find('img, video, audio, canvas, object, embed', form).some(visible));
  };
 """
 
 _PROJECT_DRAFT_PRESENT = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + "return hasDraft(); }"
 
 _PROJECT_PROMPT_RECEIVED = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + r"""
- if (performance.timeOrigin !== args.documentClock) return 'WAIT_USER_RECEIPT';
  const assistant = '[data-turn="assistant"], [data-message-author-role="assistant"]';
  const excluded = 'form, nav, header, aside, button, [role="toolbar"], [contenteditable], [role="textbox"]';
  const sendFailure = '[data-testid*="send-error" i], [data-testid="retry-send-button"]';
@@ -587,6 +585,13 @@ _PROJECT_PROMPT_RECEIVED = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_
    'button[aria-label="Stop generating" i], button[aria-label="Stop streaming" i], ' +
    'button[aria-label="Dừng tạo"], button[aria-label="Dừng tạo phản hồi"]';
  const composerForms = new Set(find(args.composer).map(el => el.closest('form')).filter(Boolean));
+ const sendFailed = [...composerForms].some(form => shows(form, sendFailure)) ||
+   find('main :is(' + sendFailure + ')').some(el => visible(el) &&
+       !el.closest(assistant + ', nav, header, aside'));
+ // A matching streaming POST response on this owned page does not depend on
+ // assistant DOM, URL, or a stable document clock. It is not durable USER proof.
+ if (args.streamAccepted) return sendFailed ? 'WAIT_USER_RECEIPT' : hasDraft() ? 'WAIT_DRAFT' : 'RECEIVED';
+ if (performance.timeOrigin !== args.documentClock) return 'WAIT_USER_RECEIPT';
  const activeStop = [...composerForms].some(form => find(stop, form).some(el =>
    visible(el) && !el.closest(assistant + ', nav, header, aside') &&
    !el.disabled && el.getAttribute('aria-disabled') !== 'true'));
@@ -601,34 +606,18 @@ _PROJECT_PROMPT_RECEIVED = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_
    const content = el.innerText?.trim() ?? '';
    const processing = shows(turn, progress);
    const failed = shows(turn, failure);
-   // Compare snapshots without returning assistant text to the executor.
-   let hash = 2166136261;
-   for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
-   return {content: content ? content.length + ':' + hash : null, processing, failed};
+   return {content: Boolean(content), processing, failed};
  });
  const sample = {
    stop: activeStop,
-   content: activity.filter(turn => turn.content && !turn.failed).map(turn => turn.content),
-   processing: activity.filter(turn => turn.processing && !turn.failed).map(turn => turn.content),
-   failures: activity.filter(turn => turn.failed).map(turn => turn.content),
+   content: activity.filter(turn => turn.content && !turn.failed).length,
+   processing: activity.filter(turn => turn.processing && !turn.failed).length,
  };
  if (args.baseline === null) return sample;
 
- const hasNew = (current, before) => {
-   const prior = before.slice();
-   return current.some(key => {
-     const index = prior.indexOf(key);
-     if (index < 0) return true;
-     prior.splice(index, 1);
-     return false;
-   });
- };
- if ([...composerForms].some(form => shows(form, failure)) ||
-     find('main :is(' + sendFailure + ')').some(el => visible(el) &&
-       !el.closest(assistant + ', nav, header, aside')) ||
-     hasNew(sample.failures, args.baseline.failures)) return 'WAIT_USER_RECEIPT';
- if ((sample.stop && !args.baseline.stop) || hasNew(sample.content, args.baseline.content) ||
-     hasNew(sample.processing, args.baseline.processing)) return 'RECEIVED';
+ if (sendFailed) return 'WAIT_USER_RECEIPT';
+ if ((sample.stop && !args.baseline.stop) || sample.content > args.baseline.content ||
+     sample.processing > args.baseline.processing) return 'RECEIVED';
  return hasDraft() ? 'WAIT_DRAFT' : 'WAIT_USER_RECEIPT';
 }"""
 
@@ -636,10 +625,65 @@ _PROJECT_PROMPT_RECEIVED = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_
 _ProjectReceiptStatus = Literal["RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT", "PROBE_ERROR"]
 
 
-def _project_prompt_receipt(page, clock: float, baseline: dict | None) -> dict | _ProjectReceiptStatus:
-    return page.evaluate(_PROJECT_PROMPT_RECEIVED, {
-        "composer": _COMPOSER, "stop": _STOP, "documentClock": clock, "baseline": baseline,
-    })
+def _project_prompt_receipt(page, clock: float, baseline: dict | None, *,
+                            stream_accepted: bool = False) -> dict | _ProjectReceiptStatus:
+    args = {"composer": _COMPOSER, "stop": _STOP, "documentClock": clock, "baseline": baseline}
+    if stream_accepted:
+        args["streamAccepted"] = True
+    return page.evaluate(_PROJECT_PROMPT_RECEIVED, args)
+
+
+def _project_stream_response(response, message: str) -> bool:
+    """Observe a response to the exact fresh native USER POST, not a new request.
+
+    Streaming headers are transport evidence only. The lifecycle also requires
+    a cleared composer and no observed Send error; the durable USER and Send
+    reservation rules are unchanged. No response body or credentials are read.
+    """
+    try:
+        request = response.request
+        url = urlsplit(request.url)
+        if (request.method != "POST" or response.url != request.url
+                or url.scheme != "https" or url.netloc != "chatgpt.com"
+                or response.status != 200
+                or response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream"):
+            return False
+        body = request.post_data_json
+        if type(body) is not dict or body.get("action") != "next":
+            return False
+        messages = body.get("messages")
+        if type(messages) is not list or len(messages) != 1:
+            return False
+        item = messages[0]
+        return (type(item) is dict and type(item.get("author")) is dict
+                and item["author"].get("role") == "user" and type(item.get("content")) is dict
+                and item["content"].get("parts") == [message])
+    except Exception:
+        return False
+
+
+@contextmanager
+def _watch_project_stream(page, message: str):
+    accepted = False
+
+    def observe(response):
+        nonlocal accepted
+        if _project_stream_response(response, message):
+            accepted = True
+
+    watching = False
+    try:
+        try:
+            if callable(getattr(page, "on", None)) and callable(getattr(page, "remove_listener", None)):
+                page.on("response", observe)
+                watching = True
+        except Exception:
+            pass  # The existing UI and strict readback paths remain available.
+        yield lambda: accepted
+    finally:
+        if watching:
+            with suppress(Exception):
+                page.remove_listener("response", observe)
 
 
 def _project_draft_present(page) -> bool:
@@ -1868,7 +1912,8 @@ class LocalChromeDoorbellAdapter:
                     record("T10_EXACT_USER")
                     return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
 
-                def observe_turn(code, *, wait, sent_page=None, receipt=None, receipt_baseline=None):
+                def observe_turn(code, *, wait, sent_page=None, receipt=None, receipt_baseline=None,
+                                 stream_received=None):
                     timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
                     deadline = time.monotonic() + (timeout if wait else 0)
                     # Keep the last positive for contradictions across gaps. Proof
@@ -1882,9 +1927,13 @@ class LocalChromeDoorbellAdapter:
                             # Sample the lifecycle before attempting durable readback on this iteration.
                             try:
                                 post_send_page(sent_page)
-                                if receipt_baseline is None:
-                                    raise ValueError("PROJECT_RECEIPT_BASELINE_UNPROVEN")
-                                sample = _project_prompt_receipt(sent_page, clock, receipt_baseline)
+                                if stream_received is not None and stream_received():
+                                    sample = _project_prompt_receipt(sent_page, clock, receipt_baseline,
+                                                                     stream_accepted=True)
+                                else:
+                                    if receipt_baseline is None:
+                                        raise ValueError("PROJECT_RECEIPT_BASELINE_UNPROVEN")
+                                    sample = _project_prompt_receipt(sent_page, clock, receipt_baseline)
                                 post_send_page(sent_page)
                                 if sample not in ("RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT"):
                                     raise ValueError("PROJECT_RECEIPT_UNPROVEN")
@@ -2215,26 +2264,29 @@ class LocalChromeDoorbellAdapter:
                             pass  # Strict USER evidence remains available if the lifecycle probe failed.
                     if button.evaluate(_PROJECT_NATIVE_BUTTON_CURRENT, args) is not True:
                         return LocalUISendResult("SEND_BLOCKED")
-                    record("T08_CLICK_CALL")
-                    possible_send = True
-                    click_error = None
-                    click_step = None
-                    try:
-                        button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
-                    except Exception as exc:
-                        click_error, click_step = self._native_click_failure(exc, browser)
-                    if click_error is None:
-                        record("T08_CLICK_RETURNED")
-                    else:
-                        record(click_step)
-                        if click_step == "T08_CLICK_DISCONNECTED":
-                            return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=True)
-                    result = observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True,
-                                          sent_page=page if selection.direct_project else None,
-                                          receipt=_receipt, receipt_baseline=receipt_baseline)
-                    if click_error is not None and result.code == "PROJECT_USER_TURN_UNVERIFIED":
-                        return LocalUISendResult(click_error, staged=possible_send)
-                    return result
+                    watch = _watch_project_stream(page, message) if _receipt is not None else nullcontext(None)
+                    with watch as stream_received:
+                        record("T08_CLICK_CALL")
+                        possible_send = True
+                        click_error = None
+                        click_step = None
+                        try:
+                            button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
+                        except Exception as exc:
+                            click_error, click_step = self._native_click_failure(exc, browser)
+                        if click_error is None:
+                            record("T08_CLICK_RETURNED")
+                        else:
+                            record(click_step)
+                            if click_step == "T08_CLICK_DISCONNECTED":
+                                return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=True)
+                        result = observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True,
+                                              sent_page=page if selection.direct_project else None,
+                                              receipt=_receipt, receipt_baseline=receipt_baseline,
+                                              stream_received=stream_received)
+                        if click_error is not None and result.code == "PROJECT_USER_TURN_UNVERIFIED":
+                            return LocalUISendResult(click_error, staged=possible_send)
+                        return result
                 record("T08_CLICK_CALL")
                 possible_send = True
                 click = page.evaluate(_CLICK, args)
@@ -2417,61 +2469,47 @@ class LocalChromeDoorbellAdapter:
         try:
             if not revalidate():
                 return "RETIRED"
-            if len(browser.contexts) != 1:
+            contexts = [context for context in browser.contexts
+                        if any(page is tab.page for page in context.pages)]
+            if len(contexts) != 1:
                 return "WAIT_BROWSER"
-            context = browser.contexts[0]
+            context = contexts[0]
 
-            def targets():
-                pages = context.pages
-                found = {}
-                for page in pages:
-                    context_id, target_id, _ = self._cdp_target_info(context, page)
-                    key = (context_id, target_id)
-                    if key in found:
-                        raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
-                    found[key] = page
-                if browser.contexts != [context] or context.pages != pages:
-                    raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
-                return found
+            def owned_target():
+                if (not any(candidate is context for candidate in browser.contexts)
+                        or not any(page is tab.page for page in context.pages)):
+                    return False
+                context_id, target_id, _ = self._cdp_target_info(context, tab.page)
+                return (context_id, target_id) == target
 
-            session = browser.new_browser_cdp_session()
-            try:
+            def has_survivor():
+                return any(page is not tab.page for page in context.pages)
+
+            if not owned_target():
+                return "WAIT_BROWSER"
+            if _project_draft_present(tab.page):
+                return "WAIT_DRAFT"
+            if not has_survivor():
+                try:
+                    blank = context.new_page()
+                    blank_context, blank_target, _ = self._cdp_target_info(context, blank)
+                except Exception:
+                    return "WAIT_BROWSER"
+                if blank_context != tab.context_id or blank_target == tab.target_id:
+                    return "WAIT_BROWSER"
                 if not revalidate():
                     return "RETIRED"
-                latest = targets()
-                if target not in latest:
-                    return "TARGET_GONE"
-                if latest[target] is not tab.page:
-                    return "WAIT_BROWSER"
-                if len(latest) == 1:
-                    if _project_draft_present(tab.page):
-                        return "WAIT_DRAFT"
-                    if not revalidate():
-                        return "RETIRED"
-                    try:
-                        blank = context.new_page()
-                        blank_context, blank_target, url = self._cdp_target_info(context, blank)
-                    except Exception:
-                        return "WAIT_BROWSER"
-                    if (blank_context != tab.context_id or blank_target == tab.target_id or url != "about:blank"):
-                        return "WAIT_BROWSER"
-                    if not revalidate():
-                        return "RETIRED"
-                    latest = targets()
-                    if latest.get((blank_context, blank_target)) is not blank:
-                        return "WAIT_BROWSER"
-                if (latest.get(target) is not tab.page or browser.contexts != [context]
-                        or context.pages != list(latest.values())
-                        or any(context_id != tab.context_id for context_id, _ in latest)):
-                    return "WAIT_BROWSER"
-                survivors = {target_id for _, target_id in latest if target_id != tab.target_id}
-                if not survivors:
+                if not owned_target():
                     return "WAIT_BROWSER"
                 if _project_draft_present(tab.page):
                     return "WAIT_DRAFT"
-                if browser.contexts != [context] or context.pages != list(latest.values()):
-                    return "WAIT_BROWSER"
 
+            session = browser.new_browser_cdp_session()
+            try:
+                # Unrelated tab/context churn must not block the owned target.
+                if (not any(candidate is context for candidate in browser.contexts)
+                        or not any(page is tab.page for page in context.pages) or not has_survivor()):
+                    return "WAIT_BROWSER"
                 try:
                     result = session.send("Target.closeTarget", {"targetId": tab.target_id})
                     if type(result) is dict and result.get("success") is False:
@@ -2484,8 +2522,8 @@ class LocalChromeDoorbellAdapter:
                     if (type(infos) is list and all(type(info) is dict and type(info.get("targetId")) is str
                                                     for info in infos)
                             and all(info["targetId"] != tab.target_id for info in infos)
-                            and any(info["targetId"] in survivors and info.get("type") == "page"
-                                    and info.get("browserContextId") == tab.context_id for info in infos)):
+                            and any(info.get("type") == "page" and info.get("browserContextId") == tab.context_id
+                                    for info in infos)):
                         return "CLOSED"
                 except Exception:
                     pass
