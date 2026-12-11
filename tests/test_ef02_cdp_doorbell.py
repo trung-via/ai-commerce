@@ -32,7 +32,8 @@ BIND = ResolvedBinding(
 @pytest.mark.parametrize("case", [
     "closed", "draft", "last", "last-at-recheck", "preserve-error", "missing", "wrong-context", "wrong-target",
     "navigated", "revoked", "probe-error", "close-error", "readback-error", "rejected-close", "unconfirmed-close",
-    "replaced-page", "no-survivor", "draft-after-blank",
+    "replaced-page", "no-survivor", "draft-after-blank", "unrelated-cdp-error", "extra-context",
+    "stale-survivor", "preflight-error", "draft-after-target-read",
 ])
 def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_target(monkeypatch, case):
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
@@ -59,16 +60,18 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
             raise RuntimeError("fixture transient CDP error")
         if case == "navigated":
             page.url = OTHER
-        return case == "draft" or bool(case == "draft-after-blank" and blanks)
+        return (case == "draft" or bool(case == "draft-after-blank" and blanks)
+                or bool(case == "draft-after-target-read" and reads))
 
     def close(method, params=None):
         if method == "Target.getTargets":
-            reads.append(method)
-            if case == "readback-error":
+            reads.append("post" if closes else "pre")
+            if (case == "readback-error" and closes) or case == "preflight-error":
                 raise RuntimeError("fixture lost the target list")
             return {"targetInfos": [{"targetId": candidate.target, "type": "page",
                                      "browserContextId": "0" * 32 if case == "wrong-context" else context_id}
-                                    for candidate in context.pages]}
+                                    for candidate in context.pages
+                                    if not (case == "stale-survivor" and candidate is other)]}
         assert (method, params) == ("Target.closeTarget", {"targetId": page.target})
         closes.append(page)
         if case not in {"rejected-close", "unconfirmed-close"}:
@@ -82,6 +85,8 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
     page.evaluate = evaluate
 
     def session(candidate):
+        if case == "unrelated-cdp-error" and candidate is other:
+            raise RuntimeError("unrelated page CDP probe must not be needed")
         info = dict(type="page", targetId=candidate.target, url=candidate.url,
                     browserContextId="0" * 32 if case == "wrong-context" else context_id)
         return SimpleNamespace(send=lambda _: {"targetInfo": info}, detach=lambda: None)
@@ -99,9 +104,12 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
     browser = SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: SimpleNamespace(
         send=close, detach=lambda: None))
 
+    if case == "extra-context":
+        browser.contexts.append(SimpleNamespace(pages=[]))
+
     def revalidate():
         checks.append(True)
-        if case == "last-at-recheck" and len(checks) == 2:
+        if case == "last-at-recheck" and len(checks) == 1:
             context.pages.remove(other)
         return not (case == "revoked" and len(checks) == 2)
 
@@ -109,32 +117,41 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
     adapter = LocalChromeDoorbellAdapter(inventory=SimpleNamespace(), allow_submit=True)
     result = adapter._cleanup_project_tab(
         binding=binding, browser=browser, tab=tab, revalidate=revalidate)
-    if case in {"closed", "navigated", "last", "last-at-recheck", "close-error"}:
-        assert result == "CLOSED" and len(samples) == (2 if blanks else 1)
+    if case in {"closed", "navigated", "last", "last-at-recheck", "close-error",
+                "unrelated-cdp-error", "extra-context"}:
+        assert result == "CLOSED" and len(samples) == 2
         assert context.pages == (blanks or [other]) and len(context.pages) == 1
         assert len(blanks) == (case in {"last", "last-at-recheck"})
+    elif case == "stale-survivor":
+        assert result == "CLOSED" and len(samples) == 2 and len(blanks) == 1
+        assert context.pages == [other, blanks[0]]
+    elif case == "preflight-error":
+        assert result == "PROBE_ERROR" and len(samples) == 1 and not closes
     elif case == "preserve-error":
         assert result == "WAIT_BROWSER" and len(blanks) == 1 and context.pages == [page]
-    elif case in {"draft", "draft-after-blank"}:
+    elif case in {"draft", "draft-after-blank", "draft-after-target-read"}:
         assert result == "WAIT_DRAFT"
         assert len(blanks) == (case == "draft-after-blank") and page in context.pages
     elif case == "replaced-page":
         assert result == "WAIT_BROWSER" and not samples
     elif case == "revoked":
-        assert result == "RETIRED" and not samples
+        assert result == "RETIRED" and len(samples) == 1 and reads == ["pre"]
     elif case == "probe-error":
         assert result == "PROBE_ERROR" and len(samples) == 1
     elif case in {"missing", "wrong-context", "wrong-target"}:
-        assert result == "TARGET_GONE"
+        assert result == "WAIT_BROWSER"
     else:
-        assert result == "CLOSE_UNKNOWN" and len(samples) == 1
+        assert result == "CLOSE_UNKNOWN" and len(samples) == 2
     attempted = {"closed", "navigated", "last", "last-at-recheck", "close-error", "readback-error",
-                 "rejected-close", "unconfirmed-close", "no-survivor"}
+                 "rejected-close", "unconfirmed-close", "no-survivor", "unrelated-cdp-error", "extra-context",
+                 "stale-survivor"}
     assert closes == ([page] if case in attempted else [])
-    assert len(reads) == (case in attempted - {"rejected-close"})
+    assert reads.count("post") == (case in attempted - {"rejected-close"})
+    if case in attempted:
+        assert reads.count("pre") == (2 if blanks else 1)
 
 
-def _project_receipt_dom(cases):
+def _project_receipt_dom(cases, *, stream=False):
     import json
     import shutil
     import subprocess
@@ -144,7 +161,7 @@ def _project_receipt_dom(cases):
         pytest.skip("Node.js not installed")
     program = r"""
 const fs = require('node:fs');
-const {receiptScript, draftScript, args, cases} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {receiptScript, draftScript, args, cases, streamAccepted} = JSON.parse(fs.readFileSync(0, 'utf8'));
 function probe(mode) {
   const nodes = [];
   function element(tag, attrs = {}, parent = null, text = '') {
@@ -216,7 +233,7 @@ function probe(mode) {
     const bubble = mode === 'role-only' ? nested : element('div', {'data-user-message-bubble':''}, nested);
     element('div', {}, bubble, text);
   }
-  if (!['no-user', 'thinking-no-user', 'fast-no-user', 'stale-stop', 'stale-reply'].includes(mode))
+  if (!['no-user', 'thinking-no-user', 'fast-no-user', 'stale-stop', 'stale-reply', 'stream-no-user'].includes(mode))
     addUser(mode === 'wrapper-text' ? 'Other USER prompt' : wakeText, mode === 'hidden-user');
   if (mode === 'duplicate') addUser(wakeText);
   const reply = element('article', {'data-turn':'assistant', 'data-testid':'conversation-turn-3',
@@ -253,13 +270,13 @@ function probe(mode) {
       : {'data-testid': mode === 'stop-variant' ? 'stop-generating-button' : 'stop-button'};
     element('button', attrs, form);
   }
-  return [baseline, run(receiptScript, {...args, baseline}), run(draftScript, args)];
+  return [baseline, run(receiptScript, {...args, baseline, streamAccepted}), run(draftScript, args)];
 }
 process.stdout.write(JSON.stringify(cases.map(probe)));
 """
     fixture = {"receiptScript": doorbell._PROJECT_PROMPT_RECEIVED, "draftScript": doorbell._PROJECT_DRAFT_PRESENT,
                "args": {"composer": doorbell._COMPOSER, "stop": doorbell._STOP, "documentClock": 100},
-               "cases": list(cases)}
+               "cases": list(cases), "streamAccepted": stream}
     result = subprocess.run([node, "-e", program],
                             input=json.dumps(fixture),
                             encoding="utf-8", capture_output=True, timeout=15)
@@ -270,10 +287,10 @@ process.stdout.write(JSON.stringify(cases.map(probe)));
 def test_project_prompt_receipt_requires_fresh_assistant_activity_in_the_sent_document():
     received = ("stop", "local-stop", "stop-variant", "thinking", "thinking-no-user", "tool", "streaming", "finished",
                 "fast-no-user", "collapsed", "role-only", "contents-wrapper", "wrong-marker", "wrong-reservation",
-                "duplicate", "later-user", "hidden-user", "no-user", "wrapper-text", "changed-reply", "unrelated-alert",
+                "duplicate", "later-user", "hidden-user", "no-user", "wrapper-text", "unrelated-alert",
                 "draft", "file", "attachment", "image-attachment", "unrelated-media")
     waiting = ("click-only", "hidden-reply", "failed", "failed-main", "retry", "stale-reply", "stale-stop",
-               "stale-processing-ended", "global-stop", "unrelated-progress", "navigated")
+               "stale-processing-ended", "global-stop", "unrelated-progress", "navigated", "changed-reply", "stream-no-user")
     drafts = {"draft", "file", "attachment", "image-attachment", "draft-only"}
     samples = _project_receipt_dom((*received, *waiting, "draft-only"))
     assert {mode: sample for mode, (_, sample, _) in samples.items()} == {
@@ -281,6 +298,49 @@ def test_project_prompt_receipt_requires_fresh_assistant_activity_in_the_sent_do
         "draft-only": "WAIT_DRAFT",
     }
     assert {mode for mode, (_, _, draft) in samples.items() if draft} == drafts
+
+
+def test_stream_lifecycle_is_independent_of_assistant_document_and_still_preserves_draft():
+    modes = ("stream-no-user", "navigated", "failed", "failed-main", "draft-only", "file", "attachment")
+    results = _project_receipt_dom(modes, stream=True)
+    assert {mode: sample for mode, (_, sample, _) in results.items()} == {
+        "stream-no-user": "RECEIVED", "navigated": "RECEIVED",
+        "failed": "WAIT_USER_RECEIPT", "failed-main": "WAIT_USER_RECEIPT",
+        "draft-only": "WAIT_DRAFT", "file": "WAIT_DRAFT", "attachment": "WAIT_DRAFT",
+    }
+
+
+@pytest.mark.parametrize("fault", [None, "method", "origin", "redirect", "status", "mime",
+                                   "action", "role", "payload", "duplicate", "invalid-body"])
+def test_project_stream_response_requires_exact_user_post_and_streaming_headers(fault):
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nExact prompt"
+    url = "https://chatgpt.com/backend-api/f/conversation"
+    body = {"action": "next", "messages": [
+        {"author": {"role": "user"}, "content": {"parts": [message]}}]}
+    request = SimpleNamespace(method="POST", url=url, post_data_json=body)
+    response = SimpleNamespace(request=request, url=url, status=200,
+                               headers={"content-type": "text/event-stream; charset=utf-8"})
+    if fault == "method":
+        request.method = "GET"
+    elif fault == "origin":
+        request.url = response.url = "https://unrelated.example/conversation"
+    elif fault == "redirect":
+        response.url += "/other"
+    elif fault == "status":
+        response.status = 429
+    elif fault == "mime":
+        response.headers["content-type"] = "application/json"
+    elif fault == "action":
+        body["action"] = "prepare"
+    elif fault == "role":
+        body["messages"][0]["author"]["role"] = "assistant"
+    elif fault == "payload":
+        body["messages"][0]["content"]["parts"] = ["other"]
+    elif fault == "duplicate":
+        body["messages"] *= 2
+    elif fault == "invalid-body":
+        request.post_data_json = None
+    assert doorbell._project_stream_response(response, message) is (fault is None)
 
 
 class FakePage:
@@ -1663,6 +1723,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
     ("receipt-first", "PROJECT_USER_TURN_UNVERIFIED", "T08_CLICK_RETURNED", False),
     ("receipt-after-strict-error", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", "T08_CLICK_RETURNED", False),
     ("receipt-baseline-error", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
+    ("receipt-stream", "PROJECT_USER_TURN_UNVERIFIED", "T08_CLICK_RETURNED", False),
 ])
 def test_project_native_click_budget_classification_and_post_click_readback(
         monkeypatch, case, expected_code, expected_step, observed_turn):
@@ -1698,10 +1759,12 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         "receipt-first": (1, ["RECEIVED"]),
         "receipt-after-strict-error": (2, ["RECEIVED"]),
         "receipt-baseline-error": (0, ["RECEIVED"]),
+        "receipt-stream": (1, ["RECEIVED"]),
         "disconnected": (0, []),
     }
     baseline = {"stop": False, "content": [], "processing": [], "failures": []}
     baselines, receipt_probes, terminal_receipts = [], [], []
+    listeners = {}
     calls, sleeps, steps, connections, reads = [], [], [], [], []
     elapsed_ms = 0
 
@@ -1745,10 +1808,14 @@ def test_project_native_click_budget_classification_and_post_click_readback(
                 return "fixture-turn" if observed_turn else False
             if script == doorbell._PROJECT_PROMPT_RECEIVED:
                 assert case in expected_receipts and args["documentClock"] == self.clock
+                if args.get("streamAccepted"):
+                    assert case == "receipt-stream" and calls[-1] == "click"
+                    receipt_probes.append(elapsed_ms)
+                    return "RECEIVED"
                 if args["baseline"] is None:
                     assert calls == ["stage", "insert", "reserve"]
                     baselines.append(elapsed_ms)
-                    if case == "receipt-baseline-error":
+                    if case in {"receipt-baseline-error", "receipt-stream"}:
                         raise RuntimeError("baseline evaluation failed")
                     return baseline
                 assert args["baseline"] == baseline and calls[-1] == "click"
@@ -1781,6 +1848,13 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             nonlocal elapsed_ms
             assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
             calls.append("click")
+            if case == "receipt-stream":
+                url = "https://chatgpt.com/backend-api/f/conversation"
+                req = SimpleNamespace(method="POST", url=url, post_data_json={"action": "next",
+                    "messages": [{"author": {"role": "user"}, "content": {"parts": [message]}}]})
+                listeners["response"](SimpleNamespace(request=req, url=url, status=200,
+                    headers={"content-type": "text/event-stream; charset=utf-8"}))
+                return
             if case.startswith("receipt-"):
                 return
             if case == "normal-return":
@@ -1834,6 +1908,9 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             raise AssertionError(case)
 
     page, button = Page(), SendButton()
+    if case == "receipt-stream":
+        page.on = lambda name, callback: listeners.update({name: callback})
+        page.remove_listener = lambda name, callback: listeners.pop(name)
 
     def session(candidate):
         def send(method):
@@ -1891,8 +1968,8 @@ def test_project_native_click_budget_classification_and_post_click_readback(
     if ownership:
         assert baselines == [1500]
         assert (len(receipt_probes), terminal_receipts) == expected_receipts[case]
-    if case == "receipt-first":
-        assert not reads and sleeps == [doorbell._PROJECT_NATIVE_SETTLE_SECONDS]
+    if case in {"receipt-first", "receipt-stream"}:
+        assert not reads and not listeners and sleeps == [doorbell._PROJECT_NATIVE_SETTLE_SECONDS]
     click_markers = [s for s in steps if s in (
         "T08_CLICK_RETURNED", "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED",
         "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",

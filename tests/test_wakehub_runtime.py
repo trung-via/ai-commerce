@@ -17553,16 +17553,18 @@ def project_receipt_dom_results():
 
     # Run the real JS probe on synthetic DOM before the function-scoped audit
     # hook denies process launches inside the protected supervisor test.
-    return _project_receipt_dom((
+    cases = _project_receipt_dom((
         "thinking-no-user", "fast-no-user", "hidden-user", "wrapper-text", "click-only", "draft", "draft-only",
         "attachment", "failed", "later-user", "stale-reply", "stale-stop", "navigated",
     ))
+    cases.update(_project_receipt_dom(("stream-no-user",), stream=True))
+    return cases
 
 
 @pytest.mark.parametrize("fault", [
     None, "observed", "failed-commit", "accepted-then-error", "probe-error", "chrome-hold",
     "ambiguous-close", "lost-close-ack",
-    "last-page", "pre-click", "click-only", "receipt-first", "draft", "attachment", "later-user",
+    "last-page", "pre-click", "click-only", "receipt-first", "draft", "attachment", "later-user", "stream-receipt",
     "receipt-draft", "receipt-probe-error", "receipt-guard-failed", "strict-error",
     "fast-no-user", "hidden-user", "wrapper-text", "stale-reply", "stale-stop", "failed", "navigated",
     "restart", "pause", "upgrade", "stop", "browser", "revoked",
@@ -17693,6 +17695,14 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             self.native_samples = []
             self.strict_samples = 0
             self.baselines = []
+            self.listeners = {}
+
+        def on(self, name, callback):
+            assert name == "response" and not self.listeners
+            self.listeners[name] = callback
+
+        def remove_listener(self, name, callback):
+            assert self.listeners.pop(name) is callback
 
         def goto(self, url, **_):
             assert active and url == selection.project_url
@@ -17727,6 +17737,10 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                 return project_receipt_dom_results.get(mode, project_receipt_dom_results["click-only"])[2]
             assert script == doorbell._PROJECT_PROMPT_RECEIVED
             assert self.message.splitlines()[0] == "[AI COMMERCE PROJECT DECISION WAKE]"
+            if args.get("streamAccepted"):
+                assert fault == "stream-receipt" and self.submitted
+                self.native_samples.append("stream-no-user")
+                return project_receipt_dom_results["stream-no-user"][1]
             assert set(args) == {"composer", "stop", "documentClock", "baseline"}
             assert (args["composer"], args["stop"]) == (doorbell._COMPOSER, doorbell._STOP)
             mode = fault if fault in dom_faults else "thinking-no-user"
@@ -17772,6 +17786,12 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             self.submitted = True
             self.sent_tick = s.clock.now
             sent.append(self)
+            if fault == "stream-receipt":
+                url = "https://chatgpt.com/backend-api/f/conversation"
+                req = SimpleNamespace(method="POST", url=url, post_data_json={"action": "next",
+                    "messages": [{"author": {"role": "user"}, "content": {"parts": [self.message]}}]})
+                self.listeners["response"](SimpleNamespace(request=req, url=url, status=200,
+                    headers={"content-type": "text/event-stream"}))
             if (fault is None and self.index == 1) or fault == "navigated":
                 self.url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000050"
                 if fault == "navigated":
@@ -17807,7 +17827,8 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     def close_target(method, params=None):
         assert active
         if method == "Target.getTargets":
-            reads.append(method)
+            if close_calls and not any(candidate is close_calls[-1] for candidate in reads):
+                reads.append(close_calls[-1])
             return {"targetInfos": [{"targetId": candidate.target, "type": "page", "browserContextId": "b" * 32}
                                     for candidate in context.pages]}
         assert method == "Target.closeTarget"
@@ -17888,16 +17909,17 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                     assert delivery.code == "PROJECT_USER_TURN_UNVERIFIED"
 
     closed_faults = {"observed", "failed-commit", "accepted-then-error", "receipt-first", "last-page",
-                     "lost-close-ack", "strict-error", "fast-no-user", "hidden-user", "wrapper-text", "later-user"}
+                     "lost-close-ack", "strict-error", "fast-no-user", "hidden-user", "wrapper-text", "later-user",
+                     "stream-receipt"}
     if fault is None:
         assert close_calls == closed == [opened[1]] and context.pages == [other, opened[0]]
         assert opened[1].closed_tick == opened[1].sent_tick
-        assert samples == [(1, opened[1].sent_tick)]
+        assert samples == [(1, opened[1].sent_tick)] * 2
     elif fault in closed_faults:
         assert close_calls == closed == opened and context.pages == (blanks if fault == "last-page" else [other])
         assert len(blanks) == (fault == "last-page")
         assert opened[0].closed_tick == opened[0].sent_tick
-        assert len(samples) == (2 if fault == "last-page" else 1)
+        assert len(samples) == 2
         if fault in {"observed", "failed-commit"}:
             assert opened[0].strict_samples == len(opened[0].native_samples) == 2
             assert set(opened[0].native_samples) == {"click-only"}
@@ -17907,7 +17929,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             assert opened[0].strict_samples == 0 and len(opened[0].native_samples) == 1
     elif fault == "ambiguous-close":
         assert close_calls == opened and not closed and context.pages == [other, *opened]
-        assert samples == [(0, opened[0].sent_tick)]
+        assert samples == [(0, opened[0].sent_tick)] * 2
     else:
         assert not close_calls
         if fault in no_activity:
@@ -17916,6 +17938,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                                    "failed", "navigated"}:
             assert not samples and context.pages == [other, *opened]
     assert len(reads) == len(close_calls)
+    assert all(not page.listeners for page in opened)
 
     diagnostic = r._read_project_wake_diagnostic(journal.path, journal.repository_root, principal,
                                                  r.time_ns() // 1_000_000)
