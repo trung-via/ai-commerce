@@ -6868,9 +6868,9 @@ $out | ConvertTo-Json -Compress
         self.publish_health(nonce=nonce, pid=124, created=999, mode=self.supervisor_mode, health="CHROME_OWNED")
         return self.state
 
-    def stage_project_config_observation(self, env, *, browser_absent):
+    def stage_project_config_observation(self, env, *, browser_absent, project_account=None):
         runtime = self.runtime
-        selected = runtime.ProjectSelection(runtime.cdp_doorbell._OWNER_PROJECT_ID)
+        selected = runtime.ProjectSelection(runtime.cdp_doorbell._OWNER_PROJECT_ID, project_account)
         journal = self.config.with_name("journal.sqlite3")
         self.project_registration = runtime.Registration(
             runtime.ResolvedBinding(runtime._PROJECT_ROUTE, 1, selected.project_url, env.endpoint),
@@ -7086,7 +7086,7 @@ $out | ConvertTo-Json -Compress
         self.stop.assert_not_called()
 
     def stage_same_source_project_transition(self, *, idle=False, archived=False, stale=False, clean=False,
-                                             browser_absent=False):
+                                             browser_absent=False, project_account=None):
         env, _ = self.setup_legacy_health_only_config()
         self.stale_supervisor(mock_browser=False, mock_history=False)
         self.prior.update(source_sha=self.sha, source_digest=self.source)
@@ -7108,7 +7108,8 @@ $out | ConvertTo-Json -Compress
         historical_archive = self.values.get(history_key)
         self.config = self.owner[0] / "AI-Commerce/WakeHub/runtime-config.json"
         self.config.parent.mkdir()
-        journal = self.stage_project_config_observation(env, browser_absent=browser_absent)
+        journal = self.stage_project_config_observation(
+            env, browser_absent=browser_absent, project_account=project_account)
 
         def start(nonce):
             self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
@@ -7521,11 +7522,27 @@ $out | ConvertTo-Json -Compress
                 **kwargs,
             )
 
-    def stage_live_direct_project_replacement(self, *, chrome_owned=False):
+    # Reviewed #2246 predecessor and #2252 target, with LF source manifests.
+    DIRECT_PROJECT_PRIOR_SOURCE = (
+        "b06ca4c883326e6543a546192100bc66126b9951",
+        "59b20da60dbdcc39f5342f3320e25fe48e0b58b49e953a983c42811d8b0c297f",
+    )
+    DIRECT_PROJECT_TARGET_SOURCE = (
+        "e5e4fee5105964e4b800bafcadbd21b136ed8ec1",
+        "ef87eae158205bc7c7215621fa40e91be48aba3dc64af9178cb1f722a182845d",
+    )
+
+    def stage_live_direct_project_replacement(self, *, chrome_owned=False, frozen_count=19,
+                                              prior_source=None, target_source=None):
         # Exact #2118 predecessor and #2123 target Git history, using LF manifests.
-        self.sha = "ff16e2987cfd5d3573ae1ce5ad879fbfe35d0db7"
-        self.source = "2c8b953fc8e8c59e57340ba66e1c81b187a72609529af9a0363fd76750f9ef01"
-        journal, legacy = self.stage_stopped_direct_project()
+        if prior_source is None:
+            prior_source = ("ff16e2987cfd5d3573ae1ce5ad879fbfe35d0db7",
+                            "2c8b953fc8e8c59e57340ba66e1c81b187a72609529af9a0363fd76750f9ef01")
+        if target_source is None:
+            target_source = ("2f463517c4ced2a0901c99a19e5f96270d2b0196",
+                             "aa0d281e68b9e2266745d8b0499447e18ff67df6d6c0c4cb449e0d1dc12d3ff2")
+        journal, legacy = self.stage_stopped_direct_project(
+            cross_source=True, frozen_count=frozen_count, prior_source=prior_source, target_source=target_source)
         runtime = self.runtime
         snapshot = runtime.NativeChrome9444.lifecycle_snapshot
         with closing(sqlite3.connect(journal)) as db, db:
@@ -7539,23 +7556,23 @@ $out | ConvertTo-Json -Compress
             db.execute("UPDATE chrome_lifecycle SET record=?", (json.dumps(lifecycle, sort_keys=True),))
         self.state = self.instance
         self.supervisor_mode = runtime._OPERATIONAL_TICK_V1
-        self.publish_health(mode=self.supervisor_mode, health="CHROME_OWNED" if chrome_owned else "CHROME_ABSENT")
+        self.publish_health(mode=self.supervisor_mode, health="CHROME_OWNED" if chrome_owned else "CHROME_ABSENT",
+                            source_sha=self.prior["source_sha"], source_digest=self.prior["source_digest"])
         self.retirement_custody.side_effect = self.read_retirement_custody
         self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
-        self.sha = self.env["GITHUB_SHA"] = "2f463517c4ced2a0901c99a19e5f96270d2b0196"
-        self.source = hostops._persistent_clean_source.return_value = (
-            "aa0d281e68b9e2266745d8b0499447e18ff67df6d6c0c4cb449e0d1dc12d3ff2")
-        subprocess.run.side_effect = self.project_history_transport
         return journal, legacy
 
-    def test_live_direct_project_replacement_carries_nineteen_frozen_rows_with_chrome_absent(self):
-        self.check_live_direct_project_replacement()
+    def test_live_direct_project_replacement_carries_32_frozen_rows_with_chrome_absent(self):
+        self.check_live_direct_project_replacement(
+            frozen_count=35, prior_source=self.DIRECT_PROJECT_PRIOR_SOURCE,
+            target_source=self.DIRECT_PROJECT_TARGET_SOURCE)
 
     def test_live_direct_project_replacement_carries_frozen_rows_with_different_owned_chrome(self):
         self.check_live_direct_project_replacement(chrome_owned=True)
 
-    def check_live_direct_project_replacement(self, *, chrome_owned=False):
-        journal, legacy = self.stage_live_direct_project_replacement(chrome_owned=chrome_owned)
+    def check_live_direct_project_replacement(self, *, chrome_owned=False, frozen_count=19, **sources):
+        journal, legacy = self.stage_live_direct_project_replacement(
+            chrome_owned=chrome_owned, frozen_count=frozen_count, **sources)
         runtime = self.runtime
         browser_health = "CHROME_OWNED" if chrome_owned else "CHROME_ABSENT"
         diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
@@ -7564,7 +7581,7 @@ $out | ConvertTo-Json -Compress
             rows = db.execute("SELECT record FROM project_wakes ORDER BY rowid").fetchall()
             saved = [runtime._ProjectReservation.read(record, None) for record, in rows]
             lifecycle, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
-        self.assertEqual(sorted(row.phase for row in saved), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 16)
+        self.assertEqual(sorted(row.phase for row in saved), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * (frozen_count - 3))
         self.assertTrue(all(row.native_staging and row.opening and row.browser and row.payload_sha256 for row in saved))
         if chrome_owned:
             current_process = json.loads(lifecycle)["process"]
@@ -7585,19 +7602,20 @@ $out | ConvertTo-Json -Compress
                 held.remove(name)
 
         runtime._supervisor_slot.side_effect = slot
-        fingerprint = hostops._prior_project_agy_job
+        tick_fence = hostops._prior_operational_tick_fence
         proof_states = []
 
-        def prove(root, sha):
+        def prove(runner_bytes):
             self.assertEqual(held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
-            self.assertEqual((root, sha), (self.workspace, self.prior["source_sha"]))
             proof_states.append(self.state)
-            return fingerprint(root, sha)
+            return tick_fence(runner_bytes)
 
-        self.mock(hostops, "_prior_project_agy_job", side_effect=prove)
+        self.mock(hostops, "_prior_operational_tick_fence", side_effect=prove)
+        sender_proof = self.mock(hostops, "_prior_project_agy_job", side_effect=AssertionError("Sender fingerprint"))
         acquire = self.mock(runtime._SupervisorChrome, "_acquire_chrome", side_effect=AssertionError("Chrome launch"))
         ui = self.mock(runtime.LocalChromeDoorbellAdapter, "project_decision_ui", side_effect=AssertionError("CDP"))
         send = self.mock(runtime, "_deliver_project_wake", side_effect=AssertionError("Project delivery"))
+        agy = self.mock(runtime, "_launch_agy", side_effect=AssertionError("AGY"))
         self.mock(acquisition, "_enrollment_operator", return_value=self.owner)
         self.mock(runtime, "_supervised_desktop", return_value=self.desktop)
         self.mock(runtime, "_deployment_health", return_value=(Mock(), Mock()))
@@ -7658,31 +7676,31 @@ $out | ConvertTo-Json -Compress
         self.assertEqual({path: path.read_bytes() for path in before}, before)
         with closing(sqlite3.connect(journal)) as db:
             self.assertEqual(db.execute("SELECT record FROM project_wakes ORDER BY rowid").fetchall(), rows)
-            self.assertEqual(db.execute("SELECT count(*) FROM decision_demands").fetchone(), (19,))
+            self.assertEqual(db.execute("SELECT count(*) FROM decision_demands").fetchone(), (frozen_count,))
+        sender_proof.assert_not_called()
         acquire.assert_not_called()
         ui.assert_not_called()
         send.assert_not_called()
+        agy.assert_not_called()
         self.spawn.assert_not_called()
 
-    def test_live_direct_project_replacement_holds_when_historical_sender_proof_is_lost(self):
-        journal, legacy = self.stage_live_direct_project_replacement()
+    def test_live_direct_project_replacement_holds_when_source_history_is_lost(self):
+        journal, legacy = self.stage_live_direct_project_replacement(
+            frozen_count=35, prior_source=self.DIRECT_PROJECT_PRIOR_SOURCE,
+            target_source=self.DIRECT_PROJECT_TARGET_SOURCE)
         runtime = self.runtime
         diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
         before = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
         registry = dict(self.values)
         read_history = hostops._git_bytes
-        sender_blob = ("cat-file", "blob", f"{self.prior['source_sha']}:src/ai_commerce/wakehub_runtime/runner.py")
-        for fault in ("wrong-sender", "missing-sender", "missing-after-stop"):
+        for fault in ("missing-before-stop", "missing-after-stop"):
             def history(root, args, **kwargs):
-                raw = read_history(root, args, **kwargs)
-                if args == sender_blob and (fault != "missing-after-stop" or self.state == "READY"):
-                    if fault == "wrong-sender":
-                        return raw.replace(b"def _protected_operational_tick(", b"def _protected_operational_tick( ", 1)
+                if args == ("cat-file", "--batch") and (fault == "missing-before-stop" or self.state == "READY"):
                     raise hostops.Denied("GIT_READ_FAILED")
-                return raw
+                return read_history(root, args, **kwargs)
 
             with self.subTest(fault=fault), patch.object(hostops, "_git_bytes", side_effect=history):
-                self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+                self.assertEqual(self.dispatch()["code"], "SOURCE_CUSTODY_UNVERIFIED")
                 self.assertEqual({path: path.read_bytes() for path in before}, before)
                 self.launch.assert_not_called()
                 if fault == "missing-after-stop":
@@ -7895,7 +7913,9 @@ $out | ConvertTo-Json -Compress
         self.check_stopped_direct_project_start(new_session=True, cross_source=True)
 
     def test_stopped_direct_project_rejects_unproved_native_predecessor(self):
-        journal, legacy = self.stage_stopped_direct_project(new_session=True, cross_source=True)
+        journal, legacy = self.stage_stopped_direct_project(
+            new_session=True, cross_source=True, prior_source=self.DIRECT_PROJECT_PRIOR_SOURCE,
+            target_source=self.DIRECT_PROJECT_TARGET_SOURCE)
         runtime = self.runtime
         paths = (journal, legacy, journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME))
         before = {path: path.read_bytes() for path in paths}
@@ -7907,21 +7927,17 @@ $out | ConvertTo-Json -Compress
         wrong_pin = dict(self.values)
         self.assertEqual(self.dispatch()["code"], "SOURCE_CUSTODY_UNVERIFIED")
         self.assertEqual(self.values, wrong_pin)
-        self.values.update(original)
 
-        transport = subprocess.run.side_effect
-        prior_runner = f"{self.prior['source_sha']}:src/ai_commerce/wakehub_runtime/runner.py"
-
-        def wrong_fingerprint(argv, **kwargs):
-            result = transport(argv, **kwargs)
-            if argv[4:] == ["cat-file", "blob", prior_runner]:
-                result.stdout = result.stdout.replace(b"def _protected_operational_tick(",
-                                                      b"def _protected_operational_tick( ", 1)
-            return result
-
-        subprocess.run.side_effect = wrong_fingerprint
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
-        self.assertEqual(self.values, original)
+        # The exact historical tree before the protected tick fence was introduced.
+        for key in ("Run", "Health"):
+            self.values[key] = json.dumps(dict(
+                json.loads(original[key]), source_sha="3f07dddb9ba785875639eedf2d30e121989c27e2",
+                source_digest="1e1cb37521fbf02bb84e85d429a76239f2d7d2cda6aa64662339feace50d3a8f"))
+        unfenced = dict(self.values)
+        tick_fence = self.mock(hostops, "_prior_operational_tick_fence", wraps=hostops._prior_operational_tick_fence)
+        self.assertEqual(self.dispatch()["code"], "SOURCE_CUSTODY_UNVERIFIED")
+        tick_fence.assert_called_once()
+        self.assertEqual(self.values, unfenced)
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
         self.store.assert_not_called()
         self.stop.assert_not_called()
@@ -8744,11 +8760,15 @@ $out | ConvertTo-Json -Compress
         self.cold_send = self.mock(runtime, "_deliver_project_wake", side_effect=AssertionError("Send"))
         return journal, legacy, legacy_scope
 
-    def test_cold_stopped_direct_project_broad_activation_with_23_frozen_rows_old_source_and_pid_reuse(self):
+    def test_cold_stopped_direct_project_broad_activation_with_32_frozen_rows_and_pid_reuse(self):
         runtime = self.runtime
         process_exited = runtime._supervisor_process_exited
         cutoff = "2026-12-09T00:00:01Z"
-        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(cutoff=cutoff)
+        journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(
+            frozen_count=35, cutoff=cutoff, prior_source=self.DIRECT_PROJECT_PRIOR_SOURCE,
+            target_source=self.DIRECT_PROJECT_TARGET_SOURCE)
+        sender_proof = self.mock(hostops, "_prior_project_agy_job", side_effect=AssertionError("Sender fingerprint"))
+        agy = self.mock(runtime, "_launch_agy", side_effect=AssertionError("AGY"))
         diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
         before_config = self.config.read_bytes()
         before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
@@ -8757,8 +8777,7 @@ $out | ConvertTo-Json -Compress
         with closing(sqlite3.connect(journal)) as db:
             rows = [runtime._ProjectReservation.read(raw, None)
                     for raw, in db.execute("SELECT record FROM project_wakes ORDER BY rowid")]
-        self.assertEqual(sorted(row.phase for row in rows), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 20)
-        self.assertEqual(len(rows), 23)
+        self.assertEqual(sorted(row.phase for row in rows), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 32)
         self.assertEqual(json.loads(before_files[diagnostic])["phases"]["NATIVE_SEND"]["status"],
                          "PROJECT_POST_SEND_ROUTE_UNPROVEN")
 
@@ -8801,6 +8820,8 @@ $out | ConvertTo-Json -Compress
         self.cold_acquire.assert_not_called()
         self.cold_ui.assert_not_called()
         self.cold_send.assert_not_called()
+        sender_proof.assert_not_called()
+        agy.assert_not_called()
         self.assertIsNone(self.values["StartPending"])
         self.assertIsNone(self.values["UpgradePending"])
         self.assertEqual(self.values[archive_key], archive)
@@ -9051,18 +9072,15 @@ $out | ConvertTo-Json -Compress
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_ACTIVE_UNVERIFIED")
         self.exited.side_effect = previous_exited
 
-        transport = subprocess.run.side_effect
-        prior_runner = f"{self.prior['source_sha']}:src/ai_commerce/wakehub_runtime/runner.py"
+        read_history = hostops._git_bytes
 
-        def bad_sender(argv, **kwargs):
-            result = transport(argv, **kwargs)
-            if argv[4:] == ["cat-file", "blob", prior_runner]:
-                result.stdout = result.stdout.replace(b"def _protected_operational_tick(",
-                                                      b"def _protected_operational_tick( ", 1)
-            return result
+        def missing_history(root, args, **kwargs):
+            if args == ("cat-file", "--batch"):
+                raise hostops.Denied("GIT_READ_FAILED")
+            return read_history(root, args, **kwargs)
 
-        with patch.object(subprocess, "run", side_effect=bad_sender):
-            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+        with patch.object(hostops, "_git_bytes", side_effect=missing_history):
+            self.assertEqual(self.dispatch()["code"], "SOURCE_CUSTODY_UNVERIFIED")
 
         with closing(sqlite3.connect(journal)) as db, db:
             chrome_raw, = db.execute("SELECT record FROM chrome_lifecycle").fetchone()
@@ -9081,16 +9099,23 @@ $out | ConvertTo-Json -Compress
         self.cold_ui.assert_not_called()
         self.cold_send.assert_not_called()
 
-    def test_live_direct_project_broad_activation_regression_with_23_frozen_rows(self):
+    def test_live_direct_project_already_broad_replacement_with_32_frozen_rows(self):
         runtime = self.runtime
         cutoff = "2026-12-09T00:00:01Z"
         journal, legacy, legacy_scope = self.stage_stopped_direct_project_broad_ef02(
-            new_session=False, cross_source=True, frozen_count=23, cutoff=cutoff)
+            already_broad=True, new_session=False, frozen_count=35, cutoff=cutoff,
+            prior_source=self.DIRECT_PROJECT_PRIOR_SOURCE, target_source=self.DIRECT_PROJECT_TARGET_SOURCE)
         diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
-        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic)}
+        before_files = {path: path.read_bytes() for path in (journal, legacy, diagnostic, self.config)}
+        with closing(sqlite3.connect(journal)) as db:
+            rows = [runtime._ProjectReservation.read(raw, None)
+                    for raw, in db.execute("SELECT record FROM project_wakes ORDER BY rowid")]
+        self.assertEqual(sorted(row.phase for row in rows), ["PRE_SEND"] * 3 + ["SEND_RESERVED"] * 32)
         self.state = self.instance
         self.active.return_value = True
         self.mock(acquisition, "_clean_supervisor_slot", side_effect=nullcontext)
+        sender_proof = self.mock(hostops, "_prior_project_agy_job", side_effect=AssertionError("Sender fingerprint"))
+        agy = self.mock(runtime, "_launch_agy", side_effect=AssertionError("AGY"))
 
         def stop(pid, created, executable, owner, reserve):
             self.assertEqual((pid, created), (123, 456))
@@ -9100,12 +9125,21 @@ $out | ConvertTo-Json -Compress
             self.active.return_value = False
 
         self.stop.side_effect = stop
+        original_start = self.launch.side_effect
+
+        def start(nonce):
+            self.stop_effect.assert_called_once_with(123, 456)
+            self.exited.assert_any_call(123, 456)
+            return original_start(nonce)
+
+        self.launch.side_effect = start
         receipt = self.dispatch()
         self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED"))
+        self.assertFalse(receipt["wake_sent"])
         self.assertEqual(json.loads(self.config.read_bytes())["ui_delivery"]["standing_ef02"],
-                         dict(legacy_scope, completion_not_before=cutoff))
+                         dict(legacy_scope, completion_not_before="2026-12-08T12:00:00Z"))
         self.stop_effect.assert_called_once_with(123, 456)
-        self.publish_delta.assert_called_once()
+        self.publish_delta.assert_not_called()
         self.launch.assert_called_once()
         self.assertIsNone(self.values["StartPending"])
         self.assertIsNone(self.values["UpgradePending"])
@@ -9113,6 +9147,9 @@ $out | ConvertTo-Json -Compress
         self.cold_acquire.assert_not_called()
         self.cold_ui.assert_not_called()
         self.cold_send.assert_not_called()
+        self.spawn.assert_not_called()
+        sender_proof.assert_not_called()
+        agy.assert_not_called()
 
     def test_live_direct_project_already_broad_replacement_carries_31_mixed_rows_with_before_open(self):
         runtime = self.runtime
@@ -9337,7 +9374,7 @@ $out | ConvertTo-Json -Compress
         self.sha = self.env["GITHUB_SHA"] = "f" * 40
         self.source = hostops._persistent_clean_source.return_value = "f" * 64
         history = self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
-        sender_proof = self.mock(hostops, "_prior_project_agy_job", return_value=False)
+        sender_proof = self.mock(hostops, "_prior_project_agy_job", side_effect=AssertionError("Sender fingerprint"))
         self.mock(runtime, "_owned_chrome_process", return_value=("b" * 64, 125))
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
@@ -9350,33 +9387,22 @@ $out | ConvertTo-Json -Compress
                 packet)
             row = runtime._ProjectReservation(
                 current.project, "SEND_RESERVED", document="d" * 64,
-                payload_sha256=runtime.bytes_digest(request.canonical_bytes), opening=True, browser=browser)
+                payload_sha256=runtime.bytes_digest(request.canonical_bytes), opening=True, browser=browser,
+                native_staging=True)
             runtime._write_project_wake(txn, packet, row, start=True)
-            before = dict(self.values)
-            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
-            self.assertEqual(self.values, before)  # AGY's cleanup cannot be inferred from SEND_RESERVED.
-            self.stop_effect.assert_not_called()
-            self.launch.assert_not_called()
-            runtime._write_project_wake(txn, packet, replace(row, native_staging=True))
         with closing(sqlite3.connect(legacy)) as db, db:
             db.execute(runtime._CHROME_TABLE)
             db.execute("PRAGMA user_version=3")
             db.execute("INSERT INTO chrome_lifecycle VALUES (1, ?)",
                        (json.dumps({"scope": None, "process": None, "launch": "UNKNOWN"}),))
-        before_stop = dict(self.values)
         before = journal.read_bytes(), legacy.read_bytes()
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
-        self.assertEqual(self.values, before_stop)
-        self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
-        self.stop_effect.assert_not_called()
-        self.launch.assert_not_called()
-        sender_proof.return_value = True
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_STARTED_HEALTH_OBSERVED")
         history.assert_called_with(self.workspace, prior_sha, "d" * 64, self.sha, self.source,
                                    require_rehashed=True, require_tick=True)
         self.stop_effect.assert_called_once_with(123, 456)
         self.launch.assert_called_once()
         self.assertEqual((journal.read_bytes(), legacy.read_bytes()), before)
+        sender_proof.assert_not_called()
 
     def test_project_deploy_retains_two_frozen_agy_rows_before_and_after_exact_stop(self):
         self._assert_project_deploy_retains_frozen_agy_rows("historical")
@@ -9396,7 +9422,7 @@ $out | ConvertTo-Json -Compress
     def stage_requested_launch_replacement(self, *, task_probe=False, owned_pending=False):
         runtime = self.runtime
         if owned_pending:
-            # Reuse the exact Git predecessor/target fixture and its real source and sender proofs.
+            # Reuse the exact Git predecessor/target fixture and its real source proof.
             lifecycle_snapshot = runtime.NativeChrome9444.lifecycle_snapshot
             journal, _ = self.stage_live_direct_project_replacement(chrome_owned=True)
             snapshot = runtime.NativeChrome9444.lifecycle_snapshot.return_value
@@ -9408,7 +9434,6 @@ $out | ConvertTo-Json -Compress
                 "PRESENT" if self.launch_pending else "ABSENT") if name == "LaunchPending" else "ABSENT")
             self.publish_health(mode=runtime._OPERATIONAL_TICK_V1, health="CHROME_OBSERVATION_HOLD",
                                 source_sha=self.prior["source_sha"], source_digest=self.prior["source_digest"])
-            frozen = self.mock(hostops, "_prior_project_agy_job", wraps=hostops._prior_project_agy_job)
         else:
             journal, _, _ = self.stage_same_source_project_transition(browser_absent=True)
             self.stage_project_transition_journals(journal)
@@ -9419,7 +9444,7 @@ $out | ConvertTo-Json -Compress
                                 source_digest=self.prior["source_digest"])
             self.mock(hostops, "_verify_prior_supervisor_source", return_value="GIT_HISTORY_REHASHED")
             self.mock(acquisition, "_clean_pending_marker", return_value="ABSENT")
-            frozen = self.mock(hostops, "_prior_project_agy_job", return_value=True)
+        frozen = self.mock(hostops, "_prior_project_agy_job", side_effect=AssertionError("Sender fingerprint"))
         chrome, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
         env = chrome.sender.environment
@@ -9768,7 +9793,8 @@ $out | ConvertTo-Json -Compress
 
         def start(nonce):
             self.assertEqual(task_read.call_args_list, [call(self.instance)] * 2 + [call("READY")] * 2)
-            self.assertEqual((held_proof.call_count, frozen.call_count), (2, 2))
+            self.assertEqual(held_proof.call_count, 2)
+            frozen.assert_not_called()
             self.assertIsNotNone(self.values["UpgradePending"])
             self.assertIsNone(self.values["Run"])
             intent = json.loads(self.values["StartPending"])
@@ -9954,21 +9980,22 @@ $out | ConvertTo-Json -Compress
         journal, task_read, frozen = self.stage_requested_launch_replacement()
         runtime = self.runtime
         before = journal.read_bytes()
-        unproved = (
-            (b"ACTIVE HIST_RUNNING UNKNOWN", True),
-            (b"READY HIST_QUEUED UNKNOWN", True),
-            (b"READY HIST_EXIT_0 UNKNOWN", True),
-            (b"READY HIST_EXIT_0 SUCCESS", False),
-        )
-        for terminal, verified in unproved:
-            with self.subTest(terminal=terminal, frozen=verified):
-                task_read.return_value, frozen.return_value = terminal, verified
+        unproved = (b"ACTIVE HIST_RUNNING UNKNOWN", b"READY HIST_QUEUED UNKNOWN", b"READY HIST_EXIT_0 UNKNOWN")
+        for terminal in unproved:
+            with self.subTest(terminal=terminal):
+                task_read.return_value = terminal
                 self.assertEqual(self.dispatch()["code"], runtime._LAUNCH_UNKNOWN)
                 self.assertIsNone(self.values.get("UpgradePending"))
                 self.stop_effect.assert_not_called()
                 self.launch.assert_not_called()
 
-        task_read.return_value, frozen.return_value = b"READY HIST_EXIT_0 SUCCESS", True
+        task_read.return_value = b"READY HIST_EXIT_0 SUCCESS"
+        with patch.object(hostops, "_verify_prior_supervisor_source", return_value=None):
+            self.assertEqual(self.dispatch()["code"], "SOURCE_CUSTODY_UNVERIFIED")
+        self.assertIsNone(self.values.get("UpgradePending"))
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        frozen.assert_not_called()
         config, _ = runtime._observe_only_config(self.config, self.workspace, self.owner, lambda: False,
                                                  protected=True)
         with closing(sqlite3.connect(journal)) as db, db:
@@ -10039,10 +10066,12 @@ $out | ConvertTo-Json -Compress
         self.assertEqual((self.config.read_bytes(), journal.read_bytes(), self.values), baseline)
 
     def _assert_project_deploy_retains_frozen_agy_rows(self, predecessor):
-        journal, _, _ = self.stage_same_source_project_transition()
+        project_account = None if predecessor == "deployed-native" else "fixture-account"
+        journal, _, _ = self.stage_same_source_project_transition(project_account=project_account)
         self.stage_project_transition_journals(journal)
         runtime = self.runtime
         config = runtime._read_runtime_config(self.config, self.workspace)
+        self.assertEqual(config.project.direct_project, project_account is None)
         prior_sha = "27b5b26e1c1fc53abf4fffba4e7a0f0aa0a2df43"
         prior_digest = "d9af27afdf7f0d533217f548495dc7c3d9672142ede3602d131be64af344d138"
         event_sha = "5b644f94d556606e6f8f142999ee5468a1b4e3c5"
@@ -10184,7 +10213,10 @@ $out | ConvertTo-Json -Compress
                     return source
 
                 with patch.object(hostops, "_git_bytes", side_effect=tampered_history) as history:
-                    self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
+                    if config.project.direct_project:
+                        self.assertFalse(hostops._prior_project_agy_job(self.workspace, prior_sha))
+                    else:
+                        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_DELIVERY_UNRESOLVED")
                     history.assert_any_call(self.workspace, spec)
                 self.assertEqual(self.values, live_values)
                 self.assertEqual(journal.read_bytes(), before)

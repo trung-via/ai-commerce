@@ -4252,7 +4252,8 @@ def _deploy_protected_supervisor(event):
                     # instance's exit and a second custody check.
                     return (mode == runtime._OPERATIONAL_TICK_V1
                             and (live_health is not None or exited_predecessor)
-                            and (intent["source_sha"] == sha or _prior_project_agy_job(root, intent["source_sha"])))
+                            and (chrome.runtime.project.direct_project or intent["source_sha"] == sha
+                                 or _prior_project_agy_job(root, intent["source_sha"])))
 
                 allow_retained_requested_launch = (
                     params == {} and same_project and config == project_config_path and intent["source_sha"] != sha

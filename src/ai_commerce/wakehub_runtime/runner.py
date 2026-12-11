@@ -188,6 +188,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # adapter fingerprint pair in _prior_project_agy_job; HostOps producer and
     # receipt sanitizer semantics are unchanged.
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "db7d06e8df3c36fb97ea4cfda03a24ae9cf532d5"),
+    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -240,6 +241,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # adapter fingerprint pair in _prior_project_agy_job; HostOps producer and
     # receipt sanitizer semantics are unchanged.
     ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "db7d06e8df3c36fb97ea4cfda03a24ae9cf532d5"),
+    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
