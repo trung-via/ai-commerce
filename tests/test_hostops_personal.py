@@ -2667,6 +2667,19 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(hostops.Denied, "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
             hostops._validate_wakehub_operational_snapshot(receipt)
 
+        close_diagnostic = r._ProjectWakeDiagnostic(txn, request, packet, saved)
+        send_steps = {"T08_CLICK_CALL": 100, "T08_CLICK_RETURNED": 120}
+        with patch.object(r, "_private_identity", return_value=owner), patch.object(r, "time_ns", return_value=now * 10**6):
+            close_diagnostic.record_phase("NATIVE_SEND", "PROJECT_USER_TURN_UNVERIFIED", send_steps)
+            close_diagnostic.record_phase("TAB_CLOSE", "CLOSED", {})
+        collected = hostops._validate_wakehub_operational_snapshot(self.collect(owner))
+        after_close = collected["wakehub_snapshot"]["journal"]
+        self.assertEqual(after_close["project_diagnostic"], close_diagnostic.value)
+        self.assertEqual(after_close["project_diagnostic"]["phases"]["TAB_CLOSE"],
+                         {"observed_at_ms": now, "status": "CLOSED", "elapsed_ms": {}})
+        self.assertEqual(after_close["recent"][0]["effect"], "SEND_FENCE")
+        self.assertFalse(after_close["recent"][0]["turn_ref_present"])
+
         for status, steps in (
             ("PROJECT_NATIVE_CLICK_TIMEOUT", {"T08_CLICK_CALL": 100, "T08_CLICK_TIMEOUT": 10100}),
             ("PROJECT_NATIVE_CLICK_ELEMENT_DETACHED", {"T08_CLICK_CALL": 100, "T08_CLICK_ELEMENT_DETACHED": 491}),
@@ -2696,6 +2709,8 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
              {"T05_COMPOSER_READY": 12}),
             ("unknown-click-status", "NATIVE_SEND", "PROJECT_NATIVE_CLICK_ARBITRARY",
              {"T08_CLICK_CALL": 100, "T08_CLICK_ERROR": 250}),
+            ("unknown-close-status", "TAB_CLOSE", "PROJECT_TAB_ARBITRARY", {}),
+            ("close-with-native-timing", "TAB_CLOSE", "CLOSED", {"T02_CDP_CONNECTED": 12}),
         ):
             bad_diag = copy.deepcopy(evidence)
             bad_diag["agy"] = None
@@ -2741,6 +2756,25 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertIsNone(unavailable["project_diagnostic"])
         self.assertEqual(unavailable["project_agy"], "NOT_OBSERVED")
         self.assertEqual(unavailable["recent"][0]["effect"], "SEND_FENCE")
+
+        path.write_text(json.dumps(close_diagnostic.value), encoding="ascii")
+        newer = replace(demand, obligation="independent")
+        newer_packet = replace(packet, decision_id=newer.decision_id)
+        self.db.execute("INSERT INTO decision_demands VALUES (?, ?, ?)",
+                        (newer.decision_id, newer.obligation_key, json.dumps(asdict(newer), sort_keys=True)))
+        self.db.execute("INSERT INTO continuity_packets VALUES (?, ?, ?, ?, ?)",
+                        (newer_packet.packet_id, newer_packet.execution_id, newer_packet.decision_id,
+                         newer_packet.checkpoint, newer_packet.context))
+        newer_saved = r._ProjectReservation(self.selection, "PRE_SEND", payload_sha256=payload)
+        self.write_reservation(newer.decision_id, newer_packet.packet_id, "PRE_SEND", payload_sha256=payload)
+        newer_request = replace(request, event_key=r._ProjectReservation.id_for(newer_packet, self.selection))
+        latest = r._ProjectWakeDiagnostic(txn, newer_request, newer_packet, newer_saved)
+        with patch.object(r, "_private_identity", return_value=owner), patch.object(r, "time_ns", return_value=now * 10**6):
+            latest.record_phase("PREFLIGHT", "READY", {"T05_COMPOSER_READY": 12})
+            old_readback = r._ProjectWakeDiagnostic(txn, request, packet, saved, readback=True)
+            old_readback.record_phase("READBACK", "RETURNED", {})
+        collected = hostops._validate_wakehub_operational_snapshot(self.collect(owner))
+        self.assertEqual(collected["wakehub_snapshot"]["journal"]["project_diagnostic"], latest.value)
 
     def test_wal_without_sidecars_is_not_opened_or_repaired(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
@@ -7424,6 +7458,18 @@ $out | ConvertTo-Json -Compress
         self.historical_browser = historical_browser
         browser = same_browser
         total_rows = len(row_plan) if row_plan is not None else frozen_count
+        diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
+
+        def read_diagnostic(default):
+            try:
+                return json.loads(diagnostic.read_bytes())
+            except FileNotFoundError:
+                return default
+
+        diagnostic_files = SimpleNamespace(
+            read=read_diagnostic,
+            write=lambda value: diagnostic.write_bytes(runtime._continuity_json(value).encode("ascii")),
+        )
         with closing(sqlite3.connect(journal)) as db:
             txn, first = self.stage_project_transition_packet(config, db)
             txn.write_chrome({"scope": scope, "process": chrome_process, "launch": None}, migrate=True)
@@ -7440,9 +7486,6 @@ $out | ConvertTo-Json -Compress
                     stage, browser_kind = row_plan[index]
                     row_browser = same_browser if browser_kind == "same" else historical_browser
                     doc = runtime.digest(index)
-                    diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
-                    diag_files = SimpleNamespace(write=lambda value: diagnostic.write_bytes(
-                        runtime._continuity_json(value).encode("ascii")))
 
                     class PlanAdapter:
                         def __init__(self):
@@ -7472,7 +7515,8 @@ $out | ConvertTo-Json -Compress
                             return runtime.cdp_doorbell.LocalUISendResult(
                                 runtime._UI_TURN_OBSERVED, staged=True, turn_ref=turn_ref)
 
-                    with patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], diag_files))):
+                    with patch.object(runtime, "_private_access",
+                                      return_value=nullcontext((self.owner[2], diagnostic_files))):
                         runtime._deliver_project_wake(
                             txn, PlanAdapter(), config.project, packet, None, lambda: None,
                             row_browser, True, frozenset(),
@@ -7487,10 +7531,8 @@ $out | ConvertTo-Json -Compress
                     payload_sha256=runtime.bytes_digest(doorbell.canonical_bytes))
                 runtime._write_project_wake(txn, packet, row, start=True)
                 if index == frozen_count - 1:
-                    diagnostic = journal.with_name(runtime._PROJECT_DIAGNOSTIC_NAME)
-                    files = SimpleNamespace(write=lambda value: diagnostic.write_bytes(
-                        runtime._continuity_json(value).encode("ascii")))
-                    with patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files))):
+                    with patch.object(runtime, "_private_access",
+                                      return_value=nullcontext((self.owner[2], diagnostic_files))):
                         runtime._ProjectWakeDiagnostic(txn, doorbell, packet, row).record_phase(
                             "NATIVE_SEND", "PROJECT_POST_SEND_ROUTE_UNPROVEN", {"T08_CLICK_RETURNED": 8150})
         if cross_source:
