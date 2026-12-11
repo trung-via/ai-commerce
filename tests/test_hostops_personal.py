@@ -164,7 +164,8 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "33bb73dc6c236ebcc8eb5d83955896c1265880bf")
+        self.assertEqual(workflow, "1f9edf5c3cf662f158bbaf7c988688590b039cb8")
+        last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
         previous_producer = "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"
@@ -173,7 +174,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             self.assertIn((workflow, producer), runner._HOSTOPS_PRODUCER_PAIRS)
             self.assertNotIn((historical_workflow, producer), pairs)
             self.assertNotIn((previous_workflow, producer), pairs)
-            self.assertIn((workflow, previous_producer), pairs)
+            self.assertIn((last_workflow, previous_producer), pairs)
             self.assertIn((previous_workflow, previous_producer), pairs)
             self.assertIn((historical_workflow, previous_producer), pairs)
             self.assertNotIn((previous_workflow, "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"), pairs)
@@ -274,6 +275,12 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         broad = dict(hostops._PROJECT_WORKFLOW_COMPLETION_SELECTION)
         for name, selection, accept in (
             ("completion", broad, True),
+            ("clear_pending", dict(broad, clear_pending=True), True),
+            ("clear_false", dict(broad, clear_pending=False), False),
+            ("clear_numeric", dict(broad, clear_pending=1), False),
+            ("clear_string", dict(broad, clear_pending="true"), False),
+            ("clear_legacy", dict(hostops._PROJECT_EF02_SELECTION, clear_pending=True), False),
+            ("clear_extra", dict(broad, clear_pending=True, unexpected=True), False),
             ("mixed_legacy_title", dict(broad, title_prefix="[EF02] [WAKE-01] "), False),
             ("mixed_legacy_batch", dict(broad, batch_prefix="wake_"), False),
             ("wrong_workflow", dict(broad, workflow_id=42), False),
@@ -288,6 +295,11 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             row = dict(json.loads(case["raw"]), request_sha256=hashlib.sha256(body.encode()).hexdigest())
             case.update(name="completion_publisher_" + name, accept=accept, raw=encode(row), expected=row)
             cases.append(case)
+            if name == "clear_pending":
+                bad = copy.deepcopy(case)
+                bad.update(name="clear_pending_health_only", accept=False,
+                           raw=encode(dict(row, code="SUPERVISOR_STARTED_HEALTH_OBSERVED")))
+                cases.append(bad)
 
         # Actual protected publisher: exact new configuration shapes and outcomes.
         grant = {"standing_issue": {"repository_id": self.REPO_ID, "creator_id": self.OWNER_ID,
