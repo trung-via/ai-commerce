@@ -541,68 +541,45 @@ _PROJECT_COMPETING_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES +
    (args.reservedNewChat === true && [...document.querySelectorAll(projectBubbles)].some(competingText));
 }"""
 
-# Positive evidence is specific to this DOM shape. Missing controls, an
-# alternate transcript layout, or contradictory activity never authorize close.
-_PROJECT_TERMINAL_REPLY = "(async (args) => { " + _GUARD + """
- const exactUser = """ + _EXISTING_USER_TURN + """;
- if (!sameDocument() || !sameRoute() || location.origin !== 'https://chatgpt.com' ||
-     document.querySelectorAll('*').length > 20000) return null;
- const currentProject = projectLinks().filter(link => ['page', 'true'].includes(link.getAttribute('aria-current')));
- if (!projectMatches() && !projectSelection(args.projectHome, currentProject)) return null;
- const composer = inspect();
- if (typeof composer === 'string' || (document.hasFocus() && composer.box.contains(document.activeElement)))
-   return null;
- const busy = args.stop + ', [aria-busy="true"], [role="progressbar"], [role="status"], ' +
-     '[data-is-streaming="true"], [data-streaming="true"], .result-streaming, [data-is-thinking="true"], ' +
-     '[data-testid*="stop-generat" i], [data-testid*="stop-stream" i], ' +
-   '[data-testid*="thinking" i], [data-testid*="reasoning" i], [data-testid*="tool-call" i], ' +
-   '[data-testid*="streaming" i], [data-state="streaming"], [data-state="thinking"], ' +
-   '[data-state="running"], [data-state="pending"]';
- if (document.querySelector(args.stop) || visible(busy).length) return null;
- if ([...document.querySelectorAll('[contenteditable], textarea')].some(el =>
-       el !== composer.box && (el.textContent || el.value)) ||
+_PROJECT_TERMINAL_REPLY = r"""(args) => {
+ if (performance.timeOrigin !== args.documentClock) return false;
+ const visible = el => el && el.getClientRects().length > 0 &&
+   getComputedStyle(el).visibility === 'visible' && !el.closest('[hidden], [aria-hidden="true"], [inert]');
+ const stop = args.stop + ', [data-testid*="stop-generat" i], [data-testid*="stop-stream" i]';
+ if ([...document.querySelectorAll(stop)].some(visible)) return false;
+ if ([...document.querySelectorAll(args.composer +
+       ', main form textarea, main form [contenteditable="true"][role="textbox"]')].some(
+         el => (el.value ?? el.textContent).trim()) ||
      [...document.querySelectorAll('input[type="file"]')].some(el => el.files?.length) ||
      document.querySelector('form [data-testid*="attachment-chip" i], form [data-testid*="file-preview" i], ' +
        'form [data-testid*="file-chip" i], form img, form video, form audio, form canvas, form object, form embed'))
-   return null;
+   return false;
 
- const turns = [...document.querySelectorAll('main article[data-turn]')];
- if (turns.length !== 2 || turns[0].getAttribute('data-turn') !== 'user' ||
-     turns[1].getAttribute('data-turn') !== 'assistant' ||
-     turns.some(turn => !visibleDraftNode(turn) || turn.parentElement?.closest('article[data-turn]'))) return null;
- const [user, reply] = turns;
- const roles = [...document.querySelectorAll('main [data-message-author-role], main [data-user-message-bubble]')];
- const assistants = roles.filter(node => node.getAttribute('data-message-author-role') === 'assistant');
- const users = roles.filter(node => node.getAttribute('data-message-author-role') === 'user');
- const bubbles = roles.filter(node => node.hasAttribute('data-user-message-bubble'));
- if (assistants.length !== 1 || !reply.contains(assistants[0]) ||
-     users.length > 1 || bubbles.length > 1 ||
-     (users.length && bubbles.length && !users[0].contains(bubbles[0])) ||
-     roles.some(node => node !== assistants[0] && (!user.contains(node) ||
-       (node.hasAttribute('data-message-author-role') && node.getAttribute('data-message-author-role') !== 'user'))))
-   return null;
- const ref = exactUser(args);
- if (typeof ref !== 'string' || ref === 'AMBIGUOUS PROJECT TURN' ||
-     matches().some(node => !user.contains(node))) return null;
- const message = assistants[0];
- const id = message.getAttribute('data-message-id');
- if (!id || !/^[0-9a-zA-Z._-]{1,64}$/.test(id) || !visibleDraftNode(message) ||
-     [...turnNodes()].filter(node => node.getAttribute('data-message-id') === id ||
-       node.getAttribute('data-turn-id') === id).length !== 1) return null;
- const bodies = [...message.querySelectorAll('.markdown')];
- if (bodies.length !== 1 || !visibleDraftNode(bodies[0]) || !bodies[0].innerText?.trim()) return null;
- const controls = ['copy-turn-action-button', 'good-response-turn-action-button', 'bad-response-turn-action-button'];
- if (controls.some(testid => {
-   const buttons = [...reply.querySelectorAll(`button[data-testid="${testid}"]`)];
-   return buttons.length !== 1 || message.contains(buttons[0]) ||
-     !visibleDraftNode(buttons[0]) || !unobstructed(buttons[0], false);
- })) return null;
- // Only a stability digest crosses CDP. The response text stays in its document.
- const sample = new TextEncoder().encode(JSON.stringify([id, args.url, bodies[0].innerText]));
- if (sample.length > 262144) return null;
- const bytes = await crypto.subtle.digest('SHA-256', sample);
- return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-})"""
+ const userSelector = '[data-turn="user"], [data-message-author-role="user"], [data-user-message-bubble]';
+ const assistantSelector = '[data-turn="assistant"], [data-message-author-role="assistant"]';
+ const turns = [...document.querySelectorAll(`main :is(${userSelector}, ${assistantSelector})`)];
+ const response = turns.at(-1);
+ if (!visible(response) || !response.matches(assistantSelector)) return false;
+ const users = turns.filter(turn => turn.matches(userSelector) && !turn.parentElement?.closest(userSelector));
+ const wakeUsers = users.filter(user => {
+   const text = visible(user) ? user.innerText : '';
+   return text?.includes('[AI COMMERCE PROJECT DECISION WAKE]') &&
+     text.match(/"reservation_id"\s*:\s*"([0-9a-f]{64})"/)?.[1] === args.reservationId;
+ });
+ if (wakeUsers.length !== 1 || wakeUsers[0] !== users.at(-1)) return false;
+
+ const turnSelector = '[data-turn], [data-testid^="conversation-turn-"]';
+ const reply = response.closest(turnSelector) || response;
+ const active = '[aria-busy="true"], [data-is-streaming="true"], [data-streaming="true"], ' +
+   '.result-streaming, [data-is-thinking="true"], [data-state="streaming"], [data-state="thinking"], ' +
+   '[data-state="running"], [data-state="pending"]';
+ if (reply.closest(active) || [...reply.querySelectorAll(active)].some(visible)) return false;
+ return [...reply.querySelectorAll('button[data-testid="copy-turn-action-button"]')].some(button => {
+   const owner = button.closest(assistantSelector);
+   return (button.closest(turnSelector) || reply) === reply && (!owner || owner.contains(response)) &&
+     visible(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
+ });
+}"""
 
 _OBSERVER_CHECK = "(args) => { " + _GUARD + """
  if (location.href.replace(/\\/$/,'') !== args.url) return 'TARGET_PAGE_CHANGED';
@@ -1597,8 +1574,7 @@ class LocalChromeDoorbellAdapter:
                             note_step: Callable[[str], None] | None = None,
                             revalidate_connected: Callable[[], None] | None = None,
                             native_send: bool = False,
-                            _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
-                            _pinned_user_route: Callable[[str], None] | None = None) -> LocalUISendResult:
+                            _fresh_tab: Callable[[_FreshProjectTab], None] | None = None) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the exact USER turn after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
                 or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
@@ -1830,18 +1806,9 @@ class LocalChromeDoorbellAdapter:
                             if confirmed == result:
                                 if sent_page is not None and time.monotonic() >= deadline:
                                     break
-                                observed_page, _, identity, chat_url, ref = result
+                                _, _, identity, chat_url, ref = result
                                 if chat_url is None:
                                     ref = _local_project_turn_ref(identity, None, reserved_payload_sha256)
-                                    if _pinned_user_route is not None and sent_page is observed_page and native_send:
-                                        try:
-                                            clock = post_send_clock(sent_page)
-                                            current, route = self._surface_identity(context, sent_page, clock)
-                                            post_send_page(sent_page)
-                                            if current == identity and route is not None and route == sent_page.url:
-                                                _pinned_user_route(route)
-                                        except Exception:
-                                            pass  # An unsettled route leaves cleanup untracked.
                                 record("T10_EXACT_USER")
                                 return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
                             if confirmed is not None:
@@ -2309,99 +2276,93 @@ class LocalChromeDoorbellAdapter:
             raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
         return commitment
 
-    def _cleanup_project_tab(self, *, binding: ResolvedBinding, selection: ProjectSelection,
-                             tab: _FreshProjectTab, route: str, message: str, payload_sha256: str, turn_ref: str,
-                             previous: str | None, revalidate: Callable[[], None]) -> tuple[str, str | None]:
+    def _cleanup_project_tab(self, *, binding: ResolvedBinding, tab: _FreshProjectTab,
+                             reservation_id: str, revalidate: Callable[[], bool]) -> str:
         """Sample one owned target once per tick, with a fresh pre-close sample."""
-        retired = ("RETIRED", None)
-        if (not self.allow_submit or not _is_windows() or not selection.direct_project
-                or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
-                or hashlib.sha256(message.encode("ascii")).hexdigest() != payload_sha256
-                or turn_ref != _local_project_turn_ref(tab.document, None, payload_sha256)):
-            return retired
+        if (not self.allow_submit or not _is_windows() or binding.cdp_endpoint != "http://127.0.0.1:9444"):
+            return "RETIRED"
 
+        state = "WAIT"
+        target = (tab.context_id, tab.target_id)
         try:
-            revalidate()
+            if not revalidate():
+                return "RETIRED"
             with self.inventory._browser(binding.cdp_endpoint) as browser:
                 if len(browser.contexts) != 1:
-                    return retired
+                    return "WAIT"
                 context = browser.contexts[0]
 
                 def targets():
                     pages = context.pages
-                    if len(pages) > 64 or browser.contexts != [context]:
-                        raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
                     found = {}
                     for page in pages:
                         context_id, target_id, _ = self._cdp_target_info(context, page)
-                        if context_id != tab.context_id or target_id in found:
+                        key = (context_id, target_id)
+                        if key in found:
                             raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
-                        found[target_id] = page
+                        found[key] = page
                     if browser.contexts != [context] or context.pages != pages:
                         raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
                     return found
 
-                def terminal(page):
+                def document_clock(page):
                     clock = page.evaluate(_DOCUMENT_CLOCK)
                     if type(clock) not in (float, int) or not 0 < clock < 2**53:
                         raise ValueError("PROJECT_CLEANUP_DOCUMENT_UNPROVEN")
-                    document, url = self._surface_identity(context, page, clock)
-                    if (document != tab.document or url != route or page.url != url
-                            or browser.contexts != [context] or page not in context.pages):
-                        raise ValueError("PROJECT_CLEANUP_DOCUMENT_UNPROVEN")
-                    chat_id = selection.reserved_chat_id(url)
-                    args = {**_ARGS, **selection.page_witness(), "url": url, "text": message,
-                            "project": True, "documentClock": clock, "priorRefs": [],
-                            "reservedNewChat": True, "pinnedNativeReadback": True,
-                            "nativeProjectSend": True}
-                    if chat_id is not None:
-                        args["canonicalChatUrl"] = f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"
-                    proof = page.evaluate(_PROJECT_TERMINAL_REPLY, args)
-                    if (page.url != url or page.evaluate(_DOCUMENT_CLOCK) != clock or
-                            self._surface_identity(context, page, clock) != (document, url)):
-                        raise ValueError("PROJECT_CLEANUP_DOCUMENT_UNPROVEN")
-                    return proof if type(proof) is str and re.fullmatch(r"[0-9a-f]{64}", proof) else None
+                    return clock
+
+                def terminal(page) -> str:
+                    clock = document_clock(page)
+                    document, _ = self._surface_identity(context, page, clock)
+                    if document != tab.document:
+                        return "RETIRED"
+                    proof = page.evaluate(_PROJECT_TERMINAL_REPLY, {
+                        "composer": _COMPOSER, "stop": _STOP,
+                        "documentClock": clock, "reservationId": reservation_id,
+                    })
+                    if document_clock(page) != clock:
+                        return "RETIRED"
+                    return "TERMINAL" if proof is True else "WAIT"
 
                 pages = targets()
-                page = pages.get(tab.target_id)
+                page = pages.get(target)
                 if page is None:
-                    return retired
-                if len(pages) < 2:
-                    return "WAIT", None  # Closing the last page might end Chrome.
+                    return "RETIRED"
                 sample = terminal(page)
-                if sample is None or sample != previous:
-                    return "WAIT", sample
+                if sample != "TERMINAL":
+                    return sample
+                if len(pages) < 2:
+                    return "WAIT"  # Closing the last page might end Chrome.
 
                 session = browser.new_browser_cdp_session()
                 try:
-                    revalidate()
+                    if not revalidate():
+                        return "RETIRED"
                     latest = targets()
-                    if latest.get(tab.target_id) is not page:
-                        return retired
-                    if len(latest) < 2 or terminal(page) != sample or browser.contexts != [context] or (
-                            context.pages != list(latest.values())):
-                        return "WAIT", None
-                    try:
-                        # CDP acknowledges the exact target. An already-closed
-                        # Page handle alone cannot attribute who closed it.
-                        reply = session.send("Target.closeTarget", {"targetId": tab.target_id})
-                    except Exception:
-                        page.is_closed()  # Observe only the original handle and retire.
-                        return retired
-                    if type(reply) is dict and reply.get("success") is True:
+                    if latest.get(target) is not page:
+                        return "RETIRED"
+                    sample = terminal(page)
+                    if sample != "TERMINAL":
+                        return sample
+                    if len(latest) < 2 or browser.contexts != [context] or context.pages != list(latest.values()):
+                        return "WAIT"
+                    # A lost close acknowledgement must never trigger another close call.
+                    state = "RETIRED"
+                    result = session.send("Target.closeTarget", {"targetId": tab.target_id})
+                    if type(result) is dict and result.get("success") is True:
                         readback = session.send("Target.getTargets")
                         infos = readback.get("targetInfos") if type(readback) is dict else None
-                        if (type(infos) is list and 0 < len(infos) <= 512 and
+                        if (type(infos) is list and
                                 all(type(info) is dict and type(info.get("targetId")) is str for info in infos)):
-                            ids = {info["targetId"] for info in infos}
-                            if (len(ids) == len(infos) and tab.target_id not in ids
-                                    and ids.intersection(latest.keys() - {tab.target_id})):
-                                return "CLOSED", None
+                            remaining = {info["targetId"] for info in infos}
+                            if tab.target_id not in remaining and remaining.intersection(
+                                    target_id for _, target_id in latest if target_id != tab.target_id):
+                                state = "CLOSED"
                 finally:
                     session.detach()
         except Exception:
-            pass  # Missing/changed identity, custody or CDP evidence retires the target.
-        return retired
+            pass
+        return state
 
     def _send_ui(self, binding: ResolvedBinding, doorbell: str, *,
                  check_page=None, revalidate=None, before_stage=None,
