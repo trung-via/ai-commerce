@@ -2496,18 +2496,20 @@ class LocalChromeDoorbellAdapter:
 
             session = browser.new_browser_cdp_session()
             try:
-                def live_pages():
+                def live_targets():
                     result = session.send("Target.getTargets")
                     infos = result.get("targetInfos") if type(result) is dict else None
                     if type(infos) is not list or any(type(info) is not dict or
                             type(info.get("targetId")) is not str for info in infos):
                         raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
-                    return {info["targetId"] for info in infos
-                            if info.get("type") == "page" and info.get("browserContextId") == tab.context_id}
+                    return {info["targetId"] for info in infos}, {
+                        info["targetId"] for info in infos
+                        if info.get("type") == "page" and info.get("browserContextId") == tab.context_id
+                    }
 
                 # Verify only our target and the existence of a surviving live page.
                 # A stale Playwright pages list must not close the last real tab.
-                pages = live_pages()
+                _, pages = live_targets()
                 if tab.target_id not in pages:
                     return "WAIT_BROWSER"
                 if not pages - {tab.target_id}:
@@ -2524,7 +2526,7 @@ class LocalChromeDoorbellAdapter:
                         return "WAIT_BROWSER"
                     if _project_draft_present(tab.page):
                         return "WAIT_DRAFT"
-                    pages = live_pages()
+                    _, pages = live_targets()
                     if tab.target_id not in pages or blank_target not in pages:
                         return "WAIT_BROWSER"
                 if (not any(candidate is context for candidate in browser.contexts)
@@ -2537,8 +2539,8 @@ class LocalChromeDoorbellAdapter:
                 except Exception:
                     pass  # The request may have reached Chrome before the reply was lost.
                 try:
-                    remaining = live_pages()
-                    if tab.target_id not in remaining and remaining:
+                    targets, remaining = live_targets()
+                    if tab.target_id not in targets and remaining:
                         return "CLOSED"
                 except Exception:
                     pass
