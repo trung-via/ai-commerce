@@ -17827,7 +17827,8 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     def close_target(method, params=None):
         assert active
         if method == "Target.getTargets":
-            reads.append(method)
+            if close_calls and not any(candidate is close_calls[-1] for candidate in reads):
+                reads.append(close_calls[-1])
             return {"targetInfos": [{"targetId": candidate.target, "type": "page", "browserContextId": "b" * 32}
                                     for candidate in context.pages]}
         assert method == "Target.closeTarget"

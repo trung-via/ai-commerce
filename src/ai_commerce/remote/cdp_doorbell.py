@@ -559,6 +559,13 @@ _PROJECT_HAS_DRAFT = r"""
    const composers = find(args.composer);
    const forms = new Set(composers.map(el => el.closest('form')).filter(Boolean));
    const hasText = el => visible(el) && (el.value ?? el.innerText ?? '').trim();
+   // If the known composer disappears after navigation, retain the conservative
+   // draft check rather than treating an unknown editor as an empty draft.
+   if (!forms.size) return composers.some(hasText) ||
+     find('main textarea, main [contenteditable]:not([contenteditable="false"]), main [role="textbox"]').some(hasText) ||
+     find('form input[type="file"]').some(el => el.files?.length) ||
+     find('form :is([data-testid*="attachment-chip" i], [data-testid*="file-preview" i], ' +
+          '[data-testid*="file-chip" i])').some(visible);
    return composers.some(hasText) || [...forms].some(form =>
      find('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]', form).some(hasText) ||
      find('input[type="file"]', form).some(el => el.files?.length) ||
@@ -2482,33 +2489,46 @@ class LocalChromeDoorbellAdapter:
                 context_id, target_id, _ = self._cdp_target_info(context, tab.page)
                 return (context_id, target_id) == target
 
-            def has_survivor():
-                return any(page is not tab.page for page in context.pages)
-
             if not owned_target():
                 return "WAIT_BROWSER"
             if _project_draft_present(tab.page):
                 return "WAIT_DRAFT"
-            if not has_survivor():
-                try:
-                    blank = context.new_page()
-                    blank_context, blank_target, _ = self._cdp_target_info(context, blank)
-                except Exception:
-                    return "WAIT_BROWSER"
-                if blank_context != tab.context_id or blank_target == tab.target_id:
-                    return "WAIT_BROWSER"
-                if not revalidate():
-                    return "RETIRED"
-                if not owned_target():
-                    return "WAIT_BROWSER"
-                if _project_draft_present(tab.page):
-                    return "WAIT_DRAFT"
 
             session = browser.new_browser_cdp_session()
             try:
-                # Unrelated tab/context churn must not block the owned target.
+                def live_pages():
+                    result = session.send("Target.getTargets")
+                    infos = result.get("targetInfos") if type(result) is dict else None
+                    if type(infos) is not list or any(type(info) is not dict or
+                            type(info.get("targetId")) is not str for info in infos):
+                        raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
+                    return {info["targetId"] for info in infos
+                            if info.get("type") == "page" and info.get("browserContextId") == tab.context_id}
+
+                # Verify only our target and the existence of a surviving live page.
+                # A stale Playwright pages list must not close the last real tab.
+                pages = live_pages()
+                if tab.target_id not in pages:
+                    return "WAIT_BROWSER"
+                if not pages - {tab.target_id}:
+                    try:
+                        blank = context.new_page()
+                        blank_context, blank_target, _ = self._cdp_target_info(context, blank)
+                    except Exception:
+                        return "WAIT_BROWSER"
+                    if blank_context != tab.context_id or blank_target == tab.target_id:
+                        return "WAIT_BROWSER"
+                    if not revalidate():
+                        return "RETIRED"
+                    if not owned_target():
+                        return "WAIT_BROWSER"
+                    if _project_draft_present(tab.page):
+                        return "WAIT_DRAFT"
+                    pages = live_pages()
+                    if tab.target_id not in pages or blank_target not in pages:
+                        return "WAIT_BROWSER"
                 if (not any(candidate is context for candidate in browser.contexts)
-                        or not any(page is tab.page for page in context.pages) or not has_survivor()):
+                        or not any(page is tab.page for page in context.pages)):
                     return "WAIT_BROWSER"
                 try:
                     result = session.send("Target.closeTarget", {"targetId": tab.target_id})
@@ -2517,13 +2537,8 @@ class LocalChromeDoorbellAdapter:
                 except Exception:
                     pass  # The request may have reached Chrome before the reply was lost.
                 try:
-                    result = session.send("Target.getTargets")
-                    infos = result.get("targetInfos") if type(result) is dict else None
-                    if (type(infos) is list and all(type(info) is dict and type(info.get("targetId")) is str
-                                                    for info in infos)
-                            and all(info["targetId"] != tab.target_id for info in infos)
-                            and any(info.get("type") == "page" and info.get("browserContextId") == tab.context_id
-                                    for info in infos)):
+                    remaining = live_pages()
+                    if tab.target_id not in remaining and remaining:
                         return "CLOSED"
                 except Exception:
                     pass

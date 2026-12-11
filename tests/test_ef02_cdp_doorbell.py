@@ -33,6 +33,7 @@ BIND = ResolvedBinding(
     "closed", "draft", "last", "last-at-recheck", "preserve-error", "missing", "wrong-context", "wrong-target",
     "navigated", "revoked", "probe-error", "close-error", "readback-error", "rejected-close", "unconfirmed-close",
     "replaced-page", "no-survivor", "draft-after-blank", "unrelated-cdp-error", "extra-context",
+    "stale-survivor", "preflight-error",
 ])
 def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_target(monkeypatch, case):
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
@@ -63,12 +64,13 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
 
     def close(method, params=None):
         if method == "Target.getTargets":
-            reads.append(method)
-            if case == "readback-error":
+            reads.append("post" if closes else "pre")
+            if (case == "readback-error" and closes) or case == "preflight-error":
                 raise RuntimeError("fixture lost the target list")
             return {"targetInfos": [{"targetId": candidate.target, "type": "page",
                                      "browserContextId": "0" * 32 if case == "wrong-context" else context_id}
-                                    for candidate in context.pages]}
+                                    for candidate in context.pages
+                                    if not (case == "stale-survivor" and candidate is other)]}
         assert (method, params) == ("Target.closeTarget", {"targetId": page.target})
         closes.append(page)
         if case not in {"rejected-close", "unconfirmed-close"}:
@@ -119,6 +121,11 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         assert result == "CLOSED" and len(samples) == (2 if blanks else 1)
         assert context.pages == (blanks or [other]) and len(context.pages) == 1
         assert len(blanks) == (case in {"last", "last-at-recheck"})
+    elif case == "stale-survivor":
+        assert result == "CLOSED" and len(samples) == 2 and len(blanks) == 1
+        assert context.pages == [other, blanks[0]]
+    elif case == "preflight-error":
+        assert result == "PROBE_ERROR" and len(samples) == 1 and not closes
     elif case == "preserve-error":
         assert result == "WAIT_BROWSER" and len(blanks) == 1 and context.pages == [page]
     elif case in {"draft", "draft-after-blank"}:
@@ -135,9 +142,12 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
     else:
         assert result == "CLOSE_UNKNOWN" and len(samples) == 1
     attempted = {"closed", "navigated", "last", "last-at-recheck", "close-error", "readback-error",
-                 "rejected-close", "unconfirmed-close", "no-survivor", "unrelated-cdp-error", "extra-context"}
+                 "rejected-close", "unconfirmed-close", "no-survivor", "unrelated-cdp-error", "extra-context",
+                 "stale-survivor"}
     assert closes == ([page] if case in attempted else [])
-    assert len(reads) == (case in attempted - {"rejected-close"})
+    assert reads.count("post") == (case in attempted - {"rejected-close"})
+    if case in attempted:
+        assert reads.count("pre") == (2 if blanks else 1)
 
 
 def _project_receipt_dom(cases, *, stream=False):
