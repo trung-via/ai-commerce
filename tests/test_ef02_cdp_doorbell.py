@@ -33,7 +33,7 @@ BIND = ResolvedBinding(
     "closed", "draft", "last", "last-at-recheck", "preserve-error", "missing", "wrong-context", "wrong-target",
     "navigated", "revoked", "probe-error", "close-error", "readback-error", "rejected-close", "unconfirmed-close",
     "replaced-page", "no-survivor", "draft-after-blank", "unrelated-cdp-error", "extra-context",
-    "stale-survivor", "preflight-error",
+    "stale-survivor", "preflight-error", "draft-after-target-read",
 ])
 def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_target(monkeypatch, case):
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
@@ -60,7 +60,8 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
             raise RuntimeError("fixture transient CDP error")
         if case == "navigated":
             page.url = OTHER
-        return case == "draft" or bool(case == "draft-after-blank" and blanks)
+        return (case == "draft" or bool(case == "draft-after-blank" and blanks)
+                or bool(case == "draft-after-target-read" and reads))
 
     def close(method, params=None):
         if method == "Target.getTargets":
@@ -110,7 +111,7 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         checks.append(True)
         if case == "last-at-recheck" and len(checks) == 1:
             context.pages.remove(other)
-        return not (case == "revoked" and len(checks) == 1)
+        return not (case == "revoked" and len(checks) == 2)
 
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     adapter = LocalChromeDoorbellAdapter(inventory=SimpleNamespace(), allow_submit=True)
@@ -118,7 +119,7 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         binding=binding, browser=browser, tab=tab, revalidate=revalidate)
     if case in {"closed", "navigated", "last", "last-at-recheck", "close-error",
                 "unrelated-cdp-error", "extra-context"}:
-        assert result == "CLOSED" and len(samples) == (2 if blanks else 1)
+        assert result == "CLOSED" and len(samples) == 2
         assert context.pages == (blanks or [other]) and len(context.pages) == 1
         assert len(blanks) == (case in {"last", "last-at-recheck"})
     elif case == "stale-survivor":
@@ -128,19 +129,19 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         assert result == "PROBE_ERROR" and len(samples) == 1 and not closes
     elif case == "preserve-error":
         assert result == "WAIT_BROWSER" and len(blanks) == 1 and context.pages == [page]
-    elif case in {"draft", "draft-after-blank"}:
+    elif case in {"draft", "draft-after-blank", "draft-after-target-read"}:
         assert result == "WAIT_DRAFT"
         assert len(blanks) == (case == "draft-after-blank") and page in context.pages
     elif case == "replaced-page":
         assert result == "WAIT_BROWSER" and not samples
     elif case == "revoked":
-        assert result == "RETIRED" and not samples
+        assert result == "RETIRED" and len(samples) == 1 and reads == ["pre"]
     elif case == "probe-error":
         assert result == "PROBE_ERROR" and len(samples) == 1
     elif case in {"missing", "wrong-context", "wrong-target"}:
         assert result == "WAIT_BROWSER"
     else:
-        assert result == "CLOSE_UNKNOWN" and len(samples) == 1
+        assert result == "CLOSE_UNKNOWN" and len(samples) == 2
     attempted = {"closed", "navigated", "last", "last-at-recheck", "close-error", "readback-error",
                  "rejected-close", "unconfirmed-close", "no-survivor", "unrelated-cdp-error", "extra-context",
                  "stale-survivor"}

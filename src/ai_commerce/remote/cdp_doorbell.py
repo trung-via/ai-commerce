@@ -2520,18 +2520,20 @@ class LocalChromeDoorbellAdapter:
                         return "WAIT_BROWSER"
                     if blank_context != tab.context_id or blank_target == tab.target_id:
                         return "WAIT_BROWSER"
-                    if not revalidate():
-                        return "RETIRED"
                     if not owned_target():
                         return "WAIT_BROWSER"
-                    if _project_draft_present(tab.page):
-                        return "WAIT_DRAFT"
                     _, pages = live_targets()
                     if tab.target_id not in pages or blank_target not in pages:
                         return "WAIT_BROWSER"
+                # Recheck the cheap connected custody and draft at the common
+                # effect boundary, including when a survivor already exists.
+                if not revalidate():
+                    return "RETIRED"
                 if (not any(candidate is context for candidate in browser.contexts)
                         or not any(page is tab.page for page in context.pages)):
                     return "WAIT_BROWSER"
+                if _project_draft_present(tab.page):
+                    return "WAIT_DRAFT"
                 try:
                     result = session.send("Target.closeTarget", {"targetId": tab.target_id})
                     if type(result) is dict and result.get("success") is False:

@@ -17914,12 +17914,12 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     if fault is None:
         assert close_calls == closed == [opened[1]] and context.pages == [other, opened[0]]
         assert opened[1].closed_tick == opened[1].sent_tick
-        assert samples == [(1, opened[1].sent_tick)]
+        assert samples == [(1, opened[1].sent_tick)] * 2
     elif fault in closed_faults:
         assert close_calls == closed == opened and context.pages == (blanks if fault == "last-page" else [other])
         assert len(blanks) == (fault == "last-page")
         assert opened[0].closed_tick == opened[0].sent_tick
-        assert len(samples) == (2 if fault == "last-page" else 1)
+        assert len(samples) == 2
         if fault in {"observed", "failed-commit"}:
             assert opened[0].strict_samples == len(opened[0].native_samples) == 2
             assert set(opened[0].native_samples) == {"click-only"}
@@ -17929,7 +17929,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             assert opened[0].strict_samples == 0 and len(opened[0].native_samples) == 1
     elif fault == "ambiguous-close":
         assert close_calls == opened and not closed and context.pages == [other, *opened]
-        assert samples == [(0, opened[0].sent_tick)]
+        assert samples == [(0, opened[0].sent_tick)] * 2
     else:
         assert not close_calls
         if fault in no_activity:
