@@ -715,7 +715,7 @@ def test_corrupted_policy_state_fails_closed(tmp_path):
     assert resolve_model(repo, override=explicit).selection == explicit
 
 
-def test_project_policy_prefers_codex_62_and_hydrogen_extra():
+def test_project_policy_prefers_codex_62_and_neon_high():
     policy_path = (Path(__file__).resolve().parents[1]
                    / "config" / "engineering" / "model-defaults.v1.json")
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
@@ -723,7 +723,7 @@ def test_project_policy_prefers_codex_62_and_hydrogen_extra():
     assert policy["preferred"] == {
         "executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
     assert policy["fallback"] == {
-        "executor": "antigravity", "model": "gemini-4-hydrogen", "effort": "xhigh"}
+        "executor": "antigravity", "model": "gemini-4-neon", "effort": "high"}
 
 
 def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
@@ -737,13 +737,13 @@ def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
     policy["preferred"] = {
         "executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
     policy["fallback"] = {
-        "executor": "antigravity", "model": "gemini-4-hydrogen", "effort": "xhigh"}
+        "executor": "antigravity", "model": "gemini-4-neon", "effort": "high"}
     path.write_text(json.dumps(policy), encoding="utf-8")
     updated = resolve_model(repo, now=now + timedelta(minutes=2))
     assert updated.selection == ExecutorSelection("codex", "gpt-6.2-sol", "high")
     assert updated.source == "PROJECT_SOFT_DEFAULT"
 
-    # A real quota result for the NEW exact profile is needed to select Extra.
+    # A real quota result for the NEW exact profile is needed to select Neon High.
     quota_report = _soft_default_report(
         now + timedelta(minutes=3), status="QUOTA_EXHAUSTED")
     quota_report["model"] = "gpt-6.2-sol"
@@ -751,7 +751,7 @@ def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
     assert observe_result(repo, quota_report, now=now + timedelta(minutes=3)) == (
         "QUOTA_FALLBACK_RECORDED")
     assert resolve_model(repo, now=now + timedelta(minutes=4)).selection == (
-        ExecutorSelection("antigravity", "gemini-4-hydrogen", "xhigh"))
+        ExecutorSelection("antigravity", "gemini-4-neon", "high"))
 
     # Legacy pre-binding quota state cannot demote the new model either.
     legacy = {
@@ -832,3 +832,290 @@ def test_new_crlf_txt_normalized_before_actual_verify(tmp_path):
     assert result["candidate_file_sha256"]["consumer-tests.txt"] == hashlib.sha256(normalized).hexdigest()
     assert "git_filter_preverify" in result["evidence_files"]
     assert (tmp_path / "evidence" / "git_filter.preverify.json").is_file()
+
+
+def test_reasoning_adapter_commands_and_no_fallback(tmp_path):
+    evidence = tmp_path / "agy-input"
+    evidence.mkdir()
+    (evidence / "instruction.txt").write_text("analyze", encoding="utf-8")
+
+    # Default engineering argv stays byte-compatible.
+    c_eng, c_stdin = command_for(ExecutorSelection("codex", "gpt-6.2-sol", "high"), tmp_path, "edit",
+                                 codex_windows_sandbox="mxc")
+    assert c_eng[c_eng.index("--sandbox") + 1] == "workspace-write"
+    assert c_eng[1:3] == ["-c", "windows.sandbox=mxc"] and c_stdin == "edit"
+    a_eng, a_stdin = command_for(ExecutorSelection("antigravity", "gemini-4-neon-high", "high"), tmp_path, "edit")
+    assert a_eng[a_eng.index("--mode") + 1] == "accept-edits" and "--sandbox" not in a_eng and a_stdin is None
+
+    # Explicit reasoning mode uses read-only / plan+sandbox without fallback.
+    c_rea, c_rstdin = command_for(ExecutorSelection("codex", "gpt-6.2-sol", "high"), tmp_path, "reason",
+                                  codex_windows_sandbox="mxc", reasoning_artifact=True)
+    assert c_rea[c_rea.index("--sandbox") + 1] == "read-only"
+    assert c_rea[1:3] == ["-c", "windows.sandbox=mxc"]
+    assert c_rea[c_rea.index("-m") + 1] == "gpt-6.2-sol"
+    assert 'model_reasoning_effort="high"' in c_rea and c_rstdin == "reason"
+
+    a_rea, a_rstdin = command_for(ExecutorSelection("antigravity", "gemini-4-neon-high", "high"), tmp_path, "reason",
+                                  antigravity_evidence_dir=evidence, reasoning_artifact=True)
+    assert a_rstdin is None
+    assert a_rea[a_rea.index("--mode") + 1] == "plan"
+    assert "--sandbox" in a_rea
+    assert "accept-edits" not in a_rea
+    assert "--effort" not in a_rea
+    assert a_rea[a_rea.index("--model") + 1] == "gemini-4-neon-high"
+    roots = [a_rea[i + 1] for i, arg in enumerate(a_rea[:-1]) if arg == "--add-dir"]
+    assert roots == [str(evidence.resolve()), str(tmp_path)]
+
+    a_unq, _ = command_for(ExecutorSelection("antigravity", "gemini-4-argon", "medium"), tmp_path, "reason",
+                           reasoning_artifact=True)
+    assert a_unq[a_unq.index("--effort") + 1] == "medium"
+    assert a_unq[a_unq.index("--mode") + 1] == "plan" and "--sandbox" in a_unq
+
+    with pytest.raises(ValueError, match="AGY_MODEL_EFFORT_MISMATCH"):
+        command_for(ExecutorSelection("antigravity", "gemini-4-neon-high", "low"), tmp_path, "reason",
+                    reasoning_artifact=True)
+    with pytest.raises(ValueError, match="UNSUPPORTED_EXECUTION_MODE"):
+        command_for(ExecutorSelection("codex", "gpt-6.2-sol", "high"), tmp_path, "reason",
+                    reasoning_artifact="yes")  # type: ignore[arg-type]
+
+
+def test_reasoning_cli_and_runner_reject_invalid_flags(tmp_path):
+    from ai_commerce.engineering import cli as efcli
+
+    repo = _repo(tmp_path)
+    base = dict(repo=repo, output_dir=tmp_path / "ev0", work_id="w", attempt_id="a",
+                selection=ExecutorSelection("codex", "gpt-6.2-sol", "high"),
+                instruction="Analyze architecture", verify_argv=[], max_repair_rounds=0,
+                reasoning_artifact=True)
+    for idx, override in enumerate([
+        {"verify_argv": ["python", "-m", "pytest", "tests/test_ef01.py"]},
+        {"max_repair_rounds": 1},
+        {"allowed_prefixes": ["README.md"]},
+        {"minimum_test": True},
+        {"registered_only": True},
+        {"acceptance_ids": ["EF01.execution"]},
+        {"aggregate_sources": ["a" * 40]},
+        {"registered_profiles": {"p": ["python", "-m", "pytest", "tests", "-q"]}},
+        {"human_full_suite_authorized": True},
+    ], start=1):
+        with pytest.raises(ValueError):
+            execute_attempt(**{**base, "output_dir": tmp_path / f"ev{idx}", **override})
+
+    # Legacy mode without reasoning_artifact still rejects empty verify_argv.
+    with pytest.raises(ValueError, match="argv-array verification"):
+        execute_attempt(**{**base, "output_dir": tmp_path / "ev_legacy", "reasoning_artifact": False})
+
+    # CLI rejects --reasoning-artifact with default repair rounds (2) or nonempty verify.
+    instruction = tmp_path / "instruction.txt"
+    instruction.write_text("Reason only", encoding="utf-8")
+    verify = tmp_path / "verify.json"
+    verify.write_text("[]", encoding="utf-8")
+    assert efcli.main([
+        "--repo", str(repo), "--work-id", "w", "--attempt-id", "a",
+        "--executor", "codex", "--model", "gpt-6.2-sol", "--effort", "high",
+        "--instruction-file", str(instruction), "--verify-json", str(verify),
+        "--out-dir", str(tmp_path / "cli_bad"), "--reasoning-artifact",
+    ]) == 2
+
+
+@pytest.mark.parametrize("executor", ["codex", "antigravity"])
+def test_reasoning_attempt_codex_and_antigravity_end_to_end(tmp_path, monkeypatch, executor):
+    import hashlib
+    from ai_commerce.engineering import cli as efcli
+    from ai_commerce.engineering import runner as runner_module
+
+    repo = _repo(tmp_path)
+    monkeypatch.delenv("AI_COMMERCE_EF01_AGY_STREAM_PROFILE", raising=False)
+    monkeypatch.delenv("AI_COMMERCE_EF01_CODEX_STREAM_EVENTS", raising=False)
+    captured_commands = []
+    real_command_for = runner_module.command_for
+
+    def spy_command_for(selection, path, instruction, **kwargs):
+        argv, stdin_val = real_command_for(selection, path, instruction, **kwargs)
+        captured_commands.append((argv, stdin_val, instruction, kwargs.get("reasoning_artifact")))
+        return argv, stdin_val
+
+    monkeypatch.setattr(runner_module, "command_for", spy_command_for)
+    if executor == "codex":
+        code = """import json, sys
+_ = sys.stdin.read()
+print(json.dumps({'type': 'thread.started', 'thread_id': '00000000-0000-0000-0000-000000000001'}))
+print(json.dumps({'type': 'turn.started'}))
+print(json.dumps({'type': 'item.completed', 'item': {'id': 'r1', 'type': 'reasoning', 'text': 'internal thought'}}))
+print(json.dumps({'type': 'item.completed', 'item': {'id': 'c1', 'type': 'agent_message', 'phase': 'commentary', 'text': 'working note'}}))
+print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'phase': 'final_answer', 'text': 'Final Codex reasoning conclusion.'}}))
+print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 42, 'cached_input_tokens': 10, 'output_tokens': 15}}))
+"""
+        expected_text = "Final Codex reasoning conclusion."
+    else:
+        code = """import json
+print(json.dumps({
+    'conversation_id': 'conv-001',
+    'status': 'SUCCESS',
+    'response': 'Final AGY reasoning conclusion.',
+    'num_turns': 1,
+    'denied_actions': [],
+    'usage': {'input_tokens': 50, 'output_tokens': 20, 'thinking_tokens': 5, 'cache_read_tokens': 12, 'total_tokens': 70},
+}))
+"""
+        expected_text = "Final AGY reasoning conclusion."
+    binary = _fake_binary(tmp_path, "mock-reasoning-" + executor, code)
+    instruction_file = tmp_path / "instruction.txt"
+    instruction_file.write_text("Evaluate architecture tradeoffs read-only.", encoding="utf-8")
+    verify_file = tmp_path / "verify.json"
+    verify_file.write_text("[]", encoding="utf-8")
+    out_dir = tmp_path / "reasoning-evidence"
+    bin_flag = "--codex-bin" if executor == "codex" else "--antigravity-bin"
+    rc = efcli.main([
+        "--repo", str(repo), "--work-id", "BAO-R01:agent-1", "--attempt-id", "att-001",
+        "--executor", executor, "--model", "model-x", "--effort", "high",
+        "--instruction-file", str(instruction_file), "--verify-json", str(verify_file),
+        "--out-dir", str(out_dir), "--max-repair-rounds", "0",
+        bin_flag, binary, "--reasoning-artifact",
+    ])
+    assert rc == 0
+    result = json.loads((out_dir / "engineering_result.json").read_text(encoding="utf-8"))
+    assert result["status"] == "REASONING_READY"
+    assert result["delivery"] == "REASONING_ARTIFACT"
+    assert result["git_delivery"] == "REASONING_ARTIFACT_READ_ONLY_NO_CANDIDATE"
+    assert result["sandbox_policy"] == ("read-only" if executor == "codex" else "plan+sandbox")
+    assert result["verify_completed"] is False and result["verify_exit_code"] is None
+    assert result["changed_files"] == [] and result["repair_rounds_used"] == 0 and result["invocation_count"] == 1
+    assert result["provider_return_determinate"] is True
+
+    last_argv, last_stdin, sent_prompt, flag = captured_commands[-1]
+    assert flag is True
+    if executor == "codex":
+        assert last_argv[last_argv.index("--sandbox") + 1] == "read-only"
+        assert last_stdin == sent_prompt
+    else:
+        assert last_argv[last_argv.index("--mode") + 1] == "plan" and "--sandbox" in last_argv
+        assert last_stdin is None
+    assert "AI COMMERCE READ-ONLY REASONING EXECUTION BRIEF V1" in sent_prompt
+    assert "AI COMMERCE FOCUSED EXECUTION BRIEF V1" not in sent_prompt
+    assert "Edit ordinary allowed worktree files only" not in sent_prompt
+
+    output_path = out_dir / result["reasoning_output_file"]
+    assert output_path.read_text(encoding="utf-8") == expected_text
+    assert "internal thought" not in output_path.read_text(encoding="utf-8")
+    assert "working note" not in output_path.read_text(encoding="utf-8")
+    expected_sha = hashlib.sha256(expected_text.encode("utf-8")).hexdigest()
+    assert result["reasoning_output_sha256"] == expected_sha
+    assert result["reasoning_output_bytes"] == len(expected_text.encode("utf-8"))
+
+    receipt = result["reasoning_receipt"]
+    assert receipt["kind"] == "AI_COMMERCE_EF01_REASONING_RECEIPT"
+    assert receipt["authority"] == "EXECUTION_AND_RESULT_INTEGRITY_ONLY"
+    assert receipt["source_unchanged"] is True and receipt["replay_authorized"] is False
+    assert receipt["requested_selector"] == {"executor": executor, "model": "model-x", "effort": "high"}
+    assert receipt["observed_selector"]["status"] == "UNVERIFIED"
+    assert receipt["observed_selector"]["model"] == "UNVERIFIED"
+    assert receipt["observed_selector"]["effort"] == "UNVERIFIED"
+    assert receipt["observed_selector"]["model_attested"] is False
+    assert receipt["output"]["sha256"] == expected_sha
+    assert receipt["output"]["size_bytes"] == len(expected_text.encode("utf-8"))
+    assert receipt["transport"]["raw_stdout_sha256"] == result["evidence_sha256"]["executor_stdout"]
+    assert receipt["transport"]["terminal_event_sha256"] == result["evidence_sha256"]["reasoning_terminal"]
+    assert (out_dir / result["evidence_files"]["reasoning_receipt"]).is_file()
+
+
+@pytest.mark.parametrize("case,executor,expected_status,expected_code", [
+    ("source_mutation", "codex", "SCOPE_VIOLATION", "REASONING_SOURCE_MUTATED"),
+    ("missing_terminal", "codex", "EXECUTION_UNKNOWN", "REASONING_TERMINAL_MISSING"),
+    ("partial_json", "codex", "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"),
+    ("plain_stdout", "codex", "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"),
+    ("reasoning_only", "codex", "EXECUTION_UNKNOWN", "REASONING_ASSISTANT_MESSAGE_MISSING"),
+    ("ambiguous_messages", "codex", "EXECUTION_UNKNOWN", "REASONING_ASSISTANT_MESSAGE_AMBIGUOUS"),
+    ("empty_response", "antigravity", "EXECUTION_UNKNOWN", "REASONING_OUTPUT_EMPTY_OR_INVALID"),
+    ("selector_mismatch", "antigravity", "EXECUTION_UNKNOWN", "REASONING_SELECTOR_MISMATCH"),
+    ("disallowed_file_change", "codex", "EXECUTOR_DISALLOWED_TOOL", "REASONING_DISALLOWED_TOOL_ACTION"),
+    ("disallowed_pytest", "codex", "EXECUTOR_DISALLOWED_TOOL", "REASONING_DISALLOWED_TOOL_ACTION"),
+    ("capability_unsupported", "antigravity", "EXECUTOR_CAPABILITY_UNSUPPORTED", "REASONING_CLI_CAPABILITY_UNSUPPORTED"),
+    ("nonzero_exit", "codex", "EXECUTOR_FAILED", "EXECUTOR_NONZERO"),
+    ("timeout", "codex", "EXECUTION_UNKNOWN", "EXECUTOR_TIMEOUT"),
+])
+def test_reasoning_attempt_rejects_failure_and_integrity_violations(
+        tmp_path, monkeypatch, case, executor, expected_status, expected_code):
+    monkeypatch.delenv("AI_COMMERCE_EF01_AGY_STREAM_PROFILE", raising=False)
+    monkeypatch.delenv("AI_COMMERCE_EF01_CODEX_STREAM_EVENTS", raising=False)
+    repo = _repo(tmp_path)
+    scripts = {
+        "source_mutation": (
+            "import json; from pathlib import Path\n"
+            "Path('README.md').write_text('mutated\\n', encoding='utf-8')\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'m1','type':'agent_message','text':'done'}}))\n"
+            "print(json.dumps({'type':'turn.completed'}))\n"
+        ),
+        "missing_terminal": (
+            "import json\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'m1','type':'agent_message','text':'partial'}}))\n"
+        ),
+        "partial_json": "print('{\"type\":\"turn.completed\"')\n",
+        "plain_stdout": "print('Here is plain unframed assistant text')\n",
+        "reasoning_only": (
+            "import json\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'r1','type':'reasoning','text':'only thoughts'}}))\n"
+            "print(json.dumps({'type':'turn.completed'}))\n"
+        ),
+        "ambiguous_messages": (
+            "import json\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'m1','type':'agent_message','text':'first'}}))\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'m2','type':'agent_message','text':'second'}}))\n"
+            "print(json.dumps({'type':'turn.completed'}))\n"
+        ),
+        "empty_response": "import json; print(json.dumps({'status':'SUCCESS','response':'   ','num_turns':1}))\n",
+        "selector_mismatch": "import json; print(json.dumps({'status':'SUCCESS','model':'other-model','response':'ok','num_turns':1}))\n",
+        "disallowed_file_change": (
+            "import json\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'f1','type':'file_change','status':'completed'}}))\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'m1','type':'agent_message','text':'ok'}}))\n"
+            "print(json.dumps({'type':'turn.completed'}))\n"
+        ),
+        "disallowed_pytest": (
+            "import json\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'c1','type':'command_execution','command':'python -m pytest tests/test_ef01.py','exit_code':0}}))\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'m1','type':'agent_message','text':'ok'}}))\n"
+            "print(json.dumps({'type':'turn.completed'}))\n"
+        ),
+        "capability_unsupported": "import sys; print(\"unknown option '--sandbox'\", file=sys.stderr); sys.exit(1)\n",
+        "nonzero_exit": "import sys; print('boom', file=sys.stderr); sys.exit(1)\n",
+        "timeout": "import time; time.sleep(3)\n",
+    }
+    binary = _fake_binary(tmp_path, "mock-" + case, scripts[case])
+    kwargs = {"codex_bin" if executor == "codex" else "antigravity_bin": binary}
+    result = execute_attempt(
+        repo=repo, output_dir=tmp_path / "ev", work_id="w", attempt_id="a-" + case,
+        selection=ExecutorSelection(executor, "model-x", "high"),
+        instruction="Analyze read-only", verify_argv=[], max_repair_rounds=0,
+        timeout_seconds=1 if case == "timeout" else 30,
+        action_timeout_seconds=30, reasoning_artifact=True, **kwargs,
+    )
+    assert result["status"] == expected_status
+    assert result["error_code"] == expected_code
+    assert result["invocation_count"] == 1
+    assert result["repair_rounds_used"] == 0
+    assert result["verify_completed"] is False
+    assert result["replay_authorized"] is False
+    assert "reasoning_receipt" not in result
+
+
+def test_reasoning_attempt_preserves_unknown_usage_and_matched_transport_selector(tmp_path, monkeypatch):
+    monkeypatch.delenv("AI_COMMERCE_EF01_AGY_STREAM_PROFILE", raising=False)
+    repo = _repo(tmp_path)
+    binary = _fake_binary(tmp_path, "mock-agy-observed", """import json
+print(json.dumps({'status': 'SUCCESS', 'model': 'gemini-4-neon-high', 'response': 'Verified transport model match.'}))
+""")
+    result = execute_attempt(
+        repo=repo, output_dir=tmp_path / "ev", work_id="w", attempt_id="att-u",
+        selection=ExecutorSelection("antigravity", "gemini-4-neon-high", "high"),
+        instruction="Reason only", verify_argv=[], max_repair_rounds=0,
+        antigravity_bin=binary, reasoning_artifact=True,
+    )
+    assert result["status"] == "REASONING_READY"
+    assert result["usage"] is None and result["usage_status"] == "UNKNOWN"
+    assert result["cost"] is None and result["cost_status"] == "UNKNOWN"
+    obs = result["reasoning_receipt"]["observed_selector"]
+    assert obs["model"] == "gemini-4-neon-high"
+    assert obs["effort"] == "UNVERIFIED"
+    assert obs["status"] == "PARTIAL_UNVERIFIED"
+    assert obs["model_attested"] is False

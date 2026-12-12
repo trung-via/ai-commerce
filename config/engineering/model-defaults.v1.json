@@ -8,8 +8,8 @@
   },
   "fallback": {
     "executor": "antigravity",
-    "model": "gemini-4-hydrogen",
-    "effort": "xhigh"
+    "model": "gemini-4-neon",
+    "effort": "high"
   },
   "recovery_probe_cooldown_seconds": 3600
 }
