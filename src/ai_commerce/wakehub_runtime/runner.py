@@ -192,6 +192,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # #2278 protected publisher accepts the exact explicit generic clear request.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
+    # #2316 adds the bounded frozen-journal READ discriminator.
+    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -248,6 +250,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # #2278 protected publisher accepts the exact explicit generic clear request.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
+    # #2316 adds the bounded frozen-journal READ discriminator.
+    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -2057,6 +2061,11 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
 
         _require(operation == _HOSTOPS_PROBE and len(parts) == 16 and _is_valid_supervisor_task_probe_code(code),
                  invalid)
+    if any(part.startswith("ACTIVE_JOURNAL_READ") for part in parts):
+        from ai_commerce.hostops_v3.personal import _is_valid_supervisor_task_probe_code
+
+        _require(operation == _HOSTOPS_PROBE and status == "OBSERVED"
+                 and len(parts) == 14 and _is_valid_supervisor_task_probe_code(code), invalid)
     _require(parts[0] not in _PROJECT_ISSUE_CONFIG_CODES.values()
              or status == "OBSERVED" and operation == _HOSTOPS_DEPLOY, invalid)
     if status == "OBSERVED":
