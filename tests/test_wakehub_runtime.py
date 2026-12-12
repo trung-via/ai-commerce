@@ -20029,6 +20029,25 @@ def test_r2_runtime_config_production_review_whitelist_and_validation(flat05):
     reg, _, _ = r._runtime_config_contents(ok_cfg, registration_only=False)
     assert reg.project_only is True
 
+    # Exercise the actual runtime read, not just the config schema. A missing
+    # production root is idle; a created directory must remain valid on reload.
+    cfg_path = i["config_path"].with_name("r2-config-validation.json")
+    i["save"](cfg_path, ok_cfg)
+    prod_dir = Path(valid_dir)
+    assert not prod_dir.exists()
+    assert r._read_runtime_config(cfg_path, i["root"]).registration.project_only
+    assert not prod_dir.exists()
+    prod_dir.mkdir()
+    assert r._read_runtime_config(cfg_path, i["root"]).registration.project_only
+    prod_dir.rmdir()
+    prod_dir.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(r.RuntimeHold, match="JOURNAL_LOCATION_INVALID"):
+        r._read_runtime_config(cfg_path, i["root"])
+    prod_dir.unlink()
+    prod_dir.mkdir()
+    with pytest.raises(r.RuntimeHold, match="JOURNAL_LOCATION_INVALID"):
+        r._config_path(str(prod_dir), i["root"])
+
     # Reject bad production_review fields, relative/in-repo/UNC paths, empty auth ref, or non-project config.
     for bad_pr in (
         {"state_dir": valid_dir},

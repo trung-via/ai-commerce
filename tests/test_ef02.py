@@ -2931,9 +2931,12 @@ def test_reasoning_worker_end_to_end_real_subprocess_and_integrity(tmp_path, mon
     assert res_c["evidence_path"] != res_a["evidence_path"]
     assert out_file.read_text(encoding="utf-8") == "PRIVATE_REASONING_SYNTHESIS_CODEX"
 
-    # Duplicate attempt is blocked before pre-spawn and provider invocation.
+    # Duplicate attempt is blocked without replacing the original receipt.
+    original_result = Path(res_c["evidence_path"]) / "action_result.json"
+    original_bytes = original_result.read_bytes()
     dup_res = worker.execute_action(a_codex)
     assert dup_res["status"] == "DUPLICATE_ATTEMPT" and dup_res["executor_invoked"] is False
+    assert original_result.read_bytes() == original_bytes
     assert len(spawned_argvs) == 2
 
     # Pre-spawn checkpoint failure holds fail-closed before spawn, retaining original claim.
@@ -2978,8 +2981,17 @@ def test_reasoning_worker_end_to_end_real_subprocess_and_integrity(tmp_path, mon
     instr_sha = hashlib.sha256(a_codex["instruction"].encode("utf-8")).hexdigest()
     verify_kw = dict(root=efdir, workspace=worktree, work_id=pkt["batch_id"] + ":r_codex",
                      attempt_id=a_codex["attempt_id"], source_sha=head, instruction_sha256=instr_sha,
-                     executor="codex", model="gpt-6.2-sol", effort="high")
+                     executor="codex", model="gpt-6.2-sol", effort="high", model_state_before=None)
     assert _verified_reasoning_receipt(ef_report, **verify_kw) is not None
+
+    from ai_commerce.engineering.model_defaults import STATE_PATH
+    state = worktree / STATE_PATH
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_bytes(b"changed after child exit")
+    diag = []
+    assert _verified_reasoning_receipt(ef_report, **verify_kw, diagnostics=diag) is None
+    assert "REASONING_MODEL_STATE_MUTATED" in diag
+    state.unlink()
 
     # Wrong selector or source SHA rejected.
     diag = []

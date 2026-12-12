@@ -31,6 +31,7 @@ from ai_commerce.engineering.runner import (
     DEFAULT_MAX_REPAIR_ROUNDS, DEFAULT_ACTION_TIMEOUT_SECONDS, DEFAULT_VERIFY_TIMEOUT_SECONDS,
     REASONING_RESULT_MAX_BYTES, validate_max_repair_rounds, _snapshot, _provider_problem,
     _outside_scope, extract_reasoning_terminal, _json_bytes, _sha,
+    _strict_reasoning_json, _reasoning_model_state_sha256,
 )
 from ai_commerce.engineering.git import git_argv, resolve_git_executable
 from ai_commerce.engineering.git_byte_consistency import (GitByteConsistencyError, checkout_diagnostics)
@@ -187,6 +188,7 @@ def _verified_reasoning_receipt(
     report: dict, *, root: Path, workspace: Path,
     work_id: str, attempt_id: str, source_sha: str,
     instruction_sha256: str, executor: str, model: str, effort: str,
+    model_state_before: str | None,
     git_executable: str | None = None,
     diagnostics: list[str] | None = None,
 ) -> dict | None:
@@ -275,7 +277,7 @@ def _verified_reasoning_receipt(
             return rejected("REASONING_TRACKED_DIFF_NONEMPTY")
         if "tracked_diff" in hashes and hashes["tracked_diff"] != empty_sha:
             return rejected("REASONING_TRACKED_DIFF_NONEMPTY")
-        receipt = json.loads(actual_bytes_by_key["reasoning_receipt"].decode("utf-8"))
+        receipt = _strict_reasoning_json(actual_bytes_by_key["reasoning_receipt"].decode("utf-8"))
         if receipt != report.get("reasoning_receipt") or receipt != inv.get("reasoning_receipt"):
             return rejected("REASONING_RECEIPT_MISMATCH")
         if (not isinstance(receipt, dict)
@@ -293,6 +295,14 @@ def _verified_reasoning_receipt(
                 or receipt.get("replay_authorized") is not False
                 or receipt.get("requested_selector") != {"executor": executor, "model": model, "effort": effort}):
             return rejected("REASONING_RECEIPT_BINDING_MISMATCH")
+        # EF02 observed the same file before the child and after CLI completion.
+        # Missing keys must not masquerade as a verified absent file.
+        for key in ("model_state_sha256_before", "model_state_sha256_after"):
+            if (key not in receipt or key not in inv
+                    or receipt[key] != model_state_before or inv[key] != model_state_before):
+                return rejected("REASONING_MODEL_STATE_BINDING_MISMATCH")
+        if _reasoning_model_state_sha256(workspace) != model_state_before:
+            return rejected("REASONING_MODEL_STATE_MUTATED")
         observed_selector = receipt.get("observed_selector")
         if (not isinstance(observed_selector, dict)
                 or observed_selector.get("model") not in ("UNVERIFIED", model)
@@ -945,7 +955,10 @@ class LocalBatchWorker:
         if reasoning:
             outcome["delivery"] = REASONING_DELIVERY
         def finish():
-            _write_json(path / "action_result.json", outcome)
+            # The batch result still records non-owning attempts. Only the
+            # distributed claim owner may write the original reasoning receipt.
+            if not reasoning or outcome.get("claim_status") == "CLAIMED":
+                _write_json(path / "action_result.json", outcome)
             return outcome
         if has_reasoning_action(self.batch) and not is_reasoning_batch(self.batch):
             outcome.update(status="INVALID_ACTION", error_code="REASONING_MIXED_BATCH_FORBIDDEN",
@@ -1096,6 +1109,7 @@ class LocalBatchWorker:
                     provider_invocation_proven=False)
                 return finish()
             if reasoning:
+                model_state_before = _reasoning_model_state_sha256(worktree)
                 instruction_file = path / "instruction.txt"
                 instruction_file.write_text(action["instruction"], encoding="utf-8")
                 verify_file = path / "verify.json"
@@ -1263,7 +1277,8 @@ class LocalBatchWorker:
                                error_code="EF01_RESULT_MISSING")
                 return finish()
             try:
-                report = json.loads(result_file.read_text(encoding="utf-8"))
+                read_result = _strict_reasoning_json if reasoning else json.loads
+                report = read_result(result_file.read_text(encoding="utf-8"))
             except (OSError, ValueError, UnicodeError):
                 outcome.update(status="EXECUTION_UNKNOWN",
                                error_code="EF01_RESULT_INVALID")
@@ -1312,6 +1327,7 @@ class LocalBatchWorker:
                     attempt_id=attempt_id, source_sha=source,
                     instruction_sha256=instruction_sha256,
                     executor=action["executor"], model=action["model"], effort=action["effort"],
+                    model_state_before=model_state_before,
                     git_executable=getattr(self, "git_executable", None),
                     diagnostics=reasoning_diagnostics,
                 )

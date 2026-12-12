@@ -3112,8 +3112,8 @@ class SupervisorRouteTickResult(SupervisorTickResult):
     route: RouteReadiness
 
 
-def _private_path(path: Path, repository_root: Path) -> None:
-    """No checkout, links, reparse points, hard links, UNC or alternate streams."""
+def _private_path(path: Path, repository_root: Path, *, directory: bool = False) -> None:
+    """Validate an owner-local file, or an explicitly requested directory."""
     _require(path.is_absolute() and repository_root.is_absolute()
              and ".." not in path.parts and not path.drive.startswith("\\\\")
              and ":" not in path.name and not path.name.endswith((".", " ")),
@@ -3124,8 +3124,9 @@ def _private_path(path: Path, repository_root: Path) -> None:
     for root in (repository_root.resolve(), _CODE_ROOT):
         _require(path.resolve() != root and root not in path.resolve().parents,
                  "JOURNAL_LOCATION_INVALID")
-    _require(path.parent.is_dir() and (not path.exists() or _regular(path.lstat())),
-             "JOURNAL_LOCATION_INVALID")
+    _require(path.parent.is_dir() and (not path.exists() or (
+        stat.S_ISDIR(path.lstat().st_mode) if directory else _regular(path.lstat())
+    )), "JOURNAL_LOCATION_INVALID")
 
 
 @contextmanager
@@ -8466,7 +8467,9 @@ def _read_runtime_config(config_path: Path, repository_root: Path, *,
     journal_path = _config_path(config["journal"], repository_root)
     _require(journal_path != config_path, "LOCAL_CONFIG_INVALID")
     if _PRODUCTION_REVIEW_CONFIG in config:
-        pr_dir = _config_path(config[_PRODUCTION_REVIEW_CONFIG]["state_dir"], repository_root)
+        pr_dir = Path(config[_PRODUCTION_REVIEW_CONFIG]["state_dir"])
+        with _config_check(_ConfigCheck.CONFIG_PRIVATE_PATH):
+            _private_path(pr_dir, repository_root, directory=True)
         _require(pr_dir != config_path and pr_dir != journal_path, "PRODUCTION_REVIEW_CONFIG_INVALID")
     return _RuntimeConfig(config_path, config, _private_identity(config_path), registration,
                           Journal(journal_path, repository_root), policy, targets)
