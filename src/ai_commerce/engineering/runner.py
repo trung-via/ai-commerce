@@ -1045,8 +1045,9 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
         if _windows_command_units(command) > AGY_COMMANDLINE_MAX_UNITS:
             raise ValueError("AGY_COMMANDLINE_LIMIT_EXCEEDED")
         save("transport_instruction", "transport_instruction.txt", compact.encode("utf-8"))
-    # Local trusted opt-in only. Default AGY JSON behavior is not changed.
-    agy_stream_enabled = (selection.executor == "antigravity" and
+    # Reasoning uses the complete byte-preserving terminal transport. The
+    # optional engineering stream profiles retain their existing behavior.
+    agy_stream_enabled = (not reasoning_artifact and selection.executor == "antigravity" and
                           os.environ.get("AI_COMMERCE_EF01_AGY_STREAM_PROFILE") == "1")
     if agy_stream_enabled:
         command = list(command)
@@ -1090,7 +1091,11 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
     agy_stream_profile: dict[str, Any] = {}
     executor_clock = time.monotonic()
     try:
-        if agy_stream_enabled:
+        if reasoning_artifact:
+            process = subprocess.run(
+                command, cwd=repo, input=None if stdin is None else stdin.encode("utf-8"),
+                capture_output=True, check=False, timeout=budget, env=child_env)
+        elif agy_stream_enabled:
             process = run_agy_stream_profile(
                 command, repo=repo, timeout_seconds=budget,
                 env=child_env, profile=agy_stream_profile,
@@ -1105,7 +1110,7 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
                                      text=True, encoding="utf-8", errors="replace",
                                      timeout=budget, check=False, env=child_env)
         inv.update(status="EXECUTOR_RETURNED_UNVERIFIED", executor_exit_code=process.returncode)
-        out, err = process.stdout.encode("utf-8"), process.stderr.encode("utf-8")
+        out, err = _stream_bytes(process.stdout), _stream_bytes(process.stderr)
         save("provider_return_observed", "provider_return_observed.json", _json_bytes({
             **boundary, "stage": "EXECUTOR_SUBPROCESS_RETURNED", "recorded_at": _now(),
             "executor_process_return_observed": True, "executor_exit_code": process.returncode,
