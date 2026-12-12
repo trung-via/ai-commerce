@@ -1058,3 +1058,551 @@ def load_a04_pulse_wait_brain_snapshot(
         propagate_unknown_effect=True,
         **inputs,
     )
+
+
+def run_local_production_journey(
+    *,
+    state_dir,
+    a10_state_dir,
+    base_dir,
+    source_sha,
+    manifest,
+    mode,
+    permissions=(),
+    capability=None,
+    a10_grant,
+    a03_grant,
+    configuration,
+    reasoner,
+    a03_authorization,
+    attempt,
+    correlation_id,
+    pulse_grant=None,
+    directive_ref=None,
+    asset_root=None,
+    assets=None,
+    rights=(),
+    cta_mode="NONE",
+    cta_text=None,
+):
+    """Compose one bounded local production journey across existing A10 -> A03 -> A04 [-> PULSE].
+
+    Keyword-only entrypoint reusing existing owners and the shared production.sqlite
+    directory via short-lived route-scoped ProductionPipelineOrchestrator handles.
+    No new class, DB, schema, scheduler, automatic retry, or synthetic BrainDecision.
+    """
+    from ai_commerce.creative.briefs import brief_digest
+    from ai_commerce.creative.live import InvocationAuthorization, LiveCreativeReasoner
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+    from ai_commerce.creative.store import CreativeStore
+    from ai_commerce.creative.v2 import (
+        A03CreativeCycleJob,
+        A03CreativeProductionJob,
+        CreativeJobProvenance,
+        ModelConfiguration,
+        run_creative_cycle,
+        run_creative_production,
+    )
+    from ai_commerce.media.generation import A04CreativeHandoffReceipt
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.opportunity.signals.files import local_path, read_local
+    from ai_commerce.production_orchestration import (
+        LocalAuthorization,
+        ProductionPipelineOrchestrator,
+        bytes_digest,
+    )
+
+    has_rights = rights is not None and not (type(rights) in (tuple, list) and len(rights) == 0)
+    has_cta = cta_mode != "NONE" or cta_text is not None
+    pulse_requested = (
+        any(v is not None for v in (pulse_grant, directive_ref, asset_root, assets))
+        or has_rights
+        or has_cta
+    )
+
+    if pulse_requested:
+        _need(
+            pulse_grant is not None
+            and directive_ref is not None
+            and asset_root is not None
+            and assets is not None,
+            "INCOMPLETE_PULSE_INPUTS",
+        )
+        _need(type(pulse_grant) is LocalAuthorization, "LOCAL_AUTHORIZATION_REQUIRED")
+        _need(pulse_grant.route_id == "a04-to-pulse-offline", "LOCAL_ROUTE_MISMATCH")
+        _need(
+            isinstance(directive_ref, (str, Path)) and isinstance(asset_root, (str, Path)),
+            "INCOMPLETE_PULSE_INPUTS",
+        )
+        _need(
+            type(assets) in (tuple, list)
+            and 1 <= len(assets) <= 4
+            and all(type(item) is str and "=" in item for item in assets),
+            "INCOMPLETE_PULSE_INPUTS",
+        )
+        _need(
+            rights is None
+            or (
+                type(rights) in (tuple, list)
+                and len(rights) <= 4
+                and all(type(item) is str and "=" in item for item in rights)
+            ),
+            "INCOMPLETE_PULSE_INPUTS",
+        )
+        _need(type(cta_mode) is str and cta_mode in ("NONE", "EXPLICIT"), "INVALID_CTA_MODE")
+        _need(cta_text is None or type(cta_text) is str, "INVALID_CTA_TEXT")
+
+    sha_pattern = r"[0-9a-f]{40}" if pulse_requested else r"[0-9a-f]{40}(?:[0-9a-f]{24})?"
+    _need(type(source_sha) is str and re.fullmatch(sha_pattern, source_sha) is not None, "SOURCE_SHA_MISMATCH")
+
+    _need(
+        type(a10_grant) is LocalAuthorization and type(a03_grant) is LocalAuthorization,
+        "LOCAL_AUTHORIZATION_REQUIRED",
+    )
+    _need(a10_grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
+    _need(a03_grant.route_id == "a03-to-a04", "LOCAL_ROUTE_MISMATCH")
+    _need(a10_grant.source_sha == source_sha and a03_grant.source_sha == source_sha, "SOURCE_SHA_MISMATCH")
+    _need(a10_grant.journey_id == a03_grant.journey_id, "JOURNEY_ID_MISMATCH")
+    _need(a10_grant.cycle_id == a03_grant.cycle_id, "CYCLE_ID_MISMATCH")
+
+    if pulse_requested:
+        _need(pulse_grant.source_sha == source_sha, "SOURCE_SHA_MISMATCH")
+        _need(pulse_grant.journey_id == a03_grant.journey_id, "JOURNEY_ID_MISMATCH")
+        _need(pulse_grant.cycle_id == a03_grant.cycle_id, "CYCLE_ID_MISMATCH")
+        _need(pulse_grant.job_id == a03_grant.job_id, "JOB_ID_MISMATCH")
+
+    _need(type(manifest) is dict, "MANIFEST_REQUIRED")
+    _need(
+        type(manifest.get("job_id")) is str
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", manifest["job_id"]) is not None,
+        "A10_JOB_ID_INVALID",
+    )
+    _need(a10_grant.job_id == manifest["job_id"], "A10_JOB_ID_MISMATCH")
+    _need(manifest.get("source_sha") == source_sha, "SOURCE_SHA_MISMATCH")
+    _need(manifest.get("decision_mode", "autonomous") == "autonomous", "MANUAL_MODE_NOT_ALLOWED")
+    _need(type(mode) is str and mode in ("offline", "execute"), "INVALID_A10_MODE")
+    _need(
+        type(permissions) in (tuple, list, set, frozenset)
+        and all(type(item) is str for item in permissions),
+        "INVALID_PERMISSIONS",
+    )
+    _need(capability is None or type(capability) is dict, "INVALID_CAPABILITY")
+
+    _need(type(configuration) is ModelConfiguration, "A03_CONFIGURATION_REQUIRED")
+    _need(type(reasoner) is LiveCreativeReasoner, "A03_REASONER_REQUIRED")
+    _need(type(a03_authorization) is InvocationAuthorization, "A03_AUTHORIZATION_REQUIRED")
+    _need(type(attempt) is int and attempt >= 1, "INVALID_ATTEMPT")
+    _need(
+        type(correlation_id) is str
+        and 0 < len(correlation_id) <= 512
+        and correlation_id == correlation_id.strip()
+        and not any(ord(c) < 32 for c in correlation_id),
+        "INVALID_CORRELATION_ID",
+    )
+
+    _need(
+        isinstance(state_dir, (str, Path))
+        and isinstance(a10_state_dir, (str, Path))
+        and isinstance(base_dir, (str, Path)),
+        "LOCAL_PATH_REQUIRED",
+    )
+    prod_dir = local_path(state_dir)
+    a10_dir = local_path(a10_state_dir)
+    base_dir_path = local_path(base_dir)
+    _need(
+        prod_dir != a10_dir
+        and prod_dir not in a10_dir.parents
+        and a10_dir not in prod_dir.parents
+        and prod_dir != base_dir_path
+        and a10_dir != base_dir_path,
+        "SEPARATE_STATE_DIRS_REQUIRED",
+    )
+    _need(base_dir_path.is_dir(), "BASE_DIR_MISSING")
+
+    a10_selection_mode = "OFFLINE_DETERMINISTIC" if mode == "offline" else "EXECUTE_AI_ASSESSMENT"
+
+    def _result(
+        *,
+        stage,
+        status,
+        reason,
+        wait_brain=False,
+        media_execution="NOT_ATTEMPTED",
+        pulse_status="NOT_ATTEMPTED",
+        a10_result=None,
+        a10_dispatch=None,
+        a03_brief_digest=None,
+        a03_cycle_result=None,
+        a03_production_result=None,
+        a03_dispatch=None,
+        a04_receipt=None,
+        a04_receipt_ref=None,
+        pulse_dispatch=None,
+        pulse_receipt=None,
+        pulse_receipt_ref=None,
+        pulse_key=None,
+    ):
+        return {
+            "stage": stage,
+            "status": status,
+            "reason": reason,
+            "wait_brain": wait_brain,
+            "media_execution": media_execution,
+            "pulse_status": pulse_status,
+            "a10_selection_mode": a10_selection_mode,
+            "a10_result": a10_result,
+            "a10_dispatch": a10_dispatch,
+            "a03_brief_digest": a03_brief_digest,
+            "a03_cycle_result": a03_cycle_result,
+            "a03_production_result": a03_production_result,
+            "a03_dispatch": a03_dispatch,
+            "a04_receipt": a04_receipt,
+            "a04_receipt_ref": a04_receipt_ref,
+            "pulse_dispatch": pulse_dispatch,
+            "pulse_receipt": pulse_receipt,
+            "pulse_receipt_ref": pulse_receipt_ref,
+            "pulse_key": pulse_key,
+            "brain_decision": None,
+        }
+
+    # 1) A10 automation -> A03 brief intake over shared production.sqlite
+    a10_owner = ProductionPipelineOrchestrator(
+        state_dir=prod_dir,
+        source_sha=source_sha,
+        local_authorization=a10_grant,
+    )
+    a10_result = run_automation(
+        manifest,
+        base_dir=base_dir_path,
+        source_sha=source_sha,
+        state_dir=a10_dir,
+        mode=mode,
+        permissions=tuple(permissions),
+        capability=capability,
+        production=a10_owner,
+    )
+    a10_dispatch = a10_owner.last_result
+    _need(
+        type(a10_result) is dict and a10_result.get("schema_version") == "A10AutomationResult.v1",
+        "A10_RESULT_INVALID",
+    )
+    a10_complete = (
+        a10_result.get("status"),
+        a10_result.get("reason"),
+        a10_result.get("next_step"),
+        a10_result.get("next_state"),
+    ) == ("COMPLETE", "A03_BRIEF_CREATED", "READY_FOR_A03_DISPATCH", "READY_FOR_A03_DISPATCH")
+    if not a10_complete:
+        a10_reason = a10_result.get("reason") or "A10_NOT_COMPLETE"
+        assessment = a10_result.get("assessment")
+        if a10_reason == "NO_SUITABLE_OPPORTUNITY":
+            blocked_status = "NO_SUITABLE_OPPORTUNITY"
+        elif a10_reason == "UNKNOWN_EFFECT" or (
+            type(assessment) is dict and assessment.get("status") == "UNKNOWN_EFFECT"
+        ):
+            blocked_status = "UNKNOWN"
+        else:
+            blocked_status = a10_result.get("status") or "FAILED"
+        return _result(
+            stage="A10",
+            status=blocked_status,
+            reason=a10_reason,
+            a10_result=a10_result,
+            a10_dispatch=a10_dispatch,
+        )
+
+    a10_dispatch_ok = (
+        a10_dispatch is not None
+        and a10_dispatch.status == "SUCCESS"
+        and a10_dispatch.event is not None
+        and a10_dispatch.event.receipt is not None
+        and a10_dispatch.event.receipt.outcome == "SUCCESS"
+        and a10_dispatch.event.receipt.consumer_executed is True
+    )
+    if not a10_dispatch_ok:
+        return _result(
+            stage="A10_TO_A03",
+            status=a10_dispatch.status if a10_dispatch is not None else "UNKNOWN",
+            reason=(
+                a10_dispatch.reason
+                if a10_dispatch is not None and a10_dispatch.reason
+                else "A10_DISPATCH_NOT_SUCCESS"
+            ),
+            a10_result=a10_result,
+            a10_dispatch=a10_dispatch,
+        )
+
+    a10_receipt = a10_dispatch.event.receipt
+    a10_handoff = a10_receipt.spec.local_handoff
+    _need(a10_handoff is not None, "A10_HANDOFF_MISSING")
+    _need(
+        a10_handoff.source_sha == source_sha
+        and a10_handoff.journey_id == a10_grant.journey_id
+        and a10_handoff.cycle_id == a10_grant.cycle_id
+        and a10_handoff.job_id == a10_grant.job_id
+        and a10_handoff.producer_event_id == a10_result.get("event_id")
+        and a10_receipt.output_sha256 == a10_result.get("brief_sha256"),
+        "A10_RECEIPT_LINEAGE_MISMATCH",
+    )
+    a10_result_file = local_path(a10_handoff.producer_result_ref)
+    a10_result_bytes = read_local(a10_result_file, limit=4 * 1024 * 1024)
+    _need(
+        bytes_digest(a10_result_bytes) == a10_handoff.producer_result_sha256 == a10_receipt.spec.source_sha256,
+        "A10_RESULT_DIGEST_MISMATCH",
+    )
+    creative_dir = local_path(prod_dir / "creative")
+    creative_store = CreativeStore(creative_dir)
+    accepted_brief_digest = a10_receipt.output_sha256
+    accepted_brief_path = local_path(creative_store.root / "briefs" / f"{accepted_brief_digest}.json")
+    _need(a10_receipt.artifact_ref == str(accepted_brief_path), "A10_BRIEF_ARTIFACT_REF_MISMATCH")
+    accepted_brief_bytes = read_local(accepted_brief_path, limit=MAX_BYTES)
+    _need(bytes_digest(accepted_brief_bytes) == accepted_brief_digest, "A10_BRIEF_BYTES_MISMATCH")
+    accepted_brief = creative_store.load_brief(accepted_brief_digest)
+    _need(
+        brief_digest(accepted_brief) == accepted_brief_digest and accepted_brief == a10_result.get("brief"),
+        "A10_BRIEF_DIGEST_MISMATCH",
+    )
+
+    # 2) A03 R2 creative cycle -> A03 R3 production package -> A04 handoff
+    a03_evidence_type = (
+        a10_receipt.provenance.evidence_type
+        if a10_receipt.provenance.evidence_type in ("SYNTHETIC_FIXTURE", "UNKNOWN")
+        else "UNKNOWN"
+    )
+    provenance = CreativeJobProvenance(
+        actor_ref="ai_commerce.production_runtime.attended_worker:run_local_production_journey",
+        source_ref=a10_receipt.artifact_ref,
+        source_sha256=accepted_brief_digest,
+        evidence_type=a03_evidence_type,
+    )
+    cycle_job = A03CreativeCycleJob.create(
+        accepted_brief,
+        journey_id=a03_grant.journey_id,
+        cycle_id=a03_grant.cycle_id,
+        job_id=a03_grant.job_id,
+        attempt=attempt,
+        correlation_id=correlation_id,
+        provenance=provenance,
+        configuration=configuration,
+        purpose="PRODUCTION",
+    )
+    sidecars = CreativeSidecarStore(creative_store)
+    cycle_result = run_creative_cycle(
+        cycle_job,
+        sidecars,
+        reasoner,
+        authorization=a03_authorization,
+    )
+    if (
+        cycle_result.status != "CREATIVE_COMPLETE"
+        or cycle_result.output is None
+        or cycle_result.decision is None
+    ):
+        return _result(
+            stage="A03_CYCLE",
+            status=cycle_result.status,
+            reason=cycle_result.failure or cycle_result.status,
+            a10_result=a10_result,
+            a10_dispatch=a10_dispatch,
+            a03_brief_digest=accepted_brief_digest,
+            a03_cycle_result=cycle_result,
+        )
+    _need(
+        cycle_result.output.source_brief_digest == accepted_brief_digest,
+        "A03_CYCLE_BRIEF_LINEAGE_MISMATCH",
+    )
+
+    prod_job = A03CreativeProductionJob.from_cycle(
+        cycle_result,
+        journey_id=a03_grant.journey_id,
+        cycle_id=a03_grant.cycle_id,
+        job_id=a03_grant.job_id,
+        attempt=attempt,
+        correlation_id=correlation_id,
+        provenance=provenance,
+        configuration=configuration,
+        purpose="PRODUCTION",
+    )
+    a03_owner = ProductionPipelineOrchestrator(
+        state_dir=prod_dir,
+        source_sha=source_sha,
+        local_authorization=a03_grant,
+    )
+    production_result = run_creative_production(
+        prod_job,
+        sidecars,
+        reasoner,
+        authorization=a03_authorization,
+        production=a03_owner,
+    )
+    a03_dispatch = a03_owner.last_result
+    if production_result.status != "CREATIVE_COMPLETE" or production_result.package is None:
+        return _result(
+            stage="A03_PRODUCTION",
+            status=production_result.status,
+            reason=production_result.failure or production_result.status,
+            a10_result=a10_result,
+            a10_dispatch=a10_dispatch,
+            a03_brief_digest=accepted_brief_digest,
+            a03_cycle_result=cycle_result,
+            a03_production_result=production_result,
+            a03_dispatch=a03_dispatch,
+        )
+    _need(
+        production_result.package.source_brief_digest == accepted_brief_digest,
+        "A03_PRODUCTION_BRIEF_LINEAGE_MISMATCH",
+    )
+
+    a04_ok = (
+        a03_dispatch is not None
+        and a03_dispatch.status == "SUCCESS"
+        and a03_dispatch.event is not None
+        and a03_dispatch.event.receipt is not None
+        and a03_dispatch.event.receipt.outcome == "SUCCESS"
+        and a03_dispatch.event.receipt.consumer_executed is True
+        and type(a03_dispatch.receiver_receipt) is A04CreativeHandoffReceipt
+        and a03_dispatch.receiver_receipt.status == "SOURCE_HANDOFF_VERIFIED"
+        and a03_dispatch.receiver_receipt.media_execution == "NOT_ATTEMPTED"
+    )
+    if not a04_ok:
+        return _result(
+            stage="A03_TO_A04",
+            status=a03_dispatch.status if a03_dispatch is not None else "UNKNOWN",
+            reason=(
+                a03_dispatch.reason
+                if a03_dispatch is not None and a03_dispatch.reason
+                else "A04_HANDOFF_NOT_SUCCESS"
+            ),
+            a10_result=a10_result,
+            a10_dispatch=a10_dispatch,
+            a03_brief_digest=accepted_brief_digest,
+            a03_cycle_result=cycle_result,
+            a03_production_result=production_result,
+            a03_dispatch=a03_dispatch,
+            a04_receipt=a03_dispatch.receiver_receipt if a03_dispatch is not None else None,
+        )
+
+    a04_receipt = a03_dispatch.receiver_receipt
+    a04_receipt_ref = a03_dispatch.event.receipt.artifact_ref
+    a03_result_path = local_path(sidecars.production_result_path(production_result.digest))
+    package_path = local_path(
+        sidecars.production_package_path(
+            production_result.package.package_id,
+            production_result.package.revision,
+        )
+    )
+    _need(
+        a04_receipt.source_sha == source_sha
+        and a04_receipt.journey_id == a03_grant.journey_id
+        and a04_receipt.cycle_id == a03_grant.cycle_id
+        and a04_receipt.job_id == a03_grant.job_id
+        and a04_receipt.attempt == attempt
+        and a04_receipt.source_brief_digest == accepted_brief_digest
+        and a04_receipt.a03_result_digest == production_result.digest
+        and a04_receipt.package_id == production_result.package.package_id
+        and a04_receipt.revision == production_result.package.revision
+        and a04_receipt.package_digest == production_result.package.digest
+        and local_path(a04_receipt.a03_result_ref) == a03_result_path
+        and local_path(a04_receipt.package_ref) == package_path,
+        "A04_RECEIPT_LINEAGE_MISMATCH",
+    )
+
+    # 3) Honest A04 preparation stop when optional local media inputs are absent,
+    #    otherwise bounded A04 -> PULSE local/offline handoff to WAIT_BRAIN.
+    if not pulse_requested:
+        return _result(
+            stage="A04_PREPARED",
+            status="SOURCE_HANDOFF_VERIFIED",
+            reason="WAITING_FOR_LOCAL_MEDIA_INPUTS",
+            media_execution="NOT_ATTEMPTED",
+            pulse_status="NOT_ATTEMPTED",
+            a10_result=a10_result,
+            a10_dispatch=a10_dispatch,
+            a03_brief_digest=accepted_brief_digest,
+            a03_cycle_result=cycle_result,
+            a03_production_result=production_result,
+            a03_dispatch=a03_dispatch,
+            a04_receipt=a04_receipt,
+            a04_receipt_ref=a04_receipt_ref,
+        )
+
+    pulse_owner = ProductionPipelineOrchestrator(
+        state_dir=prod_dir,
+        source_sha=source_sha,
+        local_authorization=pulse_grant,
+    )
+    pulse_dispatch = pulse_owner.complete_a04_pulse(
+        a04_receipt_ref=a04_receipt_ref,
+        directive_ref=directive_ref,
+        assets=tuple(assets),
+        asset_root=asset_root,
+        rights=() if rights is None else tuple(rights),
+        package_ref=package_path,
+        a03_result_ref=a03_result_path,
+        cta_mode=cta_mode,
+        cta_text=cta_text,
+    )
+    pulse_key = (
+        pulse_dispatch.completed.spec.idempotency_key
+        if pulse_dispatch.completed is not None
+        else None
+    )
+    pulse_receipt = pulse_dispatch.receiver_receipt
+    pulse_receipt_ref = (
+        pulse_dispatch.event.receipt.artifact_ref
+        if pulse_dispatch.event is not None and pulse_dispatch.event.receipt is not None
+        else None
+    )
+    pulse_ok = (
+        pulse_dispatch.status == "SUCCESS"
+        and pulse_dispatch.event is not None
+        and pulse_dispatch.event.receipt is not None
+        and pulse_dispatch.event.receipt.outcome == "SUCCESS"
+        and pulse_dispatch.event.receipt.consumer_executed is True
+        and type(pulse_receipt) is dict
+        and pulse_receipt.get("schema_version") == "A04PulseReceiverReceipt.v1"
+        and pulse_receipt.get("state") == "WAIT_BRAIN"
+        and pulse_receipt.get("brain_decision") is None
+    )
+    if not pulse_ok:
+        return _result(
+            stage="A04_TO_PULSE",
+            status=pulse_dispatch.status,
+            reason=pulse_dispatch.reason or "PULSE_HANDOFF_NOT_WAIT_BRAIN",
+            wait_brain=False,
+            media_execution="UNKNOWN" if pulse_dispatch.status == "UNKNOWN" else "NOT_ATTEMPTED",
+            pulse_status=pulse_dispatch.status,
+            a10_result=a10_result,
+            a10_dispatch=a10_dispatch,
+            a03_brief_digest=accepted_brief_digest,
+            a03_cycle_result=cycle_result,
+            a03_production_result=production_result,
+            a03_dispatch=a03_dispatch,
+            a04_receipt=a04_receipt,
+            a04_receipt_ref=a04_receipt_ref,
+            pulse_dispatch=pulse_dispatch,
+            pulse_receipt=pulse_receipt,
+            pulse_receipt_ref=pulse_receipt_ref,
+            pulse_key=pulse_key,
+        )
+
+    return _result(
+        stage="WAIT_BRAIN",
+        status="WAIT_BRAIN",
+        reason="WAIT_BRAIN",
+        wait_brain=True,
+        media_execution="LOCAL_OFFLINE_RENDERED",
+        pulse_status="WAIT_BRAIN",
+        a10_result=a10_result,
+        a10_dispatch=a10_dispatch,
+        a03_brief_digest=accepted_brief_digest,
+        a03_cycle_result=cycle_result,
+        a03_production_result=production_result,
+        a03_dispatch=a03_dispatch,
+        a04_receipt=a04_receipt,
+        a04_receipt_ref=a04_receipt_ref,
+        pulse_dispatch=pulse_dispatch,
+        pulse_receipt=pulse_receipt,
+        pulse_receipt_ref=pulse_receipt_ref,
+        pulse_key=pulse_key,
+    )
