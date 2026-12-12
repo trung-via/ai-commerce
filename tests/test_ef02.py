@@ -267,20 +267,21 @@ def test_source_duplicate_paths_preflight_keeps_redacted_error_code(monkeypatch)
     assert "SECRET_REQUEST_INSTRUCTION" not in json.dumps(result)
 
 
-def test_two_real_child_processes_overlap_in_one_batch():
-    running = batch([action("a"), action("b")])
+@pytest.mark.parametrize("slots", [2, 3])
+def test_two_real_child_processes_overlap_in_one_batch(slots):
+    running = batch([action(name) for name in ("a", "b", "c")[:slots]])
+    running["max_parallel"] = slots
     def work(a):
         start = time.monotonic()
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.8)"])
         child.wait(timeout=20)
         return {"status": "CANDIDATE_READY", "process_id": child.pid,
                 "child_started": start, "child_ended": time.monotonic()}
-    result = run_schedule(running, work, max_workers=2)
+    result = run_schedule(running, work, max_workers=slots)
     assert result["status"] == "COMPLETE"
-    assert result["scheduler_max_active"] == 2
-    one, two = result["actions"]
-    assert one["process_id"] != two["process_id"]
-    assert max(one["child_started"], two["child_started"]) < min(one["child_ended"], two["child_ended"])
+    assert result["scheduler_max_active"] == slots
+    assert len({a["process_id"] for a in result["actions"]}) == slots
+    assert max(a["child_started"] for a in result["actions"]) < min(a["child_ended"] for a in result["actions"])
 
 
 def test_five_actions_dag_wait_and_aggregate():
