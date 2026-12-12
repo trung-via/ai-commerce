@@ -5,6 +5,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum, auto
+from fractions import Fraction
 import hashlib
 import json
 import ntpath
@@ -59,7 +60,7 @@ from ai_commerce.remote.wake_adapter import (
 )
 from ai_commerce.wakehub_cdp import authenticated_turn as cdp_turn
 
-Evidence = Literal["GITHUB_AUTHENTICATED", "SYNTHETIC_FIXTURE"]
+Evidence = Literal["GITHUB_AUTHENTICATED", "SYNTHETIC_FIXTURE", "LOCAL_PRODUCTION"]
 Status = Literal["PENDING", "RESERVED", "UI_TURN_OBSERVED", "USER_TURN_AUTHENTICATED", "BRAIN_CORRELATED",
                  "ACK", "BLOCKED_EXTERNAL", "FAILED", "UNKNOWN_EFFECT", "HOLD", "HOLD_DEPENDENCY"]
 _CODE_ROOT = Path(__file__).resolve().parents[3]
@@ -76,6 +77,25 @@ _WORKFLOW_COMPLETED_CONSUMER = "github-workflow-completion"
 _WORKFLOW_COMPLETED_SLOT = "notify"
 _WORKFLOW_COMPLETED_LINEAGE = "WORKFLOW_COMPLETION_BOUND"
 _WORKFLOW_COMPLETED_PROVENANCE = "GITHUB_AUTHENTICATED_WORKFLOW_COMPLETION"
+_PULSE_WAIT_BRAIN = "pulse-wait-brain"
+_PULSE_WAIT_BRAIN_PROOF = "pulse-wait-brain.v1"
+_PULSE_WAIT_BRAIN_ACCEPTED = "PULSE_WAIT_BRAIN_SOURCE_ACCEPTED"
+_PULSE_WAIT_BRAIN_EVIDENCE = "LOCAL_PRODUCTION"
+_PULSE_REVIEW_CONSUMER = "pulse"
+_PULSE_REVIEW_SLOT = "review"
+_PULSE_REVIEW_OBLIGATION = "PULSE_REVIEW"
+_PULSE_REVIEW_LINEAGE = "PULSE_REVIEW_BOUND"
+_PULSE_REVIEW_PROVENANCE = "LOCAL_PRODUCTION_PULSE_REVIEW"
+_PRODUCTION_REVIEW_CONFIG = "production_review"
+_PULSE_Q4_SUMMARY_FIELDS = frozenset({
+    "status", "codec", "pixel_format", "width", "height", "fps", "frame_count",
+    "duration", "audio_mode", "cta_mode", "ffprobe_full_decode", "origin",
+    "generation_performed", "publication_status", "semantic_approval",
+})
+_PULSE_FORBIDDEN_TEXT = re.compile(
+    r"(?:://|\]\(|[A-Za-z]:[\\/]|\\\\|/Users/|/home/|/etc/|Bearer\s+|ghp_|gho_|sk-)",
+    re.IGNORECASE,
+)
 _COMPLETION_NOT_BEFORE = "completion_not_before"
 _WORKFLOW_COMPLETED_CONCLUSIONS = frozenset({
     "success", "failure", "cancelled", "timed_out",
@@ -405,14 +425,19 @@ class Event:
     evidence_type: Evidence
 
     def __post_init__(self) -> None:
-        _require(type(self.event_id) is str
-                 and re.fullmatch(r"(?:ef02-completion-v1|github-workflow-completed-v1):[0-9a-f]{64}",
-                                  self.event_id) is not None, "EVENT_INVALID")
+        _require(type(self.event_id) is str, "EVENT_INVALID")
         _require(type(self.source_sha) is str and re.fullmatch(r"[0-9a-f]{40}", self.source_sha)
                  is not None and type(self.attempt) is int and self.attempt > 0, "EVENT_INVALID")
         _require(type(self.payload_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", self.payload_sha256)
-                 is not None and self.evidence_type in ("GITHUB_AUTHENTICATED", "SYNTHETIC_FIXTURE"),
-                 "EVENT_INVALID")
+                 is not None, "EVENT_INVALID")
+        if self.event_id.startswith("pulse-wait-brain-v1:"):
+            _require(re.fullmatch(r"pulse-wait-brain-v1:[0-9a-f]{64}", self.event_id) is not None
+                     and self.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE, "EVENT_INVALID")
+        else:
+            _require(re.fullmatch(r"(?:ef02-completion-v1|github-workflow-completed-v1):[0-9a-f]{64}",
+                                  self.event_id) is not None
+                     and self.evidence_type in ("GITHUB_AUTHENTICATED", "SYNTHETIC_FIXTURE"),
+                     "EVENT_INVALID")
 
     def key(self, registration: Registration) -> str:
         return digest({"event_id": self.event_id, "source_sha": self.source_sha,
@@ -425,9 +450,9 @@ def _github_id(value: object) -> bool:
 
 @dataclass(frozen=True)
 class SourceIdentity:
-    kind: Literal["ef02-completion", "github-issue-created", "github-workflow-completed"]
+    kind: Literal["ef02-completion", "github-issue-created", "github-workflow-completed", "pulse-wait-brain"]
     repository: str
-    object_id: int  # GitHub run ID or global Issue ID
+    object_id: int | str  # GitHub run/Issue ID, or full 64-hex request_sha256 for pulse-wait-brain
     attempt: int | None = None
     repository_id: int | None = None
 
@@ -435,8 +460,13 @@ class SourceIdentity:
         _require(type(self.kind) is str and type(self.repository) is str and len(self.repository) <= 201
                  and self.repository == self.repository.lower()
                  and _REPOSITORY.fullmatch(self.repository) is not None
-                 and not {".", ".."}.intersection(self.repository.split("/"))
-                 and _github_id(self.object_id), "SOURCE_IDENTITY_INVALID")
+                 and not {".", ".."}.intersection(self.repository.split("/")), "SOURCE_IDENTITY_INVALID")
+        if self.kind == _PULSE_WAIT_BRAIN:
+            _require(self.repository == REPOSITORY and type(self.object_id) is str
+                     and _chrome_digest(self.object_id) and _github_id(self.attempt)
+                     and self.repository_id is None, "SOURCE_IDENTITY_INVALID")
+            return
+        _require(_github_id(self.object_id), "SOURCE_IDENTITY_INVALID")
         _require((self.kind == _EF02 and self.repository == REPOSITORY and _github_id(self.attempt)
                   and self.repository_id is None)
                  or (self.kind == _ISSUE and self.attempt is None and _github_id(self.repository_id))
@@ -519,6 +549,12 @@ class SourceEvent:
                      and self.payload.evidence_type == "GITHUB_AUTHENTICATED"
                      and self.payload.attempt == self.identity.attempt
                      and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
+        elif self.identity.kind == _PULSE_WAIT_BRAIN:
+            _require(type(self.payload) is Event
+                     and self.payload.event_id == "pulse-wait-brain-v1:" + self.identity.key
+                     and self.payload.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
+                     and self.payload.attempt == self.identity.attempt
+                     and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
         else:
             _require(type(self.payload) is IssueRegistration and self.payload.identity == self.identity
                      and self.payload_sha256 == digest({"identity": asdict(self.identity),
@@ -551,12 +587,12 @@ class ExecutionRequest:
 class ExecutionAlias:
     """Typed external selector. Parent selectors can label several actions."""
     kind: Literal["github_issue", "ef02_batch", "ef02_action", "ef02_attempt",
-                  "github_run", "github_run_attempt"]
+                  "github_run", "github_run_attempt", "pulse_review"]
     parts: tuple[str | int, ...]
 
     def __post_init__(self) -> None:
         sizes = {"github_issue": 2, "ef02_batch": 2, "ef02_action": 3, "ef02_attempt": 4,
-                 "github_run": 2, "github_run_attempt": 3}
+                 "github_run": 2, "github_run_attempt": 3, "pulse_review": 2}
         _require(type(self.kind) is str and type(self.parts) is tuple
                  and len(self.parts) == sizes.get(self.kind), "EXECUTION_ALIAS_INVALID")
         if self.kind == "github_issue":
@@ -566,6 +602,10 @@ class ExecutionAlias:
         _require(type(repository) is str and len(repository) <= 201
                  and repository == repository.lower() and _REPOSITORY.fullmatch(repository) is not None
                  and not {".", ".."}.intersection(repository.split("/")), "EXECUTION_ALIAS_INVALID")
+        if self.kind == "pulse_review":
+            _require(repository == REPOSITORY and len(ids) == 1 and type(ids[0]) is str
+                     and _chrome_digest(ids[0]), "EXECUTION_ALIAS_INVALID")
+            return
         valid = (all(type(value) is str and _EF02_ID.fullmatch(value) for value in ids)
                  if self.kind.startswith("ef02_") else all(_github_id(value) for value in ids))
         _require(valid, "EXECUTION_ALIAS_INVALID")
@@ -592,7 +632,7 @@ class ExecutionLineage:
     alias: ExecutionAlias
     code: Literal["OWNER_REQUEST_PRODUCER_UNAVAILABLE", "EXECUTION_ALIAS_CONFLICT",
                   "ATTEMPT_ACTIVATION_UNVERIFIED", "OWNER_ISSUE_REQUEST_BOUND",
-                  "WORKFLOW_COMPLETION_BOUND"]
+                  "WORKFLOW_COMPLETION_BOUND", "PULSE_REVIEW_BOUND"]
     execution_id: str | None = None
     attempt_number: int | None = None
     parents: tuple[ExecutionAlias, ...] = ()
@@ -622,6 +662,7 @@ class DecisionCoverage:
             _EF02: "ef02_attempt",
             _ISSUE: "github_issue",
             _WORKFLOW_COMPLETED: "github_run_attempt",
+            _PULSE_WAIT_BRAIN: "pulse_review",
         }.get(self.identity.kind)
         _require(type(self.identity) is SourceIdentity and type(self.selector) is ExecutionAlias
                  and self.selector.kind == expected_selector
@@ -3072,8 +3113,8 @@ class SupervisorRouteTickResult(SupervisorTickResult):
     route: RouteReadiness
 
 
-def _private_path(path: Path, repository_root: Path) -> None:
-    """No checkout, links, reparse points, hard links, UNC or alternate streams."""
+def _private_path(path: Path, repository_root: Path, *, directory: bool = False) -> None:
+    """Validate an owner-local file, or an explicitly requested directory."""
     _require(path.is_absolute() and repository_root.is_absolute()
              and ".." not in path.parts and not path.drive.startswith("\\\\")
              and ":" not in path.name and not path.name.endswith((".", " ")),
@@ -3084,8 +3125,9 @@ def _private_path(path: Path, repository_root: Path) -> None:
     for root in (repository_root.resolve(), _CODE_ROOT):
         _require(path.resolve() != root and root not in path.resolve().parents,
                  "JOURNAL_LOCATION_INVALID")
-    _require(path.parent.is_dir() and (not path.exists() or _regular(path.lstat())),
-             "JOURNAL_LOCATION_INVALID")
+    _require(path.parent.is_dir() and (not path.exists() or (
+        stat.S_ISDIR(path.lstat().st_mode) if directory else _regular(path.lstat())
+    )), "JOURNAL_LOCATION_INVALID")
 
 
 @contextmanager
@@ -3393,6 +3435,93 @@ def _workflow_completion_request(identity: SourceIdentity) -> ExecutionRequest:
     )
 
 
+def _extract_pulse_q4_summary(q4: object) -> dict:
+    _require(type(q4) is dict and _PULSE_Q4_SUMMARY_FIELDS <= set(q4), "PULSE_EVIDENCE_INSUFFICIENT")
+    return {key: q4[key] for key in sorted(_PULSE_Q4_SUMMARY_FIELDS)}
+
+
+def _validate_pulse_q4_summary(q4: object, *, code: str = "EXECUTION_LINEAGE_INVALID") -> None:
+    _require(
+        type(q4) is dict
+        and set(q4) == _PULSE_Q4_SUMMARY_FIELDS
+        and q4["status"] == "TECHNICAL_QA_PASSED"
+        and type(q4["codec"]) is str and 0 < len(q4["codec"]) <= 32 and q4["codec"].isascii()
+        and type(q4["pixel_format"]) is str and 0 < len(q4["pixel_format"]) <= 32 and q4["pixel_format"].isascii()
+        and type(q4["width"]) is int and 0 < q4["width"] <= 4096
+        and type(q4["height"]) is int and 0 < q4["height"] <= 4096
+        and type(q4["fps"]) is int and 0 < q4["fps"] <= 240
+        and type(q4["frame_count"]) is int and 0 < q4["frame_count"] <= 100000
+        # A06 verify.py serializes the exact Fraction as text; retain those bytes.
+        and type(q4["duration"]) is str
+        and q4["frame_count"] <= 3600 * q4["fps"]
+        and q4["duration"] == str(Fraction(q4["frame_count"], q4["fps"]))
+        and type(q4["audio_mode"]) is str and 0 < len(q4["audio_mode"]) <= 64 and q4["audio_mode"].isascii()
+        and type(q4["cta_mode"]) is str and 0 < len(q4["cta_mode"]) <= 64 and q4["cta_mode"].isascii()
+        and q4["ffprobe_full_decode"] is True
+        and q4["origin"] == "LOCAL_IMPORT"
+        and q4["generation_performed"] is False
+        and q4["publication_status"] == "NOT_ATTEMPTED"
+        and q4["semantic_approval"] == "NOT_ATTEMPTED",
+        code,
+    )
+
+
+def _validate_pulse_wait_brain_proof(proof: object, *, code: str = "EXECUTION_LINEAGE_INVALID") -> None:
+    fields = {
+        "schema", "repository", "pulse_key", "request_sha256", "source_sha", "attempt",
+        "scope_sha256", "journey_id", "logical_identity", "directive_version",
+        "directive_sha256", "directive_freeform", "receipt_ref", "receipt_sha256",
+        "artifact_sha256", "q4_qa_ref", "q4_qa_sha256", "q4_observed", "scope",
+        "provenance_class", "product_ref",
+    }
+    _require(
+        type(proof) is dict
+        and proof.keys() == fields
+        and proof["schema"] == _PULSE_WAIT_BRAIN_PROOF
+        and proof["repository"] == REPOSITORY
+        and all(_chrome_digest(proof[key]) for key in (
+            "pulse_key", "request_sha256", "scope_sha256", "directive_sha256",
+            "receipt_sha256", "artifact_sha256", "q4_qa_sha256",
+        ))
+        and type(proof["source_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}", proof["source_sha"]) is not None
+        and _github_id(proof["attempt"])
+        and type(proof["journey_id"]) is str and re.fullmatch(r"journey:[0-9a-f]{32,64}", proof["journey_id"]) is not None
+        and type(proof["logical_identity"]) is str and re.fullmatch(r"logical:[0-9a-f]{64}", proof["logical_identity"]) is not None
+        and type(proof["directive_version"]) is int and 1 <= proof["directive_version"] <= 2**31 - 1
+        and type(proof["directive_freeform"]) is str and 0 < len(proof["directive_freeform"].strip()) <= 8192
+        and "\x00" not in proof["directive_freeform"]
+        and _PULSE_FORBIDDEN_TEXT.search(proof["directive_freeform"]) is None
+        and proof["receipt_ref"] == "receipt:" + proof["receipt_sha256"]
+        and proof["q4_qa_ref"] == "q4:" + proof["q4_qa_sha256"]
+        and proof["scope"] == {
+            "action_class": "EXPORT_DRAFT",
+            "provider_ref": None,
+            "account_ref": None,
+            "surface": None,
+            "asset_sha256": None,
+        }
+        and proof["provenance_class"] in ("HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE")
+        and (proof["product_ref"] is None or (
+            type(proof["product_ref"]) is str
+            and re.fullmatch(r"product:[0-9a-f]{64}", proof["product_ref"]) is not None
+        )),
+        code,
+    )
+    _validate_pulse_q4_summary(proof["q4_observed"], code=code)
+
+
+def _pulse_review_request(identity: SourceIdentity) -> ExecutionRequest:
+    _require(identity.kind == _PULSE_WAIT_BRAIN and identity.repository == REPOSITORY
+             and type(identity.object_id) is str and _chrome_digest(identity.object_id)
+             and _github_id(identity.attempt) and identity.repository_id is None, "EXECUTION_REQUEST_INVALID")
+    return ExecutionRequest(
+        f"pulse-review:{identity.object_id}",
+        f"pulse-review:{identity.object_id}",
+        _PULSE_REVIEW_CONSUMER,
+        _PULSE_REVIEW_SLOT,
+    )
+
+
 def _execution_aliases(identity: SourceIdentity, source_event: dict) -> tuple[ExecutionAlias, ...]:
     if identity.kind == _ISSUE:
         if source_event:
@@ -3401,6 +3530,9 @@ def _execution_aliases(identity: SourceIdentity, source_event: dict) -> tuple[Ex
     if identity.kind == _WORKFLOW_COMPLETED:
         _validate_workflow_completed_proof(source_event)
         return (ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt)),)
+    if identity.kind == _PULSE_WAIT_BRAIN:
+        _validate_pulse_wait_brain_proof(source_event)
+        return (ExecutionAlias("pulse_review", (identity.repository, identity.object_id)),)
     batch = (identity.repository, source_event["batch_id"])
     return tuple(ExecutionAlias("ef02_attempt", (*batch, action["action_id"], action["attempt_id"]))
                  for action in source_event["actions"])
@@ -4010,6 +4142,19 @@ def _validate_records(data: dict, registration: Registration) -> None:
                              and record["evidence"] == {},
                              "JOURNAL_INVALID")
                     continue
+                if saved.event_id.startswith("pulse-wait-brain-v1:"):
+                    _require(registration.project_only and key in by_event, "JOURNAL_INVALID")
+                    identity = by_event[key]
+                    _require(identity.kind == _PULSE_WAIT_BRAIN
+                             and saved.event_id == "pulse-wait-brain-v1:" + identity.key
+                             and identity.attempt == saved.attempt
+                             and saved.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
+                             and record["status"] == "PENDING"
+                             and record["history"] == ["PENDING"]
+                             and record["code"] == _PULSE_WAIT_BRAIN_ACCEPTED
+                             and record["evidence"] == {},
+                             "JOURNAL_INVALID")
+                    continue
                 if key in by_event:
                     identity = by_event[key]
                     _require(identity.kind == _EF02 and identity.attempt == saved.attempt
@@ -4109,6 +4254,17 @@ class _SQLiteTransaction:
                      and verified["head_sha"] == event.payload.source_sha
                      and verified["run_attempt"] == event.payload.attempt
                      and event.payload.event_id == "github-workflow-completed-v1:" + identity.key
+                     and digest(verified) == event.payload_sha256,
+                     "SOURCE_PROOF_MISSING")
+        elif identity.kind == _PULSE_WAIT_BRAIN:
+            _require(self.registration.project_only and type(verified) is dict, "SOURCE_PROOF_MISSING")
+            _validate_pulse_wait_brain_proof(verified, code="SOURCE_PROOF_MISSING")
+            _require((verified["repository"], verified["request_sha256"], verified["attempt"])
+                     == (identity.repository, identity.object_id, identity.attempt)
+                     and verified["source_sha"] == event.payload.source_sha
+                     and verified["attempt"] == event.payload.attempt
+                     and event.payload.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
+                     and event.payload.event_id == "pulse-wait-brain-v1:" + identity.key
                      and digest(verified) == event.payload_sha256,
                      "SOURCE_PROOF_MISSING")
         else:
@@ -4511,6 +4667,23 @@ class Journal:
                 lineage = ExecutionLineage(alias, _WORKFLOW_COMPLETED_LINEAGE, execution_id)
             coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
             return (DecisionSourceEvidence(coverage, lineage, custody),)
+        if stored.kind == _PULSE_WAIT_BRAIN:
+            alias, = aliases
+            if selector not in (None, alias):
+                return ()
+            expected_request = _pulse_review_request(stored)
+            req_row = db.execute("SELECT execution_id, contract FROM execution_requests WHERE request_key=?",
+                                 (expected_request.key,)).fetchone()
+            if req_row is None:
+                lineage = ExecutionLineage(alias, "OWNER_REQUEST_PRODUCER_UNAVAILABLE")
+            else:
+                execution_id, saved_contract = req_row
+                _require(_execution_id(execution_id)
+                         and saved_contract == cls._execution_contract(expected_request),
+                         "EXECUTION_LINEAGE_INVALID")
+                lineage = ExecutionLineage(alias, _PULSE_REVIEW_LINEAGE, execution_id)
+            coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
+            return (DecisionSourceEvidence(coverage, lineage, custody),)
         if stored.kind == _ISSUE:
             alias, = aliases
             if selector not in (None, alias):
@@ -4582,6 +4755,23 @@ class Journal:
                          and digest(source) == event.payload_sha256
                          and history == ["PENDING"]
                          and record["code"] == _WORKFLOW_COMPLETED_ACCEPTED
+                         and record["evidence"] == {},
+                         "EXECUTION_LINEAGE_INVALID")
+            elif identity.kind == _PULSE_WAIT_BRAIN:
+                event = Event(**raw)
+                _validate_pulse_wait_brain_proof(source)
+                _require(registration.project_only
+                         and stored == identity
+                         and event.key(registration) == row[1]
+                         and event.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
+                         and event.event_id == "pulse-wait-brain-v1:" + stored.key
+                         and event.attempt == stored.attempt
+                         and event.source_sha == source["source_sha"]
+                         and (source["repository"], source["request_sha256"], source["attempt"])
+                         == (stored.repository, stored.object_id, stored.attempt)
+                         and digest(source) == event.payload_sha256
+                         and history == ["PENDING"]
+                         and record["code"] == _PULSE_WAIT_BRAIN_ACCEPTED
                          and record["evidence"] == {},
                          "EXECUTION_LINEAGE_INVALID")
             else:
@@ -5072,7 +5262,7 @@ class Journal:
             _require(evidence[0].custody not in ("EFFECT_RESERVED", "UNKNOWN"),
                      "DECISION_SOURCE_CUSTODY_UNRESOLVED")
         for coverage in demand.coverage:
-            if coverage.identity.kind != _WORKFLOW_COMPLETED:
+            if coverage.identity.kind not in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN):
                 continue
             try:
                 evidence = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
@@ -5451,7 +5641,13 @@ class Journal:
                     and execution.consumer == _WORKFLOW_COMPLETED_CONSUMER
                     and execution.operation_slot == _WORKFLOW_COMPLETED_SLOT
                     and len(demand.coverage) == 1
-                    and demand.coverage[0].identity.kind == _WORKFLOW_COMPLETED)):
+                    and demand.coverage[0].identity.kind == _WORKFLOW_COMPLETED)
+                or (demand.obligation == _PULSE_REVIEW_OBLIGATION
+                    and demand.consumer == _PULSE_REVIEW_CONSUMER
+                    and execution.consumer == _PULSE_REVIEW_CONSUMER
+                    and execution.operation_slot == _PULSE_REVIEW_SLOT
+                    and len(demand.coverage) == 1
+                    and demand.coverage[0].identity.kind == _PULSE_WAIT_BRAIN)):
             gaps.remove("OWNER_REQUEST_PRODUCER_UNAVAILABLE")
         if plan is None:
             gaps.add("DECISION_PLAN_UNAVAILABLE")
@@ -5494,7 +5690,7 @@ class Journal:
                             evidence_for=None):
         covered = set(demand.coverage)
         for coverage in demand.coverage:
-            if coverage.identity.kind == _WORKFLOW_COMPLETED:
+            if coverage.identity.kind in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN):
                 item, = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
                          if evidence_for is None else evidence_for(coverage.identity, coverage.selector))
                 _require(item.coverage == coverage and item.lineage.execution_id == demand.execution_id,
@@ -7237,6 +7433,16 @@ class _ProjectDoorbell:
                     "without gratuitous GitHub writes. Keep private material local. "
                     "This wake is a notification only and grants no authority."
                 )
+            elif continuation.get("provenance") == _PULSE_REVIEW_PROVENANCE:
+                guidance = (
+                    "PULSE Review (DIRECTIVE_ONLY): review the verified directive_freeform and sanitized Q4 observed "
+                    "facts above. Actual media pixels and audio are NOT observed; do not claim visual/audio quality "
+                    "or rights/publish approval. Do not compute hashes, seal contracts, invent scope, or emit tool "
+                    "commands. Reply with ONLY one single JSON object with exact keys "
+                    '{"request_sha256","reservation_id","decision","rationale"} matching request_sha256 and '
+                    'reservation_id above, decision in ["APPROVE_DIRECTIVE","REVISE","HOLD","STOP"], and plain-text '
+                    "rationale as data. This wake grants no authority."
+                )
             else:
                 verify = ("Use the exact GitHub Issue and request digest to verify the owner request. "
                           if continuation.get("provenance") == _ISSUE_EVIDENCE else
@@ -7254,7 +7460,12 @@ class _ProjectDoorbell:
                         "If the reader, checkpoint or evidence is unavailable, report HOLD and the missing evidence. "
                         "Keep private material local. A wake or packet preview grants no continuation authority.")
         text = "[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n" + guidance
-        _require(len(text) <= 8192, "PROJECT_DOORBELL_INVALID")
+        if continuation is not None and continuation.get("provenance") == _PULSE_REVIEW_PROVENANCE:
+            _require(len(text) <= 8192, "PULSE_EVIDENCE_TOO_LARGE")
+            _require(text.isascii() and "://" not in text and "](" not in text
+                     and _PULSE_FORBIDDEN_TEXT.search(text) is None, "PULSE_EVIDENCE_UNSAFE")
+        else:
+            _require(len(text) <= 8192, "PROJECT_DOORBELL_INVALID")
         return cls(binding, selection, reservation_id, text.encode("ascii"))
 
     @classmethod
@@ -7281,12 +7492,27 @@ class _ProjectDoorbell:
                     "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
                     "without gratuitous GitHub writes. This wake is a notification only and grants no authority."
                 )
+        elif continuation is not None and continuation.get("provenance") == _PULSE_REVIEW_PROVENANCE:
+            guidance = (
+                "PULSE Review (DIRECTIVE_ONLY): review the verified directive_freeform and sanitized Q4 observed "
+                "facts above. Actual media pixels and audio are NOT observed; do not claim visual/audio quality "
+                "or rights/publish approval. Do not compute hashes, seal contracts, invent scope, or emit tool "
+                "commands. Reply with ONLY one single JSON object with exact keys "
+                '{"request_sha256","reservation_id","decision","rationale"} matching request_sha256 and '
+                'reservation_id above, decision in ["APPROVE_DIRECTIVE","REVISE","HOLD","STOP"], and plain-text '
+                "rationale as data. This wake grants no authority."
+            )
         else:
             guidance = ("Verify the exact GitHub request and evidence. Read private context only via the "
                         f"authorized checkpoint/packet reader ({_CONTINUITY_PAGE_SIZE} rows/page, returned cursor). "
                         "HOLD if evidence or authority is missing; preserve scope. This wake grants no continuation authority.")
         text = "[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n" + guidance
-        _require(len(text) <= 8192 and text.isascii() and "://" not in text and "](" not in text, code)
+        if continuation is not None and continuation.get("provenance") == _PULSE_REVIEW_PROVENANCE:
+            _require(len(text) <= 8192, "PULSE_EVIDENCE_TOO_LARGE")
+            _require(text.isascii() and "://" not in text and "](" not in text
+                     and _PULSE_FORBIDDEN_TEXT.search(text) is None, "PULSE_EVIDENCE_UNSAFE")
+        else:
+            _require(len(text) <= 8192 and text.isascii() and "://" not in text and "](" not in text, code)
         return cls(binding, selection, reservation_id, text.encode("ascii"))
 
     @staticmethod
@@ -7298,6 +7524,71 @@ class _ProjectDoorbell:
         provenance = preview.get("provenance")
         action = preview.get("next_action")
         common = {"objective_ref", "next_action", "provenance"}
+        if provenance == _PULSE_REVIEW_PROVENANCE:
+            required = common | {
+                "pulse_key", "request_sha256", "journey_id", "source_sha", "logical_identity",
+                "directive_version", "directive_sha256", "directive_freeform", "scope",
+                "receipt_ref", "receipt_sha256", "artifact_sha256", "q4_qa_ref", "q4_qa_sha256",
+                "q4_observed", "provenance_class", "product_ref",
+            }
+            _require(
+                preview.keys() == required
+                and action == "REVIEW"
+                and preview["objective_ref"] == f"pulse-review:{preview['request_sha256']}"
+                and all(_chrome_digest(preview[k]) for k in (
+                    "pulse_key", "request_sha256", "directive_sha256",
+                    "receipt_sha256", "artifact_sha256", "q4_qa_sha256",
+                ))
+                and type(preview["source_sha"]) is str
+                and re.fullmatch(r"[0-9a-f]{40}", preview["source_sha"]) is not None
+                and type(preview["journey_id"]) is str
+                and re.fullmatch(r"journey:[0-9a-f]{32,64}", preview["journey_id"]) is not None
+                and type(preview["logical_identity"]) is str
+                and re.fullmatch(r"logical:[0-9a-f]{64}", preview["logical_identity"]) is not None
+                and type(preview["directive_version"]) is int and 1 <= preview["directive_version"] <= 2**31 - 1
+                and type(preview["directive_freeform"]) is str
+                and 0 < len(preview["directive_freeform"].strip()) <= 8192
+                and "\x00" not in preview["directive_freeform"]
+                and _PULSE_FORBIDDEN_TEXT.search(preview["directive_freeform"]) is None
+                and preview["receipt_ref"] == "receipt:" + preview["receipt_sha256"]
+                and preview["q4_qa_ref"] == "q4:" + preview["q4_qa_sha256"]
+                and preview["scope"] == {
+                    "action_class": "EXPORT_DRAFT",
+                    "provider_ref": None,
+                    "account_ref": None,
+                    "surface": None,
+                    "asset_sha256": None,
+                }
+                and preview["provenance_class"] in ("HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE")
+                and (preview["product_ref"] is None or (
+                    type(preview["product_ref"]) is str
+                    and re.fullmatch(r"product:[0-9a-f]{64}", preview["product_ref"]) is not None
+                )),
+                code,
+            )
+            _validate_pulse_q4_summary(preview["q4_observed"], code=code)
+            return {
+                "provenance": provenance,
+                "next_action": action,
+                "review_scope": "DIRECTIVE_ONLY",
+                "actual_media_observed": False,
+                "request_sha256": preview["request_sha256"],
+                "journey_id": preview["journey_id"],
+                "source_sha": preview["source_sha"],
+                "logical_identity": preview["logical_identity"],
+                "directive_version": preview["directive_version"],
+                "directive_sha256": preview["directive_sha256"],
+                "directive_freeform": preview["directive_freeform"],
+                "scope": preview["scope"],
+                "receipt_ref": preview["receipt_ref"],
+                "receipt_sha256": preview["receipt_sha256"],
+                "artifact_sha256": preview["artifact_sha256"],
+                "q4_qa_ref": preview["q4_qa_ref"],
+                "q4_qa_sha256": preview["q4_qa_sha256"],
+                "q4_observed": preview["q4_observed"],
+                "provenance_class": preview["provenance_class"],
+                "product_ref": preview["product_ref"],
+            }
         if provenance == _WORKFLOW_COMPLETED_PROVENANCE:
             required = common | {"run_ref", "workflow_id", "workflow_path", "head_sha", "conclusion"}
             _require(preview.keys() in (required, required | {"event_title"})
@@ -8121,10 +8412,32 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
                      and ("agy_skill_sha256" not in project_fields
                           or consent["agy"]["skill_sha256"] == selection["agy_skill_sha256"]),
                      "PROJECT_SELECTION_INVALID")
+    if _PRODUCTION_REVIEW_CONFIG in config:
+        _require(project_only, "LOCAL_CONFIG_INVALID")
+        pr = config[_PRODUCTION_REVIEW_CONFIG]
+        _require(type(pr) is dict and set(pr.keys()) == {"state_dir", "authorization_ref"},
+                 "PRODUCTION_REVIEW_CONFIG_INVALID")
+        pr_dir = pr["state_dir"]
+        pr_auth = pr["authorization_ref"]
+        _require(type(pr_dir) is str and 0 < len(pr_dir) < 4096 and "\x00" not in pr_dir,
+                 "PRODUCTION_REVIEW_CONFIG_INVALID")
+        pr_path = Path(pr_dir)
+        _require(pr_path.is_absolute() and not pr_path.drive.startswith("\\\\")
+                 and not pr_dir.replace("\\", "/").startswith(("//", "/??/"))
+                 and ".." not in pr_path.parts and ":" not in pr_path.name
+                 and _CODE_ROOT != pr_path and _CODE_ROOT not in pr_path.parents,
+                 "PRODUCTION_REVIEW_CONFIG_INVALID")
+        _require(type(pr_auth) is str and 0 < len(pr_auth) <= 512 and pr_auth == pr_auth.strip()
+                 and not any(ord(c) < 32 for c in pr_auth),
+                 "PRODUCTION_REVIEW_CONFIG_INVALID")
     if project_only:
         fields = required | {"chrome_config", "ui_delivery", _PROJECT_WAKE}
-        _require(fields <= config.keys() <= fields | {"chrome_lifecycle", "owner_decision_ingress"},
-                 "PROJECT_ONLY_CONFIG_INVALID")
+        _require(
+            fields <= config.keys() <= fields | {
+                "chrome_lifecycle", "owner_decision_ingress", _PRODUCTION_REVIEW_CONFIG,
+            },
+            "PROJECT_ONLY_CONFIG_INVALID",
+        )
     direct = "chat_target" in consent
     # Project intake has its own branch of the existing source tick.
     standing = [{"kind": kind} for kind in _STANDING_SOURCES if kind in consent and not project_only]
@@ -8157,6 +8470,11 @@ def _read_runtime_config(config_path: Path, repository_root: Path, *,
     registration, policy, targets = _runtime_config_contents(config, registration_only=registration_only)
     journal_path = _config_path(config["journal"], repository_root)
     _require(journal_path != config_path, "LOCAL_CONFIG_INVALID")
+    if _PRODUCTION_REVIEW_CONFIG in config:
+        pr_dir = Path(config[_PRODUCTION_REVIEW_CONFIG]["state_dir"])
+        with _config_check(_ConfigCheck.CONFIG_PRIVATE_PATH):
+            _private_path(pr_dir, repository_root, directory=True)
+        _require(pr_dir != config_path and pr_dir != journal_path, "PRODUCTION_REVIEW_CONFIG_INVALID")
     return _RuntimeConfig(config_path, config, _private_identity(config_path), registration,
                           Journal(journal_path, repository_root), policy, targets)
 
@@ -9030,7 +9348,7 @@ def _project_packet(txn: _SQLiteTransaction, demand: DecisionDemand) -> Continui
     try:
         journal._check_decision_source_custody(db, registration, demand, evidence_for=evidence_for)
         for coverage in demand.coverage:
-            if coverage.identity.kind in (_ISSUE, _WORKFLOW_COMPLETED) and any(
+            if coverage.identity.kind in (_ISSUE, _WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN) and any(
                     item.custody in ("EFFECT_RESERVED", "UNKNOWN")
                     for item in evidence_for(coverage.identity, coverage.selector)):
                 return None
@@ -9219,7 +9537,7 @@ def _project_ef02_progress(db, registration: Registration, pin: str, structural:
     finished, assessed, pending, siblings = set(), set(), set(), set()
     for key, raw in db.execute("SELECT source_key, source_event FROM execution_source_events"):
         proof = _decode_unique(raw)
-        if proof.get("schema") in (_PROJECT_ISSUE_PROOF, _WORKFLOW_COMPLETED_PROOF) or proof.get("repository") != REPOSITORY:
+        if proof.get("schema") in (_PROJECT_ISSUE_PROOF, _WORKFLOW_COMPLETED_PROOF, _PULSE_WAIT_BRAIN_PROOF) or proof.get("repository") != REPOSITORY:
             continue
         actions = proof["actions"]
         revisions = [(_project_ef02_revision(key, action["action_id"]), action["status"]) for action in actions]
@@ -9703,6 +10021,376 @@ def _project_ef02_can_resolve(txn: _SQLiteTransaction, demand: DecisionDemand) -
                    for table, condition, args in locked)
 
 
+def _project_pulse_review_scope(registration: Registration, scope: dict) -> str:
+    _require(
+        type(scope) is dict and set(scope.keys()) == {"state_dir", "authorization_ref"},
+        "PRODUCTION_REVIEW_CONFIG_INVALID",
+    )
+    normalized_dir = str(Path(scope["state_dir"]))
+    return digest([_PROJECT_WAKE, _PULSE_WAIT_BRAIN, registration.marker, normalized_dir, scope["authorization_ref"]])
+
+
+def _build_pulse_wait_brain_proof(candidate, *, scope_sha256: str) -> dict:
+    req = candidate.request_data
+    return {
+        "schema": _PULSE_WAIT_BRAIN_PROOF,
+        "repository": REPOSITORY,
+        "pulse_key": candidate.pulse_key,
+        "request_sha256": candidate.request_sha256,
+        "source_sha": candidate.source_sha,
+        "attempt": candidate.attempt,
+        "scope_sha256": scope_sha256,
+        "journey_id": candidate.journey_id,
+        "logical_identity": candidate.logical_identity,
+        "directive_version": candidate.directive_version,
+        "directive_sha256": candidate.directive_sha256,
+        "directive_freeform": candidate.directive_freeform,
+        "receipt_ref": req["receipt_ref"],
+        "receipt_sha256": req["receipt_sha256"],
+        "artifact_sha256": req["local_artifact"]["artifact_sha256"],
+        "q4_qa_ref": req["q4_technical_qa"]["qa_ref"],
+        "q4_qa_sha256": req["q4_technical_qa"]["qa_sha256"],
+        "q4_observed": _extract_pulse_q4_summary(req["q4_technical_qa"]),
+        "scope": req["scope"],
+        "provenance_class": req["provenance_class"],
+        "product_ref": req["product_ref"],
+    }
+
+
+def _pulse_preview_from_proof(proof: dict) -> dict:
+    return {
+        "next_action": "REVIEW",
+        "objective_ref": f"pulse-review:{proof['request_sha256']}",
+        "provenance": _PULSE_REVIEW_PROVENANCE,
+        "pulse_key": proof["pulse_key"],
+        "request_sha256": proof["request_sha256"],
+        "journey_id": proof["journey_id"],
+        "source_sha": proof["source_sha"],
+        "logical_identity": proof["logical_identity"],
+        "directive_version": proof["directive_version"],
+        "directive_sha256": proof["directive_sha256"],
+        "directive_freeform": proof["directive_freeform"],
+        "scope": proof["scope"],
+        "receipt_ref": proof["receipt_ref"],
+        "receipt_sha256": proof["receipt_sha256"],
+        "artifact_sha256": proof["artifact_sha256"],
+        "q4_qa_ref": proof["q4_qa_ref"],
+        "q4_qa_sha256": proof["q4_qa_sha256"],
+        "q4_observed": proof["q4_observed"],
+        "provenance_class": proof["provenance_class"],
+        "product_ref": proof["product_ref"],
+    }
+
+
+def _check_pulse_prompt_bounds(proof: dict) -> None:
+    """Preflight exact compact prompt size/safety against the 8192 ASCII bound without truncation."""
+    preview = _pulse_preview_from_proof(proof)
+    compact = _ProjectDoorbell._compact_continuation(preview)
+    manifest = {
+        "execution_id": "0" * 32,
+        "decision_id": "0" * 64,
+        "checkpoint": "0" * 64,
+        "packet_id": "0" * 64,
+        "context_sha256": "0" * 64,
+        "reservation_id": "0" * 64,
+        "target_sha256": "0" * 64,
+        "authority": "PENDING_AUTHORITY",
+        "receiver_retrieval": "UNVERIFIED",
+        "continuation": compact,
+    }
+    guidance = (
+        "PULSE Review (DIRECTIVE_ONLY): review the verified directive_freeform and sanitized Q4 observed "
+        "facts above. Actual media pixels and audio are NOT observed; do not claim visual/audio quality "
+        "or rights/publish approval. Do not compute hashes, seal contracts, invent scope, or emit tool "
+        "commands. Reply with ONLY one single JSON object with exact keys "
+        '{"request_sha256","reservation_id","decision","rationale"} matching request_sha256 and '
+        'reservation_id above, decision in ["APPROVE_DIRECTIVE","REVISE","HOLD","STOP"], and plain-text '
+        "rationale as data. This wake grants no authority."
+    )
+    text = "[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(manifest) + "\n" + guidance
+    _require(len(text) <= 8192, "PULSE_EVIDENCE_TOO_LARGE")
+    _require(
+        text.isascii() and "://" not in text and "](" not in text and _PULSE_FORBIDDEN_TEXT.search(text) is None,
+        "PULSE_EVIDENCE_UNSAFE",
+    )
+
+
+def _is_pulse_project_packet(packet: ContinuityPacket) -> bool:
+    try:
+        context = _decode_unique(packet.context)
+        return (
+            context.get("decision", {}).get("obligation") == _PULSE_REVIEW_OBLIGATION
+            and context.get("execution", {}).get("consumer") == _PULSE_REVIEW_CONSUMER
+        )
+    except Exception:
+        return False
+
+
+def _admit_project_pulse_review(txn: _SQLiteTransaction, event: SourceEvent, scope: dict) -> None:
+    journal, registration, identity = txn.journal, txn.registration, event.identity
+    request = _pulse_review_request(identity)
+    selector = ExecutionAlias("pulse_review", (identity.repository, identity.object_id))
+    scope_pin = _project_pulse_review_scope(registration, scope)
+    coverage = DecisionCoverage(identity, event.payload.key(registration), selector, event.payload_sha256)
+    with txn.execution_write(decisions=True) as db:
+        execution_id = journal._admit_execution(db, request)
+        demand = DecisionDemand(
+            execution_id,
+            request.consumer,
+            _PULSE_REVIEW_OBLIGATION,
+            f"{scope_pin}:{identity.object_id}",
+            (coverage,),
+            "DECISION_NEEDED",
+        )
+        journal._record_decision_demand(db, registration, demand)
+
+
+def _stage_project_pulse_reviews(chrome: _SupervisorChrome) -> Result:
+    runtime = chrome.runtime
+    journal, registration = runtime.journal, runtime.registration
+    waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
+    if not journal.path.exists():
+        return waiting
+    _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+    _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
+                      runtime.path, runtime.principal)
+    scope = runtime.raw.get(_PRODUCTION_REVIEW_CONFIG)
+    if type(scope) is not dict:
+        return waiting
+    scope_pin = _project_pulse_review_scope(registration, scope)
+    try:
+        candidates = ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
+            state_dir=scope["state_dir"],
+            authorization_ref=scope["authorization_ref"],
+            include_decided=False,
+        )
+    except OrchestrationError as exc:
+        return Result("HOLD", _safe_code(exc, "PULSE_EVIDENCE_INSUFFICIENT"), _PULSE_WAIT_BRAIN_EVIDENCE)
+    if not candidates:
+        return waiting
+
+    with journal._registered_snapshot(registration, runtime.principal) as (db, execution, decisions, _):
+        _require(db is not None, "JOURNAL_PROOF_MISSING")
+        existing_demands: set[str] = set()
+        if execution and decisions:
+            for (rev,) in db.execute(
+                "SELECT json_extract(contract, '$.revision') FROM decision_demands "
+                "WHERE json_extract(contract, '$.obligation')=?",
+                (_PULSE_REVIEW_OBLIGATION,),
+            ):
+                if type(rev) is str:
+                    existing_demands.add(rev)
+
+    to_admit: list[tuple[SourceEvent, dict]] = []
+    hold_code: str | None = None
+    for cand in candidates:
+        revision = f"{scope_pin}:{cand.request_sha256}"
+        if revision in existing_demands:
+            continue
+        try:
+            proof = _build_pulse_wait_brain_proof(cand, scope_sha256=scope_pin)
+            _validate_pulse_wait_brain_proof(proof, code="PULSE_EVIDENCE_INSUFFICIENT")
+            _check_pulse_prompt_bounds(proof)
+        except RuntimeHold as exc:
+            if hold_code is None:
+                hold_code = _safe_code(exc, "PULSE_EVIDENCE_INSUFFICIENT")
+            continue
+        identity = SourceIdentity(_PULSE_WAIT_BRAIN, REPOSITORY, cand.request_sha256, cand.attempt, None)
+        proof_sha = digest(proof)
+        event = Event(
+            "pulse-wait-brain-v1:" + identity.key,
+            cand.source_sha,
+            cand.attempt,
+            proof_sha,
+            _PULSE_WAIT_BRAIN_EVIDENCE,
+        )
+        to_admit.append((SourceEvent(identity, proof_sha, event), proof))
+
+    if not to_admit:
+        if hold_code is not None:
+            return Result("HOLD", hold_code, _PULSE_WAIT_BRAIN_EVIDENCE)
+        return waiting
+
+    with journal.locked(registration, execution_owner=runtime.principal) as (txn, data):
+        _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
+                          runtime.path, runtime.principal)
+        _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+        for selected, proof in to_admit:
+            identity, event = selected.identity, selected.payload
+            key = event.key(registration)
+            encoded = asdict(event)
+            pin_source = (key, asdict(identity))
+            if identity.key in data["source_identities"]:
+                _require(
+                    data["source_identities"][identity.key] == pin_source
+                    and data["events"].get(key, {}).get("event") == encoded,
+                    "EVENT_IDENTITY_DRIFT",
+                )
+            else:
+                _require(key not in data["events"], "EVENT_IDENTITY_DRIFT")
+                data["events"][key] = {
+                    "event": encoded,
+                    "status": "PENDING",
+                    "code": _PULSE_WAIT_BRAIN_ACCEPTED,
+                    "history": ["PENDING"],
+                    "evidence": {},
+                }
+                data["source_identities"][identity.key] = pin_source
+            if txn.stage_execution_source(data, selected, proof):
+                txn.write(data)
+            _admit_project_pulse_review(txn, selected, scope)
+    return waiting
+
+
+def _current_project_pulse_review_demand(
+    txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
+) -> bool:
+    if (demand.obligation != _PULSE_REVIEW_OBLIGATION
+            and not any(coverage.identity.kind == _PULSE_WAIT_BRAIN for coverage in demand.coverage)):
+        return True
+    if (not txn.registration.project_only
+            or demand.obligation != _PULSE_REVIEW_OBLIGATION
+            or demand.consumer != _PULSE_REVIEW_CONSUMER
+            or len(demand.coverage) != 1):
+        return False
+    scope = runtime.raw.get(_PRODUCTION_REVIEW_CONFIG)
+    if type(scope) is not dict:
+        return False
+    coverage, = demand.coverage
+    identity = coverage.identity
+    if identity.kind != _PULSE_WAIT_BRAIN or identity.repository != REPOSITORY:
+        return False
+    try:
+        scope_pin = _project_pulse_review_scope(txn.registration, scope)
+        if demand.revision != f"{scope_pin}:{identity.object_id}":
+            return False
+        db, journal = txn.connection, txn.journal
+        saved = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                           (identity.key,)).fetchone()
+        if saved is None:
+            return False
+        stored, event_key, record, aliases = journal._read_execution_source(db, identity, txn.registration, saved[0])
+        if (stored != identity or event_key != coverage.event_key or coverage.selector not in aliases
+                or record["event"]["payload_sha256"] != coverage.payload_sha256):
+            return False
+        exec_request = journal._read_execution_request(db, demand.execution_id)
+        if exec_request != _pulse_review_request(identity):
+            return False
+        proof = _decode_unique(saved[0])
+        if proof["scope_sha256"] != scope_pin:
+            return False
+        _check_pulse_prompt_bounds(proof)
+        opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=scope["state_dir"],
+            authorization_ref=scope["authorization_ref"],
+            pulse_key=proof["pulse_key"],
+            request_sha256=identity.object_id,
+        )
+        if opened is None:
+            return False
+        _, cand = opened
+        return (
+            cand.source_sha == proof["source_sha"]
+            and cand.journey_id == proof["journey_id"]
+            and cand.logical_identity == proof["logical_identity"]
+            and cand.directive_version == proof["directive_version"]
+            and cand.directive_sha256 == proof["directive_sha256"]
+            and cand.attempt == proof["attempt"]
+            and cand.decision_state.status == "NO_DECISION"
+        )
+    except (RuntimeHold, OrchestrationError, ValueError, TypeError, KeyError, OSError):
+        return False
+
+
+def _commit_pulse_brain_decision(
+    runtime: _RuntimeConfig | None,
+    preview: dict,
+    reservation_id: str,
+    observation: cdp_doorbell.ProjectAssistantObservation,
+):
+    _require(runtime is not None and _PRODUCTION_REVIEW_CONFIG in runtime.raw, "PRODUCTION_REVIEW_CONFIG_INVALID")
+    _require(
+        isinstance(observation, cdp_doorbell.ProjectAssistantObservation)
+        and observation.verified_by_doorbell
+        and observation.request_sha256 == preview["request_sha256"]
+        and observation.reservation_id == reservation_id,
+        "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
+    )
+    scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
+    opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+        state_dir=scope["state_dir"],
+        authorization_ref=scope["authorization_ref"],
+        pulse_key=preview["pulse_key"],
+        request_sha256=preview["request_sha256"],
+    )
+    _require(opened is not None, "PULSE_SOURCE_UNAVAILABLE")
+    owner, cand = opened
+    _, decision_input = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+        cand.request_data,
+        observation=observation,
+    )
+    intake = owner.accept_pulse_brain_decision(
+        cand.pulse_key,
+        decision_input=decision_input,
+        evidence_request=cand.request_raw,
+    )
+    if not intake.decision_committed:
+        return intake
+    reopened = owner.inspect_pulse_brain_decision(cand.pulse_key)
+    _require(
+        reopened.decision_committed
+        and reopened.status == intake.status
+        and reopened.state == intake.state
+        and reopened.decision_sha256 == intake.decision_sha256
+        and reopened.accepted_receipt_sha256 == intake.accepted_receipt_sha256
+        and reopened.journal_seq == intake.journal_seq,
+        "BRAIN_RECEIPT_TAMPERED",
+    )
+    return intake
+
+
+def _reconcile_committed_pulse_reservation(
+    txn: _SQLiteTransaction,
+    runtime: _RuntimeConfig | None,
+    packet: ContinuityPacket,
+    saved: _ProjectReservation,
+):
+    """If W3a already committed durably in production.sqlite, reconcile the SEND_RESERVED wake."""
+    if runtime is None or _PRODUCTION_REVIEW_CONFIG not in runtime.raw or saved.phase != "SEND_RESERVED":
+        return None
+    if saved._withdrawn_scope is not None or saved.document is None or saved.payload_sha256 is None:
+        return None
+    preview = _project_wake_preview(txn.connection, txn.registration, packet)
+    if preview is None or preview.get("provenance") != _PULSE_REVIEW_PROVENANCE:
+        return None
+    scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
+    opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+        state_dir=scope["state_dir"],
+        authorization_ref=scope["authorization_ref"],
+        pulse_key=preview["pulse_key"],
+        request_sha256=preview["request_sha256"],
+    )
+    if opened is None:
+        return None
+    _, cand = opened
+    dec = cand.decision_state
+    if not dec.decision_committed:
+        return None
+    chat_url: str | None = saved.chat_url
+    if chat_url is None and type(dec.chat_ref) is str and dec.chat_ref.startswith("chat:chatgpt:"):
+        cid = dec.chat_ref.removeprefix("chat:chatgpt:")
+        candidate_url = f"https://chatgpt.com/g/{saved.selection.project_id}/c/{cid}"
+        if saved.selection.chat_id(candidate_url) == cid:
+            chat_url = candidate_url
+    turn_ref = cdp_doorbell._local_project_turn_ref(saved.document, chat_url, saved.payload_sha256)
+    _write_project_wake(
+        txn,
+        packet,
+        replace(saved, phase="UI_TURN_OBSERVED", chat_url=chat_url, turn_ref=turn_ref),
+    )
+    return Result("BRAIN_CORRELATED", dec.status, _PULSE_WAIT_BRAIN_EVIDENCE, replayed=True)
+
+
 def _current_project_workflow_completion_demand(
     txn: _SQLiteTransaction, runtime: _RuntimeConfig, demand: DecisionDemand,
 ) -> bool:
@@ -9889,7 +10577,8 @@ def _current_project_issue_demand(txn: _SQLiteTransaction, runtime: _RuntimeConf
 def _project_launch_has_fresh_source(txn: _SQLiteTransaction, demand: DecisionDemand, cutover: str,
                                      issues: dict[str, IssueCreated | None], ef02_issues: dict[int, IssueCreated | None],
                                      source: Callable[[], GitHubEventSource], *,
-                                     issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] | None = None) -> bool:
+                                     issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] | None = None,
+                                     runtime: _RuntimeConfig | None = None) -> bool:
     if len(demand.coverage) != 1:
         return False
     coverage, = demand.coverage
@@ -9902,6 +10591,13 @@ def _project_launch_has_fresh_source(txn: _SQLiteTransaction, demand: DecisionDe
         stored, key, record, aliases = journal._read_execution_source(db, identity, txn.registration, row[0])
         _require(stored == identity and key == coverage.event_key and coverage.selector in aliases
                  and record["event"]["payload_sha256"] == coverage.payload_sha256, _LAUNCH_UNKNOWN)
+        if identity.kind == _PULSE_WAIT_BRAIN and demand.obligation == _PULSE_REVIEW_OBLIGATION:
+            # Local PULSE launch eligibility never uses GitHub timestamps or bypasses explicit owner scope.
+            return (
+                runtime is not None
+                and _PRODUCTION_REVIEW_CONFIG in runtime.raw
+                and _current_project_pulse_review_demand(txn, runtime, demand)
+            )
         if identity.kind == _ISSUE:
             creation = issues.get(demand.decision_id)
             _require(creation == _issue_record_event(record["event"], txn.registration).payload.creation,
@@ -10009,6 +10705,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
             if candidate_source is not None and candidate_source._authorized_issue_snapshots:
                 ef02_issue_snapshots.update(candidate_source._authorized_issue_snapshots)
+        if registration.project_only and _PRODUCTION_REVIEW_CONFIG in runtime.raw:
+            pulse_wait = _registered_result(lambda: _stage_project_pulse_reviews(chrome))
+            if waiting.code == "PROJECT_DECISION_WAITING" and pulse_wait.code != "PROJECT_DECISION_WAITING":
+                waiting = pulse_wait
         first_failure = waiting if registration.project_only and not _normal_source_wait(waiting, health) else None
         if not journal.path.exists():
             return waiting
@@ -10024,8 +10724,24 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                                            project_only=registration.project_only).fetchone() is None:
                 idle = waiting
                 # Historical Send reservations and staged Project drafts need no browser readback.
-                for _, _, saved in _unfinished_project_wakes(db, through=through) if has_wakes else ():
+                for _, frozen, saved in _unfinished_project_wakes(db, through=through) if has_wakes else ():
                     if registration.project_only and saved.phase == "SEND_RESERVED":
+                        if (_PRODUCTION_REVIEW_CONFIG in runtime.raw
+                                and saved._withdrawn_scope is None and saved.selection == selection
+                                and _is_pulse_project_packet(frozen)):
+                            if health.code == "CHROME_OWNED":
+                                break
+                            preview = _project_wake_preview(db, registration, frozen)
+                            if preview is not None and preview.get("provenance") == _PULSE_REVIEW_PROVENANCE:
+                                pr_scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
+                                opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+                                    state_dir=pr_scope["state_dir"],
+                                    authorization_ref=pr_scope["authorization_ref"],
+                                    pulse_key=preview["pulse_key"],
+                                    request_sha256=preview["request_sha256"],
+                                )
+                                if opened is not None and opened[1].decision_state.decision_committed:
+                                    break
                         continue
                     if saved.phase != "SEND_RESERVED" and not staged_project_draft(saved):
                         break
@@ -10087,13 +10803,19 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     and _current_project_ef02_demand(
                         txn, runtime, demand, checked, current_source,
                         issue_snapshots=ef02_issue_snapshots, allow_resolve=allow_resolve)
+                    and _current_project_pulse_review_demand(txn, runtime, demand)
                     and (cutover is None or _project_launch_has_fresh_source(
                         txn, demand, cutover, checked_issues, ef02_issues, current_source,
-                        issue_snapshots=ef02_issue_snapshots)))
+                        issue_snapshots=ef02_issue_snapshots, runtime=runtime)))
 
+        pulse_reconcile = []
         for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
             if registration.project_only and saved.phase == "SEND_RESERVED":
+                if (_PRODUCTION_REVIEW_CONFIG in runtime.raw
+                        and saved._withdrawn_scope is None and saved.selection == selection
+                        and _is_pulse_project_packet(frozen)):
+                    pulse_reconcile.append((frozen, saved))
                 continue
             if staged_project_draft(saved):
                 unfinished.append(saved)
@@ -10107,6 +10829,14 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     continue
             unfinished.append(saved)
 
+        remaining_pulse_reconcile = []
+        for frozen, saved in pulse_reconcile:
+            committed = _reconcile_committed_pulse_reservation(txn, runtime, frozen, saved)
+            if committed is not None:
+                return committed
+            remaining_pulse_reconcile.append((frozen, saved))
+        pulse_reconcile = remaining_pulse_reconcile
+
         for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
                                                        project_only=registration.project_only):
             demand = journal._read_decision_demand(db, decision_id)
@@ -10116,7 +10846,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if packet is not None and source_eligible(demand):
                 eligible.append((packet, None))
                 break
-        if not eligible:
+        if not eligible and not (pulse_reconcile and health.code == "CHROME_OWNED"):
             if not unfinished:
                 return waiting
             if registration.project_only or all(saved.phase == "SEND_RESERVED" for saved in unfinished):
@@ -10162,7 +10892,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         _require(process == data["chrome"]["process"], "CHROME_OBSERVATION_CHANGED")
         browser = (digest([data["chrome"]["scope"], initial[5]]), process, created)
         native_created = (_check_project_browser_generation(initial, created)
-                          if registration.project_only and eligible else None)
+                          if registration.project_only and (eligible or pulse_reconcile) else None)
 
         def guard_connected() -> None:
             _require(not chrome.stop(), "SUPERVISOR_STOPPED")
@@ -10199,6 +10929,16 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 return True
 
             options["close_guard"] = close_guard
+        pulse_reconcile_outcome = None
+        for frozen, saved in pulse_reconcile:
+            reconciled = _reconcile_project_wake(
+                txn, adapter, frozen, saved, guard, selection=selection, runtime=runtime,
+            )
+            if reconciled.status == "BRAIN_CORRELATED":
+                return reconciled
+            if pulse_reconcile_outcome is None:
+                pulse_reconcile_outcome = reconciled
+
         for index, (packet, saved) in enumerate(eligible):
             # A pinned document remains in its original custody, including on a temporary hold.
             unavailable = frozenset(document for decision_id, document in documents.items()
@@ -10207,7 +10947,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if index and not registration.project_only:
                 guard()
             outcome = _deliver_project_wake(txn, adapter, selection, packet, saved, guard,
-                                            browser, has_wakes, unavailable, **options)
+                                            browser, has_wakes, unavailable, runtime=runtime, **options)
             if outcome.status != "HOLD":
                 return outcome
             if registration.project_only:
@@ -10225,6 +10965,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             else:
                 documents.pop(packet.decision_id, None)
 
+        if not eligible and pulse_reconcile_outcome is not None:
+            return pulse_reconcile_outcome
         return report_unfinished(unfinished, outcome)
 
 
@@ -10263,6 +11005,8 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
             continue
         if identity.kind == _WORKFLOW_COMPLETED and context["decision"]["obligation"] != _WORKFLOW_COMPLETED_OBLIGATION:
             continue
+        if identity.kind == _PULSE_WAIT_BRAIN and context["decision"]["obligation"] != _PULSE_REVIEW_OBLIGATION:
+            continue
         if identity.kind == _ISSUE and context["decision"]["obligation"] != _PROJECT_ISSUE_OBLIGATION:
             continue  # Keep Issue coverage out of existing EF02 preview commitments.
         stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
@@ -10272,6 +11016,10 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
         _require(event_key == coverage.event_key and coverage.selector in aliases
                  and record["event"]["payload_sha256"] == coverage.payload_sha256, "DECISION_SOURCE_UNVERIFIED")
         proof = _decode_unique(stored[0])
+        if identity.kind == _PULSE_WAIT_BRAIN:
+            _require(Journal._read_execution_request(db, packet.execution_id) == _pulse_review_request(identity),
+                     "DECISION_EXECUTION_SCOPE_UNPROVEN")
+            return _pulse_preview_from_proof(proof)
         if identity.kind == _WORKFLOW_COMPLETED:
             _require(Journal._read_execution_request(db, packet.execution_id) == _workflow_completion_request(identity),
                      "DECISION_EXECUTION_SCOPE_UNPROVEN")
@@ -10361,8 +11109,15 @@ def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, sa
                            observed: cdp_doorbell.LocalUISendResult) -> None:
     direct_reservation = saved.selection.direct_project and saved.payload_sha256 is not None
     if observed.chat_url is None:
+        pulse_reconciled = (
+            observed.code == _UI_TURN_RECONCILED
+            and isinstance(observed.assistant_decision, cdp_doorbell.ProjectAssistantObservation)
+            and observed.assistant_decision.verified_by_doorbell
+            and observed.assistant_decision.document == saved.document
+        )
         _require(saved.phase == "SEND_RESERVED" and direct_reservation and saved.native_staging
-                 and observed.staged is True and observed.code == _UI_TURN_OBSERVED and not saved.prior_refs
+                 and ((observed.staged is True and observed.code == _UI_TURN_OBSERVED) or pulse_reconciled)
+                 and not saved.prior_refs
                  and observed.turn_ref == cdp_doorbell._local_project_turn_ref(
                      saved.document, None, saved.payload_sha256), "PROJECT_USER_TURN_UNVERIFIED")
         _write_project_wake(txn, packet, replace(saved, phase="UI_TURN_OBSERVED", turn_ref=observed.turn_ref))
@@ -10421,6 +11176,10 @@ _PROJECT_NATIVE_READBACK_FAILURES = frozenset({
     "EXACT_CHAT_CDP_TARGET_UNPROVEN", "TARGET_PAGE_CHANGED", "PROJECT_CDP_UNAVAILABLE",
     "PROJECT_POST_SEND_PAGE_MISSING", "PROJECT_POST_SEND_CONTEXT_CHANGED", "PROJECT_POST_SEND_ROUTE_UNPROVEN",
     "PROJECT_POST_SEND_CLOCK_UNPROVEN", "PROJECT_POST_SEND_DOCUMENT_CHANGED", "PROJECT_POST_SEND_CONVERSATION_CHANGED",
+    "PULSE_RESPONSE_PENDING", "PULSE_RESPONSE_ERROR", "PULSE_RESPONSE_INVALID",
+    "PULSE_RESPONSE_REQUEST_MISMATCH", "PULSE_RESPONSE_RESERVATION_MISMATCH",
+    "PULSE_RESPONSE_CONFLICT", "PULSE_RESPONSE_TOO_LARGE", "PULSE_RESPONSE_UNSTABLE",
+    "PULSE_RESPONSE_UNPROVEN",
     *_PROJECT_NATIVE_CLICK_FAILURES,
 })
 _PROJECT_WAKE_PHASE_OUTCOMES = {
@@ -10626,17 +11385,30 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                           guard: Callable[[], None], browser: tuple[str, str, int],
                           has_wakes: bool, documents: frozenset[str], *,
                           guard_connected: Callable[[], None] | None = None,
-                          close_guard: Callable[[], bool] | None = None) -> Result:
+                          close_guard: Callable[[], bool] | None = None,
+                          runtime: _RuntimeConfig | None = None) -> Result:
     evidence = txn.registration.evidence_type
     project_only = txn.registration.project_only
     replayed = saved is not None
+    is_pulse = _is_pulse_project_packet(packet)
+    pulse_preview = _project_wake_preview(txn.connection, txn.registration, packet) if is_pulse else None
+    if is_pulse:
+        evidence = _PULSE_WAIT_BRAIN_EVIDENCE
+        _require(pulse_preview is not None and pulse_preview.get("provenance") == _PULSE_REVIEW_PROVENANCE,
+                 "PULSE_EVIDENCE_INSUFFICIENT")
     _require(saved is None or saved.phase == "PRE_SEND", "PROJECT_RESERVATION_INVALID")
     if saved is None:
         formatter = (_ProjectDoorbell.compact_for_packet if project_only and selection.direct_project
                      else _ProjectDoorbell.for_packet)
-        request = formatter(replace(txn.registration.binding, chat_url=selection.project_url),
-                            selection, _ProjectReservation.id_for(packet, selection), packet,
-                            continuation=_project_wake_preview(txn.connection, txn.registration, packet))
+        preview = pulse_preview if is_pulse else _project_wake_preview(txn.connection, txn.registration, packet)
+        try:
+            request = formatter(replace(txn.registration.binding, chat_url=selection.project_url),
+                                selection, _ProjectReservation.id_for(packet, selection), packet,
+                                continuation=preview)
+        except RuntimeHold as exc:
+            if is_pulse:
+                return Result("HOLD", _safe_code(exc, "PULSE_EVIDENCE_INSUFFICIENT"), evidence, replayed=replayed)
+            raise
         saved = _ProjectReservation(selection, "PRE_SEND", payload_sha256=bytes_digest(request.canonical_bytes))
         _write_project_wake(txn, packet, saved, start=True, create_table=not has_wakes)
     else:
@@ -10740,6 +11512,7 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
         update(phase="SEND_RESERVED")
 
     receipt_status: cdp_doorbell._ProjectReceiptStatus | None = None
+    pulse_close_allowed = False
 
     def record_receipt_status(status: cdp_doorbell._ProjectReceiptStatus) -> None:
         nonlocal receipt_status
@@ -10751,7 +11524,10 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             surface = inspect()
             _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
 
-            ownership = {"_receipt": (fresh_tab, record_receipt_status)} if fresh_tab is not None else {}
+            if is_pulse:
+                ownership = {"pulse_return": (pulse_preview["request_sha256"], request.event_key)}
+            else:
+                ownership = {"_receipt": (fresh_tab, record_receipt_status)} if fresh_tab is not None else {}
             try:
                 with timing("NATIVE_SEND") as (note_step, finish):
                     timed = {"note_step": note_step} if note_step is not None else {}
@@ -10759,7 +11535,29 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                         **args, **timed, **ownership, before_stage=lambda: update(native_staging=True),
                         before_send=before_send, document=surface.document, resume_draft=saved.native_staging,
                         unavailable_documents=documents)
-                    if outcome.code == _UI_TURN_OBSERVED:
+                    if is_pulse:
+                        if (outcome.code == _UI_TURN_OBSERVED
+                                and isinstance(outcome.assistant_decision, cdp_doorbell.ProjectAssistantObservation)
+                                and outcome.assistant_decision.verified_by_doorbell):
+                            intake = _commit_pulse_brain_decision(
+                                runtime, pulse_preview, request.event_key, outcome.assistant_decision,
+                            )
+                            if not intake.decision_committed:
+                                if finish is not None:
+                                    finish("RETURNED")
+                                return Result("UNKNOWN_EFFECT", intake.reason, evidence, replayed=replayed)
+                            _complete_project_wake(txn, packet, saved, outcome)
+                            pulse_close_allowed = True
+                            if note_step is not None:
+                                note_step("T12_UI_FINISHED")
+                                finish("UI_TURN_OBSERVED")
+                            return Result("BRAIN_CORRELATED", intake.status, evidence, replayed=replayed)
+                        if outcome.code == _UI_TURN_OBSERVED:
+                            # Never accept generic UI_TURN_OBSERVED without actual verified decision bytes.
+                            if finish is not None:
+                                finish("PULSE_RESPONSE_UNPROVEN")
+                            return Result("UNKNOWN_EFFECT", "PULSE_RESPONSE_UNPROVEN", evidence, replayed=replayed)
+                    elif outcome.code == _UI_TURN_OBSERVED:
                         _complete_project_wake(txn, packet, saved, outcome)
                         if note_step is not None:
                             note_step("T12_UI_FINISHED")
@@ -10779,7 +11577,14 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                 return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                               outcome.code, evidence, replayed=replayed)
             finally:
-                if receipt_status is not None and fresh_tab is not None:
+                if is_pulse:
+                    if pulse_close_allowed and fresh_tab is not None and close_guard is not None:
+                        with timing("TAB_CLOSE") as (note_step, finish):
+                            status = adapter._cleanup_project_tab(
+                                binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,
+                                revalidate=close_guard, note_step=note_step)
+                            finish(status)
+                elif receipt_status is not None and fresh_tab is not None:
                     status: str = receipt_status
                     if status == "RECEIVED":
                         with timing("TAB_CLOSE") as (note_step, finish):
@@ -10797,17 +11602,27 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
 def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter,
                             packet: ContinuityPacket, saved: _ProjectReservation, guard: Callable[[], None], *,
                             selection: ProjectSelection | None = None,
-                            diagnostic: _ProjectWakeDiagnostic | None = None) -> Result:
-    evidence = txn.registration.evidence_type
+                            diagnostic: _ProjectWakeDiagnostic | None = None,
+                            runtime: _RuntimeConfig | None = None) -> Result:
+    is_pulse = _is_pulse_project_packet(packet)
+    evidence = _PULSE_WAIT_BRAIN_EVIDENCE if is_pulse else txn.registration.evidence_type
     if saved.phase != "SEND_RESERVED":
         return Result("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", evidence, replayed=True)
     try:
         _require(saved._withdrawn_scope is None, "PROJECT_RESERVATION_SCOPE_CHANGED")
         if saved.selection.account_id is None and selection is not None:
             _require(selection.identity() == saved.selection.identity(), "PROJECT_RESERVATION_SCOPE_CHANGED")
+        if is_pulse:
+            committed = _reconcile_committed_pulse_reservation(txn, runtime, packet, saved)
+            if committed is not None:
+                return committed
         request = _project_request(txn.connection, txn.registration, packet, saved)
         _require(saved.payload_sha256 is None or saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                  "PROJECT_PAYLOAD_CHANGED")
+        pulse_preview = _project_wake_preview(txn.connection, txn.registration, packet) if is_pulse else None
+        if is_pulse:
+            _require(pulse_preview is not None and pulse_preview.get("provenance") == _PULSE_REVIEW_PROVENANCE,
+                     "PULSE_EVIDENCE_INSUFFICIENT")
         if (saved.payload_sha256 is not None and saved.selection.chat_route_alias is None and selection is not None
                 and selection.identity() == saved.selection.identity() and selection.chat_route_alias is not None):
             # A later owner-pinned alias expands only the read of the already reserved document.
@@ -10819,11 +11634,33 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
         with timing as (note_step, finish):
             timed = ({"reserved_payload_sha256": saved.payload_sha256, "note_step": note_step}
                      if note_step is not None else {})
+            if is_pulse:
+                timed["pulse_return"] = (pulse_preview["request_sha256"], request.event_key)
             outcome = adapter.project_decision_ui(
                 binding=replace(request.binding, chat_url=saved.selection.project_url), selection=saved.selection,
                 message=request.canonical_bytes.decode("ascii"), revalidate=guard, observe=True,
                 document=saved.document, known_url=saved.chat_url, prior_refs=saved.prior_refs, **timed)
-            if outcome.code == _UI_TURN_RECONCILED:
+            if is_pulse:
+                if (outcome.code == _UI_TURN_RECONCILED
+                        and isinstance(outcome.assistant_decision, cdp_doorbell.ProjectAssistantObservation)
+                        and outcome.assistant_decision.verified_by_doorbell):
+                    intake = _commit_pulse_brain_decision(
+                        runtime, pulse_preview, request.event_key, outcome.assistant_decision,
+                    )
+                    if not intake.decision_committed:
+                        if finish is not None:
+                            finish("RETURNED")
+                        return Result("UNKNOWN_EFFECT", intake.reason, evidence, replayed=True)
+                    _complete_project_wake(txn, packet, saved, outcome)
+                    if note_step is not None:
+                        note_step("T12_UI_FINISHED")
+                        finish("UI_TURN_OBSERVED")
+                    return Result("BRAIN_CORRELATED", intake.status, evidence, replayed=True)
+                if outcome.code == _UI_TURN_RECONCILED:
+                    if finish is not None:
+                        finish("RETURNED")
+                    return Result("UNKNOWN_EFFECT", "PULSE_RESPONSE_UNPROVEN", evidence, replayed=True)
+            elif outcome.code == _UI_TURN_RECONCILED:
                 _complete_project_wake(txn, packet, saved, outcome)
                 if note_step is not None:
                     note_step("T12_UI_FINISHED")
@@ -13249,7 +14086,7 @@ def _target_key(entry: object) -> tuple[str, Path | str]:
 
 def _normal_source_wait(result: Result, chrome: Result) -> bool:
     return (result.code == chrome.code or result.status in (
-        "ACK", "UI_TURN_OBSERVED", "USER_TURN_AUTHENTICATED", "HOLD_DEPENDENCY")
+        "ACK", "UI_TURN_OBSERVED", "USER_TURN_AUTHENTICATED", "BRAIN_CORRELATED", "HOLD_DEPENDENCY")
         or result.code in ("NO_EVENT", "MISSING_GRANT", "PRELOAD_DRAFT_PRESENT", "PRELOAD_SURFACE_UNPROVEN")
         or result.code in ("PROJECT_DECISION_WAITING", "WORKFLOW_COMPLETION_BEFORE_CUTOVER")
         or result.code.startswith("EXACT_CHAT_"))

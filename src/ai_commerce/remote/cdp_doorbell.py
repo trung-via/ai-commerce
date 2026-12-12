@@ -10,8 +10,9 @@ continues to return UNKNOWN and holds the event against blind replay.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -576,6 +577,136 @@ _PROJECT_HAS_DRAFT = r"""
 """
 
 _PROJECT_DRAFT_PRESENT = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + "return hasDraft(); }"
+
+_PULSE_DECISIONS = frozenset({"APPROVE_DIRECTIVE", "REVISE", "HOLD", "STOP"})
+_PULSE_RESPONSE_MAX_BYTES = 8192
+_PULSE_RATIONALE_MAX_CHARS = 4096
+_ASSISTANT_OBSERVATION_TOKEN = object()
+
+_PROJECT_ASSISTANT_DECISION = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + r"""
+ const find = (selector, root = document) => [...root.querySelectorAll(selector)];
+ const elVisible = el => {
+   if (!el.getClientRects().length || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+   for (let node = el; node; node = node.parentElement) {
+     const style = getComputedStyle(node);
+     if (style.visibility !== 'visible' || style.opacity === '0' || style.contentVisibility === 'hidden')
+       return false;
+   }
+   return true;
+ };
+ const readbackOnly = args.reservedNewChat === true && args.project && args.directProject;
+ const pinnedReadback = readbackOnly && args.pinnedNativeReadback === true;
+ if (!args.documentClock || document.readyState !== 'complete' ||
+     document.querySelectorAll('*').length > 20000 ||
+     (!pinnedReadback && args.reservedNewChat && (!args.directProject || !args.project || !directProjectChat())) ||
+     !sameDocument() || (pinnedReadback ? location.origin !== 'https://chatgpt.com' :
+       !sameRoute() || !projectMatches()) || !accountMatches() ||
+     surfaceBlocked(readbackOnly)) return {status: 'SURFACE_UNPROVEN'};
+ const role = '[data-message-author-role]';
+ const userSel = '[data-message-author-role="user"]';
+ const assistantSel = '[data-turn="assistant"], [data-message-author-role="assistant"]';
+ const excluded = 'form, nav, header, aside, button, [role="toolbar"], [contenteditable], [role="textbox"]';
+ const sendFailure = '[data-testid*="send-error" i], [data-testid="retry-send-button"]';
+ const failure = sendFailure + ', [data-testid*="stream-error" i], ' +
+   '[data-testid*="response-error" i], [data-testid="conversation-turn-error"], [data-testid="retry-button"], ' +
+   '[data-testid="retry-response-button"], [data-state="error"], [data-state="cancelled"], [data-message-status="error"]';
+ const progress = '[aria-busy="true"], [role="progressbar"], [data-is-thinking="true"], ' +
+   '[data-is-streaming="true"], [data-state="thinking"], [data-state="running"], .result-streaming, ' +
+   '[data-testid*="thinking" i], [data-testid*="tool-call" i]';
+ const stop = args.stop + ', [data-testid="stop-generating-button"], [data-testid="stop-streaming-button"], ' +
+   'button[aria-label="Stop generating" i], button[aria-label="Stop streaming" i], ' +
+   'button[aria-label="Dừng tạo"], button[aria-label="Dừng tạo phản hồi"]';
+ const shows = (root, selector) => (root.matches(selector) && elVisible(root)) || find(selector, root).some(elVisible);
+ const nodes = document.querySelectorAll(`main ${role}, main [data-user-message-bubble]`);
+ if (nodes.length > 4096) return {status: 'SURFACE_UNPROVEN'};
+ const userFound = [...nodes].filter(el => {
+   if (args.reservedNewChat) {
+     if (!el.matches('[data-user-message-bubble]') && el.matches(userSel) &&
+         el.querySelector('[data-user-message-bubble]')) return false;
+     return competingText(el);
+   }
+   if (el.matches('[data-user-message-bubble]') && !el.matches(role) && el.closest(userSel)) return false;
+   return competingText(el);
+ });
+ if (userFound.length === 0) return {status: 'NO_USER_TURN'};
+ if (userFound.length > 1) return {status: 'AMBIGUOUS_USER_TURN'};
+ const userTurn = userFound[0];
+ if (!elVisible(userTurn) || !equivalent(userTurn)) return {status: 'NO_USER_TURN'};
+ const userAnchor = userTurn.closest('[data-turn="user"], [data-message-author-role="user"]') || userTurn;
+ const composerForms = new Set(find(args.composer).map(el => el.closest('form')).filter(Boolean));
+ const sendFailed = [...composerForms].some(form => shows(form, sendFailure)) ||
+   find('main :is(' + sendFailure + ')').some(el => elVisible(el) && !el.closest(assistantSel + ', nav, header, aside'));
+ if (sendFailed) return {status: 'RESPONSE_ERROR'};
+ const activeStop = find(stop).some(el =>
+   elVisible(el) && !el.closest(assistantSel + ', nav, header, aside') &&
+   !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+ if (activeStop) return {status: 'STREAMING'};
+ const turns = new Map();
+ for (const el of find('main :is(' + assistantSel + ')')) {
+   if (!elVisible(el) || el.closest(excluded)) continue;
+   const turn = el.closest('[data-turn="assistant"]') || el;
+   if (turn === userAnchor || !(userAnchor.compareDocumentPosition(turn) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+   if (!turns.has(turn) || el.matches('[data-message-author-role="assistant"]')) turns.set(turn, el);
+ }
+ const following = [...turns];
+ if (following.length === 0) return {status: 'NO_ASSISTANT_TURN'};
+ if (following.length > 1) return {status: 'AMBIGUOUS_ASSISTANT_TURN'};
+ const [turn, el] = following[0];
+ if (shows(turn, failure)) return {status: 'RESPONSE_ERROR'};
+ if (shows(turn, progress)) return {status: 'STREAMING'};
+ const text = (el.innerText ?? el.textContent ?? '').replace(/\r\n/g, '\n').trim();
+ if (!text) return {status: 'NO_ASSISTANT_TURN'};
+ if (text.length > 8192) return {status: 'RESPONSE_TOO_LARGE'};
+ return {status: 'COMPLETE', text};
+}"""
+
+
+def parse_pulse_assistant_response(
+    raw_text: object, *, expected_request_sha256: str, expected_reservation_id: str,
+) -> tuple[str, str, bytes, str]:
+    """Fail-closed parser for a single bounded PULSE Review JSON assistant reply."""
+    if type(raw_text) is not str:
+        raise ValueError("PULSE_RESPONSE_INVALID")
+    trimmed = raw_text.strip()
+    if not trimmed:
+        raise ValueError("PULSE_RESPONSE_INVALID")
+    try:
+        raw_bytes = trimmed.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("PULSE_RESPONSE_INVALID") from None
+    if len(raw_bytes) > _PULSE_RESPONSE_MAX_BYTES:
+        raise ValueError("PULSE_RESPONSE_TOO_LARGE")
+
+    def unique_pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("PULSE_RESPONSE_INVALID")
+            out[k] = v
+        return out
+
+    def reject_constant(_value):
+        raise ValueError("PULSE_RESPONSE_INVALID")
+
+    try:
+        parsed = json.loads(trimmed, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+    except ValueError:
+        raise ValueError("PULSE_RESPONSE_INVALID") from None
+    if (type(parsed) is not dict
+            or set(parsed.keys()) != {"request_sha256", "reservation_id", "decision", "rationale"}):
+        raise ValueError("PULSE_RESPONSE_INVALID")
+    if parsed["request_sha256"] != expected_request_sha256:
+        raise ValueError("PULSE_RESPONSE_REQUEST_MISMATCH")
+    if parsed["reservation_id"] != expected_reservation_id:
+        raise ValueError("PULSE_RESPONSE_RESERVATION_MISMATCH")
+    decision = parsed["decision"]
+    if type(decision) is not str or decision not in _PULSE_DECISIONS:
+        raise ValueError("PULSE_RESPONSE_INVALID")
+    rationale = parsed["rationale"]
+    if (type(rationale) is not str or "\x00" in rationale
+            or not (0 < len(rationale.strip()) <= _PULSE_RATIONALE_MAX_CHARS)):
+        raise ValueError("PULSE_RESPONSE_INVALID")
+    return decision, rationale.strip(), raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
 
 _PROJECT_PROMPT_RECEIVED = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + r"""
  const assistant = '[data-turn="assistant"], [data-message-author-role="assistant"]';
@@ -1502,11 +1633,36 @@ def diagnose_authenticated_wake(
 
 
 @dataclass(frozen=True, repr=False)
+class ProjectAssistantObservation:
+    """Owner-local bounded observation of a single correlated PULSE assistant JSON reply.
+
+    Minted only by LocalChromeDoorbellAdapter after exact-page user-turn
+    correlation, completion/no-stream/no-error verification, strict JSON
+    parsing, and stable repeat read. Never claims private authentication.
+    """
+    request_sha256: str
+    reservation_id: str
+    decision: Literal["APPROVE_DIRECTIVE", "REVISE", "HOLD", "STOP"]
+    rationale: str
+    assistant_bytes: bytes
+    assistant_sha256: str
+    document: str
+    chat_url: str | None
+    turn_ref: str
+    _token: object = field(default=None, repr=False, compare=False)
+
+    @property
+    def verified_by_doorbell(self) -> bool:
+        return self._token is _ASSISTANT_OBSERVATION_TOKEN
+
+
+@dataclass(frozen=True, repr=False)
 class LocalUISendResult:
     code: str
     staged: bool = False  # Project delivery sets this once Send may have been invoked.
     turn_ref: str | None = None
     chat_url: str | None = None
+    assistant_decision: ProjectAssistantObservation | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -1694,6 +1850,7 @@ class LocalChromeDoorbellAdapter:
                             note_step: Callable[[str], None] | None = None,
                             revalidate_connected: Callable[[], None] | None = None,
                             native_send: bool = False,
+                            pulse_return: tuple[str, str] | None = None,
                             _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
                             _attached_browser=None,
                             _receipt: tuple[_FreshProjectTab, Callable[[_ProjectReceiptStatus], None]] | None = None,
@@ -1712,6 +1869,12 @@ class LocalChromeDoorbellAdapter:
                 or (native_send and before_send is not None and before_stage is None)
                 or (before_send is not None and not self.allow_submit)):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+        if pulse_return is not None:
+            if (type(pulse_return) is not tuple or len(pulse_return) != 2
+                    or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None for v in pulse_return)
+                    or _receipt is not None
+                    or capture is not None):
+                return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         reserved_new_chat = selection.direct_project and reserved_payload_sha256 is not None
         if reserved_new_chat and (prior_refs or reserved_payload_sha256 != hashlib.sha256(
                 message.encode("ascii")).hexdigest()):
@@ -1831,6 +1994,14 @@ class LocalChromeDoorbellAdapter:
                         revalidate()
                         if pinned_native_witness(sent_page) != (identity, clock):
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        if pulse_return is not None:
+                            current_url = sent_page.url
+                            chat_id = chat_id_for(current_url)
+                            if chat_id is not None:
+                                canonical = f"https://chatgpt.com/g/{selection.project_id}/c/{chat_id}"
+                                if ref == _EXACT_BUBBLE_WITHOUT_REF:
+                                    ref = _local_project_turn_ref(identity, canonical, reserved_payload_sha256)
+                                return (sent_page, current_url, identity, canonical, ref), False
                         return (sent_page, None, identity, None, ref), False
 
                     pages = [(page, page.url) for page in context.pages]
@@ -1902,6 +2073,23 @@ class LocalChromeDoorbellAdapter:
                                 matches.append((page, url, identity, read_args["canonicalChatUrl"], ref))
                             else:
                                 unverified_alias = True
+                    if pulse_return is not None and observe and reserved_new_chat and known_url is None and not matches:
+                        # Bounded read-only observe of a reserved PULSE document still at project home.
+                        for page, url in pages:
+                            if url != start_url:
+                                continue
+                            identity, clock = witness(page, url)
+                            if identity != document:
+                                continue
+                            read_args = {**args, "documentClock": clock, "pinnedNativeReadback": True}
+                            ref = page.evaluate(_EXISTING_USER_TURN, read_args)
+                            if ref == "AMBIGUOUS PROJECT TURN":
+                                raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                            if ref == _EXACT_BUBBLE_WITHOUT_REF:
+                                ref = _local_project_turn_ref(identity, None, reserved_payload_sha256)
+                            if type(ref) is str and _UI_TURN_REF.fullmatch(ref) and ref not in prior_refs:
+                                if witness(page, url) == (identity, clock):
+                                    matches.append((page, None, identity, None, ref))
                     revalidate()
                     current_pages = [(page, page.url) for page in context.pages]
                     if sent_page is not None:
@@ -1919,6 +2107,57 @@ class LocalChromeDoorbellAdapter:
                     record("T10_EXACT_USER")
                     return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
 
+                def sample_pulse_decision(result, *, sent_page=None):
+                    expected_req_sha, expected_res_id = pulse_return
+                    p_page, p_url, p_identity, p_chat_url, _ = result
+                    use_pinned = p_chat_url is None or (reserved_new_chat and native_send and p_page is sent_page)
+                    if use_pinned:
+                        wit_id, wit_clock = pinned_native_witness(p_page)
+                        if wit_id != p_identity:
+                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        read_args = {**args, "documentClock": wit_clock, "pinnedNativeReadback": True}
+                    else:
+                        proof = witness(p_page, p_url, sent=p_page is sent_page)
+                        if proof is None:
+                            return "PENDING", "PULSE_RESPONSE_PENDING"
+                        wit_id, wit_clock = proof
+                        if wit_id != p_identity:
+                            raise ValueError("TARGET_PAGE_CHANGED")
+                        read_args = {**args, "url": p_url, "documentClock": wit_clock,
+                                     "canonicalChatUrl": p_chat_url}
+                    raw = p_page.evaluate(_PROJECT_ASSISTANT_DECISION, read_args)
+                    if type(raw) is not dict or type(raw.get("status")) is not str:
+                        return "PENDING", "PULSE_RESPONSE_PENDING"
+                    status = raw["status"]
+                    if status in ("STREAMING", "NO_ASSISTANT_TURN"):
+                        return "PENDING", "PULSE_RESPONSE_PENDING"
+                    if status == "RESPONSE_ERROR":
+                        return "TERMINAL", "PULSE_RESPONSE_ERROR"
+                    if status == "AMBIGUOUS_ASSISTANT_TURN":
+                        return "TERMINAL", "PULSE_RESPONSE_CONFLICT"
+                    if status == "AMBIGUOUS_USER_TURN":
+                        return "TERMINAL", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"
+                    if status == "RESPONSE_TOO_LARGE":
+                        return "TERMINAL", "PULSE_RESPONSE_TOO_LARGE"
+                    if status != "COMPLETE":
+                        return "PENDING", "PROJECT_USER_TURN_UNVERIFIED"
+                    try:
+                        parsed = parse_pulse_assistant_response(
+                            raw.get("text"),
+                            expected_request_sha256=expected_req_sha,
+                            expected_reservation_id=expected_res_id,
+                        )
+                    except ValueError as exc:
+                        return "TERMINAL", str(exc)
+                    revalidate()
+                    if use_pinned:
+                        if pinned_native_witness(p_page) != (wit_id, wit_clock):
+                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    else:
+                        if witness(p_page, p_url, sent=p_page is sent_page) != (wit_id, wit_clock):
+                            return "PENDING", "PULSE_RESPONSE_UNSTABLE"
+                    return "COMPLETE", parsed
+
                 def observe_turn(code, *, wait, sent_page=None, receipt=None, receipt_baseline=None,
                                  stream_received=None):
                     timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
@@ -1929,6 +2168,94 @@ class LocalChromeDoorbellAdapter:
                     unverified_alias = False
                     strict_proof = strict_error = previous = None
                     receipt_status: _ProjectReceiptStatus = "WAIT_USER_RECEIPT"
+                    if pulse_return is not None:
+                        expected_req_sha, expected_res_id = pulse_return
+                        last_pending: tuple[str, str | None, str | None] | None = None
+                        while True:
+                            result, unverified_alias = correlate(sent_page)
+                            if result is not None:
+                                if observed is not None and observed != result:
+                                    # Allow a direct-project sent page to transition cleanly from project home to its canonical chat URL on the same pinned document.
+                                    same_doc_nav = (
+                                        observed[0] is result[0]
+                                        and observed[2] == result[2]
+                                        and observed[3] is None
+                                        and result[3] is not None
+                                    )
+                                    if not same_doc_nav:
+                                        return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
+                                observed = result
+                                _, _, p_identity, p_chat_url, p_ref = result
+                                final_ref = (p_ref if p_chat_url is not None
+                                             else _local_project_turn_ref(p_identity, None, reserved_payload_sha256))
+                                kind, detail = sample_pulse_decision(result, sent_page=sent_page)
+                                if kind == "TERMINAL":
+                                    return LocalUISendResult(detail, staged=possible_send,
+                                                             chat_url=p_chat_url, turn_ref=final_ref)
+                                if kind == "COMPLETE":
+                                    if wait:
+                                        remaining = deadline - time.monotonic()
+                                        if remaining <= 0:
+                                            last_pending = ("PULSE_RESPONSE_PENDING", p_chat_url, final_ref)
+                                            break
+                                        time.sleep(min(_PROJECT_POLL_SECONDS, remaining))
+                                    confirmed, _ = correlate(sent_page)
+                                    if confirmed != result:
+                                        if confirmed is not None:
+                                            same_doc_nav = (
+                                                confirmed[0] is result[0]
+                                                and confirmed[2] == result[2]
+                                                and result[3] is None
+                                                and confirmed[3] is not None
+                                            )
+                                            if not same_doc_nav:
+                                                return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
+                                                                         staged=possible_send)
+                                        if not wait:
+                                            return LocalUISendResult("PULSE_RESPONSE_UNSTABLE", staged=possible_send,
+                                                                     chat_url=p_chat_url, turn_ref=final_ref)
+                                        last_pending = ("PULSE_RESPONSE_UNSTABLE", p_chat_url, final_ref)
+                                    else:
+                                        kind2, detail2 = sample_pulse_decision(confirmed, sent_page=sent_page)
+                                        if kind2 == "COMPLETE" and detail2 == detail:
+                                            decision_val, rationale_val, raw_bytes, raw_sha = detail
+                                            obs = ProjectAssistantObservation(
+                                                request_sha256=expected_req_sha,
+                                                reservation_id=expected_res_id,
+                                                decision=decision_val,
+                                                rationale=rationale_val,
+                                                assistant_bytes=raw_bytes,
+                                                assistant_sha256=raw_sha,
+                                                document=p_identity,
+                                                chat_url=p_chat_url,
+                                                turn_ref=final_ref,
+                                                _token=_ASSISTANT_OBSERVATION_TOKEN,
+                                            )
+                                            record("T10_EXACT_USER")
+                                            return LocalUISendResult(
+                                                code, staged=possible_send, chat_url=p_chat_url,
+                                                turn_ref=final_ref, assistant_decision=obs,
+                                            )
+                                        if kind2 == "TERMINAL":
+                                            return LocalUISendResult(detail2, staged=possible_send,
+                                                                     chat_url=p_chat_url, turn_ref=final_ref)
+                                        if not wait:
+                                            return LocalUISendResult("PULSE_RESPONSE_UNSTABLE", staged=possible_send,
+                                                                     chat_url=p_chat_url, turn_ref=final_ref)
+                                        last_pending = ("PULSE_RESPONSE_UNSTABLE", p_chat_url, final_ref)
+                                else:
+                                    last_pending = (detail, p_chat_url, final_ref)
+                            if not wait or time.monotonic() >= deadline:
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining > 0:
+                                time.sleep(min(_PROJECT_POLL_SECONDS, remaining))
+                        if last_pending is not None:
+                            return LocalUISendResult(last_pending[0], staged=possible_send,
+                                                     chat_url=last_pending[1], turn_ref=last_pending[2])
+                        failure = ("PROJECT_ALIAS_RECONCILE_REQUIRED" if unverified_alias
+                                   else "PROJECT_USER_TURN_UNVERIFIED")
+                        return LocalUISendResult(failure, staged=possible_send)
                     while sent_page is None or time.monotonic() < deadline:
                         if receipt is not None:
                             # A lifecycle receipt permits cleanup, not durable USER closure.

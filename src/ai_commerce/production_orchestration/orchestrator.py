@@ -48,18 +48,43 @@ from ai_commerce.production_runtime.state_machine import (
     AuthorityReceipt,
     Event as PulseEvent,
     EventKind as PulseEventKind,
+    LOCAL_WAKEHUB_CORRELATED_VERIFIER_REF,
     State as PulseState,
     TransitionError,
     VerificationContext,
     transition as pulse_transition,
+)
+from ai_commerce.remote.cdp_doorbell import (
+    ProjectAssistantObservation,
+    parse_pulse_assistant_response,
 )
 
 from .contracts import (
     A03PackageHandoff, A04PulseHandoff, BrainDecisionIntakeResult, CONSUMER_ROUTES,
     LocalAuthorization, LocalBrainDecisionInput, LocalHandoff, OrchestrationError,
     ProductionStageCompleted, ProductionStageDispatched, ProductionStageReceipt,
-    Provenance, RouteAuthorization, StageSpec, bytes_digest, canonical_bytes, digest, require,
+    Provenance, RouteAuthorization, StageSpec, _text, bytes_digest, canonical_bytes, digest, require,
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PulseWaitBrainCandidate:
+    """Verified committed local W2 WAIT_BRAIN stage discovered from production.sqlite."""
+    pulse_key: str
+    journey_id: str
+    cycle_id: str
+    job_id: str
+    attempt: int
+    source_sha: str
+    logical_identity: str
+    directive_version: int
+    directive_sha256: str
+    directive_freeform: str
+    request_sha256: str
+    request_raw: bytes
+    request_data: dict
+    decision_state: BrainDecisionIntakeResult
+    grant: LocalAuthorization
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -272,6 +297,31 @@ class ProductionPipelineOrchestrator:
         except BaseException:
             db.rollback()
             raise
+        finally:
+            db.close()
+
+    @contextmanager
+    def _read_database(self):
+        require(self._state_dir is not None, "STATE_DIR_REQUIRED")
+        db_file = self._state_dir / "production.sqlite"
+        if not db_file.exists():
+            raise OrchestrationError("JOURNAL_ABSENT")
+        path = ledger_path(db_file, create=False)
+        try:
+            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+        except sqlite3.Error:
+            raise OrchestrationError("JOURNAL_UNAVAILABLE") from None
+        db.row_factory = sqlite3.Row
+        try:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            require(version == 1, "JOURNAL_SCHEMA_VERSION")
+            yield db
+        except sqlite3.Error:
+            raise OrchestrationError("JOURNAL_INVALID") from None
+        except OrchestrationError:
+            raise
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise OrchestrationError("JOURNAL_RECORD_INVALID") from None
         finally:
             db.close()
 
@@ -1611,23 +1661,31 @@ class ProductionPipelineOrchestrator:
         return local_path(self._state_dir / "pulse-brain-decisions" / key[:32])
 
     @staticmethod
-    def _seal_brain_accepted_receipt(directive, accepted_snapshot):
-        """Seal post-BRAIN_ACCEPTED B0.1 ProductJourneyReceipt.v1 without mutating B0.1 schema."""
-        require(
-            accepted_snapshot.state == PulseState.READY_FOR_HUMAN_RELEASE
-            and accepted_snapshot.brain_decision is not None
-            and accepted_snapshot.effect_status == "NONE",
-            "BRAIN_ACCEPTED_SNAPSHOT_REQUIRED",
-        )
+    def _seal_brain_accepted_receipt(directive, accepted_snapshot, *, decision_contract=None):
+        """Seal post-decision B0.1 ProductJourneyReceipt.v1 without mutating B0.1 schema."""
+        if accepted_snapshot.state == PulseState.READY_FOR_HUMAN_RELEASE:
+            require(
+                accepted_snapshot.brain_decision is not None
+                and accepted_snapshot.effect_status == "NONE",
+                "BRAIN_ACCEPTED_SNAPSHOT_REQUIRED",
+            )
+            decision = accepted_snapshot.brain_decision.to_dict()
+        else:
+            require(
+                accepted_snapshot.state in {PulseState.HOLD, PulseState.STOPPED}
+                and decision_contract is not None
+                and accepted_snapshot.effect_status == "NONE",
+                "BRAIN_ACCEPTED_SNAPSHOT_REQUIRED",
+            )
+            decision = decision_contract.to_dict()
         value = directive.to_dict()
-        decision = accepted_snapshot.brain_decision.to_dict()
         fixture = any(p.evidence_type == "SYNTHETIC_FIXTURE" for p in accepted_snapshot.evidence)
         evidence_type = "SYNTHETIC_FIXTURE" if fixture else "HUMAN_SUPPLIED"
         actor_ref = "fixture:a04-pulse-offline" if fixture else "human:a04-pulse-offline"
         sealed = seal_pulse_contract("ProductJourneyReceipt", {
             "schema_version": "ProductJourneyReceipt.v1",
             **{k: value[k] for k in ("journey_id", "source_sha", "directive_version", "directive_sha256", "scope")},
-            "state": "READY_FOR_HUMAN_RELEASE",
+            "state": accepted_snapshot.state.value,
             "brain_decision": {"ref": decision["decision_id"], "sha256": decision["decision_sha256"]},
             "owner_evidence_refs": [asdict(p) for p in accepted_snapshot.evidence],
             "effect": {
@@ -1649,11 +1707,14 @@ class ProductionPipelineOrchestrator:
         })
         return parse_pulse_contract("ProductJourneyReceipt", sealed.raw)
 
-    def _load_completed_pulse_stage(self, key: str) -> tuple[ProductionStageCompleted, dict, Path, Path]:
+    def _load_completed_pulse_stage(
+        self, key: str, *, readonly: bool = False,
+    ) -> tuple[ProductionStageCompleted, dict, Path, Path]:
         grant = self._grant()
         require(grant.route_id == "a04-to-pulse-offline", "LOCAL_ROUTE_MISMATCH")
         require(type(key) is str and len(key) > 0, "COMPLETED_NOT_FOUND")
-        with self._database() as db:
+        cm = self._read_database() if readonly else self._database()
+        with cm as db:
             row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
             require(row is not None, "COMPLETED_NOT_FOUND")
             completed = ProductionStageCompleted.from_dict(json.loads(row["completed"]))
@@ -1680,6 +1741,242 @@ class ProductionPipelineOrchestrator:
             "INVOCATION_WITNESS_MISMATCH",
         )
         return completed, witness, private_dir, export_dir
+
+    @staticmethod
+    def _correlated_chat_ref(observation: ProjectAssistantObservation) -> str:
+        if observation.chat_url is not None:
+            match = re.search(r"/c/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\Z", observation.chat_url)
+            require(match is not None, "BRAIN_CHAT_MISMATCH")
+            return f"chat:chatgpt:{match.group(1)}"
+        require(
+            type(observation.turn_ref) is str
+            and re.fullmatch(r"[0-9a-zA-Z._-]{1,64}", observation.turn_ref) is not None,
+            "BRAIN_CHAT_MISMATCH",
+        )
+        return f"chat:localui:{observation.turn_ref}"
+
+    @classmethod
+    def build_wakehub_correlated_brain_decision(
+        cls,
+        live_request: dict,
+        *,
+        observation: ProjectAssistantObservation,
+    ) -> tuple[bytes, LocalBrainDecisionInput]:
+        """Construct canonical BrainDecision.v1 + LocalBrainDecisionInput from verified local observation."""
+        require(
+            isinstance(observation, ProjectAssistantObservation)
+            and observation.verified_by_doorbell,
+            "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
+        )
+        require(
+            type(observation.assistant_bytes) is bytes
+            and bytes_digest(observation.assistant_bytes) == observation.assistant_sha256
+            and observation.request_sha256 == live_request["request_sha256"],
+            "BRAIN_EVIDENCE_REQUEST_MISMATCH",
+        )
+        try:
+            decision_val, rationale_val, raw_bytes, raw_sha = parse_pulse_assistant_response(
+                observation.assistant_bytes.decode("utf-8"),
+                expected_request_sha256=live_request["request_sha256"],
+                expected_reservation_id=observation.reservation_id,
+            )
+        except (UnicodeError, ValueError):
+            raise OrchestrationError("BRAIN_DECISION_INVALID") from None
+        require(
+            decision_val == observation.decision
+            and rationale_val == observation.rationale
+            and raw_bytes == observation.assistant_bytes
+            and raw_sha == observation.assistant_sha256,
+            "BRAIN_DECISION_INVALID",
+        )
+        chat_ref = cls._correlated_chat_ref(observation)
+        decision_id = "decision:pulse-" + digest([
+            live_request["request_sha256"],
+            observation.reservation_id,
+            decision_val,
+            bytes_digest(rationale_val.encode("utf-8")),
+            chat_ref,
+        ])[:32]
+        body = {
+            "schema_version": "BrainDecision.v1",
+            "journey_id": live_request["journey_id"],
+            "source_sha": live_request["source_sha"],
+            "directive_version": live_request["directive_version"],
+            "directive_sha256": live_request["directive_sha256"],
+            "scope": live_request["scope"],
+            "decision_id": decision_id,
+            "decision": decision_val,
+            "review_scope": "DIRECTIVE_ONLY",
+            "channel": "CURRENT_CHATGPT_CHAT",
+            "chat_ref": chat_ref,
+            "receipt_ref": live_request["receipt_ref"],
+            "rationale": rationale_val,
+            "authorization": pulse_draft_authorization(),
+            "provenance": {
+                "actor": "CHATGPT_BRAIN",
+                "evidence_type": "UNKNOWN",
+                "actor_ref": "brain:wakehub-correlated-local",
+                "source_ref": "wakehub:" + observation.reservation_id,
+                "source_sha": live_request["source_sha"],
+            },
+        }
+        sealed = seal_pulse_contract("BrainDecision", body)
+        decision_input = LocalBrainDecisionInput(
+            decision_bytes=sealed.raw,
+            origin_ref="wakehub-correlated:" + observation.reservation_id,
+            origin_kind="WAKEHUB_CORRELATED_LOCAL",
+            chat_ref=chat_ref,
+            evidence_request_sha256=live_request["request_sha256"],
+            observation=observation,
+        )
+        return sealed.raw, decision_input
+
+    @classmethod
+    def discover_committed_pulse_wait_brain(
+        cls,
+        *,
+        state_dir: str | Path,
+        authorization_ref: str,
+        include_decided: bool = False,
+    ) -> tuple[PulseWaitBrainCandidate, ...]:
+        """Read-only enumeration of genuine committed A04->PULSE SUCCESS outbox rows for one state_dir.
+
+        Never creates production.sqlite, never scans recursively, and never enrolls
+        rows whose recorded route authorization_ref differs from the explicit owner scope.
+        An unresolved/corrupt row is skipped without blocking independent eligible journeys.
+        """
+        _text(authorization_ref)
+        resolved_dir = local_path(state_dir)
+        repo = Path(__file__).resolve().parents[3]
+        require(resolved_dir != repo and repo not in resolved_dir.parents, "STATE_DIR_REQUIRED")
+        if not resolved_dir.exists():
+            return ()
+        require(resolved_dir.is_dir(), "STATE_DIR_REQUIRED")
+        db_file = resolved_dir / "production.sqlite"
+        if not db_file.exists():
+            return ()
+        db_path = ledger_path(db_file, create=False)
+        try:
+            db = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)
+        except sqlite3.Error:
+            return ()
+        db.row_factory = sqlite3.Row
+        try:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version != 1:
+                return ()
+            has_outbox = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox'"
+            ).fetchone()
+            if has_outbox is None:
+                return ()
+            rows = db.execute(
+                "SELECT key, completed, witness, dispatched FROM outbox "
+                "WHERE state='SUCCESS' ORDER BY rowid"
+            ).fetchall()
+        except sqlite3.Error:
+            return ()
+        finally:
+            db.close()
+
+        found: list[PulseWaitBrainCandidate] = []
+        for row in rows:
+            try:
+                if row["witness"] is None or row["dispatched"] is None:
+                    continue
+                completed = ProductionStageCompleted.from_dict(json.loads(row["completed"]))
+                spec = completed.spec
+                handoff = spec.pulse_handoff
+                if (
+                    handoff is None
+                    or row["key"] != spec.idempotency_key
+                    or spec.stage_id != "A04.pulse_handoff"
+                    or spec.route_id != "a04-to-pulse-offline"
+                    or spec.authorization.scope != "SOURCE_ONLY_LOCAL"
+                    or spec.authorization.authorization_ref != authorization_ref
+                ):
+                    continue
+                grant = LocalAuthorization(
+                    journey_id=handoff.journey_id,
+                    cycle_id=handoff.cycle_id,
+                    job_id=handoff.job_id,
+                    source_sha=handoff.source_sha,
+                    authorization_ref=authorization_ref,
+                    route_id="a04-to-pulse-offline",
+                    scope="SOURCE_ONLY_LOCAL",
+                )
+                owner = cls(
+                    state_dir=resolved_dir,
+                    source_sha=handoff.source_sha,
+                    local_authorization=grant,
+                )
+                checked_completed, witness, private_dir, export_dir = owner._load_completed_pulse_stage(
+                    row["key"], readonly=True,
+                )
+                if checked_completed != completed:
+                    continue
+                common_kwargs = owner._pulse_wait_brain_kwargs(checked_completed)
+                directive, _, _, _, live_request_raw = attended_worker.load_a04_pulse_wait_brain_snapshot(
+                    private_dir=str(private_dir),
+                    export_dir=str(export_dir),
+                    **common_kwargs,
+                )
+                live_request = runtime_receipt.parse_brain_review_evidence_request(live_request_raw)
+                owner._verify_request_matches_witness(live_request, witness, handoff)
+                decision_state = owner.inspect_pulse_brain_decision(row["key"])
+                if not include_decided and decision_state.status != "NO_DECISION":
+                    continue
+                freeform = directive.to_dict()["creative"]["freeform"]
+                found.append(PulseWaitBrainCandidate(
+                    pulse_key=row["key"],
+                    journey_id=handoff.journey_id,
+                    cycle_id=handoff.cycle_id,
+                    job_id=handoff.job_id,
+                    attempt=handoff.attempt,
+                    source_sha=handoff.source_sha,
+                    logical_identity=handoff.logical_identity,
+                    directive_version=handoff.directive_version,
+                    directive_sha256=handoff.directive_sha256,
+                    directive_freeform=freeform,
+                    request_sha256=live_request["request_sha256"],
+                    request_raw=live_request_raw,
+                    request_data=live_request,
+                    decision_state=decision_state,
+                    grant=grant,
+                ))
+            except Exception:
+                continue
+        return tuple(found)
+
+    @classmethod
+    def open_committed_pulse_wait_brain(
+        cls,
+        *,
+        state_dir: str | Path,
+        authorization_ref: str,
+        pulse_key: str | None = None,
+        request_sha256: str | None = None,
+    ) -> tuple[ProductionPipelineOrchestrator, PulseWaitBrainCandidate] | None:
+        """Open a single verified committed W2 WAIT_BRAIN owner + candidate by key/request digest."""
+        require(pulse_key is not None or request_sha256 is not None, "COMPLETED_NOT_FOUND")
+        matches = [
+            cand for cand in cls.discover_committed_pulse_wait_brain(
+                state_dir=state_dir,
+                authorization_ref=authorization_ref,
+                include_decided=True,
+            )
+            if (pulse_key is None or cand.pulse_key == pulse_key)
+            and (request_sha256 is None or cand.request_sha256 == request_sha256)
+        ]
+        if len(matches) != 1:
+            return None
+        cand = matches[0]
+        owner = cls(
+            state_dir=local_path(state_dir),
+            source_sha=cand.source_sha,
+            local_authorization=cand.grant,
+        )
+        return owner, cand
 
     def _pulse_wait_brain_kwargs(self, completed: ProductionStageCompleted) -> dict:
         grant = self._grant()
@@ -1734,7 +2031,7 @@ class ProductionPipelineOrchestrator:
         expected_generation: int | None = None,
     ) -> bytes:
         """Build a bounded, sanitized BrainReviewEvidenceRequest.v1 from a W2 WAIT_BRAIN stage."""
-        completed, witness, private_dir, export_dir = self._load_completed_pulse_stage(key)
+        completed, witness, private_dir, export_dir = self._load_completed_pulse_stage(key, readonly=True)
         common_kwargs = self._pulse_wait_brain_kwargs(completed)
         try:
             request_raw = attended_worker.build_a04_pulse_brain_evidence_request(
@@ -1752,6 +2049,119 @@ class ProductionPipelineOrchestrator:
             raise OrchestrationError("BRAIN_EVIDENCE_REQUEST_HOLD") from None
 
     @staticmethod
+    def _brain_verdict_state(decision_value: str) -> Literal["READY_FOR_HUMAN_RELEASE", "HOLD", "STOPPED"]:
+        mapping: dict[str, Literal["READY_FOR_HUMAN_RELEASE", "HOLD", "STOPPED"]] = {
+            "APPROVE_DIRECTIVE": "READY_FOR_HUMAN_RELEASE",
+            "REVISE": "HOLD",
+            "HOLD": "HOLD",
+            "STOP": "STOPPED",
+        }
+        require(decision_value in mapping, "BRAIN_DECISION_INVALID")
+        return mapping[decision_value]
+
+    @staticmethod
+    def _brain_verdict_status(
+        decision_value: str,
+    ) -> Literal["BRAIN_ACCEPTED", "BRAIN_REVISION_REQUESTED", "BRAIN_HELD", "BRAIN_STOPPED"]:
+        mapping: dict[
+            str,
+            Literal["BRAIN_ACCEPTED", "BRAIN_REVISION_REQUESTED", "BRAIN_HELD", "BRAIN_STOPPED"],
+        ] = {
+            "APPROVE_DIRECTIVE": "BRAIN_ACCEPTED",
+            "REVISE": "BRAIN_REVISION_REQUESTED",
+            "HOLD": "BRAIN_HELD",
+            "STOP": "BRAIN_STOPPED",
+        }
+        require(decision_value in mapping, "BRAIN_DECISION_INVALID")
+        return mapping[decision_value]
+
+    @staticmethod
+    def _brain_verdict_reason(decision_value: str, mode: Literal["fresh", "replay", "persisted"]) -> str:
+        if decision_value == "APPROVE_DIRECTIVE":
+            return {
+                "fresh": "BRAIN_ACCEPTED",
+                "replay": "BRAIN_ACCEPTED_IDEMPOTENT_REPLAY",
+                "persisted": "BRAIN_ACCEPTED_PERSISTED",
+            }[mode]
+        if decision_value == "REVISE":
+            return "REVISION_INPUT_REQUIRED"
+        if decision_value == "HOLD":
+            return {
+                "fresh": "BRAIN_DECISION_HOLD",
+                "replay": "BRAIN_DECISION_HOLD_IDEMPOTENT_REPLAY",
+                "persisted": "BRAIN_DECISION_HOLD_PERSISTED",
+            }[mode]
+        if decision_value == "STOP":
+            return {
+                "fresh": "BRAIN_DECISION_STOP",
+                "replay": "BRAIN_DECISION_STOP_IDEMPOTENT_REPLAY",
+                "persisted": "BRAIN_DECISION_STOP_PERSISTED",
+            }[mode]
+        raise OrchestrationError("BRAIN_DECISION_INVALID")
+
+    def _build_brain_revision_route(
+        self,
+        handoff: A04PulseHandoff,
+        decision: dict,
+        live_request: dict,
+    ) -> dict:
+        """Build verified revision route metadata from persisted A03 package/result lineage."""
+        parent_package_digest: str | None = None
+        cycle_job_digest: str | None = None
+        cycle_result_digest: str | None = None
+        a03_result_digest: str | None = None
+        if handoff.package_ref is not None:
+            pkg_path = local_path(handoff.package_ref)
+            pkg_dict, pkg_raw = self._read_canonical_json(pkg_path)
+            pkg = A03CreativeProductionPackage.from_dict(pkg_dict)
+            require(
+                pkg.package_id == handoff.package_id
+                and pkg.revision == handoff.package_revision
+                and bytes_digest(pkg_raw) == pkg.digest,
+                "BRAIN_REVISION_LINEAGE_MISMATCH",
+            )
+            parent_package_digest = pkg.digest
+            cycle_job_digest = pkg.lineage.cycle_job_digest
+            cycle_result_digest = pkg.lineage.cycle_result_digest
+        if handoff.a03_result_ref is not None:
+            res_path = local_path(handoff.a03_result_ref)
+            res_dict, res_raw = self._read_canonical_json(res_path)
+            prod_res = A03CreativeProductionResult.from_dict(res_dict)
+            require(
+                bytes_digest(res_raw) == prod_res.digest
+                and prod_res.job.journey_id == handoff.journey_id
+                and prod_res.job.cycle_id == handoff.cycle_id
+                and prod_res.job.job_id == handoff.job_id,
+                "BRAIN_REVISION_LINEAGE_MISMATCH",
+            )
+            a03_result_digest = prod_res.digest
+            if parent_package_digest is not None and prod_res.package is not None:
+                require(
+                    prod_res.package.package_id == handoff.package_id,
+                    "BRAIN_REVISION_LINEAGE_MISMATCH",
+                )
+        return {
+            "schema_version": "A03RevisionRoute.v1",
+            "owner": "ai_commerce.creative.v2:run_creative_production",
+            "status": "REVISION_INPUT_REQUIRED",
+            "journey_id": live_request["journey_id"],
+            "cycle_id": handoff.cycle_id,
+            "job_id": handoff.job_id,
+            "source_sha": live_request["source_sha"],
+            "directive_version": live_request["directive_version"],
+            "directive_sha256": live_request["directive_sha256"],
+            "decision_id": decision["decision_id"],
+            "decision_sha256": decision["decision_sha256"],
+            "rationale": decision["rationale"],
+            "parent_package_id": handoff.package_id,
+            "parent_package_revision": handoff.package_revision,
+            "parent_package_digest": parent_package_digest,
+            "cycle_job_digest": cycle_job_digest,
+            "cycle_result_digest": cycle_result_digest,
+            "a03_result_digest": a03_result_digest,
+        }
+
+    @staticmethod
     def _validate_brain_journal_records(
         db,
         *,
@@ -1759,6 +2169,8 @@ class ProductionPipelineOrchestrator:
         logical_identity: str,
         journey_id: str,
         completed_sha256: str,
+        directive_version: int | None = None,
+        directive_sha256: str | None = None,
     ) -> tuple[tuple[int, dict] | None, tuple[int, dict] | None, set[str], set[str]]:
         """Validate integrity of all local BrainDecision intake rows in production.sqlite."""
         rows = db.execute(
@@ -1797,6 +2209,12 @@ class ProductionPipelineOrchestrator:
             "accepted_receipt_sha256", "accepted_receipt_file_sha256", "accepted_receipt_ref",
             "accepted_state", "record_sha256",
         }
+        verdict_states = {
+            "APPROVE_DIRECTIVE": "READY_FOR_HUMAN_RELEASE",
+            "REVISE": "HOLD",
+            "HOLD": "HOLD",
+            "STOP": "STOPPED",
+        }
 
         for row in rows:
             seq, row_key, kind, raw_body = row["seq"], row["key"], row["kind"], row["body"]
@@ -1806,24 +2224,59 @@ class ProductionPipelineOrchestrator:
                 raise OrchestrationError("BRAIN_JOURNAL_TAMPERED") from None
             require(type(body) is dict and raw_body == canonical_bytes(body).decode("utf-8"),
                     "BRAIN_JOURNAL_TAMPERED")
-            expected_fields = reserved_fields if kind == "BrainDecisionIntakeReserved.v1" else accepted_fields
+            origin_kind = body.get("origin_kind")
+            require(
+                origin_kind in {"LOCAL_CHATGPT_TRANSFER", "TEST_ONLY", "WAKEHUB_CORRELATED_LOCAL"},
+                "BRAIN_JOURNAL_TAMPERED",
+            )
+            if kind == "BrainDecisionIntakeReserved.v1":
+                expected_fields = (
+                    reserved_fields | {"decision"}
+                    if origin_kind == "WAKEHUB_CORRELATED_LOCAL"
+                    else reserved_fields
+                )
+            else:
+                if origin_kind == "WAKEHUB_CORRELATED_LOCAL":
+                    expected_fields = accepted_fields | {"decision", "rationale"}
+                    if body.get("decision") == "REVISE":
+                        expected_fields = expected_fields | {"revision_route"}
+                else:
+                    expected_fields = accepted_fields
             require(set(body) == expected_fields and body.get("schema_version") == kind,
                     "BRAIN_JOURNAL_TAMPERED")
             body_no_hash = {k: v for k, v in body.items() if k != "record_sha256"}
             require(body.get("record_sha256") == digest(body_no_hash), "BRAIN_JOURNAL_TAMPERED")
             require(
                 body["identity_authenticated"] is False
-                and body["live_cdp_proven"] is False
-                and body["origin_kind"] in {"LOCAL_CHATGPT_TRANSFER", "TEST_ONLY"},
+                and body["live_cdp_proven"] is False,
                 "BRAIN_JOURNAL_TAMPERED",
             )
+            if origin_kind == "WAKEHUB_CORRELATED_LOCAL":
+                require(body["decision"] in verdict_states, "BRAIN_JOURNAL_TAMPERED")
+                if kind == "BrainDecisionAccepted.v1":
+                    require(
+                        body["accepted_state"] == verdict_states[body["decision"]]
+                        and type(body["rationale"]) is str and len(body["rationale"].strip()) > 0,
+                        "BRAIN_JOURNAL_TAMPERED",
+                    )
+                    if body["decision"] == "REVISE":
+                        require(type(body["revision_route"]) is dict, "BRAIN_JOURNAL_TAMPERED")
+            elif kind == "BrainDecisionAccepted.v1":
+                require(body["accepted_state"] == "READY_FOR_HUMAN_RELEASE", "BRAIN_JOURNAL_TAMPERED")
 
-            same_logical = (
-                body.get("logical_identity") == logical_identity
-                or body.get("journey_id") == journey_id
-            )
             if row_key != key:
-                require(not same_logical, "BRAIN_DECISION_CONFLICT")
+                require(body.get("logical_identity") != logical_identity, "BRAIN_DECISION_CONFLICT")
+                if body.get("journey_id") == journey_id:
+                    # Distinct new revision is allowed ONLY after a prior committed/reserved REVISE
+                    # with a strictly different directive_version and directive_sha256.
+                    distinct_revision = (
+                        directive_version is not None
+                        and directive_sha256 is not None
+                        and body.get("decision") == "REVISE"
+                        and body.get("directive_version") != directive_version
+                        and body.get("directive_sha256") != directive_sha256
+                    )
+                    require(distinct_revision, "BRAIN_DECISION_CONFLICT")
                 other_event_ids.add(body["event_id"])
                 other_decision_ids.add(body["decision_id"])
                 if kind == "BrainDecisionIntakeReserved.v1":
@@ -1848,7 +2301,6 @@ class ProductionPipelineOrchestrator:
                 reserved_by_seq[seq] = (row_key, body)
                 key_reserved.append((seq, body))
             else:
-                require(body["accepted_state"] == "READY_FOR_HUMAN_RELEASE", "BRAIN_JOURNAL_TAMPERED")
                 ref_seq = body["reserved_seq"]
                 require(
                     ref_seq in reserved_by_seq
@@ -1859,7 +2311,8 @@ class ProductionPipelineOrchestrator:
                     and reserved_by_seq[ref_seq][1]["decision_id"] == body["decision_id"]
                     and reserved_by_seq[ref_seq][1]["event_id"] == body["event_id"]
                     and reserved_by_seq[ref_seq][1]["origin_ref"] == body["origin_ref"]
-                    and reserved_by_seq[ref_seq][1]["origin_kind"] == body["origin_kind"],
+                    and reserved_by_seq[ref_seq][1]["origin_kind"] == body["origin_kind"]
+                    and reserved_by_seq[ref_seq][1].get("decision") == body.get("decision"),
                     "BRAIN_JOURNAL_TAMPERED",
                 )
                 key_accepted.append((seq, body))
@@ -1882,7 +2335,9 @@ class ProductionPipelineOrchestrator:
         live_request: dict | None = None,
         decision_input: LocalBrainDecisionInput | None = None,
     ) -> BrainDecisionIntakeResult:
-        origin_kind: Literal["NONE", "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY"] = (
+        origin_kind: Literal[
+            "NONE", "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY", "WAKEHUB_CORRELATED_LOCAL"
+        ] = (
             decision_input.origin_kind if type(decision_input) is LocalBrainDecisionInput else "NONE"
         )
         origin_ref = (
@@ -1906,19 +2361,34 @@ class ProductionPipelineOrchestrator:
             pulse_journal_checkpoint=dict(live_request["journal_checkpoint"]) if live_request else None,
         )
 
-    @staticmethod
+    @classmethod
     def _brain_accepted_result(
+        cls,
         acc: dict,
         *,
         journal_seq: int,
         reason: str,
         idempotent_replay: bool,
     ) -> BrainDecisionIntakeResult:
+        if acc["origin_kind"] == "WAKEHUB_CORRELATED_LOCAL":
+            decision_val = acc["decision"]
+            status = cls._brain_verdict_status(decision_val)
+            state = cls._brain_verdict_state(decision_val)
+            accepted = status == "BRAIN_ACCEPTED"
+            rationale = acc["rationale"]
+            revision_route = dict(acc["revision_route"]) if "revision_route" in acc else None
+        else:
+            decision_val = None
+            status = "BRAIN_ACCEPTED"
+            state = "READY_FOR_HUMAN_RELEASE"
+            accepted = True
+            rationale = None
+            revision_route = None
         return BrainDecisionIntakeResult(
-            status="BRAIN_ACCEPTED",
-            state="READY_FOR_HUMAN_RELEASE",
+            status=status,
+            state=state,
             reason=reason,
-            accepted=True,
+            accepted=accepted,
             idempotent_replay=idempotent_replay,
             journey_id=acc["journey_id"],
             source_sha=acc["source_sha"],
@@ -1934,6 +2404,9 @@ class ProductionPipelineOrchestrator:
             event_id=acc["event_id"],
             origin_ref=acc["origin_ref"],
             origin_kind=acc["origin_kind"],
+            decision=decision_val,
+            rationale=rationale,
+            revision_route=revision_route,
             accepted_receipt_sha256=acc["accepted_receipt_sha256"],
             accepted_receipt_file_sha256=acc["accepted_receipt_file_sha256"],
             accepted_receipt_ref=acc["accepted_receipt_ref"],
@@ -2009,6 +2482,8 @@ class ProductionPipelineOrchestrator:
                     logical_identity=handoff.logical_identity,
                     journey_id=live_request["journey_id"],
                     completed_sha256=completed.sha256,
+                    directive_version=live_request["directive_version"],
+                    directive_sha256=live_request["directive_sha256"],
                 )
         except OrchestrationError as exc:
             return self._brain_hold(
@@ -2087,20 +2562,78 @@ class ProductionPipelineOrchestrator:
             return self._brain_hold("BRAIN_RECEIPT_MISMATCH", live_request=live_request, decision_input=decision_input)
         if decision_input.chat_ref is not None and decision_input.chat_ref != decision["chat_ref"]:
             return self._brain_hold("BRAIN_CHAT_MISMATCH", live_request=live_request, decision_input=decision_input)
-        if (
-            decision["provenance"]["actor"] != "CHATGPT_BRAIN"
-            or decision["provenance"]["evidence_type"] != "HUMAN_SUPPLIED"
-        ):
-            return self._brain_hold("BRAIN_ACTOR_MISMATCH", live_request=live_request, decision_input=decision_input)
-        if decision["decision"] != "APPROVE_DIRECTIVE":
-            return self._brain_hold(
-                "BRAIN_DECISION_NOT_APPROVED",
-                live_request=live_request,
-                decision_input=decision_input,
-            )
 
+        wakehub_local = decision_input.origin_kind == "WAKEHUB_CORRELATED_LOCAL"
+        verdict = decision["decision"]
+        revision_route: dict | None = None
+        if wakehub_local:
+            obs = decision_input.observation
+            if not (isinstance(obs, ProjectAssistantObservation) and obs.verified_by_doorbell):
+                return self._brain_hold(
+                    "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
+                    live_request=live_request,
+                    decision_input=decision_input,
+                )
+            try:
+                expected_chat_ref = self._correlated_chat_ref(obs)
+                parsed_dec, parsed_rat, parsed_bytes, parsed_sha = parse_pulse_assistant_response(
+                    obs.assistant_bytes.decode("utf-8"),
+                    expected_request_sha256=live_request["request_sha256"],
+                    expected_reservation_id=obs.reservation_id,
+                )
+            except (OrchestrationError, UnicodeError, ValueError):
+                return self._brain_hold(
+                    "WAKEHUB_CORRELATED_OBSERVATION_INVALID",
+                    live_request=live_request,
+                    decision_input=decision_input,
+                )
+            if (
+                obs.request_sha256 != live_request["request_sha256"]
+                or obs.assistant_bytes != parsed_bytes
+                or obs.assistant_sha256 != parsed_sha
+                or decision_input.origin_ref != "wakehub-correlated:" + obs.reservation_id
+                or decision["chat_ref"] != expected_chat_ref
+                or decision["provenance"]["actor"] != "CHATGPT_BRAIN"
+                or decision["provenance"]["evidence_type"] != "UNKNOWN"
+                or decision["provenance"]["source_ref"] != "wakehub:" + obs.reservation_id
+                or verdict != parsed_dec
+                or decision["rationale"] != parsed_rat
+            ):
+                return self._brain_hold(
+                    "BRAIN_ACTOR_MISMATCH",
+                    live_request=live_request,
+                    decision_input=decision_input,
+                )
+            if verdict == "REVISE":
+                try:
+                    revision_route = self._build_brain_revision_route(handoff, decision, live_request)
+                except (OrchestrationError, ValueError, TypeError, KeyError, OSError):
+                    return self._brain_hold(
+                        "BRAIN_REVISION_LINEAGE_MISMATCH",
+                        live_request=live_request,
+                        decision_input=decision_input,
+                    )
+        else:
+            if (
+                decision["provenance"]["actor"] != "CHATGPT_BRAIN"
+                or decision["provenance"]["evidence_type"] != "HUMAN_SUPPLIED"
+            ):
+                return self._brain_hold("BRAIN_ACTOR_MISMATCH", live_request=live_request, decision_input=decision_input)
+            if verdict != "APPROVE_DIRECTIVE":
+                return self._brain_hold(
+                    "BRAIN_DECISION_NOT_APPROVED",
+                    live_request=live_request,
+                    decision_input=decision_input,
+                )
+
+        default_event_prefix = {
+            "APPROVE_DIRECTIVE": "event:brain-accepted-",
+            "REVISE": "event:brain-revise-",
+            "HOLD": "event:brain-hold-",
+            "STOP": "event:brain-stop-",
+        }[verdict]
         resolved_event_id = (
-            "event:brain-accepted-" + decision["decision_sha256"][:32]
+            default_event_prefix + decision["decision_sha256"][:32]
             if event_id is None else event_id
         )
         if (
@@ -2109,43 +2642,63 @@ class ProductionPipelineOrchestrator:
         ):
             return self._brain_hold("INVALID_EVENT_ID", live_request=live_request, decision_input=decision_input)
 
-        # Drive the unchanged frozen B0.1 pure reducer with an ephemeral local-owner
-        # adapter input before any persistence. This never claims private verifier auth.
+        # Drive the B0.1 pure reducer with an ephemeral local-owner adapter input
+        # before any persistence. This never claims private verifier auth.
         try:
-            local_bridge_receipt = AuthorityReceipt(
-                kind=AuthorityKind.BRAIN,
-                journey_id=live_request["journey_id"],
-                source_sha=live_request["source_sha"],
-                directive_sha256=live_request["directive_sha256"],
-                scope_sha256=live_request["scope_sha256"],
-                record_sha256=decision["decision_sha256"],
-                actor_ref=decision["provenance"]["actor_ref"],
-                channel="CURRENT_CHATGPT_CHAT",
-                actions=("APPROVE_DIRECTIVE",),
-                verifier_ref="local-owner:single-owner-bridge",
-                valid_from=now_at,
-                expires_at=now_at + 1,
-                evidence_type="HUMAN_SUPPLIED",
-                verified=True,
-            )
-            local_bridge_ctx = VerificationContext(
-                receipts=(local_bridge_receipt,),
-                current_chat_ref=decision["chat_ref"],
-            )
-            pulse_event = PulseEvent(
-                resolved_event_id,
-                PulseEventKind.BRAIN_ACCEPTED,
-                live_request["journey_id"],
-                live_request["source_sha"],
-                record=decision_contract,
-            )
-            accepted_snapshot = pulse_transition(
-                recovery.snapshot,
-                pulse_event,
-                at=now_at,
-                verification=local_bridge_ctx,
-            )
-            accepted_receipt = self._seal_brain_accepted_receipt(directive, accepted_snapshot)
+            if verdict == "APPROVE_DIRECTIVE":
+                local_bridge_receipt = AuthorityReceipt(
+                    kind=AuthorityKind.BRAIN,
+                    journey_id=live_request["journey_id"],
+                    source_sha=live_request["source_sha"],
+                    directive_sha256=live_request["directive_sha256"],
+                    scope_sha256=live_request["scope_sha256"],
+                    record_sha256=decision["decision_sha256"],
+                    actor_ref=decision["provenance"]["actor_ref"],
+                    channel="CURRENT_CHATGPT_CHAT",
+                    actions=("APPROVE_DIRECTIVE",),
+                    verifier_ref=(
+                        LOCAL_WAKEHUB_CORRELATED_VERIFIER_REF
+                        if wakehub_local else "local-owner:single-owner-bridge"
+                    ),
+                    valid_from=now_at,
+                    expires_at=now_at + 1,
+                    evidence_type="UNKNOWN" if wakehub_local else "HUMAN_SUPPLIED",
+                    verified=True,
+                )
+                local_bridge_ctx = VerificationContext(
+                    receipts=(local_bridge_receipt,),
+                    current_chat_ref=decision["chat_ref"],
+                )
+                pulse_event = PulseEvent(
+                    resolved_event_id,
+                    PulseEventKind.BRAIN_ACCEPTED,
+                    live_request["journey_id"],
+                    live_request["source_sha"],
+                    record=decision_contract,
+                )
+                accepted_snapshot = pulse_transition(
+                    recovery.snapshot,
+                    pulse_event,
+                    at=now_at,
+                    verification=local_bridge_ctx,
+                )
+                accepted_receipt = self._seal_brain_accepted_receipt(directive, accepted_snapshot)
+            else:
+                pulse_kind = PulseEventKind.STOP if verdict == "STOP" else PulseEventKind.HOLD
+                pulse_event = PulseEvent(
+                    resolved_event_id,
+                    pulse_kind,
+                    live_request["journey_id"],
+                    live_request["source_sha"],
+                )
+                accepted_snapshot = pulse_transition(
+                    recovery.snapshot,
+                    pulse_event,
+                    at=now_at,
+                )
+                accepted_receipt = self._seal_brain_accepted_receipt(
+                    directive, accepted_snapshot, decision_contract=decision_contract,
+                )
         except (TransitionError, ContractError, OrchestrationError):
             return self._brain_hold(
                 "BRAIN_TRANSITION_REJECTED",
@@ -2153,6 +2706,7 @@ class ProductionPipelineOrchestrator:
                 decision_input=decision_input,
             )
 
+        expected_state = self._brain_verdict_state(verdict)
         accepted_receipt_dict = accepted_receipt.to_dict()
         accepted_receipt_sha256 = accepted_receipt_dict["receipt_sha256"]
         accepted_receipt_file_sha256 = bytes_digest(accepted_receipt.raw)
@@ -2176,6 +2730,8 @@ class ProductionPipelineOrchestrator:
                         logical_identity=handoff.logical_identity,
                         journey_id=live_request["journey_id"],
                         completed_sha256=completed.sha256,
+                        directive_version=live_request["directive_version"],
+                        directive_sha256=live_request["directive_sha256"],
                     )
                 )
                 if resolved_event_id in other_event_ids or decision["decision_id"] in other_decision_ids:
@@ -2199,6 +2755,7 @@ class ProductionPipelineOrchestrator:
                         and acc["origin_kind"] == decision_input.origin_kind
                         and acc["accepted_receipt_sha256"] == accepted_receipt_sha256
                         and acc["accepted_receipt_file_sha256"] == accepted_receipt_file_sha256
+                        and (not wakehub_local or acc.get("decision") == verdict)
                     )
                     if not same_decision:
                         return self._brain_hold(
@@ -2230,7 +2787,7 @@ class ProductionPipelineOrchestrator:
                     return self._brain_accepted_result(
                         acc,
                         journal_seq=acc_seq,
-                        reason="BRAIN_ACCEPTED_IDEMPOTENT_REPLAY",
+                        reason=self._brain_verdict_reason(verdict, "replay"),
                         idempotent_replay=True,
                     )
 
@@ -2269,6 +2826,7 @@ class ProductionPipelineOrchestrator:
                         and res["origin_kind"] == decision_input.origin_kind
                         and res["accepted_receipt_sha256"] == accepted_receipt_sha256
                         and res["accepted_receipt_file_sha256"] == accepted_receipt_file_sha256
+                        and (not wakehub_local or res.get("decision") == verdict)
                     )
                     if not same_reserved:
                         return self._brain_hold(
@@ -2337,6 +2895,8 @@ class ProductionPipelineOrchestrator:
                         "accepted_receipt_sha256": accepted_receipt_sha256,
                         "accepted_receipt_file_sha256": accepted_receipt_file_sha256,
                     }
+                    if wakehub_local:
+                        reserved_body["decision"] = verdict
                     reserved_record_sha256 = digest(reserved_body)
                     reserved_full = {**reserved_body, "record_sha256": reserved_record_sha256}
                     self._journal(db, key, "BrainDecisionIntakeReserved.v1", reserved_full)
@@ -2384,8 +2944,13 @@ class ProductionPipelineOrchestrator:
             "accepted_receipt_sha256": accepted_receipt_sha256,
             "accepted_receipt_file_sha256": accepted_receipt_file_sha256,
             "accepted_receipt_ref": str(accepted_receipt_path),
-            "accepted_state": "READY_FOR_HUMAN_RELEASE",
+            "accepted_state": expected_state,
         }
+        if wakehub_local:
+            accepted_body["decision"] = verdict
+            accepted_body["rationale"] = decision["rationale"]
+            if revision_route is not None:
+                accepted_body["revision_route"] = revision_route
         accepted_record_sha256 = digest(accepted_body)
         accepted_full = {**accepted_body, "record_sha256": accepted_record_sha256}
 
@@ -2396,6 +2961,8 @@ class ProductionPipelineOrchestrator:
                 logical_identity=handoff.logical_identity,
                 journey_id=live_request["journey_id"],
                 completed_sha256=completed.sha256,
+                directive_version=live_request["directive_version"],
+                directive_sha256=live_request["directive_sha256"],
             )
             require(
                 acc_pair is None
@@ -2415,13 +2982,15 @@ class ProductionPipelineOrchestrator:
         self._brain_decision_cut("after_commit")
 
         # Mandatory reopen verification on a fresh SQLite connection + disk readback.
-        with self._database() as db:
+        with self._read_database() as db:
             _, reopened_acc_pair, _, _ = self._validate_brain_journal_records(
                 db,
                 key=key,
                 logical_identity=handoff.logical_identity,
                 journey_id=live_request["journey_id"],
                 completed_sha256=completed.sha256,
+                directive_version=live_request["directive_version"],
+                directive_sha256=live_request["directive_sha256"],
             )
             require(
                 reopened_acc_pair is not None
@@ -2434,7 +3003,7 @@ class ProductionPipelineOrchestrator:
         require(
             reopened_decision.raw == decision_bytes
             and reopened_receipt.raw == accepted_receipt.raw
-            and reopened_receipt.to_dict()["state"] == "READY_FOR_HUMAN_RELEASE"
+            and reopened_receipt.to_dict()["state"] == expected_state
             and reopened_receipt.to_dict()["brain_decision"] == {
                 "ref": decision["decision_id"],
                 "sha256": decision["decision_sha256"],
@@ -2450,7 +3019,7 @@ class ProductionPipelineOrchestrator:
         return self._brain_accepted_result(
             accepted_full,
             journal_seq=committed_seq,
-            reason="BRAIN_ACCEPTED",
+            reason=self._brain_verdict_reason(verdict, "fresh"),
             idempotent_replay=False,
         )
 
@@ -2458,7 +3027,7 @@ class ProductionPipelineOrchestrator:
         """Read-only reopen check of persisted W3a local BrainDecision.v1 intake state."""
         grant = self._grant()
         require(grant.route_id == "a04-to-pulse-offline", "LOCAL_ROUTE_MISMATCH")
-        completed, witness, private_dir, export_dir = self._load_completed_pulse_stage(key)
+        completed, witness, private_dir, export_dir = self._load_completed_pulse_stage(key, readonly=True)
         handoff = completed.spec.pulse_handoff
         common_kwargs = self._pulse_wait_brain_kwargs(completed)
         try:
@@ -2477,13 +3046,15 @@ class ProductionPipelineOrchestrator:
             return self._brain_hold("BRAIN_JOURNAL_OR_SOURCE_TAMPERED")
 
         try:
-            with self._database() as db:
+            with self._read_database() as db:
                 reserved_pair, accepted_pair, _, _ = self._validate_brain_journal_records(
                     db,
                     key=key,
                     logical_identity=handoff.logical_identity,
                     journey_id=live_request["journey_id"],
                     completed_sha256=completed.sha256,
+                    directive_version=live_request["directive_version"],
+                    directive_sha256=live_request["directive_sha256"],
                 )
         except OrchestrationError as exc:
             return self._brain_hold(str(exc), live_request=live_request)
@@ -2500,10 +3071,11 @@ class ProductionPipelineOrchestrator:
                 or bytes_digest(read_local(accepted_receipt_path, limit=131072)) != acc["accepted_receipt_file_sha256"]
             ):
                 return self._brain_hold("BRAIN_RECEIPT_TAMPERED", live_request=live_request)
+            verdict_val = acc.get("decision", "APPROVE_DIRECTIVE")
             return self._brain_accepted_result(
                 acc,
                 journal_seq=acc_seq,
-                reason="BRAIN_ACCEPTED_PERSISTED",
+                reason=self._brain_verdict_reason(verdict_val, "persisted"),
                 idempotent_replay=True,
             )
         if reserved_pair is not None:

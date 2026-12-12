@@ -1084,6 +1084,7 @@ def run_local_production_journey(
     rights=(),
     cta_mode="NONE",
     cta_text=None,
+    revision_inputs=None,
 ):
     """Compose one bounded local production journey across existing A10 -> A03 -> A04 [-> PULSE].
 
@@ -1187,6 +1188,7 @@ def run_local_production_journey(
         "INVALID_PERMISSIONS",
     )
     _need(capability is None or type(capability) is dict, "INVALID_CAPABILITY")
+    _need(revision_inputs is None or type(revision_inputs) is dict, "INVALID_REVISION_INPUTS")
 
     _need(type(configuration) is ModelConfiguration, "A03_CONFIGURATION_REQUIRED")
     _need(type(reasoner) is LiveCreativeReasoner, "A03_REASONER_REQUIRED")
@@ -1241,8 +1243,11 @@ def run_local_production_journey(
         pulse_receipt=None,
         pulse_receipt_ref=None,
         pulse_key=None,
+        brain_decision=None,
+        revision_route=None,
+        revision_result=None,
     ):
-        return {
+        payload = {
             "stage": stage,
             "status": status,
             "reason": reason,
@@ -1262,8 +1267,12 @@ def run_local_production_journey(
             "pulse_receipt": pulse_receipt,
             "pulse_receipt_ref": pulse_receipt_ref,
             "pulse_key": pulse_key,
-            "brain_decision": None,
+            "brain_decision": brain_decision,
         }
+        if revision_route is not None or revision_result is not None:
+            payload["revision_route"] = revision_route
+            payload["revision_result"] = revision_result
+        return payload
 
     # 1) A10 automation -> A03 brief intake over shared production.sqlite
     a10_owner = ProductionPipelineOrchestrator(
@@ -1586,23 +1595,206 @@ def run_local_production_journey(
             pulse_key=pulse_key,
         )
 
+    common_result_kwargs = {
+        "a10_result": a10_result,
+        "a10_dispatch": a10_dispatch,
+        "a03_brief_digest": accepted_brief_digest,
+        "a03_cycle_result": cycle_result,
+        "a03_production_result": production_result,
+        "a03_dispatch": a03_dispatch,
+        "a04_receipt": a04_receipt,
+        "a04_receipt_ref": a04_receipt_ref,
+        "pulse_dispatch": pulse_dispatch,
+        "pulse_receipt": pulse_receipt,
+        "pulse_receipt_ref": pulse_receipt_ref,
+        "pulse_key": pulse_key,
+    }
+    brain_state = pulse_owner.inspect_pulse_brain_decision(pulse_key)
+    if brain_state.status == "NO_DECISION":
+        return _result(
+            stage="WAIT_BRAIN",
+            status="WAIT_BRAIN",
+            reason="WAIT_BRAIN",
+            wait_brain=True,
+            media_execution="LOCAL_OFFLINE_RENDERED",
+            pulse_status="WAIT_BRAIN",
+            **common_result_kwargs,
+        )
+    if brain_state.accepted is True:
+        _need(
+            brain_state.state == "READY_FOR_HUMAN_RELEASE"
+            and brain_state.publish_authorized is False
+            and brain_state.spend_authorized is False,
+            "OFFLINE_AUTHORITY_VIOLATION",
+        )
+        return _result(
+            stage="READY_FOR_HUMAN_RELEASE",
+            status="READY_FOR_HUMAN_RELEASE",
+            reason="DIRECTIVE_APPROVED_LOCAL_ONLY",
+            wait_brain=False,
+            media_execution="LOCAL_OFFLINE_RENDERED",
+            pulse_status="READY_FOR_HUMAN_RELEASE",
+            brain_decision=brain_state,
+            **common_result_kwargs,
+        )
+    if brain_state.status == "BRAIN_HELD":
+        return _result(
+            stage="BRAIN_HOLD",
+            status="HOLD",
+            reason="BRAIN_DECISION_HOLD",
+            wait_brain=False,
+            media_execution="LOCAL_OFFLINE_RENDERED",
+            pulse_status="HOLD",
+            brain_decision=brain_state,
+            **common_result_kwargs,
+        )
+    if brain_state.status == "BRAIN_STOPPED":
+        return _result(
+            stage="BRAIN_STOPPED",
+            status="STOPPED",
+            reason="BRAIN_DECISION_STOP",
+            wait_brain=False,
+            media_execution="LOCAL_OFFLINE_RENDERED",
+            pulse_status="STOPPED",
+            brain_decision=brain_state,
+            **common_result_kwargs,
+        )
+    if brain_state.status == "BRAIN_REVISION_REQUESTED":
+        route = dict(brain_state.revision_route) if type(brain_state.revision_route) is dict else {}
+        rev_valid = False
+        rev_job_id = None
+        rev_attempt = None
+        rev_corr = None
+        rev_config = None
+        rev_auth = None
+        rev_reasoner = None
+        rev_a03_grant = None
+        if type(revision_inputs) is dict:
+            rev_job_id = revision_inputs.get("job_id", a03_grant.job_id)
+            rev_attempt = revision_inputs.get("attempt")
+            rev_corr = revision_inputs.get("correlation_id")
+            rev_config = revision_inputs.get("configuration")
+            rev_auth = revision_inputs.get("authorization")
+            rev_reasoner = revision_inputs.get("reasoner")
+            rev_a03_grant = revision_inputs.get("a03_grant")
+            grant_ok = (
+                rev_a03_grant is None
+                or (
+                    type(rev_a03_grant) is LocalAuthorization
+                    and rev_a03_grant.route_id == "a03-to-a04"
+                    and rev_a03_grant.source_sha == source_sha
+                    and rev_a03_grant.journey_id == a03_grant.journey_id
+                    and rev_a03_grant.cycle_id == a03_grant.cycle_id
+                    and rev_a03_grant.job_id == rev_job_id
+                )
+            )
+            rev_valid = (
+                type(rev_job_id) is str and 0 < len(rev_job_id) <= 512 and rev_job_id == rev_job_id.strip()
+                and not any(ord(c) < 32 for c in rev_job_id)
+                and type(rev_attempt) is int and rev_attempt >= 1
+                and (rev_job_id, rev_attempt) != (a03_grant.job_id, attempt)
+                and type(rev_corr) is str and 0 < len(rev_corr) <= 512 and rev_corr == rev_corr.strip()
+                and not any(ord(c) < 32 for c in rev_corr)
+                and rev_corr != correlation_id
+                and type(rev_config) is ModelConfiguration
+                and type(rev_auth) is InvocationAuthorization
+                and type(rev_reasoner) is LiveCreativeReasoner
+                and type(brain_state.rationale) is str and len(brain_state.rationale.strip()) > 0
+                and grant_ok
+            )
+        if not rev_valid:
+            return _result(
+                stage="BRAIN_REVISE",
+                status="REVISION_INPUT_REQUIRED",
+                reason="REVISION_INPUT_REQUIRED",
+                wait_brain=False,
+                media_execution="LOCAL_OFFLINE_RENDERED",
+                pulse_status="HOLD",
+                brain_decision=brain_state,
+                revision_route=route,
+                revision_result=None,
+                **common_result_kwargs,
+            )
+        rev_provenance = CreativeJobProvenance(
+            actor_ref="ai_commerce.production_runtime.attended_worker:run_local_production_journey",
+            source_ref=brain_state.accepted_receipt_ref,
+            source_sha256=brain_state.decision_sha256,
+            evidence_type=a03_evidence_type,
+        )
+        rev_job = A03CreativeProductionJob.from_cycle(
+            cycle_result,
+            parent_package=production_result.package,
+            edit_reason=brain_state.rationale,
+            journey_id=a03_grant.journey_id,
+            cycle_id=a03_grant.cycle_id,
+            job_id=rev_job_id,
+            attempt=rev_attempt,
+            correlation_id=rev_corr,
+            provenance=rev_provenance,
+            configuration=rev_config,
+            purpose="PRODUCTION",
+        )
+        rev_owner = (
+            ProductionPipelineOrchestrator(
+                state_dir=prod_dir,
+                source_sha=source_sha,
+                local_authorization=rev_a03_grant,
+            )
+            if rev_a03_grant is not None else None
+        )
+        rev_result = run_creative_production(
+            rev_job,
+            sidecars,
+            rev_reasoner,
+            authorization=rev_auth,
+            production=rev_owner,
+        )
+        if rev_result.status == "CREATIVE_COMPLETE" and rev_result.package is not None:
+            _need(
+                rev_result.package.parent is not None
+                and rev_result.package.parent.digest == production_result.package.digest
+                and rev_result.package.revision == production_result.package.revision + 1,
+                "A03_REVISION_LINEAGE_MISMATCH",
+            )
+            routed = {
+                **route,
+                "status": "REVISION_PRODUCED",
+                "new_package_id": rev_result.package.package_id,
+                "new_package_revision": rev_result.package.revision,
+                "new_package_digest": rev_result.package.digest,
+                "new_a03_result_digest": rev_result.digest,
+            }
+            return _result(
+                stage="BRAIN_REVISE",
+                status="REVISION_PRODUCED",
+                reason="A03_REVISION_PRODUCED",
+                wait_brain=False,
+                media_execution="LOCAL_OFFLINE_RENDERED",
+                pulse_status="HOLD",
+                brain_decision=brain_state,
+                revision_route=routed,
+                revision_result=rev_result,
+                **common_result_kwargs,
+            )
+        return _result(
+            stage="BRAIN_REVISE",
+            status=rev_result.status,
+            reason=rev_result.failure or rev_result.status,
+            wait_brain=False,
+            media_execution="LOCAL_OFFLINE_RENDERED",
+            pulse_status="HOLD",
+            brain_decision=brain_state,
+            revision_route={**route, "status": rev_result.status},
+            revision_result=rev_result,
+            **common_result_kwargs,
+        )
     return _result(
-        stage="WAIT_BRAIN",
-        status="WAIT_BRAIN",
-        reason="WAIT_BRAIN",
-        wait_brain=True,
+        stage="BRAIN_HOLD",
+        status="UNKNOWN" if brain_state.state == "UNKNOWN_EFFECT" else "HOLD",
+        reason=brain_state.reason,
+        wait_brain=False,
         media_execution="LOCAL_OFFLINE_RENDERED",
-        pulse_status="WAIT_BRAIN",
-        a10_result=a10_result,
-        a10_dispatch=a10_dispatch,
-        a03_brief_digest=accepted_brief_digest,
-        a03_cycle_result=cycle_result,
-        a03_production_result=production_result,
-        a03_dispatch=a03_dispatch,
-        a04_receipt=a04_receipt,
-        a04_receipt_ref=a04_receipt_ref,
-        pulse_dispatch=pulse_dispatch,
-        pulse_receipt=pulse_receipt,
-        pulse_receipt_ref=pulse_receipt_ref,
-        pulse_key=pulse_key,
+        pulse_status=brain_state.state,
+        brain_decision=brain_state,
+        **common_result_kwargs,
     )
