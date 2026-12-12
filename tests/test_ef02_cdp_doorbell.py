@@ -1735,9 +1735,12 @@ console.log(JSON.stringify(eval(input.script)(args)));
     ("receipt-guard-failed", "PROJECT_POST_SEND_PAGE_MISSING", "T08_CLICK_RETURNED", False),
     ("receipt-deadline", "PROJECT_USER_TURN_UNVERIFIED", "T08_CLICK_RETURNED", False),
     ("receipt-first", "PROJECT_USER_TURN_UNVERIFIED", "T08_CLICK_RETURNED", False),
+    ("receipt-first-user", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
+    ("receipt-first-conflict", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", "T08_CLICK_RETURNED", False),
     ("receipt-after-strict-error", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", "T08_CLICK_RETURNED", False),
     ("receipt-baseline-error", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
     ("receipt-stream", "PROJECT_USER_TURN_UNVERIFIED", "T08_CLICK_RETURNED", False),
+    ("receipt-stream-user", doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, "T08_CLICK_RETURNED", True),
 ])
 def test_project_native_click_budget_classification_and_post_click_readback(
         monkeypatch, case, expected_code, expected_step, observed_turn):
@@ -1771,9 +1774,12 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         "receipt-guard-failed": (2, ["PROBE_ERROR"]),
         "receipt-deadline": (1, ["WAIT_USER_RECEIPT"]),
         "receipt-first": (1, ["RECEIVED"]),
+        "receipt-first-user": (1, ["RECEIVED"]),
+        "receipt-first-conflict": (1, ["RECEIVED"]),
         "receipt-after-strict-error": (2, ["RECEIVED"]),
         "receipt-baseline-error": (0, ["RECEIVED"]),
         "receipt-stream": (1, ["RECEIVED"]),
+        "receipt-stream-user": (1, ["RECEIVED"]),
         "disconnected": (0, []),
     }
     baseline = {"stop": False, "content": [], "processing": [], "failures": []}
@@ -1819,17 +1825,21 @@ def test_project_native_click_budget_classification_and_post_click_readback(
                     return "AMBIGUOUS PROJECT TURN"
                 if case == "receipt-deadline":
                     elapsed_ms += 300
+                if case in {"receipt-first-user", "receipt-stream-user"} and len(reads) == 1:
+                    return False
+                if case == "receipt-first-conflict":
+                    return "fixture-turn" if len(reads) == 1 else "fixture-other"
                 return "fixture-turn" if observed_turn else False
             if script == doorbell._PROJECT_PROMPT_RECEIVED:
                 assert case in expected_receipts and args["documentClock"] == self.clock
                 if args.get("streamAccepted"):
-                    assert case == "receipt-stream" and calls[-1] == "click"
+                    assert case in {"receipt-stream", "receipt-stream-user"} and calls[-1] == "click"
                     receipt_probes.append(elapsed_ms)
                     return "RECEIVED"
                 if args["baseline"] is None:
                     assert calls == ["stage", "insert", "reserve"]
                     baselines.append(elapsed_ms)
-                    if case in {"receipt-baseline-error", "receipt-stream"}:
+                    if case in {"receipt-baseline-error", "receipt-stream", "receipt-stream-user"}:
                         raise RuntimeError("baseline evaluation failed")
                     return baseline
                 assert args["baseline"] == baseline and calls[-1] == "click"
@@ -1839,7 +1849,8 @@ def test_project_native_click_budget_classification_and_post_click_readback(
                 if case == "receipt-guard-failed" and len(receipt_probes) == 2:
                     context.pages.remove(self)
                     return "RECEIVED"
-                if case == "receipt-first" or case == "receipt-after-strict-error" and len(receipt_probes) == 2:
+                if case in {"receipt-first", "receipt-first-user", "receipt-first-conflict"} or (
+                        case == "receipt-after-strict-error" and len(receipt_probes) == 2):
                     return "RECEIVED"
                 if case in {"receipt-observed", "receipt-deadline", "receipt-after-strict-error"}:
                     return "WAIT_USER_RECEIPT"
@@ -1862,7 +1873,7 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             nonlocal elapsed_ms
             assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
             calls.append("click")
-            if case == "receipt-stream":
+            if case in {"receipt-stream", "receipt-stream-user"}:
                 url = "https://chatgpt.com/backend-api/f/conversation"
                 req = SimpleNamespace(method="POST", url=url, post_data_json={"action": "next",
                     "messages": [{"author": {"role": "user"}, "content": {"parts": [message]}}]})
@@ -1922,7 +1933,7 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             raise AssertionError(case)
 
     page, button = Page(), SendButton()
-    if case == "receipt-stream":
+    if case in {"receipt-stream", "receipt-stream-user"}:
         page.on = lambda name, callback: listeners.update({name: callback})
         page.remove_listener = lambda name, callback: listeners.pop(name)
 
@@ -1983,7 +1994,13 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         assert baselines == [1500]
         assert (len(receipt_probes), terminal_receipts) == expected_receipts[case]
     if case in {"receipt-first", "receipt-stream"}:
-        assert not reads and not listeners and sleeps == [doorbell._PROJECT_NATIVE_SETTLE_SECONDS]
+        assert reads and not listeners
+        assert elapsed_ms == 1500 + round(doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000)
+    if case in {"receipt-first-user", "receipt-stream-user"}:
+        assert len(reads) == 3 and not listeners
+        assert elapsed_ms == 1700
+    if case == "receipt-first-conflict":
+        assert len(reads) == 2 and not listeners
     click_markers = [s for s in steps if s in (
         "T08_CLICK_RETURNED", "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED",
         "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
@@ -1995,7 +2012,7 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         payload = hashlib.sha256(message.encode("ascii")).hexdigest()
         assert (outcome.chat_url, outcome.turn_ref) == (None, doorbell._local_project_turn_ref(document, None, payload))
         assert steps.count("T10_EXACT_USER") == 1
-        assert len(reads) == 2
+        assert len(reads) == (3 if case in {"receipt-first-user", "receipt-stream-user"} else 2)
         if case == "slow-return":
             assert elapsed_ms == 1500 + 5000 + 100
     else:

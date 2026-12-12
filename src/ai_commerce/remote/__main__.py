@@ -7,7 +7,8 @@ import sys
 import time
 from pathlib import Path
 from .validation import (RemoteRequestError, validate_batch, verify_registry,
-                         check_source, validate_acceptance_scope, is_diagnostic_batch)
+                         check_source, validate_acceptance_scope, is_diagnostic_batch,
+                         is_reasoning_batch, REASONING_DELIVERY)
 from .transport import GitHubTransport
 from .worker import LocalBatchWorker, _write_json, execute_diagnostic_batch, _diagnostic_root
 from .reuse import load_approved_candidates
@@ -75,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         check_source(checkout, batch["source_sha"],
                      **({"git_executable": args.git_bin} if args.git_bin is not None else {}))
         diagnostic = is_diagnostic_batch(batch)
+        reasoning = is_reasoning_batch(batch)
         if not diagnostic:
             acceptance_scope = validate_acceptance_scope(
                 batch, repo=checkout,
@@ -103,8 +105,11 @@ def main(argv: list[str] | None = None) -> int:
                           "acceptance_scope": acceptance_scope}))
         return 2
     if args.command == "validate":
-        print(json.dumps({"status": "VALIDATED", "batch_id": batch["batch_id"],
-                          "count": len(batch["actions"]), "acceptance_scope": acceptance_scope}))
+        validated = {"status": "VALIDATED", "batch_id": batch["batch_id"],
+                     "count": len(batch["actions"]), "acceptance_scope": acceptance_scope}
+        if reasoning:
+            validated["delivery"] = REASONING_DELIVERY
+        print(json.dumps(validated))
         return 0
     try:
         token = os.environ.get("GITHUB_TOKEN", "")
@@ -127,13 +132,29 @@ def main(argv: list[str] | None = None) -> int:
         result_path = worker.root / "batch_result.json"
         # This deliberately reports delivery uncertainty without rerunning model calls.
         if args.issue_number:
-            summary = ["EF02 batch " + batch["batch_id"] + ": " + report["status"],
-                       "GitHub workflow run: " + str(report["github_workflow_run_id"] or "UNKNOWN"),
-                       "Results: " + str(report["succeeded"]) + "/" + str(report["total"])]
-            for item in report["actions"]:
-                summary.append("- " + item["action_id"] + ": " + item["status"] +
-                               (" (" + item.get("candidate_ref", "") + ")" if item.get("candidate_ref") else ""))
-            summary.append("Full per-attempt diagnostics are in this workflow's artifact.")
+            if reasoning:
+                summary = [
+                    "EF02 reasoning batch " + batch["batch_id"] + ": " + report["status"],
+                    "GitHub workflow run: " + str(report["github_workflow_run_id"] or "UNKNOWN"),
+                    "Results: " + str(report["succeeded"]) + "/" + str(report["total"]),
+                    "Parallelism: host_slots=" + str(host_slots) + ", max_active=" + str(report["scheduler_max_active"]),
+                ]
+                for item in report["actions"]:
+                    ref = item.get("reasoning_result_ref")
+                    sha = item.get("reasoning_result_sha256")
+                    detail = (f" ({ref}, sha256={sha[:12]})"
+                              if isinstance(ref, str) and ref and isinstance(sha, str) and len(sha) >= 12
+                              else "")
+                    summary.append("- " + item["action_id"] + ": " + item["status"] + detail)
+                summary.append("Reasoning outputs and receipts are in this workflow's artifact (not published in comments).")
+            else:
+                summary = ["EF02 batch " + batch["batch_id"] + ": " + report["status"],
+                           "GitHub workflow run: " + str(report["github_workflow_run_id"] or "UNKNOWN"),
+                           "Results: " + str(report["succeeded"]) + "/" + str(report["total"])]
+                for item in report["actions"]:
+                    summary.append("- " + item["action_id"] + ": " + item["status"] +
+                                   (" (" + item.get("candidate_ref", "") + ")" if item.get("candidate_ref") else ""))
+                summary.append("Full per-attempt diagnostics are in this workflow's artifact.")
             try:
                 github.comment(args.issue_number, "\n".join(summary))
                 report["feedback_status"] = "GITHUB_ISSUE_COMMENT_PUBLISHED"
@@ -142,29 +163,40 @@ def main(argv: list[str] | None = None) -> int:
                 report["feedback_error_code"] = type(exc).__name__
         # D1 is passive only: event emission is not a ChatGPT wake/ack.
         # Keep EF02's executor/feedback outcome independent from wake evidence.
+        # Homogeneous reasoning batches rely solely on generic GitHub workflow
+        # completion WakeHub; never emit candidate-centric D1 or local hints.
         completion_path = worker.root / "completion_event.json"
         completed_at = time.time()
-        try:
-            completion = build_completion_event(
-                report, repository=repo, run_id=int(os.environ.get("GITHUB_RUN_ID", "0")),
-                run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
-                issue_number=args.issue_number or None)
-            _write_json(completion_path, completion)
-            report["wake_event_status"] = "RECORDED_UNBOUND"
-            report["wake_event_id"] = completion["event_id"]
-        except Exception as exc:
+        completion = None
+        if reasoning:
             report["wake_event_status"] = "NOT_RECORDED"
-            report["wake_event_error_code"] = type(exc).__name__
-            # Never leave an older completion event looking like this run's output.
-            # Do not conceal cleanup uncertainty or affect EF02's batch result.
+            report["wake_event_reason"] = "REASONING_GENERIC_WORKFLOW_ONLY"
             try:
                 completion_path.unlink(missing_ok=True)
             except OSError:
                 report["wake_event_residual"] = "STALE_EVENT_FILE_UNCERTAIN"
+        else:
+            try:
+                completion = build_completion_event(
+                    report, repository=repo, run_id=int(os.environ.get("GITHUB_RUN_ID", "0")),
+                    run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+                    issue_number=args.issue_number or None)
+                _write_json(completion_path, completion)
+                report["wake_event_status"] = "RECORDED_UNBOUND"
+                report["wake_event_id"] = completion["event_id"]
+            except Exception as exc:
+                report["wake_event_status"] = "NOT_RECORDED"
+                report["wake_event_error_code"] = type(exc).__name__
+                # Never leave an older completion event looking like this run's output.
+                # Do not conceal cleanup uncertainty or affect EF02's batch result.
+                try:
+                    completion_path.unlink(missing_ok=True)
+                except OSError:
+                    report["wake_event_residual"] = "STALE_EVENT_FILE_UNCERTAIN"
         _write_json(result_path, report)
         # D5.4: optional local hint only AFTER both final files exist. A dropped
         # hint must not change EF02 feedback, report, exit, or wait for upload.
-        if report["wake_event_status"] == "RECORDED_UNBOUND":
+        if not reasoning and report["wake_event_status"] == "RECORDED_UNBOUND":
             try:
                 start_worker_signal(batch=batch, event=completion, report=report,
                     repository_root=checkout, issuer_login=args.issuer_login,
@@ -173,8 +205,13 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         print(json.dumps({"batch_id": report["batch_id"], "status": report["status"],
                           "succeeded": report["succeeded"], "total": report["total"],
+                          **({"host_parallel_slots": report["host_parallel_slots"],
+                              "scheduler_max_active": report["scheduler_max_active"]}
+                             if reasoning else {}),
                           "feedback_status": report["feedback_status"],
-                          "wake_event_status": report["wake_event_status"]}))
+                          "wake_event_status": report["wake_event_status"],
+                          **({"wake_event_reason": report["wake_event_reason"]}
+                             if "wake_event_reason" in report else {})}))
         return 0 if report["status"] == "COMPLETE" and report["feedback_status"] != "FEEDBACK_PUBLICATION_FAILED" else 1
     except Exception as exc:
         print("EF02_EXECUTION_ERROR: " + type(exc).__name__ + ": " + str(exc),

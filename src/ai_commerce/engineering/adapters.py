@@ -13,12 +13,17 @@ from .profile import ExecutorSelection
 def command_for(selection: ExecutorSelection, repo: Path, instruction: str,
                 *, codex_bin: str = "codex", antigravity_bin: str = "agy",
                 codex_windows_sandbox: str | None = None,
-                antigravity_evidence_dir: Path | None = None) -> tuple[list[str], str | None]:
+                antigravity_evidence_dir: Path | None = None,
+                reasoning_artifact: bool = False) -> tuple[list[str], str | None]:
     """Return argv and optional stdin; no shell and no silent alternative provider.
 
     Only the EF02 Windows Service caller opts into MXC. Manual EF01 remains
     unchanged, and Antigravity never receives Codex-specific sandbox flags.
+    Explicit opt-in reasoning_artifact uses read-only / planning+sandbox flags
+    and never falls back to workspace-write or accept-edits.
     """
+    if type(reasoning_artifact) is not bool:
+        raise ValueError("UNSUPPORTED_EXECUTION_MODE")
     if codex_windows_sandbox not in (None, "mxc"):
         raise ValueError("UNSUPPORTED_CODEX_WINDOWS_SANDBOX")
     if codex_windows_sandbox is not None and selection.executor != "codex":
@@ -27,11 +32,14 @@ def command_for(selection: ExecutorSelection, repo: Path, instruction: str,
         raise ValueError("AGY_EVIDENCE_WITH_NON_AGY_EXECUTOR")
     if selection.executor == "codex":
         mxc_override = ["-c", "windows.sandbox=mxc"] if codex_windows_sandbox == "mxc" else []
+        sandbox = "read-only" if reasoning_artifact else "workspace-write"
         return [
             codex_bin, *mxc_override, "exec", "--cd", str(repo), "-m", selection.model,
             "-c", f'model_reasoning_effort="{selection.effort}"',
-            "--sandbox", "workspace-write", "--color", "never", "--json", "-",
+            "--sandbox", sandbox, "--color", "never", "--json", "-",
         ], instruction
+    if selection.executor != "antigravity":
+        raise ValueError("UNSUPPORTED_EXECUTOR")
     # The EF02 evidence directory is outside the temporary worktree. In headless
     # AGY, reading such an unregistered directory can require an interactive
     # read_file approval (impossible in --print mode). Add ONLY this attempt's
@@ -51,11 +59,12 @@ def command_for(selection: ExecutorSelection, repo: Path, instruction: str,
         if embedded_effort != selection.effort:
             raise ValueError("AGY_MODEL_EFFORT_MISMATCH")
         effort_args = []
+    mode_args = ["--mode", "plan", "--sandbox"] if reasoning_artifact else ["--mode", "accept-edits"]
     # Put the source repo LAST among workspace roots. In #837 AGY used the
     # final (agy_input) root as its command cwd, outside the Git worktree.
     # The input mirror remains accessible but must not be the working tree.
     return [
         antigravity_bin, "--print", instruction, *evidence_args,
         "--add-dir", str(repo), "--model", selection.model, *effort_args,
-        "--mode", "accept-edits", "--disable-slash-commands", "--output-format", "json",
+        *mode_args, "--disable-slash-commands", "--output-format", "json",
     ], None

@@ -2578,3 +2578,550 @@ def test_diagnostic_cli_routes_before_schedule_and_never_emits_wake(tmp_path, mo
     assert result["feedback_status"] == ("FEEDBACK_PUBLICATION_FAILED" if feedback_fails else "GITHUB_ISSUE_COMMENT_PUBLISHED")
     assert len(comments) == 1 and "SECRET_FEEDBACK" not in json.dumps(result)
     assert not (tmp_path / module.B03_DIAGNOSTIC_ROOT / "completion_event.json").exists()
+
+
+def reasoning_action(name="r1", *, executor="codex", model="gpt-6.2-sol", effort="high",
+                     instruction="Analyze design read-only", priority=50, resources=()):
+    item = {
+        "action_id": name,
+        "attempt_id": name + "-001",
+        "executor": executor,
+        "model": model,
+        "effort": effort,
+        "instruction": instruction,
+        "allowed_paths": [],
+        "depends_on": [],
+        "delivery": "REASONING_ARTIFACT",
+        "priority": priority,
+    }
+    if resources:
+        item["resources"] = list(resources)
+    return item
+
+
+def reasoning_batch(actions=None, *, source_sha="a" * 40, actor="BRAIN", max_parallel=3):
+    return {
+        "kind": "AI_COMMERCE_REMOTE_ACTION_BATCH",
+        "version": 1,
+        "batch_id": "bao-r01-sample",
+        "source_sha": source_sha,
+        "actor": actor,
+        "authorization_ref": "Human 2026-12-12 approved BAO-R01 unified reasoning",
+        "max_parallel": max_parallel,
+        "actions": actions if actions is not None else [reasoning_action("r1")],
+    }
+
+
+def _verified_reasoning_outcome(act, *, text="ok"):
+    raw = text.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    ref = "ef01/invocations/000/reasoning_output.txt"
+    meta = {
+        "version": 1, "status": "REASONING_READY", "delivery": "REASONING_ARTIFACT",
+        "authority": "EXECUTION_AND_RESULT_INTEGRITY_ONLY",
+        "action_id": act["action_id"], "attempt_id": act["attempt_id"],
+        "result_artifact_ref": ref, "result_sha256": digest,
+        "result_size_bytes": len(raw), "source_unchanged": True,
+    }
+    return {
+        "action_id": act["action_id"], "attempt_id": act["attempt_id"],
+        "status": "REASONING_READY", "candidate_sha": None, "candidate_ref": None,
+        "changed_files": [], "reasoning_result": meta, "reasoning_result_ref": ref,
+        "reasoning_result_sha256": digest, "reasoning_result_size_bytes": len(raw),
+        "reasoning_evidence_sha256": hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest(),
+    }
+
+
+def test_reasoning_schema_and_authenticated_admission():
+    from jsonschema import ValidationError
+
+    valid = reasoning_batch([
+        reasoning_action("r1", executor="codex", model="gpt-6.2-sol", effort="high", priority=90, resources=("slot-a",)),
+        reasoning_action("r2", executor="antigravity", model="gemini-4-neon-high", effort="high", priority=80),
+        reasoning_action("r3", executor="antigravity", model="gemini-4-hydrogen-xhigh", effort="xhigh", priority=70),
+    ])
+    assert validate(valid, issuer="trung-via", owner="trung-via") == valid
+    assert validate(valid, issuer="AI-Commerce-Bot", owner="trung-via", brain=("ai-commerce-bot",)) == valid
+    human = {**valid, "actor": "HUMAN"}
+    assert validate(human, issuer="trung-via", owner="trung-via") == human
+
+    with pytest.raises(RemoteRequestError, match="^ISSUER_NOT_AUTHORIZED_FOR_ACTOR$"):
+        validate(valid, issuer="untrusted", owner="trung-via", brain=("ai-commerce-bot",))
+    with pytest.raises(RemoteRequestError, match="^ISSUER_NOT_AUTHORIZED_FOR_ACTOR$"):
+        validate(human, issuer="ai-commerce-bot", owner="trung-via", brain=("ai-commerce-bot",))
+
+    # Reject forbidden fields or non-empty writable/dependency scopes before claim/spawn.
+    for mutator in [
+        lambda a: a.update(allowed_paths=["src/ai_commerce/remote/worker.py"]),
+        lambda a: a.pop("allowed_paths"),
+        lambda a: a.update(depends_on=["r0"]),
+        lambda a: a.pop("depends_on"),
+        lambda a: a.update(verification_profile="ef02-tests"),
+        lambda a: a.update(reuse_candidate={"candidate_sha": "b" * 40, "verified_run_id": 1}),
+        lambda a: a.update(repair_of="old-attempt"),
+        lambda a: a.update(verification_intent="AUTO"),
+        lambda a: a.update(executor_test_policy="EF01_POST_MODEL_ONLY"),
+        lambda a: a.update(max_repair_rounds=0),
+        lambda a: a.update(argv=["python", "-c", "print(1)"]),
+        lambda a: a.update(diagnostic_mode="WINDOWS_B03_SERIAL_XDIST_V1"),
+    ]:
+        bad = reasoning_batch([reasoning_action("r1")])
+        mutator(bad["actions"][0])
+        with pytest.raises(ValidationError):
+            validate(bad)
+
+    # Reject mixed reasoning+source and mixed reasoning+diagnostic batches.
+    mixed_source = reasoning_batch([reasoning_action("r1"), action("s1")])
+    with pytest.raises(RemoteRequestError, match="^REASONING_MIXED_BATCH_FORBIDDEN$"):
+        validate(mixed_source)
+    mixed_diag = reasoning_batch([reasoning_action("r1"), diagnostic_packet()["actions"][0]], actor="HUMAN")
+    with pytest.raises(RemoteRequestError, match="^DIAGNOSTIC_SINGLE_ACTION_REQUIRED$"):
+        validate(mixed_diag)
+
+    # Reject duplicate identifiers, retired WP IDs, and executor pytest mandates.
+    dup = reasoning_batch([reasoning_action("r1"), reasoning_action("r1")])
+    with pytest.raises(RemoteRequestError, match="^DUPLICATE_ACTION_OR_ATTEMPT$"):
+        validate(dup)
+    retired = reasoning_batch([reasoning_action("WP01-reason")])
+    with pytest.raises(RemoteRequestError, match="^RETIRED_WP_NOT_DISPATCHABLE$"):
+        validate(retired)
+    pytest_mandate = reasoning_batch([reasoning_action("r1", instruction="You must run pytest -q before answering.")])
+    with pytest.raises(RemoteRequestError, match="^EXECUTOR_PYTEST_FORBIDDEN_PRESPAWN$"):
+        validate(pytest_mandate)
+
+
+def test_reasoning_validate_acceptance_scope_independent_and_preflight(tmp_path):
+    from ai_commerce.remote.validation import validate_acceptance_scope
+    from ai_commerce.remote.authoring_preflight import preflight_batch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "EF02 Test"], check=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    packet = reasoning_batch([reasoning_action("r1"), reasoning_action("r2")], source_sha=head)
+    unverified = validate_acceptance_scope(packet, repo=None)
+    assert unverified["status"] == "PRE_EXECUTOR_UNDETERMINED"
+    assert unverified["delivery"] == "REASONING_ARTIFACT"
+    assert unverified["next_gate"] == "HOLD_NO_EXECUTOR"
+
+    admitted = validate_acceptance_scope(packet, repo=repo)
+    assert admitted["status"] == "PRE_EXECUTOR_COMPATIBLE"
+    assert admitted["coverage_status"] == "REASONING_NO_SOURCE_EDIT"
+    assert admitted["delivery"] == "REASONING_ARTIFACT"
+    assert admitted["execution_mode"] == "REASONING_ARTIFACT"
+    assert admitted["next_gate"] == "REASONING_READ_ONLY_EXECUTION"
+    assert all(a["status"] == "PRE_EXECUTOR_COMPATIBLE" and a["delivery"] == "REASONING_ARTIFACT"
+               for a in admitted["actions"])
+
+    # Independent calls reject malformed or mixed reasoning data even without schema pre-check.
+    mixed = reasoning_batch([reasoning_action("r1"), action("s1")], source_sha=head)
+    with pytest.raises(RemoteRequestError, match="^REASONING_MIXED_BATCH_FORBIDDEN$"):
+        validate_acceptance_scope(mixed, repo=repo)
+    bad_scope = reasoning_batch([reasoning_action("r1")], source_sha=head)
+    bad_scope["actions"][0]["allowed_paths"] = ["README.md"]
+    with pytest.raises(RemoteRequestError, match="^REASONING_SHAPE_INVALID$"):
+        validate_acceptance_scope(bad_scope, repo=repo)
+    bad_extra = reasoning_batch([reasoning_action("r1")], source_sha=head)
+    bad_extra["actions"][0]["verification_profile"] = "ef02-tests"
+    with pytest.raises(RemoteRequestError, match="^REASONING_SHAPE_INVALID$"):
+        validate_acceptance_scope(bad_extra, repo=repo)
+
+    # Existing authoring_preflight remains valid with empty allowed_paths and empty expected_files.
+    preflight = preflight_batch(packet, schema=SCHEMA, registry=verify_registry(REGISTRY),
+                                expected_files={"r1": [], "r2": []}, source_repo=repo)
+    assert preflight["status"] == "PREFLIGHT_PASS"
+    assert preflight["acceptance_scope"]["next_gate"] == "REASONING_READ_ONLY_EXECUTION"
+
+
+def test_reasoning_scheduler_overlap_cap_resources_and_sibling_retention():
+    # 3 independent real child processes overlap with max_active=3.
+    three = reasoning_batch([reasoning_action("r1"), reasoning_action("r2"), reasoning_action("r3")], max_parallel=3)
+
+    def real_child_work(act):
+        start = time.monotonic()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.6)"])
+        child.wait(timeout=20)
+        out = _verified_reasoning_outcome(act, text="result-" + act["action_id"])
+        out.update(process_id=child.pid, child_started=start, child_ended=time.monotonic())
+        return out
+
+    rep3 = run_schedule(three, real_child_work, max_workers=3)
+    assert rep3["status"] == "COMPLETE" and rep3["succeeded"] == 3 and rep3["unsuccessful"] == 0
+    assert rep3["scheduler_max_active"] == 3
+    assert rep3["delivery"] == "REASONING_ARTIFACT"
+    assert rep3["aggregate_verification"]["state"] == "UNPROVEN"
+    assert len({a["process_id"] for a in rep3["actions"]}) == 3
+    assert max(a["child_started"] for a in rep3["actions"]) < min(a["child_ended"] for a in rep3["actions"])
+
+    # Override cap 2 limits active concurrency to 2.
+    rep2 = run_schedule(three, real_child_work, max_workers=2)
+    assert rep2["status"] == "COMPLETE" and rep2["scheduler_max_active"] == 2
+
+    # Shared resource exclusion serializes conflicting reasoning actions.
+    excl = reasoning_batch([
+        reasoning_action("r1", resources=("shared-gpu",)),
+        reasoning_action("r2", resources=("shared-gpu",)),
+    ], max_parallel=3)
+    rep_excl = run_schedule(excl, real_child_work, max_workers=3)
+    assert rep_excl["status"] == "COMPLETE" and rep_excl["scheduler_max_active"] == 1
+
+    # Failed / UNKNOWN sibling does not abort independent siblings; their verified results are retained.
+    def partial_work(act):
+        if act["action_id"] == "r2":
+            return {"status": "EXECUTION_UNKNOWN", "error_code": "EXECUTOR_TIMEOUT"}
+        return _verified_reasoning_outcome(act, text="kept-" + act["action_id"])
+
+    rep_partial = run_schedule(three, partial_work, max_workers=3)
+    assert rep_partial["status"] == "PARTIAL_OR_FAILED"
+    assert rep_partial["succeeded"] == 2 and rep_partial["unsuccessful"] == 1
+    by_id = {a["action_id"]: a for a in rep_partial["actions"]}
+    assert by_id["r1"]["status"] == "REASONING_READY" and by_id["r1"]["reasoning_result_sha256"]
+    assert by_id["r3"]["status"] == "REASONING_READY" and by_id["r3"]["reasoning_result_sha256"]
+    assert by_id["r2"]["status"] == "EXECUTION_UNKNOWN"
+
+    # Unverified bare REASONING_READY without digest metadata is NOT accepted.
+    rep_bare = run_schedule(reasoning_batch([reasoning_action("r1")]), lambda a: {"status": "REASONING_READY"}, max_workers=1)
+    assert rep_bare["status"] == "PARTIAL_OR_FAILED" and rep_bare["succeeded"] == 0
+
+    # Source batch never accepts REASONING_READY as a candidate.
+    src_batch = batch([action("a")])
+    rep_src = run_schedule(src_batch, lambda a: _verified_reasoning_outcome(a, text="not-source"), max_workers=1)
+    assert rep_src["status"] == "PARTIAL_OR_FAILED" and rep_src["succeeded"] == 0
+
+
+def test_reasoning_worker_end_to_end_real_subprocess_and_integrity(tmp_path, monkeypatch):
+    import os
+    from ai_commerce.remote import worker as worker_module
+    from ai_commerce.remote.worker import LocalBatchWorker, _verified_reasoning_receipt
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "w@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "EF02 Worker"], check=True)
+    (repo / "README.md").write_text("pinned source\n", encoding="utf-8")
+    _copy_remote_contracts(repo)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    # Deterministic fake codex and agy shims injected into the real EF01 child argv (zero live provider calls).
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    codex_py = bin_dir / "codex_mock.py"
+    codex_py.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "print(json.dumps({'type':'thread.started','thread_id':'00000000-0000-0000-0000-000000000002'}))\n"
+        "print(json.dumps({'type':'turn.started'}))\n"
+        "print(json.dumps({'type':'item.completed','item':{'id':'m1','type':'agent_message','phase':'final_answer','text':'PRIVATE_REASONING_SYNTHESIS_CODEX'}}))\n"
+        "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':12,'cached_input_tokens':2,'output_tokens':6}}))\n",
+        encoding="utf-8",
+    )
+    agy_py = bin_dir / "agy_mock.py"
+    agy_py.write_text(
+        "import json\n"
+        "print(json.dumps({'status':'SUCCESS','response':'PRIVATE_REASONING_SYNTHESIS_AGY','num_turns':1,'denied_actions':[]}))\n",
+        encoding="utf-8",
+    )
+    shims = {}
+    for name, script in (("codex", codex_py), ("agy", agy_py)):
+        if os.name == "nt":
+            shim = bin_dir / f"{name}.cmd"
+            shim.write_bytes(f'@echo off\r\n"{sys.executable}" "{script}"\r\nexit /b %errorlevel%\r\n'.encode("utf-8"))
+        else:
+            shim = bin_dir / name
+            shim.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(script)!r}, run_name='__main__')\n", encoding="utf-8")
+            shim.chmod(0o755)
+        shims[name] = str(shim)
+
+    real_popen = worker_module.subprocess.Popen
+    real_safe_env = worker_module._safe_child_env
+    spawned_argvs = []
+
+    def test_safe_env(checkout):
+        env = real_safe_env(checkout)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        return env
+
+    def _is_ef01_argv(argv):
+        return (isinstance(argv, (list, tuple)) and len(argv) >= 3
+                and argv[1] == "-m" and argv[2] == "ai_commerce.engineering")
+
+    def spy_popen(argv, *args, **kwargs):
+        if not _is_ef01_argv(argv):
+            return real_popen(argv, *args, **kwargs)
+        spawned_argvs.append(list(argv))
+        assert "--reasoning-artifact" in argv
+        assert "--minimum-test" not in argv and "--allow-path" not in argv
+        assert argv[argv.index("--max-repair-rounds") + 1] == "0"
+        verify_path = Path(argv[argv.index("--verify-json") + 1])
+        assert json.loads(verify_path.read_text(encoding="utf-8")) == []
+        patched = list(argv) + ["--codex-bin", shims["codex"], "--antigravity-bin", shims["agy"]]
+        return real_popen(patched, *args, **kwargs)
+
+    monkeypatch.delenv("AI_COMMERCE_EF01_AGY_STREAM_PROFILE", raising=False)
+    monkeypatch.delenv("AI_COMMERCE_EF01_CODEX_STREAM_EVENTS", raising=False)
+    monkeypatch.setattr(worker_module, "_safe_child_env", test_safe_env)
+    monkeypatch.setattr(worker_module.subprocess, "Popen", spy_popen)
+
+    class ReasoningStubGithub:
+        def __init__(self, *, fail_prespawn=False):
+            self.claims = set()
+            self.events = []
+            self.fail_prespawn = fail_prespawn
+
+        def claim(self, *, source_sha, attempt_id, fingerprint):
+            self.events.append(("claim", source_sha, attempt_id, fingerprint))
+            if attempt_id in self.claims:
+                return "DUPLICATE_ATTEMPT"
+            self.claims.add(attempt_id)
+            return "CLAIMED"
+
+        def pre_spawn_checkpoint(self, *, source_sha, attempt_id, fingerprint):
+            self.events.append(("pre_spawn", source_sha, attempt_id, fingerprint))
+            if self.fail_prespawn:
+                raise RemoteTransportError("PRESPAWN_TIMEOUT")
+            return "refs/heads/ef02/pre-spawn/" + attempt_id
+
+        def spawned_checkpoint(self, *, source_sha, attempt_id, fingerprint, child_pid):
+            self.events.append(("spawned", attempt_id, child_pid))
+            return "refs/heads/ef02/spawned/" + attempt_id
+
+        def integrated_source(self, **kwargs):
+            raise AssertionError("reasoning must never create integrated candidate tree")
+
+        def candidate(self, **kwargs):
+            raise AssertionError("reasoning must never publish candidate commit/ref")
+
+    a_codex = reasoning_action("r_codex", executor="codex", model="gpt-6.2-sol", effort="high")
+    a_agy = reasoning_action("r_agy", executor="antigravity", model="gemini-4-neon-high", effort="high")
+    pkt = reasoning_batch([a_codex, a_agy], source_sha=head)
+    gh = ReasoningStubGithub()
+    worker = LocalBatchWorker(checkout=repo, batch=pkt, profiles=verify_registry(REGISTRY), github=gh,
+                              root=tmp_path / "ef02-out")
+
+    res_c = worker.execute_action(a_codex)
+    assert res_c["status"] == "REASONING_READY"
+    assert res_c["candidate_sha"] is None and res_c["candidate_ref"] is None
+    assert res_c["changed_files"] == [] and res_c["verify_exit_code"] is None
+    assert res_c["invocation_count"] == 1 and res_c["repair_rounds_used"] == 0
+    assert res_c["reasoning_receipt"]["sandbox_policy"] == "read-only"
+    assert res_c["reasoning_receipt"]["observed_selector"]["status"] == "UNVERIFIED"
+    assert res_c["reasoning_receipt"]["observed_selector"]["model_attested"] is False
+    out_file = Path(res_c["evidence_path"]) / res_c["reasoning_result_ref"]
+    assert out_file.read_text(encoding="utf-8") == "PRIVATE_REASONING_SYNTHESIS_CODEX"
+    assert hashlib.sha256(out_file.read_bytes()).hexdigest() == res_c["reasoning_result_sha256"]
+
+    res_a = worker.execute_action(a_agy)
+    assert res_a["status"] == "REASONING_READY"
+    assert res_a["reasoning_receipt"]["sandbox_policy"] == "plan+sandbox"
+    assert (Path(res_a["evidence_path"]) / res_a["reasoning_result_ref"]).read_text(encoding="utf-8") == "PRIVATE_REASONING_SYNTHESIS_AGY"
+    assert len(spawned_argvs) == 2
+
+    # Duplicate attempt is blocked before pre-spawn and provider invocation.
+    dup_res = worker.execute_action(a_codex)
+    assert dup_res["status"] == "DUPLICATE_ATTEMPT" and dup_res["executor_invoked"] is False
+    assert len(spawned_argvs) == 2
+
+    # Pre-spawn checkpoint failure holds fail-closed before spawn, retaining original claim.
+    gh_fail = ReasoningStubGithub(fail_prespawn=True)
+    worker_fail = LocalBatchWorker(checkout=repo, batch=pkt, profiles=verify_registry(REGISTRY), github=gh_fail,
+                                   root=tmp_path / "ef02-fail")
+    ps_res = worker_fail.execute_action(a_codex)
+    assert ps_res["status"] == "PRESPAWN_CHECKPOINT_UNCONFIRMED"
+    assert ps_res["executor_invoked"] is False and ps_res["replay_authorized"] is False
+    assert a_codex["attempt_id"] in gh_fail.claims
+    assert len(spawned_argvs) == 2
+
+    # Nonzero EF01 child exit with forged REASONING_READY receipt is rejected as EXECUTION_UNKNOWN.
+    a_bad_exit = reasoning_action("r_bad_exit", executor="codex", model="gpt-6.2-sol", effort="high")
+    pkt_bad = reasoning_batch([a_bad_exit], source_sha=head)
+    gh_bad = ReasoningStubGithub()
+    worker_bad = LocalBatchWorker(checkout=repo, batch=pkt_bad, profiles=verify_registry(REGISTRY), github=gh_bad,
+                                  root=tmp_path / "ef02-bad-exit")
+    def forged_nonzero_popen(argv, *args, **kwargs):
+        if not _is_ef01_argv(argv):
+            return real_popen(argv, *args, **kwargs)
+        out_dir = Path(argv[argv.index("--out-dir") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "engineering_result.json").write_text(json.dumps({"status": "REASONING_READY"}), encoding="utf-8")
+        class FakeChild:
+            pid = 424242
+            returncode = 1
+            def communicate(self, timeout=None):
+                return ("", "simulated crash after writing receipt")
+        return FakeChild()
+    monkeypatch.setattr(worker_module.subprocess, "Popen", forged_nonzero_popen)
+    bad_exit_res = worker_bad.execute_action(a_bad_exit)
+    assert bad_exit_res["status"] == "EXECUTION_UNKNOWN"
+    assert bad_exit_res["error_code"] == "EF01_EXIT_NONZERO_WITH_SUCCESS_RECEIPT"
+    assert bad_exit_res["replay_authorized"] is False
+    assert a_bad_exit["attempt_id"] in gh_bad.claims
+
+    # Worker independent integrity checks reject tampered digest, wrong source/selector, attestation forgery, and source mutation.
+    efdir = Path(res_c["evidence_path"]) / "ef01"
+    worktree = Path(res_c["worktree"])
+    ef_report = json.loads((efdir / "engineering_result.json").read_text(encoding="utf-8"))
+    instr_sha = hashlib.sha256(a_codex["instruction"].encode("utf-8")).hexdigest()
+    verify_kw = dict(root=efdir, workspace=worktree, work_id=pkt["batch_id"] + ":r_codex",
+                     attempt_id=a_codex["attempt_id"], source_sha=head, instruction_sha256=instr_sha,
+                     executor="codex", model="gpt-6.2-sol", effort="high")
+    assert _verified_reasoning_receipt(ef_report, **verify_kw) is not None
+
+    # Wrong selector or source SHA rejected.
+    diag = []
+    assert _verified_reasoning_receipt(ef_report, **{**verify_kw, "model": "other-model"}, diagnostics=diag) is None
+    assert "REASONING_IDENTITY_OR_SELECTOR_MISMATCH" in diag
+    diag = []
+    assert _verified_reasoning_receipt(ef_report, **{**verify_kw, "source_sha": "b" * 40}, diagnostics=diag) is None
+    assert "REASONING_IDENTITY_OR_SELECTOR_MISMATCH" in diag
+
+    # Forged model_attested=True rejected.
+    forged_att = copy.deepcopy(ef_report)
+    forged_att["reasoning_receipt"]["observed_selector"]["model_attested"] = True
+    diag = []
+    assert _verified_reasoning_receipt(forged_att, **verify_kw, diagnostics=diag) is None
+
+    # Tampered stored output bytes rejected.
+    orig_out = out_file.read_bytes()
+    out_file.write_bytes(b"TAMPERED")
+    diag = []
+    assert _verified_reasoning_receipt(ef_report, **verify_kw, diagnostics=diag) is None
+    assert "REASONING_ARTIFACT_HASH_MISMATCH" in diag
+    out_file.write_bytes(orig_out)
+
+    # Post-exit source worktree mutation rejected.
+    (worktree / "README.md").write_text("mutated after ef01\n", encoding="utf-8")
+    diag = []
+    assert _verified_reasoning_receipt(ef_report, **verify_kw, diagnostics=diag) is None
+    assert "REASONING_SOURCE_WORKTREE_MUTATED" in diag
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_reasoning_cli_generic_workflow_wake_and_sanitized_comment(tmp_path, monkeypatch, capsys, partial):
+    from types import SimpleNamespace
+    from ai_commerce.remote import __main__ as cli
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "c@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "EF02 CLI"], check=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    _copy_remote_contracts(repo)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    a1 = reasoning_action("r1", instruction="PRIVATE_INSTRUCTION_SECRET_1")
+    a2 = reasoning_action("r2", instruction="PRIVATE_INSTRUCTION_SECRET_2")
+    packet = reasoning_batch([a1, a2], source_sha=head, max_parallel=3)
+    req = tmp_path / "request.json"
+    req.write_text(json.dumps(packet), encoding="utf-8")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Homogeneous reasoning batch must never emit candidate D1 completion_event or local hint")
+
+    monkeypatch.setattr(cli, "build_completion_event", forbidden)
+    monkeypatch.setattr(cli, "start_worker_signal", forbidden)
+    comments = []
+    monkeypatch.setattr(cli, "GitHubTransport", lambda *a: SimpleNamespace(comment=lambda n, b: comments.append((n, b))))
+    monkeypatch.setenv("EF02_HOST_SLOTS", "3")
+    monkeypatch.setenv("GITHUB_RUN_ID", "999001")
+
+    batch_root = repo / ".local" / "ef02" / packet["batch_id"]
+    batch_root.mkdir(parents=True, exist_ok=True)
+    stale_event = batch_root / "completion_event.json"
+    stale_event.write_text('{"stale": true}', encoding="utf-8")
+
+    class StubWorker:
+        def __init__(self, **kwargs):
+            self.root = batch_root
+
+        def execute_action(self, act):
+            if partial and act["action_id"] == "r2":
+                return {"action_id": "r2", "attempt_id": act["attempt_id"],
+                        "status": "EXECUTION_UNKNOWN", "error_code": "EXECUTOR_TIMEOUT"}
+            return _verified_reasoning_outcome(act, text="PRIVATE_REASONING_BODY_" + act["action_id"])
+
+    monkeypatch.setattr(cli, "LocalBatchWorker", StubWorker)
+    args = ["--request-file", str(req), "--checkout", str(repo),
+            "--issuer-login", "owner", "--owner-login", "owner", "--issue-number", "2300"]
+    assert cli.main(["validate", *args]) == 0
+    val_out = json.loads(capsys.readouterr().out)
+    assert val_out["status"] == "VALIDATED" and val_out["delivery"] == "REASONING_ARTIFACT"
+    assert val_out["acceptance_scope"]["next_gate"] == "REASONING_READ_ONLY_EXECUTION"
+
+    rc = cli.main(["run", *args])
+    assert rc == (1 if partial else 0)
+    stdout_summary = json.loads(capsys.readouterr().out)
+    assert stdout_summary["host_parallel_slots"] == 3
+    assert stdout_summary["scheduler_max_active"] >= 1
+    assert stdout_summary["wake_event_status"] == "NOT_RECORDED"
+    assert stdout_summary["wake_event_reason"] == "REASONING_GENERIC_WORKFLOW_ONLY"
+    assert not stale_event.exists()
+
+    saved = json.loads((batch_root / "batch_result.json").read_text(encoding="utf-8"))
+    assert saved["host_parallel_slots"] == 3
+    assert saved["wake_event_status"] == "NOT_RECORDED"
+    assert saved["wake_event_reason"] == "REASONING_GENERIC_WORKFLOW_ONLY"
+    assert saved["aggregate_verification"]["state"] == "UNPROVEN"
+    assert saved["status"] == ("PARTIAL_OR_FAILED" if partial else "COMPLETE")
+    by_id = {a["action_id"]: a for a in saved["actions"]}
+    assert by_id["r1"]["status"] == "REASONING_READY" and by_id["r1"]["reasoning_result_sha256"]
+    assert len(comments) == 1
+    comment_body = comments[0][1]
+    assert "PRIVATE_REASONING_BODY" not in comment_body
+    assert "PRIVATE_INSTRUCTION_SECRET" not in comment_body
+    assert "host_slots=3" in comment_body and "r1: REASONING_READY" in comment_body
+
+
+def test_legacy_source_cli_preserves_d1_completion_event_and_local_hint(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from ai_commerce.remote import __main__ as cli
+
+    _copy_remote_contracts(tmp_path)
+    src = batch([action("a")])
+    req = tmp_path / "source_request.json"
+    req.write_text(json.dumps(src), encoding="utf-8")
+
+    monkeypatch.setattr(cli, "check_source", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "validate_acceptance_scope", lambda *a, **kw: {
+        "status": "PRE_EXECUTOR_COMPATIBLE", "next_gate": "POST_EDIT_MT01_REQUIRED",
+    })
+    d1_calls, hint_calls, comments = [], [], []
+    def fake_build(report, **kwargs):
+        d1_calls.append(report["batch_id"])
+        return {"event_id": "evt-legacy-1"}
+    monkeypatch.setattr(cli, "build_completion_event", fake_build)
+    monkeypatch.setattr(cli, "start_worker_signal", lambda **kw: hint_calls.append(kw["event"]["event_id"]))
+    monkeypatch.setattr(cli, "GitHubTransport", lambda *a: SimpleNamespace(comment=lambda n, b: comments.append((n, b))))
+    monkeypatch.setenv("GITHUB_RUN_ID", "777001")
+
+    batch_root = tmp_path / ".local" / "ef02" / src["batch_id"]
+    batch_root.mkdir(parents=True, exist_ok=True)
+    class StubSourceWorker:
+        def __init__(self, **kwargs):
+            self.root = batch_root
+        def execute_action(self, act):
+            return {"action_id": act["action_id"], "attempt_id": act["attempt_id"],
+                    "status": "CANDIDATE_READY", "candidate_ref": "refs/heads/ef02/candidate/a",
+                    "candidate_sha": "b" * 40}
+
+    monkeypatch.setattr(cli, "LocalBatchWorker", StubSourceWorker)
+    rc = cli.main(["run", "--request-file", str(req), "--checkout", str(tmp_path),
+                   "--issuer-login", "owner", "--owner-login", "owner", "--issue-number", "123"])
+    assert rc == 0
+    assert d1_calls == [src["batch_id"]] and hint_calls == ["evt-legacy-1"]
+    assert (batch_root / "completion_event.json").is_file()
+    out = json.loads(capsys.readouterr().out)
+    assert out["wake_event_status"] == "RECORDED_UNBOUND"
+    assert "wake_event_reason" not in out
+    assert len(comments) == 1 and "refs/heads/ef02/candidate/a" in comments[0][1]

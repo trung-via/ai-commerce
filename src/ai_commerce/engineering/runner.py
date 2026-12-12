@@ -407,6 +407,230 @@ AGY_INPUT_CONTEXT = (
     "local checks needed to implement the change. "
     "If these inputs are insufficient, report UNPROVEN; if a tool is denied, stop without a bypass. "
 )
+AGY_REASONING_INPUT_CONTEXT = (
+    "Inspect pinned source files read-only from the isolated source worktree, NOT agy_input; "
+    "the prepared agy_input contains read-only task instructions only. "
+    "Do not read user profiles, credentials or authoritative runner logs. "
+    "Do NOT create, edit, delete, or modify any file, change Git refs, or run pytest/test suites. "
+    "Return your final reasoning result directly in your final assistant response. "
+    "If inputs are insufficient or a tool is denied, report UNPROVEN and stop without a bypass. "
+)
+REASONING_RESULT_MAX_BYTES = 1024 * 1024
+_CODEX_DISALLOWED_ITEM_TYPES = frozenset({
+    "file_change", "file_edit", "write_file", "edit_file", "apply_patch", "patch_apply",
+})
+_AGY_BAD_FINISH_REASONS = frozenset({
+    "error", "cancelled", "canceled", "interrupted", "max_tokens", "length",
+    "tool_denied", "permission_denied",
+})
+_CAPABILITY_UNSUPPORTED_PHRASES = (
+    "unknown option", "unknown flag", "unexpected argument", "unrecognized argument",
+    "unrecognized arguments", "invalid choice", "invalid value", "unsupported mode",
+    "unsupported flag", "invalid mode", "unknown mode",
+)
+
+
+def reasoning_execution_brief(*, repo: Path) -> str:
+    """Narrow read-only/result-only guidance; never an enforcement boundary."""
+    lines = [
+        "AI COMMERCE READ-ONLY REASONING EXECUTION BRIEF V1",
+        "SOURCE_WORKTREE (READ-ONLY SNAPSHOT): " + str(repo),
+        "MODE: REASONING_ARTIFACT (read-only analysis/reasoning only; no source edits).",
+        "DO NOT create, edit, delete, rename, or modify any file in SOURCE_WORKTREE.",
+        "DO NOT run git write operations (commit, reset, checkout, switch, branch, merge, rebase, push, stash, worktree, update-ref, config).",
+        "DO NOT run pytest, pytest-xdist, test suites, build scripts, or arbitrary shell mutations.",
+        "Inspect pinned repository files read-only only as needed for the task, and return your final reasoning result directly in your final assistant response.",
+        "Do not fabricate source edits, verification results, provider identity, or tool outputs. If context is insufficient or a tool is denied, state the blocker and stop without a bypass.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _reasoning_cli_capability_unsupported(stdout: bytes, stderr: bytes) -> bool:
+    combined = (stdout + b"\n" + stderr).decode("utf-8", "replace").lower()
+    return any(phrase in combined for phrase in _CAPABILITY_UNSUPPORTED_PHRASES)
+
+
+def _observe_selector_from_events(events: list[dict], *, selection: ExecutorSelection) -> tuple[dict[str, Any] | None, str | None]:
+    """Read only structured provider transport metadata, never model-authored prose."""
+    seen_models: list[str] = []
+    seen_efforts: list[str] = []
+    for event in events:
+        if "model" in event and event["model"] is not None:
+            model = event["model"]
+            if not isinstance(model, str) or not model.strip():
+                return None, "REASONING_SELECTOR_MISMATCH"
+            seen_models.append(model)
+        for key in ("effort", "reasoning_effort"):
+            if key in event and event[key] is not None:
+                effort = event[key]
+                if not isinstance(effort, str) or not effort.strip():
+                    return None, "REASONING_SELECTOR_MISMATCH"
+                seen_efforts.append(effort)
+    if len(set(seen_models)) > 1 or len(set(seen_efforts)) > 1:
+        return None, "REASONING_SELECTOR_MISMATCH"
+    observed_model = seen_models[0] if seen_models else None
+    observed_effort = seen_efforts[0] if seen_efforts else None
+    if observed_model is not None and observed_model != selection.model:
+        return None, "REASONING_SELECTOR_MISMATCH"
+    if observed_effort is not None and observed_effort != selection.effort:
+        return None, "REASONING_SELECTOR_MISMATCH"
+    if observed_model is None and observed_effort is None:
+        return {
+            "model": "UNVERIFIED", "effort": "UNVERIFIED",
+            "status": "UNVERIFIED", "model_attested": False,
+            "reason": "PROVIDER_TRANSPORT_DID_NOT_EXPOSE_SELECTOR",
+        }, None
+    if observed_model is not None and observed_effort is not None:
+        return {
+            "model": observed_model, "effort": observed_effort,
+            "status": "MATCHED_TRANSPORT_REPORTED", "model_attested": False,
+            "reason": "PROVIDER_TRANSPORT_SELECTOR_MATCHED",
+        }, None
+    if observed_model is not None:
+        return {
+            "model": observed_model, "effort": "UNVERIFIED",
+            "status": "PARTIAL_UNVERIFIED", "model_attested": False,
+            "reason": "PROVIDER_TRANSPORT_EFFORT_UNVERIFIED",
+        }, None
+    return {
+        "model": "UNVERIFIED", "effort": observed_effort,
+        "status": "PARTIAL_UNVERIFIED", "model_attested": False,
+        "reason": "PROVIDER_TRANSPORT_MODEL_UNVERIFIED",
+    }, None
+
+
+def extract_reasoning_terminal(
+    data: bytes, *, executor: str, selection: ExecutorSelection,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Extract final nonempty bounded UTF-8 assistant text from a valid terminal event.
+
+    Rejects non-JSON stdout, partial streams, intermediate reasoning/tool logs,
+    ambiguous multiple final messages, disallowed tool actions and selector conflicts.
+    """
+    try:
+        decoded = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None, "EXECUTION_UNKNOWN", "REASONING_TRANSPORT_NON_UTF8"
+    text_stream = decoded.strip()
+    if not text_stream:
+        return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_MISSING"
+    if executor == "codex":
+        events: list[dict[str, Any]] = []
+        for raw_line in text_stream.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+            if not isinstance(obj, dict):
+                return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+            events.append(obj)
+        if not events:
+            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_MISSING"
+        if _provider_test_observations(data):
+            return None, "EXECUTOR_DISALLOWED_TOOL", "REASONING_DISALLOWED_TOOL_ACTION"
+        turn_completed_index: int | None = None
+        turn_started_count = 0
+        final_messages: list[str] = []
+        seen_item_ids: set[str] = set()
+        meta_events: list[dict[str, Any]] = []
+        for idx, event in enumerate(events):
+            etype = event.get("type")
+            if (etype in ("turn.failed", "error")
+                    or str(event.get("status", "")).lower() in ("error", "failed", "failure")
+                    or bool(event.get("error"))):
+                return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_ERROR"
+            if etype in ("thread.started", "turn.started", "turn.completed", "init"):
+                meta_events.append(event)
+            if etype == "turn.started":
+                if turn_completed_index is not None:
+                    return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_AMBIGUOUS"
+                turn_started_count += 1
+                if turn_started_count > 1:
+                    return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_AMBIGUOUS"
+            elif etype == "turn.completed":
+                if turn_completed_index is not None:
+                    return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_AMBIGUOUS"
+                turn_completed_index = idx
+            elif turn_completed_index is not None:
+                return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_AMBIGUOUS"
+            if etype in ("item.started", "item.updated", "item.completed"):
+                item = event.get("item")
+                if not isinstance(item, dict):
+                    return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+                itype = item.get("type")
+                if (itype in _CODEX_DISALLOWED_ITEM_TYPES
+                        or str(item.get("status", "")).lower() in ("denied", "declined")):
+                    return None, "EXECUTOR_DISALLOWED_TOOL", "REASONING_DISALLOWED_TOOL_ACTION"
+                if etype == "item.completed" and itype == "agent_message":
+                    item_id = item.get("id")
+                    if item_id is not None:
+                        if not isinstance(item_id, str) or not item_id or item_id in seen_item_ids:
+                            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+                        seen_item_ids.add(item_id)
+                    phase = item.get("phase", "final_answer")
+                    if not isinstance(phase, str):
+                        return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+                    if phase == "final_answer":
+                        msg = item.get("text")
+                        if not isinstance(msg, str):
+                            return None, "EXECUTION_UNKNOWN", "REASONING_OUTPUT_EMPTY_OR_INVALID"
+                        final_messages.append(msg)
+        if turn_completed_index != len(events) - 1:
+            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_MISSING"
+        if not final_messages:
+            return None, "EXECUTION_UNKNOWN", "REASONING_ASSISTANT_MESSAGE_MISSING"
+        if len(final_messages) > 1:
+            return None, "EXECUTION_UNKNOWN", "REASONING_ASSISTANT_MESSAGE_AMBIGUOUS"
+        final_text = final_messages[0]
+        if not final_text.strip():
+            return None, "EXECUTION_UNKNOWN", "REASONING_OUTPUT_EMPTY_OR_INVALID"
+        if len(final_text.encode("utf-8")) > REASONING_RESULT_MAX_BYTES:
+            return None, "EXECUTION_UNKNOWN", "REASONING_OUTPUT_LIMIT_EXCEEDED"
+        observed_selector, sel_err = _observe_selector_from_events(meta_events, selection=selection)
+        if sel_err is not None:
+            return None, "EXECUTION_UNKNOWN", sel_err
+        return {
+            "text": final_text,
+            "terminal_event": events[-1],
+            "observed_selector": observed_selector,
+        }, None, None
+    if executor == "antigravity":
+        try:
+            event = json.loads(text_stream)
+        except ValueError:
+            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+        if not isinstance(event, dict):
+            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+        denied = event.get("denied_actions")
+        if denied is not None and (not isinstance(denied, list) or bool(denied)):
+            return None, "EXECUTOR_PERMISSION_DENIED", "HEADLESS_TOOL_PERMISSION_DENIED"
+        if event.get("error") is not None:
+            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_ERROR"
+        if event.get("status") != "SUCCESS":
+            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_NOT_SUCCESS"
+        if "num_turns" in event and (type(event["num_turns"]) is not int or event["num_turns"] < 1):
+            return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
+        if "finished_reason" in event and event["finished_reason"] is not None:
+            reason = event["finished_reason"]
+            if not isinstance(reason, str) or reason.lower() in _AGY_BAD_FINISH_REASONS:
+                return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INCOMPLETE"
+        response = event.get("response")
+        if not isinstance(response, str) or not response.strip():
+            return None, "EXECUTION_UNKNOWN", "REASONING_OUTPUT_EMPTY_OR_INVALID"
+        if len(response.encode("utf-8")) > REASONING_RESULT_MAX_BYTES:
+            return None, "EXECUTION_UNKNOWN", "REASONING_OUTPUT_LIMIT_EXCEEDED"
+        observed_selector, sel_err = _observe_selector_from_events([event], selection=selection)
+        if sel_err is not None:
+            return None, "EXECUTION_UNKNOWN", sel_err
+        return {
+            "text": response,
+            "terminal_event": event,
+            "observed_selector": observed_selector,
+        }, None, None
+    return None, "EXECUTION_UNKNOWN", "UNSUPPORTED_EXECUTOR"
 
 
 
@@ -709,7 +933,8 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
                     pytest_profile: str = "windows-12", pytest_isolation_approved: bool = False,
                     pytest_known_flaky: bool = False, host_slots: int = 1,
                     verify_first_scope: bool = True,
-                    acceptance_ids: Sequence[str] = ()) -> None:
+                    acceptance_ids: Sequence[str] = (),
+                    reasoning_artifact: bool = False) -> None:
     inv = invocation
     invocation_started = time.monotonic()
     directory = output_dir / inv["evidence_dir"]
@@ -756,40 +981,63 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
             return
     # Source/verification context is derived from already-authorized EF01 args.
     # Original Human/repair instruction bytes and hashes remain unchanged.
-    focus_brief = focused_execution_brief(
-        repo=repo, allowed_prefixes=allowed_prefixes, verify_argv=verify_argv,
-        acceptance_ids=(acceptance_ids or (mt_context.get("required_acs", ()) if mt_context else ())))
-    save("focus_brief", "focus.brief.txt", focus_brief.encode("utf-8"))
-    if agy_input_dir is not None:
-        _write(agy_input_dir / "focus.brief.txt", focus_brief.encode("utf-8"))
-    context = AGY_INPUT_CONTEXT + "\n\n" if selection.executor == "antigravity" else ""
-    guarded_prompt = (GIT_GUARD_INSTRUCTION + "\n\n" +
-                      context + focus_brief + "\n" + prompt)
+    if reasoning_artifact:
+        reasoning_brief = reasoning_execution_brief(repo=repo)
+        save("reasoning_brief", "reasoning.brief.txt", reasoning_brief.encode("utf-8"))
+        if agy_input_dir is not None:
+            _write(agy_input_dir / "reasoning.brief.txt", reasoning_brief.encode("utf-8"))
+        context = AGY_REASONING_INPUT_CONTEXT + "\n\n" if selection.executor == "antigravity" else ""
+        guarded_prompt = context + reasoning_brief + "\n" + prompt
+    else:
+        focus_brief = focused_execution_brief(
+            repo=repo, allowed_prefixes=allowed_prefixes, verify_argv=verify_argv,
+            acceptance_ids=(acceptance_ids or (mt_context.get("required_acs", ()) if mt_context else ())))
+        save("focus_brief", "focus.brief.txt", focus_brief.encode("utf-8"))
+        if agy_input_dir is not None:
+            _write(agy_input_dir / "focus.brief.txt", focus_brief.encode("utf-8"))
+        context = AGY_INPUT_CONTEXT + "\n\n" if selection.executor == "antigravity" else ""
+        guarded_prompt = (GIT_GUARD_INSTRUCTION + "\n\n" +
+                          context + focus_brief + "\n" + prompt)
     command, stdin = command_for(selection, repo, guarded_prompt, codex_bin=codex_bin,
                                  antigravity_bin=antigravity_bin,
                                  codex_windows_sandbox=codex_windows_sandbox,
-                                 antigravity_evidence_dir=agy_input_dir)
+                                 antigravity_evidence_dir=agy_input_dir,
+                                 reasoning_artifact=reasoning_artifact)
     if selection.executor == "antigravity" and _windows_command_units(command) > AGY_COMMANDLINE_MAX_UNITS:
         # Preserve the complete original instruction/feedback on disk. Shorten only
         # the transported --print argument; never truncate recorded diagnostics.
         # The full scope-specific brief travels via a read-only sidecar, not
         # via a truncated Windows command argument. The first target is also
         # visible in the compact prompt so the executor can start immediately.
-        starting = next((p.strip().replace(chr(92), "/") for p in allowed_prefixes
-                         if isinstance(p, str) and p.strip()), "")
-        preview = ("Start with: " + starting[:160] + ". ") if starting else ""
-        compact = (
-            GIT_GUARD_INSTRUCTION + " " + AGY_INPUT_CONTEXT +
-            "SOURCE_WORKTREE: " + str(repo) + ". " + preview +
-            "FIRST read the focused execution brief " +
-            str((agy_input_dir or directory) / "focus.brief.txt") +
-            " (SHA256 " + _sha(focus_brief.encode("utf-8")) + "), then " +
-            "read the complete original authorized instruction file " +
-            str((agy_input_dir or directory) / "instruction.txt") + " (UTF-8; SHA256 "
-            + _sha(prompt.encode("utf-8")) + "). "
-            "Do the scoped edit; EF01 performs registered pytest after your return. "
-            "Never disable Git guards, rerun pytest, change refs, or start broad debugging."
-        )
+        if reasoning_artifact:
+            compact = (
+                AGY_REASONING_INPUT_CONTEXT +
+                "SOURCE_WORKTREE: " + str(repo) + ". " +
+                "FIRST read the read-only reasoning brief " +
+                str((agy_input_dir or directory) / "reasoning.brief.txt") +
+                " (SHA256 " + _sha(reasoning_brief.encode("utf-8")) + "), then " +
+                "read the complete original authorized instruction file " +
+                str((agy_input_dir or directory) / "instruction.txt") + " (UTF-8; SHA256 "
+                + _sha(prompt.encode("utf-8")) + "). "
+                "Return your final reasoning result directly in your final assistant response. "
+                "Do NOT edit files, change Git refs, run pytest, or bypass guards."
+            )
+        else:
+            starting = next((p.strip().replace(chr(92), "/") for p in allowed_prefixes
+                             if isinstance(p, str) and p.strip()), "")
+            preview = ("Start with: " + starting[:160] + ". ") if starting else ""
+            compact = (
+                GIT_GUARD_INSTRUCTION + " " + AGY_INPUT_CONTEXT +
+                "SOURCE_WORKTREE: " + str(repo) + ". " + preview +
+                "FIRST read the focused execution brief " +
+                str((agy_input_dir or directory) / "focus.brief.txt") +
+                " (SHA256 " + _sha(focus_brief.encode("utf-8")) + "), then " +
+                "read the complete original authorized instruction file " +
+                str((agy_input_dir or directory) / "instruction.txt") + " (UTF-8; SHA256 "
+                + _sha(prompt.encode("utf-8")) + "). "
+                "Do the scoped edit; EF01 performs registered pytest after your return. "
+                "Never disable Git guards, rerun pytest, change refs, or start broad debugging."
+            )
         command = list(command)
         if "--print" not in command:
             raise ValueError("AGY_COMMANDLINE_UNSUPPORTED")
@@ -958,6 +1206,11 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
     # Even a provider failure gets a scoped snapshot and cumulative diff.
     save("tracked_diff", "git.tracked.diff.patch", diff)
     problem = _source_problem(after, initial, verify_first_scope=verify_first_scope)
+    if problem is None and reasoning_artifact and (
+            after["changed_files"] or after != before or after != initial or diff):
+        inv["scope_valid"] = False
+        inv["out_of_scope_files"] = list(after["changed_files"])
+        problem = ("SCOPE_VIOLATION", "REASONING_SOURCE_MUTATED")
     # A failed launch, OS permission error, timeout or interrupted child has
     # its own stronger boundary evidence. Stream parsing must not overwrite it.
     if (problem is None and agy_stream_enabled and inv["status"] not in (
@@ -972,6 +1225,10 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
             problem = ("EXECUTOR_PERMISSION_DENIED", "HEADLESS_TOOL_PERMISSION_DENIED")
         elif agy_stream_profile.get("tool_error_observed"):
             problem = ("EXECUTION_UNKNOWN", "AGY_STREAM_TOOL_ERROR_UNPROVEN")
+        elif reasoning_artifact and (
+                agy_stream_profile.get("tool_calls_by_safe_kind", {}).get("write", 0) > 0
+                or agy_stream_profile.get("provider_reported_pytest_tool_commands", 0) > 0):
+            problem = ("EXECUTOR_DISALLOWED_TOOL", "REASONING_DISALLOWED_TOOL_ACTION")
     if problem is None and inv["denied_actions"]:
         problem = ("EXECUTOR_PERMISSION_DENIED", "HEADLESS_TOOL_PERMISSION_DENIED")
     # Interrupted/abnormal exits are UNKNOWN effects even if a partial provider
@@ -986,10 +1243,93 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
             inv["provider_failure_observed"] = problem[0]
         else:
             problem = _provider_problem(out) or _provider_problem(err)
+            if (problem is None and reasoning_artifact and inv["executor_exit_code"] != 0
+                    and after == before and _reasoning_cli_capability_unsupported(out, err)):
+                problem = ("EXECUTOR_CAPABILITY_UNSUPPORTED", "REASONING_CLI_CAPABILITY_UNSUPPORTED")
     if problem:
         inv.update(status=problem[0], error_code=problem[1])
         return
     if inv["status"] != "EXECUTOR_RETURNED_UNVERIFIED":
+        return
+    if reasoning_artifact:
+        extracted, err_status, err_code = extract_reasoning_terminal(
+            out, executor=selection.executor, selection=selection)
+        if extracted is None:
+            if err_status == "EXECUTION_UNKNOWN":
+                inv["provider_return_determinate"] = False
+            inv.update(status=err_status or "EXECUTION_UNKNOWN",
+                       error_code=err_code or "REASONING_TERMINAL_INVALID",
+                       replay_authorized=False)
+            return
+        if not inv["provider_return_determinate"]:
+            inv.update(status="EXECUTION_UNKNOWN",
+                       error_code="EXECUTOR_OUTCOME_UNCONFIRMED",
+                       replay_authorized=False)
+            return
+        output_bytes = extracted["text"].encode("utf-8")
+        save("reasoning_terminal", "reasoning_terminal.json",
+             _json_bytes(extracted["terminal_event"]))
+        save("reasoning_output", "reasoning_output.txt", output_bytes)
+        reasoning_receipt = {
+            "kind": "AI_COMMERCE_EF01_REASONING_RECEIPT",
+            "version": 1,
+            "status": "REASONING_READY",
+            "authority": "EXECUTION_AND_RESULT_INTEGRITY_ONLY",
+            "work_id": inv["work_id"],
+            "attempt_id": inv["attempt_id"],
+            "invocation_id": inv["invocation_id"],
+            "source_base_sha": inv["source_base_sha"],
+            "git_head_after": after["git_head_after"],
+            "source_unchanged": True,
+            "prompt_sha256": inv["instruction_sha256"],
+            "requested_selector": {
+                "executor": selection.executor,
+                "model": selection.model,
+                "effort": selection.effort,
+            },
+            "observed_selector": extracted["observed_selector"],
+            "sandbox_policy": "read-only" if selection.executor == "codex" else "plan+sandbox",
+            "sandbox_backend": codex_windows_sandbox or "executor-default",
+            "transport": {
+                "executor_exit_code": inv["executor_exit_code"],
+                "raw_stdout_file": inv["evidence_files"]["executor_stdout"],
+                "raw_stdout_sha256": inv["evidence_sha256"]["executor_stdout"],
+                "raw_stderr_file": inv["evidence_files"]["executor_stderr"],
+                "raw_stderr_sha256": inv["evidence_sha256"]["executor_stderr"],
+                "terminal_event_file": inv["evidence_files"]["reasoning_terminal"],
+                "terminal_event_sha256": inv["evidence_sha256"]["reasoning_terminal"],
+            },
+            "output": {
+                "relative_path": inv["evidence_files"]["reasoning_output"],
+                "sha256": inv["evidence_sha256"]["reasoning_output"],
+                "size_bytes": len(output_bytes),
+                "encoding": "utf-8",
+            },
+            "timing": {
+                "started_at": inv["started_at"],
+                "executor_started_at": inv["executor_started_at"],
+                "executor_finished_at": inv["executor_finished_at"],
+                "executor_wall_seconds": inv["executor_wall_seconds"],
+                "source_preflight_seconds": inv["source_preflight_seconds"],
+                "prelaunch_seconds": inv["prelaunch_seconds"],
+                "post_executor_snapshot_seconds": inv["post_executor_snapshot_seconds"],
+            },
+            "usage": inv["usage"],
+            "usage_status": inv["usage_status"],
+            "cost": inv["cost"],
+            "cost_status": inv["cost_status"],
+            "replay_authorized": False,
+        }
+        save("reasoning_receipt", "reasoning_receipt.json", _json_bytes(reasoning_receipt))
+        inv.update(
+            status="REASONING_READY",
+            error_code=None,
+            observed_selector=extracted["observed_selector"],
+            reasoning_receipt=reasoning_receipt,
+            reasoning_output_file=inv["evidence_files"]["reasoning_output"],
+            reasoning_output_sha256=inv["evidence_sha256"]["reasoning_output"],
+            reasoning_output_bytes=len(output_bytes),
+        )
         return
     if not after["changed_files"] or after == before:
         inv.update(status="NO_CODE_CHANGE",
@@ -1240,13 +1580,27 @@ def execute_attempt(*, repo: Path, output_dir: Path, work_id: str, attempt_id: s
                     registered_profiles: dict[str, list[str]] | None = None,
                     human_full_suite_authorized: bool = False,
                     verify_first_scope: bool = True,
-                    selection_source: str = "HUMAN_EXPLICIT") -> dict[str, Any]:
+                    selection_source: str = "HUMAN_EXPLICIT",
+                    reasoning_artifact: bool = False) -> dict[str, Any]:
     """One attempt on an initially clean tree, with bounded same-profile repairs.
 
     Only a completed scoped pytest code failure permits repair. Each CLI call is
     independent; no vendor session continuation is assumed. No commits or push.
     """
+    if type(reasoning_artifact) is not bool:
+        raise ValueError("UNSUPPORTED_EXECUTION_MODE")
     validate_max_repair_rounds(max_repair_rounds)
+    if reasoning_artifact:
+        if max_repair_rounds != 0:
+            raise ValueError("REASONING_ARTIFACT_REQUIRES_ZERO_REPAIR_ROUNDS")
+        if list(allowed_prefixes):
+            raise ValueError("REASONING_ARTIFACT_REQUIRES_EMPTY_ALLOWED_PATHS")
+        if (minimum_test or list(acceptance_ids) or registered_only
+                or list(aggregate_sources) or registered_profiles is not None
+                or human_full_suite_authorized):
+            raise ValueError("REASONING_ARTIFACT_FORBIDS_MT01_OR_FULL_OVERRIDE")
+        if list(verify_argv):
+            raise ValueError("REASONING_ARTIFACT_FORBIDS_VERIFICATION_ARGV")
     # Validate bad explicit Git/profile configuration before any provider call.
     configured_git = git_executable if git_executable is not None else os.environ.get("AI_COMMERCE_GIT_EXECUTABLE")
     git_executable = resolve_git_executable(configured_git) if configured_git is not None else None
@@ -1264,7 +1618,10 @@ def execute_attempt(*, repo: Path, output_dir: Path, work_id: str, attempt_id: s
     repo, output_dir = repo.resolve(), output_dir.resolve()
     if not work_id.strip() or not attempt_id.strip():
         raise ValueError("work_id and attempt_id must be nonempty")
-    if not instruction.strip() or not verify_argv or not all(isinstance(x, str) and x for x in verify_argv):
+    if reasoning_artifact:
+        if not instruction.strip():
+            raise ValueError("Nonempty instruction is required")
+    elif not instruction.strip() or not verify_argv or not all(isinstance(x, str) and x for x in verify_argv):
         raise ValueError("Nonempty instruction and argv-array verification are required")
     if output_dir == repo or repo in output_dir.parents and ".local" not in output_dir.relative_to(repo).parts:
         raise ValueError("Output dir within repo must be under ignored .local/")
@@ -1296,14 +1653,20 @@ def execute_attempt(*, repo: Path, output_dir: Path, work_id: str, attempt_id: s
                    "registered_profiles": registered_profiles,
                    "human_full_suite_authorized": human_full_suite_authorized} if minimum_test else None)
     command_for(selection, repo, instruction, codex_bin=codex_bin,
-                antigravity_bin=antigravity_bin, codex_windows_sandbox=codex_windows_sandbox)
+                antigravity_bin=antigravity_bin, codex_windows_sandbox=codex_windows_sandbox,
+                reasoning_artifact=reasoning_artifact)
+    sandbox_policy = (
+        ("read-only" if selection.executor == "codex" else "plan+sandbox")
+        if reasoning_artifact
+        else ("workspace-write" if selection.executor == "codex" else "accept-edits")
+    )
     report: dict[str, Any] = {
         "kind": "AI_COMMERCE_ENGINEERING_RESULT", "version": 1,
         "work_id": work_id, "attempt_id": attempt_id, "started_at": _now(),
         "executor": selection.executor, "model": selection.model, "reasoning_effort": selection.effort,
         "selection_source": selection_source,
         "sandbox_backend": codex_windows_sandbox or "executor-default",
-        "sandbox_policy": "workspace-write" if selection.executor == "codex" else "accept-edits",
+        "sandbox_policy": sandbox_policy,
         "source_base_sha": initial["git_head_after"], "repo": str(repo),
         "git_executable": git_executable or "git", "minimum_test_enabled": minimum_test,
         "git_write_guard": "EXECUTOR_SCOPED_HOOKS_PLUS_POST_HEAD_CHECK",
@@ -1314,7 +1677,9 @@ def execute_attempt(*, repo: Path, output_dir: Path, work_id: str, attempt_id: s
         "scope_valid": None, "git_head_after": None, "git_dir": initial["git_dir"], "denied_actions": [],
         "usage": None, "usage_status": "UNKNOWN", "cost": None, "cost_status": "UNKNOWN",
         "usage_invocations_observed": 0, "usage_invocations_total": 0,
-        "evidence_files": {}, "git_delivery": "LOCAL_DIFF_ONLY_NO_COMMIT_NO_PUSH",
+        "evidence_files": {},
+        "git_delivery": ("REASONING_ARTIFACT_READ_ONLY_NO_CANDIDATE" if reasoning_artifact
+                         else "LOCAL_DIFF_ONLY_NO_COMMIT_NO_PUSH"),
         "live_provider_confirmed": False, "replay_authorized": False,
         "max_repair_rounds": max_repair_rounds, "action_timeout_seconds": action_timeout_seconds,
         "timeout_seconds": timeout_seconds, "verify_timeout_seconds": verify_timeout_seconds,
@@ -1323,6 +1688,8 @@ def execute_attempt(*, repo: Path, output_dir: Path, work_id: str, attempt_id: s
         "out_of_scope_files": [], "scope_review_required": False, "review_required": False,
         "invocations": [], "repair_rounds_used": 0, "stop_reason": None,
     }
+    if reasoning_artifact:
+        report["delivery"] = "REASONING_ARTIFACT"
     output_dir.mkdir(parents=True, exist_ok=False)
     expected = initial
     seen_failure_fingerprints: set[str] = set()
@@ -1372,7 +1739,8 @@ def execute_attempt(*, repo: Path, output_dir: Path, work_id: str, attempt_id: s
                     git_executable=git_executable, mt_context=mt_context,
                     pytest_profile=pytest_profile, pytest_isolation_approved=pytest_isolation_approved,
                     pytest_known_flaky=pytest_known_flaky, host_slots=host_slots,
-                    verify_first_scope=verify_first_scope, acceptance_ids=acceptance_ids)
+                    verify_first_scope=verify_first_scope, acceptance_ids=acceptance_ids,
+                    reasoning_artifact=reasoning_artifact)
             except Exception as exc:
                 inv.update(status="EXECUTION_UNKNOWN",
                            error_code="ACTION_TIMEOUT" if isinstance(exc, TimeoutError) else "RUNNER_ERROR",
@@ -1402,7 +1770,10 @@ def execute_attempt(*, repo: Path, output_dir: Path, work_id: str, attempt_id: s
                 report["git_dir"] = inv.get("git_dir", initial["git_dir"])
                 for key in ("minimum_test", "pytest_profile", "pytest_profiles",
                             "observed_pytest_workers", "workers_actual",
-                            "workers_actual_by_group", "worker_count_provenance"):
+                            "workers_actual_by_group", "worker_count_provenance",
+                            "observed_selector", "reasoning_receipt",
+                            "reasoning_output_file", "reasoning_output_sha256",
+                            "reasoning_output_bytes"):
                     if key in inv:
                         report[key] = inv[key]
                 _write(output_dir / inv["result_file"], _json_bytes(inv))

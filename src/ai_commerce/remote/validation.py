@@ -16,6 +16,15 @@ from ai_commerce.engineering.minimum_test import approved_groups
 IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 HEX_SHA = re.compile(r"^[0-9a-f]{40}$")
 DIAGNOSTIC_MODE = "WINDOWS_B03_SERIAL_XDIST_V1"
+REASONING_DELIVERY = "REASONING_ARTIFACT"
+_REASONING_ACTION_FIELDS = frozenset({
+    "action_id", "attempt_id", "executor", "model", "effort", "instruction",
+    "allowed_paths", "depends_on", "priority", "resources", "delivery",
+})
+_REASONING_REQUIRED_FIELDS = frozenset({
+    "action_id", "attempt_id", "executor", "model", "effort", "instruction",
+    "allowed_paths", "depends_on", "delivery",
+})
 
 class RemoteRequestError(ValueError):
     pass
@@ -73,6 +82,65 @@ def reject_executor_test_conflict(action: dict) -> None:
 def is_diagnostic_batch(data: dict) -> bool:
     return any("diagnostic_mode" in a or a.get("delivery") == "DIAGNOSTIC_ONLY"
                for a in data["actions"])
+
+
+def is_reasoning_action(action: dict) -> bool:
+    return isinstance(action, dict) and action.get("delivery") == REASONING_DELIVERY
+
+
+def has_reasoning_action(data: dict) -> bool:
+    actions = data.get("actions") if isinstance(data, dict) else None
+    return isinstance(actions, list) and any(is_reasoning_action(a) for a in actions)
+
+
+def is_reasoning_batch(data: dict) -> bool:
+    actions = data.get("actions") if isinstance(data, dict) else None
+    return (isinstance(actions, list) and bool(actions)
+            and all(is_reasoning_action(a) for a in actions)
+            and not any(isinstance(a, dict) and "diagnostic_mode" in a for a in actions))
+
+
+def validate_reasoning_action(action: dict) -> None:
+    if (not isinstance(action, dict)
+            or not _REASONING_REQUIRED_FIELDS <= set(action)
+            or bool(set(action) - _REASONING_ACTION_FIELDS)
+            or action.get("delivery") != REASONING_DELIVERY
+            or type(action.get("allowed_paths")) is not list or action["allowed_paths"] != []
+            or type(action.get("depends_on")) is not list or action["depends_on"] != []
+            or not isinstance(action.get("action_id"), str) or not IDENTITY.fullmatch(action["action_id"])
+            or not isinstance(action.get("attempt_id"), str) or not IDENTITY.fullmatch(action["attempt_id"])
+            or not isinstance(action.get("instruction"), str) or not action["instruction"]):
+        raise RemoteRequestError("REASONING_SHAPE_INVALID")
+    if "priority" in action and type(action["priority"]) is not int:
+        raise RemoteRequestError("REASONING_SHAPE_INVALID")
+    if "resources" in action:
+        resources = action["resources"]
+        if (type(resources) is not list
+                or any(not isinstance(r, str) or not r for r in resources)
+                or len(set(resources)) != len(resources)):
+            raise RemoteRequestError("REASONING_SHAPE_INVALID")
+    reject_executor_test_conflict(action)
+    ExecutorSelection(action["executor"], action["model"], action["effort"])
+
+
+def _validate_reasoning_shape(data: dict) -> None:
+    actions = data.get("actions") if isinstance(data, dict) else None
+    if not isinstance(actions, list) or not actions:
+        raise RemoteRequestError("REASONING_SHAPE_INVALID")
+    if "max_parallel" in data and (
+            type(data["max_parallel"]) is not int or not 1 <= data["max_parallel"] <= 128):
+        raise RemoteRequestError("REASONING_SHAPE_INVALID")
+    if not all(is_reasoning_action(a) for a in actions):
+        raise RemoteRequestError("REASONING_MIXED_BATCH_FORBIDDEN")
+    reject_retired_wp_identifiers(data)
+    ids = [a.get("action_id") for a in actions]
+    attempts = [a.get("attempt_id") for a in actions]
+    if any(not isinstance(v, str) for v in ids + attempts):
+        raise RemoteRequestError("REASONING_SHAPE_INVALID")
+    if len(set(ids)) != len(ids) or len(set(attempts)) != len(attempts):
+        raise RemoteRequestError("DUPLICATE_ACTION_OR_ATTEMPT")
+    for action in actions:
+        validate_reasoning_action(action)
 
 
 def _validate_diagnostic_shape(data: dict) -> None:
@@ -176,6 +244,9 @@ def _validate_actions(data: dict, *, registry: dict[str, list[str]],
     reject_retired_wp_identifiers(data)
     if is_diagnostic_batch(data):
         _validate_diagnostic_shape(data)
+        return data
+    if has_reasoning_action(data):
+        _validate_reasoning_shape(data)
         return data
     ids = [a["action_id"] for a in data["actions"]]
     attempts = [a["attempt_id"] for a in data["actions"]]
@@ -444,6 +515,71 @@ def validate_acceptance_scope(batch: dict, *, repo: Path | None,
     from ai_commerce.engineering.impact_v21 import (
         load_baseline_component_owner_records, select_impact,
     )
+
+    if isinstance(batch, dict) and has_reasoning_action(batch):
+        if is_diagnostic_batch(batch):
+            raise RemoteRequestError("DIAGNOSTIC_SINGLE_ACTION_REQUIRED")
+        _validate_reasoning_shape(batch)
+        source_sha = batch.get("source_sha")
+        if not isinstance(source_sha, str) or not HEX_SHA.fullmatch(source_sha):
+            raise RemoteRequestError("INVALID_SOURCE_SHA")
+        if repo is None:
+            return {
+                "status": "PRE_EXECUTOR_UNDETERMINED",
+                "coverage_status": "PRE_EXECUTOR_UNDETERMINED",
+                "delivery": REASONING_DELIVERY,
+                "execution_mode": REASONING_DELIVERY,
+                "source_sha": source_sha,
+                "actions": [
+                    {
+                        "action_id": a["action_id"],
+                        "status": "PRE_EXECUTOR_UNDETERMINED",
+                        "delivery": REASONING_DELIVERY,
+                        "reason": "SOURCE_REPO_NOT_VERIFIED",
+                    }
+                    for a in batch["actions"]
+                ],
+                "next_gate": "HOLD_NO_EXECUTOR",
+            }
+        try:
+            if not (repo / ".git").exists():
+                raise ValueError("PINNED_BASELINE_UNPROVEN")
+            check_source(repo, source_sha, git_executable=git_executable)
+        except (RemoteRequestError, OSError, ValueError, TypeError, subprocess.SubprocessError):
+            return {
+                "status": "PRE_EXECUTOR_UNDETERMINED",
+                "coverage_status": "PRE_EXECUTOR_UNDETERMINED",
+                "delivery": REASONING_DELIVERY,
+                "execution_mode": REASONING_DELIVERY,
+                "source_sha": source_sha,
+                "actions": [
+                    {
+                        "action_id": a["action_id"],
+                        "status": "PRE_EXECUTOR_UNDETERMINED",
+                        "delivery": REASONING_DELIVERY,
+                        "reason": "PINNED_BASELINE_UNPROVEN",
+                    }
+                    for a in batch["actions"]
+                ],
+                "next_gate": "HOLD_NO_EXECUTOR",
+            }
+        return {
+            "status": "PRE_EXECUTOR_COMPATIBLE",
+            "coverage_status": "REASONING_NO_SOURCE_EDIT",
+            "delivery": REASONING_DELIVERY,
+            "execution_mode": REASONING_DELIVERY,
+            "source_sha": source_sha,
+            "actions": [
+                {
+                    "action_id": a["action_id"],
+                    "status": "PRE_EXECUTOR_COMPATIBLE",
+                    "delivery": REASONING_DELIVERY,
+                    "reason": "REASONING_ARTIFACT_NO_MT01_SOURCE_SCOPE",
+                }
+                for a in batch["actions"]
+            ],
+            "next_gate": "REASONING_READ_ONLY_EXECUTION",
+        }
 
     actions = {a["action_id"]: a for a in batch["actions"]}
 
