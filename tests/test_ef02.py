@@ -2901,7 +2901,11 @@ def test_reasoning_worker_end_to_end_real_subprocess_and_integrity(tmp_path, mon
             raise AssertionError("reasoning must never publish candidate commit/ref")
 
     a_codex = reasoning_action("r_codex", executor="codex", model="gpt-6.2-sol", effort="high")
-    a_agy = reasoning_action("r_agy", executor="antigravity", model="gemini-4-neon-high", effort="high")
+    a_agy = reasoning_action("r_codex-suffix", executor="antigravity", model="gemini-4-neon-high", effort="high")
+    # Both valid identity pairs previously resolved to r_codex-suffix-tail.
+    a_codex["attempt_id"] = "suffix-tail"
+    a_agy["attempt_id"] = "tail"
+    assert a_codex["action_id"] + "-" + a_codex["attempt_id"] == a_agy["action_id"] + "-" + a_agy["attempt_id"]
     pkt = reasoning_batch([a_codex, a_agy], source_sha=head)
     gh = ReasoningStubGithub()
     worker = LocalBatchWorker(checkout=repo, batch=pkt, profiles=verify_registry(REGISTRY), github=gh,
@@ -2924,6 +2928,8 @@ def test_reasoning_worker_end_to_end_real_subprocess_and_integrity(tmp_path, mon
     assert res_a["reasoning_receipt"]["sandbox_policy"] == "plan+sandbox"
     assert (Path(res_a["evidence_path"]) / res_a["reasoning_result_ref"]).read_text(encoding="utf-8") == "PRIVATE_REASONING_SYNTHESIS_AGY"
     assert len(spawned_argvs) == 2
+    assert res_c["evidence_path"] != res_a["evidence_path"]
+    assert out_file.read_text(encoding="utf-8") == "PRIVATE_REASONING_SYNTHESIS_CODEX"
 
     # Duplicate attempt is blocked before pre-spawn and provider invocation.
     dup_res = worker.execute_action(a_codex)

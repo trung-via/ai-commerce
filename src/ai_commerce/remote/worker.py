@@ -921,14 +921,17 @@ class LocalBatchWorker:
             raise RemoteRequestError("DIAGNOSTIC_SEPARATE_ROUTE_REQUIRED")
         attempt_id = action["attempt_id"]
         aid = action["action_id"]
-        path = self.root / (aid + "-" + attempt_id)
-        path.mkdir(parents=True, exist_ok=True)
         source = self.batch["source_sha"]
         reasoning = is_reasoning_action(action)
         # Stable fingerprint covers batch/source and exact action profile and scope.
         submitted_action = {k: v for k, v in action.items() if k != "resolved_dependencies"}
         fp = fingerprint({"batch_id": self.batch["batch_id"], "source_sha": source,
                           "action": submitted_action})
+        # Reasoning evidence is addressed by its existing fingerprint, not an
+        # ambiguous concatenation of identities (also case-insensitive on Windows).
+        # Preserve historical source-candidate directory naming for its consumers.
+        path = self.root / ("reasoning-" + fp if reasoning else aid + "-" + attempt_id)
+        path.mkdir(parents=True, exist_ok=True)
         outcome = {"action_id": aid, "attempt_id": attempt_id,
                    "executor": action["executor"], "model": action["model"],
                    "effort": action["effort"], "source_sha": source,
