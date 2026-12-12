@@ -57,10 +57,19 @@
   },
   "$defs": {
     "action": {
-      "description": "Select by diagnostic_mode presence so source validation retains leaf errors for existing preflight consumers.",
+      "description": "Select by diagnostic_mode presence, then explicit REASONING_ARTIFACT delivery, so source validation retains leaf errors for existing preflight consumers.",
       "if": {"required": ["diagnostic_mode"]},
       "then": {"$ref": "#/$defs/diagnostic_action"},
-      "else": {"$ref": "#/$defs/source_action"}
+      "else": {
+        "if": {
+          "required": ["delivery"],
+          "properties": {
+            "delivery": {"const": "REASONING_ARTIFACT"}
+          }
+        },
+        "then": {"$ref": "#/$defs/reasoning_action"},
+        "else": {"$ref": "#/$defs/source_action"}
+      }
     },
     "diagnostic_action": {
       "type": "object",
@@ -72,6 +81,34 @@
         "delivery": {"const": "DIAGNOSTIC_ONLY"},
         "depends_on": {"const": []},
         "resources": {"const": []}
+      },
+      "additionalProperties": false
+    },
+    "reasoning_action": {
+      "type": "object",
+      "required": [
+        "action_id",
+        "attempt_id",
+        "executor",
+        "model",
+        "effort",
+        "instruction",
+        "allowed_paths",
+        "depends_on",
+        "delivery"
+      ],
+      "properties": {
+        "action_id": {"$ref": "#/$defs/source_action/properties/action_id"},
+        "attempt_id": {"$ref": "#/$defs/source_action/properties/attempt_id"},
+        "executor": {"$ref": "#/$defs/source_action/properties/executor"},
+        "model": {"$ref": "#/$defs/source_action/properties/model"},
+        "effort": {"$ref": "#/$defs/source_action/properties/effort"},
+        "instruction": {"$ref": "#/$defs/source_action/properties/instruction"},
+        "allowed_paths": {"const": []},
+        "depends_on": {"const": []},
+        "priority": {"$ref": "#/$defs/source_action/properties/priority"},
+        "resources": {"$ref": "#/$defs/source_action/properties/resources"},
+        "delivery": {"const": "REASONING_ARTIFACT"}
       },
       "additionalProperties": false
     },

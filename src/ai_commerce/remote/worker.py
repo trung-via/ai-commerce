@@ -6,6 +6,7 @@ import json
 import math
 import os
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -18,14 +19,18 @@ from pathlib import Path
 from .transport import GitHubTransport, RemoteTransportError, CandidateIntegrityError
 from .validation import (fingerprint, check_source, approved_verification_plan, approved_acceptance_plan,
                          reject_retired_wp_identifiers, reject_executor_test_conflict,
-                         validate_batch, is_diagnostic_batch, DIAGNOSTIC_MODE, RemoteRequestError)
+                         validate_batch, is_diagnostic_batch, DIAGNOSTIC_MODE, RemoteRequestError,
+                         REASONING_DELIVERY, is_reasoning_action, is_reasoning_batch,
+                         has_reasoning_action, validate_reasoning_action)
 from .reuse import load_approved_candidates, approve_reuse
 from .candidate_policy import (
     REVIEW_STATUS, VERIFIED_STATUSES, candidate_accepted, evidence_digest, validate_candidate_evidence,
 )
+from ai_commerce.engineering.profile import ExecutorSelection, SelectionError
 from ai_commerce.engineering.runner import (
     DEFAULT_MAX_REPAIR_ROUNDS, DEFAULT_ACTION_TIMEOUT_SECONDS, DEFAULT_VERIFY_TIMEOUT_SECONDS,
-    validate_max_repair_rounds, _snapshot, _provider_problem, _outside_scope,
+    REASONING_RESULT_MAX_BYTES, validate_max_repair_rounds, _snapshot, _provider_problem,
+    _outside_scope, extract_reasoning_terminal, _json_bytes, _sha,
 )
 from ai_commerce.engineering.git import git_argv, resolve_git_executable
 from ai_commerce.engineering.git_byte_consistency import (GitByteConsistencyError, checkout_diagnostics)
@@ -174,6 +179,180 @@ def _fresh_aggregate_evidence(report: dict, *, root: Path, workspace: Path,
         return True
     except (ValueError, KeyError, TypeError, OSError, AttributeError):
         return False
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _verified_reasoning_receipt(
+    report: dict, *, root: Path, workspace: Path,
+    work_id: str, attempt_id: str, source_sha: str,
+    instruction_sha256: str, executor: str, model: str, effort: str,
+    git_executable: str | None = None,
+    diagnostics: list[str] | None = None,
+) -> dict | None:
+    """Independently verify EF01 reasoning receipt, stored bytes and clean worktree."""
+    def rejected(code: str) -> None:
+        if diagnostics is not None:
+            diagnostics.append(code)
+        return None
+
+    try:
+        if (not isinstance(report, dict)
+                or report.get("kind") != "AI_COMMERCE_ENGINEERING_RESULT"
+                or report.get("delivery") != REASONING_DELIVERY
+                or report.get("status") != "REASONING_READY"
+                or report.get("error_code") is not None):
+            return rejected("REASONING_RECEIPT_HEADER_INVALID")
+        if (report.get("work_id") != work_id
+                or report.get("attempt_id") != attempt_id
+                or report.get("executor") != executor
+                or report.get("model") != model
+                or report.get("reasoning_effort") != effort
+                or report.get("source_base_sha") != source_sha
+                or report.get("git_head_after") != source_sha
+                or report.get("instruction_sha256") != instruction_sha256):
+            return rejected("REASONING_IDENTITY_OR_SELECTOR_MISMATCH")
+        if (report.get("verify_argv") != []
+                or report.get("verify_completed") is not False
+                or report.get("verify_exit_code") is not None
+                or report.get("minimum_test_enabled") is not False
+                or report.get("max_repair_rounds") != 0
+                or report.get("repair_rounds_used") != 0
+                or report.get("invocation_count") != 1
+                or report.get("allowed_prefixes") != []
+                or report.get("changed_files") != []
+                or report.get("candidate_file_sha256") != {}
+                or report.get("out_of_scope_files") != []
+                or report.get("denied_actions") != []
+                or report.get("executor_invoked") is not True
+                or report.get("executor_exit_code") != 0
+                or report.get("provider_return_determinate") is not True):
+            return rejected("REASONING_EXECUTION_INVARIANTS_FAILED")
+        invocations = report.get("invocations")
+        if not isinstance(invocations, list) or len(invocations) != 1 or not isinstance(invocations[0], dict):
+            return rejected("REASONING_INVOCATION_COUNT_INVALID")
+        inv = invocations[0]
+        if (inv.get("status") != "REASONING_READY"
+                or inv.get("repair_round") != 0
+                or inv.get("work_id") != work_id
+                or inv.get("attempt_id") != attempt_id
+                or inv.get("executor") != executor
+                or inv.get("model") != model
+                or inv.get("reasoning_effort") != effort
+                or inv.get("source_base_sha") != source_sha
+                or inv.get("git_head_after") != source_sha
+                or inv.get("instruction_sha256") != instruction_sha256
+                or inv.get("executor_invoked") is not True
+                or inv.get("executor_exit_code") != 0
+                or inv.get("provider_return_determinate") is not True
+                or inv.get("verify_completed") is not False
+                or inv.get("changed_files") != []
+                or inv.get("denied_actions") != []):
+            return rejected("REASONING_INVOCATION_BINDING_MISMATCH")
+        refs, hashes = report.get("evidence_files"), report.get("evidence_sha256")
+        required_refs = {
+            "instruction", "provider_boundary", "provider_return_observed",
+            "source_before", "source_after_executor",
+            "executor_stdout", "executor_stderr",
+            "reasoning_terminal", "reasoning_output", "reasoning_receipt",
+        }
+        if (not isinstance(refs, dict) or not isinstance(hashes, dict)
+                or set(refs) != set(hashes) or not required_refs <= set(refs)
+                or inv.get("evidence_files") != refs or inv.get("evidence_sha256") != hashes):
+            return rejected("REASONING_EVIDENCE_MANIFEST_INCOMPLETE")
+        actual_bytes_by_key: dict[str, bytes] = {}
+        for key, relative in refs.items():
+            if not isinstance(relative, str) or not isinstance(hashes[key], str) or not _HEX64.fullmatch(hashes[key]):
+                return rejected("REASONING_ARTIFACT_MANIFEST_INVALID")
+            raw = checked_path(root, relative).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != hashes[key]:
+                return rejected("REASONING_ARTIFACT_HASH_MISMATCH")
+            actual_bytes_by_key[key] = raw
+        if hashes["instruction"] != instruction_sha256:
+            return rejected("REASONING_INSTRUCTION_HASH_MISMATCH")
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        if report.get("tracked_diff_sha256") != empty_sha:
+            return rejected("REASONING_TRACKED_DIFF_NONEMPTY")
+        if "tracked_diff" in hashes and hashes["tracked_diff"] != empty_sha:
+            return rejected("REASONING_TRACKED_DIFF_NONEMPTY")
+        receipt = json.loads(actual_bytes_by_key["reasoning_receipt"].decode("utf-8"))
+        if receipt != report.get("reasoning_receipt") or receipt != inv.get("reasoning_receipt"):
+            return rejected("REASONING_RECEIPT_MISMATCH")
+        if (not isinstance(receipt, dict)
+                or receipt.get("kind") != "AI_COMMERCE_EF01_REASONING_RECEIPT"
+                or receipt.get("version") != 1
+                or receipt.get("status") != "REASONING_READY"
+                or receipt.get("authority") != "EXECUTION_AND_RESULT_INTEGRITY_ONLY"
+                or receipt.get("work_id") != work_id
+                or receipt.get("attempt_id") != attempt_id
+                or receipt.get("invocation_id") != inv.get("invocation_id")
+                or receipt.get("source_base_sha") != source_sha
+                or receipt.get("git_head_after") != source_sha
+                or receipt.get("source_unchanged") is not True
+                or receipt.get("prompt_sha256") != instruction_sha256
+                or receipt.get("replay_authorized") is not False
+                or receipt.get("requested_selector") != {"executor": executor, "model": model, "effort": effort}):
+            return rejected("REASONING_RECEIPT_BINDING_MISMATCH")
+        observed_selector = receipt.get("observed_selector")
+        if (not isinstance(observed_selector, dict)
+                or observed_selector.get("model") not in ("UNVERIFIED", model)
+                or observed_selector.get("effort") not in ("UNVERIFIED", effort)
+                or observed_selector.get("model_attested") is not False):
+            return rejected("REASONING_OBSERVED_SELECTOR_INVALID")
+        transport = receipt.get("transport")
+        if (not isinstance(transport, dict)
+                or transport.get("executor_exit_code") != 0
+                or transport.get("raw_stdout_file") != refs["executor_stdout"]
+                or transport.get("raw_stdout_sha256") != hashes["executor_stdout"]
+                or transport.get("raw_stderr_file") != refs["executor_stderr"]
+                or transport.get("raw_stderr_sha256") != hashes["executor_stderr"]
+                or transport.get("terminal_event_file") != refs["reasoning_terminal"]
+                or transport.get("terminal_event_sha256") != hashes["reasoning_terminal"]):
+            return rejected("REASONING_TRANSPORT_BINDING_MISMATCH")
+        output = receipt.get("output")
+        output_bytes = actual_bytes_by_key["reasoning_output"]
+        if (not isinstance(output, dict)
+                or output.get("relative_path") != refs["reasoning_output"]
+                or output.get("sha256") != hashes["reasoning_output"]
+                or output.get("size_bytes") != len(output_bytes)
+                or output.get("encoding") != "utf-8"
+                or not 0 < len(output_bytes) <= REASONING_RESULT_MAX_BYTES):
+            return rejected("REASONING_OUTPUT_BINDING_MISMATCH")
+        output_text = output_bytes.decode("utf-8", errors="strict")
+        if not output_text.strip():
+            return rejected("REASONING_OUTPUT_EMPTY")
+        selection = ExecutorSelection(executor, model, effort)
+        extracted, _, err_code = extract_reasoning_terminal(
+            actual_bytes_by_key["executor_stdout"], executor=executor, selection=selection)
+        if extracted is None:
+            return rejected(err_code or "REASONING_TERMINAL_RECHECK_FAILED")
+        if (extracted["text"].encode("utf-8") != output_bytes
+                or _sha(_json_bytes(extracted["terminal_event"])) != hashes["reasoning_terminal"]
+                or extracted["observed_selector"] != observed_selector):
+            return rejected("REASONING_TERMINAL_OUTPUT_MISMATCH")
+        snapshot, diff = _snapshot(
+            workspace, [], time.monotonic() + 30,
+            **({"git_executable": git_executable} if git_executable is not None else {}))
+        if (snapshot.get("git_dir") != report.get("git_dir")
+                or snapshot.get("git_head_after") != source_sha
+                or snapshot.get("changed_files") != []
+                or snapshot.get("candidate_file_sha256") != {}
+                or snapshot.get("tracked_diff_sha256") != empty_sha
+                or diff != b""):
+            return rejected("REASONING_SOURCE_WORKTREE_MUTATED")
+        return {
+            "receipt": receipt,
+            "output_relative_path": refs["reasoning_output"],
+            "output_sha256": hashes["reasoning_output"],
+            "output_size_bytes": len(output_bytes),
+            "receipt_relative_path": refs["reasoning_receipt"],
+            "receipt_sha256": hashes["reasoning_receipt"],
+            "terminal_event_sha256": hashes["reasoning_terminal"],
+            "raw_stdout_sha256": hashes["executor_stdout"],
+        }
+    except (ValueError, KeyError, TypeError, OSError, UnicodeError, SelectionError, RuntimeError):
+        return rejected("REASONING_EVIDENCE_UNAVAILABLE")
+
 
 def _remote_codex_sandbox_args(executor: str, *, windows: bool) -> list[str]:
     """EF02 Windows runner overrides only Codex; Antigravity is untouched."""
@@ -745,6 +924,7 @@ class LocalBatchWorker:
         path = self.root / (aid + "-" + attempt_id)
         path.mkdir(parents=True, exist_ok=True)
         source = self.batch["source_sha"]
+        reasoning = is_reasoning_action(action)
         # Stable fingerprint covers batch/source and exact action profile and scope.
         submitted_action = {k: v for k, v in action.items() if k != "resolved_dependencies"}
         fp = fingerprint({"batch_id": self.batch["batch_id"], "source_sha": source,
@@ -756,27 +936,48 @@ class LocalBatchWorker:
                    "error_code": None, "candidate_ref": None, "candidate_sha": None,
                    "review_required": False, "scope_review_required": False,
                    "depends_on": action["depends_on"],
-                   "dependency_semantics": "PINNED_DEPENDENCY_TREE_COMPOSITION",
+                   "dependency_semantics": ("INDEPENDENT_READ_ONLY_REASONING" if reasoning
+                                            else "PINNED_DEPENDENCY_TREE_COMPOSITION"),
                    "evidence_path": str(path), "executor_invoked": False}
+        if reasoning:
+            outcome["delivery"] = REASONING_DELIVERY
         def finish():
             _write_json(path / "action_result.json", outcome)
             return outcome
-        try:
-            repair_limit = validate_max_repair_rounds(
-                action.get("max_repair_rounds", DEFAULT_MAX_REPAIR_ROUNDS))
-        except ValueError as exc:
-            outcome.update(status="INVALID_ACTION", error_code="INVALID_MAX_REPAIR_ROUNDS",
-                           diagnostic=str(exc))
-            return finish()
-        outcome["max_repair_rounds"] = repair_limit
-        # Security retirement gate only: prevents old WP IDs reaching GitHub claim/provider.
-        try:
-            reject_retired_wp_identifiers(self.batch, submitted_action)
-            reject_executor_test_conflict(submitted_action)
-        except RemoteRequestError as exc:
-            outcome.update(status="INVALID_ACTION", error_code=str(exc),
+        if has_reasoning_action(self.batch) and not is_reasoning_batch(self.batch):
+            outcome.update(status="INVALID_ACTION", error_code="REASONING_MIXED_BATCH_FORBIDDEN",
                            executor_invoked=False)
             return finish()
+        if reasoning:
+            try:
+                reject_retired_wp_identifiers(self.batch, submitted_action)
+                validate_reasoning_action(submitted_action)
+                if action.get("resolved_dependencies"):
+                    raise RemoteRequestError("REASONING_DEPENDENCIES_FORBIDDEN")
+            except (RemoteRequestError, SelectionError) as exc:
+                outcome.update(status="INVALID_ACTION",
+                               error_code=str(exc) if isinstance(exc, RemoteRequestError) else "REASONING_SELECTION_INVALID",
+                               executor_invoked=False)
+                return finish()
+            repair_limit = 0
+            outcome["max_repair_rounds"] = 0
+        else:
+            try:
+                repair_limit = validate_max_repair_rounds(
+                    action.get("max_repair_rounds", DEFAULT_MAX_REPAIR_ROUNDS))
+            except ValueError as exc:
+                outcome.update(status="INVALID_ACTION", error_code="INVALID_MAX_REPAIR_ROUNDS",
+                               diagnostic=str(exc))
+                return finish()
+            outcome["max_repair_rounds"] = repair_limit
+            # Security retirement gate only: prevents old WP IDs reaching GitHub claim/provider.
+            try:
+                reject_retired_wp_identifiers(self.batch, submitted_action)
+                reject_executor_test_conflict(submitted_action)
+            except RemoteRequestError as exc:
+                outcome.update(status="INVALID_ACTION", error_code=str(exc),
+                               executor_invoked=False)
+                return finish()
         if action.get("reuse_candidate") is not None:
             if action["depends_on"]:
                 outcome.update(status="UNPROVEN", error_code="AGGREGATE_REQUIRES_FRESH_VERIFICATION",
@@ -820,34 +1021,38 @@ class LocalBatchWorker:
                            diagnostic=str(exc))
             return finish()
         effective = source
-        try:
-            if any(not candidate_accepted(d) for d in action.get("resolved_dependencies", [])):
-                raise RemoteTransportError("DEPENDENCY_BRAIN_SCOPE_REVIEW_REQUIRED")
-            merged = self.github.integrated_source(
-                source_sha=source, attempt_id=attempt_id,
-                dependencies=action.get("resolved_dependencies", []))
-            effective = merged["effective_sha"]
-            outcome["effective_source_sha"] = effective
-            outcome["integration_ref"] = merged["integration_ref"]
-            if effective != source:
-                # GitHub API created the pinned integration commit: fetch it
-                # with credentials scoped to this administrative subprocess.
-                token = os.environ.get("GITHUB_TOKEN", "")
-                auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
-                env = dict(os.environ)
-                env["GIT_CONFIG_COUNT"] = "1"
-                env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
-                env["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + auth
-                fetched = subprocess.run(
-                    git_argv(self.checkout, "fetch", "--no-tags", "--no-write-fetch-head", "origin",
-                             merged["integration_ref"], executable=getattr(self, "git_executable", None)),
-                    env=env, capture_output=True, text=True, check=False)
-                if fetched.returncode:
-                    raise RemoteTransportError("INTEGRATION_FETCH_FAILED")
-        except Exception as exc:
-            outcome.update(status="INTEGRATION_FAILED", error_code=type(exc).__name__,
-                           diagnostic=str(exc))
-            return finish()
+        if reasoning:
+            outcome["effective_source_sha"] = source
+            outcome["integration_ref"] = None
+        else:
+            try:
+                if any(not candidate_accepted(d) for d in action.get("resolved_dependencies", [])):
+                    raise RemoteTransportError("DEPENDENCY_BRAIN_SCOPE_REVIEW_REQUIRED")
+                merged = self.github.integrated_source(
+                    source_sha=source, attempt_id=attempt_id,
+                    dependencies=action.get("resolved_dependencies", []))
+                effective = merged["effective_sha"]
+                outcome["effective_source_sha"] = effective
+                outcome["integration_ref"] = merged["integration_ref"]
+                if effective != source:
+                    # GitHub API created the pinned integration commit: fetch it
+                    # with credentials scoped to this administrative subprocess.
+                    token = os.environ.get("GITHUB_TOKEN", "")
+                    auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
+                    env = dict(os.environ)
+                    env["GIT_CONFIG_COUNT"] = "1"
+                    env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+                    env["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + auth
+                    fetched = subprocess.run(
+                        git_argv(self.checkout, "fetch", "--no-tags", "--no-write-fetch-head", "origin",
+                                 merged["integration_ref"], executable=getattr(self, "git_executable", None)),
+                        env=env, capture_output=True, text=True, check=False)
+                    if fetched.returncode:
+                        raise RemoteTransportError("INTEGRATION_FETCH_FAILED")
+            except Exception as exc:
+                outcome.update(status="INTEGRATION_FAILED", error_code=type(exc).__name__,
+                               diagnostic=str(exc))
+                return finish()
         try:
             worktree = _new_worktree_path(self.checkout)
         except (OSError, ValueError) as exc:
@@ -887,62 +1092,86 @@ class LocalBatchWorker:
                                 "index_refresh_exit": checkout["index_refresh_exit"]},
                     provider_invocation_proven=False)
                 return finish()
-            if action.get("verification_intent") == "HUMAN_FULL" and self.batch.get("actor") != "HUMAN":
-                outcome.update(status="INVALID_ACTION", error_code="UNAUTHORIZED_HUMAN_FULL")
-                return finish()
-            plan = approved_verification_plan(action, self.profiles)
-            acceptance = approved_acceptance_plan(submitted_action)
-            plan["acceptance"] = acceptance
-            outcome["mt01_acceptance"] = acceptance
-            outcome["verification_plan"] = plan
-            dependencies = action.get("resolved_dependencies", [])
-            outcome["aggregate_verification"] = {
-                "state": "UNPROVEN" if dependencies else "NOT_AGGREGATE",
-                "sibling_pass_reusable": False, "effective_source_sha": effective,
-                "dependency_candidates": [d.get("candidate_sha") for d in dependencies]}
-            _write_json(path / "verification_plan.json", plan)
-            if plan["state"] == "UNPROVEN":
-                outcome.update(status="UNPROVEN", error_code="APPROVED_BROAD_VERIFICATION_UNAVAILABLE")
-                return finish()
-            instruction_file = path / "instruction.txt"
-            instruction_file.write_text(action["instruction"], encoding="utf-8")
-            verify_file = path / "verify.json"
-            verify_file.write_text(json.dumps(plan["argv"]),
-                                   encoding="utf-8")
-            registry_file = path / "verification_registry.json"
-            _write_json(registry_file, self.profiles)
-            efdir = path / "ef01"
-            verify_budget, action_budget, child_wait_timeout = _temporary_verification_budget(
-                human_full_suite_authorized=bool(plan.get("human_full_suite_authorized")))
-            argv = [sys.executable, "-m", "ai_commerce.engineering",
+            if reasoning:
+                instruction_file = path / "instruction.txt"
+                instruction_file.write_text(action["instruction"], encoding="utf-8")
+                verify_file = path / "verify.json"
+                verify_file.write_text("[]", encoding="utf-8")
+                efdir = path / "ef01"
+                action_budget = 7200 + 300
+                child_wait_timeout = action_budget + 300
+                argv = [
+                    sys.executable, "-m", "ai_commerce.engineering",
                     "--repo", str(worktree), "--work-id", self.batch["batch_id"] + ":" + aid,
                     "--attempt-id", attempt_id, "--executor", action["executor"],
                     "--model", action["model"], "--effort", action["effort"],
                     "--instruction-file", str(instruction_file), "--verify-json", str(verify_file),
-                    "--out-dir", str(efdir), "--max-repair-rounds", str(repair_limit),
-                    "--action-timeout-seconds", str(action_budget)]
-            if verify_budget is not None:
-                argv.extend(["--verify-timeout-seconds", str(verify_budget)])
-            argv.extend(["--minimum-test", "--registered-only", "--host-slots",
-                         str(max(int(os.environ.get("EF02_HOST_SLOTS", "3")), self.batch.get("max_parallel", 2)))])
-            argv.extend(["--registered-profiles-json", str(registry_file)])
-            if plan.get("human_full_suite_authorized"):
-                argv.append("--human-full-suite-authorized")
-            for acceptance_id in acceptance["ids"]:
-                argv.extend(["--acceptance", acceptance_id])
-            for dependency in dependencies:
-                candidate_sha = dependency.get("candidate_sha")
-                if not candidate_sha:
-                    outcome.update(status="UNPROVEN", error_code="DEPENDENCY_CANDIDATE_EVIDENCE_MISSING")
+                    "--out-dir", str(efdir), "--max-repair-rounds", "0",
+                    "--action-timeout-seconds", str(action_budget),
+                    "--reasoning-artifact",
+                ]
+                if getattr(self, "git_executable", None) is not None:
+                    argv.extend(["--git-bin", self.git_executable])
+                sandbox_argv = _remote_codex_sandbox_args(action["executor"], windows=(os.name == "nt"))
+                argv.extend(sandbox_argv)
+                outcome["sandbox_backend"] = "mxc" if sandbox_argv else "executor-default"
+            else:
+                if action.get("verification_intent") == "HUMAN_FULL" and self.batch.get("actor") != "HUMAN":
+                    outcome.update(status="INVALID_ACTION", error_code="UNAUTHORIZED_HUMAN_FULL")
                     return finish()
-                argv.extend(["--aggregate-source", candidate_sha])
-            if getattr(self, "git_executable", None) is not None:
-                argv.extend(["--git-bin", self.git_executable])
-            for allowed in action["allowed_paths"]:
-                argv.extend(["--allow-path", allowed])
-            sandbox_argv = _remote_codex_sandbox_args(action["executor"], windows=(os.name == "nt"))
-            argv.extend(sandbox_argv)
-            outcome["sandbox_backend"] = "mxc" if sandbox_argv else "executor-default"
+                plan = approved_verification_plan(action, self.profiles)
+                acceptance = approved_acceptance_plan(submitted_action)
+                plan["acceptance"] = acceptance
+                outcome["mt01_acceptance"] = acceptance
+                outcome["verification_plan"] = plan
+                dependencies = action.get("resolved_dependencies", [])
+                outcome["aggregate_verification"] = {
+                    "state": "UNPROVEN" if dependencies else "NOT_AGGREGATE",
+                    "sibling_pass_reusable": False, "effective_source_sha": effective,
+                    "dependency_candidates": [d.get("candidate_sha") for d in dependencies]}
+                _write_json(path / "verification_plan.json", plan)
+                if plan["state"] == "UNPROVEN":
+                    outcome.update(status="UNPROVEN", error_code="APPROVED_BROAD_VERIFICATION_UNAVAILABLE")
+                    return finish()
+                instruction_file = path / "instruction.txt"
+                instruction_file.write_text(action["instruction"], encoding="utf-8")
+                verify_file = path / "verify.json"
+                verify_file.write_text(json.dumps(plan["argv"]),
+                                       encoding="utf-8")
+                registry_file = path / "verification_registry.json"
+                _write_json(registry_file, self.profiles)
+                efdir = path / "ef01"
+                verify_budget, action_budget, child_wait_timeout = _temporary_verification_budget(
+                    human_full_suite_authorized=bool(plan.get("human_full_suite_authorized")))
+                argv = [sys.executable, "-m", "ai_commerce.engineering",
+                        "--repo", str(worktree), "--work-id", self.batch["batch_id"] + ":" + aid,
+                        "--attempt-id", attempt_id, "--executor", action["executor"],
+                        "--model", action["model"], "--effort", action["effort"],
+                        "--instruction-file", str(instruction_file), "--verify-json", str(verify_file),
+                        "--out-dir", str(efdir), "--max-repair-rounds", str(repair_limit),
+                        "--action-timeout-seconds", str(action_budget)]
+                if verify_budget is not None:
+                    argv.extend(["--verify-timeout-seconds", str(verify_budget)])
+                argv.extend(["--minimum-test", "--registered-only", "--host-slots",
+                             str(max(int(os.environ.get("EF02_HOST_SLOTS", "3")), self.batch.get("max_parallel", 2)))])
+                argv.extend(["--registered-profiles-json", str(registry_file)])
+                if plan.get("human_full_suite_authorized"):
+                    argv.append("--human-full-suite-authorized")
+                for acceptance_id in acceptance["ids"]:
+                    argv.extend(["--acceptance", acceptance_id])
+                for dependency in dependencies:
+                    candidate_sha = dependency.get("candidate_sha")
+                    if not candidate_sha:
+                        outcome.update(status="UNPROVEN", error_code="DEPENDENCY_CANDIDATE_EVIDENCE_MISSING")
+                        return finish()
+                    argv.extend(["--aggregate-source", candidate_sha])
+                if getattr(self, "git_executable", None) is not None:
+                    argv.extend(["--git-bin", self.git_executable])
+                for allowed in action["allowed_paths"]:
+                    argv.extend(["--allow-path", allowed])
+                sandbox_argv = _remote_codex_sandbox_args(action["executor"], windows=(os.name == "nt"))
+                argv.extend(sandbox_argv)
+                outcome["sandbox_backend"] = "mxc" if sandbox_argv else "executor-default"
             # The distributed claim has already been committed. Record an
             # UNKNOWN write-ahead boundary before touching the EF01 child.
             # Parent interruption before Popen and after Popen must NOT become
@@ -1030,7 +1259,12 @@ class LocalBatchWorker:
                 outcome.update(status="EXECUTION_UNKNOWN",
                                error_code="EF01_RESULT_MISSING")
                 return finish()
-            report = json.loads(result_file.read_text(encoding="utf-8"))
+            try:
+                report = json.loads(result_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                outcome.update(status="EXECUTION_UNKNOWN",
+                               error_code="EF01_RESULT_INVALID")
+                return finish()
             outcome["ef01_status"] = report.get("status")
             outcome["ef01_error_code"] = report.get("error_code")
             outcome["ef01_started_at"] = report.get("started_at")
@@ -1048,6 +1282,84 @@ class LocalBatchWorker:
             outcome["repair_stop_reason"] = report.get("stop_reason")
             outcome["ef01_usage"] = report.get("usage")
             outcome["ef01_usage_status"] = report.get("usage_status", "UNKNOWN")
+            if reasoning:
+                if child.returncode != 0 and report.get("status") == "REASONING_READY":
+                    outcome.update(status="EXECUTION_UNKNOWN",
+                                   error_code="EF01_EXIT_NONZERO_WITH_SUCCESS_RECEIPT",
+                                   receipt_status_untrusted=True, replay_authorized=False)
+                    return finish()
+                if report.get("status") != "REASONING_READY" or child.returncode:
+                    classified = _classify_failed_executor(report, efdir)
+                    if classified in ("REASONING_READY", "CANDIDATE_READY", REVIEW_STATUS, *VERIFIED_STATUSES):
+                        outcome.update(status="EXECUTION_UNKNOWN",
+                                       error_code="EF01_NONPASS_STATUS_INVALID",
+                                       receipt_status_untrusted=True, replay_authorized=False)
+                        return finish()
+                    outcome["status"] = classified
+                    outcome["error_code"] = (
+                        outcome["status"] if outcome["status"] in (
+                            "MODEL_AT_CAPACITY", "QUOTA_EXHAUSTED", "MODEL_UNSUPPORTED")
+                        else report.get("error_code") or "EF01_NONPASS")
+                    return finish()
+                instruction_sha256 = hashlib.sha256(action["instruction"].encode("utf-8")).hexdigest()
+                reasoning_diagnostics: list[str] = []
+                verified = _verified_reasoning_receipt(
+                    report, root=efdir, workspace=worktree,
+                    work_id=self.batch["batch_id"] + ":" + aid,
+                    attempt_id=attempt_id, source_sha=source,
+                    instruction_sha256=instruction_sha256,
+                    executor=action["executor"], model=action["model"], effort=action["effort"],
+                    git_executable=getattr(self, "git_executable", None),
+                    diagnostics=reasoning_diagnostics,
+                )
+                if verified is None:
+                    outcome.update(
+                        status="REASONING_INTEGRITY_FAILED",
+                        error_code=reasoning_diagnostics[0] if reasoning_diagnostics else "REASONING_RECEIPT_UNCONFIRMED",
+                        reasoning_integrity_diagnostics=reasoning_diagnostics,
+                        replay_authorized=False,
+                    )
+                    return finish()
+                result_artifact_ref = (efdir / verified["output_relative_path"]).relative_to(path).as_posix()
+                batch_result_artifact_ref = (efdir / verified["output_relative_path"]).relative_to(self.root).as_posix()
+                receipt_ref = (efdir / verified["receipt_relative_path"]).relative_to(path).as_posix()
+                ef01_result_sha256 = hashlib.sha256(result_file.read_bytes()).hexdigest()
+                reasoning_evidence = {
+                    "version": 1,
+                    "status": "REASONING_READY",
+                    "delivery": REASONING_DELIVERY,
+                    "authority": "EXECUTION_AND_RESULT_INTEGRITY_ONLY",
+                    "action_id": aid,
+                    "attempt_id": attempt_id,
+                    "source_sha": source,
+                    "fingerprint": fp,
+                    "result_artifact_ref": result_artifact_ref,
+                    "batch_result_artifact_ref": batch_result_artifact_ref,
+                    "result_sha256": verified["output_sha256"],
+                    "result_size_bytes": verified["output_size_bytes"],
+                    "receipt_ref": receipt_ref,
+                    "receipt_sha256": verified["receipt_sha256"],
+                    "ef01_result_sha256": ef01_result_sha256,
+                    "terminal_event_sha256": verified["terminal_event_sha256"],
+                    "raw_stdout_sha256": verified["raw_stdout_sha256"],
+                    "requested_selector": verified["receipt"]["requested_selector"],
+                    "observed_selector": verified["receipt"]["observed_selector"],
+                    "source_unchanged": True,
+                }
+                outcome.update(
+                    status="REASONING_READY",
+                    error_code=None,
+                    candidate_ref=None,
+                    candidate_sha=None,
+                    changed_files=[],
+                    reasoning_result=reasoning_evidence,
+                    reasoning_result_ref=result_artifact_ref,
+                    reasoning_result_sha256=verified["output_sha256"],
+                    reasoning_result_size_bytes=verified["output_size_bytes"],
+                    reasoning_receipt=verified["receipt"],
+                    reasoning_evidence_sha256=evidence_digest(reasoning_evidence),
+                )
+                return finish()
             outcome["pytest_profile"] = report.get("pytest_profile")
             outcome["pytest_profiles"] = report.get("pytest_profiles")
             outcome["observed_pytest_workers"] = report.get("observed_pytest_workers")
