@@ -1011,6 +1011,8 @@ print(json.dumps({
     assert receipt["kind"] == "AI_COMMERCE_EF01_REASONING_RECEIPT"
     assert receipt["authority"] == "EXECUTION_AND_RESULT_INTEGRITY_ONLY"
     assert receipt["source_unchanged"] is True and receipt["replay_authorized"] is False
+    assert receipt["model_state_sha256_before"] is None
+    assert receipt["model_state_sha256_after"] is None
     assert receipt["requested_selector"] == {"executor": executor, "model": "model-x", "effort": "high"}
     assert receipt["observed_selector"]["status"] == "UNVERIFIED"
     assert receipt["observed_selector"]["model"] == "UNVERIFIED"
@@ -1166,3 +1168,53 @@ print(json.dumps({'status': 'SUCCESS', 'model': 'gemini-4-neon-high', 'response'
     assert obs["effort"] == "UNVERIFIED"
     assert obs["status"] == "PARTIAL_UNVERIFIED"
     assert obs["model_attested"] is False
+
+
+@pytest.mark.parametrize("executor,raw", [
+    ("codex", b'{"type":"item.completed","item":{"type":"agent_message","text":"first","text":"last"}}\n{"type":"turn.completed"}'),
+    ("codex", b'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n{"type":"turn.completed","usage":{"input_tokens":NaN}}'),
+    ("antigravity", b'{"status":"ERROR","status":"SUCCESS","response":"ok"}'),
+    ("antigravity", b'{"status":"SUCCESS","response":"ok","usage":{"total_tokens":Infinity}}'),
+    ("antigravity", b'{"status":"SUCCESS","response":"ok","usage":{"total_tokens":1e999}}'),
+])
+def test_reasoning_terminal_rejects_ambiguous_json(executor, raw):
+    from ai_commerce.engineering.runner import extract_reasoning_terminal
+    value, status, error = extract_reasoning_terminal(
+        raw, executor=executor, selection=ExecutorSelection(executor, "model-x", "high"))
+    assert value is None and status == "EXECUTION_UNKNOWN"
+    assert error == "REASONING_TERMINAL_INVALID"
+
+
+@pytest.mark.parametrize("existing,mutate", [(False, True), (True, True), (True, False)])
+def test_reasoning_model_state_custody(tmp_path, monkeypatch, existing, mutate):
+    from ai_commerce.engineering.model_defaults import STATE_PATH
+    from ai_commerce.engineering.runner import _reasoning_model_state_sha256
+    monkeypatch.delenv("AI_COMMERCE_EF01_CODEX_STREAM_EVENTS", raising=False)
+    repo = _repo(tmp_path)
+    # Keep this file Git-ignored as in the real checkout.
+    (repo / ".git" / "info" / "exclude").write_text(".local/\n", encoding="utf-8")
+    state = repo / STATE_PATH
+    if existing:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_bytes(b'{"version":1,"mode":"PREFERRED"}')
+    before = _reasoning_model_state_sha256(repo)
+    script = "import json, sys; from pathlib import Path\n_ = sys.stdin.read()\n"
+    if mutate:
+        script += ("p = Path('.local/engineering/model-defaults-state.v1.json')\n"
+                   "p.parent.mkdir(parents=True, exist_ok=True)\n"
+                   "p.write_bytes(b'changed')\n")
+    script += ("print(json.dumps({'type':'item.completed','item':{'id':'m1','type':'agent_message','text':'ok'}}))\n"
+               "print(json.dumps({'type':'turn.completed'}))\n")
+    binary = _fake_binary(tmp_path, "mock-state", script)
+    result = execute_attempt(
+        repo=repo, output_dir=tmp_path / "state-ev", work_id="w", attempt_id="a",
+        selection=ExecutorSelection("codex", "model-x", "high"), instruction="Read only",
+        verify_argv=[], max_repair_rounds=0, reasoning_artifact=True, codex_bin=binary)
+    if mutate:
+        assert result["status"] == "SCOPE_VIOLATION"
+        assert result["error_code"] == "REASONING_MODEL_STATE_MUTATED"
+        assert "reasoning_receipt" not in result
+    else:
+        assert result["status"] == "REASONING_READY"
+        assert result["reasoning_receipt"]["model_state_sha256_before"] == before
+        assert result["reasoning_receipt"]["model_state_sha256_after"] == before
