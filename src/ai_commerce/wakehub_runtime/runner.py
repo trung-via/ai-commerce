@@ -10358,6 +10358,15 @@ def _commit_pulse_brain_decision(
     return intake
 
 
+def _pulse_decision_matches_reservation(decision, packet, saved, preview) -> bool:
+    return (
+        decision.decision_committed
+        and decision.origin_kind == "WAKEHUB_CORRELATED_LOCAL"
+        and decision.origin_ref == "wakehub-correlated:" + saved.id_for(packet, saved.selection)
+        and decision.evidence_request_sha256 == preview["request_sha256"]
+    )
+
+
 def _reconcile_committed_pulse_reservation(
     txn: _SQLiteTransaction,
     runtime: _RuntimeConfig | None,
@@ -10383,7 +10392,7 @@ def _reconcile_committed_pulse_reservation(
         return None
     _, cand = opened
     dec = cand.decision_state
-    if not dec.decision_committed:
+    if not _pulse_decision_matches_reservation(dec, packet, saved, preview):
         return None
     chat_url: str | None = saved.chat_url
     if chat_url is None and type(dec.chat_ref) is str and dec.chat_ref.startswith("chat:chatgpt:"):
@@ -10749,7 +10758,9 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                                     pulse_key=preview["pulse_key"],
                                     request_sha256=preview["request_sha256"],
                                 )
-                                if opened is not None and opened[1].decision_state.decision_committed:
+                                if opened is not None and _pulse_decision_matches_reservation(
+                                    opened[1].decision_state, frozen, saved, preview,
+                                ):
                                     break
                         continue
                     if saved.phase != "SEND_RESERVED" and not staged_project_draft(saved):

@@ -20355,3 +20355,35 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
     tick_c2 = r._run_project_wake(make_chrome(protected=True), absent_health)
     assert tick_c2.status == "BRAIN_CORRELATED" and tick_c2.code == "BRAIN_ACCEPTED"
     assert cdp_state["click_count"] == clicks_before_crash
+
+    # 7) A genuine W3a decision from a DIFFERENT reservation is not proof of this Send.
+    j_foreign = _r2_build_real_r1_wait_brain(
+        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="foreignrec", authorization_ref=auth_ref,
+    )
+    verdict_plan["by_journey"][j_foreign["journey_id"]] = "PENDING"
+    tick_f1 = r._run_project_wake(make_chrome(protected=True), owned_health)
+    assert tick_f1.status == "UNKNOWN_EFFECT" and tick_f1.code == "PULSE_RESPONSE_PENDING"
+    owner_f, cand_f = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+        state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_foreign["pulse_key"],
+    )
+    with closing(sqlite3.connect(journal_path)) as db:
+        pkt_f = db.execute("SELECT packet_id FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        row_f = db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_f,)).fetchone()
+    res_f = digest([r._PROJECT_WAKE_SCHEMA, pkt_f, selection.identity()])
+    foreign_id = "f" * 64 if res_f != "f" * 64 else "e" * 64
+    obs_f = _r2_po_helpers()._r2_mint_verified_observation(
+        monkeypatch, req_data=cand_f.request_data, decision="APPROVE_DIRECTIVE",
+        rationale="Committed from a different reservation.", reservation_id=foreign_id,
+    )
+    _, dec_in_f = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+        cand_f.request_data, observation=obs_f,
+    )
+    assert owner_f.accept_pulse_brain_decision(
+        j_foreign["pulse_key"], decision_input=dec_in_f, evidence_request=cand_f.request_raw,
+    ).decision_committed is True
+    counts_f = (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"]))
+    tick_f2 = r._run_project_wake(make_chrome(protected=True), absent_health)
+    assert tick_f2.status != "BRAIN_CORRELATED"
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_f,)).fetchone() == row_f
+    assert (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"])) == counts_f
