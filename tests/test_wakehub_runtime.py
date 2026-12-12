@@ -19870,6 +19870,7 @@ def _r2_build_real_r1_wait_brain(tmp_path, monkeypatch, *, state_dir: Path, jour
         "kwargs": kwargs,
         "cli": case["cli"],
         "reasoner": case["reasoner"],
+        "r3_sampler": case["r3_sampler"],
         "journey_id": journey_id,
         "source_sha": source_sha,
         "pulse_key": res["pulse_key"],
@@ -20247,6 +20248,8 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
     assert cdp_state["click_count"] == 2  # Never resent!
     rev_missing = attended_worker.run_local_production_journey(**j_revise["kwargs"])
     assert rev_missing["status"] == "REVISION_INPUT_REQUIRED"
+    # A genuine revision must differ from the parent package (A03 NO_MATERIAL_CHANGE).
+    j_revise["r3_sampler"].variant = "r2-supervisor-rev-02"
     rev_ok = attended_worker.run_local_production_journey(
         **j_revise["kwargs"],
         revision_inputs={
@@ -20257,7 +20260,8 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
             "reasoner": j_revise["reasoner"],
         },
     )
-    assert rev_ok["status"] == "REVISION_PRODUCED" and rev_ok["revision_result"].package.revision == 2
+    assert rev_ok["status"] == "REVISION_PRODUCED", rev_ok["reason"]
+    assert rev_ok["revision_result"].package.revision == 2
 
     # 5) Two independent journeys + timeout/late response without resend + independent progress!
     j_late = _r2_build_real_r1_wait_brain(
