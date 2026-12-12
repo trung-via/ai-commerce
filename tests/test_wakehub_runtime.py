@@ -54,6 +54,7 @@ _EXTERNAL_EFFECTS = frozenset({
 })
 _WORKER_MODULES = {"_pytest", "pytest", "pluggy", "xdist", "execnet"}
 _ORIGINAL_TRANSPORTS = (socket.socket, socket.create_connection, subprocess.Popen)
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
 # A Windows venv executable starts a second process. Exercise the launch flags
 # on the interpreter that actually runs the probe.
 _NATIVE_AGY_PROBE = (
@@ -95,10 +96,45 @@ def _is_native_agy_probe(event, args, caller, probe):
     return event == "_winapi.CreateProcess" and len(args) == 3 and args[0] is None and args[2] == cwd
 
 
+def _is_r2_local_media_probe(event, args, caller):
+    # The integrated R2 fixture needs real local FFmpeg, never a native
+    # Supervisor/task/browser process. Keep the existing offline hook active.
+    if (event not in ("subprocess.Popen", "_winapi.CreateProcess")
+            or caller.f_code is not _ORIGINAL_TRANSPORTS[2]._execute_child.__code__):
+        return False
+    frame = caller.f_back
+    tool = None
+    while frame is not None:
+        if (frame.f_globals.get("__name__") == "ai_commerce.render.process"
+                and frame.f_code.co_name == "run"):
+            tool = frame
+        if frame.f_code is test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation.__code__:
+            break
+        frame = frame.f_back
+    if frame is None or tool is None:
+        return False
+    argv = tool.f_locals.get("argv")
+    allowed = frame.f_locals.get("media_exes", ())
+    if (not isinstance(argv, list) or not argv
+            or str(Path(argv[0]).resolve()).lower() not in allowed
+            or not Path(tool.f_locals["self"].directory).resolve().is_relative_to(
+                frame.f_locals["tmp_path"].resolve())):
+        return False
+    launch = caller.f_locals
+    command = subprocess.list2cmdline(argv)
+    if (launch["executable"], launch["args"], launch["shell"]) != (None, command, False):
+        return False
+    if event == "subprocess.Popen":
+        return args == (None, command, launch["cwd"], launch["env"])
+    return len(args) == 3 and args[0] is None and args[2] == launch["cwd"]
+
+
 def _deny_external_effect(event, args):
     if not _offline_active or event not in _EXTERNAL_EFFECTS:
         return
     caller = frame = sys._getframe(1)
+    if _is_r2_local_media_probe(event, args, caller):
+        return
     while frame is not None:
         package = frame.f_globals.get("__name__", "").partition(".")[0]
         if package in _WORKER_MODULES:
@@ -18749,7 +18785,12 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
         assert cont["provenance"] == r._WORKFLOW_COMPLETED_PROVENANCE
         assert cont["next_action"] == "REVIEW"
         assert "@" not in cont["workflow_path"]
-        assert "gratuitous GitHub writes" in guidance and "notification only" in guidance
+        original = next(row for _, row in eligible_specs if row["id"] == cont["run_id"])
+        expected_status = {"success": "SUCCESS", "failure": "FAILED"}.get(
+            cont["conclusion"], cont["conclusion"].upper())
+        assert guidance == f"{original['display_title']} | {expected_status}"
+        assert "Verify the exact GitHub workflow" not in message
+        assert manifest["authority"] == "PENDING_AUTHORITY"
         delivered_runs.append((cont["run_id"], cont["run_attempt"], cont["workflow_path"], cont["conclusion"]))
 
     assert delivered_runs == [
@@ -18811,6 +18852,69 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
             )
             with pytest.raises(r.RuntimeHold, match="^DECISION_SOURCE_CUSTODY_UNRESOLVED$"):
                 journal._check_decision_source_custody(db, registration, demand, evidence_for=fake_ev)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_semantic_workflow_title_is_frozen_across_recovery_and_old_payloads(
+    project_workflow_completion_ingress, monkeypatch, legacy,
+):
+    f = project_workflow_completion_ingress
+    run_id = 91234567
+    listed = _workflow_completion_run(run_id, display_title="BAO-R01 #2296 listed")
+    exact = dict(listed, display_title="BAO-R01 #2296 exact")
+    f.add_run(listed, attempt_row=exact)
+    extract = r._extract_workflow_completed_proof
+
+    def old_extract(*args):
+        proof = extract(*args)
+        if proof is not None:
+            proof.pop("event_title")
+        return proof
+
+    # Freeze an admitted source before its demand, including pre-upgrade V1 proof.
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(r, "_extract_workflow_completed_proof", old_extract)
+        patch.setattr(r, "_admit_project_workflow_completion",
+                      lambda *a, **k: (_ for _ in ()).throw(SimulatedWakeHubCrash()))
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        frozen, = db.execute("SELECT source_event FROM execution_source_events").fetchone()
+    f.attempts[(run_id, 1)] = dict(exact, display_title="renamed after admission")
+    assert f.tick().code == "CHROME_NOT_READY"
+    demand, packet, delivery, message = f.deliver_next()
+    assert delivery.status == "UI_TURN_OBSERVED"
+    expected = ("Verify the exact GitHub workflow run and attempt, and recover the original work and current state. "
+                "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
+                "without gratuitous GitHub writes. This wake is a notification only and grants no authority."
+                if legacy else "BAO-R01 #2296 exact | SUCCESS")
+    assert message.split("\n", 2)[2] == expected
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT source_event FROM execution_source_events").fetchone() == (frozen,)
+        raw, chat_id = db.execute(
+            "SELECT record, chat_id FROM project_wakes WHERE decision_id=?", (demand.decision_id,)).fetchone()
+        saved = r._ProjectReservation.read(raw, chat_id)
+        rebuilt = r._project_request(db, f.registration, packet, saved)
+        assert rebuilt.canonical_bytes == message.encode("ascii")
+        assert r.bytes_digest(rebuilt.canonical_bytes) == saved.payload_sha256
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+
+
+@pytest.mark.parametrize("title", [None, "", "https://example.invalid/private", "](unsafe)",
+                                   "[AI COMMERCE PROJECT DECISION WAKE]", "\u65e5\u672c\u8a9e"])
+def test_semantic_workflow_title_uses_bounded_fallback_without_filtering(
+    project_workflow_completion_ingress, title,
+):
+    f = project_workflow_completion_ingress
+    row = _workflow_completion_run(92345678, display_title=title, conclusion="failure")
+    f.add_run(row)
+    assert f.tick().code == "CHROME_NOT_READY"
+    _, _, delivery, message = f.deliver_next()
+    assert delivery.status == "UI_TURN_OBSERVED"
+    assert message.split("\n", 2)[2] == "ci | run 92345678 attempt 1 | FAILED"
+    assert message.isascii() and "://" not in message and "](" not in message
+    assert f.calls.count(f"{f.api}/actions/runs/92345678/attempts/1") == 1
 
 
 def test_workflow_completion_timestamp_skew_persists_exact_attempt_and_delivers(project_workflow_completion_ingress):
@@ -19944,9 +20048,28 @@ def test_r2_runtime_config_production_review_whitelist_and_validation(flat05):
 
 
 def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(flat05, tmp_path, monkeypatch):
+    import shutil
     from ai_commerce.creative.live import InvocationAuthorization
     from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
     from ai_commerce.production_runtime import attended_worker
+    from ai_commerce.render import process as render_process
+
+    # flat05's Supervisor fake patches the shared subprocess.run. Isolate the
+    # real render owner, leaving the task fake and all other offline denials intact.
+    media_exes = {
+        str(Path(found).resolve()).lower()
+        for name in ("ffmpeg", "ffprobe")
+        for found in (shutil.which(name),)
+        if found
+    }
+    monkeypatch.setattr(render_process, "subprocess", SimpleNamespace(
+        run=_ORIGINAL_SUBPROCESS_RUN, DEVNULL=subprocess.DEVNULL,
+        TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    with pytest.raises(_ExternalEffectDenied):
+        sys.audit("subprocess.Popen", None, "unexpected.exe", None, None)
+    with pytest.raises(_ExternalEffectDenied):
+        sys.audit("socket.connect", None, ("127.0.0.1", 0))
 
     i = flat05.i
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)

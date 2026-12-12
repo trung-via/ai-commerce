@@ -93,11 +93,16 @@ def main(argv: list[str] | None = None) -> int:
     except (SelectionError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"EF01 INPUT/ENV ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
-    try:
-        model_state_event = observe_result(args.repo, result)
-    except (SelectionError, OSError) as exc:
-        model_state_event = "MODEL_STATE_WRITE_UNVERIFIED"
-        print(f"MODEL STATE WARNING: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if args.reasoning_artifact:
+        # Read-only reasoning must not update quota state in the worktree
+        # after EF01 has recorded its final unchanged-source snapshot.
+        model_state_event = "NOT_RECORDED_READ_ONLY_REASONING"
+    else:
+        try:
+            model_state_event = observe_result(args.repo, result)
+        except (SelectionError, OSError) as exc:
+            model_state_event = "MODEL_STATE_WRITE_UNVERIFIED"
+            print(f"MODEL STATE WARNING: {type(exc).__name__}: {exc}", file=sys.stderr)
     print(json.dumps({"work_id": result["work_id"], "attempt_id": result["attempt_id"],
                       "executor": result["executor"], "model": result["model"],
                       "effort": result["reasoning_effort"], "selection_source": decision.source,

@@ -3328,6 +3328,26 @@ def _normalize_workflow_path(value: object) -> str | None:
     return base if _is_normalized_workflow_path(base) else None
 
 
+# Presentation metadata is frozen with new source receipts. It is never authority,
+# an admission filter, or part of the run/attempt identity. Older receipts omit it.
+_WORKFLOW_TITLE_RE = re.compile(r"[A-Za-z0-9 #_.+|():\[\]-]{1,200}\Z")
+
+
+def _workflow_completion_title(row: dict, proof: dict) -> str:
+    raw = row.get("display_title")
+    title = ""
+    if (type(raw) is str and "://" not in raw and "](" not in raw
+            and "[AI COMMERCE PROJECT DECISION WAKE]" not in raw):
+        title = " ".join(re.sub(r"[^A-Za-z0-9 #_.+|():\[\]-]+", " ", raw[:4096]).split())[:150].strip()
+        if "](" in title or not re.search(r"[A-Za-z0-9]", title):
+            title = ""
+    if not title:
+        title = f"{Path(proof['workflow_path']).stem} | run {proof['run_id']} attempt {proof['run_attempt']}"
+    status = {"failure": "FAILED", "success": "SUCCESS"}.get(
+        proof["conclusion"], proof["conclusion"].upper())
+    return f"{title} | {status}"
+
+
 def _validate_workflow_completed_proof(proof: object, *, code: str = "EXECUTION_LINEAGE_INVALID") -> None:
     fields = {
         "schema", "repository", "repository_id", "run_id", "run_attempt",
@@ -3335,7 +3355,11 @@ def _validate_workflow_completed_proof(proof: object, *, code: str = "EXECUTION_
     }
     _require(
         type(proof) is dict
-        and proof.keys() == fields
+        and proof.keys() in (fields, fields | {"event_title"})
+        and ("event_title" not in proof or (
+            type(proof["event_title"]) is str
+            and _WORKFLOW_TITLE_RE.fullmatch(proof["event_title"]) is not None
+            and "](" not in proof["event_title"]))
         and proof["schema"] == _WORKFLOW_COMPLETED_PROOF
         and proof["repository"] == REPOSITORY
         and all(_github_id(proof[key]) for key in ("repository_id", "run_id", "run_attempt", "workflow_id"))
@@ -3381,6 +3405,8 @@ def _extract_workflow_completed_proof(row: object, repository_id: int) -> dict |
     }
     try:
         _validate_workflow_completed_proof(proof)
+        proof["event_title"] = _workflow_completion_title(row, proof)
+        _validate_workflow_completed_proof(proof)
     except RuntimeHold:
         return None
     return proof
@@ -3389,8 +3415,10 @@ def _extract_workflow_completed_proof(row: object, repository_id: int) -> dict |
 def _same_workflow_completion(listed: dict, attempt: dict | None) -> bool:
     # The list and attempt endpoints can assign different creation times.
     # Both callers check their own cutoff and keep the exact attempt intact.
-    return attempt is not None and listed.keys() == attempt.keys() and all(
-        listed[key] == attempt[key] for key in listed if key != "created_at")
+    # A mutable display title must not gate an otherwise exact completion.
+    ignored = {"created_at", "event_title"}
+    return attempt is not None and listed.keys() - ignored == attempt.keys() - ignored and all(
+        listed[key] == attempt[key] for key in listed if key not in ignored)
 
 
 def _workflow_completion_request(identity: SourceIdentity) -> ExecutionRequest:
@@ -7450,11 +7478,15 @@ class _ProjectDoorbell:
         if continuation is not None:
             manifest["continuation"] = cls._compact_continuation(continuation)
         if continuation is not None and continuation.get("provenance") == _WORKFLOW_COMPLETED_PROVENANCE:
-            guidance = (
-                "Verify the exact GitHub workflow run and attempt, and recover the original work and current state. "
-                "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
-                "without gratuitous GitHub writes. This wake is a notification only and grants no authority."
-            )
+            # The Project router and WakeHub receiver already own these instructions.
+            # An older frozen source has no event_title; reproduce its original bytes.
+            guidance = continuation.get("event_title")
+            if guidance is None:
+                guidance = (
+                    "Verify the exact GitHub workflow run and attempt, and recover the original work and current state. "
+                    "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
+                    "without gratuitous GitHub writes. This wake is a notification only and grants no authority."
+                )
         elif continuation is not None and continuation.get("provenance") == _PULSE_REVIEW_PROVENANCE:
             guidance = (
                 "PULSE Review (DIRECTIVE_ONLY): review the verified directive_freeform and sanitized Q4 observed "
@@ -7554,7 +7586,11 @@ class _ProjectDoorbell:
             }
         if provenance == _WORKFLOW_COMPLETED_PROVENANCE:
             required = common | {"run_ref", "workflow_id", "workflow_path", "head_sha", "conclusion"}
-            _require(preview.keys() == required
+            _require(preview.keys() in (required, required | {"event_title"})
+                     and ("event_title" not in preview or (
+                         type(preview["event_title"]) is str
+                         and _WORKFLOW_TITLE_RE.fullmatch(preview["event_title"]) is not None
+                         and "](" not in preview["event_title"]))
                      and action == "REVIEW"
                      and type(preview["run_ref"]) is str
                      and preview["objective_ref"] == preview["run_ref"], code)
@@ -9735,6 +9771,23 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
             identity, event = selected.identity, selected.payload
             historical_ef02 = SourceIdentity(_EF02, identity.repository, identity.object_id, identity.attempt)
             if historical_ef02.key not in data["source_identities"]:
+                verified = source.verified_event
+                if identity.key in data["source_identities"]:
+                    # Source admission may have committed before its demand. Keep the
+                    # original proof (including an absent/changed presentation title),
+                    # but still reject drift in any actual completion field.
+                    prior_row = txn.connection.execute(
+                        "SELECT source_event FROM execution_source_events WHERE source_key=?",
+                        (identity.key,)).fetchone()
+                    _require(prior_row is not None, "EVENT_IDENTITY_DRIFT")
+                    prior = _decode_unique(prior_row[0])
+                    _validate_workflow_completed_proof(prior, code="EVENT_IDENTITY_DRIFT")
+                    _require({k: v for k, v in prior.items() if k != "event_title"}
+                             == {k: v for k, v in verified.items() if k != "event_title"},
+                             "EVENT_IDENTITY_DRIFT")
+                    verified = prior
+                    event = replace(event, payload_sha256=digest(prior))
+                    selected = SourceEvent(identity, event.payload_sha256, event)
                 key = event.key(registration)
                 encoded = asdict(event)
                 pin_source = (key, asdict(identity))
@@ -9748,7 +9801,7 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                                            "code": _WORKFLOW_COMPLETED_ACCEPTED,
                                            "history": ["PENDING"], "evidence": {}}
                     data["source_identities"][identity.key] = pin_source
-                if txn.stage_execution_source(data, selected, source.verified_event):
+                if txn.stage_execution_source(data, selected, verified):
                     txn.write(data)
                 _admit_project_workflow_completion(
                     txn, selected, scope, record_only=source.workflow_completion_record_only)
@@ -10973,6 +11026,7 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
                 "head_sha": proof["head_sha"],
                 "conclusion": proof["conclusion"],
                 "provenance": _WORKFLOW_COMPLETED_PROVENANCE,
+                **({"event_title": proof["event_title"]} if "event_title" in proof else {}),
             }
         if identity.kind == _ISSUE:
             _require(proof.get("execution_id") == packet.execution_id and proof["hostops"] is None,

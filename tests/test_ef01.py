@@ -715,7 +715,7 @@ def test_corrupted_policy_state_fails_closed(tmp_path):
     assert resolve_model(repo, override=explicit).selection == explicit
 
 
-def test_project_policy_prefers_codex_62_and_hydrogen_extra():
+def test_project_policy_prefers_codex_62_and_neon_high():
     policy_path = (Path(__file__).resolve().parents[1]
                    / "config" / "engineering" / "model-defaults.v1.json")
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
@@ -723,7 +723,7 @@ def test_project_policy_prefers_codex_62_and_hydrogen_extra():
     assert policy["preferred"] == {
         "executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
     assert policy["fallback"] == {
-        "executor": "antigravity", "model": "gemini-4-hydrogen", "effort": "xhigh"}
+        "executor": "antigravity", "model": "gemini-4-neon", "effort": "high"}
 
 
 def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
@@ -737,13 +737,13 @@ def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
     policy["preferred"] = {
         "executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
     policy["fallback"] = {
-        "executor": "antigravity", "model": "gemini-4-hydrogen", "effort": "xhigh"}
+        "executor": "antigravity", "model": "gemini-4-neon", "effort": "high"}
     path.write_text(json.dumps(policy), encoding="utf-8")
     updated = resolve_model(repo, now=now + timedelta(minutes=2))
     assert updated.selection == ExecutorSelection("codex", "gpt-6.2-sol", "high")
     assert updated.source == "PROJECT_SOFT_DEFAULT"
 
-    # A real quota result for the NEW exact profile is needed to select Extra.
+    # A real quota result for the NEW exact profile is needed to select Neon High.
     quota_report = _soft_default_report(
         now + timedelta(minutes=3), status="QUOTA_EXHAUSTED")
     quota_report["model"] = "gpt-6.2-sol"
@@ -751,7 +751,7 @@ def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
     assert observe_result(repo, quota_report, now=now + timedelta(minutes=3)) == (
         "QUOTA_FALLBACK_RECORDED")
     assert resolve_model(repo, now=now + timedelta(minutes=4)).selection == (
-        ExecutorSelection("antigravity", "gemini-4-hydrogen", "xhigh"))
+        ExecutorSelection("antigravity", "gemini-4-neon", "high"))
 
     # Legacy pre-binding quota state cannot demote the new model either.
     legacy = {
@@ -919,7 +919,7 @@ def test_reasoning_cli_and_runner_reject_invalid_flags(tmp_path):
 
 
 @pytest.mark.parametrize("executor", ["codex", "antigravity"])
-def test_reasoning_attempt_codex_and_antigravity_end_to_end(tmp_path, monkeypatch, executor):
+def test_reasoning_attempt_codex_and_antigravity_end_to_end(tmp_path, monkeypatch, executor, capsys):
     import hashlib
     from ai_commerce.engineering import cli as efcli
     from ai_commerce.engineering import runner as runner_module
@@ -936,6 +936,9 @@ def test_reasoning_attempt_codex_and_antigravity_end_to_end(tmp_path, monkeypatc
         return argv, stdin_val
 
     monkeypatch.setattr(runner_module, "command_for", spy_command_for)
+    def forbidden_model_state_update(*args, **kwargs):
+        raise AssertionError("reasoning must not write model selection state")
+    monkeypatch.setattr(efcli, "observe_result", forbidden_model_state_update)
     if executor == "codex":
         code = """import json, sys
 _ = sys.stdin.read()
@@ -974,6 +977,7 @@ print(json.dumps({
         bin_flag, binary, "--reasoning-artifact",
     ])
     assert rc == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["model_state_event"] == "NOT_RECORDED_READ_ONLY_REASONING"
     result = json.loads((out_dir / "engineering_result.json").read_text(encoding="utf-8"))
     assert result["status"] == "REASONING_READY"
     assert result["delivery"] == "REASONING_ARTIFACT"
@@ -1017,6 +1021,49 @@ print(json.dumps({
     assert receipt["transport"]["raw_stdout_sha256"] == result["evidence_sha256"]["executor_stdout"]
     assert receipt["transport"]["terminal_event_sha256"] == result["evidence_sha256"]["reasoning_terminal"]
     assert (out_dir / result["evidence_files"]["reasoning_receipt"]).is_file()
+
+
+@pytest.mark.parametrize("executor", ["codex", "antigravity"])
+@pytest.mark.parametrize("invalid_utf8", [False, True])
+def test_reasoning_transport_preserves_exact_bytes(tmp_path, monkeypatch, executor, invalid_utf8):
+    import hashlib
+
+    # Source engineering stream opt-ins must not transform reasoning transport.
+    monkeypatch.setenv("AI_COMMERCE_EF01_AGY_STREAM_PROFILE", "1")
+    monkeypatch.setenv("AI_COMMERCE_EF01_CODEX_STREAM_EVENTS", "1")
+    repo = _repo(tmp_path)
+    if executor == "codex":
+        raw = (b'{"type":"item.completed","item":{"id":"m1","type":"agent_message",'
+               b'"phase":"final_answer","text":"result"}}\r\n'
+               b'{"type":"turn.completed"}\r\n')
+    else:
+        raw = b'{"status":"SUCCESS","response":"result","num_turns":1}\r\n'
+    if invalid_utf8:
+        raw = raw.replace(b"result", b"res\xffult")
+    err = b"diagnostic\r\n"
+    binary = _fake_binary(tmp_path, "raw-reasoning", (
+        "import sys\n"
+        f"sys.stdout.buffer.write({raw!r})\n"
+        f"sys.stderr.buffer.write({err!r})\n"
+    ))
+    result = execute_attempt(
+        repo=repo, output_dir=tmp_path / "ev", work_id="raw", attempt_id="raw-1",
+        selection=ExecutorSelection(executor, "model-x", "high"),
+        instruction="Read only", verify_argv=[], max_repair_rounds=0,
+        reasoning_artifact=True,
+        **{"codex_bin" if executor == "codex" else "antigravity_bin": binary},
+    )
+    for key, expected in (("executor_stdout", raw), ("executor_stderr", err)):
+        assert (tmp_path / "ev" / result["evidence_files"][key]).read_bytes() == expected
+        assert result["evidence_sha256"][key] == hashlib.sha256(expected).hexdigest()
+    if invalid_utf8:
+        assert result["status"] == "EXECUTION_UNKNOWN"
+        assert result["error_code"] == "REASONING_TRANSPORT_NON_UTF8"
+        assert "reasoning_receipt" not in result
+        assert result["replay_authorized"] is False
+    else:
+        assert result["status"] == "REASONING_READY"
+        assert result["reasoning_receipt"]["transport"]["raw_stdout_sha256"] == hashlib.sha256(raw).hexdigest()
 
 
 @pytest.mark.parametrize("case,executor,expected_status,expected_code", [
