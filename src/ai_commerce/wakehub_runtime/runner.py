@@ -5,6 +5,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum, auto
+from fractions import Fraction
 import hashlib
 import json
 import ntpath
@@ -3448,9 +3449,12 @@ def _validate_pulse_q4_summary(q4: object, *, code: str = "EXECUTION_LINEAGE_INV
         and type(q4["pixel_format"]) is str and 0 < len(q4["pixel_format"]) <= 32 and q4["pixel_format"].isascii()
         and type(q4["width"]) is int and 0 < q4["width"] <= 4096
         and type(q4["height"]) is int and 0 < q4["height"] <= 4096
-        and type(q4["fps"]) in (int, float) and 0 < q4["fps"] <= 240
+        and type(q4["fps"]) is int and 0 < q4["fps"] <= 240
         and type(q4["frame_count"]) is int and 0 < q4["frame_count"] <= 100000
-        and type(q4["duration"]) in (int, float) and 0 < q4["duration"] <= 3600
+        # A06 verify.py serializes the exact Fraction as text; retain those bytes.
+        and type(q4["duration"]) is str
+        and q4["frame_count"] <= 3600 * q4["fps"]
+        and q4["duration"] == str(Fraction(q4["frame_count"], q4["fps"]))
         and type(q4["audio_mode"]) is str and 0 < len(q4["audio_mode"]) <= 64 and q4["audio_mode"].isascii()
         and type(q4["cta_mode"]) is str and 0 < len(q4["cta_mode"]) <= 64 and q4["cta_mode"].isascii()
         and q4["ffprobe_full_decode"] is True

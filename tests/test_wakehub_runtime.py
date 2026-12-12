@@ -19750,6 +19750,27 @@ def test_gha02_fresh_ci_defers_without_blocking_unrelated_work_and_expires(
 _R2_PO_HELPERS = None
 
 
+def test_r2_q4_summary_retains_exact_render_duration_contract():
+    # A06 verify.py emits str(Fraction(decoded frames, integer fps)).
+    # Q4TechnicalQA.v1 copies that text without changing its evidence digest.
+    q4 = {
+        "status": "TECHNICAL_QA_PASSED", "codec": "h264",
+        "pixel_format": "yuv420p", "width": 720, "height": 1280,
+        "fps": 24, "frame_count": 36, "duration": "3/2",
+        "audio_mode": "NO_AUDIO", "cta_mode": "NONE",
+        "ffprobe_full_decode": True, "origin": "LOCAL_IMPORT",
+        "generation_performed": False, "publication_status": "NOT_ATTEMPTED",
+        "semantic_approval": "NOT_ATTEMPTED",
+    }
+    summary = r._extract_pulse_q4_summary(q4)
+    r._validate_pulse_q4_summary(summary)
+    assert summary["duration"] == "3/2"
+    r._validate_pulse_q4_summary({**summary, "frame_count": 48, "duration": "2"})
+    for duration in (1.5, "1.5", "6/4", "0", "-3/2", "3/0", "2", ""):
+        with pytest.raises(r.RuntimeHold, match="EXECUTION_LINEAGE_INVALID"):
+            r._validate_pulse_q4_summary({**summary, "duration": duration})
+
+
 def _r2_po_helpers():
     global _R2_PO_HELPERS
     if _R2_PO_HELPERS is None:
