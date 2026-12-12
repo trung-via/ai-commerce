@@ -19713,8 +19713,33 @@ def _r2_build_real_r1_wait_brain(tmp_path, monkeypatch, *, state_dir: Path, jour
     directive_path.write_bytes(seal_contract("CreativeDirective", directive_body).raw)
 
     kwargs = {**case["kwargs"], **media, "state_dir": state_dir, "correlation_id": f"corr:r2-{journey_tag}"}
-    res = attended_worker.run_local_production_journey(**kwargs)
-    assert res["stage"] == "WAIT_BRAIN" and res["wait_brain"] is True
+    # Preserve the real receiver and its failure semantics. The outbox intentionally
+    # converts post-reservation exceptions to UNKNOWN; surface their origin only
+    # in this synthetic integration test, without changing production diagnostics.
+    import traceback
+    from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+
+    receiver_errors = []
+    real_invoke_pulse = ProductionPipelineOrchestrator._invoke_pulse
+
+    def observe_invoke_pulse(self, completed, raw):
+        try:
+            return real_invoke_pulse(self, completed, raw)
+        except Exception as exc:
+            receiver_errors.append(traceback.format_exc())
+            if exc.__context__ is not None and exc.__suppress_context__:
+                receiver_errors.extend(traceback.format_exception(
+                    type(exc.__context__), exc.__context__, exc.__context__.__traceback__
+                ))
+            raise
+
+    with monkeypatch.context() as diagnostics:
+        diagnostics.setattr(ProductionPipelineOrchestrator, "_invoke_pulse", observe_invoke_pulse)
+        res = attended_worker.run_local_production_journey(**kwargs)
+    assert res["stage"] == "WAIT_BRAIN" and res["wait_brain"] is True, (
+        f"R2 fixture {journey_tag}: status={res['status']}, reason={res['reason']}; "
+        f"PULSE receiver errors={''.join(receiver_errors)}"
+    )
     return {
         "result": res,
         "kwargs": kwargs,
