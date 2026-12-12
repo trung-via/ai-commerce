@@ -52,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Observable concurrent action slots; never divides pytest workers")
     parser.add_argument("--codex-windows-sandbox", choices=["mxc"], default=None,
                         help="Per-invocation MXC override for Codex on EF02 Windows Service only")
+    parser.add_argument("--reasoning-artifact", action="store_true",
+                        help="Internal read-only reasoning artifact execution (no source edits or pytest)")
     return parser
 
 
@@ -86,7 +88,8 @@ def main(argv: list[str] | None = None) -> int:
                                  aggregate_sources=args.aggregate_source, pytest_profile=args.pytest_profile,
                                  host_slots=args.host_slots,
                                  registered_profiles=json.loads(args.registered_profiles_json.read_text(encoding="utf-8-sig"))
-                                 if args.registered_profiles_json else None)
+                                 if args.registered_profiles_json else None,
+                                 reasoning_artifact=args.reasoning_artifact)
     except (SelectionError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"EF01 INPUT/ENV ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
@@ -100,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
                       "effort": result["reasoning_effort"], "selection_source": decision.source,
                       "model_state_event": model_state_event, "status": result["status"],
                       "error_code": result["error_code"]}, sort_keys=True))
-    # Zero means verification completed; the typed receipt still requires Brain
-    # review for scope drift and is never a fully accepted build.
+    # Zero means verification completed (or reasoning result integrity verified
+    # in --reasoning-artifact mode); typed receipts are never combined-source approval.
+    if args.reasoning_artifact:
+        return 0 if result["status"] == "REASONING_READY" else 1
     return 0 if result["status"] in ("BUILD_VERIFIED_FOR_SCOPE", "VERIFIED_SCOPE_REVIEW_REQUIRED") else 1

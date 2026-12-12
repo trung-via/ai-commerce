@@ -1,10 +1,52 @@
 """Bounded EF02 DAG scheduler. Threads supervise real EF01 child processes."""
 from __future__ import annotations
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from .candidate_policy import candidate_accepted
+from .validation import REASONING_DELIVERY, has_reasoning_action, is_reasoning_action, is_reasoning_batch
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _reasoning_accepted(action: dict, result: dict) -> bool:
+    """Accept only an explicit reasoning action with worker-verified result digest metadata."""
+    if not is_reasoning_action(action) or not isinstance(result, dict):
+        return False
+    if result.get("status") != "REASONING_READY":
+        return False
+    if result.get("candidate_sha") is not None or result.get("candidate_ref") is not None:
+        return False
+    if result.get("changed_files", []) != []:
+        return False
+    meta = result.get("reasoning_result")
+    if not isinstance(meta, dict):
+        return False
+    sha = result.get("reasoning_result_sha256")
+    ref = result.get("reasoning_result_ref")
+    size = result.get("reasoning_result_size_bytes")
+    ev_sha = result.get("reasoning_evidence_sha256")
+    if (not isinstance(sha, str) or not _HEX64.fullmatch(sha)
+            or not isinstance(ref, str) or not ref.strip()
+            or type(size) is not int or size <= 0
+            or not isinstance(ev_sha, str) or not _HEX64.fullmatch(ev_sha)):
+        return False
+    return (meta.get("status") == "REASONING_READY"
+            and meta.get("delivery") == REASONING_DELIVERY
+            and meta.get("action_id") == action["action_id"]
+            and meta.get("attempt_id") == action["attempt_id"]
+            and meta.get("result_sha256") == sha
+            and meta.get("result_artifact_ref") == ref
+            and meta.get("result_size_bytes") == size
+            and meta.get("source_unchanged") is True)
+
 
 def run_schedule(batch: dict, work, *, max_workers: int | None = None) -> dict:
+    if has_reasoning_action(batch) and not is_reasoning_batch(batch):
+        raise ValueError("REASONING_MIXED_BATCH_FORBIDDEN")
+    reasoning_batch = is_reasoning_batch(batch)
+    if reasoning_batch and any(a.get("depends_on") for a in batch["actions"]):
+        raise ValueError("REASONING_DEPENDENCIES_FORBIDDEN")
     actions = {a["action_id"]: a for a in batch["actions"]}
     budget = max_workers or batch.get("max_parallel", 2)
     if budget < 1:
@@ -72,12 +114,19 @@ def run_schedule(batch: dict, work, *, max_workers: int | None = None) -> dict:
             if not active and pending and not progress:
                 raise RuntimeError("NO_RUNNABLE_ACTIONS")
     ordered = [results[action["action_id"]] for action in batch["actions"]]
-    failed = sum(not candidate_accepted(item) for item in ordered)
-    return {"kind": "AI_COMMERCE_REMOTE_BATCH_RESULT", "version": 1,
-            "batch_id": batch["batch_id"], "source_sha": batch["source_sha"],
-            "status": "COMPLETE" if failed == 0 else "PARTIAL_OR_FAILED",
-            "total": len(ordered), "succeeded": len(ordered) - failed,
-            "unsuccessful": failed, "scheduler_max_active": max_active,
-            # COMPLETE is dispatch completion, never a combined-source PASS.
-            "aggregate_verification": {"state": "UNPROVEN", "reason": "ACTION_RESULTS_ARE_NOT_COMBINED_SOURCE_EVIDENCE"},
-            "actions": ordered}
+    if reasoning_batch:
+        failed = sum(not _reasoning_accepted(action, results[action["action_id"]])
+                     for action in batch["actions"])
+    else:
+        failed = sum(not candidate_accepted(item) for item in ordered)
+    report = {"kind": "AI_COMMERCE_REMOTE_BATCH_RESULT", "version": 1,
+              "batch_id": batch["batch_id"], "source_sha": batch["source_sha"],
+              "status": "COMPLETE" if failed == 0 else "PARTIAL_OR_FAILED",
+              "total": len(ordered), "succeeded": len(ordered) - failed,
+              "unsuccessful": failed, "scheduler_max_active": max_active,
+              # COMPLETE is dispatch completion, never a combined-source PASS.
+              "aggregate_verification": {"state": "UNPROVEN", "reason": "ACTION_RESULTS_ARE_NOT_COMBINED_SOURCE_EVIDENCE"},
+              "actions": ordered}
+    if reasoning_batch:
+        report["delivery"] = REASONING_DELIVERY
+    return report
