@@ -5248,6 +5248,8 @@ def _make_pulse_dom_browser(monkeypatch, *, selection, chat_url, message, assist
 
 
 def test_r2_pulse_return_capture_strict_json_repeat_read_and_negative_gates(monkeypatch):
+    import json
+
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
     binding = ResolvedBinding(
         route_id="decision-project",
