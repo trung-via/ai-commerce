@@ -2355,3 +2355,757 @@ def test_w3a_pulse03_crash_before_and_after_commit_recovers_safely_once(w2_pulse
         assert len(invocation_rows(second, "BrainDecisionIntakeReserved.v1")) == 1
         assert len(invocation_rows(second, "BrainDecisionAccepted.v1")) == 1
         assert second.inspect_pulse_brain_decision(key).journal_seq == reconciled.journal_seq
+
+
+def _make_r1_journey_case(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    day_counts=((27, 0), (28, 0), (29, 4)),
+    source_sha: str = "e" * 40,
+    journey_id: str = "journey:" + "a" * 32,
+    cycle_id: str = "cycle:r1-01",
+    a10_job_id: str = "synthetic-r1-a10",
+    a03_job_id: str = "job:r1-01",
+    mode: str = "offline",
+    provider: str | None = None,
+    ai_assessment: bool = False,
+    allowed_effects: list[str] | None = None,
+    permissions: tuple[str, ...] | None = None,
+):
+    from ai_commerce.creative import InvocationAuthorization
+
+    module = importlib.util.spec_from_file_location("production_r1_a10_demo", ROOT / "scripts/a10_demo.py")
+    demo = importlib.util.module_from_spec(module)
+    module.loader.exec_module(demo)
+
+    base_dir = tmp_path / "inputs"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    raw = canonical_bytes({
+        "schema_version": "ManualSignalRows.v1",
+        "rows": [demo._row(demo.JSON_TOPIC, day, count) for day, count in day_counts],
+    })
+    (base_dir / "signals.json").write_bytes(raw)
+    effects = ["IMPORT_SIGNALS", "CREATE_BRIEF"] if allowed_effects is None else list(allowed_effects)
+    manifest = {
+        "schema_version": "A10AutomationJob.v1",
+        "job_id": a10_job_id,
+        "source_sha": source_sha,
+        "topic": demo.JSON_TOPIC,
+        "as_of": demo.AS_OF,
+        "provider": provider,
+        "ai_assessment": ai_assessment,
+        "sources": [{
+            "file": "signals.json",
+            "format": "json",
+            "sha256": bytes_digest(raw),
+            "snapshot": demo._snapshot(raw, "production-r1"),
+            "comparison_context": demo._comparison(),
+        }],
+        "allowed_effects": effects,
+    }
+    a10_grant = LocalAuthorization(
+        journey_id=journey_id,
+        cycle_id=cycle_id,
+        job_id=a10_job_id,
+        source_sha=source_sha,
+        authorization_ref="fixture:r1-a10-grant",
+        route_id="a10-m05-to-a03",
+    )
+    a03_grant = LocalAuthorization(
+        journey_id=journey_id,
+        cycle_id=cycle_id,
+        job_id=a03_job_id,
+        source_sha=source_sha,
+        authorization_ref="fixture:r1-a03-grant",
+        route_id="a03-to-a04",
+    )
+    pulse_grant = LocalAuthorization(
+        journey_id=journey_id,
+        cycle_id=cycle_id,
+        job_id=a03_job_id,
+        source_sha=source_sha,
+        authorization_ref="fixture:r1-pulse-grant",
+        route_id="a04-to-pulse-offline",
+    )
+    real_popen = getattr(subprocess.Popen, "__r1_real_popen__", subprocess.Popen)
+    h, cli, r3_sampler, reasoner = _make_r4_cli(tmp_path / "synthetic-cli-host", monkeypatch)
+    fake_popen = subprocess.Popen
+    allowed_media_exes = {
+        str(Path(found).resolve()).lower()
+        for tool in ("ffmpeg", "ffprobe")
+        for found in (shutil.which(tool),)
+        if found
+    }
+
+    def routed_popen(argv, *args, **kwargs):
+        if isinstance(argv, (list, tuple)) and argv and str(argv[0]) == str(cli.executable):
+            return fake_popen(argv, *args, **kwargs)
+        if (
+            isinstance(argv, (list, tuple))
+            and argv
+            and not kwargs.get("shell", False)
+            and str(Path(argv[0]).resolve()).lower() in allowed_media_exes
+        ):
+            return real_popen(argv, *args, **kwargs)
+        raise AssertionError(f"Unexpected subprocess attempted: {argv!r}")
+
+    routed_popen.__r1_real_popen__ = real_popen
+    monkeypatch.setattr(subprocess, "Popen", routed_popen)
+    a03_authorization = InvocationAuthorization(True, True, "fixture:r1-cli-grant")
+    state_dir = tmp_path / "production-shared"
+    a10_state_dir = tmp_path / "a10-state"
+    kwargs = {
+        "state_dir": state_dir,
+        "a10_state_dir": a10_state_dir,
+        "base_dir": base_dir,
+        "source_sha": source_sha,
+        "manifest": manifest,
+        "mode": mode,
+        "permissions": tuple(effects) if permissions is None else permissions,
+        "a10_grant": a10_grant,
+        "a03_grant": a03_grant,
+        "configuration": cli.config,
+        "reasoner": reasoner,
+        "a03_authorization": a03_authorization,
+        "attempt": 1,
+        "correlation_id": "corr:r1-01",
+    }
+    return {
+        "kwargs": kwargs,
+        "pulse_grant": pulse_grant,
+        "helpers": h,
+        "cli": cli,
+        "r3_sampler": r3_sampler,
+        "reasoner": reasoner,
+        "state_dir": state_dir,
+        "a10_state_dir": a10_state_dir,
+        "base_dir": base_dir,
+        "source_sha": source_sha,
+        "journey_id": journey_id,
+        "cycle_id": cycle_id,
+        "a10_job_id": a10_job_id,
+        "a03_job_id": a03_job_id,
+    }
+
+
+def _make_r1_local_media_inputs(
+    root: Path,
+    *,
+    journey_id: str,
+    source_sha: str,
+    pulse_grant: LocalAuthorization,
+    expires_at: int | None = None,
+    directive_journey_id: str | None = None,
+    tamper_asset_hash: bool = False,
+):
+    import time
+    from ai_commerce.production_runtime import attended_worker
+    from ai_commerce.production_runtime.contracts import (
+        canonical_bytes as pulse_canonical_bytes,
+        draft_authorization,
+        seal_contract,
+    )
+
+    asset_dir = root / "private-media-assets"
+    asset_dir.mkdir(parents=True, exist_ok=True)
+    png_path = asset_dir / "authorized-still.png"
+    png_bytes = _w2_png_bytes(140)
+    png_path.write_bytes(png_bytes)
+    asset_sha = bytes_digest(png_bytes)
+    asset_ref = "asset:" + asset_sha
+
+    rights_claim = {
+        "schema_version": "LocalStillRights.v1",
+        "asset_sha256": asset_sha,
+        "source_sha": source_sha,
+        "scope": "OFFLINE_LOCAL_RENDER",
+        "status": "GRANTED",
+        "valid_from": 0,
+        "expires_at": int(time.time()) + 3600 if expires_at is None else expires_at,
+    }
+    rights_raw = pulse_canonical_bytes(rights_claim)
+    rights_path = asset_dir / "rights-still.json"
+    rights_path.write_bytes(rights_raw)
+    rights_sha = bytes_digest(rights_raw)
+    rights_ref = "rights:" + rights_sha
+
+    directive_body = {
+        "schema_version": "CreativeDirective.v1",
+        "journey_id": journey_id if directive_journey_id is None else directive_journey_id,
+        "source_sha": source_sha,
+        "directive_version": 1,
+        "creative": {
+            "freeform": "Offline local visual render from A10->A03->A04 journey; null product, no CTA.",
+            "product_ref": None,
+        },
+        "scope": {
+            "action_class": "EXPORT_DRAFT",
+            "provider_ref": None,
+            "account_ref": None,
+            "surface": None,
+            "asset_sha256": None,
+        },
+        "assets": [{
+            "ref": asset_ref,
+            "sha256": ("0" * 64) if tamper_asset_hash else asset_sha,
+            "evidence_type": "HUMAN_SUPPLIED",
+            "rights": {"status": "GRANTED", "ref": rights_ref, "sha256": rights_sha},
+        }],
+        "action_classes": ["EXPORT_DRAFT"],
+        "allowed_tools": [attended_worker.TOOL],
+        "provenance": {
+            "actor": "HUMAN",
+            "actor_ref": "human:" + "4" * 32,
+            "evidence_type": "HUMAN_SUPPLIED",
+            "source_ref": "directive:" + "5" * 32,
+            "source_sha": source_sha,
+        },
+        "authorization": draft_authorization(),
+    }
+    directive = seal_contract("CreativeDirective", directive_body)
+    directive_path = root / "r1-directive.json"
+    directive_path.write_bytes(directive.raw)
+    return {
+        "pulse_grant": pulse_grant,
+        "directive_ref": directive_path,
+        "asset_root": asset_dir,
+        "assets": (f"{asset_ref}={png_path}",),
+        "rights": (f"{rights_ref}={rights_path}",),
+        "cta_mode": "NONE",
+        "cta_text": None,
+    }
+
+
+def test_r1_autonomous_journey_a10_to_a03_to_a04_honest_stop_and_replay_without_media(tmp_path, monkeypatch):
+    from ai_commerce.creative import briefs as creative_briefs
+    from ai_commerce.creative import v2 as creative_v2
+    from ai_commerce.media import generation as mg
+    from ai_commerce.opportunity.bridge import cli as a10_cli
+    from ai_commerce.production_runtime import attended_worker
+
+    case = _make_r1_journey_case(tmp_path, monkeypatch)
+    counts = {"a10": 0, "intake": 0, "cycle": 0, "prod": 0, "a04": 0, "pulse": 0, "render": 0}
+    real_a10 = a10_cli.run_automation
+    real_intake = creative_briefs.intake_brief
+    real_cycle = creative_v2.run_creative_cycle
+    real_prod = creative_v2.run_creative_production
+    real_a04 = mg.accept_creative_production_package
+
+    def spy_a10(*args, **kwargs):
+        counts["a10"] += 1
+        return real_a10(*args, **kwargs)
+
+    def spy_intake(raw):
+        if isinstance(raw, str):
+            counts["intake"] += 1
+        return real_intake(raw)
+
+    def spy_cycle(*args, **kwargs):
+        counts["cycle"] += 1
+        return real_cycle(*args, **kwargs)
+
+    def spy_prod(*args, **kwargs):
+        counts["prod"] += 1
+        return real_prod(*args, **kwargs)
+
+    def spy_a04(**kwargs):
+        counts["a04"] += 1
+        return real_a04(**kwargs)
+
+    def deny_pulse(**kwargs):
+        counts["pulse"] += 1
+        raise AssertionError("PULSE must not run without local media inputs")
+
+    def deny_render(*args, **kwargs):
+        counts["render"] += 1
+        raise AssertionError("A06 render must not run without local media inputs")
+
+    monkeypatch.setattr(a10_cli, "run_automation", spy_a10)
+    monkeypatch.setattr(creative_briefs, "intake_brief", spy_intake)
+    monkeypatch.setattr(creative_v2, "run_creative_cycle", spy_cycle)
+    monkeypatch.setattr(creative_v2, "run_creative_production", spy_prod)
+    monkeypatch.setattr(mg, "accept_creative_production_package", spy_a04)
+    monkeypatch.setattr(attended_worker, "receive_a04_pulse_handoff", deny_pulse)
+    monkeypatch.setattr(attended_worker.service, "run", deny_render)
+
+    first = attended_worker.run_local_production_journey(**case["kwargs"])
+    assert first["stage"] == "A04_PREPARED"
+    assert first["status"] == "SOURCE_HANDOFF_VERIFIED"
+    assert first["reason"] == "WAITING_FOR_LOCAL_MEDIA_INPUTS"
+    assert first["wait_brain"] is False
+    assert first["media_execution"] == "NOT_ATTEMPTED"
+    assert first["pulse_status"] == "NOT_ATTEMPTED"
+    assert first["a10_selection_mode"] == "OFFLINE_DETERMINISTIC"
+    assert first["brain_decision"] is None
+    assert first["pulse_dispatch"] is None and first["pulse_receipt"] is None and first["pulse_key"] is None
+
+    # Exact A10 -> A03 -> A04 lineage and binding checks.
+    assert first["a10_result"]["status"] == "COMPLETE"
+    assert first["a10_result"]["reason"] == "A03_BRIEF_CREATED"
+    assert first["a10_dispatch"].status == "SUCCESS"
+    brief_sha = first["a03_brief_digest"]
+    assert brief_sha == first["a10_result"]["brief_sha256"] == first["a10_dispatch"].event.receipt.output_sha256
+
+    cycle_res = first["a03_cycle_result"]
+    assert cycle_res.status == "CREATIVE_COMPLETE"
+    assert cycle_res.job.seed.source_brief_digest == brief_sha
+    assert cycle_res.job.seed.provenance.source_ref == first["a10_dispatch"].event.receipt.artifact_ref
+    assert cycle_res.job.seed.provenance.source_sha256 == brief_sha
+    assert cycle_res.job.seed.provenance.evidence_type == "UNKNOWN"
+
+    prod_res = first["a03_production_result"]
+    assert prod_res.status == "CREATIVE_COMPLETE" and prod_res.package is not None
+    assert prod_res.package.source_brief_digest == brief_sha
+    assert first["a03_dispatch"].status == "SUCCESS"
+
+    a04_rec = first["a04_receipt"]
+    assert a04_rec.status == "SOURCE_HANDOFF_VERIFIED"
+    assert a04_rec.media_execution == "NOT_ATTEMPTED"
+    assert a04_rec.pulse_execution == "NOT_ATTEMPTED"
+    assert a04_rec.source_brief_digest == brief_sha
+    assert a04_rec.source_sha == case["source_sha"]
+    assert a04_rec.journey_id == case["journey_id"]
+    assert a04_rec.cycle_id == case["cycle_id"]
+    assert a04_rec.job_id == case["a03_job_id"]
+    assert a04_rec.attempt == 1
+    assert Path(first["a04_receipt_ref"]).is_file()
+
+    assert counts == {"a10": 1, "intake": 1, "cycle": 1, "prod": 1, "a04": 1, "pulse": 0, "render": 0}
+    model_calls_first = len(case["cli"].packets)
+    assert model_calls_first > 0
+
+    db = sqlite3.connect(case["state_dir"] / "production.sqlite")
+    try:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        outbox_count = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+        receipt_count = db.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='ProductionStageReceipt.v1'"
+        ).fetchone()[0]
+    finally:
+        db.close()
+    assert outbox_count == 2 and receipt_count == 2
+
+    # Repeating the identical journey reuses persisted results with zero extra model or receiver calls.
+    a04_bytes_before = Path(first["a04_receipt_ref"]).read_bytes()
+    second = attended_worker.run_local_production_journey(**case["kwargs"])
+    assert second == first
+    assert len(case["cli"].packets) == model_calls_first
+    assert counts["intake"] == 1 and counts["a04"] == 1 and counts["pulse"] == 0 and counts["render"] == 0
+    assert Path(first["a04_receipt_ref"]).read_bytes() == a04_bytes_before
+
+
+def test_r1_autonomous_journey_with_matching_local_media_reaches_wait_brain_and_replays_idempotently(
+    tmp_path, monkeypatch,
+):
+    _w2_require_windows_media()
+    from ai_commerce.media import generation as mg
+    from ai_commerce.production_runtime import attended_worker, receipt as runtime_receipt
+    from ai_commerce.production_runtime.contracts import parse_contract
+
+    case = _make_r1_journey_case(tmp_path, monkeypatch)
+    media_inputs = _make_r1_local_media_inputs(
+        tmp_path,
+        journey_id=case["journey_id"],
+        source_sha=case["source_sha"],
+        pulse_grant=case["pulse_grant"],
+    )
+    a04_calls, receive_calls, render_calls = [], [], []
+    real_a04 = mg.accept_creative_production_package
+    real_receive = attended_worker.receive_a04_pulse_handoff
+    real_render = attended_worker.service.run
+
+    def spy_a04(**kwargs):
+        a04_calls.append(kwargs["package_id"])
+        return real_a04(**kwargs)
+
+    def spy_receive(**kwargs):
+        receive_calls.append(kwargs["packet_path"])
+        return real_receive(**kwargs)
+
+    def spy_render(*args, **kwargs):
+        render_calls.append(args[1])
+        return real_render(*args, **kwargs)
+
+    monkeypatch.setattr(mg, "accept_creative_production_package", spy_a04)
+    monkeypatch.setattr(attended_worker, "receive_a04_pulse_handoff", spy_receive)
+    monkeypatch.setattr(attended_worker.service, "run", spy_render)
+
+    full_kwargs = {**case["kwargs"], **media_inputs}
+    first = attended_worker.run_local_production_journey(**full_kwargs)
+    assert first["stage"] == "WAIT_BRAIN"
+    assert first["status"] == "WAIT_BRAIN"
+    assert first["reason"] == "WAIT_BRAIN"
+    assert first["wait_brain"] is True
+    assert first["media_execution"] == "LOCAL_OFFLINE_RENDERED"
+    assert first["pulse_status"] == "WAIT_BRAIN"
+    assert first["brain_decision"] is None
+    assert first["a10_selection_mode"] == "OFFLINE_DETERMINISTIC"
+
+    # Full lineage A10 -> A03 -> A04 -> PULSE.
+    brief_sha = first["a03_brief_digest"]
+    assert brief_sha == first["a10_result"]["brief_sha256"]
+    assert first["a03_cycle_result"].job.seed.source_brief_digest == brief_sha
+    assert first["a03_production_result"].package.source_brief_digest == brief_sha
+    assert first["a04_receipt"].source_brief_digest == brief_sha
+
+    rec = first["pulse_receipt"]
+    assert first["pulse_dispatch"].status == "SUCCESS"
+    assert rec["schema_version"] == "A04PulseReceiverReceipt.v1"
+    assert rec["state"] == "WAIT_BRAIN"
+    assert rec["human_attended"] is False
+    assert rec["brain_decision"] is None
+    assert rec["journal_sequence"] == 4
+    assert rec["source_sha"] == case["source_sha"]
+    assert rec["journey_id"] == case["journey_id"]
+    assert rec["a04_receipt_id"] == first["a04_receipt"].receipt_id
+    assert rec["a04_receipt_digest"] == first["a04_receipt"].digest
+    assert rec["q4_qa_ref"].startswith("q4:")
+    assert rec["provider_network_calls"] == rec["paid_generation_calls"] == rec["publish_calls"] == 0
+    assert first["pulse_key"] == first["pulse_dispatch"].completed.spec.idempotency_key
+
+    receipt_file = Path(first["pulse_receipt_ref"])
+    evidence_file = receipt_file.parent / "autonomous-offline-evidence.json"
+    receipt_bytes = receipt_file.read_bytes()
+    evidence_bytes = evidence_file.read_bytes()
+    parsed_receipt = parse_contract("ProductJourneyReceipt", receipt_bytes).to_dict()
+    parsed_evidence = runtime_receipt.parse_autonomous_evidence_packet(evidence_bytes)
+    assert parsed_receipt["state"] == "WAIT_BRAIN" and parsed_receipt["brain_decision"] is None
+    assert parsed_receipt["effect"]["status"] == "NONE"
+    assert parsed_receipt["network_calls_performed"] is False
+    assert parsed_receipt["external_effects_performed"] is False
+    assert parsed_evidence["human_attended"] is False
+    assert parsed_evidence["q4_technical_qa"]["status"] == "TECHNICAL_QA_PASSED"
+    assert parsed_evidence["q4_technical_qa"]["ffprobe_full_decode"] is True
+
+    assert len(a04_calls) == 1 and len(receive_calls) == 1 and len(render_calls) == 1
+    model_calls_first = len(case["cli"].packets)
+    assert model_calls_first > 0
+
+    db = sqlite3.connect(case["state_dir"] / "production.sqlite")
+    try:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 3
+        assert db.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='ProductionStageReceipt.v1'"
+        ).fetchone()[0] == 3
+    finally:
+        db.close()
+
+    # Repeat the exact same journey: zero extra model calls, renders, or receipts; unchanged evidence.
+    second = attended_worker.run_local_production_journey(**full_kwargs)
+    assert second == first
+    assert len(case["cli"].packets) == model_calls_first
+    assert len(a04_calls) == 1 and len(receive_calls) == 1 and len(render_calls) == 1
+    assert receipt_file.read_bytes() == receipt_bytes
+    assert evidence_file.read_bytes() == evidence_bytes
+    db = sqlite3.connect(case["state_dir"] / "production.sqlite")
+    try:
+        assert db.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='ProductionStageReceipt.v1'"
+        ).fetchone()[0] == 3
+    finally:
+        db.close()
+
+    # Existing W3a evidence request works directly over the resulting WAIT_BRAIN outbox key.
+    pulse_owner = ProductionPipelineOrchestrator(
+        state_dir=case["state_dir"],
+        source_sha=case["source_sha"],
+        local_authorization=case["pulse_grant"],
+    )
+    req_raw = pulse_owner.build_pulse_brain_evidence_request(first["pulse_key"])
+    req_data = runtime_receipt.parse_brain_review_evidence_request(req_raw)
+    assert req_data["state"] == "WAIT_BRAIN"
+    assert req_data["receipt_sha256"] == rec["receipt_sha256"]
+    assert req_data["local_artifact"]["artifact_sha256"] == rec["artifact_sha256"]
+
+
+def test_r1_negative_pre_effect_grant_route_source_journey_cycle_mode_and_incomplete_pulse(tmp_path, monkeypatch):
+    from ai_commerce.creative import v2 as creative_v2
+    from ai_commerce.media import generation as mg
+    from ai_commerce.opportunity.bridge import cli as a10_cli
+    from ai_commerce.production_runtime import attended_worker
+
+    case = _make_r1_journey_case(tmp_path, monkeypatch)
+    media = _make_r1_local_media_inputs(
+        tmp_path,
+        journey_id=case["journey_id"],
+        source_sha=case["source_sha"],
+        pulse_grant=case["pulse_grant"],
+    )
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Producer or downstream consumer must not be called on pre-effect error")
+
+    monkeypatch.setattr(a10_cli, "run_automation", fail_if_called)
+    monkeypatch.setattr(creative_v2, "run_creative_cycle", fail_if_called)
+    monkeypatch.setattr(creative_v2, "run_creative_production", fail_if_called)
+    monkeypatch.setattr(mg, "accept_creative_production_package", fail_if_called)
+    monkeypatch.setattr(attended_worker, "receive_a04_pulse_handoff", fail_if_called)
+
+    base = case["kwargs"]
+    bad_cases = [
+        ("missing-a10-grant", {"a10_grant": None}, "LOCAL_AUTHORIZATION_REQUIRED"),
+        ("wrong-a03-grant-type", {"a03_grant": {"route_id": "a03-to-a04"}}, "LOCAL_AUTHORIZATION_REQUIRED"),
+        ("wrong-a10-route", {"a10_grant": replace(base["a10_grant"], route_id="a03-to-a04")}, "LOCAL_ROUTE_MISMATCH"),
+        ("wrong-a03-route", {"a03_grant": replace(base["a03_grant"], route_id="a10-m05-to-a03")}, "LOCAL_ROUTE_MISMATCH"),
+        ("wrong-pulse-route", {**media, "pulse_grant": replace(case["pulse_grant"], route_id="a03-to-a04")}, "LOCAL_ROUTE_MISMATCH"),
+        ("source-sha-mismatch-a03", {"a03_grant": replace(base["a03_grant"], source_sha="0" * 40)}, "SOURCE_SHA_MISMATCH"),
+        ("source-sha-mismatch-manifest", {"manifest": {**base["manifest"], "source_sha": "0" * 40}}, "SOURCE_SHA_MISMATCH"),
+        ("journey-mismatch", {"a03_grant": replace(base["a03_grant"], journey_id="journey:" + "9" * 32)}, "JOURNEY_ID_MISMATCH"),
+        ("cycle-mismatch", {"a03_grant": replace(base["a03_grant"], cycle_id="cycle:wrong")}, "CYCLE_ID_MISMATCH"),
+        ("a10-job-id-mismatch", {"a10_grant": replace(base["a10_grant"], job_id="other-a10-job")}, "A10_JOB_ID_MISMATCH"),
+        ("pulse-job-id-mismatch", {**media, "pulse_grant": replace(case["pulse_grant"], job_id="job:wrong")}, "JOB_ID_MISMATCH"),
+        ("pulse-journey-mismatch", {**media, "pulse_grant": replace(case["pulse_grant"], journey_id="journey:" + "8" * 32)}, "JOURNEY_ID_MISMATCH"),
+        ("pulse-cycle-mismatch", {**media, "pulse_grant": replace(case["pulse_grant"], cycle_id="cycle:wrong")}, "CYCLE_ID_MISMATCH"),
+        ("mode-plan", {"mode": "plan"}, "INVALID_A10_MODE"),
+        ("mode-manual", {"mode": "manual"}, "INVALID_A10_MODE"),
+        ("manifest-manual", {"manifest": {**base["manifest"], "decision_mode": "manual"}}, "MANUAL_MODE_NOT_ALLOWED"),
+        ("incomplete-pulse-grant-only", {"pulse_grant": case["pulse_grant"]}, "INCOMPLETE_PULSE_INPUTS"),
+        ("incomplete-media-without-grant", {**media, "pulse_grant": None}, "INCOMPLETE_PULSE_INPUTS"),
+        ("incomplete-empty-assets", {**media, "assets": ()}, "INCOMPLETE_PULSE_INPUTS"),
+        ("shared-a10-and-prod-state", {"a10_state_dir": base["state_dir"]}, "SEPARATE_STATE_DIRS_REQUIRED"),
+    ]
+    for label, overrides, code in bad_cases:
+        with pytest.raises(attended_worker.WorkerHold, match=f"^{code}$"):
+            attended_worker.run_local_production_journey(**{**base, **overrides})
+        assert not case["state_dir"].exists(), label
+        assert not case["a10_state_dir"].exists(), label
+
+
+def test_r1_negative_a10_no_suitable_missing_capability_and_reserved_unknown_never_call_a03(tmp_path, monkeypatch):
+    from ai_commerce.creative import v2 as creative_v2
+    from ai_commerce.media import generation as mg
+    from ai_commerce.opportunity import ai_provider_profile, run_automation
+    from ai_commerce.production_runtime import attended_worker
+
+    def deny(*args, **kwargs):
+        raise AssertionError("Downstream A03/A04/PULSE must not be called when A10 does not produce a brief")
+
+    monkeypatch.setattr(creative_v2, "run_creative_cycle", deny)
+    monkeypatch.setattr(creative_v2, "run_creative_production", deny)
+    monkeypatch.setattr(mg, "accept_creative_production_package", deny)
+    monkeypatch.setattr(attended_worker, "receive_a04_pulse_handoff", deny)
+
+    # 1) No suitable opportunity (absent topic -> COMPLETE / NO_SUITABLE_OPPORTUNITY).
+    no_opp = _make_r1_journey_case(tmp_path / "no-opp", monkeypatch)
+    no_opp["kwargs"]["manifest"]["topic"] = "SYNTHETIC absent topic"
+    res_no_opp = attended_worker.run_local_production_journey(**no_opp["kwargs"])
+    assert res_no_opp["stage"] == "A10"
+    assert res_no_opp["status"] == "NO_SUITABLE_OPPORTUNITY"
+    assert res_no_opp["reason"] == "NO_SUITABLE_OPPORTUNITY"
+    assert res_no_opp["a10_result"]["status"] == "COMPLETE"
+    assert res_no_opp["a10_result"]["reason"] == "NO_SUITABLE_OPPORTUNITY"
+    assert res_no_opp["a03_cycle_result"] is None
+    assert not no_opp["state_dir"].exists()
+
+    # 2) Execute mode with missing provider/capability -> WAIT / PROVIDER_UNAVAILABLE.
+    no_cap = _make_r1_journey_case(
+        tmp_path / "no-cap", monkeypatch, mode="execute", provider="codex-cli", ai_assessment=True,
+        allowed_effects=["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+    )
+    res_no_cap = attended_worker.run_local_production_journey(**no_cap["kwargs"])
+    assert res_no_cap["stage"] == "A10"
+    assert res_no_cap["status"] == "WAIT"
+    assert res_no_cap["reason"] == "PROVIDER_UNAVAILABLE"
+    assert res_no_cap["a03_cycle_result"] is None
+
+    # 3) Reserved A10 invocation without assessment receipt -> UNKNOWN / UNKNOWN_EFFECT, no retry, no A03.
+    reserved = _make_r1_journey_case(
+        tmp_path / "reserved-unknown", monkeypatch, mode="execute", provider="codex-cli", ai_assessment=True,
+        allowed_effects=["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+    )
+    provider = ai_provider_profile("codex-cli")
+    capability = {
+        "argv": ["codex", "exec", "--model", provider["model"], "--effort", provider["effort"]],
+        "model": provider["model"],
+        "effort": provider["effort"],
+        "structured_json_stdio": True,
+        "read_only": True,
+        "no_tools": True,
+    }
+
+    def timeout_runner(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    interrupted = run_automation(
+        reserved["kwargs"]["manifest"],
+        base_dir=reserved["base_dir"],
+        source_sha=reserved["source_sha"],
+        state_dir=reserved["a10_state_dir"],
+        mode="execute",
+        permissions=reserved["kwargs"]["permissions"],
+        capability=capability,
+        runner=timeout_runner,
+    )
+    assert interrupted["status"] == "WAIT" and interrupted["reason"] == "UNKNOWN_EFFECT"
+    # Simulate lost assessment receipt while invocation.json reservation persists on disk.
+    (reserved["a10_state_dir"] / reserved["a10_job_id"] / "assessment.json").unlink()
+    assert (reserved["a10_state_dir"] / reserved["a10_job_id"] / "invocation.json").is_file()
+
+    res_unknown = attended_worker.run_local_production_journey(
+        **{**reserved["kwargs"], "capability": capability},
+    )
+    assert res_unknown["stage"] == "A10"
+    assert res_unknown["status"] == "UNKNOWN"
+    assert res_unknown["reason"] == "UNKNOWN_EFFECT"
+    assert res_unknown["a10_result"]["assessment"]["status"] == "UNKNOWN_EFFECT"
+    assert res_unknown["a03_cycle_result"] is None
+
+
+def test_r1_negative_a03_hold_test_only_mock_and_interrupted_production_never_call_a04_or_pulse(
+    tmp_path, monkeypatch,
+):
+    from ai_commerce.creative import InvocationAuthorization, LiveCreativeReasoner, v2 as creative_v2
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+    from ai_commerce.media import generation as mg
+    from ai_commerce.production_runtime import attended_worker
+
+    def deny_downstream(*args, **kwargs):
+        raise AssertionError("A04 and PULSE must not run when A03 does not reach CREATIVE_COMPLETE")
+
+    monkeypatch.setattr(mg, "accept_creative_production_package", deny_downstream)
+    monkeypatch.setattr(attended_worker, "receive_a04_pulse_handoff", deny_downstream)
+    monkeypatch.setattr(attended_worker.service, "run", deny_downstream)
+
+    # 1) Unauthorized A03 runner grant -> real run_creative_cycle returns HOLD / UNAUTHORIZED.
+    unauth = _make_r1_journey_case(tmp_path / "a03-hold", monkeypatch)
+    res_hold = attended_worker.run_local_production_journey(
+        **{**unauth["kwargs"], "a03_authorization": InvocationAuthorization(False, False, None)},
+    )
+    assert res_hold["stage"] == "A03_CYCLE"
+    assert res_hold["status"] == "HOLD"
+    assert res_hold["reason"] == "UNAUTHORIZED"
+    assert res_hold["a03_production_result"] is None and res_hold["a04_receipt"] is None
+
+    # 2) Mock adapter under PRODUCTION purpose -> real run_creative_cycle holds ADAPTER_MODE_MISMATCH.
+    mock_case = _make_r1_journey_case(tmp_path / "a03-mock-adapter", monkeypatch)
+    mock_reasoner = LiveCreativeReasoner(mock_case["cli"].config, mock_case["helpers"].CycleFakeClient())
+    res_mock_hold = attended_worker.run_local_production_journey(
+        **{**mock_case["kwargs"], "reasoner": mock_reasoner},
+    )
+    assert res_mock_hold["stage"] == "A03_CYCLE"
+    assert res_mock_hold["status"] == "HOLD"
+    assert res_mock_hold["reason"] == "ADAPTER_MODE_MISMATCH"
+    assert res_mock_hold["a03_production_result"] is None and res_mock_hold["a04_receipt"] is None
+
+    # 3) Explicit TEST_ONLY_MOCK cycle result is rejected by driver even if returned.
+    mock_status_case = _make_r1_journey_case(tmp_path / "a03-test-only-mock", monkeypatch)
+    real_run_cycle = creative_v2.run_creative_cycle
+    with monkeypatch.context() as mp:
+        def return_mock_cycle(job, store, reasoner=None, *, authorization=None):
+            mock_job = creative_v2.A03CreativeCycleJob.create(
+                job.seed.request.brief,
+                journey_id=job.seed.journey_id,
+                cycle_id=job.seed.cycle_id,
+                job_id=job.seed.job_id,
+                attempt=job.seed.attempt,
+                correlation_id=job.seed.correlation_id,
+                provenance=job.seed.provenance,
+                configuration=job.seed.configuration,
+                purpose="TEST_ONLY_MOCK",
+            )
+            return real_run_cycle(
+                mock_job,
+                store,
+                LiveCreativeReasoner(job.seed.configuration, mock_status_case["helpers"].CycleFakeClient()),
+                authorization=authorization,
+            )
+
+        mp.setattr(creative_v2, "run_creative_cycle", return_mock_cycle)
+        res_mock = attended_worker.run_local_production_journey(**mock_status_case["kwargs"])
+    assert res_mock["stage"] == "A03_CYCLE"
+    assert res_mock["status"] == "TEST_ONLY_MOCK"
+    assert res_mock["a03_production_result"] is None and res_mock["a04_receipt"] is None
+
+    # 4) Interrupted A03 production claim recovers on restart to HOLD / UNRESOLVED_PRODUCTION_STEP
+    #    without re-invoking model or calling A04/PULSE.
+    interrupted = _make_r1_journey_case(tmp_path / "a03-prod-crash", monkeypatch)
+    real_claim = CreativeSidecarStore.claim_production_job
+    claimed_once = []
+
+    def crash_after_claim(self, job, grant):
+        fresh = real_claim(self, job, grant)
+        claimed_once.append(fresh)
+        raise LocalCrash()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(CreativeSidecarStore, "claim_production_job", crash_after_claim)
+        with pytest.raises(LocalCrash):
+            attended_worker.run_local_production_journey(**interrupted["kwargs"])
+    assert claimed_once == [True]
+    calls_before_resume = len(interrupted["cli"].packets)
+    res_interrupted = attended_worker.run_local_production_journey(**interrupted["kwargs"])
+    assert res_interrupted["stage"] == "A03_PRODUCTION"
+    assert res_interrupted["status"] == "HOLD"
+    assert res_interrupted["reason"] == "UNRESOLVED_PRODUCTION_STEP"
+    assert res_interrupted["a04_receipt"] is None and res_interrupted["pulse_receipt"] is None
+    assert len(interrupted["cli"].packets) == calls_before_resume
+
+
+def test_r1_negative_a04_non_success_and_mismatched_media_never_render(tmp_path, monkeypatch):
+    from ai_commerce.media import generation as mg
+    from ai_commerce.production_runtime import attended_worker
+
+    # 1) A04 non-success / ambiguous receiver -> UNKNOWN at A03_TO_A04, never calls PULSE or renders.
+    a04_fail_case = _make_r1_journey_case(tmp_path / "a04-unknown", monkeypatch)
+    media_ok = _make_r1_local_media_inputs(
+        tmp_path / "a04-unknown",
+        journey_id=a04_fail_case["journey_id"],
+        source_sha=a04_fail_case["source_sha"],
+        pulse_grant=a04_fail_case["pulse_grant"],
+    )
+    a04_attempts = []
+
+    def fail_a04(**kwargs):
+        a04_attempts.append(kwargs["package_id"])
+        raise RuntimeError("synthetic A04 receiver ambiguity")
+
+    def deny_pulse(*args, **kwargs):
+        raise AssertionError("PULSE/render must not run when A04 fails or is ambiguous")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mg, "accept_creative_production_package", fail_a04)
+        mp.setattr(attended_worker, "receive_a04_pulse_handoff", deny_pulse)
+        mp.setattr(attended_worker.service, "run", deny_pulse)
+        first_unknown = attended_worker.run_local_production_journey(
+            **{**a04_fail_case["kwargs"], **media_ok},
+        )
+        assert first_unknown["stage"] == "A03_TO_A04"
+        assert first_unknown["status"] == "UNKNOWN"
+        assert first_unknown["reason"] == "RECEIVER_UNRESOLVED"
+        assert first_unknown["pulse_dispatch"] is None and first_unknown["pulse_receipt"] is None
+        assert len(a04_attempts) == 1
+        # Replay preserves UNKNOWN without re-invoking A04 or PULSE.
+        second_unknown = attended_worker.run_local_production_journey(
+            **{**a04_fail_case["kwargs"], **media_ok},
+        )
+        assert second_unknown["stage"] == "A03_TO_A04"
+        assert second_unknown["status"] == "UNKNOWN"
+        assert len(a04_attempts) == 1
+
+    # 2) Mismatched local media directive, asset hash, or expired rights -> fails closed with zero render.
+    media_case = _make_r1_journey_case(tmp_path / "bad-media", monkeypatch)
+    # Run once without media to confirm real A10->A03->A04 state is present.
+    prepared = attended_worker.run_local_production_journey(**media_case["kwargs"])
+    assert prepared["stage"] == "A04_PREPARED" and prepared["status"] == "SOURCE_HANDOFF_VERIFIED"
+
+    monkeypatch.setattr(attended_worker, "receive_a04_pulse_handoff", deny_pulse)
+    monkeypatch.setattr(attended_worker.service, "run", deny_pulse)
+
+    for label, media_overrides in (
+        ("expired-rights", {"expires_at": 1}),
+        ("tampered-asset-hash", {"tamper_asset_hash": True}),
+        ("mismatched-directive-journey", {"directive_journey_id": "journey:" + "7" * 32}),
+    ):
+        bad_media = _make_r1_local_media_inputs(
+            tmp_path / f"bad-media-{label}",
+            journey_id=media_case["journey_id"],
+            source_sha=media_case["source_sha"],
+            pulse_grant=media_case["pulse_grant"],
+            **media_overrides,
+        )
+        with pytest.raises(OrchestrationError):
+            attended_worker.run_local_production_journey(**{**media_case["kwargs"], **bad_media})
+        assert not (media_case["state_dir"] / "pulse-runtime").exists(), label
+        assert not (media_case["state_dir"] / "pulse-exports").exists(), label
