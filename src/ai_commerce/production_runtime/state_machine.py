@@ -233,6 +233,9 @@ class Event:
         _need(present <= allowed, "EVENT_PAYLOAD_NOT_ALLOWED")
 
 
+LOCAL_WAKEHUB_CORRELATED_VERIFIER_REF = "local-owner:wakehub-correlated-local"
+
+
 def _authority(context, kind, record_sha256, journey, directive, at, action):
     matches = [r for r in context.receipts if r.kind == kind and r.record_sha256 == record_sha256]
     _need(len(matches) == 1, "MISSING_OR_AMBIGUOUS_AUTHORITY")
@@ -243,6 +246,53 @@ def _authority(context, kind, record_sha256, journey, directive, at, action):
           and receipt.scope_sha256 == sha256(canonical_bytes(directive["scope"])).hexdigest()
           and action in receipt.actions and receipt.valid_from <= at < receipt.expires_at,
           "AUTHORITY_SCOPE_OR_TIME_MISMATCH")
+    return receipt
+
+
+def _local_directive_brain_authority(context, record_sha256, journey, directive, at):
+    """Narrow local DIRECTIVE_ONLY correlation check for WakeHub-correlated intake.
+
+    Accepts UNKNOWN provenance ONLY for offline EXPORT_DRAFT directives with
+    zero external permissions and an exact trusted local verifier receipt.
+    Never relaxes _authority or RELEASE_REQUESTED.
+    """
+    _need(
+        directive["scope"] == {
+            "action_class": "EXPORT_DRAFT",
+            "provider_ref": None,
+            "account_ref": None,
+            "surface": None,
+            "asset_sha256": None,
+        }
+        and directive["action_classes"] == ["EXPORT_DRAFT"],
+        "LOCAL_DIRECTIVE_SCOPE_REQUIRED",
+    )
+    matches = [r for r in context.receipts if r.kind == AuthorityKind.BRAIN and r.record_sha256 == record_sha256]
+    _need(len(matches) == 1, "MISSING_OR_AMBIGUOUS_AUTHORITY")
+    receipt = matches[0]
+    _need(
+        receipt.verified is True
+        and receipt.evidence_type == "UNKNOWN"
+        and receipt.verifier_ref == LOCAL_WAKEHUB_CORRELATED_VERIFIER_REF,
+        "UNVERIFIED_AUTHORITY",
+    )
+    _need(
+        receipt.actions == ("APPROVE_DIRECTIVE",)
+        and receipt.spend_ceiling_minor == 0
+        and receipt.currency is None
+        and receipt.effect_key is None
+        and receipt.effect_request_sha256 is None
+        and receipt.effect_outcome == "UNKNOWN",
+        "LOCAL_DIRECTIVE_SCOPE_REQUIRED",
+    )
+    _need(
+        receipt.journey_id == journey.journey_id
+        and receipt.source_sha == journey.source_sha
+        and receipt.directive_sha256 == directive["directive_sha256"]
+        and receipt.scope_sha256 == sha256(canonical_bytes(directive["scope"])).hexdigest()
+        and receipt.valid_from <= at < receipt.expires_at,
+        "AUTHORITY_SCOPE_OR_TIME_MISMATCH",
+    )
     return receipt
 
 
@@ -310,11 +360,16 @@ def transition(journey: Journey, event: Event, *, at: int,
               and decision["directive_version"] == directive["directive_version"]
               and decision["directive_sha256"] == directive["directive_sha256"]
               and decision["scope"] == directive["scope"], "BRAIN_DECISION_SCOPE_MISMATCH")
+        ev_type = decision["provenance"]["evidence_type"]
         _need(decision["decision"] == "APPROVE_DIRECTIVE" and decision["provenance"]["actor"] == "CHATGPT_BRAIN"
-              and decision["provenance"]["evidence_type"] == "HUMAN_SUPPLIED"
+              and ev_type in {"HUMAN_SUPPLIED", "UNKNOWN"}
               and decision["chat_ref"] == verification.current_chat_ref, "FALSE_BRAIN_APPROVAL")
-        proof = _authority(verification, AuthorityKind.BRAIN, decision["decision_sha256"],
-                           journey, directive, at, "APPROVE_DIRECTIVE")
+        if ev_type == "UNKNOWN":
+            _need(decision["review_scope"] == "DIRECTIVE_ONLY", "FALSE_BRAIN_APPROVAL")
+            proof = _local_directive_brain_authority(verification, decision["decision_sha256"], journey, directive, at)
+        else:
+            proof = _authority(verification, AuthorityKind.BRAIN, decision["decision_sha256"],
+                               journey, directive, at, "APPROVE_DIRECTIVE")
         _need(proof.actor_ref == decision["provenance"]["actor_ref"]
               and proof.channel == "CURRENT_CHATGPT_CHAT", "BRAIN_IDENTITY_MISMATCH")
         changes["brain_decision"] = event.record

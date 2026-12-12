@@ -528,9 +528,12 @@ class LocalBrainDecisionInput:
     """
     decision_bytes: bytes
     origin_ref: str
-    origin_kind: Literal["LOCAL_CHATGPT_TRANSFER", "TEST_ONLY"] = "LOCAL_CHATGPT_TRANSFER"
+    origin_kind: Literal[
+        "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY", "WAKEHUB_CORRELATED_LOCAL"
+    ] = "LOCAL_CHATGPT_TRANSFER"
     chat_ref: str | None = None
     evidence_request_sha256: str | None = None
+    observation: object | None = None
 
     @property
     def is_test_only(self) -> bool:
@@ -542,13 +545,32 @@ class LocalBrainDecisionInput:
         _text(self.origin_ref)
         require(
             type(self.origin_kind) is str
-            and self.origin_kind in {"LOCAL_CHATGPT_TRANSFER", "TEST_ONLY"},
+            and self.origin_kind in {
+                "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY", "WAKEHUB_CORRELATED_LOCAL",
+            },
             "INVALID_BRAIN_ORIGIN_KIND",
         )
         if self.origin_kind == "TEST_ONLY":
             require(self.origin_ref.startswith("TEST_ONLY:"), "TEST_ONLY_ORIGIN_LABEL_REQUIRED")
+            require(self.observation is None, "INVALID_BRAIN_ORIGIN_KIND")
+        elif self.origin_kind == "WAKEHUB_CORRELATED_LOCAL":
+            require(
+                self.origin_ref.startswith("wakehub-correlated:")
+                and not self.origin_ref.startswith("TEST_ONLY:"),
+                "WAKEHUB_CORRELATED_ORIGIN_REQUIRED",
+            )
+            require(
+                self.chat_ref is not None and self.evidence_request_sha256 is not None,
+                "WAKEHUB_CORRELATED_ORIGIN_REQUIRED",
+            )
+            require(self.observation is not None, "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED")
         else:
-            require(not self.origin_ref.startswith("TEST_ONLY:"), "TEST_ONLY_ORIGIN_LABEL_MISMATCH")
+            require(
+                not self.origin_ref.startswith("TEST_ONLY:")
+                and not self.origin_ref.startswith("wakehub-correlated:"),
+                "TEST_ONLY_ORIGIN_LABEL_MISMATCH",
+            )
+            require(self.observation is None, "INVALID_BRAIN_ORIGIN_KIND")
         if self.chat_ref is not None:
             _text(self.chat_ref)
         if self.evidence_request_sha256 is not None:
@@ -563,8 +585,17 @@ class BrainDecisionIntakeResult:
     required routine Human review stage. Labels are informational only and
     never claim private-authenticated identity or live CDP operation.
     """
-    status: Literal["BRAIN_ACCEPTED", "NO_DECISION", "HOLD"]
-    state: Literal["WAIT_BRAIN", "READY_FOR_HUMAN_RELEASE", "UNKNOWN_EFFECT", "HOLD"]
+    status: Literal[
+        "BRAIN_ACCEPTED",
+        "BRAIN_REVISION_REQUESTED",
+        "BRAIN_HELD",
+        "BRAIN_STOPPED",
+        "NO_DECISION",
+        "HOLD",
+    ]
+    state: Literal[
+        "WAIT_BRAIN", "READY_FOR_HUMAN_RELEASE", "UNKNOWN_EFFECT", "HOLD", "STOPPED"
+    ]
     reason: str
     accepted: bool = False
     idempotent_replay: bool = False
@@ -581,7 +612,12 @@ class BrainDecisionIntakeResult:
     chat_ref: str | None = None
     event_id: str | None = None
     origin_ref: str | None = None
-    origin_kind: Literal["NONE", "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY"] = "NONE"
+    origin_kind: Literal[
+        "NONE", "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY", "WAKEHUB_CORRELATED_LOCAL"
+    ] = "NONE"
+    decision: Literal["APPROVE_DIRECTIVE", "REVISE", "HOLD", "STOP"] | None = None
+    rationale: str | None = None
+    revision_route: dict | None = None
     accepted_receipt_sha256: str | None = None
     accepted_receipt_file_sha256: str | None = None
     accepted_receipt_ref: str | None = None
@@ -598,15 +634,33 @@ class BrainDecisionIntakeResult:
     paid_generation_calls: Literal[0] = 0
     human_attended_required: Literal[False] = False
 
+    @property
+    def decision_committed(self) -> bool:
+        return self.status in {
+            "BRAIN_ACCEPTED",
+            "BRAIN_REVISION_REQUESTED",
+            "BRAIN_HELD",
+            "BRAIN_STOPPED",
+        }
+
     def __post_init__(self) -> None:
         require(
             type(self.status) is str
-            and self.status in {"BRAIN_ACCEPTED", "NO_DECISION", "HOLD"},
+            and self.status in {
+                "BRAIN_ACCEPTED",
+                "BRAIN_REVISION_REQUESTED",
+                "BRAIN_HELD",
+                "BRAIN_STOPPED",
+                "NO_DECISION",
+                "HOLD",
+            },
             "INVALID_BRAIN_INTAKE_STATUS",
         )
         require(
             type(self.state) is str
-            and self.state in {"WAIT_BRAIN", "READY_FOR_HUMAN_RELEASE", "UNKNOWN_EFFECT", "HOLD"},
+            and self.state in {
+                "WAIT_BRAIN", "READY_FOR_HUMAN_RELEASE", "UNKNOWN_EFFECT", "HOLD", "STOPPED"
+            },
             "INVALID_BRAIN_INTAKE_STATE",
         )
         _text(self.reason)
@@ -615,12 +669,35 @@ class BrainDecisionIntakeResult:
         require(type(self.idempotent_replay) is bool, "INVALID_BRAIN_INTAKE_STATUS")
         require(
             type(self.origin_kind) is str
-            and self.origin_kind in {"NONE", "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY"},
+            and self.origin_kind in {
+                "NONE", "LOCAL_CHATGPT_TRANSFER", "TEST_ONLY", "WAKEHUB_CORRELATED_LOCAL",
+            },
             "INVALID_BRAIN_ORIGIN_KIND",
         )
-        if self.accepted:
-            require(self.state == "READY_FOR_HUMAN_RELEASE", "INVALID_BRAIN_INTAKE_STATE")
+        if self.decision_committed:
+            expected_state = {
+                "BRAIN_ACCEPTED": "READY_FOR_HUMAN_RELEASE",
+                "BRAIN_REVISION_REQUESTED": "HOLD",
+                "BRAIN_HELD": "HOLD",
+                "BRAIN_STOPPED": "STOPPED",
+            }[self.status]
+            require(self.state == expected_state, "INVALID_BRAIN_INTAKE_STATE")
             require(self.origin_kind != "NONE", "INVALID_BRAIN_ORIGIN_KIND")
+            if self.status != "BRAIN_ACCEPTED":
+                expected_decision = {
+                    "BRAIN_REVISION_REQUESTED": "REVISE",
+                    "BRAIN_HELD": "HOLD",
+                    "BRAIN_STOPPED": "STOP",
+                }[self.status]
+                require(self.origin_kind == "WAKEHUB_CORRELATED_LOCAL", "INVALID_BRAIN_ORIGIN_KIND")
+                require(self.decision == expected_decision, "INVALID_BRAIN_INTAKE_STATUS")
+            else:
+                require(self.decision in (None, "APPROVE_DIRECTIVE"), "INVALID_BRAIN_INTAKE_STATUS")
+            if self.rationale is not None:
+                require(type(self.rationale) is str and len(self.rationale.strip()) > 0, "INVALID_BRAIN_INTAKE_STATUS")
+            if self.revision_route is not None:
+                require(type(self.revision_route) is dict and self.status == "BRAIN_REVISION_REQUESTED",
+                        "INVALID_BRAIN_INTAKE_STATUS")
             for value in (
                 self.journey_id, self.source_sha, self.logical_identity,
                 self.decision_id, self.chat_ref, self.event_id,
@@ -636,7 +713,14 @@ class BrainDecisionIntakeResult:
                 _hash(value)
             require(type(self.journal_seq) is int and self.journal_seq >= 1, "INVALID_JOURNAL_SEQ")
         else:
-            require(self.state != "READY_FOR_HUMAN_RELEASE", "INVALID_BRAIN_INTAKE_STATE")
+            require(
+                self.state not in {"READY_FOR_HUMAN_RELEASE", "STOPPED"},
+                "INVALID_BRAIN_INTAKE_STATE",
+            )
+            require(
+                self.decision is None and self.rationale is None and self.revision_route is None,
+                "INVALID_BRAIN_INTAKE_STATUS",
+            )
         require(
             self.identity_authenticated is False
             and self.live_cdp_proven is False

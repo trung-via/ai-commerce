@@ -3109,3 +3109,380 @@ def test_r1_negative_a04_non_success_and_mismatched_media_never_render(tmp_path,
             attended_worker.run_local_production_journey(**{**media_case["kwargs"], **bad_media})
         assert not (media_case["state_dir"] / "pulse-runtime").exists(), label
         assert not (media_case["state_dir"] / "pulse-exports").exists(), label
+
+
+def _r2_mint_verified_observation(monkeypatch, *, req_data: dict, decision: str, rationale: str,
+                                  reservation_id: str | None = None, chat_url: str | None = None):
+    """Run real LocalChromeDoorbellAdapter.project_decision_ui on a deterministic fake DOM to obtain a real observation."""
+    import hashlib
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from ai_commerce.remote import cdp_doorbell as doorbell
+    from ai_commerce.remote.conversation_binding import ResolvedBinding
+
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
+    monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
+
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = ResolvedBinding(
+        route_id="decision-project",
+        generation=1,
+        chat_url=selection.project_url,
+        cdp_endpoint="http://127.0.0.1:9444",
+    )
+    res_id = reservation_id or ("7" * 64)
+    target_chat = chat_url or f"https://chatgpt.com/g/{selection.project_id}/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\n{\"r2\":true}\nReview."
+    payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
+    reply_json = json.dumps({
+        "request_sha256": req_data["request_sha256"],
+        "reservation_id": res_id,
+        "decision": decision,
+        "rationale": rationale,
+    })
+    ctx_id, tgt_id, clock = "a" * 32, "b" * 32, 4242.0
+    doc_id = hashlib.sha256(f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")).hexdigest()
+
+    class _Session:
+        def send(self, method, params=None):
+            return {"targetInfo": {"type": "page", "targetId": tgt_id, "browserContextId": ctx_id, "url": target_chat}}
+
+        def detach(self):
+            pass
+
+    class _Page:
+        url = target_chat
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return clock
+            if script == doorbell._EXISTING_USER_TURN:
+                return "user-turn-r2"
+            if script == doorbell._PROJECT_COMPETING_TURN:
+                return False
+            if script == doorbell._PROJECT_ASSISTANT_DECISION:
+                return {"status": "COMPLETE", "text": reply_json}
+            raise AssertionError(script[:60])
+
+    page = _Page()
+    ctx = SimpleNamespace(pages=[page], new_cdp_session=lambda _p: _Session())
+    browser = SimpleNamespace(contexts=[ctx], is_connected=lambda: True)
+
+    class _Inv:
+        @contextmanager
+        def _browser(self, endpoint):
+            yield browser
+
+    adapter = doorbell.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=_Inv())
+    observed = adapter.project_decision_ui(
+        binding=binding,
+        selection=selection,
+        message=message,
+        revalidate=lambda: None,
+        observe=True,
+        document=doc_id,
+        reserved_payload_sha256=payload_sha,
+        pulse_return=(req_data["request_sha256"], res_id),
+    )
+    assert observed.assistant_decision is not None and observed.assistant_decision.verified_by_doorbell is True
+    return observed.assistant_decision
+
+
+def test_r2_local_discovery_absent_wrong_grant_and_independent_journey_isolation(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    from ai_commerce.production_runtime import attended_worker
+
+    # Absent state_dir / production.sqlite returns idle without creating DB or folder.
+    missing_dir = tmp_path / "absent-state-dir"
+    assert ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
+        state_dir=missing_dir,
+        authorization_ref="grant:r2-enrolled",
+    ) == ()
+    assert not missing_dir.exists()
+
+    # Create genuine R1 WAIT_BRAIN journey.
+    case = _make_r1_journey_case(tmp_path / "j1", monkeypatch)
+    media = _make_r1_local_media_inputs(
+        tmp_path / "j1",
+        journey_id=case["journey_id"],
+        source_sha=case["source_sha"],
+        pulse_grant=case["pulse_grant"],
+    )
+    wait = attended_worker.run_local_production_journey(**{**case["kwargs"], **media})
+    assert wait["stage"] == "WAIT_BRAIN"
+
+    # Legacy / different authorization_ref is NOT enrolled.
+    assert ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
+        state_dir=case["state_dir"],
+        authorization_ref="grant:wrong-unmatched-ref",
+    ) == ()
+
+    # Exact enrolled authorization_ref discovers the committed W2 WAIT_BRAIN read-only.
+    found = ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
+        state_dir=case["state_dir"],
+        authorization_ref=case["pulse_grant"].authorization_ref,
+    )
+    assert len(found) == 1
+    cand = found[0]
+    assert cand.pulse_key == wait["pulse_key"]
+    assert cand.journey_id == case["journey_id"]
+    assert cand.decision_state.status == "NO_DECISION"
+    assert "Offline local visual render" in cand.directive_freeform
+
+    # Insert an unresolved/corrupt sibling row in outbox; genuine eligible journey is still discovered.
+    with sqlite3.connect(case["state_dir"] / "production.sqlite") as db:
+        db.execute(
+            "INSERT INTO outbox(key,slot,completed,state,witness,dispatched) VALUES (?,?,?,'SUCCESS','{}','{}')",
+            ("0" * 64, "corrupt-slot", '{"not":"valid"}'),
+        )
+    found_after = ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
+        state_dir=case["state_dir"],
+        authorization_ref=case["pulse_grant"].authorization_ref,
+    )
+    assert len(found_after) == 1 and found_after[0].pulse_key == wait["pulse_key"]
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE_DIRECTIVE", "HOLD", "STOP", "REVISE"])
+def test_r2_w3a_wakehub_correlated_four_verdicts_and_r1_reentry(tmp_path, monkeypatch, verdict):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.creative.live import InvocationAuthorization
+    from ai_commerce.media import generation as mg
+    from ai_commerce.production_orchestration.contracts import LocalBrainDecisionInput
+    from ai_commerce.production_runtime import attended_worker
+    from ai_commerce.production_runtime.contracts import parse_contract
+    from ai_commerce.remote.cdp_doorbell import ProjectAssistantObservation
+
+    case = _make_r1_journey_case(tmp_path / verdict.lower(), monkeypatch)
+    media = _make_r1_local_media_inputs(
+        tmp_path / verdict.lower(),
+        journey_id=case["journey_id"],
+        source_sha=case["source_sha"],
+        pulse_grant=case["pulse_grant"],
+    )
+    full_kwargs = {**case["kwargs"], **media}
+    wait = attended_worker.run_local_production_journey(**full_kwargs)
+    assert wait["stage"] == "WAIT_BRAIN"
+    pulse_key = wait["pulse_key"]
+    model_calls_initial = len(case["cli"].packets)
+
+    orig_receipt_path = Path(wait["pulse_receipt_ref"])
+    orig_receipt_bytes = orig_receipt_path.read_bytes()
+    orig_evidence_path = orig_receipt_path.parent / "autonomous-offline-evidence.json"
+    orig_evidence_bytes = orig_evidence_path.read_bytes()
+
+    opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+        state_dir=case["state_dir"],
+        authorization_ref=case["pulse_grant"].authorization_ref,
+        pulse_key=pulse_key,
+    )
+    assert opened is not None
+    owner, cand = opened
+    now_at = int(time.time())
+
+    # 1) Arbitrary caller-fabricated observation without doorbell sentinel MUST fail closed.
+    fake_obs = ProjectAssistantObservation(
+        request_sha256=cand.request_sha256,
+        reservation_id="7" * 64,
+        decision="APPROVE_DIRECTIVE",
+        rationale="Forged caller rationale.",
+        assistant_bytes=b'{"forged":true}',
+        assistant_sha256=bytes_digest(b'{"forged":true}'),
+        document="d" * 64,
+        chat_url=None,
+        turn_ref="turn-forged",
+    )
+    assert fake_obs.verified_by_doorbell is False
+    with pytest.raises(OrchestrationError, match="WAKEHUB_CORRELATED_OBSERVATION_REQUIRED"):
+        ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+            cand.request_data, observation=fake_obs,
+        )
+
+    # 2) Real verified doorbell observation constructs canonical BrainDecision.v1 with UNKNOWN provenance.
+    rationale = f"R2 verified verdict {verdict}: tighten visual pacing and check directive constraints."
+    obs = _r2_mint_verified_observation(monkeypatch, req_data=cand.request_data, decision=verdict, rationale=rationale)
+    decision_bytes, decision_input = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+        cand.request_data, observation=obs,
+    )
+    parsed_dec = parse_contract("BrainDecision", decision_bytes).to_dict()
+    assert parsed_dec["provenance"]["actor"] == "CHATGPT_BRAIN"
+    assert parsed_dec["provenance"]["evidence_type"] == "UNKNOWN"
+    assert parsed_dec["decision"] == verdict
+
+    # Forged LocalBrainDecisionInput passing fake_obs directly to accept_pulse_brain_decision fails closed.
+    forged_input = LocalBrainDecisionInput(
+        decision_bytes=decision_bytes,
+        origin_ref="wakehub-correlated:" + "7" * 64,
+        origin_kind="WAKEHUB_CORRELATED_LOCAL",
+        chat_ref=decision_input.chat_ref,
+        evidence_request_sha256=cand.request_sha256,
+        observation=fake_obs,
+    )
+    forged_res = owner.accept_pulse_brain_decision(
+        pulse_key, decision_input=forged_input, evidence_request=cand.request_raw, at=now_at,
+    )
+    assert forged_res.status == "HOLD" and forged_res.reason == "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED"
+
+    # Commit the real verified decision.
+    committed = owner.accept_pulse_brain_decision(
+        pulse_key, decision_input=decision_input, evidence_request=cand.request_raw, at=now_at,
+    )
+    assert committed.decision_committed is True
+    assert committed.origin_kind == "WAKEHUB_CORRELATED_LOCAL"
+    assert committed.decision == verdict
+    assert committed.rationale == rationale
+    assert committed.identity_authenticated is False and committed.live_cdp_proven is False
+    assert committed.publish_authorized is False and committed.spend_authorized is False
+    assert committed.rights_granted is False and committed.provider_grant is False
+    assert committed.human_attended_required is False
+
+    expected_status = {
+        "APPROVE_DIRECTIVE": "BRAIN_ACCEPTED",
+        "REVISE": "BRAIN_REVISION_REQUESTED",
+        "HOLD": "BRAIN_HELD",
+        "STOP": "BRAIN_STOPPED",
+    }[verdict]
+    expected_state = {
+        "APPROVE_DIRECTIVE": "READY_FOR_HUMAN_RELEASE",
+        "REVISE": "HOLD",
+        "HOLD": "HOLD",
+        "STOP": "STOPPED",
+    }[verdict]
+    assert committed.status == expected_status
+    assert committed.state == expected_state
+    assert committed.accepted is (verdict == "APPROVE_DIRECTIVE")
+
+    # Original W2 bytes remain completely intact.
+    assert orig_receipt_path.read_bytes() == orig_receipt_bytes
+    assert orig_evidence_path.read_bytes() == orig_evidence_bytes
+
+    # Persisted post-decision ProductJourneyReceipt.v1 matches exact state and decision pin.
+    persisted_receipt = parse_contract("ProductJourneyReceipt", Path(committed.accepted_receipt_ref).read_bytes()).to_dict()
+    assert persisted_receipt["state"] == expected_state
+    assert persisted_receipt["brain_decision"] == {
+        "ref": parsed_dec["decision_id"],
+        "sha256": parsed_dec["decision_sha256"],
+    }
+
+    # Identical committed readback & idempotent replay.
+    inspected = owner.inspect_pulse_brain_decision(pulse_key)
+    assert inspected.status == expected_status and inspected.state == expected_state
+    assert inspected.journal_seq == committed.journal_seq and inspected.decision == verdict
+    replayed = owner.accept_pulse_brain_decision(
+        pulse_key, decision_input=decision_input, evidence_request=cand.request_raw, at=now_at,
+    )
+    assert replayed.status == expected_status and replayed.idempotent_replay is True
+    assert replayed.journal_seq == committed.journal_seq
+
+    # Conflicting decision on the same revision is rejected.
+    other_verdict = "HOLD" if verdict != "HOLD" else "STOP"
+    obs_conflict = _r2_mint_verified_observation(
+        monkeypatch, req_data=cand.request_data, decision=other_verdict, rationale="Conflicting verdict.",
+        reservation_id="8" * 64,
+    )
+    _, conflict_input = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+        cand.request_data, observation=obs_conflict,
+    )
+    conflict = owner.accept_pulse_brain_decision(
+        pulse_key, decision_input=conflict_input, evidence_request=cand.request_raw, at=now_at,
+    )
+    assert conflict.status == "HOLD" and conflict.reason == "BRAIN_DECISION_CONFLICT"
+
+    # R1 reentry: deny any fresh render or A04 call!
+    render_calls = []
+    monkeypatch.setattr(attended_worker.service, "run", lambda *a, **k: render_calls.append(a))
+    a04_calls = []
+    monkeypatch.setattr(mg, "accept_creative_production_package", lambda **kw: a04_calls.append(kw))
+
+    resumed = attended_worker.run_local_production_journey(**full_kwargs)
+    assert render_calls == [] and a04_calls == []
+    assert len(case["cli"].packets) == model_calls_initial  # Zero extra model calls on reentry!
+    assert resumed["wait_brain"] is False
+    assert resumed["brain_decision"].decision_sha256 == committed.decision_sha256
+
+    if verdict == "APPROVE_DIRECTIVE":
+        assert resumed["stage"] == "READY_FOR_HUMAN_RELEASE"
+        assert resumed["status"] == "READY_FOR_HUMAN_RELEASE"
+        assert resumed["brain_decision"].publish_authorized is False
+    elif verdict == "HOLD":
+        assert resumed["stage"] == "BRAIN_HOLD" and resumed["status"] == "HOLD"
+    elif verdict == "STOP":
+        assert resumed["stage"] == "BRAIN_STOPPED" and resumed["status"] == "STOPPED"
+    else:
+        # REVISE without trusted revision_inputs -> explicit REVISION_INPUT_REQUIRED, zero model/render.
+        assert resumed["stage"] == "BRAIN_REVISE"
+        assert resumed["status"] == "REVISION_INPUT_REQUIRED"
+        assert resumed["reason"] == "REVISION_INPUT_REQUIRED"
+        assert resumed["pulse_status"] == "HOLD"
+        assert resumed["revision_result"] is None
+        assert resumed["revision_route"]["parent_package_digest"] == wait["a03_production_result"].package.digest
+        assert resumed["revision_route"]["rationale"] == rationale
+        assert resumed["revision_route"]["cycle_result_digest"] == wait["a03_cycle_result"].digest
+
+        # REVISE with same attempt (attempt=1) is rejected as REVISION_INPUT_REQUIRED (no auto-replay).
+        same_attempt_res = attended_worker.run_local_production_journey(
+            **full_kwargs,
+            revision_inputs={
+                "attempt": 1,
+                "correlation_id": "corr:r2-rev-same-attempt",
+                "configuration": case["cli"].config,
+                "authorization": InvocationAuthorization(True, True, "fixture:r2-rev-grant"),
+                "reasoner": case["reasoner"],
+            },
+        )
+        assert same_attempt_res["status"] == "REVISION_INPUT_REQUIRED"
+        assert len(case["cli"].packets) == model_calls_initial
+
+        # REVISE with trusted caller supplying distinct revision identity + grant -> routes to A03 revision 2!
+        case["r3_sampler"].variant = "r2-rev-02"
+        revised = attended_worker.run_local_production_journey(
+            **full_kwargs,
+            revision_inputs={
+                "attempt": 2,
+                "correlation_id": "corr:r2-rev-02",
+                "configuration": case["cli"].config,
+                "authorization": InvocationAuthorization(True, True, "fixture:r2-rev-02-grant"),
+                "reasoner": case["reasoner"],
+            },
+        )
+        assert revised["stage"] == "BRAIN_REVISE"
+        assert revised["status"] == "REVISION_PRODUCED"
+        assert revised["reason"] == "A03_REVISION_PRODUCED"
+        assert revised["pulse_status"] == "HOLD"  # Old version remains frozen HOLD!
+        rev_pkg = revised["revision_result"].package
+        assert rev_pkg is not None
+        assert rev_pkg.revision == wait["a03_production_result"].package.revision + 1
+        assert rev_pkg.parent is not None
+        assert rev_pkg.parent.digest == wait["a03_production_result"].package.digest
+        assert render_calls == [] and a04_calls == []  # No A10 rerun, no A04 dispatch, no new media render!
+
+        # Distinct new revision after REVISE (directive_version=2 + distinct directive_sha256) is allowed
+        # by journal invariant validation, whereas same-revision duplicate key is rejected as conflict.
+        db = sqlite3.connect(case["state_dir"] / "production.sqlite")
+        try:
+            db.row_factory = sqlite3.Row
+            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+                owner._validate_brain_journal_records(
+                    db,
+                    key="f" * 64,
+                    logical_identity="logical:r2-same-rev-conflict",
+                    journey_id=cand.journey_id,
+                    completed_sha256="e" * 64,
+                    directive_version=int(cand.request_data["directive_version"]),
+                    directive_sha256=cand.request_data["directive_sha256"],
+                )
+            reserved_row, accepted_row, other_events, other_decisions = owner._validate_brain_journal_records(
+                db,
+                key="f" * 64,
+                logical_identity="logical:r2-next-rev",
+                journey_id=cand.journey_id,
+                completed_sha256="e" * 64,
+                directive_version=int(cand.request_data["directive_version"]) + 1,
+                directive_sha256="9" * 64,
+            )
+            assert reserved_row is None and accepted_row is None
+            assert parsed_dec["decision_id"] in other_decisions
+        finally:
+            db.close()

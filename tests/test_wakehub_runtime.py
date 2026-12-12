@@ -19636,3 +19636,496 @@ def test_gha02_fresh_ci_defers_without_blocking_unrelated_work_and_expires(
     for _ in range(3):
         f.tick()
     assert f.deliver_next()[0].coverage[0].identity.object_id == 400
+
+
+_R2_PO_HELPERS = None
+
+
+def _r2_po_helpers():
+    global _R2_PO_HELPERS
+    if _R2_PO_HELPERS is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "r2_production_orchestration_helpers",
+            Path(__file__).resolve().with_name("test_production_orchestration.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _R2_PO_HELPERS = mod
+    return _R2_PO_HELPERS
+
+
+def _r2_build_real_r1_wait_brain(tmp_path, monkeypatch, *, state_dir: Path, journey_tag: str,
+                                 authorization_ref: str, freeform: str | None = None):
+    """Run real R1 A10->A03->A04->PULSE offline owner functions (no live calls, no preseeded records)."""
+    import shutil
+    from ai_commerce.production_orchestration import LocalAuthorization
+    from ai_commerce.production_runtime import attended_worker
+    from ai_commerce.production_runtime.contracts import parse_contract, seal_contract
+
+    if os.name != "nt" or shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("Windows native ffmpeg/ffprobe required for real R1 WAIT_BRAIN fixture")
+
+    po = _r2_po_helpers()
+    work = tmp_path / f"r2-r1-{journey_tag}"
+    work.mkdir(parents=True, exist_ok=True)
+    source_sha = "1" * 40
+    journey_id = "journey:" + hashlib.sha256(f"r2:{journey_tag}".encode("ascii")).hexdigest()[:32]
+    cycle_id = f"cycle:r2-{journey_tag}"
+    a10_job_id = f"a10-r2-{journey_tag}"
+    a03_job_id = f"a03-r2-{journey_tag}"
+
+    case = po._make_r1_journey_case(
+        work,
+        monkeypatch,
+        source_sha=source_sha,
+        journey_id=journey_id,
+        cycle_id=cycle_id,
+        a10_job_id=a10_job_id,
+        a03_job_id=a03_job_id,
+    )
+    pulse_grant = LocalAuthorization(
+        journey_id=journey_id,
+        cycle_id=cycle_id,
+        job_id=a03_job_id,
+        source_sha=source_sha,
+        authorization_ref=authorization_ref,
+        route_id="a04-to-pulse-offline",
+    )
+    media = po._make_r1_local_media_inputs(
+        work,
+        journey_id=journey_id,
+        source_sha=source_sha,
+        pulse_grant=pulse_grant,
+    )
+    directive_path = Path(media["directive_ref"])
+    directive_body = parse_contract("CreativeDirective", directive_path.read_bytes()).to_dict()
+    directive_body.pop("directive_sha256", None)
+    directive_body["creative"]["freeform"] = (
+        freeform if freeform is not None
+        else f"R2 verified offline local visual render {journey_tag}; null product, no CTA."
+    )
+    directive_path.write_bytes(seal_contract("CreativeDirective", directive_body).raw)
+
+    kwargs = {**case["kwargs"], **media, "state_dir": state_dir, "correlation_id": f"corr:r2-{journey_tag}"}
+    res = attended_worker.run_local_production_journey(**kwargs)
+    assert res["stage"] == "WAIT_BRAIN" and res["wait_brain"] is True
+    return {
+        "result": res,
+        "kwargs": kwargs,
+        "cli": case["cli"],
+        "reasoner": case["reasoner"],
+        "journey_id": journey_id,
+        "source_sha": source_sha,
+        "pulse_key": res["pulse_key"],
+    }
+
+
+def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
+    """Deterministic in-memory CDP browser inventory supporting fresh tabs, send, assistant reply, and close."""
+    monkeypatch.setattr(r.cdp_doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_POLL_SECONDS", 0)
+    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
+
+    ctx_id = "c" * 32
+    state = {
+        "pages": [],
+        "closed_targets": [],
+        "sent_messages": [],
+        "open_count": 0,
+        "click_count": 0,
+    }
+
+    class _Button:
+        def __init__(self, page):
+            self._page = page
+
+        def evaluate(self, script, args):
+            return True
+
+        def click(self, timeout=None):
+            state["click_count"] += 1
+            self._page.sent = True
+            self._page.sent_text = self._page.staged_text
+            state["sent_messages"].append(self._page.sent_text)
+            self._page.url = self._page.assigned_chat_url
+
+    class _Handle:
+        def __init__(self, page):
+            self._page = page
+
+        def as_element(self):
+            return _Button(self._page)
+
+    class _Page:
+        def __init__(self, target_id, clock, chat_url):
+            self.target_id = target_id
+            self.clock = clock
+            self.url = "about:blank"
+            self.assigned_chat_url = chat_url
+            self.staged = False
+            self.staged_text = None
+            self.sent = False
+            self.sent_text = None
+
+        def goto(self, url, **kwargs):
+            self.url = url
+
+        def evaluate(self, script, args=None):
+            if script == r.cdp_doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == r.cdp_doorbell._CHECK:
+                return "DRAFT_PRESENT" if self.staged else "READY"
+            if script == r.cdp_doorbell._PRE_STAGE_REFS:
+                return []
+            if script == r.cdp_doorbell._INSERT:
+                self.staged = True
+                self.staged_text = args["text"]
+                return True
+            if script == r.cdp_doorbell._READY:
+                return self.staged
+            if script == r.cdp_doorbell._PROJECT_DRAFT_PRESENT:
+                return False
+            if script == r.cdp_doorbell._EXISTING_USER_TURN:
+                if self.sent and args["text"] == self.sent_text:
+                    return f"turn-{self.target_id[:8]}"
+                return False
+            if script == r.cdp_doorbell._PROJECT_COMPETING_TURN:
+                return False
+            if script == r.cdp_doorbell._PROJECT_ASSISTANT_DECISION:
+                if not self.sent or args["text"] != self.sent_text:
+                    return {"status": "NO_USER_TURN"}
+                return decision_responder(self, self.sent_text)
+            raise AssertionError(f"Unexpected evaluate: {script[:80]}")
+
+        def evaluate_handle(self, script, args=None):
+            assert script == r.cdp_doorbell._PROJECT_NATIVE_BUTTON
+            return _Handle(self)
+
+        def wait_for_function(self, script, arg=None, timeout=None, polling=None):
+            assert script == r.cdp_doorbell._READY
+            return True
+
+    class _PageSession:
+        def __init__(self, page):
+            self._page = page
+
+        def send(self, method, params=None):
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {
+                    "type": "page",
+                    "targetId": self._page.target_id,
+                    "browserContextId": ctx_id,
+                    "url": self._page.url,
+                }}
+            raise AssertionError(method)
+
+        def detach(self):
+            pass
+
+    class _BrowserSession:
+        def send(self, method, params=None):
+            if method == "Target.getTargets":
+                return {"targetInfos": [
+                    {"type": "page", "targetId": p.target_id, "browserContextId": ctx_id, "url": p.url}
+                    for p in ctx.pages
+                ]}
+            if method == "Target.closeTarget":
+                tid = params["targetId"]
+                state["closed_targets"].append(tid)
+                ctx.pages = [p for p in ctx.pages if p.target_id != tid]
+                return {"success": True}
+            raise AssertionError(method)
+
+        def detach(self):
+            pass
+
+    class _Context:
+        def __init__(self):
+            # Keep one survivor tab open so closing fresh tabs leaves Chrome alive.
+            survivor = _Page("0" * 32, 100.0, "about:blank")
+            survivor.url = "https://chatgpt.com/"
+            self.pages = [survivor]
+
+        def new_page(self):
+            state["open_count"] += 1
+            n = state["open_count"]
+            tid = f"{n:032x}"
+            chat_url = f"https://chatgpt.com/g/{selection.project_id}/c/70000000-0000-8000-8000-{n:012d}"
+            p = _Page(tid, 1000.0 + n, chat_url)
+            self.pages.append(p)
+            state["pages"].append(p)
+            return p
+
+        def new_cdp_session(self, page):
+            return _PageSession(page)
+
+    ctx = _Context()
+    browser = SimpleNamespace(
+        contexts=[ctx],
+        is_connected=lambda: True,
+        new_browser_cdp_session=lambda: _BrowserSession(),
+    )
+
+    class _Inv:
+        @contextmanager
+        def _browser(self, endpoint):
+            assert endpoint == "http://127.0.0.1:9444"
+            yield browser
+
+    return _Inv(), state
+
+
+def test_r2_runtime_config_production_review_whitelist_and_validation(flat05):
+    i = flat05.i
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
+    registration = replace(i["registration"], binding=binding)
+    base = {
+        "schema": "WakeHubRuntimeR1.v1",
+        "registration": asdict(registration),
+        "journal": str(i["config_path"].with_name("pr-config.sqlite3")),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity()},
+    }
+    valid_dir = str(i["config_path"].with_name("prod-state"))
+    ok_cfg = {**base, "production_review": {"state_dir": valid_dir, "authorization_ref": "grant:r2-explicit"}}
+    reg, _, _ = r._runtime_config_contents(ok_cfg, registration_only=False)
+    assert reg.project_only is True
+
+    # Reject bad production_review fields, relative/in-repo/UNC paths, empty auth ref, or non-project config.
+    for bad_pr in (
+        {"state_dir": valid_dir},
+        {"state_dir": valid_dir, "authorization_ref": "grant:ok", "extra": True},
+        {"state_dir": "relative/path", "authorization_ref": "grant:ok"},
+        {"state_dir": str(r._CODE_ROOT / "inside-repo"), "authorization_ref": "grant:ok"},
+        {"state_dir": r"\\server\share\state", "authorization_ref": "grant:ok"},
+        {"state_dir": valid_dir, "authorization_ref": "   "},
+        {"state_dir": valid_dir, "authorization_ref": "bad\nref"},
+    ):
+        with pytest.raises(r.RuntimeHold, match="PRODUCTION_REVIEW_CONFIG_INVALID"):
+            r._runtime_config_contents({**base, "production_review": bad_pr}, registration_only=False)
+
+    non_project = dict(i["config"], production_review={"state_dir": valid_dir, "authorization_ref": "grant:ok"})
+    with pytest.raises(r.RuntimeHold, match="LOCAL_CONFIG_INVALID"):
+        r._runtime_config_contents(non_project, registration_only=False)
+
+
+def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(flat05, tmp_path, monkeypatch):
+    from ai_commerce.creative.live import InvocationAuthorization
+    from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+    from ai_commerce.production_runtime import attended_worker
+
+    i = flat05.i
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
+    registration = replace(i["registration"], binding=binding)
+    auth_ref = "grant:r2-supervisor-pulse-v1"
+    prod_state_dir = tmp_path / "r2-prod-shared"
+
+    cfg_path = i["config_path"].with_name("r2-project-pulse.json")
+    journal_path = cfg_path.with_name("r2-wakehub.sqlite3")
+    raw_cfg = {
+        "schema": "WakeHubRuntimeR1.v1",
+        "registration": asdict(registration),
+        "journal": str(journal_path),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity()},
+        "production_review": {"state_dir": str(prod_state_dir), "authorization_ref": auth_ref},
+    }
+    i["save"](cfg_path, raw_cfg)
+    runtime = r._read_runtime_config(cfg_path, i["root"])
+    with runtime.journal.locked(registration) as (txn, data):
+        scope = digest("r2-chrome-scope")
+        proc = digest("r2-chrome-proc")
+        txn.write_chrome({"scope": scope, "process": proc, "launch": None})
+
+    monkeypatch.setattr(r, "_owned_chrome_process", lambda _p, _d: (digest("r2-chrome-proc"), 125))
+    monkeypatch.setattr(r, "_check_project_browser_generation", lambda *a, **k: 125)
+    monkeypatch.setattr(r, "_same_project_browser", lambda a, b: True)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _k: None)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _k: False)
+
+    verdict_plan = {"mode": "APPROVE_DIRECTIVE", "close_ok": True, "by_journey": {}}
+
+    def responder(_page, sent_text):
+        body_line = sent_text.split("\n", 2)[1]
+        manifest = json.loads(body_line)
+        cont = manifest["continuation"]
+        mode = verdict_plan["by_journey"].get(cont["journey_id"], verdict_plan["mode"])
+        if mode == "PENDING":
+            return {"status": "STREAMING"}
+        if mode == "ERROR":
+            return {"status": "RESPONSE_ERROR"}
+        return {
+            "status": "COMPLETE",
+            "text": json.dumps({
+                "request_sha256": cont["request_sha256"],
+                "reservation_id": manifest["reservation_id"],
+                "decision": mode,
+                "rationale": f"Verified {mode} on {cont['journey_id']}",
+            }),
+        }
+
+    inv, cdp_state = _r2_make_cdp_inventory(monkeypatch, selection=selection, decision_responder=responder)
+
+    def make_chrome(*, protected: bool = True):
+        rt = r._read_runtime_config(cfg_path, i["root"])
+        chrome = object.__new__(r._SupervisorChrome)
+        chrome.runtime = rt
+        chrome.stop = lambda: False
+        chrome.hostops = False
+        chrome.config = {}
+        chrome.sender = SimpleNamespace(adapter=SimpleNamespace(inventory=inv))
+        chrome._operational_custody = (lambda: None) if (protected and verdict_plan["close_ok"]) else (
+            (lambda: (_ for _ in ()).throw(RuntimeError("custody-denied"))) if protected else None
+        )
+        chrome._route_snapshot = lambda _txn: (Path("C:/local"), 1, "S-1", None, object(), "desktop")
+        return chrome
+
+    owned_health = r.Result("ACK", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
+    absent_health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
+
+    # 1) Absent production.sqlite -> Silent Idle, zero Chrome effects, DB not created.
+    idle_res = r._run_project_wake(make_chrome(), absent_health)
+    assert idle_res.status == "HOLD" and idle_res.code == "PROJECT_DECISION_WAITING"
+    assert not prod_state_dir.exists()
+    assert cdp_state["open_count"] == 0 and cdp_state["click_count"] == 0
+
+    # 2) Oversized directive_freeform -> typed HOLD (PULSE_EVIDENCE_TOO_LARGE), zero Chrome effects, no send.
+    oversized_dir = tmp_path / "r2-oversized"
+    _r2_build_real_r1_wait_brain(
+        tmp_path, monkeypatch, state_dir=oversized_dir, journey_tag="oversize",
+        authorization_ref=auth_ref, freeform="A" * 7800,
+    )
+    over_cfg = {**raw_cfg, "production_review": {"state_dir": str(oversized_dir), "authorization_ref": auth_ref}}
+    i["save"](cfg_path, over_cfg)
+    over_res = r._run_project_wake(make_chrome(), absent_health)
+    assert over_res.status == "HOLD" and over_res.code == "PULSE_EVIDENCE_TOO_LARGE"
+    assert cdp_state["open_count"] == 0 and cdp_state["click_count"] == 0
+    i["save"](cfg_path, raw_cfg)
+
+    # 3) Full E2E for APPROVE_DIRECTIVE: real R1 -> Supervisor tick -> prompt hygiene -> CDP -> W3a -> tab close -> R1 reentry.
+    j_approve = _r2_build_real_r1_wait_brain(
+        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="approve", authorization_ref=auth_ref,
+    )
+    orig_w2_bytes = Path(j_approve["result"]["pulse_receipt_ref"]).read_bytes()
+    verdict_plan["mode"] = "APPROVE_DIRECTIVE"
+    verdict_plan["close_ok"] = True
+    tick_approve = r._run_project_wake(make_chrome(protected=True), owned_health)
+    assert tick_approve.status == "BRAIN_CORRELATED" and tick_approve.code == "BRAIN_ACCEPTED"
+    assert cdp_state["open_count"] == 1 and cdp_state["click_count"] == 1
+    assert len(cdp_state["closed_targets"]) == 1  # Owned fresh tab closed AFTER W3a commit!
+
+    # Prompt hygiene: contains exact W2 evidence & directive_freeform, ZERO private paths or authorization_ref.
+    sent_prompt = cdp_state["sent_messages"][-1]
+    assert sent_prompt.isascii() and len(sent_prompt) <= 8192
+    assert str(prod_state_dir) not in sent_prompt
+    assert auth_ref not in sent_prompt
+    assert "actual_media_observed\":false" in sent_prompt
+    assert "R2 verified offline local visual render approve" in sent_prompt
+    assert Path(j_approve["result"]["pulse_receipt_ref"]).read_bytes() == orig_w2_bytes
+
+    # R1 reentry sees READY_FOR_HUMAN_RELEASE with zero additional model calls or renders.
+    model_before = len(j_approve["cli"].packets)
+    reentered = attended_worker.run_local_production_journey(**j_approve["kwargs"])
+    assert reentered["stage"] == "READY_FOR_HUMAN_RELEASE" and reentered["wait_brain"] is False
+    assert len(j_approve["cli"].packets) == model_before
+
+    # Next tick is silent idle (already decided, no resend!).
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+    assert cdp_state["click_count"] == 1
+
+    # 4) REVISE with cleanup guard denied (no tab close, no resend) + R1 reentry missing vs supplied capability.
+    j_revise = _r2_build_real_r1_wait_brain(
+        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="revise", authorization_ref=auth_ref,
+    )
+    verdict_plan["mode"] = "REVISE"
+    verdict_plan["close_ok"] = False  # Cleanup guard fails -> tab must stay open, never resend!
+    closed_before = len(cdp_state["closed_targets"])
+    tick_revise = r._run_project_wake(make_chrome(protected=True), owned_health)
+    assert tick_revise.status == "BRAIN_CORRELATED" and tick_revise.code == "BRAIN_REVISION_REQUESTED"
+    assert len(cdp_state["closed_targets"]) == closed_before  # Cleanup guard prevented close!
+    assert r._run_project_wake(make_chrome(protected=True), owned_health).code == "PROJECT_DECISION_WAITING"
+    assert cdp_state["click_count"] == 2  # Never resent!
+    rev_missing = attended_worker.run_local_production_journey(**j_revise["kwargs"])
+    assert rev_missing["status"] == "REVISION_INPUT_REQUIRED"
+    rev_ok = attended_worker.run_local_production_journey(
+        **j_revise["kwargs"],
+        revision_inputs={
+            "attempt": 2,
+            "correlation_id": "corr:r2-revise-v2",
+            "configuration": j_revise["cli"].config,
+            "authorization": InvocationAuthorization(True, True, "fixture:r2-revise-v2"),
+            "reasoner": j_revise["reasoner"],
+        },
+    )
+    assert rev_ok["status"] == "REVISION_PRODUCED" and rev_ok["revision_result"].package.revision == 2
+
+    # 5) Two independent journeys + timeout/late response without resend + independent progress!
+    j_late = _r2_build_real_r1_wait_brain(
+        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="late", authorization_ref=auth_ref,
+    )
+    verdict_plan["by_journey"][j_late["journey_id"]] = "PENDING"
+    verdict_plan["close_ok"] = True
+    closed_before = len(cdp_state["closed_targets"])
+    tick_pending = r._run_project_wake(make_chrome(protected=True), owned_health)
+    assert tick_pending.status == "UNKNOWN_EFFECT" and tick_pending.code == "PULSE_RESPONSE_PENDING"
+    assert len(cdp_state["closed_targets"]) == closed_before  # Tab NOT closed while pending!
+    assert cdp_state["click_count"] == 3
+
+    # Add a second independent journey while j_late stays PENDING (SEND_RESERVED, frozen).
+    j_indep = _r2_build_real_r1_wait_brain(
+        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="indep", authorization_ref=auth_ref,
+    )
+    verdict_plan["by_journey"][j_indep["journey_id"]] = "STOP"
+    # On this tick, j_late remains STREAMING (not resent!), while j_indep delivers & commits STOP independently!
+    tick_stop = r._run_project_wake(make_chrome(protected=True), owned_health)
+    assert tick_stop.status == "BRAIN_CORRELATED" and tick_stop.code == "BRAIN_STOPPED"
+    assert cdp_state["click_count"] == 4  # Only j_indep sent; j_late was NOT resent!
+    assert attended_worker.run_local_production_journey(**j_indep["kwargs"])["status"] == "STOPPED"
+    assert attended_worker.run_local_production_journey(**j_late["kwargs"])["stage"] == "WAIT_BRAIN"
+
+    # Now j_late's late response arrives -> bounded read-only observe commits HOLD with ZERO resend and ZERO fresh tab!
+    verdict_plan["by_journey"][j_late["journey_id"]] = "HOLD"
+    clicks_before_late = cdp_state["click_count"]
+    opens_before_late = cdp_state["open_count"]
+    tick_late = r._run_project_wake(make_chrome(protected=True), owned_health)
+    assert tick_late.status == "BRAIN_CORRELATED" and tick_late.code == "BRAIN_HELD"
+    assert cdp_state["click_count"] == clicks_before_late  # Zero resend!
+    assert cdp_state["open_count"] == opens_before_late  # Zero fresh tab!
+    assert attended_worker.run_local_production_journey(**j_late["kwargs"])["status"] == "HOLD"
+
+    # 6) Crash-after-W3a-commit before WakeHub project_wakes update -> next tick reconciles WITHOUT Chrome!
+    j_crash = _r2_build_real_r1_wait_brain(
+        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="crashrec", authorization_ref=auth_ref,
+    )
+    verdict_plan["by_journey"][j_crash["journey_id"]] = "PENDING"
+    tick_c1 = r._run_project_wake(make_chrome(protected=True), owned_health)
+    assert tick_c1.status == "UNKNOWN_EFFECT" and tick_c1.code == "PULSE_RESPONSE_PENDING"
+    # Simulate W3a already committed on disk before crash while WakeHub remained SEND_RESERVED.
+    owner_c, cand_c = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+        state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_crash["pulse_key"],
+    )
+    with closing(sqlite3.connect(journal_path)) as db:
+        row_pkt_id = db.execute("SELECT packet_id FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+    res_id_c = digest([r._PROJECT_WAKE_SCHEMA, row_pkt_id, selection.identity()])
+    obs_c = _r2_po_helpers()._r2_mint_verified_observation(
+        monkeypatch, req_data=cand_c.request_data, decision="APPROVE_DIRECTIVE",
+        rationale="Committed before crash.", reservation_id=res_id_c,
+    )
+    _, dec_in_c = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+        cand_c.request_data, observation=obs_c,
+    )
+    assert owner_c.accept_pulse_brain_decision(
+        j_crash["pulse_key"], decision_input=dec_in_c, evidence_request=cand_c.request_raw,
+    ).decision_committed is True
+    # Reconcile even when Chrome is ABSENT -> zero Chrome calls, zero resend!
+    clicks_before_crash = cdp_state["click_count"]
+    tick_c2 = r._run_project_wake(make_chrome(protected=True), absent_health)
+    assert tick_c2.status == "BRAIN_CORRELATED" and tick_c2.code == "BRAIN_ACCEPTED"
+    assert cdp_state["click_count"] == clicks_before_crash

@@ -492,3 +492,81 @@ def test_source_has_no_effect_adapters_or_implicit_dependency():
                 assert all(alias.name.split(".")[0] in allowed for alias in node.names), path
             elif isinstance(node, ast.ImportFrom) and not node.level:
                 assert node.module.split(".")[0] in allowed, path
+
+
+def test_r2_local_directive_only_unknown_brain_branch_and_no_release_relaxation():
+    from ai_commerce.production_runtime.state_machine import LOCAL_WAKEHUB_CORRELATED_VERIFIER_REF
+
+    state = waiting(publish=False)
+    body = brain_body(state.directive)
+    body["provenance"] = provenance("CHATGPT_BRAIN", "UNKNOWN")
+    body["provenance"]["actor_ref"] = "brain:wakehub-correlated-local"
+    body["provenance"]["source_ref"] = "wakehub:" + "1" * 64
+    decision = seal_contract("BrainDecision", body)
+    decision_sha = decision.to_dict()["decision_sha256"]
+
+    good_proof = AuthorityReceipt(
+        kind=AuthorityKind.BRAIN,
+        journey_id=state.journey_id,
+        source_sha=state.source_sha,
+        directive_sha256=state.directive.to_dict()["directive_sha256"],
+        scope_sha256=sha256(canonical_bytes(state.directive.to_dict()["scope"])).hexdigest(),
+        record_sha256=decision_sha,
+        actor_ref="brain:wakehub-correlated-local",
+        channel="CURRENT_CHATGPT_CHAT",
+        actions=("APPROVE_DIRECTIVE",),
+        verifier_ref=LOCAL_WAKEHUB_CORRELATED_VERIFIER_REF,
+        valid_from=1,
+        expires_at=100,
+        evidence_type="UNKNOWN",
+        verified=True,
+    )
+    ready_state = step(
+        state,
+        EventKind.BRAIN_ACCEPTED,
+        VerificationContext((good_proof,), "chat:fixture-current"),
+        record=decision,
+    )
+    assert ready_state.state == State.READY_FOR_HUMAN_RELEASE
+    assert ready_state.brain_decision == decision
+
+    # Arbitrary caller verifier_ref, unverified flag, wrong chat, extra action, or PUBLISH scope are denied.
+    for bad_proof, bad_chat in (
+        (replace(good_proof, verifier_ref="local-owner:arbitrary"), "chat:fixture-current"),
+        (replace(good_proof, verifier_ref="local-owner:single-owner-bridge"), "chat:fixture-current"),
+        (replace(good_proof, verified=False), "chat:fixture-current"),
+        (replace(good_proof, evidence_type="SYNTHETIC_FIXTURE"), "chat:fixture-current"),
+        (replace(good_proof, actions=("APPROVE_DIRECTIVE", "GO_PUBLISH")), "chat:fixture-current"),
+        (replace(good_proof, expires_at=5), "chat:fixture-current"),
+        (good_proof, "chat:other-chat"),
+    ):
+        with pytest.raises(TransitionError):
+            step(state, EventKind.BRAIN_ACCEPTED, VerificationContext((bad_proof,), bad_chat), record=decision)
+
+    # PUBLISH scope directive can NEVER use UNKNOWN local branch.
+    pub_state = waiting(publish=True)
+    pub_body = brain_body(pub_state.directive)
+    pub_body["provenance"] = provenance("CHATGPT_BRAIN", "UNKNOWN")
+    pub_body["provenance"]["actor_ref"] = "brain:wakehub-correlated-local"
+    pub_decision = seal_contract("BrainDecision", pub_body)
+    pub_proof = replace(
+        good_proof,
+        directive_sha256=pub_state.directive.to_dict()["directive_sha256"],
+        scope_sha256=sha256(canonical_bytes(pub_state.directive.to_dict()["scope"])).hexdigest(),
+        record_sha256=pub_decision.to_dict()["decision_sha256"],
+    )
+    with pytest.raises(TransitionError, match="LOCAL_DIRECTIVE_SCOPE_REQUIRED"):
+        step(pub_state, EventKind.BRAIN_ACCEPTED, VerificationContext((pub_proof,), "chat:fixture-current"),
+             record=pub_decision)
+
+    # RELEASE_REQUESTED still uses _authority and strictly rejects UNKNOWN brain receipts.
+    with pytest.raises(TransitionError, match="UNVERIFIED_AUTHORITY"):
+        step(
+            ready_state,
+            EventKind.RELEASE_REQUESTED,
+            VerificationContext((good_proof,), "chat:fixture-current"),
+            tool="tool:fixture",
+            effect_key="effect:local-no-publish",
+            human_grant_sha256="d" * 64,
+            provider_entitlement_sha256="e" * 64,
+        )

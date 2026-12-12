@@ -5146,3 +5146,223 @@ def test_authenticated_bridge_returns_only_concrete_phase_correct_rejections(
         monkeypatch.setattr(cdp_turn, "pre_send", lambda *args, **kwargs: result)
         actual = doorbell.pre_send_authenticated_wake(request, evidence, now=_TURN_NOW)
         _assert_doorbell_turn_gate(actual, cdp_turn.GateStatus.HOLD, cdp_turn.GateCode.INVALID_EVIDENCE, phase)
+
+
+def _make_pulse_dom_browser(monkeypatch, *, selection, chat_url, message, assistant_sequence):
+    """Deterministic fake CDP browser exercising LocalChromeDoorbellAdapter.project_decision_ui."""
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
+    monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
+
+    ctx_id = "a" * 32
+    tgt_id = "b" * 32
+    clock = 12345.0
+    doc_id = hashlib.sha256(f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")).hexdigest()
+    seq = list(assistant_sequence)
+
+    class _Button:
+        def evaluate(self, script, args):
+            return True
+
+        def click(self, timeout=None):
+            page.sent = True
+            if chat_url is not None:
+                page.url = chat_url
+
+    class _Handle:
+        def as_element(self):
+            return _Button()
+
+    class _Session:
+        def __init__(self, target_page):
+            self._page = target_page
+
+        def send(self, method, params=None):
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"type": "page", "targetId": tgt_id, "browserContextId": ctx_id, "url": self._page.url}}
+            raise AssertionError(method)
+
+        def detach(self):
+            pass
+
+    class _Page:
+        def __init__(self):
+            self.url = selection.project_url
+            self.sent = False
+            self.staged = False
+            self.assistant_reads = 0
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return clock
+            if script == doorbell._CHECK:
+                return "DRAFT_PRESENT" if self.staged else "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                self.staged = True
+                return True
+            if script == doorbell._READY:
+                return self.staged
+            if script == doorbell._EXISTING_USER_TURN:
+                if self.sent and args["text"] == message:
+                    return "user-turn-pulse-1"
+                return False
+            if script == doorbell._PROJECT_COMPETING_TURN:
+                return False
+            if script == doorbell._PROJECT_ASSISTANT_DECISION:
+                if not self.sent or args["text"] != message:
+                    return {"status": "NO_USER_TURN"}
+                idx = min(self.assistant_reads, len(seq) - 1)
+                self.assistant_reads += 1
+                return seq[idx]
+            raise AssertionError(f"Unexpected evaluate: {script[:60]}")
+
+        def evaluate_handle(self, script, args=None):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON
+            return _Handle()
+
+        def wait_for_function(self, script, arg=None, timeout=None, polling=None):
+            assert script == doorbell._READY
+            return True
+
+    page = _Page()
+
+    class _Context:
+        def __init__(self):
+            self.pages = [page]
+
+        def new_cdp_session(self, target_page):
+            return _Session(target_page)
+
+    ctx = _Context()
+    browser = SimpleNamespace(contexts=[ctx], is_connected=lambda: True)
+
+    class _Inv:
+        @contextmanager
+        def _browser(self, endpoint):
+            yield browser
+
+    return _Inv(), page, doc_id
+
+
+def test_r2_pulse_return_capture_strict_json_repeat_read_and_negative_gates(monkeypatch):
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = ResolvedBinding(
+        route_id="decision-project",
+        generation=1,
+        chat_url=selection.project_url,
+        cdp_endpoint="http://127.0.0.1:9444",
+    )
+    req_sha = "1" * 64
+    res_id = "2" * 64
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\n{\"pulse\":true}\nReview."
+    payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
+    chat_url = f"https://chatgpt.com/g/{selection.project_id}/c/11111111-2222-3333-4444-555555555555"
+
+    good_reply = json.dumps({
+        "request_sha256": req_sha,
+        "reservation_id": res_id,
+        "decision": "APPROVE_DIRECTIVE",
+        "rationale": "Directive aligns with sanitized Q4 facts.",
+    })
+    inv, page, doc_id = _make_pulse_dom_browser(
+        monkeypatch, selection=selection, chat_url=chat_url, message=message,
+        assistant_sequence=[{"status": "COMPLETE", "text": good_reply}],
+    )
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv)
+
+    # Source receipt (_receipt) alone is strictly rejected for PULSE (early close disabled).
+    rejected = adapter.project_decision_ui(
+        binding=binding, selection=selection, message=message, revalidate=lambda: None,
+        before_stage=lambda: None, before_send=lambda: None, document=doc_id,
+        reserved_payload_sha256=payload_sha, native_send=True,
+        pulse_return=(req_sha, res_id),
+        _receipt=(doorbell._FreshProjectTab("a" * 32, "b" * 32, doc_id, page), lambda _s: None),
+    )
+    assert rejected.code == "PROJECT_DOORBELL_INVALID" and rejected.assistant_decision is None
+
+    # Matching complete JSON with stable repeat read returns verified ProjectAssistantObservation.
+    ok = adapter.project_decision_ui(
+        binding=binding, selection=selection, message=message, revalidate=lambda: None,
+        before_stage=lambda: None, before_send=lambda: None, document=doc_id,
+        reserved_payload_sha256=payload_sha, native_send=True,
+        pulse_return=(req_sha, res_id),
+    )
+    assert ok.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
+    assert ok.chat_url == chat_url
+    assert ok.assistant_decision is not None
+    assert ok.assistant_decision.verified_by_doorbell is True
+    assert ok.assistant_decision.decision == "APPROVE_DIRECTIVE"
+    assert ok.assistant_decision.assistant_bytes == good_reply.encode("utf-8")
+    assert page.assistant_reads >= 2  # Stable repeat read verified!
+
+    # Streaming / partial / error / malformed / wrong request / wrong reservation / conflict / unstable are rejected.
+    bad_cases = [
+        ("streaming", [{"status": "STREAMING"}], "PULSE_RESPONSE_PENDING"),
+        ("no-assistant", [{"status": "NO_ASSISTANT_TURN"}], "PULSE_RESPONSE_PENDING"),
+        ("error", [{"status": "RESPONSE_ERROR"}], "PULSE_RESPONSE_ERROR"),
+        ("conflict", [{"status": "AMBIGUOUS_ASSISTANT_TURN"}], "PULSE_RESPONSE_CONFLICT"),
+        ("too-large", [{"status": "RESPONSE_TOO_LARGE"}], "PULSE_RESPONSE_TOO_LARGE"),
+        ("malformed-json", [{"status": "COMPLETE", "text": "{not-json"}], "PULSE_RESPONSE_INVALID"),
+        ("extra-field", [{"status": "COMPLETE", "text": json.dumps({
+            "request_sha256": req_sha, "reservation_id": res_id,
+            "decision": "HOLD", "rationale": "x", "extra": 1,
+        })}], "PULSE_RESPONSE_INVALID"),
+        ("wrong-request", [{"status": "COMPLETE", "text": json.dumps({
+            "request_sha256": "9" * 64, "reservation_id": res_id,
+            "decision": "HOLD", "rationale": "x",
+        })}], "PULSE_RESPONSE_REQUEST_MISMATCH"),
+        ("wrong-reservation", [{"status": "COMPLETE", "text": json.dumps({
+            "request_sha256": req_sha, "reservation_id": "8" * 64,
+            "decision": "HOLD", "rationale": "x",
+        })}], "PULSE_RESPONSE_RESERVATION_MISMATCH"),
+        ("unstable-repeat", [
+            {"status": "COMPLETE", "text": good_reply},
+            {"status": "COMPLETE", "text": json.dumps({
+                "request_sha256": req_sha, "reservation_id": res_id,
+                "decision": "HOLD", "rationale": "Changed mid-stream.",
+            })},
+        ], "PULSE_RESPONSE_UNSTABLE"),
+    ]
+    for label, sequence, expected_code in bad_cases:
+        inv_b, page_b, doc_b = _make_pulse_dom_browser(
+            monkeypatch, selection=selection, chat_url=chat_url, message=message,
+            assistant_sequence=sequence,
+        )
+        page_b.sent = True
+        page_b.url = chat_url
+        adapter_b = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv_b)
+        res = adapter_b.project_decision_ui(
+            binding=binding, selection=selection, message=message, revalidate=lambda: None,
+            observe=True, document=doc_b, reserved_payload_sha256=payload_sha,
+            pulse_return=(req_sha, res_id),
+        )
+        assert res.code == expected_code, (label, res)
+        assert res.assistant_decision is None, label
+
+    # Late response observed via bounded read-only observe=True succeeds cleanly.
+    late_reply = json.dumps({
+        "request_sha256": req_sha,
+        "reservation_id": res_id,
+        "decision": "REVISE",
+        "rationale": "Tighten the opening hook.",
+    })
+    inv_l, page_l, doc_l = _make_pulse_dom_browser(
+        monkeypatch, selection=selection, chat_url=chat_url, message=message,
+        assistant_sequence=[{"status": "COMPLETE", "text": late_reply}],
+    )
+    page_l.sent = True
+    page_l.url = chat_url
+    adapter_l = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv_l)
+    late = adapter_l.project_decision_ui(
+        binding=binding, selection=selection, message=message, revalidate=lambda: None,
+        observe=True, document=doc_l, reserved_payload_sha256=payload_sha,
+        pulse_return=(req_sha, res_id),
+    )
+    assert late.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED
+    assert late.assistant_decision is not None
+    assert late.assistant_decision.verified_by_doorbell is True
+    assert late.assistant_decision.decision == "REVISE"
+    assert late.assistant_decision.rationale == "Tighten the opening hook."
