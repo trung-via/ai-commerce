@@ -15944,6 +15944,35 @@ def test_bound_hostops_probe_rejects_invalid_launcher_evidence(project_issue_ing
     assert f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner) == before
 
 
+@pytest.mark.parametrize("fault", [None, "reason", "context", "position", "operation"])
+def test_bound_hostops_frozen_journal_read_receipt(project_issue_ingress, fault):
+    f = project_issue_ingress
+    deploy = fault == "operation"
+    pin = f.bind(operation=r._HOSTOPS_DEPLOY if deploy else r._HOSTOPS_PROBE, bound=deploy)
+    if deploy:
+        pin.submit()
+    before = f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner)
+    receipt = f.publish(pin, composed_source=True)
+    code = ("TASK_INSTANCE_PRESENT+ACTIVE_JOURNAL_READ_PROJECT_RESERVATION_INVALID+RUN_MATCH"
+            "+MUTEX_ACTIVE+HEALTH_MATCH_LIVE+UPGRADE_ABSENT+ACTIVE_CONFIG_MATCH+CHROME_OWNED"
+            "+GIT_HISTORY_REHASHED+ACTIVE_CUSTODY_READ_ONLY+LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_CLEAR")
+    receipt.row["code"] = {
+        None: code,
+        "reason": code.replace("PROJECT_RESERVATION_INVALID", "PRIVATE"),
+        "context": code.replace("JL_CLEAR", "JL_REQUESTED"),
+        "position": code.replace("RUN_MATCH", "ACTIVE_JOURNAL_READ_OK"),
+        "operation": code,
+    }[fault]
+    receipt.refresh()
+    if fault is None:
+        accepted = pin.submit(receipt_comment_id=703)
+        assert accepted.classification == "RECORD_ONLY" and accepted.operation is None
+    else:
+        with pytest.raises(r.RuntimeHold, match="HOSTOPS_BOUND_RECEIPT_INVALID"):
+            pin.submit(receipt_comment_id=703)
+        assert f.journal.decision_source_evidence(f.registration, pin.identity, principal=f.owner) == before
+
+
 @pytest.mark.parametrize(("attempt", "health_only", "classification"), [
     (2, False, "UNCLASSIFIED"), (1, True, "RECORD_ONLY"),
 ])

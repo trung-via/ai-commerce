@@ -5799,13 +5799,17 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
                 source = "GIT_HISTORY_REHASHED" if prior else "CURRENT_SOURCE_EXACT"
                 code = self.active_probe_code("ACTIVE_READ_CHECKS_COMPLETE", "CHROME_OWNED", source,
                                               custody="ACTIVE_CUSTODY_READ_ONLY")
+                journal_read = prior and expected == "LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_CLEAR"
+                if journal_read:
+                    code = code.replace("ACTIVE_READ_CHECKS_COMPLETE", "ACTIVE_JOURNAL_READ_OK")
                 self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", code + "+" + expected))
                 self.assertEqual(path.read_bytes(), before)
                 self.assertEqual(self.values, values)
                 self.assertEqual(self.state, self.instance)
                 self.assertEqual(self.modes, ["probe", "inspect"] + (["prove_upgrade"] if prior else []))
-                self.assertEqual(self.launch_marker.call_args_list, [call("LaunchPending")] * 2)
-                self.assertEqual(self.autostart_marker.call_args_list, [call()] * 2)
+                reads = 4 if journal_read else 2
+                self.assertEqual(self.launch_marker.call_args_list, [call("LaunchPending")] * reads)
+                self.assertEqual(self.autostart_marker.call_args_list, [call()] * reads)
                 observed = [call(hostops=True)]
                 if setup is not None:
                     observed.insert(0, call(hostops=True, require_launch_identity=True, allow_starting=True))
@@ -5831,6 +5835,42 @@ class ProtectedWakeHubSupervisorTests(unittest.TestCase):
         self.assert_task_probe_has_no_effects(config_inspected=True)
         reconcile.assert_not_called()
         stop.assert_not_called()
+
+    def test_frozen_journal_read_reports_fixed_reasons_without_effects(self):
+        journal, _ = self.stage_live_direct_project_replacement(chrome_owned=True, frozen_count=35)
+        runtime = self.runtime
+        project = runtime._read_runtime_config(self.config, self.workspace)
+        original, values = journal.read_bytes(), self.values.copy()
+        self.assertEqual(hostops._read_frozen_project_journal_stage(runtime, project), "ACTIVE_JOURNAL_READ_OK")
+        self.assertEqual(journal.read_bytes(), original)
+        with closing(sqlite3.connect(journal)) as db, db:
+            decision_id, raw = db.execute("SELECT decision_id, record FROM project_wakes LIMIT 1").fetchone()
+            saved = runtime._ProjectReservation.read(raw, None)
+            db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                       (replace(saved, payload_sha256="f" * 64).record(), decision_id))
+        bad = journal.read_bytes()
+        self.assertEqual(hostops._read_frozen_project_journal_stage(runtime, project),
+                         "ACTIVE_JOURNAL_READ_PROJECT_RESERVATION_INVALID")
+        self.assertEqual(journal.read_bytes(), bad)
+        self.assertEqual(self.values, values)
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        with patch.object(runtime, "_verify_project_journal", side_effect=RuntimeError("PRIVATE")):
+            self.assertEqual(hostops._read_frozen_project_journal_stage(runtime, project),
+                             "ACTIVE_JOURNAL_READ_UNVERIFIED")
+        self.assertEqual(journal.read_bytes(), bad)
+
+    def test_frozen_journal_read_receipt_requires_exact_read_boundary(self):
+        code = self.active_probe_code("ACTIVE_JOURNAL_READ_PROJECT_RESERVATION_INVALID", "CHROME_OWNED",
+                                      "GIT_HISTORY_REHASHED", custody="ACTIVE_CUSTODY_READ_ONLY")
+        code += "+LP_ABSENT+TP_ABSENT+PS_ABSENT+JL_CLEAR"
+        self.assertTrue(hostops._is_valid_supervisor_task_probe_code(code))
+        for bad in (code.replace("PROJECT_RESERVATION_INVALID", "PRIVATE"),
+                    code.replace("GIT_HISTORY_REHASHED", "CURRENT_SOURCE_EXACT"),
+                    code.replace("CHROME_OWNED", "CHROME_ABSENT"),
+                    code.replace("JL_CLEAR", "JL_REQUESTED"), code.rsplit("+", 4)[0],
+                    code.replace("ACTIVE_CUSTODY_READ_ONLY", "ACTIVE_CUSTODY_CLEAR")):
+            self.assertFalse(hostops._is_valid_supervisor_task_probe_code(bad), bad)
 
     def test_project_active_task_probe_suppresses_drift_without_retrying(self):
         self.stage_active_project_task_probe()
