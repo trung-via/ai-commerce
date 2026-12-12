@@ -1325,6 +1325,18 @@ _SUPERVISOR_PROJECT_READ_SUFFIX_CODES = (
     frozenset({"PS_ABSENT", "PS_RESERVED", "PS_REQUESTED", "PS_UNKNOWN"}),
     frozenset({"JL_CLEAR", "JL_REQUESTED", "JL_REPORTED", "JL_UNKNOWN_EFFECT", "JL_UNKNOWN", "JL_ABSENT"}),
 )
+_PROJECT_JOURNAL_READ_CUSTODY = ("LP_ABSENT", "TP_ABSENT", "PS_ABSENT", "JL_CLEAR")
+_PROJECT_JOURNAL_READ_REASONS = frozenset({
+    "OK", "UNVERIFIED", "JOURNAL_BUSY", "JOURNAL_CORRUPT", "JOURNAL_INVALID",
+    "JOURNAL_PROOF_MISSING", "JOURNAL_SCHEMA_INCOMPATIBLE", "JOURNAL_OWNER_DRIFT",
+    "REGISTRATION_DRIFT", "DECISION_OPERATION_CUSTODY_UNRESOLVED",
+    "PROJECT_JOURNAL_CONFLICT", "PROJECT_RESERVATION_INVALID",
+    "DECISION_SOURCE_UNVERIFIED", "DECISION_EXECUTION_SCOPE_UNPROVEN",
+    "CONTINUITY_PACKET_INVALID", "EXECUTION_LINEAGE_INVALID",
+    "SUPERVISOR_DELIVERY_UNRESOLVED", "EXACT_CHAT_PRELOAD_RECONCILE_REQUIRED",
+    "CHROME_JOURNAL_INVALID", "CHROME_LAUNCH_RECONCILE_REQUIRED",
+})
+_PROJECT_JOURNAL_READ_STAGES = frozenset("ACTIVE_JOURNAL_READ_" + reason for reason in _PROJECT_JOURNAL_READ_REASONS)
 _PROJECT_LAUNCH_HISTORY_CUSTODY = ("LP_ABSENT", "TP_ABSENT", "PS_ABSENT", "JL_REQUESTED")
 _PROJECT_LAUNCH_HISTORY_UNVERIFIED = ("LH_UNVERIFIED", "LR_UNVERIFIED")
 _PROJECT_LAUNCH_HISTORY_VERIFIED = frozenset({"LH_SUCCESS", "LH_UNKNOWN_EFFECT", "LH_ACTIVE"})
@@ -2515,12 +2527,23 @@ def _project_launch_history_eligible(parts):
             and tuple(parts[10:]) == _PROJECT_LAUNCH_HISTORY_CUSTODY)
 
 
+def _project_journal_read_eligible(parts):
+    return (len(parts) == 14 and tuple(parts[:10]) == (
+        "TASK_INSTANCE_PRESENT", "ACTIVE_READ_CHECKS_COMPLETE", "RUN_MATCH", "MUTEX_ACTIVE",
+        "HEALTH_MATCH_LIVE", "UPGRADE_ABSENT", "ACTIVE_CONFIG_MATCH", "CHROME_OWNED",
+        "GIT_HISTORY_REHASHED", "ACTIVE_CUSTODY_READ_ONLY")
+        and tuple(parts[10:]) == _PROJECT_JOURNAL_READ_CUSTODY)
+
+
 def _is_valid_supervisor_task_probe_code(code):
     if type(code) is not str or len(code) > 512:
         return False
     if code in _SUPERVISOR_TASK_PROBE_CODES:
         return True
     parts = code.split("+")
+    if len(parts) > 1 and parts[1] in _PROJECT_JOURNAL_READ_STAGES:
+        parts[1] = "ACTIVE_READ_CHECKS_COMPLETE"
+        return _project_journal_read_eligible(parts) and _is_valid_supervisor_task_probe_code("+".join(parts))
     if len(parts) == 16:
         prefix = parts[:14]
         outcome, record = parts[14:]
@@ -3184,6 +3207,23 @@ def _read_project_launch_custody(runtime, acquisition, project):
             f"PS_{setup[0]}" if setup == latest_setup else "PS_UNKNOWN", journal)
 
 
+def _read_frozen_project_journal_stage(runtime, project):
+    # Diagnostic only: assume the frozen-send fence for this read, not as proof
+    # of quiescence. The actual deploy still owns both effect fences, browser
+    # fallback, and the full before-stop / after-exit custody checks.
+    try:
+        runtime._verify_project_journal(project, frozen_send_custody=lambda: True)
+        reason = "OK"
+    except sqlite3.Error as exc:
+        reason = ("JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "JOURNAL_CORRUPT")
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, runtime.RuntimeHold) else "UNVERIFIED"
+        if reason not in _PROJECT_JOURNAL_READ_REASONS - {"OK"}:
+            reason = "UNVERIFIED"
+    return "ACTIVE_JOURNAL_READ_" + reason
+
+
 def _read_project_requested_launch_record(runtime, project):
     journal = project.journal
     journal._owner(project.principal)
@@ -3499,6 +3539,13 @@ def _probe_supervisor_active_run(runtime, acquisition, root, owner, executable, 
                                 deployment_only=deployment_only,
                             )
                             unchanged = config_unchanged()
+                    elif (project.project.direct_project and _project_journal_read_eligible(parts)
+                          and read("StartPending") is None):
+                        read_stage = _read_frozen_project_journal_stage(runtime, project)
+                        unchanged = (config_unchanged() and read("StartPending") is None
+                                     and _read_project_launch_custody(runtime, acquisition, project) == project_custody)
+                        if unchanged:
+                            eligibility = read_stage
                     if unchanged:
                         custody = "ACTIVE_CUSTODY_READ_ONLY"
                 if not unchanged:
