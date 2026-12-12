@@ -593,6 +593,9 @@ class Verdict:
     pr: int | None = None
     head: str = ""
     ci_run: int | None = None
+    # Internal preflight binding, not a change to the notification receipt.
+    verified_main: str = ""
+    verified_base: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {"status": self.status, "reason": self.reason,
@@ -1233,7 +1236,8 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
             candidate_files = api(f"{base}/pulls/{number}/files?per_page=100")
         if (original_proof_after_control_advance or
                 verified_ef02_candidate(api, repository, head, candidate_files)):
-            return Verdict("READY_FOR_MERGE", "EF02_EXACT_SOURCE_PROOF_REUSED", number, head)
+            return Verdict("READY_FOR_MERGE", "EF02_EXACT_SOURCE_PROOF_REUSED", number, head,
+                           verified_main=live_sha, verified_base=base_sha)
 
     q = urllib.parse.urlencode({"event": "pull_request", "head_sha": head, "per_page": 100})
     obj = api(f"{base}/actions/runs?{q}")
@@ -1329,7 +1333,8 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
                                     expected_changed_paths=actual_changed,
                                     required_test_files=required_tests):
             return Verdict("WAIT_EVIDENCE", "V21_CONTENT_PROOF_INVALID", number, head, latest["id"])
-    return Verdict("READY_FOR_MERGE", "EXACT_HEAD_WINDOWS_CI_VERIFIED", number, head, latest["id"])
+    return Verdict("READY_FOR_MERGE", "EXACT_HEAD_WINDOWS_CI_VERIFIED", number, head,
+                   latest["id"], verified_main=live_sha, verified_base=base_sha)
 
 
 class GitHubAPI:
@@ -1494,24 +1499,12 @@ def process(api: GitHubAPI, repository: str, event: dict, *, audit: dict | None 
                 current_main = api(f"/repos/{repository}/branches/main")
                 fresh_base = fresh.get("base", {}).get("sha")
                 current_main_sha = current_main.get("commit", {}).get("sha")
-                safe_main = fresh_base == current_main_sha
-                if not safe_main:
-                    fresh_paths = api(
-                        f"/repos/{repository}/pulls/{number}/files?per_page=100")
-                    safe_main = noninterfering_main_advance(
-                        api, f"/repos/{repository}", fresh_base, current_main_sha,
-                        fresh_paths)
-                    # verify_one has already attested the authentic, unchanged
-                    # EF02 original Windows ZIP and exact candidate bytes.
-                    # Preserve its special control-only main-drift decision in
-                    # the final race guard; all other CI paths remain strict.
-                    if (not safe_main and
-                            decision.reason == "EF02_EXACT_SOURCE_PROOF_REUSED" and
-                            str(fresh.get("head", {}).get("ref", "")).startswith(
-                                "ef02/candidate/")):
-                        safe_main = noninterfering_ef02_proof_control_advance(
-                            api, f"/repos/{repository}", fresh_base,
-                            current_main_sha, fresh_paths)
+                # The job-level native concurrency lane serializes trusted
+                # gate writers. Also reject any main/base movement during
+                # verification (including an outside writer); a new live
+                # base must never retroactively authorize an old proof.
+                safe_main = (current_main_sha == decision.verified_main
+                             and fresh_base == decision.verified_base)
                 if (fresh.get("head", {}).get("sha") != decision.head or
                     not safe_main or
                     fresh.get("mergeable") is not True or fresh.get("draft") or
@@ -1558,7 +1551,18 @@ def main() -> int:
         event_path = Path(os.environ["GITHUB_EVENT_PATH"])
         event = json.loads(event_path.read_text(encoding="utf-8"))
         audit = {}
-        decisions = process(api, repo, event, audit=audit)
+        # A historical PR-review workflow revision/rerun may still use the
+        # old per-HEAD lane while checking out current main. It cannot write
+        # through the new gate; report a real decision for reconciliation.
+        if (os.environ.get("GITHUB_ACTIONS") == "true"
+                and os.environ.get("AI_COMMERCE_MERGE_SERIAL_LANE") != "v1"):
+            pr = event.get("pull_request") or {}
+            run = event.get("workflow_run") or {}
+            head = pr.get("head", {}).get("sha") or run.get("head_sha") or ""
+            decisions = [Verdict("WAIT_RECHECK", "LEGACY_MERGE_WORKFLOW_LANE",
+                                 pr.get("number"), head).as_dict()]
+        else:
+            decisions = process(api, repo, event, audit=audit)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "HOLD", "reason": "MERGE_GATE_INPUT_UNPROVEN_" + type(exc).__name__}))
         return 1
