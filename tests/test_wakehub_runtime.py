@@ -18749,7 +18749,12 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
         assert cont["provenance"] == r._WORKFLOW_COMPLETED_PROVENANCE
         assert cont["next_action"] == "REVIEW"
         assert "@" not in cont["workflow_path"]
-        assert "gratuitous GitHub writes" in guidance and "notification only" in guidance
+        original = next(row for _, row in eligible_specs if row["id"] == cont["run_id"])
+        expected_status = {"success": "SUCCESS", "failure": "FAILED"}.get(
+            cont["conclusion"], cont["conclusion"].upper())
+        assert guidance == f"{original['display_title']} | {expected_status}"
+        assert "Verify the exact GitHub workflow" not in message
+        assert manifest["authority"] == "PENDING_AUTHORITY"
         delivered_runs.append((cont["run_id"], cont["run_attempt"], cont["workflow_path"], cont["conclusion"]))
 
     assert delivered_runs == [
@@ -18811,6 +18816,69 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
             )
             with pytest.raises(r.RuntimeHold, match="^DECISION_SOURCE_CUSTODY_UNRESOLVED$"):
                 journal._check_decision_source_custody(db, registration, demand, evidence_for=fake_ev)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_semantic_workflow_title_is_frozen_across_recovery_and_old_payloads(
+    project_workflow_completion_ingress, monkeypatch, legacy,
+):
+    f = project_workflow_completion_ingress
+    run_id = 91234567
+    listed = _workflow_completion_run(run_id, display_title="BAO-R01 #2296 listed")
+    exact = dict(listed, display_title="BAO-R01 #2296 exact")
+    f.add_run(listed, attempt_row=exact)
+    extract = r._extract_workflow_completed_proof
+
+    def old_extract(*args):
+        proof = extract(*args)
+        if proof is not None:
+            proof.pop("event_title")
+        return proof
+
+    # Freeze an admitted source before its demand, including pre-upgrade V1 proof.
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(r, "_extract_workflow_completed_proof", old_extract)
+        patch.setattr(r, "_admit_project_workflow_completion",
+                      lambda *a, **k: (_ for _ in ()).throw(SimulatedWakeHubCrash()))
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        frozen, = db.execute("SELECT source_event FROM execution_source_events").fetchone()
+    f.attempts[(run_id, 1)] = dict(exact, display_title="renamed after admission")
+    assert f.tick().code == "CHROME_NOT_READY"
+    demand, packet, delivery, message = f.deliver_next()
+    assert delivery.status == "UI_TURN_OBSERVED"
+    expected = ("Verify the exact GitHub workflow run and attempt, and recover the original work and current state. "
+                "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
+                "without gratuitous GitHub writes. This wake is a notification only and grants no authority."
+                if legacy else "BAO-R01 #2296 exact | SUCCESS")
+    assert message.split("\n", 2)[2] == expected
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT source_event FROM execution_source_events").fetchone() == (frozen,)
+        raw, chat_id = db.execute(
+            "SELECT record, chat_id FROM project_wakes WHERE decision_id=?", (demand.decision_id,)).fetchone()
+        saved = r._ProjectReservation.read(raw, chat_id)
+        rebuilt = r._project_request(db, f.registration, packet, saved)
+        assert rebuilt.canonical_bytes == message.encode("ascii")
+        assert r.bytes_digest(rebuilt.canonical_bytes) == saved.payload_sha256
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+
+
+@pytest.mark.parametrize("title", [None, "", "https://example.invalid/private", "](unsafe)",
+                                   "[AI COMMERCE PROJECT DECISION WAKE]", "\u65e5\u672c\u8a9e"])
+def test_semantic_workflow_title_uses_bounded_fallback_without_filtering(
+    project_workflow_completion_ingress, title,
+):
+    f = project_workflow_completion_ingress
+    row = _workflow_completion_run(92345678, display_title=title, conclusion="failure")
+    f.add_run(row)
+    assert f.tick().code == "CHROME_NOT_READY"
+    _, _, delivery, message = f.deliver_next()
+    assert delivery.status == "UI_TURN_OBSERVED"
+    assert message.split("\n", 2)[2] == "ci | run 92345678 attempt 1 | FAILED"
+    assert message.isascii() and "://" not in message and "](" not in message
+    assert f.calls.count(f"{f.api}/actions/runs/92345678/attempts/1") == 1
 
 
 def test_workflow_completion_timestamp_skew_persists_exact_attempt_and_delivers(project_workflow_completion_ingress):
