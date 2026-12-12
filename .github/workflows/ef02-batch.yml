@@ -153,7 +153,7 @@ jobs:
           EF02_BRAIN_ISSUERS: ${{ vars.EF02_BRAIN_ISSUERS }}
           EF02_ISSUE_NUMBER: ${{ needs.validate.outputs.issue_number }}
           MT01_V21_ENABLED: '1'
-          EF02_HOST_SLOTS: ${{ vars.EF02_HOST_SLOTS || '2' }}
+          EF02_HOST_SLOTS: ${{ vars.EF02_HOST_SLOTS || '3' }}
           # Only owner-created, exact-prefix P0-B or P1-A diagnostics opt in.
           # An Issue body cannot change this flag; ordinary batches keep JSON mode.
           AI_COMMERCE_EF01_AGY_STREAM_PROFILE: ${{ github.event_name == 'issues' && github.event.action == 'opened' && github.repository == 'trung-via/ai-commerce' && github.actor == github.repository_owner && github.event.issue.user.login == github.repository_owner && (startsWith(github.event.issue.title, '[EF02][P0B-AGY-STREAM-SMOKE] ') || startsWith(github.event.issue.title, '[EF02][P1A-AGY-DIAG] ')) && '1' || '0' }}

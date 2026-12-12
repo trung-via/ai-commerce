@@ -924,7 +924,7 @@ class LocalBatchWorker:
             if verify_budget is not None:
                 argv.extend(["--verify-timeout-seconds", str(verify_budget)])
             argv.extend(["--minimum-test", "--registered-only", "--host-slots",
-                         str(max(int(os.environ.get("EF02_HOST_SLOTS", "2")), self.batch.get("max_parallel", 2)))])
+                         str(max(int(os.environ.get("EF02_HOST_SLOTS", "3")), self.batch.get("max_parallel", 2)))])
             argv.extend(["--registered-profiles-json", str(registry_file)])
             if plan.get("human_full_suite_authorized"):
                 argv.append("--human-full-suite-authorized")
