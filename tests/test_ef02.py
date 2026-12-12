@@ -87,6 +87,113 @@ def validate(packet, issuer="trung-via", owner="trung-via", brain=()):
                           issuer_login=issuer, owner_login=owner, brain_issuers=brain)
 
 
+def brain_patch_batch(diff, *, paths=("edit.txt",), source="a" * 40):
+    return {**batch([]), "batch_id": "brain-source", "actor": "BRAIN", "max_parallel": 1,
+            "source_sha": source, "actions": [
+                {"action_id": "prepare-source", "attempt_id": "prepare-001", "delivery": "BRAIN_PATCH",
+                 "allowed_paths": list(paths), "operation": {"kind": "PATCH", "patch": {
+                     "diff": diff, "sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest()}}}]}
+
+
+@pytest.mark.parametrize("problem", [
+    "mixed", "parallel", "model", "executor", "effort", "argv", "provider",
+    "dependencies", "url", "path-escape", "protected-path", "credentials", "aliases",
+    "retired", "digest", "unpinned",
+])
+def test_brain_patch_schema_and_offline_admission(problem):
+    from jsonschema import ValidationError
+    from ai_commerce.remote.validation import validate_batch_content
+
+    packet = brain_patch_batch("--- a/edit.txt\n+++ b/edit.txt\n@@ -1 +1 @@\n-before\n+after\n")
+    assert validate(packet, issuer="operator-brain", brain=("operator-brain",)) == packet
+    with pytest.raises(RemoteRequestError, match="ISSUER_NOT_AUTHORIZED_FOR_ACTOR"):
+        validate(packet, issuer="other", brain=("operator-brain",))
+    item = packet["actions"][0]
+    if problem == "mixed":
+        packet["actions"].append(action("a"))
+    elif problem == "parallel":
+        packet["max_parallel"] = 2
+    elif problem in {"model", "executor", "effort", "argv", "provider", "dependencies"}:
+        item["depends_on" if problem == "dependencies" else problem] = []
+    elif problem == "url":
+        item["operation"]["url"] = "https://example.invalid/file"
+    elif problem in {"path-escape", "protected-path", "credentials", "aliases"}:
+        item["allowed_paths"] = {
+            "path-escape": ["../escape"], "protected-path": ["nested/.GitHub/workflow.yml"],
+            "credentials": ["src/private.pem"], "aliases": ["Src/edit.txt", "src/other.txt"],
+        }[problem]
+    elif problem == "retired":
+        item["attempt_id"] = "WP01-001"
+    elif problem == "digest":
+        item["operation"]["patch"]["sha256"] = "0" * 64
+    else:
+        del packet["source_sha"]
+    with pytest.raises((ValidationError, RemoteRequestError)):
+        validate(packet)
+    with pytest.raises((ValidationError, RemoteRequestError)):
+        validate_batch_content(packet, schema=SCHEMA, registry={})
+
+
+@pytest.mark.parametrize("damage", [None, "repository", "attempt", "run", "workflow", "in-progress",
+                                     "artifact", "artifact-run", "name", "expired", "archive", "listing"])
+def test_brain_recovery_transport_reads_only_exact_authenticated_artifact(monkeypatch, damage):
+    from ai_commerce.remote.github_artifact_authority import GitHubRestArtifactAuthority
+
+    github = GitHubTransport("owner/repo", "fixture-token")
+    archive = b"fixture artifact"
+    operation = {"run_id": 123, "run_attempt": 2, "artifact_id": 456,
+                 "archive_sha256": hashlib.sha256(archive).hexdigest()}
+    run = {"id": 123, "run_attempt": 2, "repository": {"full_name": "owner/repo"},
+           "path": ".github/workflows/issue-ingress.yml", "status": "completed", "event": "issues"}
+    artifact = {"id": 456, "name": "ef02-results-123-2", "expired": False, "workflow_run": {"id": 123}}
+    listing = {"total_count": 1, "artifacts": [artifact]}
+    if damage == "repository":
+        run["repository"] = {"full_name": "other/repo"}
+    elif damage == "attempt":
+        run["run_attempt"] = 1
+    elif damage == "run":
+        run["id"] = 999
+    elif damage == "workflow":
+        run["path"] = ".github/workflows/other.yml"
+    elif damage == "in-progress":
+        run["status"] = "in_progress"
+    elif damage == "artifact":
+        artifact["id"] = 457
+    elif damage == "artifact-run":
+        artifact["workflow_run"]["id"] = 999
+    elif damage == "name":
+        artifact["name"] = "ef02-results-123-1"
+    elif damage == "expired":
+        artifact["expired"] = True
+    elif damage == "archive":
+        operation["archive_sha256"] = "0" * 64
+    elif damage == "listing":
+        listing["total_count"] = 2
+    calls = []
+
+    def read_json(url, token):
+        assert token == github.token
+        calls.append(url.removeprefix(github.prefix))
+        return {"/actions/runs/123/attempts/2": run,
+                "/actions/runs/123/artifacts?per_page=100": listing}[calls[-1]]
+
+    def read_archive(url, token):
+        assert token == github.token
+        calls.append(url.removeprefix(github.prefix))
+        assert calls[-1] == "/actions/artifacts/456/zip"
+        return archive
+
+    monkeypatch.setattr(GitHubRestArtifactAuthority, "_read_json", staticmethod(read_json))
+    monkeypatch.setattr(GitHubRestArtifactAuthority, "_read_bytes", staticmethod(read_archive))
+    if damage is None:
+        assert github.recovery_archive(operation) == archive
+        assert len(calls) == 3
+    else:
+        with pytest.raises(RemoteTransportError):
+            github.recovery_archive(operation)
+        assert ("/actions/artifacts/456/zip" in calls) is (damage == "archive")
+
+
 def test_schema_and_authentication_are_not_just_actor_strings():
     human = batch([action("a")])
     brain = {**human, "actor": "BRAIN"}

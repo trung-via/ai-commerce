@@ -1,9 +1,14 @@
 """Verify-first publication retains immutable scope review; no live providers/API."""
 from __future__ import annotations
 
+import base64
+import copy
 import hashlib
+import io
 import json
+import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +21,7 @@ from ai_commerce.engineering.git_byte_consistency import (
     GitByteConsistencyError, assert_candidate_git_filter_consistency,
 )
 from ai_commerce.remote import transport
+from ai_commerce.remote import worker as remote_worker
 from ai_commerce.remote.candidate_policy import (
     EVIDENCE_MARKER, REVIEW_STATUS, canonical, candidate_accepted, commit_evidence,
     evidence_digest, validate_candidate_evidence,
@@ -29,6 +35,446 @@ from ai_commerce.remote.validation import RemoteRequestError
 from ai_commerce.remote.wake_adapter import GitHubArtifactProvenance, ProvenanceError, verify_provenance
 from test_ef01_repair import _action, _worker_fixture, _files, _snapshot_fake, build_parser, remote
 from test_ef01_ef02_integrity import RecordingTransport, candidate_evidence
+from test_ef02 import SCHEMA, brain_patch_batch
+
+
+def _sha256(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+class _SnapshotGitHub(transport.GitHubTransport):
+    def __init__(self, git):
+        super().__init__("owner/repo", "fixture-token")
+        source = git("rev-parse", "HEAD").strip().decode()
+        tree = git("rev-parse", "HEAD^{tree}").strip().decode()
+        self.refs, self.blobs, self.calls, self.comments = {}, {}, [], []
+        self.commits = {source: {"sha": source, "tree": {"sha": tree}, "parents": []}}
+        self.trees = {tree: {}}
+        self.source = source
+        self.archive = None
+        self.recovery_reads = 0
+        self.lose_snapshot_response = False
+        for row in git("ls-tree", "-z", "HEAD").split(b"\0")[:-1]:
+            header, relative = row.split(b"\t")
+            mode, _, sha = header.decode().split()
+            self.trees[tree][relative.decode()] = (mode, sha)
+            self.blobs[sha] = git("cat-file", "blob", sha)
+
+    def recovery_archive(self, operation):
+        self.recovery_reads += 1
+        return self.archive
+
+    def comment(self, issue_number, text):
+        self.comments.append((issue_number, text))
+
+    def api(self, method, path, data=None):
+        self.calls.append((method, path))
+        if method == "GET" and path.startswith("/git/ref/"):
+            ref = "refs/" + path.removeprefix("/git/ref/")
+            if ref not in self.refs:
+                raise transport.RemoteTransportError("GITHUB_HTTP_404")
+            return {"ref": ref, "object": {"type": "commit", "sha": self.refs[ref]}}
+        if method == "GET" and path.startswith("/git/commits/"):
+            return self.commits[path.rsplit("/", 1)[1]]
+        if method == "GET" and path.startswith("/git/trees/"):
+            sha = path.rsplit("/", 1)[1].split("?")[0]
+            return {"sha": sha, "truncated": False, "tree": [
+                {"path": p, "mode": mode, "type": "blob", "sha": blob}
+                for p, (mode, blob) in sorted(self.trees[sha].items())]}
+        if method == "GET" and path.startswith("/git/blobs/"):
+            sha = path.rsplit("/", 1)[1]
+            raw = self.blobs[sha]
+            return {"sha": sha, "size": len(raw), "encoding": "base64",
+                    "content": base64.encodebytes(raw).decode()}
+        if method == "POST" and path == "/git/blobs":
+            raw = base64.b64decode(data["content"], validate=True)
+            return {"sha": self.store_blob(raw)}
+        if method == "POST" and path == "/git/trees":
+            tree = dict(self.trees[data["base_tree"]])
+            for item in data["tree"]:
+                if item["sha"] is None:
+                    del tree[item["path"]]
+                else:
+                    tree[item["path"]] = (item["mode"], item["sha"])
+            sha = self.tree_sha(tree)
+            self.trees[sha] = tree
+            return {"sha": sha}
+        if method == "POST" and path == "/git/commits":
+            sha = hashlib.sha1(canonical(data).encode()).hexdigest()
+            self.commits[sha] = {**data, "sha": sha, "tree": {"sha": data["tree"]},
+                                 "parents": [{"sha": p} for p in data["parents"]]}
+            return {"sha": sha}
+        if method == "POST" and path == "/git/refs":
+            ref = data["ref"]
+            if ref in self.refs:
+                raise transport.RemoteTransportError("GITHUB_HTTP_422")
+            self.refs[ref] = data["sha"]
+            if self.lose_snapshot_response and ref.startswith("refs/heads/ef02/snapshot/"):
+                raise transport.RemoteTransportError("GITHUB_TRANSPORT_UNKNOWN")
+            return {}
+        raise AssertionError((method, path))
+
+    @staticmethod
+    def tree_sha(tree):
+        raw = b"".join(mode.encode() + b" " + p.encode() + b"\0" + bytes.fromhex(blob)
+                       for p, (mode, blob) in sorted(tree.items()))
+        return hashlib.sha1(b"tree " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+    def store_blob(self, raw):
+        sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        self.blobs[sha] = raw
+        return sha
+
+
+@pytest.fixture
+def brain_git_source(tmp_path):
+    repo = tmp_path / "source"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True).stdout
+
+    git("init", "-q")
+    git("config", "user.name", "Offline Fixture")
+    git("config", "user.email", "offline@example.invalid")
+    git("config", "core.autocrlf", "false")
+    (repo / ".gitattributes").write_bytes(b"*.txt -text\n")
+    initial = {"edit.txt": b"before\r\n", "delete.txt": b"remove\r\n", "extra.txt": b"other\n"}
+    for name, raw in initial.items():
+        (repo / name).write_bytes(raw)
+    git("add", "--", ".gitattributes", *initial)
+    git("commit", "-qm", "fixture source")
+    (repo / "contracts").mkdir()
+    shutil.copyfile(SCHEMA, repo / "contracts" / SCHEMA.name)
+    return SimpleNamespace(repo=repo, git=git, base=initial, github=_SnapshotGitHub(git))
+
+
+def _prepare_brain(source, packet):
+    return remote_worker.execute_brain_patch_batch(
+        checkout=source.repo, batch=packet, issuer_login="brain", owner_login="owner",
+        brain_issuers=("brain",), github=source.github)
+
+
+def _source_patch(source, *, edit=b"after\r\n", remove=False):
+    (source.repo / "edit.txt").write_bytes(edit)
+    if remove:
+        (source.repo / "delete.txt").unlink()
+    raw = source.git("diff", "--binary", "HEAD")
+    for p, content in source.base.items():
+        (source.repo / p).write_bytes(content)
+    return raw
+
+
+def _snapshot_refs(github):
+    return [ref for ref in github.refs if ref.startswith("refs/heads/ef02/snapshot/")]
+
+
+def test_brain_patch_exact_bytes_cli_response_loss_and_restart(brain_git_source, monkeypatch, capsys):
+    from ai_commerce.remote import __main__ as cli
+
+    fixture = brain_git_source
+    github = fixture.github
+    diff = _source_patch(fixture, remove=True)
+    packet = brain_patch_batch(diff.decode(), paths=("edit.txt", "delete.txt"), source=github.source)
+    request = fixture.repo / "request.json"
+    # newline translation must not change the escaped CRLF in the JSON payload
+    request.write_text(json.dumps(packet), encoding="utf-8")
+    github.lose_snapshot_response = True
+    monkeypatch.setattr(cli, "GitHubTransport", lambda *_: github)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The no-model path reached a legacy dispatch or completion route")
+
+    for name in ("LocalBatchWorker", "run_schedule", "build_completion_event", "start_worker_signal"):
+        monkeypatch.setattr(cli, name, unexpected)
+    args = ["--request-file", str(request), "--checkout", str(fixture.repo), "--issuer-login", "brain",
+            "--owner-login", "owner", "--brain-issuers", "brain", "--issue-number", "42"]
+    assert cli.main(["validate", *args]) == 0
+    checked = json.loads(capsys.readouterr().out)
+    assert checked["acceptance_scope"]["coverage_status"] == "NOT_EVALUATED"
+    assert checked["acceptance_scope"]["next_gate"] == "NORMAL_PR_CI_REQUIRED"
+    assert not github.calls
+    assert cli.main(["run", *args]) == 0
+    result = json.loads(capsys.readouterr().out)["actions"][0]
+    assert result["status"] == "SOURCE_SNAPSHOT_READY" and result["executor_invoked"] is False
+    assert github.comments[0][0] == 42
+    assert not candidate_accepted(result)
+    assert _snapshot_refs(github) == [result["snapshot_ref"]]
+    commit = github.commits[result["snapshot_sha"]]
+    assert commit["parents"] == [{"sha": github.source}]
+    assert commit["tree"]["sha"] == result["snapshot_tree_sha"]
+    with pytest.raises(ValueError, match="CANDIDATE_COMMIT_UNPROVEN"):
+        commit_evidence(commit["message"])
+    assert result["snapshot_proof"]["manifest"] == {
+        "edit.txt": {"mode": "100644", "sha256": _sha256(b"after\r\n")},
+        "delete.txt": {"mode": None, "sha256": None}}
+    assert (fixture.repo / "edit.txt").read_bytes() == fixture.base["edit.txt"]
+    assert not list((fixture.repo / ".local" / "ef02").rglob("completion_event.json"))
+    assert [p.read_bytes() for p in (fixture.repo / ".local" / "ef02").rglob("source.diff.patch")] == [diff]
+    github.calls.clear()
+    monkeypatch.setattr(remote_worker, "_new_worktree_path", unexpected)
+    replay, _ = _prepare_brain(fixture, packet)
+    assert replay["actions"][0]["reconciled"] is True
+    assert replay["actions"][0]["snapshot_sha"] == result["snapshot_sha"]
+    assert all(method == "GET" for method, _ in github.calls)
+    github.refs[result["snapshot_ref"]] = github.source
+    stale, _ = _prepare_brain(fixture, packet)
+    assert stale["actions"][0]["error_code"] == "SNAPSHOT_REF_CONFLICT"
+    assert all(method == "GET" for method, _ in github.calls)
+
+
+@pytest.mark.parametrize("problem", ["scope", "wrong-base", ".github/unsafe.yml", ".git/config", "../escape"])
+def test_brain_patch_holds_unsafe_diff_before_claim(brain_git_source, problem):
+    fixture = brain_git_source
+    diff = _source_patch(fixture).decode()
+    paths = ("edit.txt",)
+    if problem == "scope":
+        paths = ("extra.txt",)
+    elif problem == "wrong-base":
+        diff = diff.replace("\nindex ", "\nindex 0000", 1)
+    else:
+        diff = diff.replace("edit.txt", problem)
+    report, _ = _prepare_brain(fixture, brain_patch_batch(diff, source=fixture.github.source, paths=paths))
+    assert report["status"] == "SOURCE_PREPARATION_HELD"
+    assert not fixture.github.refs
+    assert all(method == "GET" for method, _ in fixture.github.calls)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_brain_patch_existing_claim_without_snapshot_stays_held(brain_git_source, monkeypatch, conflict):
+    from ai_commerce.remote.validation import fingerprint
+
+    fixture = brain_git_source
+    packet = brain_patch_batch(_source_patch(fixture).decode(), source=fixture.github.source)
+    fixture.github.claim(source_sha=fixture.github.source, attempt_id="prepare-001",
+                        fingerprint="0" * 64 if conflict else fingerprint(packet),
+                        snapshot_proof_sha256="7" * 64)
+    fixture.github.calls.clear()
+
+    def unexpected(*args):
+        pytest.fail("An existing claim must be reconciled before another worktree is allocated")
+
+    monkeypatch.setattr(remote_worker, "_new_worktree_path", unexpected)
+    report, _ = _prepare_brain(fixture, packet)
+    assert report["status"] == "SOURCE_PREPARATION_HELD"
+    assert report["actions"][0]["error_code"] == (
+        "SNAPSHOT_CLAIM_CONFLICT" if conflict else "SNAPSHOT_EXISTING_CLAIM_HOLD")
+    assert not _snapshot_refs(fixture.github)
+    assert all(method == "GET" for method, _ in fixture.github.calls)
+
+
+@pytest.mark.parametrize("shape", ["alias", "tree", "link", "gitlink", "unauthorized"])
+def test_brain_patch_direct_route_authenticates_and_checks_pinned_paths(brain_git_source, shape):
+    fixture = brain_git_source
+    paths = {"alias": ("EDIT.txt",), "tree": ("directory",), "link": ("linked/file.txt",),
+             "gitlink": ("nested/file.txt",), "unauthorized": ("edit.txt",)}[shape]
+    source = fixture.github.source
+    if shape in ("tree", "link", "gitlink"):
+        oid = fixture.git("hash-object", "-w", "--", "edit.txt").strip().decode()
+        mode, path = {"tree": ("100644", "directory/file.txt"), "link": ("120000", "linked"),
+                      "gitlink": ("160000", "nested")}[shape]
+        fixture.git("update-index", "--add", "--cacheinfo", mode, source if shape == "gitlink" else oid, path)
+        fixture.git("commit", "-qm", "pinned special entry")
+        source = fixture.git("rev-parse", "HEAD").strip().decode()
+    diff = "--- a/edit.txt\n+++ b/edit.txt\n@@ -1 +1 @@\n-before\n+after\n"
+    packet = brain_patch_batch(diff, source=source, paths=paths)
+    with pytest.raises(RemoteRequestError):
+        remote_worker.execute_brain_patch_batch(
+            checkout=fixture.repo, batch=packet, issuer_login="stranger" if shape == "unauthorized" else "brain",
+            owner_login="owner", brain_issuers=("brain",), github=fixture.github)
+    assert not fixture.github.calls
+
+
+def _recovery_fixture(fixture, *, damage=None, status="EXECUTION_UNKNOWN", git_dir="original-git-dir"):
+    github = fixture.github
+    raw = _source_patch(fixture, remove=True)
+    original, action = "original-001", "build-source"
+    batch_id = "original-batch"
+    attempt_root = f"{batch_id}/{action}-{original}"
+    final_round = "invocations/001"
+    snapshot = {"git_head_after": github.source, "git_dir": git_dir, "scope_valid": True,
+                "changed_files": ["delete.txt", "edit.txt"],
+                "candidate_file_sha256": {"delete.txt": None, "edit.txt": _sha256(b"after\r\n")},
+                "tracked_diff_sha256": _sha256(raw)}
+    if damage == "postimage":
+        snapshot["candidate_file_sha256"]["edit.txt"] = "0" * 64
+    source_bytes = json.dumps(snapshot).encode()
+    returned = json.dumps({
+        "kind": "AI_COMMERCE_EF01_PROVIDER_BOUNDARY", "version": 1,
+        "stage": "EXECUTOR_SUBPROCESS_RETURNED", "executor_process_return_observed": True,
+        "executor_exit_code": 0, "work_id": batch_id + ":" + action, "attempt_id": original,
+        "invocation_id": original + ":invocation-001", "replay_authorized": False,
+    }).encode()
+    end = {"repair_round": 1, "invocation_id": original + ":invocation-001",
+           "result_file": final_round + "/invocation_result.json", "evidence_dir": final_round,
+           "finished_at": "original-finish", "work_id": batch_id + ":" + action, "attempt_id": original,
+           "source_base_sha": github.source, "executor_invoked": True, "replay_authorized": False,
+           "denied_actions": [], "out_of_scope_files": [],
+           "status": status, "executor_exit_code": 0, "provider_return_determinate": status != "EXECUTION_UNKNOWN",
+           "final_snapshot": snapshot, **snapshot,
+           "evidence_files": {"source_after_verify": final_round + "/source.after_verify.json",
+                              "tracked_diff": final_round + "/git.after_verify.diff.patch",
+                              "provider_return_observed": final_round + "/provider_return_observed.json"},
+           "evidence_sha256": {"source_after_verify": _sha256(source_bytes), "tracked_diff": _sha256(raw),
+                               "provider_return_observed": _sha256(returned)}}
+    rounds = [{"repair_round": 0, "invocation_id": original + ":invocation-000"}, end]
+    ef01 = {**end, "kind": "AI_COMMERCE_ENGINEERING_RESULT", "version": 1, "invocations": rounds,
+            "invocation_count": 2, "allowed_prefixes": ["delete.txt", "edit.txt"]}
+    action_result = {"source_sha": github.source, "effective_source_sha": github.source,
+                     "action_id": action, "attempt_id": original, "status": status, "ef01_status": status,
+                     "executor_invoked": True, "ef01_invocations": rounds, "invocation_count": 2,
+                     "fingerprint": "a" * 64, "error_code": status, **snapshot}
+    batch_result = {"kind": "AI_COMMERCE_REMOTE_BATCH_RESULT", "version": 1, "batch_id": batch_id,
+                    "github_workflow_run_id": "123", "source_sha": github.source, "actions": [action_result]}
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr(batch_id + "/batch_result.json", json.dumps(batch_result))
+        z.writestr(attempt_root + "/action_result.json", json.dumps(action_result))
+        z.writestr(attempt_root + "/ef01/engineering_result.json", json.dumps(ef01))
+        if damage != "missing":
+            z.writestr(attempt_root + "/ef01/" + end["result_file"], json.dumps(end))
+        z.writestr(attempt_root + "/ef01/" + end["evidence_files"]["source_after_verify"], source_bytes)
+        z.writestr(attempt_root + "/ef01/" + end["evidence_files"]["tracked_diff"], raw)
+        z.writestr(attempt_root + "/ef01/" + end["evidence_files"]["provider_return_observed"], returned)
+        # The previous round's diff is deliberately unrelated.
+        z.writestr(attempt_root + "/ef01/invocations/000/git.after_verify.diff.patch", b"stale first round")
+        if damage == "unsafe-zip":
+            z.writestr("../escape.txt", b"do not extract")
+        elif damage == "duplicate":
+            z.writestr(batch_id.upper() + "/BATCH_RESULT.JSON", "{}")
+    github.archive = archive.getvalue()
+    dummy = "--- a/extra.txt\n+++ b/extra.txt\n@@ -1 +1 @@\n-other\n+brain\n"
+    packet = brain_patch_batch(dummy, source=github.source, paths=("delete.txt", "edit.txt", "extra.txt"))
+    op = packet["actions"][0]["operation"]
+    op.update(kind="RECOVER", run_id=123, run_attempt=1, artifact_id=456, archive_sha256=_sha256(github.archive),
+              original_action_id=action, original_attempt_id=original,
+              final_invocation=0 if damage == "nonfinal" else 1,
+              tracked_diff_sha256="0" * 64 if damage == "digest" else _sha256(raw))
+    return packet, action_result
+
+
+@pytest.mark.parametrize("damage", [None, "nonfinal", "missing", "digest", "postimage", "unsafe-zip", "duplicate"])
+def test_brain_recovery_uses_final_receipt_postimages_and_optional_patch(brain_git_source, damage):
+    fixture = brain_git_source
+    packet, original = _recovery_fixture(fixture, damage=damage)
+    archive = fixture.github.archive
+    report, _ = _prepare_brain(fixture, packet)
+    assert fixture.github.archive == archive
+    assert original["status"] == "EXECUTION_UNKNOWN"
+    assert fixture.github.recovery_reads == 1
+    result = report["actions"][0]
+    if damage:
+        assert result["status"] == "SOURCE_PREPARATION_HELD"
+        assert not fixture.github.refs
+        assert all(method == "GET" for method, _ in fixture.github.calls)
+    else:
+        assert result["status"] == "SOURCE_SNAPSHOT_READY"
+        proof = result["snapshot_proof"]
+        assert proof["source_evidence"]["original_status"] == "EXECUTION_UNKNOWN"
+        assert proof["source_evidence"]["provider_return_determinate"] is False
+        assert proof["source_evidence"]["replay_authorized"] is False
+        assert proof["source_evidence"]["final_invocation"] == 1
+        assert proof["manifest"]["delete.txt"] == {"mode": None, "sha256": None}
+        assert proof["manifest"]["edit.txt"]["sha256"] == _sha256(b"after\r\n")
+        assert proof["manifest"]["extra.txt"]["sha256"] == _sha256(b"brain\n")
+        assert not candidate_accepted(result)
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "outside", "publication"])
+def test_failed_ef02_source_snapshot_preserves_original_receipts(brain_git_source, tmp_path, monkeypatch, damage):
+    fixture = brain_git_source
+    github = fixture.github
+    git_dir = fixture.git("rev-parse", "--absolute-git-dir").strip().decode()
+    _, outcome = _recovery_fixture(fixture, status="VERIFICATION_FAILED", git_dir=git_dir,
+                                   damage=damage if damage == "missing" else None)
+    evidence = tmp_path / "original-evidence"
+    evidence.mkdir()
+    original_root = "original-batch/build-source-original-001/"
+    with zipfile.ZipFile(io.BytesIO(github.archive)) as archive:
+        for name in archive.namelist():
+            if name.startswith(original_root):
+                local = evidence / name.removeprefix(original_root)
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(archive.read(name))
+    receipts = {str(p): p.read_bytes() for p in evidence.rglob("*") if p.is_file()}
+    report = json.loads(receipts[str(evidence / "ef01" / "engineering_result.json")])
+    (fixture.repo / "edit.txt").write_bytes(b"after\r\n")
+    (fixture.repo / "delete.txt").unlink()
+    (fixture.repo / "contracts" / SCHEMA.name).unlink()
+    github.claim(source_sha=github.source, attempt_id=outcome["attempt_id"], fingerprint=outcome["fingerprint"])
+    claim = dict(github.refs)
+    if damage == "publication":
+        def unavailable(**kwargs):
+            raise transport.RemoteTransportError("GITHUB_TRANSPORT_UNKNOWN")
+
+        monkeypatch.setattr(github, "source_snapshot", unavailable)
+    original = copy.deepcopy(outcome)
+    remote_worker._retain_failed_source(
+        github=github, outcome=outcome, report=report, batch={"batch_id": "original-batch"},
+        action={"allowed_paths": ["edit.txt"] if damage == "outside" else ["delete.txt", "edit.txt"]},
+        workspace=fixture.repo, evidence=evidence, git_executable=None)
+    assert outcome == original and not candidate_accepted(outcome)
+    assert all(Path(p).read_bytes() == raw for p, raw in receipts.items())
+    assert all(github.refs[k] == v for k, v in claim.items())
+    delivery = json.loads((evidence / "source_snapshot_result.json").read_bytes())
+    if damage:
+        assert delivery["status"] == ("SOURCE_SNAPSHOT_PUBLICATION_HELD" if damage == "publication"
+                                      else "SOURCE_SNAPSHOT_UNPROVEN")
+        assert not _snapshot_refs(github)
+    else:
+        assert delivery["status"] == "SOURCE_SNAPSHOT_READY"
+        assert delivery["snapshot_proof"]["source_evidence"]["original_status"] == "VERIFICATION_FAILED"
+        assert _snapshot_refs(github) == [delivery["snapshot_ref"]]
+        with pytest.raises(ValueError, match="CANDIDATE_COMMIT_UNPROVEN"):
+            commit_evidence(github.commits[delivery["snapshot_sha"]]["message"])
+
+
+def _compose_sibling(fixture, *, path, value, attempt, legacy=False):
+    github = fixture.github
+    source = github.source
+    root_tree = github.commits[source]["tree"]["sha"]
+    tree = {**github.trees[root_tree], path: ("100644", github.store_blob(value))}
+    target = github.tree_sha(tree)
+    github.trees[target] = tree
+    proof = {"version": 1, "status": "CANDIDATE_READY", "review_required": False,
+             "scope_valid": True, "out_of_scope_files": [], "changed_files": [path], "allowed_paths": [path],
+             "candidate_file_sha256": {path: _sha256(value)}, "tracked_diff_sha256": "c" * 64,
+             "source_sha": source, "effective_source_sha": source, "action_id": "sibling", "attempt_id": attempt,
+             "fingerprint": "e" * 64, "verification": {"status": "BUILD_VERIFIED_FOR_SCOPE", "exit_code": 0,
+                 "profile": "project-tests", "argv": ["python", "-m", "pytest", "tests", "-q", "-n", "12"],
+                 "evidence_sha256": {"tracked_diff": "c" * 64}, "report_sha256": "d" * 64},
+             "provenance": {"executor": "codex", "model": "fixture", "effort": "high",
+                            "dependency_candidates": [], "run_id": "123", "run_attempt": "1"}}
+    message = "EF02 candidate attempt " + attempt
+    if not legacy:
+        message += EVIDENCE_MARKER + canonical(proof)
+    sha = github.api("POST", "/git/commits", {"message": message, "tree": target, "parents": [source]})["sha"]
+    github.refs["refs/heads/ef02/candidate/" + github.attempt_key(attempt)] = sha
+    return {"candidate_sha": sha, "candidate_evidence_sha256": evidence_digest(proof)}
+
+
+@pytest.mark.parametrize("problem", [None, "identical", "conflict", "missing-proof", "scope"])
+def test_brain_compose_requires_verified_same_base_nonconflicting_siblings(brain_git_source, problem):
+    fixture = brain_git_source
+    first = _compose_sibling(fixture, path="edit.txt", value=b"sibling\r\n", attempt="compose-left")
+    same_path = problem in ("identical", "conflict")
+    second = _compose_sibling(fixture, path="edit.txt" if same_path else "extra.txt",
+                              value=b"sibling\r\n" if problem == "identical" else b"different\n",
+                              attempt="compose-right", legacy=problem == "missing-proof")
+    packet = brain_patch_batch("unused", source=fixture.github.source,
+                              paths=("edit.txt",) if problem == "scope" else ("edit.txt", "extra.txt"))
+    packet["actions"][0]["operation"] = {"kind": "COMPOSE", "candidates": [first, second]}
+    fixture.github.calls.clear()
+    report, _ = _prepare_brain(fixture, packet)
+    result = report["actions"][0]
+    if problem in (None, "identical"):
+        assert result["status"] == "SOURCE_SNAPSHOT_READY"
+        assert set(result["snapshot_proof"]["manifest"]) == ({"edit.txt"} if same_path else {"edit.txt", "extra.txt"})
+        assert not any("/ef02/integrated/" in ref for ref in fixture.github.refs)
+    else:
+        assert result["status"] == "SOURCE_PREPARATION_HELD"
+        assert not _snapshot_refs(fixture.github)
+        assert all(method == "GET" for method, _ in fixture.github.calls)
 
 
 def test_repository_markdown_clean_filter_requires_lf_before_verification():

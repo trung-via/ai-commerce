@@ -2,6 +2,7 @@
 from __future__ import annotations
 import base64
 import hashlib
+import io
 import json
 import math
 import os
@@ -9,19 +10,23 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
-from .transport import GitHubTransport, RemoteTransportError, CandidateIntegrityError
+from .transport import GitHubTransport, RemoteTransportError, CandidateIntegrityError, SNAPSHOT_STATUS
 from .validation import (fingerprint, check_source, approved_verification_plan, approved_acceptance_plan,
                          reject_retired_wp_identifiers, reject_executor_test_conflict,
                          validate_batch, is_diagnostic_batch, DIAGNOSTIC_MODE, RemoteRequestError,
                          REASONING_DELIVERY, is_reasoning_action, is_reasoning_batch,
-                         has_reasoning_action, validate_reasoning_action)
+                         has_reasoning_action, validate_reasoning_action, BRAIN_PATCH_DELIVERY, IDENTITY,
+                         has_brain_patch_action, snapshot_git, validate_acceptance_scope,
+                         validate_snapshot_paths)
 from .reuse import load_approved_candidates, approve_reuse
 from .candidate_policy import (
     REVIEW_STATUS, VERIFIED_STATUSES, candidate_accepted, evidence_digest, validate_candidate_evidence,
@@ -37,6 +42,403 @@ from ai_commerce.engineering.git import git_argv, resolve_git_executable
 from ai_commerce.engineering.git_byte_consistency import (GitByteConsistencyError, checkout_diagnostics)
 from ai_commerce.engineering.minimum_test import Evidence, file_hashes
 from ai_commerce.engineering.source_safety import checked_path, protected_change, ordinary_scope_drift, is_link
+
+
+_SOURCE_FIELDS = ("git_head_after", "git_dir", "scope_valid", "changed_files",
+                  "candidate_file_sha256", "tracked_diff_sha256")
+_RECOVERABLE = {"VERIFICATION_FAILED", "EXECUTION_UNKNOWN"}
+_FAILED_SOURCE_STATUSES = _RECOVERABLE | {"EXECUTOR_FAILED", "UNPROVEN"}
+_MAX_SOURCE_BYTES = 16 * 1024 * 1024
+
+
+def _final_source_receipt(report: dict, *, read, batch_id: str, action_id: str,
+                          attempt_id: str, source_sha: str, round_number: int,
+                          require_provider_return: bool = False) -> tuple:
+    """Resolve only the final invocation's own archived source and diff."""
+    work_id = batch_id + ":" + action_id
+    rounds = report["invocations"]
+    prefix = f"invocations/{round_number:03d}/"
+    if (report.get("kind") != "AI_COMMERCE_ENGINEERING_RESULT" or report.get("version") != 1
+            or report.get("work_id") != work_id or report.get("attempt_id") != attempt_id
+            or report.get("source_base_sha") != source_sha or not report.get("finished_at")
+            or type(round_number) is not int or not 0 <= round_number <= 5
+            or not isinstance(rounds, list) or len(rounds) != round_number + 1
+            or report.get("invocation_count") != len(rounds)
+            or report.get("executor_invoked") is not True or report.get("replay_authorized") is not False
+            or any(r.get("repair_round") != i or r.get("invocation_id") != f"{attempt_id}:invocation-{i:03d}"
+                   for i, r in enumerate(rounds))):
+        raise RemoteRequestError("SOURCE_FINAL_INVOCATION_UNPROVEN")
+    final = rounds[-1]
+    receipt = read(prefix + "invocation_result.json")
+    if (_strict_reasoning_json(receipt) != final or final.get("result_file") != prefix + "invocation_result.json"
+            or final.get("evidence_dir") != prefix.rstrip("/") or not final.get("finished_at")
+            or final.get("work_id") != work_id or final.get("attempt_id") != attempt_id
+            or final.get("source_base_sha") != source_sha or final.get("executor_invoked") is not True
+            or final.get("replay_authorized") is not False
+            or report.get("status") not in (final.get("status"), "EXECUTION_UNKNOWN")
+            or report.get("denied_actions") != [] or final.get("denied_actions") != []
+            or report.get("out_of_scope_files") != [] or final.get("out_of_scope_files") != []
+            or type(final.get("provider_return_determinate")) is not bool
+            or report.get("provider_return_determinate") is not final.get("provider_return_determinate")):
+        raise RemoteRequestError("SOURCE_FINAL_INVOCATION_CONTRADICTORY")
+    refs, hashes = final["evidence_files"], final["evidence_sha256"]
+    if refs != report["evidence_files"] or hashes != report["evidence_sha256"]:
+        raise RemoteRequestError("SOURCE_EVIDENCE_BINDING_MISMATCH")
+
+    def artifact(key, filename):
+        if refs[key] != prefix + filename:
+            raise RemoteRequestError("SOURCE_EVIDENCE_ROUND_MISMATCH")
+        raw = read(refs[key])
+        if _sha(raw) != hashes[key]:
+            raise RemoteRequestError("SOURCE_EVIDENCE_DIGEST_MISMATCH")
+        return raw
+
+    after_verify = "source_after_verify" in refs
+    source_key, source_name, diff_name = (
+        ("source_after_verify", "source.after_verify.json", "git.after_verify.diff.patch") if after_verify
+        else ("source_after_executor", "source.after_executor.json", "git.tracked.diff.patch"))
+    snapshot = _strict_reasoning_json(artifact(source_key, source_name))
+    diff = artifact("tracked_diff", diff_name)
+    paths, manifest = snapshot["changed_files"], snapshot["candidate_file_sha256"]
+    if (snapshot != final.get("final_snapshot") or snapshot["git_head_after"] != source_sha
+            or not snapshot["git_dir"] or snapshot["scope_valid"] is not True
+            or not paths or paths != sorted(set(paths)) or len(paths) > 128
+            or set(paths) != set(manifest) or any(
+                h is not None and (not isinstance(h, str) or not _HEX64.fullmatch(h))
+                for h in manifest.values())
+            or not isinstance(report.get("allowed_prefixes"), list) or not report["allowed_prefixes"]
+            or _outside_scope(paths, report["allowed_prefixes"])
+            or any(snapshot[k] != final.get(k) or snapshot[k] != report.get(k) for k in _SOURCE_FIELDS)
+            or not diff or _sha(diff) != snapshot["tracked_diff_sha256"]):
+        raise RemoteRequestError("SOURCE_FINAL_SNAPSHOT_UNPROVEN")
+    validate_snapshot_paths(paths)
+    proof = {"final_invocation": round_number, "invocation_sha256": _sha(receipt),
+             "source_snapshot_sha256": hashes[source_key], "original_tracked_diff_sha256": _sha(diff),
+             "ef01_status": report["status"], "provider_return_determinate": final["provider_return_determinate"],
+             "replay_authorized": False}
+    if require_provider_return:
+        returned = _strict_reasoning_json(artifact("provider_return_observed", "provider_return_observed.json"))
+        if (returned.get("kind") != "AI_COMMERCE_EF01_PROVIDER_BOUNDARY" or returned.get("version") != 1
+                or returned.get("stage") != "EXECUTOR_SUBPROCESS_RETURNED"
+                or returned.get("executor_process_return_observed") is not True
+                or type(returned.get("executor_exit_code")) is not int
+                or returned["executor_exit_code"] != final.get("executor_exit_code")
+                or returned.get("replay_authorized") is not False
+                or any(returned.get(k) != final[k] for k in ("work_id", "attempt_id", "invocation_id"))):
+            raise RemoteRequestError("SOURCE_PROVIDER_RETURN_UNPROVEN")
+        proof["provider_return_receipt_sha256"] = hashes["provider_return_observed"]
+    return snapshot, diff, proof
+
+
+def _recover_source(archive_bytes: bytes, *, operation: dict, source_sha: str) -> tuple:
+    """Read fixed evidence paths from a bounded ZIP without ever extracting it."""
+    if len(archive_bytes) > _MAX_SOURCE_BYTES or _sha(archive_bytes) != operation["archive_sha256"]:
+        raise RemoteRequestError("RECOVERY_ARCHIVE_DIGEST_MISMATCH")
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        files, names, spellings = {}, set(), {}
+        total = 0
+        for info in archive.infolist():
+            name = info.filename.rstrip("/")
+            kind = stat.S_IFMT(info.external_attr >> 16)
+            if (info.orig_filename != info.filename or info.filename.endswith("//")
+                    or "\\" in name or ":" in name or
+                    any(p.casefold() in ("", ".", "..", ".git", ".github") or p.rstrip(". ") != p
+                        for p in name.split("/"))
+                    or any(not c.isprintable() for c in name) or len(name.encode("utf-8")) > 1024
+                    or name.casefold() in names or info.flag_bits & 1
+                    or kind not in (0, stat.S_IFDIR if info.is_dir() else stat.S_IFREG)):
+                raise RemoteRequestError("RECOVERY_ZIP_ENTRY_UNSAFE")
+            names.add(name.casefold())
+            parts = name.split("/")
+            for i in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:i])
+                if spellings.setdefault(prefix.casefold(), prefix) != prefix:
+                    raise RemoteRequestError("RECOVERY_ZIP_ENTRY_UNSAFE")
+            total += info.file_size
+            if len(names) > 20000 or total > 128 * 1024 * 1024:
+                raise RemoteRequestError("RECOVERY_ZIP_LIMIT")
+            if not info.is_dir():
+                files[name] = info
+        if any(name.rpartition("/")[0] in files for name in spellings.values()):
+            raise RemoteRequestError("RECOVERY_ZIP_ENTRY_UNSAFE")
+
+        def read(name):
+            info = files[name]
+            limit = _MAX_SOURCE_BYTES if name.endswith(".diff.patch") else 8 * 1024 * 1024
+            if info.file_size > limit:
+                raise RemoteRequestError("RECOVERY_ZIP_MEMBER_LIMIT")
+            return archive.read(info)
+
+        matches = []
+        for name in files:
+            parts = name.split("/")
+            if len(parts) != 2 or parts[-1] != "batch_result.json":
+                continue
+            batch = _strict_reasoning_json(read(name))
+            if batch.get("kind") != "AI_COMMERCE_REMOTE_BATCH_RESULT" or batch.get("version") != 1:
+                continue
+            for action in batch["actions"]:
+                if action.get("attempt_id") == operation["original_attempt_id"]:
+                    matches.append((parts[0], batch, action))
+        if len(matches) != 1:
+            raise RemoteRequestError("RECOVERY_ORIGINAL_ACTION_AMBIGUOUS")
+        batch_id, batch, action = matches[0]
+        action_id, attempt_id = operation["original_action_id"], operation["original_attempt_id"]
+        if (not IDENTITY.fullmatch(batch_id) or batch["batch_id"] != batch_id
+                or str(batch.get("github_workflow_run_id")) != str(operation["run_id"])
+                or "github_workflow_run_attempt" in batch
+                and str(batch["github_workflow_run_attempt"]) != str(operation["run_attempt"])
+                or batch.get("source_sha") != source_sha
+                or action.get("action_id") != action_id or action.get("source_sha") != source_sha
+                or action.get("effective_source_sha") != source_sha
+                or action.get("status") not in _RECOVERABLE or action.get("executor_invoked") is not True
+                or action.get("candidate_ref") is not None or action.get("candidate_sha") is not None
+                or action.get("receipt_status_untrusted") is True):
+            raise RemoteRequestError("RECOVERY_ORIGINAL_ACTION_MISMATCH")
+        root = f"{batch_id}/{action_id}-{attempt_id}/"
+        action_raw = read(root + "action_result.json")
+        saved_action = _strict_reasoning_json(action_raw)
+        if saved_action != {k: v for k, v in action.items()
+                            if k not in ("scheduler_started_at", "scheduler_finished_at")}:
+            raise RemoteRequestError("RECOVERY_ACTION_RECEIPT_MISMATCH")
+        report_raw = read(root + "ef01/engineering_result.json")
+        report = _strict_reasoning_json(report_raw)
+        snapshot, diff, proof = _final_source_receipt(
+            report, read=lambda name: read(root + "ef01/" + name), batch_id=batch_id,
+            action_id=action_id, attempt_id=attempt_id, source_sha=source_sha,
+            round_number=operation["final_invocation"])
+        source_fields = ("changed_files", "candidate_file_sha256", "tracked_diff_sha256", "scope_valid")
+        bound = (action.get("ef01_invocations") == report["invocations"]
+                 and action.get("ef01_status") == report["status"] == action["status"]
+                 and action.get("invocation_count") == report["invocation_count"]
+                 and all(action.get(k) == snapshot[k] for k in source_fields))
+        wrapper_timeout = (action["status"] == "EXECUTION_UNKNOWN"
+                           and action.get("error_code") == "EF01_PROCESS_TIMEOUT"
+                           and action.get("receipt_after_timeout") is True
+                           and not (set(source_fields) | {"ef01_invocations", "ef01_status",
+                                                           "invocation_count"}) & action.keys())
+        if (not (bound or wrapper_timeout) or report["status"] not in _RECOVERABLE
+                or proof["original_tracked_diff_sha256"] != operation["tracked_diff_sha256"]):
+            raise RemoteRequestError("RECOVERY_SOURCE_RECEIPT_MISMATCH")
+        proof.update(original_status=action["status"], original_error_code=action.get("error_code"),
+                     original_fingerprint=action["fingerprint"], original_batch_id=batch_id,
+                     action_receipt_sha256=_sha(action_raw), ef01_report_sha256=_sha(report_raw))
+        return snapshot, diff, proof
+
+
+def _materialize_snapshot_delta(worktree: Path, delta: dict) -> None:
+    for relative, (mode, raw) in delta.items():
+        path = checked_path(worktree, relative)
+        if raw is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            if os.name != "nt":
+                path.chmod(0o755 if mode == "100755" else 0o644)
+
+
+def _apply_snapshot_diff(worktree: Path, raw: bytes, allowed: list[str], *, git_executable=None) -> None:
+    def git(*args, data=None):
+        return snapshot_git(worktree, *args, data=data, git_executable=git_executable)
+
+    if (not raw or len(raw) > _MAX_SOURCE_BYTES or b"\0" in raw or not raw.endswith(b"\n")
+            or not raw.startswith((b"diff --git ", b"--- "))
+            or re.search(rb"(?m)^(?:old mode |new mode |rename (?:from|to) |copy (?:from|to) )", raw)):
+        raise RemoteRequestError("SNAPSHOT_UNIFIED_DIFF_UNSUPPORTED")
+    raw.decode("utf-8")
+    args = ("--cached", "--whitespace=nowarn", "-")
+
+    def affected(*options):
+        stats = git("apply", "--numstat", "-z", *options, *args, data=raw)
+        paths = []
+        for record in stats.split(b"\0")[:-1]:
+            add, delete, name = record.split(b"\t", 2)
+            if not add.isdigit() or not delete.isdigit():
+                raise RemoteRequestError("SNAPSHOT_BINARY_DIFF_UNSUPPORTED")
+            paths.append(name.decode("utf-8"))
+        validate_snapshot_paths(paths)
+        if not set(paths) <= set(allowed):
+            raise RemoteRequestError("SNAPSHOT_DIFF_OUT_OF_SCOPE")
+        return paths
+
+    paths = affected()
+    if set(paths) != set(affected("--reverse")):
+        raise RemoteRequestError("SNAPSHOT_DIFF_PATHS_MISMATCH")
+    before = git("write-tree").strip().decode("ascii")
+    git("apply", "--check", *args, data=raw)
+    git("apply", *args, data=raw)
+    after = git("write-tree").strip().decode("ascii")
+    rows = git("diff", "--raw", "--no-renames", "--no-abbrev", "-z", before, after).split(b"\0")[:-1]
+    delta, ids = {}, {}
+    budget = _MAX_SOURCE_BYTES
+    for header, name in zip(rows[::2], rows[1::2], strict=True):
+        old_mode, mode, old_oid, oid, status = header.decode("ascii").removeprefix(":").split()
+        relative = name.decode("utf-8")
+        if (relative not in paths or status not in ("M", "D", "A")
+                or status != "D" and mode not in ("100644", "100755")
+                or status == "M" and old_mode != mode):
+            raise RemoteRequestError("SNAPSHOT_DIFF_MODE_OR_PATH_MISMATCH")
+        size = 0 if status == "D" else int(git("cat-file", "-s", oid))
+        if not 0 <= size <= budget:
+            raise RemoteRequestError("SNAPSHOT_POSTIMAGE_LIMIT")
+        budget -= size
+        delta[relative] = (mode, None if status == "D" else git("cat-file", "blob", oid))
+        ids[relative] = (old_oid, oid)
+    if set(delta) != set(paths):
+        raise RemoteRequestError("SNAPSHOT_DIFF_PATHS_MISMATCH")
+    if raw.startswith(b"diff --git "):
+        sections = re.split(rb"(?m)^diff --git ", raw)[1:]
+        if len(sections) != len(paths):
+            raise RemoteRequestError("SNAPSHOT_DIFF_HEADERS_MISMATCH")
+        for path, section in zip(paths, sections, strict=True):
+            header = section.split(b"\n@@ ", 1)[0]
+            indexes = [line for line in header.split(b"\n") if line.startswith(b"index ")]
+            if indexes:
+                index = re.fullmatch(rb"index ([a-f0-9]{4,40})\.\.([a-f0-9]{4,40})(?: [0-7]{6})?\r?", indexes[0])
+                if len(indexes) != 1 or index is None or not all(
+                        oid.startswith(pin.decode("ascii")) for oid, pin in zip(ids[path], index.groups())):
+                    raise RemoteRequestError("SNAPSHOT_DIFF_BLOB_PIN_MISMATCH")
+    _materialize_snapshot_delta(worktree, delta)
+
+
+def _stage_snapshot_composition(worktree: Path, delta: dict, *, git_executable=None) -> None:
+    rows = []
+    for path, (mode, raw) in delta.items():
+        oid = b"0" * 40 if raw is None else snapshot_git(
+            worktree, "hash-object", "-w", "--stdin", data=raw, git_executable=git_executable).strip()
+        rows.append((mode or "0").encode("ascii") + b" " + oid + b"\t" + path.encode("utf-8") + b"\0")
+    snapshot_git(worktree, "update-index", "-z", "--index-info", data=b"".join(rows),
+                 git_executable=git_executable)
+    _materialize_snapshot_delta(worktree, delta)
+
+
+def _source_error(exc: Exception) -> str:
+    code = str(exc).split(":", 1)[0]
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", code) else "SOURCE_EVIDENCE_UNAVAILABLE"
+
+
+def execute_brain_patch_batch(*, checkout: Path, batch: dict, issuer_login: str, owner_login: str,
+                              brain_issuers: tuple[str, ...], github: GitHubTransport,
+                              git_executable: str | None = None) -> tuple[dict, Path]:
+    """Authenticate direct callers before preparing source or claiming the attempt."""
+    checkout = checkout.resolve()
+    if not has_brain_patch_action(batch):
+        raise RemoteRequestError("BRAIN_PATCH_DELIVERY_REQUIRED")
+    validate_batch(batch, schema=checkout / "contracts" / "RemoteActionBatch.v1.schema.json",
+                   registry={}, issuer_login=issuer_login, owner_login=owner_login, brain_issuers=brain_issuers)
+    git_executable = resolve_git_executable(git_executable)
+    scope = validate_acceptance_scope(batch, repo=checkout, git_executable=git_executable)
+    action = batch["actions"][0]
+    operation = action["operation"]
+    source, paths = batch["source_sha"], action["allowed_paths"]
+    fp = fingerprint(batch)
+    pins = {key: value for key, value in operation.items() if key != "patch"}
+    if "patch" in operation:
+        pins["patch_sha256"] = operation["patch"]["sha256"]
+    identity = {"source_sha": source, "batch_id": batch["batch_id"],
+                "action_id": action["action_id"], "attempt_id": action["attempt_id"],
+                "fingerprint": fp, "allowed_paths": paths, "operation": pins}
+    root = checkout
+    for part in (".local", "ef02", "brain-patch-" + fp):
+        root = root / part
+        if is_link(root):
+            raise RemoteRequestError("SNAPSHOT_EVIDENCE_PATH_UNSAFE")
+        root.mkdir(exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix="observation-", dir=root))
+    result = {"action_id": action["action_id"], "attempt_id": action["attempt_id"],
+              "status": "SOURCE_PREPARATION_HELD", "delivery": BRAIN_PATCH_DELIVERY,
+              "source_sha": source, "fingerprint": fp, "executor_invoked": False,
+              "replay_authorized": False}
+    try:
+        existing = github.read_source_snapshot(identity, hold_if_claimed=True)
+        if existing:
+            result.update(existing, reconciled=True)
+        else:
+            worktree = _new_worktree_path(checkout)
+            snapshot_git(checkout, "worktree", "add", "--detach", str(worktree), source,
+                         git_executable=git_executable)
+            initial, _ = _snapshot(worktree, paths, time.monotonic() + 30, git_executable=git_executable)
+            if (initial["git_head_after"] != source or initial["changed_files"] or
+                    not checkout_diagnostics(worktree, git_executable=git_executable)["clean"]):
+                raise RemoteRequestError("SNAPSHOT_CHECKOUT_INCONSISTENT")
+            provenance = {}
+            if operation["kind"] == "RECOVER":
+                original, diff, provenance = _recover_source(
+                    github.recovery_archive(operation), operation=operation, source_sha=source)
+                _apply_snapshot_diff(worktree, diff, paths, git_executable=git_executable)
+                recovered, _ = _snapshot(worktree, paths, time.monotonic() + 30, git_executable=git_executable)
+                if any(recovered[key] != original[key] for key in ("changed_files", "candidate_file_sha256")):
+                    raise RemoteRequestError("RECOVERY_POSTIMAGE_MISMATCH")
+            elif operation["kind"] == "COMPOSE":
+                delta = github.snapshot_composition(source_sha=source, dependencies=operation["candidates"],
+                                                    allowed_paths=paths)
+                _stage_snapshot_composition(worktree, delta, git_executable=git_executable)
+            if "patch" in operation:
+                _apply_snapshot_diff(worktree, operation["patch"]["diff"].encode("utf-8"), paths,
+                                     git_executable=git_executable)
+            observed, diff = _snapshot(worktree, paths, time.monotonic() + 30, git_executable=git_executable)
+            if not observed["changed_files"] or not set(observed["changed_files"]) <= set(paths):
+                raise RemoteRequestError("SNAPSHOT_SCOPE_OR_EMPTY_DIFF")
+            (evidence / "source.diff.patch").write_bytes(diff)
+            result.update(github.source_snapshot(identity=identity, workspace=worktree, observed=observed,
+                                                source_evidence=provenance, git_executable=git_executable,
+                                                new_claim=True))
+    except Exception as exc:
+        result["error_code"] = _source_error(exc)
+    _write_json(evidence / "action_result.json", result)
+    return {"kind": "AI_COMMERCE_REMOTE_BATCH_RESULT", "version": 1, "batch_id": batch["batch_id"],
+            "source_sha": source, "status": result["status"], "delivery": BRAIN_PATCH_DELIVERY,
+            "acceptance_scope": scope, "actions": [result]}, evidence
+
+
+def _retain_failed_source(*, github: GitHubTransport, outcome: dict, report: dict, batch: dict, action: dict,
+                          workspace: Path, evidence: Path, git_executable: str | None) -> None:
+    """Retain independently observed failed bytes alongside the original result."""
+    if not isinstance(report.get("invocations"), list) or not report["invocations"]:
+        return
+    last = report["invocations"][-1]
+    if (not isinstance(last, dict) or last.get("provider_return_determinate") is not True
+            or type(last.get("repair_round")) is not int or not 0 <= last["repair_round"] <= 5
+            or not hasattr(github, "source_snapshot")):
+        return
+    efdir = evidence / "ef01"
+    try:
+        report_raw = checked_path(efdir, "engineering_result.json").read_bytes()
+        if _strict_reasoning_json(report_raw) != report:
+            raise RemoteRequestError("SOURCE_REPORT_CHANGED")
+        source = outcome["effective_source_sha"]
+        observed, _, provenance = _final_source_receipt(
+            report, read=lambda name: checked_path(efdir, name).read_bytes(),
+            batch_id=batch["batch_id"], action_id=outcome["action_id"],
+            attempt_id=outcome["attempt_id"], source_sha=source, round_number=last["repair_round"],
+            require_provider_return=True)
+        paths = observed["changed_files"]
+        if _outside_scope(paths, action["allowed_paths"]):
+            raise RemoteRequestError("SNAPSHOT_DIFF_OUT_OF_SCOPE")
+        action_raw = checked_path(evidence, "action_result.json").read_bytes()
+        if _strict_reasoning_json(action_raw) != outcome:
+            raise RemoteRequestError("SOURCE_ACTION_RESULT_CHANGED")
+        provenance.update(original_status=outcome["status"], original_error_code=outcome["error_code"],
+                          github_workflow_run_id=os.environ.get("GITHUB_RUN_ID"),
+                          github_workflow_run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),
+                          action_receipt_sha256=_sha(action_raw), ef01_report_sha256=_sha(report_raw))
+        identity = {"batch_id": batch["batch_id"], "action_id": outcome["action_id"],
+                    "attempt_id": outcome["attempt_id"], "fingerprint": outcome["fingerprint"],
+                    "source_sha": source, "claim_source_sha": outcome["source_sha"],
+                    "allowed_paths": paths, "operation": {"kind": "FAILED_EF02_SOURCE"}}
+        try:
+            delivery = github.source_snapshot(identity=identity, workspace=workspace, observed=observed,
+                                              source_evidence=provenance, git_executable=git_executable)
+        except Exception as exc:
+            delivery = {"status": "SOURCE_SNAPSHOT_PUBLICATION_HELD", "error_code": _source_error(exc)}
+    except Exception as exc:
+        delivery = {"status": "SOURCE_SNAPSHOT_UNPROVEN", "error_code": _source_error(exc)}
+    try:
+        _write_json(evidence / "source_snapshot_result.json", delivery)
+    except OSError:
+        # The original result is already durable. Sidecar failure cannot reclassify it.
+        pass
 
 
 # Human-authorized temporary full-regression budget until ATB-01 is accepted.
@@ -927,6 +1329,8 @@ class LocalBatchWorker:
 
     def execute_action(self, action: dict) -> dict:
         """One independent action; claim precedes any executor invocation."""
+        if has_brain_patch_action(self.batch) or action.get("delivery") == BRAIN_PATCH_DELIVERY:
+            raise RemoteRequestError("BRAIN_PATCH_AUTHENTICATED_ROUTE_REQUIRED")
         if is_diagnostic_batch({"actions": [action]}):
             raise RemoteRequestError("DIAGNOSTIC_SEPARATE_ROUTE_REQUIRED")
         attempt_id = action["attempt_id"]
@@ -1416,6 +1820,12 @@ class LocalBatchWorker:
                     outcome["status"] if outcome["status"] in (
                         "MODEL_AT_CAPACITY", "QUOTA_EXHAUSTED", "MODEL_UNSUPPORTED")
                     else report.get("error_code") or "EF01_NONPASS")
+                if classified in _FAILED_SOURCE_STATUSES and report.get("status") in _FAILED_SOURCE_STATUSES:
+                    finish()
+                    _retain_failed_source(
+                        github=self.github, outcome=outcome, report=report, batch=self.batch, action=action,
+                        workspace=worktree, evidence=path, git_executable=getattr(self, "git_executable", None))
+                    return outcome
                 return finish()
             if report.get("source_base_sha") != effective:
                 outcome.update(status="SOURCE_MISMATCH", error_code="EF01_BASE_MISMATCH")

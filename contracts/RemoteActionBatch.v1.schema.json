@@ -55,6 +55,18 @@
       }
     }
   },
+  "if": {
+    "properties": {"actions": {"contains": {
+      "required": ["delivery"],
+      "properties": {"delivery": {"const": "BRAIN_PATCH"}}
+    }}}
+  },
+  "then": {
+    "properties": {
+      "actions": {"maxItems": 1},
+      "max_parallel": {"const": 1}
+    }
+  },
   "$defs": {
     "action": {
       "description": "Select by diagnostic_mode presence, then explicit REASONING_ARTIFACT delivery, so source validation retains leaf errors for existing preflight consumers.",
@@ -68,8 +80,90 @@
           }
         },
         "then": {"$ref": "#/$defs/reasoning_action"},
-        "else": {"$ref": "#/$defs/source_action"}
+        "else": {
+          "if": {
+            "required": ["delivery"],
+            "properties": {"delivery": {"const": "BRAIN_PATCH"}}
+          },
+          "then": {"$ref": "#/$defs/brain_patch_action"},
+          "else": {"$ref": "#/$defs/source_action"}
+        }
       }
+    },
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "artifact_number": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "unified_diff": {
+      "type": "object",
+      "required": ["diff", "sha256"],
+      "properties": {
+        "diff": {"type": "string", "minLength": 1, "maxLength": 262144},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": false
+    },
+    "brain_patch_action": {
+      "type": "object",
+      "required": ["action_id", "attempt_id", "delivery", "allowed_paths", "operation"],
+      "properties": {
+        "action_id": {"$ref": "#/$defs/source_action/properties/action_id"},
+        "attempt_id": {"$ref": "#/$defs/source_action/properties/attempt_id"},
+        "delivery": {"const": "BRAIN_PATCH"},
+        "allowed_paths": {
+          "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 240}
+        },
+        "operation": {"oneOf": [
+          {
+            "type": "object",
+            "required": ["kind", "patch"],
+            "properties": {
+              "kind": {"const": "PATCH"},
+              "patch": {"$ref": "#/$defs/unified_diff"}
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["kind", "run_id", "run_attempt", "artifact_id", "archive_sha256",
+                         "original_action_id", "original_attempt_id", "final_invocation",
+                         "tracked_diff_sha256"],
+            "properties": {
+              "kind": {"const": "RECOVER"},
+              "run_id": {"$ref": "#/$defs/artifact_number"},
+              "run_attempt": {"$ref": "#/$defs/artifact_number"},
+              "artifact_id": {"$ref": "#/$defs/artifact_number"},
+              "archive_sha256": {"$ref": "#/$defs/sha256"},
+              "original_action_id": {"$ref": "#/$defs/source_action/properties/action_id"},
+              "original_attempt_id": {"$ref": "#/$defs/source_action/properties/attempt_id"},
+              "final_invocation": {"type": "integer", "minimum": 0, "maximum": 5},
+              "tracked_diff_sha256": {"$ref": "#/$defs/sha256"},
+              "patch": {"$ref": "#/$defs/unified_diff"}
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["kind", "candidates"],
+            "properties": {
+              "kind": {"const": "COMPOSE"},
+              "candidates": {
+                "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+                "items": {
+                  "type": "object",
+                  "required": ["candidate_sha", "candidate_evidence_sha256"],
+                  "properties": {
+                    "candidate_sha": {"$ref": "#/properties/source_sha"},
+                    "candidate_evidence_sha256": {"$ref": "#/$defs/sha256"}
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        ]}
+      },
+      "additionalProperties": false
     },
     "diagnostic_action": {
       "type": "object",
