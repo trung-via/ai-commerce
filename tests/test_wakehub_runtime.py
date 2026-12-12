@@ -17564,7 +17564,7 @@ def project_receipt_dom_results():
 @pytest.mark.parametrize("fault", [
     None, "observed", "failed-commit", "accepted-then-error", "probe-error", "chrome-hold",
     "ambiguous-close", "lost-close-ack",
-    "last-page", "pre-click", "click-only", "receipt-first", "draft", "attachment", "later-user", "stream-receipt",
+    "last-page", "pre-click", "click-only", "receipt-first", "receipt-first-user", "draft", "attachment", "later-user", "stream-receipt",
     "receipt-draft", "receipt-probe-error", "receipt-guard-failed", "strict-error",
     "fast-no-user", "hidden-user", "wrapper-text", "stale-reply", "stale-stop", "failed", "navigated",
     "restart", "pause", "upgrade", "stop", "browser", "revoked",
@@ -17654,7 +17654,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
         monkeypatch.setattr(r._SupervisorChrome, "run_once", intermittent_health)
 
     interrupts = {"pause", "upgrade", "stop"}
-    strict_success = {"observed", "failed-commit", "receipt-draft"}
+    strict_success = {"observed", "failed-commit", "receipt-draft", "receipt-first-user"}
     no_activity = {"click-only", "restart", "chrome-hold", *interrupts}
     dom_faults = {"fast-no-user", "hidden-user", "wrapper-text", "stale-reply", "stale-stop", "failed", "navigated"}
     other = SimpleNamespace(url="about:blank", target="d" * 32)
@@ -17727,6 +17727,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                     return "AMBIGUOUS PROJECT TURN"
                 return (doorbell._EXACT_BUBBLE_WITHOUT_REF
                         if self.submitted and fault in strict_success
+                        and (fault != "receipt-first-user" or self.strict_samples >= 2)
                         else False)
             if script == doorbell._PROJECT_DRAFT_PRESENT:
                 assert self.submitted and args == {"composer": doorbell._COMPOSER}
@@ -17801,8 +17802,8 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             assert active and r._SUPERVISOR_TICK_MUTEX in held and len(context.pages) > 1
             decision = json.loads(self.message.splitlines()[1])["decision_id"]
             phase = json.loads(rows()[len(historical) + self.index][3])["phase"]
-            assert (decision in commits) == (fault in {"observed", "failed-commit"})
-            assert phase == ("UI_TURN_OBSERVED" if fault == "observed" else "SEND_RESERVED")
+            assert (decision in commits) == (fault in {"observed", "failed-commit", "receipt-first-user"})
+            assert phase == ("UI_TURN_OBSERVED" if fault in {"observed", "receipt-first-user"} else "SEND_RESERVED")
             self.closed_tick = s.clock.now
             closed.append(self)
             context.pages.remove(self)
@@ -17893,7 +17894,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
         for index, (delivery, row) in deliveries.items():
             assert final_rows[len(historical) + index] == row
             record = json.loads(row[3])
-            if fault in {"observed", "receipt-draft"}:
+            if fault in {"observed", "receipt-draft", "receipt-first-user"}:
                 assert delivery.status == record["phase"] == "UI_TURN_OBSERVED"
                 assert record["turn_ref"]
             else:
@@ -17905,10 +17906,12 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                     assert delivery.code == "PROJECT_POST_SEND_CONTEXT_CHANGED"
                 elif fault == "strict-error":
                     assert delivery.code == "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"
+                elif fault == "browser":
+                    assert delivery.code == "CHROME_OBSERVATION_CHANGED"
                 elif fault != "failed-commit":
                     assert delivery.code == "PROJECT_USER_TURN_UNVERIFIED"
 
-    closed_faults = {"observed", "failed-commit", "accepted-then-error", "receipt-first", "last-page",
+    closed_faults = {"observed", "failed-commit", "accepted-then-error", "receipt-first", "receipt-first-user", "last-page",
                      "lost-close-ack", "strict-error", "fast-no-user", "hidden-user", "wrapper-text", "later-user",
                      "stream-receipt"}
     if fault is None:
@@ -17925,8 +17928,10 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             assert set(opened[0].native_samples) == {"click-only"}
         elif fault == "strict-error":
             assert opened[0].strict_samples == 1 and opened[0].native_samples == ["click-only", "thinking-no-user"]
+        elif fault == "receipt-first-user":
+            assert opened[0].strict_samples == 3 and opened[0].native_samples == ["thinking-no-user"]
         else:
-            assert opened[0].strict_samples == 0 and len(opened[0].native_samples) == 1
+            assert opened[0].strict_samples > 0 and len(opened[0].native_samples) == 1
     elif fault == "ambiguous-close":
         assert close_calls == opened and not closed and context.pages == [other, *opened]
         assert samples == [(0, opened[0].sent_tick)] * 2
@@ -17963,7 +17968,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     if close_calls:
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] == ("CLOSED" if closed else "CLOSE_UNKNOWN")
         if fault is None:
-            assert opened[1].native_samples == ["thinking-no-user"] and opened[1].strict_samples == 0
+            assert opened[1].native_samples == ["thinking-no-user"] and opened[1].strict_samples > 0
             assert [status for _, status in close_records] == ["WAIT_USER_RECEIPT", "CLOSED"]
     elif fault == "pre-click":
         assert "TAB_CLOSE" not in diagnostic["phases"]

@@ -1931,24 +1931,27 @@ class LocalChromeDoorbellAdapter:
                     receipt_status: _ProjectReceiptStatus = "WAIT_USER_RECEIPT"
                     while sent_page is None or time.monotonic() < deadline:
                         if receipt is not None:
-                            # Sample the lifecycle before attempting durable readback on this iteration.
-                            try:
-                                post_send_page(sent_page)
-                                if stream_received is not None and stream_received():
-                                    sample = _project_prompt_receipt(sent_page, clock, receipt_baseline,
-                                                                     stream_accepted=True)
+                            # A lifecycle receipt permits cleanup, not durable USER closure.
+                            # Preserve it and use the existing readback budget to correlate
+                            # the exact USER turn before releasing the owned fresh tab.
+                            if receipt_status != "RECEIVED":
+                                try:
+                                    post_send_page(sent_page)
+                                    if stream_received is not None and stream_received():
+                                        sample = _project_prompt_receipt(sent_page, clock, receipt_baseline,
+                                                                         stream_accepted=True)
+                                    else:
+                                        if receipt_baseline is None:
+                                            raise ValueError("PROJECT_RECEIPT_BASELINE_UNPROVEN")
+                                        sample = _project_prompt_receipt(sent_page, clock, receipt_baseline)
+                                    post_send_page(sent_page)
+                                    if sample not in ("RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT"):
+                                        raise ValueError("PROJECT_RECEIPT_UNPROVEN")
+                                except Exception:
+                                    receipt_status = "PROBE_ERROR"
                                 else:
-                                    if receipt_baseline is None:
-                                        raise ValueError("PROJECT_RECEIPT_BASELINE_UNPROVEN")
-                                    sample = _project_prompt_receipt(sent_page, clock, receipt_baseline)
-                                post_send_page(sent_page)
-                                if sample not in ("RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT"):
-                                    raise ValueError("PROJECT_RECEIPT_UNPROVEN")
-                            except Exception:
-                                receipt_status = "PROBE_ERROR"
-                            else:
-                                receipt_status = sample
-                            if receipt_status == "RECEIVED" or time.monotonic() >= deadline:
+                                    receipt_status = sample
+                            if time.monotonic() >= deadline:
                                 break
                             if strict_error is None:
                                 try:
@@ -1964,6 +1967,8 @@ class LocalChromeDoorbellAdapter:
                                     previous = result
                                 except Exception as exc:
                                     strict_error = exc
+                            if receipt_status == "RECEIVED" and strict_error is not None:
+                                break
                             remaining = deadline - time.monotonic()
                             if remaining > 0:
                                 time.sleep(min(_PROJECT_POLL_SECONDS, remaining))
