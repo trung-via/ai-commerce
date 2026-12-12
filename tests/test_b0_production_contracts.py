@@ -559,6 +559,24 @@ def test_r2_local_directive_only_unknown_brain_branch_and_no_release_relaxation(
         step(pub_state, EventKind.BRAIN_ACCEPTED, VerificationContext((pub_proof,), "chat:fixture-current"),
              record=pub_decision)
 
+    # Keep the offline export scope, but reject any extra non-offline action class.
+    for forbidden_action in ("PUBLISH", "GENERATE_MEDIA"):
+        mixed_body = directive_body(False)
+        mixed_body["action_classes"].append(forbidden_action)
+        mixed_state = replace(state, directive=seal_contract("CreativeDirective", mixed_body))
+        mixed_decision_body = brain_body(mixed_state.directive)
+        mixed_decision_body["provenance"] = deepcopy(body["provenance"])
+        mixed_decision = seal_contract("BrainDecision", mixed_decision_body)
+        mixed_proof = replace(
+            good_proof,
+            directive_sha256=mixed_state.directive.to_dict()["directive_sha256"],
+            scope_sha256=sha256(canonical_bytes(mixed_state.directive.to_dict()["scope"])).hexdigest(),
+            record_sha256=mixed_decision.to_dict()["decision_sha256"],
+        )
+        with pytest.raises(TransitionError, match="LOCAL_DIRECTIVE_SCOPE_REQUIRED"):
+            step(mixed_state, EventKind.BRAIN_ACCEPTED,
+                 VerificationContext((mixed_proof,), "chat:fixture-current"), record=mixed_decision)
+
     # RELEASE_REQUESTED still uses _authority and strictly rejects UNKNOWN brain receipts.
     with pytest.raises(TransitionError, match="UNVERIFIED_AUTHORITY"):
         step(

@@ -264,7 +264,7 @@ def _local_directive_brain_authority(context, record_sha256, journey, directive,
             "surface": None,
             "asset_sha256": None,
         }
-        and directive["action_classes"] == ["EXPORT_DRAFT"],
+        and {"EXPORT_DRAFT"} <= set(directive["action_classes"]) <= {"PLAN_OFFLINE", "EXPORT_DRAFT"},
         "LOCAL_DIRECTIVE_SCOPE_REQUIRED",
     )
     matches = [r for r in context.receipts if r.kind == AuthorityKind.BRAIN and r.record_sha256 == record_sha256]
