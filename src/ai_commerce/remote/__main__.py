@@ -205,8 +205,9 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         print(json.dumps({"batch_id": report["batch_id"], "status": report["status"],
                           "succeeded": report["succeeded"], "total": report["total"],
-                          "host_parallel_slots": report["host_parallel_slots"],
-                          "scheduler_max_active": report["scheduler_max_active"],
+                          **({"host_parallel_slots": report["host_parallel_slots"],
+                              "scheduler_max_active": report["scheduler_max_active"]}
+                             if reasoning else {}),
                           "feedback_status": report["feedback_status"],
                           "wake_event_status": report["wake_event_status"],
                           **({"wake_event_reason": report["wake_event_reason"]}
