@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import ntpath
 import os
 import posixpath
@@ -24,6 +25,7 @@ from .adapters import command_for
 from .agy_stream_profile import run_agy_stream_profile
 from .git_write_guard import GIT_GUARD_INSTRUCTION, git_write_guard_env
 from .profile import ExecutorSelection
+from .model_defaults import STATE_PATH
 from .git import git_argv, resolve_git_executable
 from .git_byte_consistency import GitByteConsistencyError, stabilize_candidate_newlines_before_verify
 from .minimum_test import file_hashes
@@ -499,6 +501,42 @@ def _observe_selector_from_events(events: list[dict], *, selection: ExecutorSele
     }, None
 
 
+def _strict_reasoning_json(data: str | bytes) -> Any:
+    """Decode reasoning evidence without ambiguous keys or non-finite numbers."""
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ValueError("non-finite JSON constant")
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
+    return json.loads(data, object_pairs_hook=unique_pairs,
+                      parse_constant=reject_constant, parse_float=finite_float)
+
+
+def _reasoning_model_state_sha256(repo: Path) -> str | None:
+    """Observe only the known quota state file; None denotes absence, not unknown."""
+    path = repo
+    for part in STATE_PATH.parts:
+        path = path / part
+        if is_link(path):
+            raise ValueError("REASONING_MODEL_STATE_INDIRECT")
+    try:
+        return _sha(path.read_bytes())
+    except FileNotFoundError:
+        return None
+
+
 def extract_reasoning_terminal(
     data: bytes, *, executor: str, selection: ExecutorSelection,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
@@ -521,7 +559,7 @@ def extract_reasoning_terminal(
             if not line:
                 continue
             try:
-                obj = json.loads(line)
+                obj = _strict_reasoning_json(line)
             except ValueError:
                 return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
             if not isinstance(obj, dict):
@@ -599,7 +637,7 @@ def extract_reasoning_terminal(
         }, None, None
     if executor == "antigravity":
         try:
-            event = json.loads(text_stream)
+            event = _strict_reasoning_json(text_stream)
         except ValueError:
             return None, "EXECUTION_UNKNOWN", "REASONING_TERMINAL_INVALID"
         if not isinstance(event, dict):
@@ -967,6 +1005,7 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
         status, error = problem or ("SOURCE_DRIFT", "WORKTREE_CHANGED_BETWEEN_INVOCATIONS")
         inv.update(status=status, error_code=error)
         return
+    model_state_before = _reasoning_model_state_sha256(repo) if reasoning_artifact else None
     if selection.executor == "antigravity":
         try:
             agy_input_dir = _new_agy_input_dir(repo)
@@ -1216,6 +1255,12 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
         inv["scope_valid"] = False
         inv["out_of_scope_files"] = list(after["changed_files"])
         problem = ("SCOPE_VIOLATION", "REASONING_SOURCE_MUTATED")
+    model_state_after = _reasoning_model_state_sha256(repo) if reasoning_artifact else None
+    if reasoning_artifact:
+        inv["model_state_sha256_before"] = model_state_before
+        inv["model_state_sha256_after"] = model_state_after
+        if problem is None and model_state_before != model_state_after:
+            problem = ("SCOPE_VIOLATION", "REASONING_MODEL_STATE_MUTATED")
     # A failed launch, OS permission error, timeout or interrupted child has
     # its own stronger boundary evidence. Stream parsing must not overwrite it.
     if (problem is None and agy_stream_enabled and inv["status"] not in (
@@ -1286,6 +1331,8 @@ def _run_invocation(*, repo: Path, output_dir: Path, invocation: dict,
             "source_base_sha": inv["source_base_sha"],
             "git_head_after": after["git_head_after"],
             "source_unchanged": True,
+            "model_state_sha256_before": model_state_before,
+            "model_state_sha256_after": model_state_after,
             "prompt_sha256": inv["instruction_sha256"],
             "requested_selector": {
                 "executor": selection.executor,
