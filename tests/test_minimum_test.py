@@ -2045,9 +2045,25 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     if v21:
         # V2.1 bounds imports to two edges. The schema reaches the A03
         # registration via briefs.py before it reaches any A03 source or test.
+        # The existing local Production journey consumes the bridge CLI:
+        # attended_worker -> bridge/cli -> either M05 source. This is a
+        # genuine two-edge source dependency, not generic CLI test fanout.
+        # These registered consumers all explicitly cover attended_worker.
+        bridge_cli = "src/ai_commerce/opportunity/bridge/cli.py"
+        attended_worker = "src/ai_commerce/production_runtime/attended_worker.py"
+        _assert_import_chain(real_tree.graph[0], [attended_worker, bridge_cli, path])
+        production_consumers = {
+            "a04-pulse-handoff", "b0-3", "b0-4", "b0-s", "b0-s3", "b0-s3b",
+            "bq-05a", "bq-05b0", "bq-05b1", "bq-06a",
+        }
+        assert production_consumers <= {
+            g.name for g in real_tree.groups if attended_worker in g.consumers
+            or attended_worker in g.paths
+        }
+        assert attended_worker in selected["affected_paths"]
         expected_v21 = {
             "a03", "a10", "cli", "production-orchestration", "wakehub-runtime",
-        }
+        } | production_consumers
         if path == producer:
             # The orchestrator is used by creative/v2.py, A04's registered
             # contract. The opportunity initializer re-exports briefs.py.
@@ -2067,7 +2083,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         assert selected["reason_codes"] == ["SCOPED_CONSUMER_CLOSURE"]
         # Generic CLI smoke imports and deeper creative/runtime consumers
         # are insufficient to select their owners in V2.1.
-        assert not {"a05", "a06", "a07", "a08", "a09", "a11", "a12", "b0-3", "bq-04a"} & set(
+        assert not {"a05", "a06", "a07", "a08", "a09", "a11", "a12", "bq-04a"} & set(
             selected["selected_groups"])
         for owner in ("a03", "a10", "production-orchestration", "wakehub-runtime"):
             entry = next(e for e in selected["groups"] if e["group"] == owner)
