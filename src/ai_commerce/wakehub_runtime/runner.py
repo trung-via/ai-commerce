@@ -196,8 +196,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
-    # GHA-R5 recovered source-only candidate with current legacy ingress; final cutover requires its exact pair.
-    ("34d870f584751574aefa59376ad1880f39c1048a", "94f92ea9006ab414beb71a229299d29bd6121caf"),
+    # GHA-R5 integrated label ingress and recovered personal producer; exact reviewed pair.
+    ("5f826e3bd3180b2d2a287c60ef7807b903b490af", "94f92ea9006ab414beb71a229299d29bd6121caf"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -258,8 +258,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
-    # GHA-R5 recovered source-only candidate with current legacy ingress; final cutover requires its exact pair.
-    ("34d870f584751574aefa59376ad1880f39c1048a", "94f92ea9006ab414beb71a229299d29bd6121caf"),
+    # GHA-R5 integrated label ingress and recovered personal producer; exact reviewed pair.
+    ("5f826e3bd3180b2d2a287c60ef7807b903b490af", "94f92ea9006ab414beb71a229299d29bd6121caf"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

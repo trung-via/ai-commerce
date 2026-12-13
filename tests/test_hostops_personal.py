@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "34d870f584751574aefa59376ad1880f39c1048a")
+        self.assertEqual(workflow, "5f826e3bd3180b2d2a287c60ef7807b903b490af")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -538,6 +538,44 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             bad["raw"] = encode(changed)
             cases.append(bad)
 
+        # Exercise the actual protected publisher with a fresh label event.
+        # Python resolver REST semantics have separate real source-owned tests;
+        # this harness checks the publisher's independent resolver invocation
+        # and its exact receipt binding, without any live GitHub or native call.
+        label_source = next(c for c in cases if c["name"] == "git_sync_main_OBSERVED" and c["accept"])
+        label_case = copy.deepcopy(label_source)
+        label_case["name"] = "labeled_write_verified"
+        label_case["ctx"]["eventName"] = "issues"
+        label_case["ctx"]["payload"]["action"] = "labeled"
+        label_case["ctx"]["payload"]["label"] = {"name": "hostops-execute"}
+        label_case["label_proof"] = label_case["ctx"]["payload"].pop("comment")
+        label_case["env"].update(GITHUB_EVENT_NAME="issues", HOSTOPS_LABEL_RECEIPT_FRESH="true")
+        label_case["expected"]["event_name"] = "issues"
+        label_case["raw"] = encode(label_case["expected"])
+        cases.append(label_case)
+        for fault in ("wrong_label", "missing_proof", "stale_receipt", "wrong_attempt",
+                      "fabricated_comment", "wrong_approval_id", "wrong_event"):
+            bad = copy.deepcopy(label_case)
+            bad.update(name="labeled_write_" + fault, accept=False,
+                       expected_error="INVALID_PUBLIC_LABEL_APPROVAL_PROOF")
+            if fault == "wrong_label":
+                bad["ctx"]["payload"]["label"]["name"] = "triage"
+            elif fault == "missing_proof":
+                bad["label_proof"] = None
+            elif fault == "stale_receipt":
+                bad["env"]["HOSTOPS_LABEL_RECEIPT_FRESH"] = "false"
+            elif fault == "wrong_attempt":
+                bad["env"]["GITHUB_RUN_ATTEMPT"] = "2"
+            elif fault == "fabricated_comment":
+                bad["ctx"]["payload"]["comment"] = copy.deepcopy(bad["label_proof"])
+            elif fault == "wrong_approval_id":
+                bad["label_proof"]["id"] = 99
+                bad["expected_error"] = "INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT"
+            elif fault == "wrong_event":
+                bad["raw"] = encode(dict(bad["expected"], event_name="issue_comment"))
+                bad["expected_error"] = "INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT"
+            cases.append(bad)
+
         harness = r"""
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const path = require('path');
@@ -554,6 +592,13 @@ const run = new AsyncFunction('require', 'context', 'github', 'core', 'process',
     const fakeRequire = name => name === 'fs' ? {
       lstatSync: p => ({isFile: () => true, nlink: 1, size: Buffer.byteLength(read(p), 'utf8')}),
       readFileSync: read,
+    } : name === 'child_process' && Object.prototype.hasOwnProperty.call(c,'label_proof') ? {
+      execFileSync: (exe,args,opts) => {
+        if (exe !== 'python' || !args[3].includes('resolve_verified_label_event') ||
+            JSON.stringify(JSON.parse(opts.input)) !== JSON.stringify(c.ctx.payload) ||
+            !c.label_proof) throw Error('unverified fixture');
+        return JSON.stringify(c.label_proof);
+      },
     } : require(name);
     await run(fakeRequire, c.ctx, {rest: {issues: {createComment: async row => posted.push(row)}}},
       {setFailed: code => errors.push(code)}, {env: c.env});
@@ -585,7 +630,7 @@ const run = new AsyncFunction('require', 'context', 'github', 'core', 'process',
                     self.assertEqual(json.loads(body), case["expected"])
                 else:
                     self.assertEqual(observed["posted"], [])
-                    self.assertEqual(observed["errors"], ["INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT"])
+                    self.assertEqual(observed["errors"], [case.get("expected_error", "INVALID_PUBLIC_BOUND_HOSTOPS_RECEIPT")])
 
     def test_invalid_output_and_missing_workflow_binding_stop_before_effect(self):
         mode = "write"
@@ -4098,7 +4143,11 @@ const script = fs.readFileSync(process.argv[2],'utf8');
         d5 = workflow.split("  hostops-d5-carrier:", 1)[1]
         assert "vars.HOSTOPS_D5_PROTECTED_ENABLE == 'REVIEWED'" in d5
         assert "github.actor == github.repository_owner" in d5
-        assert "github.event_name == 'issue_comment'" in d5
+        assert "github.event_name == 'issues' && github.event.action == 'labeled'" in d5
+        assert "github.event.label.name == 'hostops-execute' && github.run_attempt == 1" in d5
+        assert "  issue_comment:\n" not in workflow.split("\njobs:\n", 1)[0]
+        assert "context.payload.comment.body" not in d5
+        assert "prepare_event(json.load(sys.stdin))" in d5
         assert "startsWith(github.event.issue.title, '[HOSTOPS D5] ')" in d5
         assert "runs-on: [self-hosted, Windows, ai-commerce-hostops]" in d5
         assert "persist-credentials: false" in d5
