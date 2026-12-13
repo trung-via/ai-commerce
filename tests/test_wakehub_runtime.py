@@ -9651,12 +9651,8 @@ def test_project_ef02_frozen_reservations_stay_byte_identical_on_closure_and_all
     chrome_owned_result = r._registered_result(
         lambda: r._run_project_wake(SimpleNamespace(runtime=f.reopen(), stop=lambda: False),
                                     r.Result("HOLD", "CHROME_OWNED", "FIXTURE")))
-    expected_outcome = {
-        "pre_send": ("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED"),
-        "staged_draft": ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED"),
-        "send_reserved": ("HOLD", "PROJECT_DECISION_WAITING"),
-    }[kind]
-    assert (chrome_owned_result.status, chrome_owned_result.code) == expected_outcome
+    assert (chrome_owned_result.status, chrome_owned_result.code, chrome_owned_result.replayed) == (
+        "HOLD", "PROJECT_DECISION_WAITING", False)
     assert snapshot_frozen() == before_frozen
     with closing(sqlite3.connect(journal.path)) as db:
         # Never add a :resolved decision demand just to suppress a frozen reservation.
@@ -14461,7 +14457,8 @@ def test_exact_project_issue_composes_execution_coverage_preview_and_revalidatio
     assert len(pin_requests) == 1
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         r._write_project_wake(txn, packet, frozen, start=True, create_table=True)
-    assert r._run_project_wake(chrome, health).code == "CHROME_ABSENT"
+    assert r._run_project_wake(chrome, health) == r.Result(
+        "HOLD", "PROJECT_DECISION_WAITING", f.registration.evidence_type)
     assert len(pin_requests) == 1
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         assert txn.connection.execute("SELECT decision_id, packet_id, record FROM project_wakes").fetchall() == [
@@ -14872,7 +14869,7 @@ def project_diagnostic_receipt(journal, now):
 
 @pytest.mark.parametrize("project_issue_ingress", [r.cdp_doorbell._OWNER_PROJECT_ID], indirect=True)
 @pytest.mark.parametrize(("cold_history", "fault", "decoration", "historical_count"), [
-    (False, None, None, 18), (True, None, None, 19), (True, "staging", None, 19), (True, "resume", None, 19),
+    (False, None, None, 18), (True, None, None, 19), (True, "staging", None, 19), (True, "interrupted", None, 19),
     (True, "send-readback", None, 19),
     (True, None, "settling", 21), (True, None, "persistent", 21), (True, None, "conflict", 21),
     (True, None, "path", 23),
@@ -15044,6 +15041,7 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
 
     project_results = {}
     run_project = r._run_project_wake
+    interrupted_rows = None
     decision_id = None
     admit_at = 330 if fault else 390
     stage_error = r.Result("HOLD", "GITHUB_READ_RETRY_EXHAUSTED", f.registration.evidence_type)
@@ -15054,19 +15052,13 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
         return result
 
     def wait(seconds):
-        nonlocal decision_id
+        nonlocal decision_id, interrupted_rows
         assert seconds == 30
         if clock.now in failed_polls and clock.now < 540:
-            expected = stage_error
-            expected_connections = 0
-            if fault == "resume" and clock.now >= 420:
-                expected = r.Result("HOLD", "PROJECT_PINNED_DOCUMENT_RECONCILE_REQUIRED",
-                                    f.registration.evidence_type, replayed=True)
-                expected_connections = 1 + (clock.now - 420) // 60
-            assert project_results.get(clock.now) == expected
+            assert project_results.get(clock.now) == stage_error
             assert wake_rows()[:len(original)] == original
             assert not effects and not sent
-            assert len(connections) == expected_connections
+            assert not connections
             assert diagnostic_path.read_bytes() == historical_diagnostic
         if clock.now == 90:
             assert pages == [("desc", 1), ("asc", 1)]
@@ -15081,7 +15073,7 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
             decision_id = admitted_decision()
             if fault:
                 f.replies[issue["url"]] = dict(issue, state="closed")
-        if clock.now == 390 and fault == "resume":
+        if clock.now == 390 and fault == "interrupted":
             with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
                 demand = f.journal._read_decision_demand(txn.connection, decision_id)
                 packet = r._project_packet(txn, demand)
@@ -15092,9 +15084,10 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
                 saved = r._ProjectReservation(selection, "PRE_SEND", document=document, opening=True,
                                               browser=browser, payload_sha256=r.bytes_digest(request.canonical_bytes))
                 r._write_project_wake(txn, packet, saved, start=True)
+            interrupted_rows = wake_rows()
             f.replies[issue["url"]] = issue
         if fault and clock.now == 480:
-            if fault == "resume":
+            if fault == "interrupted":
                 page.url = selection.project_url
                 context.pages.append(page)
             else:
@@ -15113,27 +15106,35 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
         # The first two retry delays are 30 and 60 seconds. The third reaches
         # the 90-second cap, allowing the Issue lane to poll and admit new work.
         expected_polls = [0, 60, 120, 210, 300, 360, 420, 480, 540]
-        expected_polls += [630] if fault == "send-readback" else [600, 660]
+        expected_polls += [630] if fault in ("send-readback", "interrupted") else [600, 660]
         assert list(project_results) == ef02_polls == expected_polls
         assert len(pages) == 23 - len(expected_polls)
     else:
         assert list(project_results) == ef02_polls == list(range(0, 481, 60))
         assert len(pages) == 8
+    waiting = r.Result("HOLD", "PROJECT_DECISION_WAITING", f.registration.evidence_type)
+    if fault == "interrupted":
+        assert all(outcome == (stage_error if when in failed_polls else waiting)
+                   for when, outcome in project_results.items())
+        assert not connections and not effects and not sent and not reads and not diagnostic_writes
+        assert wake_rows(f.runtime().journal) == interrupted_rows
+        assert interrupted_rows[:-1] == original and interrupted_rows[-1][0] == decision_id
+        assert diagnostic_path.read_bytes() == historical_diagnostic
+        return
     delivered = project_results.pop(540 if fault else 420)
     if readback_failure:
         assert delivered == r.Result("UNKNOWN_EFFECT", readback_failure, f.registration.evidence_type)
     else:
         assert (delivered.status, delivered.code, delivered.replayed) == (
-            "UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, fault == "resume")
+            "UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
     for when, outcome in project_results.items():
         if when not in failed_polls:
-            assert (outcome.status, outcome.code, outcome.replayed) == (
-                "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", True)
+            assert outcome == waiting
     if fault != "send-readback":
         assert (final.status, final.code, final.replayed) == (
-            "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", True)
-    assert effects == (["stage", "click"] if fault == "resume" else ["load", "stage", "click"])
-    assert len(connections) == (4 if fault == "resume" else 2)
+            "HOLD", "PROJECT_DECISION_WAITING", False)
+    assert effects == ["load", "stage", "click"]
+    assert len(connections) == 2
     if fault == "send-readback":
         assert not reads
     elif readback_failure:
@@ -15151,8 +15152,7 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
     assert message.isascii() and len(message) <= 8192 and "://" not in message and "](" not in message
     assert manifest.keys() == {"authority", "receiver_retrieval", "execution_id", "decision_id", "checkpoint",
                                "packet_id", "context_sha256", "reservation_id", "target_sha256", "continuation"}
-    assert [value["decision_id"] for value in diagnostic_writes] == [manifest["decision_id"]] * (
-        4 if fault == "resume" else 2)
+    assert [value["decision_id"] for value in diagnostic_writes] == [manifest["decision_id"]] * 2
     diagnostic = diagnostic_writes[-1]
     native = diagnostic["phases"]["NATIVE_SEND"]
     if readback_failure:
@@ -15520,7 +15520,7 @@ def test_registered_tick_selects_one_owner_requested_issue_assessment(project_is
         assert r._project_request(db, f.registration, packet, frozen).canonical_bytes == message.encode("ascii")
 
     pin.issue["body"] += " changed"
-    assert f.run(1).code == "PROJECT_RESERVATION_SCOPE_CHANGED"
+    assert f.run(1).code == "PROJECT_DECISION_WAITING"
     assert len(displayed) == 1
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         assert txn.connection.execute("SELECT decision_id FROM decision_demands").fetchall() == [(decision_id,)]
@@ -16777,6 +16777,7 @@ def test_project_wake_excludes_record_only_unclassified_and_unresolved_lineage(p
                                   "no-effect", "pre-send-crash"])
 def test_project_wake_resumes_same_pre_send_reservation_after_hold_or_restart(project_wake, fault):
     f = project_wake
+    assert not f.registration.project_only
     f.save()
     if fault == "pre-send-crash":
         f.state.send_fault = fault
@@ -16968,6 +16969,7 @@ def test_project_wake_recovery_checks_chrome_generation_and_fresh_cdp_surface(
 @pytest.mark.parametrize("fault", ["disconnected", "send-crash"])
 def test_project_wake_preserves_frozen_possible_send_and_independent_demand_progresses(project_wake, fault):
     f = project_wake
+    assert not f.registration.project_only
 
     def original_record():
         with closing(sqlite3.connect(f.journal.path)) as db:
@@ -17135,8 +17137,8 @@ def test_project_queue_clear_preserves_history_and_delivers_post_clear_demand_on
     assert_idle()
     assert history() == original
 
-    successor = replace(possible_send, revision="after-clear")
-    journal.record_decision_demand(registration, successor, principal=owner)
+    for prior in (demand, possible_send):
+        journal.record_decision_demand(registration, replace(prior, revision="after-clear"), principal=owner)
     assert_idle()
     fresh = replace(demand, obligation="post-clear-notification")
     journal.record_decision_demand(registration, fresh, principal=owner)
@@ -17168,6 +17170,99 @@ def test_project_queue_clear_preserves_history_and_delivers_post_clear_demand_on
     assert len(clicked) == 1
     assert json.loads(current["project_wakes"][-1][-1])["phase"] == "UI_TURN_OBSERVED"
     assert all(current[table][:len(rows)] == rows for table, rows in original.items())
+
+
+@pytest.mark.parametrize("fault", ["crash", "before-open", "before-capture", "before-stage", "no-effect", "unknown"])
+def test_project_only_reservation_consumes_one_attempt(project_wake, request, monkeypatch, fault):
+    monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
+    f = request.getfixturevalue("synthetic_project_activation")
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    journal, registration, owner = runtime.journal, runtime.registration, runtime.principal
+    assert registration.project_only and runtime.project.direct_project
+    demand = _seed_offline_project_demand(runtime, project_wake)
+    journal.record_decision_demand(registration, demand, principal=owner)
+    attempts = []
+
+    def connect(endpoint):
+        attempts.append(endpoint)
+        if len(attempts) == 1 and fault == "crash":
+            raise SimulatedWakeHubCrash()
+        return nullcontext(object())
+
+    def ui(adapter, *, capture=None, before_open=None, before_stage=None, before_send=None, **kwargs):
+        failure = r.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+        if capture is not None:
+            if len(attempts) > 1 or fault == "before-open":
+                return failure
+            before_open()
+            if fault == "before-capture":
+                return failure
+            capture(r.cdp_doorbell.LocalUISurface(digest(demand.decision_id), 1900, ()))
+            return r.cdp_doorbell.LocalUISendResult("READY")
+        if fault == "before-stage":
+            return failure
+        before_stage()
+        before_send()
+        return r.cdp_doorbell.LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=fault == "unknown")
+
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    chrome._operational_custody = lambda: None
+    chrome.sender.adapter.inventory = SimpleNamespace(_browser=connect)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED"
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", ui)
+    outage = r.Result("HOLD", "CHROME_OBSERVATION_UNKNOWN", registration.evidence_type)
+    assert r._run_project_wake(chrome, outage) == outage
+    if fault == "crash":
+        def interrupt_before_write(*args, **kwargs):
+            raise SimulatedWakeHubCrash()
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(r, "_write_project_wake", interrupt_before_write)
+            with pytest.raises(SimulatedWakeHubCrash):
+                r._run_project_wake(chrome, health)
+    with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+    assert not attempts
+    if fault == "crash":
+        with pytest.raises(SimulatedWakeHubCrash):
+            r._run_project_wake(chrome, health)
+    else:
+        code = "PROJECT_CDP_UNAVAILABLE" if fault in ("no-effect", "unknown") else "PROJECT_SURFACE_UNVERIFIED"
+        assert r._run_project_wake(chrome, health) == r.Result(
+            "UNKNOWN_EFFECT" if fault == "unknown" else "HOLD", code, registration.evidence_type)
+    assert len(attempts) == 1
+    journal.record_decision_demand(registration, replace(demand, revision="successor"), principal=owner)
+    with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+        decision, raw = db.execute("SELECT decision_id, record FROM project_wakes").fetchone()
+        assert decision == demand.decision_id
+        assert json.loads(raw)["phase"] == ("SEND_RESERVED" if fault == "unknown" else "PRE_SEND")
+        assert not list(r._unreserved_project_demands(db, True, project_only=True))
+    before = journal.path.read_bytes()
+    restarted = r._compose_supervisor_chrome(r._read_runtime_config(f.config, f.root), lambda: False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("retired attempt reached scheduling or browser custody")
+
+    monkeypatch.setattr(r, "_unfinished_project_wakes", forbidden)
+    waiting = r.Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
+    with monkeypatch.context() as idle:
+        idle.setattr(r.Journal, "locked", forbidden)
+        idle.setattr(r._SupervisorChrome, "_route_snapshot", forbidden)
+        for supervisor in (chrome, restarted):
+            assert r._run_project_wake(supervisor, health) == waiting
+    assert len(attempts) == 1 and journal.path.read_bytes() == before
+
+    independent = replace(demand, obligation="independent-review")
+    journal.record_decision_demand(registration, independent, principal=owner)
+    assert r._run_project_wake(chrome, health) == r.Result(
+        "HOLD", "PROJECT_SURFACE_UNVERIFIED", registration.evidence_type)
+    assert r._run_project_wake(chrome, health) == waiting
+    assert len(attempts) == 2
+    with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+        rows = dict(db.execute("SELECT decision_id, record FROM project_wakes"))
+        assert set(rows) == {decision, independent.decision_id} and rows[decision] == raw
 
 
 @pytest.mark.parametrize("historical_count", [0, 14, 15])
@@ -17217,22 +17312,22 @@ def test_project_wake_frozen_staged_draft_is_silent_and_fresh_work_progresses(
     assert json.loads(original[-1][3])["native_staging"]
     diagnostic_path = journal.path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
     diagnostic = diagnostic_path.read_bytes()
-    expected = ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED")
+    expected = r.Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("Frozen Project work reached a write lock, Chrome, or diagnostics")
 
-    def assert_silent(chrome, health, *, read_only=True):
+    def assert_silent(chrome, health):
         journal_bytes = journal.path.read_bytes()
         with monkeypatch.context() as idle:
-            if read_only:
-                idle.setattr(r.Journal, "locked", forbidden)
+            idle.setattr(r.Journal, "locked", forbidden)
+            idle.setattr(r, "_unfinished_project_wakes", forbidden)
             idle.setattr(r._SupervisorChrome, "_route_snapshot", forbidden)
             idle.setattr(r._SupervisorChrome, "demand", forbidden)
             idle.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
             idle.setattr(r._ProjectWakeDiagnostic, "_publish", forbidden)
             result = r._run_project_wake(chrome, health)
-        assert (result.status, result.code) == expected and result.replayed
+        assert result == expected
         assert custody() == original and diagnostic_path.read_bytes() == diagnostic
         assert journal.path.read_bytes() == journal_bytes
 
@@ -17248,7 +17343,7 @@ def test_project_wake_frozen_staged_draft_is_silent_and_fresh_work_progresses(
     assert_silent(chrome, health)
 
     journal.record_decision_demand(registration, successor, principal=owner)
-    assert_silent(chrome, health, read_only=False)
+    assert_silent(chrome, health)
     journal.record_decision_demand(registration, independent, principal=owner)
     effects = []
     independent_chat = selection.project_url.replace("/project", "/c/00000000-0000-0000-0000-000000000099")
@@ -17273,10 +17368,14 @@ def test_project_wake_frozen_staged_draft_is_silent_and_fresh_work_progresses(
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", ui)
     assert r._run_project_wake(chrome, health).code == r._UI_TURN_OBSERVED
     idle = r._run_project_wake(chrome, health)
-    assert (idle.status, idle.code) == expected and idle.replayed
+    assert idle == expected
     final = custody()
     assert final[:-1] == original and final[-1][0] == independent.decision_id
     assert effects == ["open", "stage", "click"]
+    revision = replace(independent, revision="after-completion")
+    journal.record_decision_demand(registration, revision, principal=owner)
+    with journal._registered_snapshot(registration, owner) as (db, _, _, _):
+        assert list(r._unreserved_project_demands(db, True, project_only=True)) == [(revision.decision_id,)]
 
 
 def test_project_wake_changed_pre_send_packet_freezes_original_reservation(project_wake):
@@ -18524,7 +18623,7 @@ def test_direct_project_native_click_progresses_beside_twenty_three_historical_u
         idle_only.setattr(r.Journal, "locked", lambda *_a, **_k: pytest.fail("idle acquired the journal write lock"))
         idle_only.setattr(r, "_project_request", lambda *_a, **_k: pytest.fail("idle reconstructed a wake payload"))
         idle = r._run_project_wake(restarted, health)
-    assert (idle.status, idle.code, idle.replayed) == ("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", True)
+    assert (idle.status, idle.code, idle.replayed) == ("HOLD", "PROJECT_DECISION_WAITING", False)
     assert len(browser_connects) == connects_after and click_attempts == ["click"]
     assert raw_rows() == all_rows and reopened.journal.path.read_bytes() == before
 
