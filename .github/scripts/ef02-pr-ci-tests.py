@@ -126,11 +126,11 @@ def registry_extension_tests(root: Path, base: str) -> tuple[str, ...] | None:
 
 
 def pytest_command(files: tuple[str, ...], workers: int) -> tuple[str, ...]:
-    """Hosted CI only. The self-hosted EF02 -n12 profiles are unchanged."""
+    """Hosted CI uses node-level load balancing; EF02 -n12 profiles are unchanged."""
     if type(workers) is not int or workers not in HOSTED_WORKERS:
         raise ValueError("UNAPPROVED_HOSTED_WORKER_COUNT")
     return (sys.executable, "-m", "pytest", *files, "-q",
-            *(("-n", str(workers), "--dist", "loadfile") if workers else ()))
+            *(("-n", str(workers), "--dist", "load") if workers else ()))
 
 
 def changed_paths(root: Path, base: str) -> tuple[set[str], bool]:
@@ -432,8 +432,7 @@ def fast_contract_preflight() -> int:
         print("MT01_PREFLIGHT_HOLD=NO_SELECTED_TEST", flush=True)
         return 3
     print("MT01_PREFLIGHT_TARGETS=" + json.dumps(targets), flush=True)
-    argv = [sys.executable, "-m", "pytest", *targets, "-q", "-n", "4",
-            "--dist", "loadfile"]
+    argv = pytest_command(targets, 4)
     return subprocess.call(argv, cwd=ROOT)
 
 
