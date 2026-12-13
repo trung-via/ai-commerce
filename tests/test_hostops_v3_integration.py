@@ -351,7 +351,27 @@ def test_hostops_v3_issue_queue_is_retired_and_personal_is_only_active_route():
     assert "[HOSTOPS WRITE] " in ingress
     assert "APPROVE WRITE #" in ingress
     assert "github.event.repository.full_name == 'trung-via/ai-commerce'" in ingress
-    assert "github.event.comment.user.login == github.repository_owner" in ingress
+    # R5 replaces comment-triggered execution with an owner-only, one-shot label
+    # signal; the original owner approval remains independently verified in source.
+    triggers = ingress.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    assert "  issues:\n    types: [opened, labeled]" in triggers
+    assert "issue_comment:" not in triggers
+    personal = ingress.split("\n  hostops-personal:", 1)[1].split("\n  hostops-d5-carrier:", 1)[0]
+    gate = personal.split("\n    runs-on:", 1)[0]
+    assert "github.actor == github.repository_owner &&" in gate
+    read_gate, write_gate = gate.split("||", 1)
+    assert "github.event_name == 'issues' &&" in read_gate
+    assert "github.event.action == 'opened' &&" in read_gate
+    assert "github.event.issue.user.login == github.repository_owner &&" in read_gate
+    assert "startsWith(github.event.issue.title, '[HOSTOPS READ] ')" in read_gate
+    assert "github.event_name == 'issues' &&" in write_gate
+    assert "github.event.action == 'labeled' &&" in write_gate
+    assert "github.event.label.name == 'hostops-execute' &&" in write_gate
+    assert "github.run_attempt == 1 &&" in write_gate
+    assert "github.event.issue.user.login == github.repository_owner &&" in write_gate
+    assert "startsWith(github.event.issue.title, '[HOSTOPS WRITE] ')" in write_gate
+    assert "resolve_verified_label_event(event) if labeled else None" in personal
+    assert "resolve_verified_label_event(json.load(sys.stdin)).approval_comment" in personal
 
 
 def _v4_fixture(h):
