@@ -16681,6 +16681,12 @@ class GhaR5VerifiedLabelTests(unittest.TestCase):
             "label": {"name": hostops.HOSTOPS_EXECUTE_LABEL}, "created_at": cls.LABELED_AT,
         }
         replies = {
+            f"{repo_api}/issues/2352": {
+                "number": 2352, "url": f"{repo_api}/issues/2352", "repository_url": repo_api,
+                "state": "closed", "pull_request": {
+                    "url": f"{repo_api}/pulls/2352", "merged_at": "2026-12-13T00:59:59Z",
+                },
+            },
             issue_url: copy.deepcopy(issue),
             f"{issue_url}/events?per_page=100": [label_ev],
             f"{issue_url}/comments?per_page=100": [approval],
@@ -17068,7 +17074,25 @@ class GhaR5VerifiedLabelTests(unittest.TestCase):
         def mutate_hybrid_comment_in_labeled_event(ev, rep, env):
             ev["comment"] = {"id": 8417, "body": "APPROVE WRITE #417", "user": copy.deepcopy(ev["sender"])}
 
+        def mutate_pre_cutover(ev, rep, env):
+            rep[f"https://api.github.com/repos/{hostops.REPO}/issues/2352"]["pull_request"]["merged_at"] = "2026-12-13T01:00:01Z"
+
+        def mutate_equal_cutover(ev, rep, env):
+            rep[f"https://api.github.com/repos/{hostops.REPO}/issues/2352"]["pull_request"]["merged_at"] = self.ISSUE_CREATED
+
+        def mutate_unmerged_cutover(ev, rep, env):
+            cutover = rep[f"https://api.github.com/repos/{hostops.REPO}/issues/2352"]
+            cutover["state"] = "open"
+            cutover["pull_request"]["merged_at"] = None
+
+        def mutate_cutover_unavailable(ev, rep, env):
+            rep[f"https://api.github.com/repos/{hostops.REPO}/issues/2352"] = URLError("network down")
+
         cases = (
+            make_case("pre_cutover_no_receipt", mutate_pre_cutover),
+            make_case("equal_second_cutover", mutate_equal_cutover),
+            make_case("unmerged_cutover", mutate_unmerged_cutover),
+            make_case("cutover_unavailable", mutate_cutover_unavailable),
             make_case("ordinary_label", mutate_ordinary_label),
             make_case("noncommand_title", mutate_noncommand_title),
             make_case("read_title", mutate_read_title),

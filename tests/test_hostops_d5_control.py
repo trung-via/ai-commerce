@@ -1151,6 +1151,12 @@ def _d5_labeled_fixture(signed_envelope, *, number=446, issue_body="D5 operator 
         "created_at": "2026-12-13T01:02:00Z",
     }
     replies = {
+        f"{repo_api}/issues/2352": {
+            "number": 2352, "url": f"{repo_api}/issues/2352", "repository_url": repo_api,
+            "state": "closed", "pull_request": {
+                "url": f"{repo_api}/pulls/2352", "merged_at": "2026-12-13T00:59:59Z",
+            },
+        },
         issue_url: json.loads(json.dumps(issue)),
         f"{issue_url}/events?per_page=100": [label_ev],
         f"{issue_url}/comments?per_page=100": [comment],
@@ -1223,6 +1229,9 @@ def test_gha_r5_d5_labeled_invalid_signature_still_blocks_without_native_effect(
 
 @pytest.mark.parametrize("case", [
     "body_only_without_signed_comment",
+    "pre_cutover_no_receipt",
+    "equal_second_cutover",
+    "unmerged_cutover",
     "ordinary_label",
     "non_d5_title",
     "pull_request",
@@ -1255,6 +1264,14 @@ def test_gha_r5_d5_labeled_negative_matrix_rejects_before_effect(enrolled, monke
     if case == "body_only_without_signed_comment":
         replies[issue_url]["comments"] = 0
         replies[f"{issue_url}/comments?per_page=100"] = []
+    elif case in ("pre_cutover_no_receipt", "equal_second_cutover", "unmerged_cutover"):
+        cutover = replies["https://api.github.com/repos/trung-via/ai-commerce/issues/2352"]
+        cutover["pull_request"]["merged_at"] = (
+            "2026-12-13T01:00:01Z" if case == "pre_cutover_no_receipt"
+            else raw_event["issue"]["created_at"] if case == "equal_second_cutover" else None
+        )
+        if case == "unmerged_cutover":
+            cutover["state"] = "open"
     elif case == "ordinary_label":
         raw_event["label"]["name"] = "triage"
         raw_event["issue"]["labels"] = [{"name": "triage"}]

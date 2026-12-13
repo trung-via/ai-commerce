@@ -20058,6 +20058,12 @@ def _stage_labeled_hostops_write(f, bound, receipt):
     issue = bound.issue
     issue["labels"] = [{"name": "hostops-execute"}]
     root = "https://api.github.com/repos/trung-via/ai-commerce"
+    f.replies[f"{root}/issues/2352"] = {
+        "number": 2352, "url": f"{root}/issues/2352", "repository_url": root,
+        "state": "closed", "pull_request": {
+            "url": f"{root}/pulls/2352", "merged_at": "2026-12-04T00:00:00Z",
+        },
+    }
     label_event = {
         "id": 9801, "url": f"{root}/issues/events/9801", "event": "labeled",
         "actor": {"id": 301941572, "login": "trung-via", "type": "User"},
@@ -20109,6 +20115,9 @@ def test_gha_r5_bound_hostops_receipt_accepts_verified_labeled_write_and_legacy_
     ("write_issues_opened_title", "HOSTOPS_RUN_UNPROVEN"),
     ("write_comment_labeled_title", "HOSTOPS_RUN_UNPROVEN"),
     ("read_labeled_title", "HOSTOPS_RUN_UNPROVEN"),
+    ("pre_cutover_no_receipt", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("equal_second_cutover", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("unmerged_cutover", "HOSTOPS_APPROVAL_UNPROVEN"),
     ("missing_label_on_issue", "HOSTOPS_APPROVAL_UNPROVEN"),
     ("label_removed_readded", "HOSTOPS_APPROVAL_UNPROVEN"),
     ("label_added_twice", "HOSTOPS_APPROVAL_UNPROVEN"),
@@ -20142,6 +20151,14 @@ def test_gha_r5_bound_hostops_labeled_receipt_rejects_mismatches_and_unproven_hi
             receipt.run["display_title"] = f"{bound.issue['title']} (#{bound.issue['number']}, created)"
         elif fault == "write_issues_opened_title":
             receipt.run["display_title"] = f"{bound.issue['title']} (#{bound.issue['number']}, opened)"
+        elif fault in ("pre_cutover_no_receipt", "equal_second_cutover", "unmerged_cutover"):
+            cutover = f.replies[f"{root}/issues/2352"]
+            cutover["pull_request"]["merged_at"] = (
+                "2026-12-06T00:00:00Z" if fault == "pre_cutover_no_receipt"
+                else bound.issue["created_at"] if fault == "equal_second_cutover" else None
+            )
+            if fault == "unmerged_cutover":
+                cutover["state"] = "open"
         elif fault == "missing_label_on_issue":
             bound.issue["labels"] = []
         elif fault == "label_removed_readded":

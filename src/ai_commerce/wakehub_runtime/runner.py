@@ -197,7 +197,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
     # GHA-R5 integrated label ingress and recovered personal producer; exact reviewed pair.
-    ("5f826e3bd3180b2d2a287c60ef7807b903b490af", "94f92ea9006ab414beb71a229299d29bd6121caf"),
+    ("5f826e3bd3180b2d2a287c60ef7807b903b490af", "49a27e23ca2b0898949e4d430deaf6fb2062c376"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -259,7 +259,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
     # GHA-R5 integrated label ingress and recovered personal producer; exact reviewed pair.
-    ("5f826e3bd3180b2d2a287c60ef7807b903b490af", "94f92ea9006ab414beb71a229299d29bd6121caf"),
+    ("5f826e3bd3180b2d2a287c60ef7807b903b490af", "49a27e23ca2b0898949e4d430deaf6fb2062c376"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -1955,8 +1955,12 @@ class GitHubIssueCreatedSource:
     def _verify_bound_hostops_label_history(self, root: str, issue: dict, approval_id: int,
                                             approval_time: str, receipt_comment_id: int) -> float:
         code = "HOSTOPS_APPROVAL_UNPROVEN"
+        from ai_commerce.hostops_v3.personal import _HOSTOPS_LABEL_CUTOVER_ISSUE, _label_issue_after_cutover
+
         number = issue["number"]
         issue_url = issue["url"]
+        cutover = self._get(f"{root}/issues/{_HOSTOPS_LABEL_CUTOVER_ISSUE}")
+        _require(_label_issue_after_cutover(cutover, issue["created_at"]), code)
         labels = issue.get("labels")
         _require(type(labels) is list and any(type(item) is dict and item.get("name") == _HOSTOPS_EXECUTE_LABEL
                                               for item in labels), code)

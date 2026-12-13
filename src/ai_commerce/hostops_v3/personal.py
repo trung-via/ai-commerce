@@ -45,6 +45,8 @@ SCHEMA = "ai-commerce.personal-hostops.v1"
 READ_TITLE = "[HOSTOPS READ] "
 WRITE_TITLE = "[HOSTOPS WRITE] "
 HOSTOPS_EXECUTE_LABEL = "hostops-execute"
+# Immutable cutover: the actual merge of the PR removing the legacy comment trigger.
+_HOSTOPS_LABEL_CUTOVER_ISSUE = 2352
 _HOSTOPS_D5_TITLE = "[HOSTOPS D5] "
 _HOSTOPS_PERSONAL_RECEIPT_PREFIX = "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n"
 _HOSTOPS_D5_RECEIPT_PREFIX = "AI_COMMERCE_D5_RESULT_V1\n"
@@ -238,6 +240,24 @@ def _parse_github_timestamp(value, *, code="LABEL_HISTORY_UNPROVEN") -> float:
         deny(code)
 
 
+def _label_issue_after_cutover(cutover, issue_created_at) -> bool:
+    """Use GitHub's actual merge timestamp, never a guessed deployment date."""
+    root = f"https://api.github.com/repos/{REPO}"
+    number = _HOSTOPS_LABEL_CUTOVER_ISSUE
+    if (type(cutover) is not dict or cutover.get("number") != number
+            or cutover.get("url") != f"{root}/issues/{number}"
+            or cutover.get("repository_url") != root or cutover.get("state") != "closed"):
+        return False
+    pr = cutover.get("pull_request")
+    if type(pr) is not dict or pr.get("url") != f"{root}/pulls/{number}":
+        return False
+    try:
+        # Reject the entire equal-second boundary: GitHub timestamps have second resolution.
+        return _parse_github_timestamp(issue_created_at) > _parse_github_timestamp(pr.get("merged_at"))
+    except Denied:
+        return False
+
+
 def _canonical_event_digest(event) -> str:
     try:
         encoded = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -384,6 +404,11 @@ def resolve_verified_label_event(
             or rest_issue.get("created_at") != issue_created_at
             or not _has_execute_label(rest_issue.get("labels"))):
         deny("ISSUE_STATE_OR_DRIFT_DENIED")
+    # A legacy comment WRITE may have acted without a public receipt. Never admit
+    # a first label on a pre-cutover issue, even when its current history looks fresh.
+    cutover = fetch(f"{repo_api_url}/issues/{_HOSTOPS_LABEL_CUTOVER_ISSUE}")
+    if not _label_issue_after_cutover(cutover, issue_created_at):
+        deny("LABEL_CUTOVER_UNPROVEN_OR_LEGACY_ISSUE")
     comments_count = rest_issue.get("comments")
     if type(comments_count) is not int or not 1 <= comments_count < _LABEL_HISTORY_LIMIT:
         deny("APPROVAL_HISTORY_UNPROVEN")
