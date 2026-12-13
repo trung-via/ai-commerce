@@ -78,7 +78,7 @@ def hold(c, **kwargs):
     return result
 
 
-def test_wait_brain_actual_a06_q4_closed_deterministic_readonly(journey, record_property):
+def test_wait_brain_actual_a06_q4_closed_deterministic_readonly(journey, record_property, monkeypatch):
     c = journey
     before = snapshot(c)
     # A separate audited Python process opens the actual retained native output.
@@ -124,8 +124,19 @@ def test_wait_brain_actual_a06_q4_closed_deterministic_readonly(journey, record_
     assert value["q5"]["choice"] in {"HOLD", "KEEP_ORIGINAL", "RETURN_TO_BRAIN"}
     assert value["limits"]["T3"] == value["limits"]["human_calibration"] == "NOT_RUN"
     assert value["flags"] == bridge.FLAGS
-    assert inspect(c).raw == result.raw
-    assert bridge.recheck_sidecar(result.raw, str(c["session"])).raw == result.raw
+    # Both independent native observations must verify exactly once at
+    # HANDOFF (including export) and again at FINAL_LOCK. No cached decode.
+    calls = []
+    actual_verified = handoff.verified
+    def observed_verified(*args, **kwargs):
+        calls.append(True)
+        return actual_verified(*args, **kwargs)
+    with monkeypatch.context() as mp:
+        mp.setattr(handoff, "verified", observed_verified)
+        assert inspect(c).raw == result.raw
+        assert len(calls) == 2
+        assert bridge.recheck_sidecar(result.raw, str(c["session"])).raw == result.raw
+        assert len(calls) == 4
     assert before == snapshot(c)
     assert count(c, "render_call") == count(c, "native_run_call") == 1
     events = audit(c)

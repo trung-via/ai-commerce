@@ -349,8 +349,10 @@ def _observe(session_path, sample):
             _need(attempts == {r["attempt_id"] for r in rows if r["phase"] == "RESULT"})
             _need(any(r["command"] == "run" and r["phase"] == "RESULT" and r["outcome"] == "PASS" for r in rows))
         with _stage("HANDOFF"):
-            receipt, packet, proof = handoff.verified(root, directive, intent)
-            handoff.check_existing(session, root, directive, intent)
+            # check_existing verifies the native journey before comparing the
+            # exact export bytes. Use that verified result inside this frozen
+            # session; FINAL_LOCK still independently reopens the source.
+            receipt, packet, proof = handoff.check_existing(session, root, directive, intent)
             record, artifact = receipt.to_dict(), proof["local_artifact"]
             _need(record["state"] == "WAIT_BRAIN" and record["effect"]["status"] == "NONE"
                   and record["brain_decision"] is None and proof["source_origin"] == "LOCAL_IMPORT")
