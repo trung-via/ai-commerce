@@ -15590,7 +15590,8 @@ def test_registered_tick_keeps_historical_unclassified_issue_and_binding(project
 
 
 @pytest.mark.parametrize("prior", ["PENDING_INTENT", "UNKNOWN"])
-def test_registered_tick_admits_exact_project_issue_and_updates_continuity(project_issue_supervisor, monkeypatch, prior):
+@pytest.mark.parametrize("labeled", [False, True])
+def test_registered_tick_admits_exact_project_issue_and_updates_continuity(project_issue_supervisor, monkeypatch, prior, labeled):
     f = project_issue_supervisor
     parent = f.bind(number=1944)
     demand = parent.submit(request_decision=True)
@@ -15620,12 +15621,14 @@ def test_registered_tick_admits_exact_project_issue_and_updates_continuity(proje
     if prior == "UNKNOWN":
         with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _), txn.execution_write() as db:
             db.execute("UPDATE decision_outbox SET state=? WHERE operation_id=?", (prior, pin.intent.operation_id))
-    receipt = f.publish(pin, current_source=True)
+    receipt = f.publish(pin, current_source=not labeled, composed_source=labeled)
+    if labeled:
+        _stage_labeled_hostops_write(f, pin, receipt)
     del receipt.job["run_attempt"]  # The attempt-scoped REST example omits this field.
     f.calls.clear()
     expected = r._ISSUE_ACCEPTED if prior == "PENDING_INTENT" else "HOSTOPS_RECEIPT_UNCLASSIFIED"
     assert f.run().code == expected
-    assert len(f.calls) == 10 and receipt.public["url"] in f.calls
+    assert len(f.calls) == (13 if labeled else 10) and receipt.public["url"] in f.calls
     outbox, = f.outbox(pin.execution_id)
     assert outbox["state"] == ("OBSERVED_COMPLETION" if prior == "PENDING_INTENT" else "UNKNOWN")
     assert outbox["receipt_sha256"] == r.bytes_digest(receipt.public["body"].encode("ascii"))
@@ -20098,7 +20101,10 @@ def test_gha_r5_bound_hostops_receipt_accepts_verified_labeled_write_and_legacy_
     receipt = f.publish(bound, composed_source=(mode != "legacy_write"))
     if mode == "labeled_write":
         _stage_labeled_hostops_write(f, bound, receipt)
+    f.calls.clear()
     admitted = bound.submit(receipt_comment_id=703)
+    if mode == "labeled_write":
+        assert len(f.calls) == (12 if operation == r._HOSTOPS_SYNC else 11)
     assert admitted.classification == "RECORD_ONLY" and admitted.receipt_sha256
     if write:
         assert admitted.operation == replace(bound.intent, state="OBSERVED_COMPLETION")

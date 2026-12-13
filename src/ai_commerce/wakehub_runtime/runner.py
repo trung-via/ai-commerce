@@ -8284,7 +8284,7 @@ class _OwnerDecisionAuthority:
     def project_issue_source(self, *, eligibility: bool = False,
                              discover_receipt: bool = False) -> GitHubIssueCreatedSource:
         self.project_issue_scope()
-        reads = 2 if eligibility else 12 if discover_receipt else 11
+        reads = 2 if eligibility else 13 if discover_receipt else 12
         return GitHubIssueCreatedSource(
             None, token=_issue_read_token(self.registration), read_budget=GitHubReadBudget(
                 max_reads=reads, max_seconds=6 if eligibility else 60, max_attempts=1),
