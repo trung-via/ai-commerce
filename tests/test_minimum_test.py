@@ -2042,6 +2042,14 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         assert local["binding"]["argv"] == current["mt01-a10-m02-tests"]
         assert local["binding"]["argv"] == ["python", "-m", "pytest", M02_TEST, "-q", "-n", "12"]
 
+    # HOV-01 registers the shared CLI as an explicit consumer. Both planners
+    # must retain this owner when that CLI is in the actual M05 impact closure.
+    cli_path = "src/ai_commerce/cli.py"
+    observability = next(g for g in real_tree.groups if g.name == "observability")
+    assert cli_path in observability.consumers
+    assert cli_path in selected["affected_paths"]
+    assert "tests/test_hov01_observability.py" in observability.tests
+
     if v21:
         # V2.1 bounds imports to two edges. The schema reaches the A03
         # registration via briefs.py before it reaches any A03 source or test.
@@ -2062,7 +2070,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         }
         assert attended_worker in selected["affected_paths"]
         expected_v21 = {
-            "a03", "a10", "cli", "production-orchestration", "wakehub-runtime",
+            "a03", "a10", "cli", "observability", "production-orchestration", "wakehub-runtime",
         } | production_consumers
         if path == producer:
             # The orchestrator is used by creative/v2.py, A04's registered
@@ -2105,7 +2113,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         "bq-01a", "bq-01b", "bq-02a", "bq-02b", "bq-03a", "bq-03b", "bq-04a",
         "bq-04b", "bq-05a", "bq-05b0", "bq-05b1", "bq-06a", "bq-06b", "cli",
         "ef02-scope", "ef02-wake", "hostops-d5-control",
-        "hostops-ef02-attempt-reconcile", "hostops-personal", "production-orchestration",
+        "hostops-ef02-attempt-reconcile", "hostops-personal", "observability", "production-orchestration",
         "wakehub-cdp-native", "wakehub-g2-native", "wakehub-g2-private-broker",
         "wakehub-g3-native-enrollment", "wakehub-runtime",
     }
@@ -3820,9 +3828,14 @@ def test_pr_ci_real_a12_component_can_select_narrow_test_files(pr_ci_module, rea
     assert v21.mode == "AFFECTED"
     assert v21.reason_codes == ("SCOPED_CONSUMER_CLOSURE",)
     assert v21.missing_mapping == ()
-    expected_v21_groups = ("a12", "a13", "a14-e04", "a16", "b4-feed-readiness", "cli")
+    expected_v21_groups = ("a12", "a13", "a14-e04", "a16", "b4-feed-readiness", "cli", "observability")
     assert v21.selected_groups == expected_v21_groups
     by_name = {group.name: group for group in real_tree.groups}
+    # HOV-01 explicitly registers the shared CLI; this is not arbitrary
+    # test-only fanout. Keep the exact narrow owner set and profile checks.
+    assert "src/ai_commerce/cli.py" in v21.affected_paths
+    assert "src/ai_commerce/cli.py" in by_name["observability"].consumers
+    assert "tests/test_hov01_observability.py" in by_name["observability"].tests
     expected_v21_tests = tuple(sorted({
         test for name in expected_v21_groups for test in by_name[name].tests
     }))
