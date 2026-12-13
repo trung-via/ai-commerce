@@ -16482,5 +16482,485 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
     assert result.returncode == 0, result.stderr
 
 
+class GhaR5VerifiedLabelTests(unittest.TestCase):
+    REPO_ID = 1435558901
+    OWNER_ID = 301941572
+    SHA = "a" * 40
+    ISSUE_CREATED = "2026-12-13T01:00:00Z"
+    APPROVED_AT = "2026-12-13T01:01:00Z"
+    LABELED_AT = "2026-12-13T01:02:00Z"
+    SYNC_PARAMS = {"expected_local_sha": "b" * 40, "target_sha": "c" * 40}
+
+    @classmethod
+    def make_fixture(cls, operation="git_sync_main", parameters=None, *, number=417, issue_id=9417,
+                     comment_id=8417, label_event_id=7417, attempt="1", title=None):
+        if parameters is None:
+            parameters = cls.SYNC_PARAMS if operation == "git_sync_main" else {}
+        repo_api = f"https://api.github.com/repos/{hostops.REPO}"
+        issue_url = f"{repo_api}/issues/{number}"
+        owner = {"id": cls.OWNER_ID, "login": hostops.OWNER, "type": "User"}
+        body = json.dumps({"schema": hostops.SCHEMA, "operation": operation, "parameters": parameters})
+        issue = {
+            "id": issue_id, "number": number, "url": issue_url, "repository_url": repo_api,
+            "state": "open", "closed_at": None,
+            "title": title if title is not None else hostops.WRITE_TITLE + f"gha-r5 {operation}",
+            "user": copy.deepcopy(owner), "body": body, "created_at": cls.ISSUE_CREATED,
+            "labels": [{"name": hostops.HOSTOPS_EXECUTE_LABEL}], "comments": 1,
+        }
+        raw_event = {
+            "action": "labeled",
+            "label": {"name": hostops.HOSTOPS_EXECUTE_LABEL},
+            "repository": {
+                "id": cls.REPO_ID, "full_name": hostops.REPO, "private": False,
+                "default_branch": "main", "owner": copy.deepcopy(owner),
+            },
+            "issue": copy.deepcopy(issue),
+            "sender": copy.deepcopy(owner),
+        }
+        approval = {
+            "id": comment_id, "url": f"{repo_api}/issues/comments/{comment_id}",
+            "issue_url": issue_url, "user": copy.deepcopy(owner),
+            "body": f"APPROVE WRITE #{number}", "created_at": cls.APPROVED_AT,
+            "updated_at": cls.APPROVED_AT, "performed_via_github_app": None,
+        }
+        label_ev = {
+            "id": label_event_id, "url": f"{repo_api}/issues/events/{label_event_id}",
+            "event": "labeled", "actor": copy.deepcopy(owner),
+            "label": {"name": hostops.HOSTOPS_EXECUTE_LABEL}, "created_at": cls.LABELED_AT,
+        }
+        replies = {
+            issue_url: copy.deepcopy(issue),
+            f"{issue_url}/events?per_page=100": [label_ev],
+            f"{issue_url}/comments?per_page=100": [approval],
+        }
+        env = {
+            "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issues",
+            "GITHUB_REPOSITORY": hostops.REPO, "GITHUB_REPOSITORY_OWNER": hostops.OWNER,
+            "GITHUB_REPOSITORY_ID": str(cls.REPO_ID), "GITHUB_REPOSITORY_OWNER_ID": str(cls.OWNER_ID),
+            "GITHUB_ACTOR": hostops.OWNER, "GITHUB_TRIGGERING_ACTOR": hostops.OWNER,
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_WORKFLOW_REF": f"{hostops.REPO}/.github/workflows/issue-ingress.yml@refs/heads/main",
+            "GITHUB_SHA": cls.SHA, "GITHUB_WORKFLOW_SHA": cls.SHA, "HOSTOPS_NATIVE_WORKFLOW_SHA": cls.SHA,
+            "GITHUB_RUN_ID": "9901", "GITHUB_RUN_ATTEMPT": attempt,
+            "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "AI-COMMERCE-HOSTOPS-01",
+        }
+        return raw_event, replies, env
+
+    @staticmethod
+    def reader_for(replies):
+        def read_json(url):
+            if url not in replies:
+                raise AssertionError(f"unexpected REST URL: {url}")
+            value = replies[url]
+            if isinstance(value, Exception):
+                raise value
+            return copy.deepcopy(value)
+        return read_json
+
+    @contextmanager
+    def runner_context(self, raw_event, env, *, bound=True, filename=None):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Path(directory).resolve()
+            temp = runner / "_work/_temp"
+            workspace = runner / "_work/ai-commerce/ai-commerce"
+            event_path = temp / "_github_workflow/event.json"
+            event_path.parent.mkdir(parents=True)
+            raw_bytes = json.dumps(raw_event, separators=(",", ":")).encode("utf-8")
+            event_path.write_bytes(raw_bytes)
+            run_env = dict(env, GITHUB_EVENT_PATH=str(event_path),
+                           GITHUB_WORKSPACE=str(workspace), RUNNER_TEMP=str(temp))
+            if filename is None:
+                filename = (f"personal-hostops-result-{run_env['GITHUB_RUN_ID']}-{run_env['GITHUB_RUN_ATTEMPT']}.json"
+                            if bound else "personal-hostops-result.json")
+            output = temp / filename
+            with patch.object(hostops, "os", SimpleNamespace(name="nt", environ=run_env, fsync=os.fsync)), \
+                 patch.object(hostops, "_EXEC_V1_RUNNER_ROOT", runner), \
+                 patch.object(hostops, "__file__", str(workspace / hostops._EXEC_V1_SOURCE_PATH)):
+                yield event_path, raw_bytes, run_env, output
+
+    def test_parse_event_requires_sealed_verified_label_and_preserves_legacy_paths(self):
+        read_ev = event("read", "inventory", {})
+        self.assertEqual(hostops.parse_event(read_ev, "read")["operation"], "inventory")
+        legacy_write = event("write", "git_sync_main", self.SYNC_PARAMS)
+        self.assertEqual(hostops.parse_event(legacy_write, "write")["operation"], "git_sync_main")
+
+        raw_event, replies, env = self.make_fixture("git_sync_main")
+        with self.assertRaises(hostops.Denied) as ctx:
+            hostops.parse_event(raw_event, "write")
+        self.assertEqual(str(ctx.exception), "WRITE_EVENT_DENIED")
+
+        for bogus in (
+            {"route": "personal_write"},
+            SimpleNamespace(route="personal_write", _seal=object()),
+        ):
+            with self.assertRaises(hostops.Denied) as ctx:
+                hostops.parse_event(raw_event, "write", verified_label=bogus)
+            self.assertEqual(str(ctx.exception), "WRITE_EVENT_DENIED")
+
+        verified = hostops.resolve_verified_label_event(
+            raw_event, route="personal_write", read_json=self.reader_for(replies), env=env,
+        )
+        parsed = hostops.parse_event(raw_event, "write", verified_label=verified)
+        self.assertEqual(parsed, {
+            "issue_number": 417, "operation": "git_sync_main", "parameters": self.SYNC_PARAMS,
+        })
+        with self.assertRaises(hostops.Denied):
+            hostops.parse_event(read_ev, "read", verified_label=verified)
+        mutated = copy.deepcopy(raw_event)
+        mutated["issue"]["title"] = hostops.WRITE_TITLE + "tampered"
+        with self.assertRaises(hostops.Denied):
+            hostops.parse_event(mutated, "write", verified_label=verified)
+
+    def test_labeled_bound_write_dispatch_keeps_true_event_name_and_exact_approval(self):
+        for operation, handler, outcome in (
+            ("git_sync_main", "_sync_main", {
+                "status": "OBSERVED", "operation": "git_sync_main",
+                "git_before_sha": "b" * 40, "git_after_sha": "c" * 40, "target_sha": "c" * 40,
+                "fast_forward_only": True, "sync_result": "FAST_FORWARDED", "branch": "main",
+            }),
+            ("deploy_wakehub_supervisor", "_deploy_protected_supervisor", {
+                "status": "OBSERVED", "code": "SUPERVISOR_STARTED_HEALTH_OBSERVED",
+                "remote_shell_enabled": False, "arbitrary_shell_enabled": False,
+                "exact_chat_verified": False, "wake_sent": False,
+            }),
+        ):
+            raw_event, replies, env = self.make_fixture(operation)
+            with self.subTest(operation=operation), \
+                 self.runner_context(raw_event, env, bound=True) as (event_path, raw_bytes, run_env, output), \
+                 patch.object(hostops, handler, return_value=outcome) as native:
+                args = SimpleNamespace(mode="write", output=str(output))
+                with ExitStack() as files:
+                    rc = hostops._run_personal_operation(args, files, read_json=self.reader_for(replies))
+                self.assertEqual(rc, 0)
+                self.assertEqual(event_path.read_bytes(), raw_bytes)
+                self.assertEqual(run_env["GITHUB_EVENT_NAME"], "issues")
+                self.assertEqual(native.call_count, 1)
+                receipt = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(receipt["event_name"], "issues")
+                self.assertEqual(receipt["approval_comment_id"], 8417)
+                self.assertEqual(receipt["approval_comment_created_at"], self.APPROVED_AT)
+                self.assertEqual(receipt["approval_comment_updated_at"], self.APPROVED_AT)
+                self.assertEqual(receipt["approval_channel"], "OWNER_GITHUB_COMMENT")
+                self.assertEqual(receipt["issue_number"], 417)
+                self.assertEqual(receipt["issue_id"], 9417)
+                # Duplicate delivery onto the same reserved receipt file must fail closed with no native call.
+                native.reset_mock()
+                with ExitStack() as files:
+                    rc2 = hostops._run_personal_operation(args, files, read_json=self.reader_for(replies))
+                self.assertEqual(rc2, 2)
+                native.assert_not_called()
+
+    def test_labeled_create_text_and_duplicate_delivery_use_exclusive_create(self):
+        params = {"root_id": "scratch", "relative_path": "hostops-personal-r5.txt", "content_utf8": "hello-r5"}
+        raw_event, replies, env = self.make_fixture("create_text", params)
+        with tempfile.TemporaryDirectory() as scratch_dir, \
+             self.runner_context(raw_event, env, bound=False) as (event_path, raw_bytes, _, output), \
+             patch.dict(hostops.ROOTS, {"scratch": Path(scratch_dir)}):
+            args = SimpleNamespace(mode="write", output=str(output))
+            with ExitStack() as files:
+                rc1 = hostops._run_personal_operation(args, files, read_json=self.reader_for(replies))
+            self.assertEqual(rc1, 0)
+            self.assertEqual(event_path.read_bytes(), raw_bytes)
+            target = Path(scratch_dir) / "hostops-personal-r5.txt"
+            self.assertEqual(target.read_text(encoding="utf-8"), "hello-r5")
+            receipt1 = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(receipt1["status"], "OBSERVED")
+            self.assertEqual(receipt1["approval_channel"], "OWNER_GITHUB_COMMENT")
+            # Duplicate delivery holds instead of overwriting existing file.
+            with ExitStack() as files:
+                rc2 = hostops._run_personal_operation(args, files, read_json=self.reader_for(replies))
+            self.assertEqual(rc2, 2)
+            receipt2 = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(receipt2["code"], "TARGET_ALREADY_EXISTS_NO_RETRY")
+            self.assertEqual(target.read_text(encoding="utf-8"), "hello-r5")
+
+    def test_labeled_protected_write_callers_accept_verified_and_reject_unverified(self):
+        from ai_commerce.wakehub_runtime import runner as runtime
+
+        # 1. _project_activation_receipt and _project_activation_outcome.verify_event re-read & re-resolve
+        raw_event, replies, env = self.make_fixture(hostops._SUPERVISOR_ACTIVATE_PROJECT, {})
+        env[hostops._PROJECT_DISPATCH_ENV] = hostops._PROJECT_DISPATCH
+        with self.runner_context(
+            raw_event, env, bound=False, filename="personal-hostops-project-activation-9901-1.json",
+        ) as (event_path, raw_bytes, _, output):
+            verified = hostops.resolve_verified_label_event(
+                raw_event, route="personal_write", read_json=self.reader_for(replies),
+            )
+            req = hostops.parse_event(raw_event, "write", verified_label=verified)
+            receipt = hostops._project_activation_receipt(req, raw_event, verified_label=verified)
+            self.assertEqual(receipt["approval_comment_id"], 8417)
+            self.assertEqual(receipt["approval_channel"], "OWNER_GITHUB_COMMENT")
+            bound = hostops._bind_project_dispatch(receipt, output, verified_label=verified)
+            self.assertEqual(bound["source_sha"], self.SHA)
+            # Without verified_label, issues event is denied on _bind_project_dispatch.
+            with self.assertRaises(hostops.Denied):
+                hostops._bind_project_dispatch(receipt, output)
+
+            # Mutate REST label history before verify_event() runs inside _project_activation_outcome:
+            # verify_event must fail closed with SOURCE_CUSTODY_UNVERIFIED before supervisor slot access.
+            calls = {"verify_owner": 0, "slot": 0}
+            drifted_replies = copy.deepcopy(replies)
+            issue_url = raw_event["issue"]["url"]
+            drifted_replies[f"{issue_url}/events?per_page=100"].append({
+                "id": 7418, "url": f"https://api.github.com/repos/{hostops.REPO}/issues/events/7418",
+                "event": "unlabeled", "actor": copy.deepcopy(raw_event["sender"]),
+                "label": {"name": hostops.HOSTOPS_EXECUTE_LABEL}, "created_at": "2026-12-13T01:02:05Z",
+            })
+            with patch.object(runtime, "_enrollment_intent_fresh", return_value=True), \
+                 patch.object(runtime, "_verify_owner_write_issue",
+                              side_effect=lambda *a, **k: calls.__setitem__("verify_owner", calls["verify_owner"] + 1)), \
+                 patch.object(hostops, "_supervisor_source", return_value="d" * 64), \
+                 patch.object(runtime, "_supervisor_slot",
+                              side_effect=lambda *a, **k: calls.__setitem__("slot", calls["slot"] + 1)):
+                outcome = hostops._project_activation_outcome(
+                    raw_event, bound, output, verified_label=verified, read_json=self.reader_for(drifted_replies),
+                )
+            self.assertEqual(outcome["status"], "HOLD")
+            self.assertEqual(outcome["code"], "SOURCE_CUSTODY_UNVERIFIED")
+            self.assertEqual(calls["verify_owner"], 1)
+            self.assertEqual(calls["slot"], 0)
+            self.assertEqual(event_path.read_bytes(), raw_bytes)
+
+        # 2. _enroll_protected_supervisor_chat, _recover, _install_clean_autostart, _change_clean_task
+        for op, call_fn in (
+            (hostops._SUPERVISOR_PREPARE_CHAT,
+             lambda ev, vl: hostops._enroll_protected_supervisor_chat(ev, verified_label=vl)),
+            (hostops._SUPERVISOR_RECOVER_HEALTH_ONLY,
+             lambda ev, vl: hostops._recover_protected_supervisor_health_only(ev, verified_label=vl)),
+            (hostops._CLEAN_AUTOSTART,
+             lambda ev, vl: hostops._install_protected_clean_autostart(ev, verified_label=vl)),
+            (hostops._CLEAN_DEMAND_MIGRATION,
+             lambda ev, vl: hostops._change_protected_clean_task(ev, operation=hostops._CLEAN_DEMAND_MIGRATION,
+                                                                 verified_label=vl)),
+        ):
+            raw_ev, rep, env_map = self.make_fixture(op, {})
+            if op == hostops._SUPERVISOR_PREPARE_CHAT:
+                env_map["HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH"] = "WakeHubChatEnrollment.v1"
+            with self.subTest(op=op), self.runner_context(raw_ev, env_map, bound=False):
+                vl = hostops.resolve_verified_label_event(
+                    raw_ev, route="personal_write", read_json=self.reader_for(rep),
+                )
+                # Verify _require_protected_clean_runner accepts verified_label on issues and rejects without it.
+                hostops._require_protected_clean_runner("issues", verified_label=vl)
+                with self.assertRaises(hostops.Denied):
+                    hostops._require_protected_clean_runner("issue_comment")
+                with self.assertRaises(hostops.Denied):
+                    hostops._require_protected_clean_runner("issues", verified_label={"fake": True})
+                # Calling protected write caller without verified_label fails closed before native effects.
+                if op in (hostops._CLEAN_AUTOSTART, hostops._CLEAN_DEMAND_MIGRATION):
+                    with patch.object(acquisition, "_native_operator") as native_op:
+                        res = call_fn(raw_ev, None)
+                    self.assertEqual(res["code"], "PROTECTED_HOSTOPS_ONLY")
+                    native_op.assert_not_called()
+                else:
+                    with self.assertRaises(hostops.Denied):
+                        call_fn(raw_ev, None)
+
+        # 3. _deploy_protected_supervisor attempt 2 without prior pending intent holds without replay
+        raw_ev, rep, env_map = self.make_fixture(hostops._SUPERVISOR_DEPLOY, {}, attempt="2")
+        with self.runner_context(raw_ev, env_map, bound=True):
+            vl = hostops.resolve_verified_label_event(
+                raw_ev, route="personal_write", read_json=self.reader_for(rep), allow_reconcile=True,
+            )
+            with patch.object(hostops, "_supervisor_source", return_value="d" * 64), \
+                 patch.object(runtime, "_supervisor_slot", return_value=nullcontext()), \
+                 patch.object(runtime, "_supervisor_deployment_value", return_value=None), \
+                 patch.object(runtime, "_supervisor_owner_session") as owner_session:
+                res = hostops._deploy_protected_supervisor(raw_ev, verified_label=vl)
+            self.assertEqual(res["status"], "HOLD")
+            self.assertEqual(res["code"], "PROTECTED_HOSTOPS_ONLY")
+            owner_session.assert_not_called()
+
+    def test_labeled_negative_matrix_rejects_and_never_invokes_native(self):
+        def make_case(name, mutator, *, operation="git_sync_main"):
+            return (name, operation, mutator)
+
+        def mutate_ordinary_label(ev, rep, env):
+            ev["label"]["name"] = "triage"
+            ev["issue"]["labels"] = [{"name": "triage"}]
+
+        def mutate_noncommand_title(ev, rep, env):
+            ev["issue"]["title"] = "[EF02] ordinary issue"
+            rep[ev["issue"]["url"]]["title"] = ev["issue"]["title"]
+
+        def mutate_read_title(ev, rep, env):
+            ev["issue"]["title"] = hostops.READ_TITLE + "not write"
+            rep[ev["issue"]["url"]]["title"] = ev["issue"]["title"]
+
+        def mutate_pr_issue(ev, rep, env):
+            ev["issue"]["pull_request"] = {"url": "https://api.github.com/repos/trung-via/ai-commerce/pulls/417"}
+
+        def mutate_rest_pr(ev, rep, env):
+            rep[ev["issue"]["url"]]["pull_request"] = {}
+
+        def mutate_absent_approval(ev, rep, env):
+            url = ev["issue"]["url"]
+            rep[url]["comments"] = 0
+            rep[f"{url}/comments?per_page=100"] = []
+
+        def mutate_edited_approval(ev, rep, env):
+            rep[f"{ev['issue']['url']}/comments?per_page=100"][0]["updated_at"] = "2026-12-13T01:01:05Z"
+
+        def mutate_foreign_approval(ev, rep, env):
+            rep[f"{ev['issue']['url']}/comments?per_page=100"][0]["user"] = {
+                "id": 999999, "login": "outsider", "type": "User",
+            }
+
+        def mutate_app_mediated_approval(ev, rep, env):
+            rep[f"{ev['issue']['url']}/comments?per_page=100"][0]["performed_via_github_app"] = {
+                "id": 12345, "slug": "some-app",
+            }
+
+        def mutate_duplicate_approval(ev, rep, env):
+            url = ev["issue"]["url"]
+            comments = rep[f"{url}/comments?per_page=100"]
+            dup = copy.deepcopy(comments[0])
+            dup["id"] = 8418
+            dup["url"] = f"https://api.github.com/repos/{hostops.REPO}/issues/comments/8418"
+            comments.append(dup)
+            rep[url]["comments"] = 2
+
+        def mutate_late_approval(ev, rep, env):
+            c = rep[f"{ev['issue']['url']}/comments?per_page=100"][0]
+            c["created_at"] = c["updated_at"] = "2026-12-13T01:02:01Z"
+
+        def mutate_wrong_issue_approval(ev, rep, env):
+            rep[f"{ev['issue']['url']}/comments?per_page=100"][0]["body"] = "APPROVE WRITE #999"
+
+        def mutate_partial_events_pagination(ev, rep, env):
+            url = ev["issue"]["url"]
+            events = rep[f"{url}/events?per_page=100"]
+            for idx in range(99):
+                events.append({
+                    "id": 10000 + idx, "event": "subscribed",
+                    "url": f"https://api.github.com/repos/{hostops.REPO}/issues/events/{10000 + idx}",
+                })
+
+        def mutate_partial_comments_pagination(ev, rep, env):
+            url = ev["issue"]["url"]
+            rep[url]["comments"] = 100
+
+        def mutate_rest_unavailable(ev, rep, env):
+            rep[ev["issue"]["url"]] = URLError("network down")
+
+        def mutate_label_removed_readded(ev, rep, env):
+            url = ev["issue"]["url"]
+            events = rep[f"{url}/events?per_page=100"]
+            events.append({
+                "id": 7418, "url": f"https://api.github.com/repos/{hostops.REPO}/issues/events/7418",
+                "event": "unlabeled", "actor": copy.deepcopy(ev["sender"]),
+                "label": {"name": hostops.HOSTOPS_EXECUTE_LABEL}, "created_at": "2026-12-13T01:02:05Z",
+            })
+            events.append({
+                "id": 7419, "url": f"https://api.github.com/repos/{hostops.REPO}/issues/events/7419",
+                "event": "labeled", "actor": copy.deepcopy(ev["sender"]),
+                "label": {"name": hostops.HOSTOPS_EXECUTE_LABEL}, "created_at": "2026-12-13T01:02:10Z",
+            })
+
+        def mutate_label_added_twice(ev, rep, env):
+            url = ev["issue"]["url"]
+            events = rep[f"{url}/events?per_page=100"]
+            second = copy.deepcopy(events[0])
+            second["id"] = 7419
+            second["url"] = f"https://api.github.com/repos/{hostops.REPO}/issues/events/7419"
+            events.append(second)
+
+        def mutate_label_not_present_on_rest(ev, rep, env):
+            rep[ev["issue"]["url"]]["labels"] = []
+
+        def mutate_foreign_label_actor(ev, rep, env):
+            rep[f"{ev['issue']['url']}/events?per_page=100"][0]["actor"] = {
+                "id": 999999, "login": "outsider", "type": "User",
+            }
+
+        def mutate_body_drift(ev, rep, env):
+            rep[ev["issue"]["url"]]["body"] = json.dumps({
+                "schema": hostops.SCHEMA, "operation": "git_sync_main",
+                "parameters": {"expected_local_sha": "b" * 40, "target_sha": "d" * 40},
+            })
+
+        def mutate_prior_receipt_stale(ev, rep, env):
+            url = ev["issue"]["url"]
+            comments = rep[f"{url}/comments?per_page=100"]
+            comments.append({
+                "id": 8419, "url": f"https://api.github.com/repos/{hostops.REPO}/issues/comments/8419",
+                "issue_url": url,
+                "user": {"id": 41898282, "login": "github-actions[bot]", "type": "Bot"},
+                "body": 'AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n{"status":"HOLD"}',
+                "created_at": "2026-12-13T01:01:30Z", "updated_at": "2026-12-13T01:01:30Z",
+            })
+            rep[url]["comments"] = 2
+
+        def mutate_reopened_stale(ev, rep, env):
+            url = ev["issue"]["url"]
+            rep[f"{url}/events?per_page=100"].insert(0, {
+                "id": 7400, "event": "reopened",
+                "url": f"https://api.github.com/repos/{hostops.REPO}/issues/events/7400",
+            })
+
+        def mutate_wrong_event_name(ev, rep, env):
+            env["GITHUB_EVENT_NAME"] = "issue_comment"
+
+        def mutate_wrong_ref(ev, rep, env):
+            env["GITHUB_REF"] = "refs/heads/feature"
+
+        def mutate_wrong_actor(ev, rep, env):
+            env["GITHUB_ACTOR"] = "outsider"
+
+        def mutate_wrong_sha(ev, rep, env):
+            env["GITHUB_SHA"] = "not-a-sha"
+
+        def mutate_attempt_two_non_reconcile(ev, rep, env):
+            env["GITHUB_RUN_ATTEMPT"] = "2"
+
+        def mutate_hybrid_comment_in_labeled_event(ev, rep, env):
+            ev["comment"] = {"id": 8417, "body": "APPROVE WRITE #417", "user": copy.deepcopy(ev["sender"])}
+
+        cases = (
+            make_case("ordinary_label", mutate_ordinary_label),
+            make_case("noncommand_title", mutate_noncommand_title),
+            make_case("read_title", mutate_read_title),
+            make_case("pr_issue", mutate_pr_issue),
+            make_case("rest_pr", mutate_rest_pr),
+            make_case("absent_approval", mutate_absent_approval),
+            make_case("edited_approval", mutate_edited_approval),
+            make_case("foreign_approval", mutate_foreign_approval),
+            make_case("app_mediated_approval", mutate_app_mediated_approval),
+            make_case("duplicate_approval", mutate_duplicate_approval),
+            make_case("late_approval", mutate_late_approval),
+            make_case("wrong_issue_approval", mutate_wrong_issue_approval),
+            make_case("partial_events_pagination", mutate_partial_events_pagination),
+            make_case("partial_comments_pagination", mutate_partial_comments_pagination),
+            make_case("rest_unavailable", mutate_rest_unavailable),
+            make_case("label_removed_readded", mutate_label_removed_readded),
+            make_case("label_added_twice", mutate_label_added_twice),
+            make_case("label_not_present_on_rest", mutate_label_not_present_on_rest),
+            make_case("foreign_label_actor", mutate_foreign_label_actor),
+            make_case("body_drift", mutate_body_drift),
+            make_case("prior_receipt_stale", mutate_prior_receipt_stale),
+            make_case("reopened_stale", mutate_reopened_stale),
+            make_case("wrong_event_name", mutate_wrong_event_name),
+            make_case("wrong_ref", mutate_wrong_ref),
+            make_case("wrong_actor", mutate_wrong_actor),
+            make_case("wrong_sha", mutate_wrong_sha),
+            make_case("attempt_two_non_reconcile", mutate_attempt_two_non_reconcile),
+            make_case("hybrid_comment_in_labeled_event", mutate_hybrid_comment_in_labeled_event),
+        )
+        for name, operation, mutator in cases:
+            raw_event, replies, env = self.make_fixture(operation)
+            mutator(raw_event, replies, env)
+            with self.subTest(case=name), \
+                 self.runner_context(raw_event, env, bound=True) as (_, _, _, output), \
+                 patch.object(hostops, "_sync_main") as sync_mock, \
+                 patch.object(hostops, "perform") as perform_mock:
+                args = SimpleNamespace(mode="write", output=str(output))
+                with ExitStack() as files:
+                    rc = hostops._run_personal_operation(args, files, read_json=self.reader_for(replies))
+                self.assertEqual(rc, 2)
+                self.assertFalse(output.exists())
+                sync_mock.assert_not_called()
+                perform_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

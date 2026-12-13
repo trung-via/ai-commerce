@@ -1086,7 +1086,7 @@ class SignedPolicy:
         return grant
 
 
-def prepare_event(event: dict) -> dict:
+def prepare_event(event: dict, *, read_json=None) -> dict:
     """GitHub is a carrier only. It cannot enroll or authorize an effect."""
     try:
         issue, repo = event["issue"], event["repository"]
@@ -1100,6 +1100,13 @@ def prepare_event(event: dict) -> dict:
             raw = event["comment"]["body"]
         elif event.get("action") == "opened" and "comment" not in event:
             raw = issue["body"]
+        elif event.get("action") == "labeled" and "comment" not in event:
+            from ai_commerce.hostops_v3.personal import resolve_verified_label_event
+
+            verified = resolve_verified_label_event(
+                event, route="d5", read_json=read_json, allow_reconcile=False,
+            )
+            raw = verified.approval_comment_body
         else:
             raise ValueError()
         request = decode(raw.encode("utf-8"))
@@ -1144,7 +1151,7 @@ def transport_main(argv=None) -> int:
         return 2
     try:
         if args.prepare_event:
-            value = prepare_event(decode(_read(args.prepare_event)))
+            value = prepare_event(decode(_read(args.prepare_event, limit=1_048_576)))
         else:
             request = decode(_read(args.request))
             request_shape(request)

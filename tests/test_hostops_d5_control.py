@@ -1116,3 +1116,212 @@ def test_kernel_logon_peer_must_run_exact_pinned_launcher(rig, monkeypatch, dama
         assert ca._powershell(owner_action=lambda shell: d5._d5_owner_action(policy, shell)) == exe
         assert len(calls) == (1 if damage == "single-versioned" else 2)
     assert native.effects == []
+
+
+def _d5_labeled_fixture(signed_envelope, *, number=446, issue_body="D5 operator request",
+                        sha=None, label_name="hostops-execute", title="[HOSTOPS D5] signed carrier"):
+    if sha is None:
+        sha = signed_envelope["body"]["source_sha"]
+    repo_api = "https://api.github.com/repos/trung-via/ai-commerce"
+    issue_url = f"{repo_api}/issues/{number}"
+    owner = {"id": 301941572, "login": "trung-via", "type": "User"}
+    issue = {
+        "id": 9446, "number": number, "url": issue_url, "repository_url": repo_api,
+        "state": "open", "closed_at": None, "title": title, "user": dict(owner),
+        "body": issue_body, "created_at": "2026-12-13T01:00:00Z",
+        "labels": [{"name": label_name}], "comments": 1,
+    }
+    raw_event = {
+        "action": "labeled", "label": {"name": label_name},
+        "repository": {
+            "id": 1435558901, "full_name": "trung-via/ai-commerce", "private": False,
+            "default_branch": "main", "owner": dict(owner),
+        },
+        "issue": json.loads(json.dumps(issue)), "sender": dict(owner),
+    }
+    comment = {
+        "id": 8446, "url": f"{repo_api}/issues/comments/8446", "issue_url": issue_url,
+        "user": dict(owner), "body": json.dumps(signed_envelope),
+        "created_at": "2026-12-13T01:01:00Z", "updated_at": "2026-12-13T01:01:00Z",
+        "performed_via_github_app": None,
+    }
+    label_ev = {
+        "id": 7446, "url": f"{repo_api}/issues/events/7446", "event": "labeled",
+        "actor": dict(owner), "label": {"name": label_name},
+        "created_at": "2026-12-13T01:02:00Z",
+    }
+    replies = {
+        issue_url: json.loads(json.dumps(issue)),
+        f"{issue_url}/events?per_page=100": [label_ev],
+        f"{issue_url}/comments?per_page=100": [comment],
+    }
+    env = {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issues",
+        "GITHUB_REPOSITORY": "trung-via/ai-commerce", "GITHUB_REPOSITORY_OWNER": "trung-via",
+        "GITHUB_REPOSITORY_ID": "1435558901", "GITHUB_REPOSITORY_OWNER_ID": "301941572",
+        "GITHUB_ACTOR": "trung-via", "GITHUB_TRIGGERING_ACTOR": "trung-via",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_WORKFLOW_REF": "trung-via/ai-commerce/.github/workflows/issue-ingress.yml@refs/heads/main",
+        "GITHUB_SHA": sha, "GITHUB_RUN_ATTEMPT": "1",
+    }
+    return raw_event, replies, env
+
+
+def _set_d5_env(monkeypatch, env):
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+
+def _mock_reader(replies):
+    def read_json(url):
+        if url not in replies:
+            raise AssertionError(f"unexpected REST URL: {url}")
+        value = replies[url]
+        if isinstance(value, Exception):
+            raise value
+        return json.loads(json.dumps(value))
+    return read_json
+
+
+def test_gha_r5_d5_labeled_carrier_uses_verified_owner_signed_comment_and_keeps_replay_guards(
+    enrolled, monkeypatch,
+):
+    core, native, bridge, request, *_ = enrolled
+    signed_req = request("START_OR_REUSE_D5_CHROME")
+    raw_event, replies, env = _d5_labeled_fixture(signed_req)
+    _set_d5_env(monkeypatch, env)
+
+    prepared = transport.prepare_event(raw_event, read_json=_mock_reader(replies))
+    assert prepared == signed_req
+    # Private host receiver never executes inside GitHub Actions; clear runner env at the host boundary.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    result = core.handle_request(prepared)
+    assert result["status"] == "OBSERVED" and result["code"] == "READY_ATTACH"
+    assert native.effects == ["START_OR_REUSE_D5_CHROME"]
+
+    # Replay of the same signed request remains blocked by durable nonce/request_id journal.
+    replayed = core.handle_request(prepared)
+    assert replayed["status"] == "BLOCKED" and replayed["code"] == "REQUEST_REPLAY"
+    assert native.effects == ["START_OR_REUSE_D5_CHROME"]
+
+    # Default un-enrolled D5 receiver remains OFF / blocked even with a valid labeled request.
+    assert d5.D5Receiver().handle_request(prepared)["code"] == "BLOCKED_NOT_DEPLOYED"
+
+
+def test_gha_r5_d5_labeled_invalid_signature_still_blocks_without_native_effect(enrolled, monkeypatch):
+    core, native, _, request, *_ = enrolled
+    tampered = request("START_OR_REUSE_D5_CHROME", signer="authority")
+    raw_event, replies, env = _d5_labeled_fixture(tampered)
+    _set_d5_env(monkeypatch, env)
+
+    prepared = transport.prepare_event(raw_event, read_json=_mock_reader(replies))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    result = core.handle_request(prepared)
+    assert result["status"] == "BLOCKED" and result["code"] == "SIGNATURE_INVALID"
+    assert native.effects == []
+
+
+@pytest.mark.parametrize("case", [
+    "body_only_without_signed_comment",
+    "ordinary_label",
+    "non_d5_title",
+    "pull_request",
+    "edited_comment",
+    "foreign_comment",
+    "app_mediated_comment",
+    "duplicate_signed_comment",
+    "late_comment",
+    "label_removed_readded",
+    "partial_events_pagination",
+    "body_drift",
+    "prior_d5_receipt",
+    "wrong_issue_number",
+    "wrong_source_sha",
+    "wrong_event_name",
+    "wrong_ref",
+    "wrong_actor",
+    "attempt_two",
+    "hybrid_comment_field",
+    "rest_unavailable",
+])
+def test_gha_r5_d5_labeled_negative_matrix_rejects_before_effect(enrolled, monkeypatch, case):
+    _, native, _, request, *_ = enrolled
+    signed_req = request("START_OR_REUSE_D5_CHROME")
+    raw_event, replies, env = _d5_labeled_fixture(
+        signed_req,
+        issue_body=json.dumps(signed_req) if case == "body_only_without_signed_comment" else "D5 operator request",
+    )
+    issue_url = raw_event["issue"]["url"]
+    if case == "body_only_without_signed_comment":
+        replies[issue_url]["comments"] = 0
+        replies[f"{issue_url}/comments?per_page=100"] = []
+    elif case == "ordinary_label":
+        raw_event["label"]["name"] = "triage"
+        raw_event["issue"]["labels"] = [{"name": "triage"}]
+    elif case == "non_d5_title":
+        raw_event["issue"]["title"] = "[HOSTOPS WRITE] not d5"
+        replies[issue_url]["title"] = raw_event["issue"]["title"]
+    elif case == "pull_request":
+        raw_event["issue"]["pull_request"] = {}
+    elif case == "edited_comment":
+        replies[f"{issue_url}/comments?per_page=100"][0]["updated_at"] = "2026-12-13T01:01:05Z"
+    elif case == "foreign_comment":
+        replies[f"{issue_url}/comments?per_page=100"][0]["user"] = {
+            "id": 999999, "login": "outsider", "type": "User",
+        }
+    elif case == "app_mediated_comment":
+        replies[f"{issue_url}/comments?per_page=100"][0]["performed_via_github_app"] = {"id": 55}
+    elif case == "duplicate_signed_comment":
+        dup = json.loads(json.dumps(replies[f"{issue_url}/comments?per_page=100"][0]))
+        dup["id"] = 8447
+        dup["url"] = "https://api.github.com/repos/trung-via/ai-commerce/issues/comments/8447"
+        replies[f"{issue_url}/comments?per_page=100"].append(dup)
+        replies[issue_url]["comments"] = 2
+    elif case == "late_comment":
+        c = replies[f"{issue_url}/comments?per_page=100"][0]
+        c["created_at"] = c["updated_at"] = "2026-12-13T01:02:01Z"
+    elif case == "label_removed_readded":
+        replies[f"{issue_url}/events?per_page=100"].append({
+            "id": 7447, "url": "https://api.github.com/repos/trung-via/ai-commerce/issues/events/7447",
+            "event": "unlabeled", "actor": dict(raw_event["sender"]),
+            "label": {"name": "hostops-execute"}, "created_at": "2026-12-13T01:02:05Z",
+        })
+    elif case == "partial_events_pagination":
+        for idx in range(99):
+            replies[f"{issue_url}/events?per_page=100"].append({
+                "id": 11000 + idx, "event": "subscribed",
+                "url": f"https://api.github.com/repos/trung-via/ai-commerce/issues/events/{11000 + idx}",
+            })
+    elif case == "body_drift":
+        replies[issue_url]["body"] = "drifted body"
+    elif case == "prior_d5_receipt":
+        replies[f"{issue_url}/comments?per_page=100"].append({
+            "id": 8448, "url": "https://api.github.com/repos/trung-via/ai-commerce/issues/comments/8448",
+            "issue_url": issue_url,
+            "user": {"id": 41898282, "login": "github-actions[bot]", "type": "Bot"},
+            "body": 'AI_COMMERCE_D5_RESULT_V1\n```json\n{"status":"BLOCKED"}\n```',
+            "created_at": "2026-12-13T01:01:30Z", "updated_at": "2026-12-13T01:01:30Z",
+        })
+        replies[issue_url]["comments"] = 2
+    elif case == "wrong_issue_number":
+        wrong = request("START_OR_REUSE_D5_CHROME", patch={"issue_number": 999})
+        replies[f"{issue_url}/comments?per_page=100"][0]["body"] = json.dumps(wrong)
+    elif case == "wrong_source_sha":
+        env["GITHUB_SHA"] = "e" * 40
+    elif case == "wrong_event_name":
+        env["GITHUB_EVENT_NAME"] = "issue_comment"
+    elif case == "wrong_ref":
+        env["GITHUB_REF"] = "refs/heads/feature"
+    elif case == "wrong_actor":
+        env["GITHUB_ACTOR"] = "outsider"
+    elif case == "attempt_two":
+        env["GITHUB_RUN_ATTEMPT"] = "2"
+    elif case == "hybrid_comment_field":
+        raw_event["comment"] = {"user": dict(raw_event["sender"]), "body": json.dumps(signed_req)}
+    elif case == "rest_unavailable":
+        replies[issue_url] = RuntimeError("rest unavailable")
+
+    _set_d5_env(monkeypatch, env)
+    with pytest.raises(d5.D5Blocked, match="^INPUT_INVALID$"):
+        transport.prepare_event(raw_event, read_json=_mock_reader(replies))
+    assert native.effects == []
