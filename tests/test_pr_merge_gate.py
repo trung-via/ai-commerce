@@ -1097,6 +1097,82 @@ def test_mt01_junit_class_case_requires_exact_test_module_boundary(gate):
 
 
 
+
+@pytest.mark.parametrize("scenario,expected", (
+    ("independent", {"tests/test_c.py"}),
+    ("same_tree", {"tests/test_a.py", "tests/test_b.py", "tests/test_c.py"}),
+    ("shared_transitive", {"tests/test_c.py"}),
+    ("unknown", set()),
+    ("global", set()),
+    ("fixture", set()),
+    ("added", set()),
+    ("mode", set()),
+    ("bad_parent", set()),
+    ("truncated", set()),
+    ("wrong_tree", set()),
+    ("unexecuted", {"tests/test_c.py"}),
+))
+def test_bao_r06_integrated_tree_delta_owner_closure(gate, monkeypatch, scenario, expected):
+    from types import SimpleNamespace
+    a, b, c = ("src/ai_commerce/a.py", "src/ai_commerce/b.py",
+               "src/ai_commerce/c.py")
+    shared = "contracts/shared.json"
+    ta, tb, tc = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
+    global_path, fixture, unknown = ("pyproject.toml", "tests/conftest.py",
+                                     "src/ai_commerce/unowned.py")
+    groups = (
+        SimpleNamespace(paths=(a,), consumers=(), contracts=(shared,), tests=(ta,)),
+        SimpleNamespace(paths=(b,), consumers=(), contracts=(shared,), tests=(tb,)),
+        SimpleNamespace(paths=(c,), consumers=(), contracts=(), tests=(tc,)),
+    )
+    monkeypatch.setattr(gate, "protected_owner_groups", lambda: groups)
+    old_src, new_src = "1" * 40, "2" * 40
+    old_parents, new_parents = ("3" * 40, "4" * 40), ("5" * 40, "6" * 40)
+    old_tree, new_tree = "7" * 40, "8" * 40
+    paths = (a, b, c, shared, ta, tb, tc, global_path, fixture, unknown)
+    old = {path: ("100644", "9" * 40) for path in paths}
+    new = dict(old)
+    changed = {"independent": a, "shared_transitive": shared, "unknown": unknown,
+               "global": global_path, "fixture": fixture, "unexecuted": a}.get(scenario)
+    if changed:
+        new[changed] = ("100644", "a" * 40)
+    if scenario == "added":
+        new["src/ai_commerce/new.py"] = ("100644", "a" * 40)
+    if scenario == "mode":
+        new[a] = ("100755", "9" * 40)
+
+    def tree_result(tree_sha, files):
+        return {"sha": tree_sha, "truncated": False, "tree": [
+            {"path": path, "type": "blob", "mode": mode, "sha": blob}
+            for path, (mode, blob) in files.items()
+        ]}
+
+    def api(path):
+        if path.endswith("/git/commits/" + old_src):
+            return {"sha": old_src, "tree": {"sha": old_tree},
+                    "parents": [{"sha": p} for p in old_parents]}
+        if path.endswith("/git/commits/" + new_src):
+            parents = old_parents if scenario == "bad_parent" else new_parents
+            return {"sha": new_src, "tree": {"sha": new_tree},
+                    "parents": [{"sha": p} for p in parents]}
+        if path.endswith("/git/trees/" + old_tree + "?recursive=1"):
+            return tree_result(old_tree, old)
+        if path.endswith("/git/trees/" + new_tree + "?recursive=1"):
+            result = tree_result(new_tree, new)
+            if scenario == "truncated":
+                result["truncated"] = True
+            if scenario == "wrong_tree":
+                result["sha"] = old_tree
+            return result
+        raise AssertionError(path)
+
+    executed = frozenset((ta, tc)) if scenario == "unexecuted" else frozenset((ta, tb, tc))
+    assert gate.reusable_modules_across_integrated_trees(
+        api, "/repos/trung-via/ai-commerce", old_source=old_src,
+        old_parents=old_parents, new_source=new_src, new_parents=new_parents,
+        executed_modules=executed, required_modules=(ta, tb, tc)) == expected
+
+
 @pytest.mark.parametrize("mode, expected", (
     ("both_pass", {"tests/test_minimum_test.py", "tests/test_pr_merge_gate.py"}),
     ("all_skipped_second", {"tests/test_minimum_test.py"}),

@@ -1183,6 +1183,107 @@ def noninterfering_ef02_proof_control_advance(api: Callable[[str], Any], base: s
             not (set(paths) & (changed_paths | required_tests)))
 
 
+def _integrated_tree_files(api: Callable, repo_path: str, source: str,
+                           parents: tuple[str, str]):
+    """Read exact integrated commit/tree identities; reject incomplete trees."""
+    if (type(source) is not str or not SHA.fullmatch(source) or
+            type(parents) is not tuple or len(parents) != 2 or
+            any(type(x) is not str or not SHA.fullmatch(x) for x in parents) or
+            len(set(parents)) != 2):
+        return None
+    commit = api(f"{repo_path}/git/commits/{source}")
+    if not isinstance(commit, dict) or commit.get("sha") != source:
+        return None
+    actual = commit.get("parents")
+    tree = commit.get("tree")
+    if (not isinstance(actual, list) or
+            any(not isinstance(p, dict) for p in actual) or
+            tuple(p.get("sha") for p in actual) != parents or
+            not isinstance(tree, dict) or type(tree.get("sha")) is not str or
+            not SHA.fullmatch(tree["sha"])):
+        return None
+    tree_sha = tree["sha"]
+    result = api(f"{repo_path}/git/trees/{tree_sha}?recursive=1")
+    if (not isinstance(result, dict) or result.get("sha") != tree_sha or
+            result.get("truncated") is not False or
+            not isinstance(result.get("tree"), list)):
+        return None
+    files, seen = {}, set()
+    for item in result["tree"]:
+        if not isinstance(item, dict):
+            return None
+        path, mode, kind, sha = (item.get(k) for k in ("path", "mode", "type", "sha"))
+        if (type(path) is not str or not path or "\\" in path or
+                any(not part or part in (".", "..") for part in path.split("/")) or
+                path.casefold() in seen or type(sha) is not str or not SHA.fullmatch(sha)):
+            return None
+        seen.add(path.casefold())
+        if kind == "tree" and mode == "040000":
+            continue
+        if kind != "blob" or mode not in ("100644", "100755"):
+            return None
+        files[path] = (mode, sha)
+    return files or None
+
+
+def reusable_modules_across_integrated_trees(
+        api: Callable, repo_path: str, *, old_source: str,
+        old_parents: tuple[str, str], new_source: str,
+        new_parents: tuple[str, str], executed_modules: frozenset[str],
+        required_modules: tuple[str, ...]) -> frozenset[str]:
+    """Conservative owner-closure component of BAO-R06 DELTA proof.
+
+    Caller must separately authenticate historical run/attempt/artifact,
+    actual tested source, toolchain policy and current required test plan.
+    This helper does not authorize CI skipping or merge by itself.
+    Unknown/shared/global input drift invalidates reuse, never the fresh plan.
+    """
+    try:
+        old = _integrated_tree_files(api, repo_path, old_source, old_parents)
+        new = _integrated_tree_files(api, repo_path, new_source, new_parents)
+        if old is None or new is None or old.keys() != new.keys():
+            return frozenset()
+        groups = protected_owner_groups()
+        scopes = [(set(g.paths) | set(g.consumers) | set(g.contracts) | set(g.tests),
+                   set(g.tests)) for g in groups]
+        registered_tests = set().union(*(tests for _, tests in scopes))
+        eligible = set(executed_modules) & set(required_modules) & registered_tests
+        eligible = {p for p in eligible if p in old and p in new}
+        changed = {path for path in old if old[path] != new[path]}
+        registered_inputs = set().union(*(paths for paths, _ in scopes))
+        for path in changed:
+            # Only known existing owner code, tests and contracts. No implicit
+            # package initializer, fixture, global config or control change.
+            if (path not in registered_inputs or old[path][0] != new[path][0] or
+                    path.startswith((".github/", "config/", "scripts/",
+                                     "src/ai_commerce/engineering/")) or
+                    path.endswith(("/__init__.py", "/conftest.py")) or
+                    not (path in registered_tests or path.startswith(
+                        ("src/ai_commerce/", "contracts/")))):
+                return frozenset()
+        # Compute the fixed point of the protected owner/consumer graph,
+        # not impact_v21's bounded selection or a filename-only comparison.
+        affected = set(changed)
+        pending = list(scopes)
+        while pending:
+            remaining = []
+            grew = False
+            for paths, tests in pending:
+                if paths & affected:
+                    affected.update(paths)
+                    eligible.difference_update(tests)
+                    grew = True
+                else:
+                    remaining.append((paths, tests))
+            if not grew:
+                break
+            pending = remaining
+        return frozenset(eligible)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError,
+            urllib.error.URLError):
+        return frozenset()
+
+
 def unchanged_reviewed_delta(api: Callable[[str], Any], base: str,
                              reviewed_base: str, head: str, pr_files: object) -> bool:
     """Prove that a refreshed PR base has not changed the reviewed candidate delta.
