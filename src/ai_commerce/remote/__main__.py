@@ -6,11 +6,14 @@ import os
 import sys
 import time
 from pathlib import Path
+from ai_commerce.engineering.runner import _strict_reasoning_json
 from .validation import (RemoteRequestError, validate_batch, verify_registry,
                          check_source, validate_acceptance_scope, is_diagnostic_batch,
-                         is_reasoning_batch, REASONING_DELIVERY)
-from .transport import GitHubTransport
-from .worker import LocalBatchWorker, _write_json, execute_diagnostic_batch, _diagnostic_root
+                         is_reasoning_batch, REASONING_DELIVERY, has_brain_patch_action,
+                         BRAIN_PATCH_DELIVERY)
+from .transport import GitHubTransport, SNAPSHOT_STATUS
+from .worker import (LocalBatchWorker, _write_json, execute_diagnostic_batch, _diagnostic_root,
+                     execute_brain_patch_batch, _source_error)
 from .reuse import load_approved_candidates
 from .scheduler import run_schedule
 from .completion_event import build_completion_event
@@ -49,6 +52,38 @@ def _run_diagnostic(args, checkout: Path, batch: dict) -> int:
                  report["feedback_status"] == "GITHUB_ISSUE_COMMENT_PUBLISHED") else 1
 
 
+def _run_brain_patch(args, checkout: Path, batch: dict, brain_issuers: tuple[str, ...]) -> int:
+    try:
+        github = GitHubTransport(os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", ""))
+        report, root = execute_brain_patch_batch(
+            checkout=checkout, batch=batch, issuer_login=args.issuer_login, owner_login=args.owner_login,
+            brain_issuers=brain_issuers, github=github, git_executable=args.git_bin)
+        report.update(github_issue_number=args.issue_number or None,
+                      github_workflow_run_id=os.environ.get("GITHUB_RUN_ID"),
+                      github_workflow_run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),
+                      feedback_status="NOT_ATTEMPTED")
+        if args.issue_number > 0:
+            action = report["actions"][0]
+            summary = ["EF02 source preparation " + batch["batch_id"] + ": " + report["status"]]
+            if report["status"] == SNAPSHOT_STATUS:
+                summary.extend(["Snapshot: " + action["snapshot_ref"] + " at " + action["snapshot_sha"],
+                                "Normal PR CI is required after integration."])
+            else:
+                summary.append("Reason: " + action["error_code"])
+            try:
+                github.comment(args.issue_number, "\n".join(summary))
+                report["feedback_status"] = "GITHUB_ISSUE_COMMENT_PUBLISHED"
+            except Exception:
+                report["feedback_status"] = "FEEDBACK_PUBLICATION_FAILED"
+        _write_json(root / "batch_result.json", report)
+        print(json.dumps(report))
+        return 0 if (report["status"] == SNAPSHOT_STATUS and
+                     report["feedback_status"] != "FEEDBACK_PUBLICATION_FAILED") else 1
+    except Exception as exc:
+        print("EF02_SOURCE_PREPARATION_HELD: " + _source_error(exc), file=sys.stderr)
+        return 3
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ai_commerce.remote")
     parser.add_argument("command", choices=["validate", "run"])
@@ -62,19 +97,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--git-bin", default=None)
     args = parser.parse_args(argv)
     checkout = args.checkout.resolve()
+    brain_issuers = tuple(v.strip() for v in args.brain_issuers.split(",") if v.strip())
     try:
-        packet = json.loads(args.request_file.read_text(encoding="utf-8-sig"))
-        profiles = verify_registry(checkout / ".github" / "ef02" / "verify-profiles.json")
-        approved_reuse = load_approved_candidates(checkout / ".github" / "ef02" / "approved-candidates.v1.json")
+        request_text = args.request_file.read_text(encoding="utf-8-sig")
+        packet = json.loads(request_text)
+        brain_patch = has_brain_patch_action(packet)
+        if brain_patch:
+            packet = _strict_reasoning_json(request_text)
+        profiles = {} if brain_patch else verify_registry(checkout / ".github" / "ef02" / "verify-profiles.json")
+        approved_reuse = (None if brain_patch else
+                          load_approved_candidates(checkout / ".github" / "ef02" / "approved-candidates.v1.json"))
         batch = validate_batch(packet, approved_reuse=approved_reuse,
                                schema=checkout / "contracts" /
                                "RemoteActionBatch.v1.schema.json",
                                registry=profiles, issuer_login=args.issuer_login,
                                owner_login=args.owner_login,
-                               brain_issuers=tuple(v.strip() for v in
-                                                   args.brain_issuers.split(",") if v.strip()))
-        check_source(checkout, batch["source_sha"],
-                     **({"git_executable": args.git_bin} if args.git_bin is not None else {}))
+                               brain_issuers=brain_issuers)
+        if not brain_patch:
+            check_source(checkout, batch["source_sha"],
+                         **({"git_executable": args.git_bin} if args.git_bin is not None else {}))
         diagnostic = is_diagnostic_batch(batch)
         reasoning = is_reasoning_batch(batch)
         if not diagnostic:
@@ -99,6 +140,12 @@ def main(argv: list[str] | None = None) -> int:
                               "native_proof": "NOT_YET_RUN"}))
             return 0
         return _run_diagnostic(args, checkout, batch)
+    if brain_patch:
+        if args.command == "validate":
+            print(json.dumps({"status": "VALIDATED", "batch_id": batch["batch_id"], "count": 1,
+                              "delivery": BRAIN_PATCH_DELIVERY, "acceptance_scope": acceptance_scope}))
+            return 0
+        return _run_brain_patch(args, checkout, batch, brain_issuers)
     if acceptance_scope["status"] != "PRE_EXECUTOR_COMPATIBLE":
         print(json.dumps({"status": "EF02_REQUEST_HELD",
                           "error_code": "AC_SCOPE_UNDETERMINED_PRE_EXECUTOR",

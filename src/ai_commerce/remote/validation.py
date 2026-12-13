@@ -5,6 +5,7 @@ import os
 import json
 import re
 import subprocess
+import unicodedata
 from pathlib import Path, PurePosixPath
 from jsonschema import Draft202012Validator
 from ai_commerce.engineering.profile import ExecutorSelection
@@ -12,11 +13,14 @@ from ai_commerce.engineering.runner import validate_max_repair_rounds, DEFAULT_M
 from ai_commerce.engineering.git import git_argv
 from ai_commerce.engineering.pytest_profile import registered_workers
 from ai_commerce.engineering.minimum_test import approved_groups
+from ai_commerce.engineering.source_safety import protected_change
 
 IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 HEX_SHA = re.compile(r"^[0-9a-f]{40}$")
 DIAGNOSTIC_MODE = "WINDOWS_B03_SERIAL_XDIST_V1"
 REASONING_DELIVERY = "REASONING_ARTIFACT"
+BRAIN_PATCH_DELIVERY = "BRAIN_PATCH"
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REASONING_ACTION_FIELDS = frozenset({
     "action_id", "attempt_id", "executor", "model", "effort", "instruction",
     "allowed_paths", "depends_on", "priority", "resources", "delivery",
@@ -186,6 +190,107 @@ def safe_path(value: str) -> str:
         raise RemoteRequestError("RESTRICTED_PATH")
     return value
 
+
+def has_brain_patch_action(data: dict) -> bool:
+    actions = data.get("actions") if isinstance(data, dict) else None
+    return isinstance(actions, list) and any(
+        isinstance(a, dict) and a.get("delivery") == BRAIN_PATCH_DELIVERY for a in actions)
+
+
+def validate_snapshot_paths(paths: list[str], entries: dict | None = None) -> None:
+    """Require literal file paths and consistent spelling at each tree level."""
+    spellings = {}
+    files = set()
+
+    def prefixes(path):
+        parts = path.split("/")
+        return ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+
+    def alias(path):
+        return unicodedata.normalize("NFKC", path).casefold()
+
+    if not paths or len(set(paths)) != len(paths) or protected_change(paths):
+        raise RemoteRequestError("SNAPSHOT_UNSAFE_PATH")
+    for path in paths:
+        safe_path(path)
+        if (len(path.encode("utf-8")) > 240 or protected_change([alias(path)]) or
+                any(not c.isprintable() or c in '<>"|?*~' for c in alias(path)) or
+                any(re.fullmatch(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)",
+                                 p.split(".")[0].rstrip(" "), re.I)
+                    for p in alias(path).split("/"))):
+            raise RemoteRequestError("SNAPSHOT_UNSAFE_PATH")
+        for prefix in prefixes(path):
+            key = alias(prefix)
+            if spellings.setdefault(key, prefix) != prefix:
+                raise RemoteRequestError("SNAPSHOT_PATH_ALIAS")
+        files.add(path)
+    directories = set(spellings.values()) - files
+    if any(any(p in files for p in list(prefixes(path))[:-1]) for path in files):
+        raise RemoteRequestError("SNAPSHOT_PATH_NOT_FILE")
+    if entries is None:
+        return
+    for path, mode in entries.items():
+        for prefix in prefixes(path):
+            spelling = spellings.get(alias(prefix))
+            if spelling is None:
+                continue
+            if spelling != prefix:
+                raise RemoteRequestError("SNAPSHOT_PATH_ALIAS")
+            if (prefix in files and (path != prefix or mode not in ("100644", "100755"))
+                    or prefix in directories and path == prefix and mode != "040000"):
+                raise RemoteRequestError("SNAPSHOT_PATH_NOT_FILE")
+
+
+def _validate_brain_patch(data: dict) -> None:
+    action = data["actions"][0]
+    operation = action["operation"]
+    if (not HEX_SHA.fullmatch(data["source_sha"]) or
+            any(not IDENTITY.fullmatch(value) for value in
+                (data["batch_id"], action["action_id"], action["attempt_id"])) or
+            ("max_parallel" in data and type(data["max_parallel"]) is not int)):
+        raise RemoteRequestError("BRAIN_PATCH_IDENTITY_INVALID")
+    validate_snapshot_paths(action["allowed_paths"])
+    if operation["kind"] == "RECOVER":
+        original = {key: operation["original_" + key] for key in ("action_id", "attempt_id")}
+        reject_retired_wp_identifiers(data, original)
+        if (original["attempt_id"].casefold() == action["attempt_id"].casefold() or
+                any(not IDENTITY.fullmatch(value) for value in original.values()) or
+                any(type(operation[k]) is not int for k in
+                    ("run_id", "run_attempt", "artifact_id", "final_invocation"))):
+            raise RemoteRequestError("BRAIN_PATCH_RECOVERY_IDENTITY_INVALID")
+    if operation["kind"] == "COMPOSE":
+        shas = [c["candidate_sha"] for c in operation["candidates"]]
+        if len(set(shas)) != len(shas) or any(not HEX_SHA.fullmatch(sha) for sha in shas):
+            raise RemoteRequestError("BRAIN_PATCH_CANDIDATE_PINS_INVALID")
+    if "patch" in operation:
+        try:
+            raw = operation["patch"]["diff"].encode("utf-8")
+        except UnicodeError as exc:
+            raise RemoteRequestError("BRAIN_PATCH_DIFF_ENCODING_INVALID") from exc
+        if (len(raw) > 262144 or b"\0" in raw or not raw.endswith(b"\n") or
+                hashlib.sha256(raw).hexdigest() != operation["patch"]["sha256"]):
+            raise RemoteRequestError("BRAIN_PATCH_DIFF_DIGEST_INVALID")
+
+
+def snapshot_git(repo: Path, *args: str, git_executable: str | None = None,
+                 data: bytes | None = None) -> bytes:
+    result = subprocess.run(git_argv(repo, *args, executable=git_executable),
+                            input=data, capture_output=True, check=False, timeout=60)
+    if result.returncode:
+        raise RemoteRequestError("SNAPSHOT_GIT_COMMAND_FAILED")
+    return result.stdout
+
+
+def snapshot_tree_modes(repo: Path, source_sha: str, *, git_executable: str | None = None) -> dict:
+    raw = snapshot_git(repo, "ls-tree", "-r", "-t", "-z", source_sha, git_executable=git_executable)
+    if len(raw) > 16 * 1024 * 1024:
+        raise RemoteRequestError("SNAPSHOT_TREE_LIMIT")
+    entries = {}
+    for line in raw.split(b"\0")[:-1]:
+        metadata, path = line.split(b"\t", 1)
+        entries[path.decode("utf-8")] = metadata.split()[0].decode("ascii")
+    return entries
+
 def verify_registry(path: Path) -> dict[str, list[str]]:
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or not data:
@@ -242,6 +347,9 @@ def validate_batch_content(data: dict, *, schema: Path, registry: dict[str, list
 def _validate_actions(data: dict, *, registry: dict[str, list[str]],
                       approved_reuse: dict | None) -> dict:
     reject_retired_wp_identifiers(data)
+    if has_brain_patch_action(data):
+        _validate_brain_patch(data)
+        return data
     if is_diagnostic_batch(data):
         _validate_diagnostic_shape(data)
         return data
@@ -512,6 +620,17 @@ def validate_acceptance_scope(batch: dict, *, repo: Path | None,
     selection (including predecessor contributions) hits the required owners.
     Post-edit MT-01 must still prove the actual candidate diff and real tests.
     """
+    if has_brain_patch_action(batch):
+        if repo is None:
+            raise RemoteRequestError("SOURCE_COMMIT_UNAVAILABLE")
+        source = batch["source_sha"]
+        check_source(repo, source, git_executable=git_executable)
+        validate_snapshot_paths(batch["actions"][0]["allowed_paths"],
+                                snapshot_tree_modes(repo, source, git_executable=git_executable))
+        return {"status": "SOURCE_PREPARATION_ALLOWED", "delivery": BRAIN_PATCH_DELIVERY,
+                "source_sha": source, "coverage_status": "NOT_EVALUATED",
+                "next_gate": "NORMAL_PR_CI_REQUIRED"}
+
     from ai_commerce.engineering.impact_v21 import (
         load_baseline_component_owner_records, select_impact,
     )
