@@ -2486,6 +2486,16 @@ class DeltaEvidenceGitHub(FakeGitHub):
     def read_artifact(self, artifact_id):
         return {1000: self.old_zip, 1001: self.current_zip}[artifact_id]
 
+    def read_job_logs(self, job_id):
+        source = {100: self.old_source, 200: self.new_source}[job_id]
+        return "\n".join((
+            "##[group]Run actions/checkout@v4",
+            f'[command]git fetch +{source}:refs/remotes/pull/{self.pr}/merge',
+            '[command]git log -1 --format=%H',
+            source,
+            "##[group]Run actions/setup-python@v5",
+        ))
+
     def __call__(self, path, method="GET", body=None):
         import hashlib
         prefix = f"/repos/{self.repo}"
@@ -2501,8 +2511,12 @@ class DeltaEvidenceGitHub(FakeGitHub):
             if path == run_path + "/attempts/1":
                 return run
             if path == run_path + "/attempts/1/jobs?per_page=100":
-                return {"jobs": [{"name": "tests (windows-latest)", "status": "completed",
+                return {"total_count": 1, "jobs": [{"name": "tests (windows-latest)",
+                                  "id": run["id"], "run_id": run["id"], "run_attempt": 1,
+                                  "head_sha": run["head_sha"], "status": "completed",
                                   "conclusion": "success", "steps": [
+                                      {"name": "Run actions/checkout@v4", "number": 2,
+                                       "conclusion": "success"}] + [
                                       {"name": s, "conclusion": "success"} for s in
                                       (self.g.PYTEST_STEP, self.g.RECEIPT_STEP,
                                        self.g.ORACLE_STEP, self.g.NODE_STEP, self.g.DELTA_STEP)]}]}
@@ -2511,7 +2525,7 @@ class DeltaEvidenceGitHub(FakeGitHub):
                 digest = "sha256:" + hashlib.sha256(payload).hexdigest()
                 if artifact_id == 1000 and self.old_digest_override:
                     digest = self.old_digest_override
-                return {"artifacts": [{"id": artifact_id, "expired": False,
+                return {"total_count": 1, "artifacts": [{"id": artifact_id, "expired": False,
                                       "name": f"mt01-v21-windows-latest-{run['id']}",
                                       "size_in_bytes": len(payload), "digest": digest,
                                       "created_at": run["updated_at"],
@@ -2620,3 +2634,26 @@ def test_bao_r06_import_closure_reads_exact_blobs(gate, monkeypatch):
     new[a] = old[a] = entry(b"import importlib\nimportlib.import_module(dynamic_name)\n")
     assert gate._delta_import_safe_modules(api, "trung-via/ai-commerce", {}, old, new,
                                            eligible) == frozenset()
+
+
+def test_bao_r06_checkout_log_initial_step_only(gate):
+    sha, other = "a"*40, "b"*40
+    log = "\n".join((
+        "2026-12-13T03:27:55.1234567Z ##[group]Run actions/checkout@v4",
+        f'2026-12-13T03:27:55.1234567Z [command]"C:\\Program Files\\Git\\bin\\git.exe" fetch +{sha}:refs/remotes/pull/2333/merge',
+        '2026-12-13T03:28:02.4025435Z [command]"C:\\Program Files\\Git\\bin\\git.exe" log -1 --format=%H',
+        f"2026-12-13T03:28:02.4230273Z {sha}",
+        "2026-12-13T03:28:02.4537507Z ##[group]Run actions/setup-python@v5",
+        '[command]git log -1 --format=%H', other,
+    ))
+    assert gate._delta_checkout_sha(log, 2333) == sha
+    assert gate._delta_checkout_sha(log, 2334) is None
+    assert gate._delta_checkout_sha(log.replace(f"+{sha}:", f"+{other}:"), 2333) is None
+    assert gate._delta_checkout_sha(log.replace("##[group]Run actions/setup-python@v5", ""), 2333) is None
+    assert gate._delta_checkout_sha(log.replace(sha, sha[:8]), 2333) is None
+
+
+def test_bao_r06_delta_listing_completeness(gate):
+    assert gate._delta_complete_listing({"total_count": 1, "jobs": [{}]}, "jobs")
+    assert not gate._delta_complete_listing({"total_count": 2, "jobs": [{}]}, "jobs")
+    assert not gate._delta_complete_listing({"jobs": [{}]}, "jobs")

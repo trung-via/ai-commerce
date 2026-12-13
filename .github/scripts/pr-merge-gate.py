@@ -1422,6 +1422,66 @@ def _delta_step_verified(jobs: list) -> bool:
                 for step in matches[0].get("steps", [])) == 1)
 
 
+def _delta_checkout_sha(log: str, number: int) -> str | None:
+    """Read only the initial checkout step, before candidate commands run."""
+    if not isinstance(log, str):
+        return None
+    lines = [re.sub(r"^\d{4}-\d\d-\d\dT\S+Z ", "", line)
+             for line in log.splitlines()]
+    start = "##[group]Run actions/checkout@v4"
+    end = "##[group]Run actions/setup-python@v5"
+    try:
+        i = lines.index(start)
+        j = lines.index(end, i + 1)
+    except ValueError:
+        return None
+    block = lines[i:j]
+    if block.count(start) != 1:
+        return None
+    commits = []
+    fetched = []
+    for k, line in enumerate(block):
+        if line.startswith("[command]") and re.search(r'\bgit(?:\.exe)?"? log -1 --format=%H$', line):
+            if k + 1 >= len(block) or not SHA.fullmatch(block[k + 1]):
+                return None
+            commits.append(block[k + 1])
+        if line.startswith("[command]") and " fetch " in line:
+            fetched.extend(re.findall(r"\+([0-9a-f]{40}):refs/remotes/pull/" +
+                                      str(number) + r"/merge(?:\s|$)", line))
+    return commits[0] if len(commits) == 1 and fetched == commits else None
+
+
+def _delta_checkout_source(api, jobs, run, number):
+    """Bind the terminal GitHub job ID to its checkout log, not the receipt."""
+    matches = [j for j in jobs if isinstance(j, dict) and
+               j.get("name") == "tests (windows-latest)"]
+    if len(matches) != 1:
+        return None
+    job = matches[0]
+    steps = job.get("steps", [])
+    if (type(job.get("id")) is not int or job["id"] < 1 or
+            job.get("run_id") != run["id"] or
+            job.get("run_attempt") != run["run_attempt"] or
+            job.get("head_sha") != run["head_sha"] or
+            job.get("status") != "completed" or job.get("conclusion") != "success" or
+            not isinstance(steps, list) or
+            not any(x.get("name") == "Run actions/checkout@v4" and
+                    x.get("number") == 2 and x.get("conclusion") == "success"
+                    for x in steps if isinstance(x, dict)) or
+            not callable(getattr(api, "read_job_logs", None))):
+        return None
+    try:
+        return _delta_checkout_sha(api.read_job_logs(job["id"]), number)
+    except (ValueError, TypeError, OSError, UnicodeError, urllib.error.URLError):
+        return None
+
+
+def _delta_complete_listing(value, key):
+    return (isinstance(value, dict) and isinstance(value.get(key), list) and
+            type(value.get("total_count")) is int and
+            value["total_count"] == len(value[key]) < 100)
+
+
 def _delta_artifact(api, repository, number, run):
     identity = _delta_run_identity(run, repository, number)
     if identity is None:
@@ -1433,12 +1493,20 @@ def _delta_artifact(api, repository, number, run):
             _delta_run_identity(attempt, repository, number) != identity or
             attempt.get("status") != "completed" or attempt.get("conclusion") != "success"):
         return None
-    jobs = api(f"{path}/attempts/{run['run_attempt']}/jobs?per_page=100").get("jobs")
-    if (not isinstance(jobs, list) or len(jobs) >= 100 or
-            not verified_jobs(jobs) or not _delta_step_verified(jobs)):
+    job_listing = api(f"{path}/attempts/{run['run_attempt']}/jobs?per_page=100")
+    if not _delta_complete_listing(job_listing, "jobs"):
+        return None
+    jobs = job_listing["jobs"]
+    if not verified_jobs(jobs) or not _delta_step_verified(jobs):
+        return None
+    source = _delta_checkout_source(api, jobs, attempt, number)
+    if source is None:
+        return None
+    listing = api(f"{path}/artifacts?per_page=100")
+    if not _delta_complete_listing(listing, "artifacts"):
         return None
     artifacts = _artifacts_in_attempt(
-        api(f"{path}/artifacts?per_page=100"),
+        listing,
         started=attempt.get("run_started_at"), finished=attempt.get("updated_at"))
     if not verified_v21_artifacts(artifacts, run["id"], identity[0]):
         return None
@@ -1446,6 +1514,9 @@ def _delta_artifact(api, repository, number, run):
                   if a["name"] == f"mt01-v21-windows-latest-{run['id']}")
     data = api.read_artifact(record["id"])
     if record.get("digest") != "sha256:" + hashlib.sha256(data).hexdigest():
+        return None
+    metadata = receipt_metadata(data)
+    if metadata is None or not isinstance(metadata[2], dict) or metadata[2].get("source_sha") != source:
         return None
     return record["id"], data
 
@@ -1695,6 +1766,10 @@ def delta_preflight():
             ["git", "rev-parse", "HEAD"], timeout=20).decode().strip()
         if source != plan.get("candidate_sha"):
             return 0
+        identity = _delta_run_identity(current, repository, number)
+        live = api(f"/repos/{repository}/branches/main").get("commit", {}).get("sha")
+        if identity is None or identity[1] != live:
+            return 0
         environment = _delta_environment_sha256()
         if environment is None:
             return 0
@@ -1710,7 +1785,7 @@ def delta_preflight():
 
 
 def _delta_verify_current(api, repository, number, latest, jobs, record, data,
-                          actual_changed, required_tests, eligible_bases):
+                          actual_changed, required_tests, live_sha):
     """Independently reconstruct union; a partial receipt alone never passes."""
     try:
         if not _delta_step_verified(jobs):
@@ -1723,7 +1798,9 @@ def _delta_verify_current(api, repository, number, latest, jobs, record, data,
         receipt, plan, context = metadata
         identity = _delta_run_identity(latest, repository, number)
         if (not _delta_context_valid(context, latest, identity, plan) or
-                identity[1] not in eligible_bases or not context["inherited_test_files"]):
+                identity[1] != live_sha or not context["inherited_test_files"]):
+            return False
+        if _delta_checkout_source(api, jobs, latest, number) != context["source_sha"]:
             return False
         expected = _delta_compute(api, repository, number, latest, plan,
                                   context["environment_sha256"])
@@ -1865,6 +1942,8 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
     if not verified_jobs(jobs["jobs"]):
         return Verdict("WAIT_EVIDENCE", "WINDOWS_PYTEST_NODE_PROOF_MISSING", number, head, latest["id"])
     artifact_proof = api(f"{base}/actions/runs/{latest['id']}/artifacts?per_page=100")
+    delta_listings_complete = (_delta_complete_listing(jobs, "jobs") and
+                               _delta_complete_listing(artifact_proof, "artifacts"))
     if attempt_bounds is not None:
         artifact_proof = _artifacts_in_attempt(
             artifact_proof, started=attempt_bounds[0], finished=attempt_bounds[1])
@@ -1918,9 +1997,9 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
                 os_name=os_name, expected_changed_paths=actual_changed,
                 required_test_files=required_tests)
                 for eligible_base in eligible_bases):
-            if not _delta_verify_current(
+            if not delta_listings_complete or not _delta_verify_current(
                     api, repository, number, latest, jobs["jobs"], record, data,
-                    actual_changed, required_tests, eligible_bases):
+                    actual_changed, required_tests, live_sha):
                 return Verdict("WAIT_EVIDENCE", "V21_CONTENT_PROOF_INVALID", number, head, latest["id"])
     return Verdict("READY_FOR_MERGE", "EXACT_HEAD_WINDOWS_CI_VERIFIED", number, head,
                    latest["id"], verified_main=live_sha, verified_base=base_sha)
@@ -1944,6 +2023,18 @@ class GitHubAPI:
         if type(artifact_id) is not int or artifact_id < 1:
             raise ValueError("INVALID_ARTIFACT_ID")
         path = f"/repos/{self.repository}/actions/artifacts/{artifact_id}/zip"
+        content = self._read_signed_download(path, "application/zip")
+        if not content.startswith(b"PK"):
+            raise ValueError("ARTIFACT_NOT_A_ZIP")
+        return content
+
+    def read_job_logs(self, job_id: int) -> str:
+        if type(job_id) is not int or job_id < 1:
+            raise ValueError("INVALID_JOB_ID")
+        path = f"/repos/{self.repository}/actions/jobs/{job_id}/logs"
+        return self._read_signed_download(path, "text/plain").decode("utf-8-sig")
+
+    def _read_signed_download(self, path: str, accept: str) -> bytes:
         req = urllib.request.Request(
             "https://api.github.com" + path,
             headers={"Authorization": "Bearer " + self.token,
@@ -1978,14 +2069,12 @@ class GitHubAPI:
             raise ValueError("ARTIFACT_REDIRECT_HOST_INVALID")
         # A signed download URL must never inherit an API credential.
         signed_req = urllib.request.Request(
-            signed, headers={"Accept": "application/zip",
+            signed, headers={"Accept": accept,
                              "User-Agent": "AI-Commerce-Merge-Gate/1.0"})
         with urllib.request.urlopen(signed_req, timeout=45) as response:
             content = response.read(24 * 1024 * 1024 + 1)
         if len(content) > 24 * 1024 * 1024:
             raise ValueError("ARTIFACT_TOO_LARGE")
-        if not content.startswith(b"PK"):
-            raise ValueError("ARTIFACT_NOT_A_ZIP")
         return content
 
     def __call__(self, path: str, method: str = "GET", body: dict | None = None) -> Any:
