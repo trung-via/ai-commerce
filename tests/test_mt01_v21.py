@@ -1898,10 +1898,12 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     test_only = select_impact(
         root=root, changed_paths=["tests/test_bq_01a_brief_causality.py"], groups=groups)
     assert test_only.runnable and not test_only.missing_mapping
-    assert test_only.selected_groups == ("a03", "bq-01a")
-    assert test_only.selected_tests == tuple(sorted({
-        path for name in ("a03", "bq-01a") for path in by_name[name].tests
-    }))
+    # BQ-01a exercises the real A03 consumer inside its own tests. Editing
+    # that test does not change the A03 source/interface; the source-change
+    # control above still requires A03 and the genuine B0 consumer closure.
+    assert test_only.selected_groups == ("bq-01a",)
+    assert test_only.selected_tests == tuple(sorted(by_name["bq-01a"].tests))
+    assert "ONBOARD_CONSUMER_OWNER_CLOSURE" not in test_only.reason_codes
     assert not {package, receipt, worker, orchestrator} & set(test_only.affected_paths)
 
 
