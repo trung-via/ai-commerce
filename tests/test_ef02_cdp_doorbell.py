@@ -1122,7 +1122,9 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
             assert stage_trace[stage_trace.index("before_stage") + 1] == "full"
             assert stage_trace[stage_trace.index("before_send") + 1] == "full"
     elif case == "context-changed-before-open":
-        assert result.code == "TARGET_PAGE_CHANGED" and not reservations and not opens
+        assert result.code == "EXACT_CHAT_CONTEXT_AMBIGUOUS" and not reservations and not opens
+        assert not captured and not result.staged and fresh.gotos == 0
+        assert "T03_OPENING_RESERVED" not in steps and "T03_FRESH_TAB" not in steps
     elif case == "context-changed-before-new-page":
         assert result.code == "TARGET_PAGE_CHANGED" and len(reservations) == 1 and not opens
         assert "T03_OPENING_RESERVED" in steps and "T03_PRE_OPEN_GUARD_OK" not in steps
@@ -1217,6 +1219,13 @@ assertEq(insert(args), true, 'direct fresh insert on interactive trailing-slash 
 assertEq(ready(args), true, 'exact staged payload is send-ready');
 assertEq(nativeButton(args), button, 'unique nearest-form Send button returned');
 assertEq(nativeStatus(args), 'READY', 'native status ready for exact staged payload');
+// A Send control in another form is not a valid substitute for the owning composer form.
+buttons = [];
+outerForm.querySelectorAll = selector => selector === args.send ? [button] : [];
+assertEq(nativeStatus(args), 'SEND_BUTTON_ABSENT', 'outside-form Send cannot replace owning-form Send');
+assertEq(nativeButton(args), null, 'outside-form Send is never selected');
+buttons = [button];
+outerForm.querySelectorAll = () => [];
 
 // Mismatched staged payload remains blocked.
 editor.textContent = editor.innerText = args.text + ' extra';
@@ -3546,7 +3555,10 @@ def test_vietnamese_send_button_requires_primary_action_svg_and_form_scope():
     assert '[data-testid="send-button"]' in _SEND
     # The CSS selector is used only within the exact composer ancestor form,
     # not against all buttons across the ChatGPT page.
-    assert 'forms[0].querySelectorAll(sendSel)' in _GUARD
+    assert 'form.querySelectorAll(sendSel)' in _GUARD
+    assert "form = box.closest('form')" in _GUARD
+    assert 'form = forms[0]' in _GUARD
+    assert 'document.querySelectorAll(sendSel)' not in _GUARD
     assert 'buttons.length > 1' in _GUARD
     assert 'result.buttons.length === 1' in _READY
     assert 'result.buttons.length !== 1' in _CLICK
