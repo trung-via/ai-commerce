@@ -1740,12 +1740,24 @@ def _v22_two_baseline_owners_in_git(tmp_path, *, cyclic=False, ghost=False):
     return git("rev-parse", "HEAD"), ctx["existing_groups"]
 
 
-def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path):
+def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path, monkeypatch):
     import runpy
+    import subprocess
     from ai_commerce.engineering.impact_v21 import load_baseline_component_owner_records
     base, old_groups = _v22_two_baseline_owners_in_git(tmp_path)
-    records = load_baseline_component_owner_records(
-        root=tmp_path, base_sha=base, existing_groups=old_groups)
+    actual_run = subprocess.run
+    calls = []
+    def observe_git(argv, *args, **kwargs):
+        calls.append(tuple(argv))
+        return actual_run(argv, *args, **kwargs)
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", observe_git)
+        records = load_baseline_component_owner_records(
+            root=tmp_path, base_sha=base, existing_groups=old_groups)
+    assert calls == [
+        ("git", "ls-tree", "-r", "-l", "-z", base),
+        ("git", "cat-file", "--batch"),
+    ]
     assert [item["group"].name for item in records] == [
         "fresh", "aa-dependent"]
     oracle = runpy.run_path(str(Path(__file__).resolve().parents[1] /
@@ -1756,6 +1768,22 @@ def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path)
         "fresh", "aa-dependent"]
     assert [g.tests for g in independent] == [
         ("tests/test_fresh_svc.py",), ("tests/test_aa_dependent.py",)]
+
+
+def test_v22_baseline_batch_truncated_output_fails_closed(tmp_path, monkeypatch):
+    import subprocess
+    from ai_commerce.engineering.impact_v21 import load_baseline_component_owner_records
+    base, old_groups = _v22_two_baseline_owners_in_git(tmp_path)
+    actual_run = subprocess.run
+    def truncated(argv, *args, **kwargs):
+        result = actual_run(argv, *args, **kwargs)
+        if tuple(argv) == ("git", "cat-file", "--batch"):
+            result.stdout = result.stdout[:-1]
+        return result
+    monkeypatch.setattr(subprocess, "run", truncated)
+    with pytest.raises(ValueError, match="ONBOARD_BASE_TREE_UNAVAILABLE"):
+        load_baseline_component_owner_records(
+            root=tmp_path, base_sha=base, existing_groups=old_groups)
 
 
 def test_v22_baseline_dependency_cycle_stays_denied_by_planner_and_oracle(tmp_path):

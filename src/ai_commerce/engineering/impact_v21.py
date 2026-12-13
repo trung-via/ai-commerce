@@ -940,31 +940,61 @@ def load_baseline_component_owner_records(
         return ()
     if type(base_sha) is not str or not re.fullmatch(r"[0-9a-f]{40}", base_sha):
         raise ValueError("ONBOARD_BASE_SHA_UNPROVEN")
-    def git(*argv: str) -> bytes:
+    def git(*argv: str, stdin: bytes | None = None) -> bytes:
         try:
             process = subprocess.run(["git", *argv], cwd=root, timeout=30,
-                                     check=False, capture_output=True)
+                                     check=False, capture_output=True, input=stdin)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ValueError("ONBOARD_BASE_TREE_UNAVAILABLE") from exc
         if process.returncode:
             raise ValueError("ONBOARD_BASE_TREE_UNAVAILABLE")
         return process.stdout
-    base_paths = {p.decode("utf-8") for p in
-                  git("ls-tree", "-r", "--name-only", "-z", base_sha).split(bytes([0])) if p}
-    manifests = sorted(p for p in base_paths
-                       if p.startswith("work_items/mt01-components/"))
-    if len(manifests) > 256:
-        raise ValueError("ONBOARD_BASELINE_OWNER_LIMIT")
-    manifests = _trusted_baseline_manifest_dependency_order(
-        manifests, lambda path: git("show", f"{base_sha}:{path}"))
+    # Resolve each immutable blob and its size in one tree walk, then read
+    # the bounded manifest set in one Git process. No cache survives this call.
+    base_paths = set()
+    manifest_blobs = {}
+    for entry in git("ls-tree", "-r", "-l", "-z", base_sha).split(bytes([0])):
+        if not entry:
+            continue
+        metadata, name = entry.split(b"\t", 1)
+        _, kind, oid, size = metadata.split()
+        path = name.decode("utf-8")
+        base_paths.add(path)
+        if not path.startswith("work_items/mt01-components/"):
+            continue
+        if len(manifest_blobs) >= 256:
+            raise ValueError("ONBOARD_BASELINE_OWNER_LIMIT")
+        if kind != b"blob" or not re.fullmatch(rb"[0-9a-f]{40}", oid) or not size.isdigit():
+            raise ValueError("ONBOARD_BASE_TREE_UNAVAILABLE")
+        if int(size) > 32768:
+            raise ValueError("ONBOARD_BASELINE_MANIFEST_TOO_LARGE")
+        manifest_blobs[path] = (oid, int(size))
+    paths = sorted(manifest_blobs)
+    raw_by_path = {}
+    if paths:
+        payload = git("cat-file", "--batch", stdin=b"".join(
+            manifest_blobs[path][0] + b"\n" for path in paths))
+        cursor = 0
+        for path in paths:
+            oid, size = manifest_blobs[path]
+            header = oid + b" blob " + str(size).encode("ascii") + b"\n"
+            if not payload.startswith(header, cursor):
+                raise ValueError("ONBOARD_BASE_TREE_UNAVAILABLE")
+            start = cursor + len(header)
+            end = start + size
+            if payload[end:end + 1] != b"\n":
+                raise ValueError("ONBOARD_BASE_TREE_UNAVAILABLE")
+            raw_by_path[path] = payload[start:end]
+            cursor = end + 1
+        if cursor != len(payload):
+            raise ValueError("ONBOARD_BASE_TREE_UNAVAILABLE")
+    manifests = _trusted_baseline_manifest_dependency_order(paths, raw_by_path.__getitem__)
     accepted = []
     groups = tuple(existing_groups)
     for path in manifests:
         if not path.endswith(".json"):
             raise ValueError("ONBOARD_BASELINE_UNKNOWN_OWNER_FILE")
-        raw = git("show", f"{base_sha}:{path}")
-        if len(raw) > 32768:
-            raise ValueError("ONBOARD_BASELINE_MANIFEST_TOO_LARGE")
+        raw = raw_by_path[path]
         target = root / path
         if (not target.is_file() or target.is_symlink()
                 or root not in target.resolve().parents):
