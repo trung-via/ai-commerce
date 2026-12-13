@@ -524,3 +524,78 @@ def test_pulse_current_obligation_by_position_and_unresolved_effect(tmp_path):
         stream = next(s for s in project(facts, NOW)["streams"] if s["name"] == "journey:effect")
         assert stream["attention"] == ["UNKNOWN_EFFECT"]
         assert snapshot(tmp_path) == before
+
+
+
+def test_brain_json_shared_snapshot_and_stdout_only(tmp_path, monkeypatch, capsys):
+    import ai_commerce.observability.__main__ as overview
+    from ai_commerce.cli import main as cli_main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(readers.subprocess, "run", lambda *a, **k: pytest.fail("unexpected command"))
+    monkeypatch.setattr(overview.time, "time", lambda: 1796100000)
+    observation = Fact("pr:88", "Intent", "OPEN", NOW, SHA, root="pr:88", link="pull/88")
+    monkeypatch.setattr(overview, "github", lambda: ([observation], {"GitHub": "partial"}))
+    args = ["--repo", str(ROOT), "--format", "json"]
+    assert main(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["schema"] == "HOVOverview.v1"
+    assert len(data["plans"]["WBS"][1]) == 63 and len(data["plans"]["BQ"][1]) == 7
+    assert data["coverage"]["GitHub"] == "partial"
+    assert data["coverage"]["production"].startswith("UNAVAILABLE")
+    assert data["coverage"]["pulse"].startswith("UNAVAILABLE")
+    fact = data["projection"]["streams"][0]["stages"]["Intent"][0][1]
+    assert fact["ref"] == "pr:88" and fact["sha"] == SHA and fact["link"] == "pull/88"
+    assert fact["state"] == "OPEN" and data["projection"]["streams"][0]["brain"] == "UNKNOWN"
+    assert cli_main(["overview", *args]) == 0
+    assert json.loads(capsys.readouterr().out) == data
+    assert list(tmp_path.iterdir()) == []
+    for extra in (["--open"], ["--output", "unrelated.json"]):
+        with pytest.raises(SystemExit):
+            main(args + extra)
+        assert cli_main(["overview", *args, *extra]) == 2
+    assert list(tmp_path.iterdir()) == []
+    assert main([*args, "--offline"]) == 0
+    offline = json.loads(capsys.readouterr().out)
+    assert offline["coverage"]["GitHub"] == "OFFLINE"
+    assert not offline["projection"]["streams"]
+
+
+def test_brain_reads_existing_native_receipt_without_claiming_full_inventory():
+    req = issue(88, dict(schema="ai-commerce.personal-hostops.v1",
+                         operation="wakehub_operational_snapshot", parameters={}))
+    counts = dict.fromkeys(readers.PHASES[:-1], 0)
+    counts["SEND_RESERVED"] = 1
+    row = dict(operation="wakehub_operational_snapshot", issue_number=88, issue_id=req["id"],
+               source_sha=SHA, request_sha256=sha256(req["body"].encode()).hexdigest(),
+               remote_shell_enabled=False, repository_id=1435558901, repository_owner_id=301941572,
+               workflow_sha=SHA, workflow_ref=readers.REPO + "/.github/workflows/issue-ingress.yml@refs/heads/main",
+               event_name="issues", approval_channel="CHATGPT_TO_AI_COMMERCE_ISSUE",
+               run_id="701", run_attempt="1", status="OBSERVED",
+               wakehub_snapshot=dict(schema="WakeHubOperationalSnapshot.v1", observed_at_ms=1796100000000,
+                   journal=dict(status="OBSERVED", tables={"project_wakes": "OBSERVED"},
+                       unresolved=dict(scanned=3, malformed=0, counts=counts, truncated=True)),
+                   supervisor=dict(status="OBSERVED", health="HEALTH_MATCH_LIVE"),
+                   cdp_9444=dict(status="OBSERVED", infrastructure_ready=True,
+                       code="CDP_PROTOCOL_HEALTHY", devtools_protocol_ok=True, listener_count=1),
+                   ef02=dict(status="OBSERVED", ef02_01=dict(task="RUNNING", listener_count=1),
+                       ef02_02=dict(task="READY", listener_count=0))))
+    def text():
+        return "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n" + json.dumps(row)
+
+    facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
+    native = {f.ref.rsplit(":", 1)[-1]: f for f in facts if f.stage == "Native" and ":" in f.ref}
+    assert native["journal"].state == "UNRESOLVED"
+    assert "SEND_RESERVED=1" in native["journal"].detail
+    assert "not a complete inventory" in native["journal"].detail
+    assert native["supervisor"].state == "HEALTH_MATCH_LIVE"
+    assert native["cdp9444"].state == "INFRASTRUCTURE_READY"
+    assert "exact chat/Send not inferred" in native["cdp9444"].detail
+    assert native["ef02_02"].state == "READY"
+    row["wakehub_snapshot"]["journal"]["status"] = "LOCKED"
+    facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
+    journal = next(f for f in facts if f.ref.endswith(":journal"))
+    assert journal.state == "UNKNOWN" and "SEND_RESERVED" not in journal.detail
+    row["wakehub_snapshot"]["supervisor"]["health"] = "arbitrary private text"
+    facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
+    assert not any(f.stage == "Native" for f in facts)

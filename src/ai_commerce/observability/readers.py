@@ -389,6 +389,82 @@ def _request(issue, data):
                        if action.get("delivery") == "CANDIDATE_BRANCH" else "")
 
 
+def _wake_snapshot_facts(snap, link, kwargs):
+    """Project closed public receipt fields, never local paths or arbitrary payloads.
+
+    The existing protected HostOps publisher owns receipt sanitization and event
+    binding. A bounded journal scan is not a complete reservation inventory.
+    Older receipts may only carry a page, so leave absent sections unobserved.
+    """
+    journal = snap["journal"]
+    if "status" in journal:
+        status = journal["status"]
+        if status not in ("OBSERVED", "ABSENT", "LOCKED", "MALFORMED", "UNSUPPORTED",
+                          "UNAVAILABLE", "TIMEOUT", "WAL_SIDECARS_UNAVAILABLE", "CONFIG_UNVERIFIED"):
+            raise ValueError
+        detail = "WakeHub journal · " + status + " · inventory completeness UNKNOWN"
+        state = "UNKNOWN"
+        if status == "OBSERVED" and journal.get("tables", {}).get("project_wakes") == "OBSERVED":
+            summary = journal["unresolved"]
+            counts = summary["counts"]
+            scanned, malformed = summary["scanned"], summary["malformed"]
+            if (type(counts) is not dict or set(counts) != set(PHASES[:-1])
+                    or any(type(n) is not int or not 0 <= n <= 32
+                           for n in (scanned, malformed, *counts.values()))
+                    or sum(counts.values()) + malformed > scanned
+                    or type(summary["truncated"]) is not bool):
+                raise ValueError
+            state = "UNRESOLVED" if sum(counts.values()) else "OBSERVED"
+            detail = ("WakeHub journal · bounded scan " + str(scanned)
+                      + " · " + ", ".join(f"{phase}={counts[phase]}" for phase in PHASES[:-1])
+                      + f" · malformed={malformed} · truncated={summary['truncated']}"
+                      + " · not a complete inventory")
+        yield Fact(link + ":journal", "Native", state, parents=(link,), detail=detail, **kwargs)
+    if "supervisor" in snap:
+        section = snap["supervisor"]
+        status = section["status"]
+        health = section["health"]
+        if status not in ("OBSERVED", "UNAVAILABLE", "CHANGED"):
+            raise ValueError
+        if health not in (None, "HEALTH_ABSENT", "HEALTH_MATCH_LIVE", "HEALTH_MATCH_STALE",
+                          "HEALTH_MATCH_PROCESS_UNVERIFIED", "HEALTH_FOREIGN", "HEALTH_UNCORRELATED",
+                          "HEALTH_MALFORMED", "HEALTH_UNREADABLE"):
+            raise ValueError
+        if (health is not None) != (status == "OBSERVED"):
+            raise ValueError
+        yield Fact(link + ":supervisor", "Native", health or "UNKNOWN", parents=(link,),
+                   detail="Supervisor · " + status, **kwargs)
+    if "cdp_9444" in snap:
+        section = snap["cdp_9444"]
+        status, ready = section["status"], section["infrastructure_ready"]
+        if status not in ("OBSERVED", "UNKNOWN") or type(ready) is not bool:
+            raise ValueError
+        if ready and (status != "OBSERVED" or section["code"] != "CDP_PROTOCOL_HEALTHY"
+                      or section["devtools_protocol_ok"] is not True
+                      or type(section["listener_count"]) is not int or section["listener_count"] != 1):
+            raise ValueError
+        yield Fact(link + ":cdp9444", "Native", "INFRASTRUCTURE_READY" if ready else "UNKNOWN",
+                   parents=(link,), detail="CDP 9444 · " + status + " · exact chat/Send not inferred", **kwargs)
+    if "ef02" in snap:
+        section = snap["ef02"]
+        status = section["status"]
+        if status not in ("OBSERVED", "UNAVAILABLE"):
+            raise ValueError
+        for name in ("ef02_01", "ef02_02"):
+            item = section[name]
+            if (item is not None) != (status == "OBSERVED"):
+                raise ValueError
+            task = "UNKNOWN"
+            detail = name + " · " + status
+            if item is not None:
+                task, count = item["task"], item["listener_count"]
+                if (task not in ("RUNNING", "READY", "DISABLED", "QUEUED", "NOT_REGISTERED")
+                        or type(count) is not int or not 0 <= count <= 10):
+                    raise ValueError
+                detail += " · listeners=" + str(count) + " · model availability not inferred"
+            yield Fact(link + ":" + name, "Native", task, parents=(link,), detail=detail, **kwargs)
+
+
 def _comment(issue, data, comment, pages, get):
     n = issue["number"]
     at = stamp(comment["created_at"])
@@ -420,6 +496,7 @@ def _comment(issue, data, comment, pages, get):
                     or row["approval_channel"] != "CHATGPT_TO_AI_COMMERCE_ISSUE"):
                 raise ValueError
             kwargs["at"] = utc(number(snap["observed_at_ms"]) / 1000)
+            yield from _wake_snapshot_facts(snap, link, kwargs)
             page = snap["journal"].get("reservation_inventory")
             if page and page["status"] == "OBSERVED":
                 start, end = page["before"], page["next_before"]
