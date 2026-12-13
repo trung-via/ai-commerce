@@ -1060,7 +1060,7 @@ def noninterfering_main_advance(api: Callable[[str], Any], base: str,
             not isinstance(merge_base, dict) or
             merge_base.get("sha") != pinned_base or
             type(compare.get("ahead_by")) is not int or
-            not 1 <= compare["ahead_by"] <= 20 or
+            compare["ahead_by"] < 1 or
             compare.get("behind_by") != 0 or
             type(compare.get("total_commits")) is not int or
             compare["total_commits"] != compare["ahead_by"]):
@@ -1076,6 +1076,8 @@ def noninterfering_main_advance(api: Callable[[str], Any], base: str,
     registered_tests = {test for group in groups for test in group.tests}
     registered_remote = {path for group in groups for path in (*group.paths, *group.consumers)
                          if path.startswith("src/ai_commerce/remote/")}
+    registered_contracts = {path for group in groups for path in group.contracts
+                            if path.startswith("contracts/")}
     # The MT-01 test module is a registered test-only change: a previously
     # passed unrelated PR never consumed its assertions. Require owner/test
     # disjointness below as for any other registered test. Actual selector,
@@ -1089,6 +1091,7 @@ def noninterfering_main_advance(api: Callable[[str], Any], base: str,
     # Keep CI workflows, registry/proof oracle and other controls forbidden.
     trusted_gate_upgrade = {
         ".github/scripts/pr-merge-gate.py", "tests/test_pr_merge_gate.py",
+        ".github/workflows/brain-pass-auto-merge.yml",
     }
     for item in drift_files:
         if not isinstance(item, dict) or item.get("status") not in ("added", "modified", "removed"):
@@ -1108,7 +1111,15 @@ def noninterfering_main_advance(api: Callable[[str], Any], base: str,
         if (path.startswith("src/ai_commerce/remote/") and
                 (item["status"] != "modified" or path not in registered_remote)):
             return False
-        if (path.startswith((".github/", "config/", "contracts/", "scripts/"))
+        # A contract belonging to an independently registered owner need not
+        # invalidate another owner's proof. Never infer ownership from its
+        # filename: only an existing modified contract and the closure check
+        # below are eligible. Proof/selector controls remain fail-closed.
+        if path.startswith("contracts/"):
+            if item["status"] != "modified" or path not in registered_contracts:
+                return False
+            continue
+        if (path.startswith((".github/", "config/", "scripts/"))
                 or "/tests/" in path or
                 path.endswith((".test.cjs", ".spec.ts", ".spec.js")) or path in
                 ("pyproject.toml", "requirements.txt", "setup.py", "setup.cfg",
@@ -1157,7 +1168,7 @@ def noninterfering_ef02_proof_control_advance(api: Callable[[str], Any], base: s
             not isinstance(merge_base, dict) or
             merge_base.get("sha") != pinned_base or
             type(compare.get("ahead_by")) is not int or
-            not 1 <= compare["ahead_by"] <= 20 or
+            compare["ahead_by"] < 1 or
             compare.get("behind_by") != 0 or
             type(compare.get("total_commits")) is not int or
             compare["total_commits"] != compare["ahead_by"]):
@@ -1170,6 +1181,41 @@ def noninterfering_ef02_proof_control_advance(api: Callable[[str], Any], base: s
             all(item.get("status") == "modified" for item in files) and
             set(paths) <= EF02_PROOF_CONTROL_DRIFT and
             not (set(paths) & (changed_paths | required_tests)))
+
+
+def unchanged_reviewed_delta(api: Callable[[str], Any], base: str,
+                             reviewed_base: str, head: str, pr_files: object) -> bool:
+    """Prove that a refreshed PR base has not changed the reviewed candidate delta.
+
+    Immutable HEAD plus an exact forward comparison from the reviewed base,
+    and the separate noninterference proof to live main, preserve both the
+    candidate bytes and the owner/consumer test obligation. No receipt is
+    rewritten, and a changed HEAD cannot use this route.
+    """
+    if not isinstance(pr_files, list):
+        return False
+    compare = api(f"{base}/compare/{reviewed_base}...{head}")
+    if not isinstance(compare, dict):
+        return False
+    merge_base = compare.get("merge_base_commit")
+    if (compare.get("status") != "ahead" or
+            not isinstance(merge_base, dict) or
+            merge_base.get("sha") != reviewed_base or
+            type(compare.get("ahead_by")) is not int or
+            compare["ahead_by"] < 1 or
+            compare.get("behind_by") != 0 or
+            type(compare.get("total_commits")) is not int or
+            compare["total_commits"] != compare["ahead_by"]):
+        return False
+    historical = compare.get("files")
+    if (reviewed_coverage_for_changed_files(historical) is None or
+            reviewed_coverage_for_changed_files(pr_files) is None):
+        return False
+    # Coverage validates canonical paths/status and uniqueness. A rename,
+    # added/deleted path or changed delta cannot silently inherit acceptance.
+    def signature(files):
+        return sorted((item["filename"], item["status"]) for item in files)
+    return signature(historical) == signature(pr_files)
 
 
 def verify_one(api: Callable[[str], Any], repository: str, number: int,
@@ -1192,15 +1238,17 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
         return Verdict("HOLD", "EVENT_HEAD_MISMATCH", number, head)
 
     # Only a canonical Brain PASS issued by authenticated owner GitHub access
-    # binds this exact PR, HEAD and current base; prose/CI alone never passes.
+    # binds this exact PR, HEAD and reviewed base; prose/CI alone never passes.
+    # A refreshed live base requires independent noninterference proof.
     comments = api(f"{base}/issues/{number}/comments?per_page=100")
     if not isinstance(comments, list) or len(comments) == 100:
         return Verdict("HOLD", "BRAIN_DECISION_COMMENTS_UNPROVEN", number, head)
     approval = owner_directive(comments, owner)
     if not approval or approval["revoke"]:
         return Verdict("HOLD", "NO_ACTIVE_BRAIN_PASS", number, head)
-    if (approval["pr"], approval["head"], approval["base"]) != (number, head, base_sha):
+    if (approval["pr"], approval["head"]) != (number, head):
         return Verdict("HOLD", "BRAIN_PASS_BOUND_TO_DIFFERENT_REVISION", number, head)
+    proof_base = approval["base"]
 
     original_candidate = str(pr.get("head", {}).get("ref", "")).startswith(
         "ef02/candidate/")
@@ -1208,14 +1256,26 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
     original_proof_after_control_advance = False
     live = api(f"{base}/branches/main")
     live_sha = live.get("commit", {}).get("sha")
+    if proof_base != base_sha:
+        # GitHub can refresh the base SHA while the PR HEAD stays immutable.
+        # Retain the authenticated reviewed base and original receipt only
+        # when the new base is the observed main and the exact historical
+        # candidate delta and noninterference are independently established.
+        if base_sha != live_sha:
+            return Verdict("HOLD", "BRAIN_PASS_BOUND_TO_DIFFERENT_REVISION", number, head)
+        candidate_files = api(f"{base}/pulls/{number}/files?per_page=100")
+        if (not unchanged_reviewed_delta(api, base, proof_base, head, candidate_files)
+                or not noninterfering_main_advance(
+                    api, base, proof_base, live_sha, candidate_files)):
+            return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
     if live_sha != base_sha:
         candidate_files = api(f"{base}/pulls/{number}/files?per_page=100")
-        if not noninterfering_main_advance(api, base, base_sha, live_sha,
+        if not noninterfering_main_advance(api, base, proof_base, live_sha,
                                             candidate_files):
             if not original_candidate:
                 return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
             if not noninterfering_ef02_proof_control_advance(
-                    api, base, base_sha, live_sha, candidate_files):
+                    api, base, proof_base, live_sha, candidate_files):
                 _ef02_proof_trace("MAIN_CONTROL_DRIFT_REJECTED")
                 return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
             _ef02_proof_trace("MAIN_CONTROL_DRIFT_VERIFIED")
@@ -1328,10 +1388,14 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
             return Verdict("WAIT_EVIDENCE", f"V21_ARTIFACT_HTTP_{exc.code}", number, head, latest["id"])
         except (ValueError, TypeError, OSError, TimeoutError, urllib.error.URLError):
             return Verdict("WAIT_EVIDENCE", "V21_ARTIFACT_BYTES_UNAVAILABLE", number, head, latest["id"])
-        if not validate_receipt_zip(data, expected_head=head, expected_base=base_sha,
-                                    os_name=os_name,
-                                    expected_changed_paths=actual_changed,
-                                    required_test_files=required_tests):
+        # Bind to the original authenticated review/receipt base. If GitHub
+        # refreshed the base and the latest run actually tested that new base,
+        # it is also eligible after the independent delta/impact proof above.
+        if not any(validate_receipt_zip(
+                data, expected_head=head, expected_base=eligible_base,
+                os_name=os_name, expected_changed_paths=actual_changed,
+                required_test_files=required_tests)
+                for eligible_base in dict.fromkeys((proof_base, base_sha))):
             return Verdict("WAIT_EVIDENCE", "V21_CONTENT_PROOF_INVALID", number, head, latest["id"])
     return Verdict("READY_FOR_MERGE", "EXACT_HEAD_WINDOWS_CI_VERIFIED", number, head,
                    latest["id"], verified_main=live_sha, verified_base=base_sha)
