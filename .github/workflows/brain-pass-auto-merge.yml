@@ -32,17 +32,10 @@ permissions:
   issues: read
   pull-requests: write
 
-# GitHub concurrency retains at most one pending run per group. A repo-wide
-# group silently drops older accepted PR wakes when unrelated PR CI finishes.
-# Use the exact event source HEAD as the merge lane: a Brain review and the
-# matching CI completion share one lane; distinct PR heads never evict each
-# other. A source-less event gets its own run ID (still fail-closed by gate).
-# The trusted merge script independently checks current main, PR HEAD/base,
-# canonical Brain PASS and exact Windows CI before any write.
-concurrency:
-  group: ai-commerce-brain-pass-merge-${{ github.repository }}-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.run_id }}
-  cancel-in-progress: false
-
+# One trusted merge job for main at a time. GitHub's native queue: max retains
+# up to 100 pending jobs; unlike the old single-pending default, distinct
+# PR/CI wakes are not replaced by a later wake within that capacity.
+# EF02 and PR CI remain independently concurrent.
 jobs:
   merge-brain-pass:
     if: >-
@@ -53,6 +46,10 @@ jobs:
        github.event.review.state == 'commented' &&
        github.event.review.user.login == github.repository_owner &&
        startsWith(github.event.review.body, 'AI_COMMERCE_BRAIN_REVIEW_PASS_V1'))
+    concurrency:
+      group: ai-commerce-brain-pass-merge-${{ github.repository }}
+      queue: max
+      cancel-in-progress: false
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -68,6 +65,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EF02_PROOF_TRACE: '1'
+          AI_COMMERCE_MERGE_SERIAL_LANE: 'v1'
         run: python .github/scripts/pr-merge-gate.py
 
       # Exact-attempt job metadata is the notification receipt; no new workflow or artifact.

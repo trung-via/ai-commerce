@@ -17582,13 +17582,18 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
     f = request.getfixturevalue("synthetic_project_activation")
     s, doorbell = f.supervisor, r.cdp_doorbell
     assert f.activate() == r._PROJECT_ACTIVATED
+    # Activation deliberately forbids Send; restore the actual adapter only after activation.
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_wake.project_ui)
     runtime = r._read_runtime_config(f.config, f.root)
     journal, registration, principal = runtime.journal, runtime.registration, runtime.principal
     selection = runtime.project
     base = _seed_offline_project_demand(runtime, project_wake)
     journal.record_decision_demand(registration, replace(base, obligation="trace-direct-guard"), principal=principal)
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None))
+    from itertools import count
+
+    ticks = count(step=0.1)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
 
     events = []
     orig_pending = r.chrome_acquisition._clean_launch_pending
@@ -17617,6 +17622,7 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
         target_id = "a" * 32
         context_id = "b" * 32
         clicked = False
+        text = None
 
         def goto(self, url, **_):
             events.append("goto")
@@ -17630,11 +17636,14 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
             if script == doorbell._PRE_STAGE_REFS:
                 return []
             if script == doorbell._INSERT:
+                assert self.text is None and args["nativeProjectSend"] is True
+                self.text = args["text"]
                 events.append("insert")
                 return True
             if script == doorbell._READY:
-                return True
+                return self.text == args["text"]
             if script == doorbell._EXISTING_USER_TURN:
+                assert args["pinnedNativeReadback"] is True and args["text"] == self.text
                 return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.clicked else False
             if script == doorbell._PROJECT_PROMPT_RECEIVED:
                 return {"stop": False, "content": 0, "processing": 0} if args["baseline"] is None else "RECEIVED"
@@ -17646,13 +17655,15 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
             assert self.evaluate(script, arg) is True
 
         def evaluate_handle(self, script, _args):
-            assert script == doorbell._PROJECT_NATIVE_BUTTON
+            assert script == doorbell._PROJECT_NATIVE_BUTTON and _args["text"] == self.text
 
             class Send:
-                def evaluate(self, _s, _a):
-                    return True
+                def evaluate(self, script, args):
+                    assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                    return args["text"] == page.text
 
                 def click(self, *, timeout):
+                    assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS and not page.clicked
                     events.append("click")
                     page.clicked = True
 
@@ -17662,6 +17673,7 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
     other = SimpleNamespace(url="https://chatgpt.com/c/other")
 
     def new_page():
+        assert page not in context.pages
         events.append("new_page")
         context.pages.append(page)
         return page
@@ -17680,7 +17692,9 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
                     targets.append({"targetId": page.target_id, "type": "page", "browserContextId": page.context_id})
                 return {"targetInfos": targets}
             if method == "Target.closeTarget":
+                assert params == {"targetId": page.target_id} and page.clicked
                 browser_session.closed = True
+                context.pages.remove(page)
                 return {"success": True}
             raise AssertionError(method)
 
@@ -17704,6 +17718,8 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
 
     result = r._run_project_wake(chrome, health)
     assert result.status == "UI_TURN_OBSERVED"
+    assert events.count("new_page") == events.count("insert") == events.count("click") == 1
+    assert other in context.pages and other.url == "https://chatgpt.com/c/other"
 
     # Inside every single guard() call (route_snapshot -> check_generation), check_launch never repeats.
     for idx, name in enumerate(events):
@@ -17755,6 +17771,8 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
     from ai_commerce.hostops_v3 import personal
 
     f = project_wake
+    # This test exercises emitted adapter outcomes, not project_wake.synthetic_ui.
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", f.project_ui)
     f.save()
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
     packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
@@ -17824,6 +17842,10 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
             guard_connected=lambda: None, close_guard=lambda: True,
         )
     assert (result.status, result.code) == ("HOLD", expected_result_code)
+    assert len(opened) == int(fault in {"new-page-throws", "auth-surface", "draft-present"})
+    assert not f.sent
+    saved, = f.rows().values()
+    assert saved["phase"] == "PRE_SEND" and not saved["native_staging"]
     now = r.time_ns() // 1_000_000
     evidence = r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root, f.owner, now)
     assert evidence is not None
