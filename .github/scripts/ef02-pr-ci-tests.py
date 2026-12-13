@@ -18,9 +18,6 @@ import urllib.parse
 import urllib.request
 from typing import Callable
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mt01_v21_proof import execution_chunks, inherited_whole_chunks, REVIEWED_REUSE_INPUTS
-
 ROOT = Path(__file__).resolve().parents[2]
 FULL = ("tests",)
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -469,39 +466,6 @@ def _add_junit_counts(receipt: dict, summaries: dict) -> None:
         receipt[field] += summaries[key]
 
 
-
-def _delta_context(directory: Path, plan_dict: dict, receipt: dict) -> dict | None:
-    """Only consume the exact plan-bound context from the trusted CI preflight."""
-    target = directory / "delta-context.json"
-    if not target.is_file():
-        return None
-    try:
-        context = json.loads(target.read_text(encoding="utf-8"))
-        inherited = context.get("inherited_test_files")
-        selected = plan_dict["selected_tests"]
-        if (type(context) is not dict or context.get("version") != 1 or
-                context.get("run_id") != int(os.environ["GITHUB_RUN_ID"]) or
-                context.get("run_attempt") != int(os.environ["GITHUB_RUN_ATTEMPT"]) or
-                context.get("head_sha") != receipt["pr_head_sha"] or
-                context.get("base_sha") != receipt["base_sha"] or
-                context.get("source_sha") != receipt["source_sha"] or
-                context.get("plan_sha256") != receipt["plan_sha256"] or
-                not isinstance(context.get("environment_sha256"), str) or
-                not re.fullmatch(r"[0-9a-f]{64}", context["environment_sha256"]) or
-                type(inherited) is not list or any(type(t) is not str for t in inherited) or
-                len(set(inherited)) != len(inherited) or
-                inherited != [t for t in selected if t in set(inherited)] or
-                not inherited_whole_chunks(selected, inherited) or
-                ((type(context.get("previous")) is not dict) if inherited
-                 else context.get("previous") is not None)):
-            raise ValueError("DELTA_CONTEXT_MISMATCH")
-        return context
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        # No stale provenance in a full fallback receipt.
-        target.unlink(missing_ok=True)
-        return None
-
-
 def main() -> int:
     """MT-01 V2.1 CI entrypoint: affected tests or explicit HOLD, never auto full."""
     sys.path.insert(0, str(ROOT / "src"))
@@ -596,12 +560,6 @@ def main() -> int:
         "passed_count": 0, "skipped_count": 0,
         "failed_count": 0, "error_count": 0,
     }
-    context = _delta_context(directory, plan.as_dict(), receipt)
-    inherited = set()
-    if context is not None:
-        inherited = set(context["inherited_test_files"])
-        receipt["inherited_test_files"] = context["inherited_test_files"]
-        receipt["delta_context"] = context
     def save_receipt():
         data = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
         (directory / "evidence.json").write_bytes(data + b"\n")
@@ -611,19 +569,14 @@ def main() -> int:
     if plan.mode == "NO_PYTEST_APPLICABLE":
         save_receipt()
         return 0
-
-    chunks = [c for c in execution_chunks(plan.selected_tests) if not set(c) <= inherited]
-    if not chunks:
-        if inherited and inherited == set(plan.selected_tests):
-            save_receipt()
-            return 0
+    files = list(plan.selected_tests)
+    if not files:
         return 3
     workers = int(raw_workers)
-    for index, targets in enumerate(chunks):
-        junit = directory / f"chunk-{index}.xml"
-        # Reviewed scopes must not leave pytest cache state for another chunk.
-        extra = ("-p", "no:cacheprovider") if len(targets) == 1 and targets[0] in REVIEWED_REUSE_INPUTS else ()
-        argv = (*pytest_command(targets, workers), *extra, "--junitxml=" + str(junit))
+    for start in range(0, len(files), 40):
+        targets = tuple(files[start:start + 40])
+        junit = directory / f"chunk-{start // 40}.xml"
+        argv = (*pytest_command(targets, workers), "--junitxml=" + str(junit))
         print("MT01_V21_PYTEST_COMMAND=python -m pytest " + " ".join(argv[3:]), flush=True)
         code = subprocess.call(argv, cwd=ROOT)
         if not junit.is_file():

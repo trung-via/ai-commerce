@@ -5317,30 +5317,3 @@ def test_mt01_junit_slow_cases_are_bounded_and_private_parameters_hidden():
     assert result["slowest"][0]["test"].endswith("::test_r4_editable_package_revisions")
     assert "secret=private" not in str(result)
     assert _junit_duration_diagnostics(b'<!DOCTYPE x><testsuite/>') is None
-
-
-@pytest.mark.parametrize("valid", (True, False))
-def test_bao_r06_ci_context_keeps_full_plan_and_falls_back(
-        pr_ci_module, tmp_path, monkeypatch, valid):
-    import hashlib
-    head, base, source = "a"*40, "b"*40, "c"*40
-    files = ["tests/test_a.py", "tests/test_a02_contracts.py"]
-    plan = {"candidate_sha": source, "base_sha": base, "selected_tests": files}
-    receipt = {"source_sha": source, "base_sha": base, "pr_head_sha": head,
-               "plan_sha256": hashlib.sha256(json.dumps(
-                   plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
-    context = {"version": 1, "run_id": 123, "run_attempt": 1, "head_sha": head,
-               "base_sha": base, "source_sha": source if valid else "d"*40,
-               "plan_sha256": receipt["plan_sha256"], "environment_sha256": "e"*64,
-               "inherited_test_files": [files[1]], "previous": {"run_id": 122}}
-    monkeypatch.setenv("GITHUB_RUN_ID", "123")
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
-    target = tmp_path / "delta-context.json"
-    target.write_text(json.dumps(context), encoding="utf-8")
-    result = pr_ci_module._delta_context(tmp_path, plan, receipt)
-    assert plan["selected_tests"] == files
-    if valid:
-        assert result == context and target.is_file()
-        assert [p for p in plan["selected_tests"] if p not in result["inherited_test_files"]] == [files[0]]
-    else:
-        assert result is None and not target.exists()

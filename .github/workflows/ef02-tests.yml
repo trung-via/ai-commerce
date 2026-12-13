@@ -73,21 +73,6 @@ jobs:
       - name: Whole-repository Windows-only policy audit
         if: steps.ef02_proof.outputs.verified != 'true' && steps.reuse.outputs.skip_pytest != 'true'
         run: python -m pytest tests/test_pr_merge_gate.py::test_repository_wide_windows_only_audit -q -s
-      # Use protected main's existing proof owner. The gate-upgrade PR itself
-      # bootstraps with a complete minimum plan until the trusted feature exists.
-      - name: MT-01 trusted DELTA evidence preflight
-        if: github.event_name == 'pull_request' && steps.ef02_proof.outputs.verified != 'true' && steps.reuse.outputs.skip_pytest != 'true'
-        shell: pwsh
-        run: |
-          $gate = ".local/trusted-gate/.github/scripts/pr-merge-gate.py"
-          if (Select-String -Path $gate -SimpleMatch '"--delta-preflight"' -Quiet) {
-            python $gate --delta-preflight
-            if ($LASTEXITCODE -ne 0) { throw "DELTA_PREFLIGHT_FAILED" }
-          }
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DELTA_PR_NUMBER: ${{ github.event.pull_request.number }}
-          MT01_CI_XDIST_WORKERS: '4'
       # MT-01 V2.1 already executes and attests the exact selected tests below.
       # The former contract preflight ran the same *entire test files* again,
       # sometimes taking 15 minutes before the official run even started.
