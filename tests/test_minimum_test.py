@@ -5324,7 +5324,7 @@ def test_bao_r06_ci_context_keeps_full_plan_and_falls_back(
         pr_ci_module, tmp_path, monkeypatch, valid):
     import hashlib
     head, base, source = "a"*40, "b"*40, "c"*40
-    files = ["tests/test_a.py", "tests/test_b.py"]
+    files = ["tests/test_a.py", "tests/test_a02_contracts.py"]
     plan = {"candidate_sha": source, "base_sha": base, "selected_tests": files}
     receipt = {"source_sha": source, "base_sha": base, "pr_head_sha": head,
                "plan_sha256": hashlib.sha256(json.dumps(

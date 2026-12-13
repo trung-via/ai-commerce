@@ -693,6 +693,7 @@ class _MainAdvanceGitHub(FakeGitHub):
 
 def _two_independent_owner_groups(gate, monkeypatch, *, shared_tests=False):
     from ai_commerce.engineering.minimum_test import TestGroup
+    monkeypatch.setattr(gate, "_reviewed_main_advance", lambda *args: True)
 
     other_test = "tests/test_minimum_test.py" if shared_tests else "tests/test_creative_owner.py"
     monkeypatch.setattr(gate, "approved_groups", lambda: (
@@ -755,6 +756,7 @@ def test_gate_reuses_old_ci_for_proven_noninterfering_base_advance(gate, monkeyp
 
 def test_gate_reuses_ci_for_disjoint_registered_main_test_and_remote_owner(gate, monkeypatch):
     """A disjoint source owner can update an existing test/remote file without rerunning PR tests."""
+    monkeypatch.setattr(gate, "_reviewed_main_advance", lambda *args: True)
     from ai_commerce.engineering.minimum_test import TestGroup
 
     monkeypatch.setattr(gate, "approved_groups", lambda: (
@@ -776,6 +778,7 @@ def test_gate_reuses_ci_for_disjoint_registered_main_test_and_remote_owner(gate,
 
 
 def test_bao_r06_registered_independent_contract_reuses_exact_ci(gate, monkeypatch):
+    monkeypatch.setattr(gate, "_reviewed_main_advance", lambda *args: True)
     from ai_commerce.engineering.minimum_test import TestGroup
 
     contract = "contracts/Independent.v1.schema.json"
@@ -862,6 +865,7 @@ def test_bao_r06_refreshed_base_reuses_only_original_proven_head(
 
 def test_gate_reuses_ci_after_trusted_main_merge_gate_upgrade(gate, monkeypatch):
     """The gate's own reviewed update must not invalidate unrelated old CI proof."""
+    monkeypatch.setattr(gate, "_reviewed_main_advance", lambda *args: True)
     from ai_commerce.engineering.minimum_test import TestGroup
 
     monkeypatch.setattr(gate, "approved_groups", lambda: (
@@ -874,6 +878,17 @@ def test_gate_reuses_ci_after_trusted_main_merge_gate_upgrade(gate, monkeypatch)
     assert result[0]["status"] == "MERGED"
     assert result[0]["ci_run"] == 200
     assert api.writes == [{"sha": api.head, "merge_method": "merge"}]
+
+
+def test_r06_owner_only_main_drift_cannot_merge(gate, monkeypatch):
+    actual = gate._reviewed_main_advance
+    _two_independent_owner_groups(gate, monkeypatch)
+    monkeypatch.setattr(gate, "_reviewed_main_advance", actual)
+    api = _MainAdvanceGitHub(gate, drift_path="src/ai_commerce/creative/independent.py")
+    result = gate.process(api, api.repo, _approval_event(gate))[0]
+    assert result["status"] == "WAIT_REBASE"
+    assert result["reason"] == "R06_EXECUTION_SCOPE_UNPROVEN"
+    assert api.writes == []
 
 
 def test_gate_rejects_shared_registered_test_and_unregistered_main_test(gate, monkeypatch):
@@ -2406,6 +2421,8 @@ class DeltaEvidenceGitHub(FakeGitHub):
         self.new_plan = self.plan(self.new_source)
         self.old_context = self.context(self.prior, self.old_plan, [])
         self.old_zip = self.zip(self.old_plan, self.old_context)
+        self.old_observation = self.g._delta_observation_digest(self.repo, self.pr, self.old_context)
+        self.current_observation = ""
         self.current_zip = b""
         self.old_digest_override = None
         self.newer = None
@@ -2442,24 +2459,37 @@ class DeltaEvidenceGitHub(FakeGitHub):
             "previous": previous,
         }
 
-    def zip(self, plan, context, *, fresh=None, skipped=False):
+    def zip(self, plan, context, *, fresh=None, skipped=False, co_collected=False):
         import hashlib
         import io
         import json
         import zipfile
         import xml.etree.ElementTree as ET
-        fresh = ([p for p in plan["selected_tests"]
-                  if p not in context["inherited_test_files"]] if fresh is None else fresh)
-        root = ET.Element("testsuite")
-        names = []
-        for p in fresh:
-            name = p.removesuffix(".py").replace("/", ".")
-            case = ET.SubElement(root, "testcase", classname=name, name="test_ok")
-            names.append(name + "::test_ok")
-            if skipped:
-                ET.SubElement(case, "skipped")
-        xml = ET.tostring(root)
-        count = len(fresh)
+        from mt01_v21_proof import execution_chunks
+        inherited = set(context["inherited_test_files"])
+        fresh = ([p for p in plan["selected_tests"] if p not in inherited] if fresh is None else fresh)
+        chunks = [tuple(fresh)] if co_collected and fresh else [
+            c for c in execution_chunks(plan["selected_tests"]) if set(c) <= set(fresh)]
+        records, xmls = [], []
+        for chunk in chunks:
+            root = ET.Element("testsuite")
+            names = []
+            for p in chunk:
+                name = p.removesuffix(".py").replace("/", ".")
+                case = ET.SubElement(root, "testcase", classname=name, name="test_ok")
+                names.append(name + "::test_ok")
+                if skipped:
+                    ET.SubElement(case, "skipped")
+            xml = ET.tostring(root)
+            count = len(chunk)
+            passed = 0 if skipped else count
+            records.append({"test_files": list(chunk), "exit_code": 0,
+                            "junit_sha256": hashlib.sha256(xml).hexdigest(),
+                            "testcases": count, "observed_cases": sorted(names),
+                            "counts": {"passed": passed, "skipped": count-passed,
+                                       "failed": 0, "errors": 0}})
+            xmls.append(xml)
+        count = sum(c["testcases"] for c in records)
         passed = 0 if skipped else count
         receipt = {
             "schema": "MT01_VERIFICATION_EVIDENCE_V2",
@@ -2469,11 +2499,7 @@ class DeltaEvidenceGitHub(FakeGitHub):
             "plan_sha256": self.g._delta_plan_digest(plan),
             "selector_sha256": "a"*64, "registry_sha256": "b"*64,
             "inherited_test_files": context["inherited_test_files"], "delta_context": context,
-            "chunks": [{"test_files": fresh, "exit_code": 0,
-                        "junit_sha256": hashlib.sha256(xml).hexdigest(),
-                        "testcases": count, "observed_cases": sorted(names),
-                        "counts": {"passed": passed, "skipped": count-passed,
-                                   "failed": 0, "errors": 0}}] if fresh else [],
+            "chunks": records,
             "collected_count": count, "executed_count": passed, "passed_count": passed,
             "skipped_count": count-passed, "failed_count": 0, "error_count": 0,
         }
@@ -2482,8 +2508,8 @@ class DeltaEvidenceGitHub(FakeGitHub):
             archive.writestr("plan.json", json.dumps(plan))
             archive.writestr("evidence.json", json.dumps(receipt))
             archive.writestr("delta-context.json", json.dumps(context))
-            if fresh:
-                archive.writestr("chunk-0.xml", xml)
+            for i, xml in enumerate(xmls):
+                archive.writestr(f"chunk-{i}.xml", xml)
         return buffer.getvalue()
 
     def read_artifact(self, artifact_id):
@@ -2498,6 +2524,9 @@ class DeltaEvidenceGitHub(FakeGitHub):
             '[command]git log -1 --format=%H',
             source,
             "##[group]Run actions/setup-python@v5",
+            ("2026-12-13T01:02:00Z MT01_DELTA_OBSERVED_SHA256=" + self.old_observation
+             if job_id == 100 else
+             "2026-12-13T02:02:00Z MT01_DELTA_OBSERVED_SHA256=" + self.current_observation),
         ))
 
     def __call__(self, path, method="GET", body=None):
@@ -2525,7 +2554,9 @@ class DeltaEvidenceGitHub(FakeGitHub):
                                   "steps": [
                                       {"name": "Run actions/checkout@v4", "number": 2,
                                        "conclusion": "success"}] + [
-                                      {"name": s, "conclusion": "success"} for s in
+                                      {"name": s, "conclusion": "success",
+                                       "started_at": run["run_started_at"],
+                                       "completed_at": run["updated_at"]} for s in
                                       (self.g.PYTEST_STEP, self.g.RECEIPT_STEP,
                                        self.g.ORACLE_STEP, self.g.NODE_STEP, self.g.DELTA_STEP)]}]}
             if path == run_path + "/artifacts?per_page=100":
@@ -2560,21 +2591,21 @@ class DeltaEvidenceGitHub(FakeGitHub):
     "wrong_environment", "tampered_predecessor", "changed_control",
     "changed_fixture", "later_failure", "recursive_predecessor",
     "late_exact_attempt", "late_exact_job", "missing_job_time",
-    "wrong_old_checkout", "wrong_current_checkout",
+    "wrong_old_checkout", "wrong_current_checkout", "co_collected", "forged_current_observation",
 ))
 def test_bao_r06_composed_delta_receipt_gate(gate, monkeypatch, case):
     from ai_commerce.engineering.minimum_test import TestGroup
+    from mt01_v21_proof import REVIEWED_REUSE_INPUTS
+    monkeypatch.setitem(REVIEWED_REUSE_INPUTS, DeltaEvidenceGitHub.tb, {
+        DeltaEvidenceGitHub.tb: "2"*40, DeltaEvidenceGitHub.source_b: "2"*40})
     api = DeltaEvidenceGitHub(gate)
     monkeypatch.setattr(gate, "protected_owner_groups", lambda: (
         TestGroup("a", (api.ta,), ("fixture.a",), (api.source_a,)),
         TestGroup("b", (api.tb,), ("fixture.b",), (api.source_b,)),
     ))
     monkeypatch.setattr(gate, "_delta_protected_tree", lambda: api.controls)
-    # Actual immutable-import reader is exercised separately; this fixture
-    # isolates the real run/attempt/ZIP/tree/union and final gate composition.
-    monkeypatch.setattr(gate, "_delta_import_safe_modules",
-                        lambda api, repo, protected, old, new, eligible: eligible)
     context = gate._delta_compute(api, api.repo, api.pr, api.current, api.new_plan, api.env)
+    api.current_observation = gate._delta_observation_digest(api.repo, api.pr, context)
     assert context["inherited_test_files"] == [api.tb]
     assert context["previous"]["run_id"] == 100
     if case == "failed_predecessor":
@@ -2602,6 +2633,10 @@ def test_bao_r06_composed_delta_receipt_gate(gate, monkeypatch, case):
         api.checkout_source_override[100] = "9"*40
     elif case == "wrong_current_checkout":
         api.checkout_source_override[200] = "9"*40
+    elif case == "co_collected":
+        api.old_zip = api.zip(api.old_plan, api.old_context, co_collected=True)
+    elif case == "forged_current_observation":
+        api.current_observation = "0"*64
     elif case == "recursive_predecessor":
         api.old_context["previous"] = {"run_id": 99}
         api.old_context["inherited_test_files"] = [api.tb]
@@ -2616,44 +2651,67 @@ def test_bao_r06_composed_delta_receipt_gate(gate, monkeypatch, case):
     verdict = gate.verify_one(api, api.repo, api.pr)
     assert verdict.status == ("READY_FOR_MERGE" if case == "mixed" else "WAIT_EVIDENCE")
     assert api.writes == []
-    if case not in ("mixed", "missing_fresh", "skipped_fresh", "wrong_current_checkout"):
+    if case not in ("mixed", "missing_fresh", "skipped_fresh", "wrong_current_checkout",
+                    "forged_current_observation"):
         fallback = gate._delta_compute(api, api.repo, api.pr, api.current, api.new_plan, api.env)
         assert fallback["inherited_test_files"] == []
         api.current_zip = api.zip(api.new_plan, fallback)
         assert gate.verify_one(api, api.repo, api.pr).status == "READY_FOR_MERGE"
 
 
-def test_bao_r06_import_closure_reads_exact_blobs(gate, monkeypatch):
-    import base64
+def test_bao_r06_whole_reviewed_run_reuse_requires_observed_scope(gate, monkeypatch):
     import hashlib
-    from ai_commerce.engineering.minimum_test import TestGroup
-    a, b, test = "src/ai_commerce/a.py", "src/ai_commerce/b.py", "tests/test_delta.py"
-    sources = {a: b"from ai_commerce import b\n", b: b"value = 1\n",
-               test: b"from ai_commerce import a\n"}
-    blobs = {}
-    def entry(raw):
-        sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-        blobs[sha] = raw
-        return "100644", sha
-    new = {path: entry(raw) for path, raw in sources.items()}
-    old = dict(new)
-    monkeypatch.setattr(gate, "protected_owner_groups", lambda: (
-        TestGroup("a", (test,), ("fixture.ac",), (a,)),))
-    def api(path):
-        sha = path.rsplit("/", 1)[-1]
-        raw = blobs[sha]
-        return {"sha": sha, "encoding": "base64", "size": len(raw),
-                "content": base64.b64encode(raw).decode()}
-    eligible = frozenset({test})
-    assert gate._delta_import_safe_modules(api, "trung-via/ai-commerce", {}, old, new,
-                                           eligible) == eligible
-    old[b] = entry(b"value = 0\n")
-    assert gate._delta_import_safe_modules(api, "trung-via/ai-commerce", {}, old, new,
-                                           eligible) == frozenset()
-    old[b] = new[b]
-    new[a] = old[a] = entry(b"import importlib\nimportlib.import_module(dynamic_name)\n")
-    assert gate._delta_import_safe_modules(api, "trung-via/ai-commerce", {}, old, new,
-                                           eligible) == frozenset()
+    from mt01_v21_proof import REVIEWED_REUSE_INPUTS
+    monkeypatch.setitem(REVIEWED_REUSE_INPUTS, DeltaEvidenceGitHub.tb, {
+        DeltaEvidenceGitHub.tb: "2"*40, DeltaEvidenceGitHub.source_b: "2"*40})
+    live = "9"*40
+
+    class Advance(DeltaEvidenceGitHub):
+        drift = DeltaEvidenceGitHub.source_a
+        def __call__(self, path, method="GET", body=None):
+            if path == f"/repos/{self.repo}/compare/{self.base}...{live}":
+                return {"status": "ahead", "behind_by": 0, "ahead_by": 1,
+                        "total_commits": 1, "merge_base_commit": {"sha": self.base},
+                        "files": [{"filename": self.drift, "status": "modified"}]}
+            return super().__call__(path, method, body)
+
+    api = Advance(gate)
+    api.old_plan["selected_tests"] = [api.tb]
+    api.old_plan["changed_paths"] = [api.source_b]
+    api.old_context = api.context(api.prior, api.old_plan, [])
+    api.old_zip = api.zip(api.old_plan, api.old_context)
+    api.old_observation = gate._delta_observation_digest(api.repo, api.pr, api.old_context)
+    monkeypatch.setattr(gate, "_delta_protected_tree", lambda: api.controls)
+    jobs = api(f"/repos/{api.repo}/actions/runs/100/attempts/1/jobs?per_page=100")["jobs"]
+    record = {"digest": "sha256:" + hashlib.sha256(api.old_zip).hexdigest()}
+    def reusable(complete=True):
+        return gate._reviewed_main_advance(
+            api, api.repo, api.pr, api.prior, jobs, record, api.old_zip,
+            (api.source_b,), (api.tb,), live, complete)
+    assert reusable()
+    assert not reusable(False)
+    api.drift = api.source_b
+    assert not reusable()
+    api.drift = api.source_a
+    api.old_observation = "0"*64
+    assert not reusable()
+
+
+def test_bao_r06_reviewed_scope_uses_actual_non_import_inputs():
+    from mt01_v21_proof import REVIEWED_REUSE_INPUTS, reviewed_chunk_unchanged, execution_chunks
+    module = "tests/test_a02_contracts.py"
+    scope = REVIEWED_REUSE_INPUTS[module]
+    old = {p: ("100644", sha) for p, sha in scope.items()}
+    old["src/ai_commerce/unrelated.py"] = ("100644", "9"*40)
+    assert execution_chunks(("tests/test_a.py", module, "tests/test_b.py")) == (
+        ("tests/test_a.py",), (module,), ("tests/test_b.py",))
+    assert reviewed_chunk_unchanged((module,), old, {"src/ai_commerce/unrelated.py"})
+    assert not reviewed_chunk_unchanged((module, "tests/test_a.py"), old, set())
+    assert not reviewed_chunk_unchanged(("tests/test_a.py",), old, set())
+    assert not reviewed_chunk_unchanged((module,), old, {"tests/fixtures/invalid_brief.json"})
+    wrong = {**old, "tests/fixtures/invalid_brief.json": ("100644", "0"*40)}
+    assert not reviewed_chunk_unchanged((module,), wrong, set())
+    assert not reviewed_chunk_unchanged((module,), {**old, "tests/conftest.py": ("100644", "0"*40)}, set())
 
 
 def test_bao_r06_checkout_log_initial_step_only(gate):

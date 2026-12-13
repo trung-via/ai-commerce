@@ -25,6 +25,72 @@ _PYTEST_FILE = re.compile(
 )
 
 
+# BAO-R06: explicitly audited, independently executed test scopes.
+# These are Git blob identities of the reviewed test code AND non-import inputs.
+# A change to any of these bytes requires scope re-review; unlisted scopes are
+# never transferable. This is not a general dependency graph or a new registry.
+REVIEWED_REUSE_INPUTS = {
+    "tests/test_a02_contracts.py": {
+        "pyproject.toml": "b611c1766c12bd32a813f9d224cf9353bad8ea49",
+        "src/ai_commerce/__init__.py": "dd9a632036c92b5ee819680b627531b0fe27853d",
+        "src/ai_commerce/contracts/__init__.py": "18dec6f64a92c98953469cfb0fc1cdf49a4f61b7",
+        "src/ai_commerce/contracts/schema.py": "72d975a40445af9961ded8e96be8b5e25c42b7f6",
+        "src/ai_commerce/contracts/schemas/ContentBrief.v0.1.schema.json": "a811c4b78837c0fb0b8c36ca26158cd698b694dc",
+        "src/ai_commerce/contracts/schemas/EvidenceRef.v0.1.schema.json": "e117f18a5140eb22c7dea18530240c5370746bd4",
+        "src/ai_commerce/contracts/schemas/JobResult.v0.1.schema.json": "fb45af668899768d5caa063a3f17baf45940a7fb",
+        "src/ai_commerce/contracts/schemas/MediaArtifact.v0.1.schema.json": "a9eca52c652829738cf70b9eb4ed16a44172097a",
+        "src/ai_commerce/contracts/schemas/SourceSnapshot.v0.1.schema.json": "1fcb3014d99d2590cef3d3272e5795dc152370a2",
+        "src/ai_commerce/core/__init__.py": "03379aefbcb11be37c955ef0d5865b628acc0628",
+        "src/ai_commerce/core/provenance.py": "fa0204bf4aa40f694d622d87e11673c705ff919c",
+        "tests/fixtures/creative_only_brief.json": "cc13c23ddf5e5d19b62790b9436019dc7e105a5c",
+        "tests/fixtures/invalid_brief.json": "8161da7f7d202fa530baa98c40df9387c574b418",
+        "tests/test_a02_contracts.py": "ed044398aec16db8262f60861eb0cf1f12fa9424",
+    },
+}
+
+
+def execution_chunks(selected):
+    """Keep reviewed isolated scopes separate; otherwise retain 40-file chunks."""
+    chunks, pending = [], []
+    for test in selected:
+        if test in REVIEWED_REUSE_INPUTS:
+            if pending:
+                chunks.append(tuple(pending))
+                pending = []
+            chunks.append((test,))
+        else:
+            pending.append(test)
+            if len(pending) == 40:
+                chunks.append(tuple(pending))
+                pending = []
+    if pending:
+        chunks.append(tuple(pending))
+    return tuple(chunks)
+
+
+def inherited_whole_chunks(selected, inherited):
+    inherited = set(inherited)
+    return inherited <= set(selected) and all(
+        not inherited.intersection(chunk) or set(chunk) <= inherited
+        for chunk in execution_chunks(selected))
+
+
+def reviewed_chunk_unchanged(chunk, old, changed):
+    """Shared REUSE/DELTA predicate; unknown actual inputs always deny transfer."""
+    if len(chunk) != 1:
+        return False
+    inputs = REVIEWED_REUSE_INPUTS.get(chunk[0])
+    if not inputs or set(inputs).intersection(changed):
+        return False
+    # The audited scope assumes no repository-level collection/customization hook.
+    if any(posixpath.basename(p) in (
+            "conftest.py", "sitecustomize.py", "usercustomize.py", "pytest.ini",
+            "setup.cfg", "tox.ini", "setup.py") or p.endswith(".pth")
+            for p in old):
+        return False
+    return all(old.get(p) == ("100644", sha) for p, sha in inputs.items())
+
+
 def _valid_pytest_file(path: object) -> bool:
     return type(path) is str and _PYTEST_FILE.fullmatch(path) is not None
 
@@ -122,6 +188,8 @@ def _validated_receipt_test_files(
                 inherited != [t for t in tests if t in expected_inherited]):
             return None
         fresh_tests = [t for t in tests if t not in expected_inherited]
+        if expected_inherited and not inherited_whole_chunks(tests, expected_inherited):
+            return None
         if expected_inherited:
             context = json.loads(files["delta-context.json"])
             if (type(context) is not dict or
@@ -149,6 +217,12 @@ def _validated_receipt_test_files(
         chunks = receipt.get("chunks")
         if not isinstance(chunks, list):
             return None
+        if expected_inherited:
+            expected_chunks = [list(c) for c in execution_chunks(tests)
+                               if not set(c) <= expected_inherited]
+            if any(type(c) is not dict for c in chunks) or [
+                    c.get("test_files") for c in chunks] != expected_chunks:
+                return None
         if plan.get("mode") == "NO_PYTEST_APPLICABLE":
             valid = not expected_inherited and tests == [] and chunks == [] and all(
                 receipt.get(k) == 0 for k in

@@ -18,6 +18,9 @@ import urllib.parse
 import urllib.request
 from typing import Callable
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mt01_v21_proof import execution_chunks, inherited_whole_chunks, REVIEWED_REUSE_INPUTS
+
 ROOT = Path(__file__).resolve().parents[2]
 FULL = ("tests",)
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -488,6 +491,7 @@ def _delta_context(directory: Path, plan_dict: dict, receipt: dict) -> dict | No
                 type(inherited) is not list or any(type(t) is not str for t in inherited) or
                 len(set(inherited)) != len(inherited) or
                 inherited != [t for t in selected if t in set(inherited)] or
+                not inherited_whole_chunks(selected, inherited) or
                 ((type(context.get("previous")) is not dict) if inherited
                  else context.get("previous") is not None)):
             raise ValueError("DELTA_CONTEXT_MISMATCH")
@@ -607,17 +611,19 @@ def main() -> int:
     if plan.mode == "NO_PYTEST_APPLICABLE":
         save_receipt()
         return 0
-    files = [path for path in plan.selected_tests if path not in inherited]
-    if not files:
+
+    chunks = [c for c in execution_chunks(plan.selected_tests) if not set(c) <= inherited]
+    if not chunks:
         if inherited and inherited == set(plan.selected_tests):
             save_receipt()
             return 0
         return 3
     workers = int(raw_workers)
-    for start in range(0, len(files), 40):
-        targets = tuple(files[start:start + 40])
-        junit = directory / f"chunk-{start // 40}.xml"
-        argv = (*pytest_command(targets, workers), "--junitxml=" + str(junit))
+    for index, targets in enumerate(chunks):
+        junit = directory / f"chunk-{index}.xml"
+        # Reviewed scopes must not leave pytest cache state for another chunk.
+        extra = ("-p", "no:cacheprovider") if len(targets) == 1 and targets[0] in REVIEWED_REUSE_INPUTS else ()
+        argv = (*pytest_command(targets, workers), *extra, "--junitxml=" + str(junit))
         print("MT01_V21_PYTEST_COMMAND=python -m pytest " + " ".join(argv[3:]), flush=True)
         code = subprocess.call(argv, cwd=ROOT)
         if not junit.is_file():
