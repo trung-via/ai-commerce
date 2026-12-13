@@ -1772,6 +1772,7 @@ def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path,
 
 def test_v22_baseline_batch_truncated_output_fails_closed(tmp_path, monkeypatch):
     import subprocess
+    import pytest
     from ai_commerce.engineering.impact_v21 import load_baseline_component_owner_records
     base, old_groups = _v22_two_baseline_owners_in_git(tmp_path)
     actual_run = subprocess.run
