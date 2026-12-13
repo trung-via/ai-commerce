@@ -9274,9 +9274,7 @@ def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = No
         # Frozen reservations are quiet, but a successor for the same obligation is still fenced.
         phase = "CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END"
         excluded += (" AND NOT EXISTS (SELECT 1 FROM decision_demands prior JOIN project_wakes w USING(decision_id) "
-                     f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED' "
-                     f"AND (prior.rowid <= ? OR ({phase}) = 'SEND_RESERVED'))")
-        args += (through,)
+                     f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED')")
     return db.execute("SELECT decision_id FROM decision_demands d WHERE (? IS NULL OR d.rowid > ?) AND "
                       "CASE WHEN json_valid(contract) THEN json_extract(contract, '$.classification') END "
                       "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid", args)
@@ -10080,22 +10078,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             candidate_source = _compose_standing_ef02_source(runtime)
         return candidate_source
 
-    def staged_project_draft(saved):
-        return registration.project_only and saved.phase == "PRE_SEND" and saved.native_staging
-
-    def unresolved_result(saved):
-        if staged_project_draft(saved):
-            return Result("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", evidence, replayed=True)
-        return _unresolved_project_wake_result(saved, evidence)
-
     def report_unfinished(rows, outcome):
-        if registration.project_only and not _normal_source_wait(outcome, health):
-            return outcome
         for saved in rows:
             if outcome.status == "UNKNOWN_EFFECT":
                 break
-            if not registration.project_only or outcome.code != "PROJECT_DRAFT_RECONCILE_REQUIRED":
-                outcome = unresolved_result(saved)
+            outcome = _unresolved_project_wake_result(saved, evidence)
         return outcome
 
     try:
@@ -10116,15 +10103,15 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
             if _unreserved_project_demands(db, has_wakes, through=through,
                                            project_only=registration.project_only).fetchone() is None:
+                # Project-only admission consumes the notification slot, even before opening a tab.
+                if registration.project_only:
+                    return waiting
                 idle = waiting
-                # Historical Send reservations and staged Project drafts need no browser readback.
                 for _, _, saved in _unfinished_project_wakes(db, through=through) if has_wakes else ():
-                    if registration.project_only and saved.phase == "SEND_RESERVED":
-                        continue
-                    if saved.phase != "SEND_RESERVED" and not staged_project_draft(saved):
+                    if saved.phase != "SEND_RESERVED":
                         break
-                    if first_failure is None and idle.status != "UNKNOWN_EFFECT":
-                        idle = unresolved_result(saved)
+                    if idle.status != "UNKNOWN_EFFECT":
+                        idle = _unresolved_project_wake_result(saved, evidence)
                 else:
                     return idle
     except sqlite3.DatabaseError as exc:
@@ -10139,7 +10126,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         through = (data.get("standing_ef02_cursor", {}).get("clear", {}).get("through")
                    if registration.project_only else None)
         has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
-        rows = _unfinished_project_wakes(db, through=through) if has_wakes else ()
+        rows = _unfinished_project_wakes(db, through=through) if has_wakes and not registration.project_only else ()
         unfinished = []
         unresolved = set()
         eligible = []
@@ -10187,13 +10174,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
         for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
-            if registration.project_only and saved.phase == "SEND_RESERVED":
-                continue
-            if staged_project_draft(saved):
-                unfinished.append(saved)
-                continue
-            if ((not launch or not protected) and saved.phase == "PRE_SEND"
-                    and saved._withdrawn_scope is None and saved.selection == selection):
+            if saved.phase == "PRE_SEND" and saved._withdrawn_scope is None and saved.selection == selection:
                 demand = journal._read_decision_demand(db, frozen.decision_id)
                 if (launch_eligible(demand) and _project_packet(txn, demand) == frozen
                         and source_eligible(demand, allow_resolve=False)):
@@ -10213,13 +10194,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         if not eligible:
             if not unfinished:
                 return waiting
-            if registration.project_only or all(saved.phase == "SEND_RESERVED" for saved in unfinished):
-                outcome = report_unfinished(unfinished, waiting)
-                # Keep the Chrome health result for an unstaged reservation when Chrome is unavailable.
-                if (outcome is not waiting and health.code != "CHROME_OWNED" and outcome.status == "HOLD"
-                        and outcome.code == "PROJECT_RESERVATION_SCOPE_CHANGED"):
-                    return health
-                return outcome
+            if all(saved.phase == "SEND_RESERVED" for saved in unfinished):
+                return report_unfinished(unfinished, waiting)
 
         def preflight() -> None:
             _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
@@ -10308,11 +10284,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                                             browser, has_wakes, unavailable, **options)
             if outcome.status != "HOLD":
                 return outcome
-            if registration.project_only:
-                if _normal_source_wait(outcome, health):
-                    outcome = first_failure or outcome
-                elif first_failure is None:
-                    first_failure = outcome
+            if registration.project_only and _normal_source_wait(outcome, health):
+                return first_failure or outcome
             if saved is None:
                 return outcome
             chat_id, raw = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
