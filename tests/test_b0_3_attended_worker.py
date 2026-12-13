@@ -478,18 +478,28 @@ def require_media():
 
 def test_windows_selfhost_real_separate_process_mp4_reopen_and_identical_export(case, record_property):
     require_media()
-    first = cli(case, "run")
+    # Windows can recycle a PID after a process exits. Correlate each
+    # synchronous CLI launch with exactly one child startup audit instead.
+    def checked_cli(command):
+        offset = len(audit(case)) if case["audit"].exists() else 0
+        result = cli(case, command)
+        startups = [row["python_pid"] for row in audit(case)[offset:] if "python_pid" in row]
+        assert len(startups) == 1
+        assert type(startups[0]) is int and startups[0] > 0 and startups[0] != os.getpid()
+        return result
+
+    first = checked_cli("run")
     assert json.loads(first.stdout)["state"] == "WAIT_BRAIN"
     before = journal(case).inspect()
     assert len([r for r in before.records if r.journey_id]) == 4
     assert [r.data().get("kind", r.kind) for r in before.records if r.journey_id] == [
         "JOURNEY_CREATED", "START", "OUTPUT_READY", "QA_PASSED"]
-    assert json.loads(cli(case, "inspect").stdout)["journal_sequence"] == 4
-    cli(case, "resume")
+    assert json.loads(checked_cli("inspect").stdout)["journal_sequence"] == 4
+    checked_cli("resume")
     assert journal(case).inspect() == before
-    first_export = json.loads(cli(case, "export").stdout)
+    first_export = json.loads(checked_cli("export").stdout)
     saved = {p.name: p.read_bytes() for p in case["exports"].iterdir()}
-    second_export = json.loads(cli(case, "export").stdout)
+    second_export = json.loads(checked_cli("export").stdout)
     assert first_export == second_export
     assert saved == {p.name: p.read_bytes() for p in case["exports"].iterdir()}
     receipt = parse_contract("ProductJourneyReceipt", saved["ProductJourneyReceipt.v1.json"]).to_dict()
@@ -502,7 +512,7 @@ def test_windows_selfhost_real_separate_process_mp4_reopen_and_identical_export(
     assert packet["provider_network_calls"] == packet["paid_generation_calls"] == packet["publish_calls"] == 0
     assert before.records[1].data()["product_ref"] is None
     assert render_count(case) == 1
-    assert len({row["python_pid"] for row in audit(case) if "python_pid" in row}) == 5
+    assert sum("python_pid" in row for row in audit(case)) == 5
     assert any(row.get("media_process") == "ffprobe" for row in audit(case))
     assert any(row.get("media_process") == "ffmpeg" and row["decode"] for row in audit(case))
     assert not any(row.get("denied_network") or row.get("denied_process") for row in audit(case))
