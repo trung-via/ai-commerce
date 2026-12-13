@@ -19374,7 +19374,7 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
 
     workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
     personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
-    assert workflow_sha == "1f9edf5c3cf662f158bbaf7c988688590b039cb8"
+    assert workflow_sha == "34d870f584751574aefa59376ad1880f39c1048a"
     current_pair = (workflow_sha, personal_sha)
     historical_pair = ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
     for allowlist in (
@@ -19384,7 +19384,8 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
     ):
         assert current_pair in allowlist
         assert historical_pair in allowlist
-        assert (workflow_sha, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7") in allowlist
+        assert ("1f9edf5c3cf662f158bbaf7c988590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7") in allowlist
+        assert (workflow_sha, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7") not in allowlist
         assert ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", personal_sha) not in allowlist
         assert ("81cad912cf6d645629e5b56f7987a309120a0004", personal_sha) not in allowlist
         assert (workflow_sha, "0" * 40) not in allowlist
