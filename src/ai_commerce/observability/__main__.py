@@ -33,8 +33,7 @@ def destination(repo, output, inputs):
     return path
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_arguments(parser):
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path)
     parser.add_argument("--offline", action="store_true")
@@ -42,7 +41,10 @@ def main(argv=None):
     stores = ("wakehub", "production", "pulse")
     for name in stores:
         parser.add_argument("--" + name, "--" + name + "-db", type=Path)
-    args = parser.parse_args(argv)
+    
+
+def run(args):
+    stores = ("wakehub", "production", "pulse")
     try:
         repo = args.repo.resolve(strict=True)
         if not repo.is_dir():
@@ -69,14 +71,24 @@ def main(argv=None):
         finally:
             if scratch is not None:
                 scratch.unlink(missing_ok=True)
-    except (ValueError, OSError, RuntimeError):
-        parser.error("Invalid or unavailable report path. Use a dedicated HTML file outside the repo "
-                     "or under .local/observability, separate from all inputs.")
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise ValueError("Invalid or unavailable report path. Use a dedicated HTML file outside the repo "
+                         "or under .local/observability, separate from all inputs.") from exc
     print(path)
     if args.open:
         import webbrowser
         webbrowser.open(path.as_uri())
     return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_arguments(parser)
+    args = parser.parse_args(argv)
+    try:
+        return run(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

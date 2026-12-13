@@ -320,7 +320,7 @@ def _branch(attempt):
 def _title(item):
     title = item.get("title")
     if (not isinstance(title, str) or item.get("user", {}).get("login") != "trung-via"
-            or not re.fullmatch(r"[\w .,:+#()\[\]–—-]{1,120}", title)
+            or not re.fullmatch(r"[\w .,:+#()\[\]·–—-]{1,120}", title)
             or re.search(r"(?i)gh[pours]_|github_pat_|sk-|bearer|token|password|secret|credential|"
                          r"prompt|instruction|private|api[ _-]?key|https?:|www\.|\w\.[a-z]{2,}\b|"
                          r"[a-z0-9_-]{32,}", title)):
@@ -436,10 +436,19 @@ def _comment(issue, data, comment, pages, get):
         return
     run = number(int(re.fullmatch(r"GitHub workflow run: (\d+)", lines[1])[1]))
     # The text carries a run ID but no attempt. A rerun is ambiguous.
-    meta = get(f"actions/runs/{run}")
+    latest = get(f"actions/runs/{run}")
+    meta = (get(f"actions/runs/{run}/attempts/1")
+            if isinstance(latest, dict) and type(latest.get("run_attempt")) is int
+            and latest["run_attempt"] == 1 else {})
     bound = (isinstance(meta, dict) and type(meta.get("id")) is int and meta["id"] == run
+             and latest.get("id") == run and latest.get("head_sha") == data["source_sha"]
              and meta.get("run_attempt") == 1 and type(meta.get("run_attempt")) is int
              and meta.get("head_sha") == data["source_sha"]
+             and meta.get("status") == "completed"
+             and meta.get("workflow_id") == latest.get("workflow_id")
+             and type(meta.get("workflow_id")) is int
+             and meta.get("path") == latest.get("path")
+             and meta.get("event") == latest.get("event")
              and isinstance(meta.get("repository"), dict)
              and meta["repository"].get("full_name") == REPO
              and meta.get("repository", {}).get("id") == 1435558901

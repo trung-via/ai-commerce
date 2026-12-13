@@ -95,10 +95,11 @@ def test_explicit_successor_and_artifact_only_lineage():
     b["actions"][0].update(operation=dict(run_id=44, run_attempt=1, artifact_id=88),
                            supersedes=dict(batch_id="old", action_id="build", attempt_id="old-1"))
     summary = "EF02 batch old: FAILED\nGitHub workflow run: 44\nResults: 0/1\n- build: FAILED"
+    meta = dict(id=44, run_attempt=1, workflow_id=405242924, status="completed",
+                head_sha=SHA, event="issues", path=".github/workflows/issue-ingress.yml",
+                repository=dict(id=1435558901, full_name=readers.REPO))
     routes = {"issues": [issue(4, a), issue(5, b)],
-              "actions/runs/44": dict(id=44, run_attempt=1, head_sha=SHA, event="issues",
-                                      path=".github/workflows/issue-ingress.yml",
-                                      repository=dict(id=1435558901, full_name=readers.REPO)),
+              "actions/runs/44": meta, "actions/runs/44/attempts/1": meta,
               "issues/4/comments": [comment(800, summary)],
               "actions/runs/44/artifacts": {"artifacts": [dict(
                   name="ef02-results-44-1", id=88, expired=False, created_at=OLD,
@@ -446,3 +447,35 @@ def test_workflows_and_head_are_independent():
                if label == "CURRENT HEAD"}
     assert current == {(9, "FAILURE"), (10, "SUCCESS")}
     assert stream["attention"] == ["FAILURE"]
+
+
+def test_real_title_shape_and_exact_summary_attempt():
+    req = dict(issue(2354, batch("one")),
+               title="[EF02] [HOV-01] R2 · exact #2353 candidate recovery and composed observability corrections")
+    summary = "EF02 batch one: SUCCESS\nGitHub workflow run: 44\nResults: 1/1\n- build: CANDIDATE_READY"
+    meta = dict(id=44, run_attempt=1, workflow_id=405242924, status="completed",
+                head_sha=SHA, event="issues", path=".github/workflows/issue-ingress.yml",
+                repository=dict(id=1435558901, full_name=readers.REPO))
+    routes = {"issues": [req], "issues/2354/comments": [comment(800, summary)],
+              "actions/runs/44": meta, "actions/runs/44/attempts/1": dict(meta)}
+    facts, coverage = acquire(routes)
+    assert req["title"] in render(project(facts, NOW), {}, coverage)
+    assert any(f.state == "CANDIDATE_READY" and f.parents for f in facts)
+    for invalid in (dict(meta, run_attempt=2), dict(meta, status="in_progress"),
+                    dict(meta, workflow_id=1), dict(meta, head_sha=HEAD), {}):
+        routes["actions/runs/44/attempts/1"] = invalid
+        facts, _ = acquire(routes)
+        assert any(f.state == "CANDIDATE_READY" and not f.parents for f in facts)
+
+
+def test_overview_cli_composed(tmp_path, monkeypatch):
+    from ai_commerce.cli import main as cli_main
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(readers.subprocess, "run", lambda *a, **k: pytest.fail("unexpected command"))
+    args = ["overview", "--offline", "--repo", str(ROOT), "--output", "report.html"]
+    assert cli_main(args) == 0
+    report = tmp_path / "report.html"
+    assert "Mission control" in report.read_text(encoding="utf-8")
+    before = snapshot(tmp_path)
+    assert cli_main(args + ["--pulse", str(report)]) == 2
+    assert snapshot(tmp_path) == before
