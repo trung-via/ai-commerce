@@ -2381,3 +2381,242 @@ def test_gha02_retired_observer_and_existing_reconciliation():
     assert "github.event.workflow_run.id, github.event.workflow_run.run_attempt" in gate
     assert "WakeHub verified empty CI gate" in gate and "WakeHub verified PR merged" in gate
     assert "WakeHub decision available" in gate
+
+
+class DeltaEvidenceGitHub(FakeGitHub):
+    """Two actual-run-shaped ordinary PR receipts, one changed owner."""
+    old_head = "e" * 40
+    old_source = "c" * 40
+    new_source = "d" * 40
+    env = "f" * 64
+    source_a = "src/ai_commerce/owner_a.py"
+    source_b = "src/ai_commerce/owner_b.py"
+    ta = "tests/test_owner_a.py"
+    tb = "tests/test_owner_b.py"
+
+    def __init__(self, gate):
+        super().__init__(gate, ci="completed")
+        self.current = self.make_run(200, self.head, "02")
+        self.prior = self.make_run(100, self.old_head, "01")
+        self.controls = {p: ("100644", "1" * 40) for p in gate.DELTA_CONTROLS}
+        self.old_tree = {**self.controls, **{p: ("100644", "2" * 40)
+                         for p in (self.source_a, self.source_b, self.ta, self.tb)}}
+        self.new_tree = {**self.old_tree, self.source_a: ("100644", "3" * 40)}
+        self.old_plan = self.plan(self.old_source)
+        self.new_plan = self.plan(self.new_source)
+        self.old_context = self.context(self.prior, self.old_plan, [])
+        self.old_zip = self.zip(self.old_plan, self.old_context)
+        self.current_zip = b""
+        self.old_digest_override = None
+        self.newer = None
+
+    def plan(self, source):
+        return {"version": 2, "base_sha": self.base, "candidate_sha": source,
+                "mode": "TARGETED", "changed_paths": [self.source_a, self.source_b],
+                "selected_tests": [self.ta, self.tb]}
+
+    def make_run(self, run_id, head, hour):
+        repo = {"id": 77, "full_name": self.repo}
+        return {
+            "id": run_id, "run_attempt": 1, "event": "pull_request",
+            "path": self.g.CI_WORKFLOW, "head_sha": head, "head_branch": "brain/delta",
+            "repository": repo, "head_repository": repo,
+            "pull_requests": [{"number": self.pr,
+                               "head": {"sha": head, "ref": "brain/delta", "repo": repo},
+                               "base": {"sha": self.base, "ref": "main", "repo": repo}}],
+            "created_at": f"2026-12-13T{hour}:00:00Z",
+            "run_started_at": f"2026-12-13T{hour}:00:01Z",
+            "updated_at": f"2026-12-13T{hour}:10:00Z",
+            "status": "completed", "conclusion": "success",
+        }
+
+    def context(self, run, plan, inherited, previous=None):
+        return {
+            "version": 1, "run_id": run["id"], "run_attempt": 1,
+            "head_sha": run["head_sha"], "base_sha": self.base,
+            "source_sha": plan["candidate_sha"], "plan_sha256": self.g._delta_plan_digest(plan),
+            "environment_sha256": self.env, "inherited_test_files": inherited,
+            "previous": previous,
+        }
+
+    def zip(self, plan, context, *, fresh=None, skipped=False):
+        import hashlib
+        import io
+        import json
+        import zipfile
+        import xml.etree.ElementTree as ET
+        fresh = ([p for p in plan["selected_tests"]
+                  if p not in context["inherited_test_files"]] if fresh is None else fresh)
+        root = ET.Element("testsuite")
+        names = []
+        for p in fresh:
+            name = p.removesuffix(".py").replace("/", ".")
+            case = ET.SubElement(root, "testcase", classname=name, name="test_ok")
+            names.append(name + "::test_ok")
+            if skipped:
+                ET.SubElement(case, "skipped")
+        xml = ET.tostring(root)
+        count = len(fresh)
+        passed = 0 if skipped else count
+        receipt = {
+            "schema": "MT01_VERIFICATION_EVIDENCE_V2",
+            "source_sha": plan["candidate_sha"], "base_sha": self.base,
+            "pr_head_sha": context["head_sha"], "platform": "Windows",
+            "selection_mode": plan["mode"], "selected_test_files": plan["selected_tests"],
+            "plan_sha256": self.g._delta_plan_digest(plan),
+            "selector_sha256": "a"*64, "registry_sha256": "b"*64,
+            "inherited_test_files": context["inherited_test_files"], "delta_context": context,
+            "chunks": [{"test_files": fresh, "exit_code": 0,
+                        "junit_sha256": hashlib.sha256(xml).hexdigest(),
+                        "testcases": count, "observed_cases": sorted(names),
+                        "counts": {"passed": passed, "skipped": count-passed,
+                                   "failed": 0, "errors": 0}}] if fresh else [],
+            "collected_count": count, "executed_count": passed, "passed_count": passed,
+            "skipped_count": count-passed, "failed_count": 0, "error_count": 0,
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("plan.json", json.dumps(plan))
+            archive.writestr("evidence.json", json.dumps(receipt))
+            archive.writestr("delta-context.json", json.dumps(context))
+            if fresh:
+                archive.writestr("chunk-0.xml", xml)
+        return buffer.getvalue()
+
+    def read_artifact(self, artifact_id):
+        return {1000: self.old_zip, 1001: self.current_zip}[artifact_id]
+
+    def __call__(self, path, method="GET", body=None):
+        import hashlib
+        prefix = f"/repos/{self.repo}"
+        if path.startswith(prefix + "/actions/workflows/ef02-tests.yml/runs?"):
+            runs = [self.current, self.prior] + ([self.newer] if self.newer else [])
+            return {"workflow_runs": runs, "total_count": len(runs)}
+        if path.startswith(prefix + "/actions/runs?"):
+            return {"workflow_runs": [self.current]}
+        for run, source, tree_sha, files, artifact_id in (
+                (self.prior, self.old_source, "4"*40, self.old_tree, 1000),
+                (self.current, self.new_source, "5"*40, self.new_tree, 1001)):
+            run_path = f"{prefix}/actions/runs/{run['id']}"
+            if path == run_path + "/attempts/1":
+                return run
+            if path == run_path + "/attempts/1/jobs?per_page=100":
+                return {"jobs": [{"name": "tests (windows-latest)", "status": "completed",
+                                  "conclusion": "success", "steps": [
+                                      {"name": s, "conclusion": "success"} for s in
+                                      (self.g.PYTEST_STEP, self.g.RECEIPT_STEP,
+                                       self.g.ORACLE_STEP, self.g.NODE_STEP, self.g.DELTA_STEP)]}]}
+            if path == run_path + "/artifacts?per_page=100":
+                payload = self.read_artifact(artifact_id)
+                digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+                if artifact_id == 1000 and self.old_digest_override:
+                    digest = self.old_digest_override
+                return {"artifacts": [{"id": artifact_id, "expired": False,
+                                      "name": f"mt01-v21-windows-latest-{run['id']}",
+                                      "size_in_bytes": len(payload), "digest": digest,
+                                      "created_at": run["updated_at"],
+                                      "workflow_run": {"id": run["id"], "head_sha": run["head_sha"]}}]}
+            if path == f"{prefix}/git/commits/{source}":
+                return {"sha": source, "parents": [{"sha": self.base}, {"sha": run["head_sha"]}],
+                        "tree": {"sha": tree_sha}}
+            if path == f"{prefix}/git/trees/{tree_sha}?recursive=1":
+                return {"sha": tree_sha, "truncated": False, "tree": [
+                    {"path": p, "mode": mode, "sha": sha, "type": "blob"}
+                    for p, (mode, sha) in files.items()]}
+            if path == f"{prefix}/compare/{self.base}...{source}":
+                return {"status": "ahead", "ahead_by": 2, "behind_by": 0, "total_commits": 2,
+                        "merge_base_commit": {"sha": self.base},
+                        "files": [{"filename": p, "status": "modified"}
+                                  for p in (self.source_a, self.source_b)]}
+        if path == f"{prefix}/pulls/{self.pr}/files?per_page=100":
+            return [{"filename": p, "status": "modified"} for p in (self.source_a, self.source_b)]
+        return super().__call__(path, method, body)
+
+
+@pytest.mark.parametrize("case", (
+    "mixed", "missing_fresh", "skipped_fresh", "failed_predecessor",
+    "wrong_environment", "tampered_predecessor", "changed_control",
+    "changed_fixture", "later_failure", "recursive_predecessor",
+))
+def test_bao_r06_composed_delta_receipt_gate(gate, monkeypatch, case):
+    from ai_commerce.engineering.minimum_test import TestGroup
+    api = DeltaEvidenceGitHub(gate)
+    monkeypatch.setattr(gate, "protected_owner_groups", lambda: (
+        TestGroup("a", (api.ta,), ("fixture.a",), (api.source_a,)),
+        TestGroup("b", (api.tb,), ("fixture.b",), (api.source_b,)),
+    ))
+    monkeypatch.setattr(gate, "_delta_protected_tree", lambda: api.controls)
+    # Actual immutable-import reader is exercised separately; this fixture
+    # isolates the real run/attempt/ZIP/tree/union and final gate composition.
+    monkeypatch.setattr(gate, "_delta_import_safe_modules",
+                        lambda api, repo, protected, old, new, eligible: eligible)
+    context = gate._delta_compute(api, api.repo, api.pr, api.current, api.new_plan, api.env)
+    assert context["inherited_test_files"] == [api.tb]
+    assert context["previous"]["run_id"] == 100
+    if case == "failed_predecessor":
+        api.prior["conclusion"] = "failure"
+    elif case == "wrong_environment":
+        api.old_context["environment_sha256"] = "0"*64
+        api.old_zip = api.zip(api.old_plan, api.old_context)
+    elif case == "tampered_predecessor":
+        api.old_digest_override = "sha256:" + "0"*64
+    elif case == "changed_control":
+        api.new_tree[gate.CI_WORKFLOW] = ("100644", "6"*40)
+    elif case == "changed_fixture":
+        api.old_tree["tests/conftest.py"] = ("100644", "1"*40)
+        api.new_tree["tests/conftest.py"] = ("100644", "2"*40)
+    elif case == "later_failure":
+        api.newer = api.make_run(300, "9"*40, "03")
+        api.newer["conclusion"] = "failure"
+    elif case == "recursive_predecessor":
+        api.old_context["previous"] = {"run_id": 99}
+        api.old_context["inherited_test_files"] = [api.tb]
+        api.old_zip = api.zip(api.old_plan, api.old_context)
+    api.current_zip = api.zip(api.new_plan, context,
+                              fresh=[] if case == "missing_fresh" else None,
+                              skipped=case == "skipped_fresh")
+    from mt01_v21_proof import validate_receipt_zip
+    assert not validate_receipt_zip(
+        api.current_zip, expected_head=api.head, expected_base=api.base,
+        os_name="windows-latest")
+    verdict = gate.verify_one(api, api.repo, api.pr)
+    assert verdict.status == ("READY_FOR_MERGE" if case == "mixed" else "WAIT_EVIDENCE")
+    assert api.writes == []
+    if case not in ("mixed", "missing_fresh", "skipped_fresh"):
+        fallback = gate._delta_compute(api, api.repo, api.pr, api.current, api.new_plan, api.env)
+        assert fallback["inherited_test_files"] == []
+        api.current_zip = api.zip(api.new_plan, fallback)
+        assert gate.verify_one(api, api.repo, api.pr).status == "READY_FOR_MERGE"
+
+
+def test_bao_r06_import_closure_reads_exact_blobs(gate, monkeypatch):
+    import base64
+    import hashlib
+    from ai_commerce.engineering.minimum_test import TestGroup
+    a, b, test = "src/ai_commerce/a.py", "src/ai_commerce/b.py", "tests/test_delta.py"
+    sources = {a: b"from ai_commerce import b\n", b: b"value = 1\n",
+               test: b"from ai_commerce import a\n"}
+    blobs = {}
+    def entry(raw):
+        sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        blobs[sha] = raw
+        return "100644", sha
+    new = {path: entry(raw) for path, raw in sources.items()}
+    old = dict(new)
+    monkeypatch.setattr(gate, "protected_owner_groups", lambda: (
+        TestGroup("a", (test,), ("fixture.ac",), (a,)),))
+    def api(path):
+        sha = path.rsplit("/", 1)[-1]
+        raw = blobs[sha]
+        return {"sha": sha, "encoding": "base64", "size": len(raw),
+                "content": base64.b64encode(raw).decode()}
+    eligible = frozenset({test})
+    assert gate._delta_import_safe_modules(api, "trung-via/ai-commerce", {}, old, new,
+                                           eligible) == eligible
+    old[b] = entry(b"value = 0\n")
+    assert gate._delta_import_safe_modules(api, "trung-via/ai-commerce", {}, old, new,
+                                           eligible) == frozenset()
+    old[b] = new[b]
+    new[a] = old[a] = entry(b"import importlib\nimportlib.import_module(dynamic_name)\n")
+    assert gate._delta_import_safe_modules(api, "trung-via/ai-commerce", {}, old, new,
+                                           eligible) == frozenset()

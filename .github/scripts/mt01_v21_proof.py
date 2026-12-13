@@ -33,34 +33,58 @@ def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def _receipt_files(payload: bytes) -> dict[str, bytes]:
+    if not isinstance(payload, bytes) or not 64 < len(payload) <= MAX_ZIP_BYTES:
+        raise ValueError("INVALID_RECEIPT_ZIP")
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        files = {}
+        names = archive.namelist()
+        if len(names) > 100 or len(names) != len(set(names)):
+            raise ValueError("INVALID_RECEIPT_ZIP")
+        if sum(info.file_size for info in archive.infolist()) > MAX_UNCOMPRESSED_BYTES:
+            raise ValueError("INVALID_RECEIPT_ZIP")
+        for info in archive.infolist():
+            name = info.filename
+            if (info.is_dir() or "\\" in name or name.startswith("/") or
+                posixpath.normpath(name) != name or
+                ".." in name.split("/") or info.file_size > MAX_UNCOMPRESSED_BYTES or
+                ((info.external_attr >> 16) & 0o170000) == 0o120000):
+                raise ValueError("INVALID_RECEIPT_ZIP")
+            basename = name.rsplit("/", 1)[-1]
+            if basename in files:
+                raise ValueError("INVALID_RECEIPT_ZIP")
+            files[basename] = archive.read(info)
+    return files
+
+
+def receipt_metadata(payload: bytes) -> tuple[dict, dict, dict | None] | None:
+    """Read bounded archive metadata; this is not acceptance or provenance."""
+    try:
+        files = _receipt_files(payload)
+        receipt = json.loads(files["evidence.json"])
+        plan = json.loads(files["plan.json"])
+        context = (json.loads(files["delta-context.json"])
+                   if "delta-context.json" in files else None)
+        if (type(receipt) is not dict or type(plan) is not dict or
+                (context is not None and type(context) is not dict) or
+                receipt.get("delta_context") != context):
+            return None
+        return receipt, plan, context
+    except (ValueError, TypeError, KeyError, OSError, zipfile.BadZipFile,
+            RuntimeError, OverflowError, MemoryError):
+        return None
+
+
 def _validated_receipt_test_files(
     payload: bytes, *, expected_head: str, expected_base: str, os_name: str,
     expected_changed_paths: tuple[str, ...] | None = None,
     required_test_files: tuple[str, ...] = (),
     expected_source: str | None = None,
+    inherited_test_files: tuple[str, ...] = (),
 ) -> frozenset[str] | None:
     """Validate once; return fully executed, uniquely attributed test modules."""
     try:
-        if not isinstance(payload, bytes) or not 64 < len(payload) <= MAX_ZIP_BYTES:
-            return None
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            files = {}
-            names = archive.namelist()
-            if len(names) > 100 or len(names) != len(set(names)):
-                return None
-            if sum(info.file_size for info in archive.infolist()) > MAX_UNCOMPRESSED_BYTES:
-                return None
-            for info in archive.infolist():
-                name = info.filename
-                if (info.is_dir() or "\\" in name or name.startswith("/") or
-                    posixpath.normpath(name) != name or
-                    ".." in name.split("/") or info.file_size > MAX_UNCOMPRESSED_BYTES or
-                    ((info.external_attr >> 16) & 0o170000) == 0o120000):
-                    return None
-                basename = name.rsplit("/", 1)[-1]
-                if basename in files:
-                    return None
-                files[basename] = archive.read(info)
+        files = _receipt_files(payload)
         if not {"evidence.json", "plan.json"} <= set(files):
             return None
         receipt = json.loads(files["evidence.json"])
@@ -90,6 +114,22 @@ def _validated_receipt_test_files(
             len(tests) != len(set(tests)) or
             any(not _valid_pytest_file(t) for t in tests)):
             return None
+        inherited = receipt.get("inherited_test_files", [])
+        expected_inherited = set(inherited_test_files)
+        if (type(inherited) is not list or
+                len(expected_inherited) != len(inherited_test_files) or
+                not expected_inherited <= set(tests) or
+                inherited != [t for t in tests if t in expected_inherited]):
+            return None
+        fresh_tests = [t for t in tests if t not in expected_inherited]
+        if expected_inherited:
+            context = json.loads(files["delta-context.json"])
+            if (type(context) is not dict or
+                    context != receipt.get("delta_context") or
+                    context.get("inherited_test_files") != inherited or
+                    context.get("source_sha") != receipt.get("source_sha") or
+                    context.get("plan_sha256") != receipt.get("plan_sha256")):
+                return None
         changed = plan.get("changed_paths")
         if (not isinstance(changed, list) or not changed or
             len(changed) != len(set(changed)) or
@@ -110,15 +150,16 @@ def _validated_receipt_test_files(
         if not isinstance(chunks, list):
             return None
         if plan.get("mode") == "NO_PYTEST_APPLICABLE":
-            valid = tests == [] and chunks == [] and all(
+            valid = not expected_inherited and tests == [] and chunks == [] and all(
                 receipt.get(k) == 0 for k in
                 ("collected_count", "executed_count", "passed_count", "failed_count",
                  "error_count", "skipped_count"))
             return frozenset() if valid else None
-        if not chunks or len(chunks) > 100:
+        if not tests or len(chunks) > 100 or bool(chunks) != bool(fresh_tests):
             return None
         covered = []
         reusable = set()
+        fresh_passed = set()
         attribution_complete = True
         totals = dict(collected_count=0, executed_count=0, passed_count=0,
                       failed_count=0, error_count=0, skipped_count=0)
@@ -175,6 +216,8 @@ def _validated_receipt_test_files(
                     skipped_files.add(target)
                 elif case.find("failure") is None and case.find("error") is None:
                     passed_by_file[target] += 1
+            fresh_passed.update(target for target, count in passed_by_file.items()
+                                if count > 0)
             reusable.update(target for target, count in passed_by_file.items()
                             if count > 0 and target not in skipped_files)
             observed_counts = dict(passed=0, skipped=0, failed=0, errors=0)
@@ -196,10 +239,13 @@ def _validated_receipt_test_files(
                                          ("skipped", "skipped_count"),
                                          ("failed", "failed_count"), ("errors", "error_count")):
                 totals[total_name] += observed_counts[category]
-        if covered != tests or len(covered) != len(set(covered)):
+        if covered != fresh_tests or len(covered) != len(set(covered)):
             return None
-        if totals["executed_count"] <= 0 or not all(
+        if (fresh_tests and totals["executed_count"] <= 0) or not all(
                 receipt.get(name) == value for name, value in totals.items()):
+            return None
+        if expected_inherited and (not attribution_complete or
+                                   fresh_passed != set(fresh_tests)):
             return None
         return frozenset(reusable) if attribution_complete else frozenset()
     except (ValueError, TypeError, KeyError, OSError, ET.ParseError, zipfile.BadZipFile,
@@ -211,12 +257,15 @@ def validate_receipt_zip(
     payload: bytes, *, expected_head: str, expected_base: str, os_name: str,
     expected_changed_paths: tuple[str, ...] | None = None,
     required_test_files: tuple[str, ...] = (),
+    expected_source: str | None = None,
+    inherited_test_files: tuple[str, ...] = (),
 ) -> bool:
-    """Preserve the existing complete-run acceptance contract."""
+    """Default to complete-run proof; only the trusted caller may supply inheritance."""
     return _validated_receipt_test_files(
         payload, expected_head=expected_head, expected_base=expected_base,
         os_name=os_name, expected_changed_paths=expected_changed_paths,
-        required_test_files=required_test_files) is not None
+        required_test_files=required_test_files, expected_source=expected_source,
+        inherited_test_files=inherited_test_files) is not None
 
 
 def verified_reusable_test_files(

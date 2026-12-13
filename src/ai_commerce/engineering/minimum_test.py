@@ -1136,7 +1136,9 @@ def approved_groups() -> tuple[TestGroup, ...]:
     )
 
 
-def import_graph(repo: Path, files: Mapping[str, str]) -> tuple[dict[str, set[str]], bool]:
+def import_graph(repo: Path, files: Mapping[str, str], *,
+                 read_source=None, incomplete_paths: set[str] | None = None
+                 ) -> tuple[dict[str, set[str]], bool]:
     """Resolve local absolute/relative import edges, including from-package imports.
 
     Dynamic imports or unparsable Python make a narrow proof incomplete. Full
@@ -1152,14 +1154,22 @@ def import_graph(repo: Path, files: Mapping[str, str]) -> tuple[dict[str, set[st
                 modules.setdefault(Path(path).stem, path)
     graph: dict[str, set[str]] = {}
     complete = True
+    def mark_incomplete(path: str) -> None:
+        nonlocal complete
+        complete = False
+        if incomplete_paths is not None:
+            incomplete_paths.add(path)
+
     for path in sorted(set(modules.values())):
         if str(files[path]).startswith("SYMLINK:"):
-            complete = False
+            mark_incomplete(path)
             continue
         try:
-            tree = ast.parse((repo / path).read_text(encoding="utf-8-sig"))
+            text = (read_source(path) if read_source is not None else
+                    (repo / path).read_text(encoding="utf-8-sig"))
+            tree = ast.parse(text)
         except (SyntaxError, UnicodeError):
-            complete = False
+            mark_incomplete(path)
             continue
         edges: set[str] = set()
         dynamic_names = {"__import__"} | {alias.asname or alias.name for node in ast.walk(tree)
@@ -1185,7 +1195,7 @@ def import_graph(repo: Path, files: Mapping[str, str]) -> tuple[dict[str, set[st
                         isinstance(node.args[0].value, str) and not node.args[0].value.startswith(".")):
                     names = [node.args[0].value]
                 else:
-                    complete = False
+                    mark_incomplete(path)
             for name in names:
                 while name:
                     if name in modules:

@@ -30,7 +30,8 @@ from typing import Any, Callable
 
 # This module is loaded by filename during auto-merge unit tests as well as CI.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mt01_v21_proof import validate_receipt_zip
+from mt01_v21_proof import (validate_receipt_zip, verified_reusable_test_files,
+                            receipt_metadata)
 from mt01_v21_oracle import trusted_baseline_manifest_groups
 import subprocess
 
@@ -38,7 +39,7 @@ import subprocess
 # no package __init__, pip dependencies or PR-controlled Python imports.
 import importlib.util
 
-def approved_groups():
+def _trusted_registry_module():
     trusted_path = (Path(__file__).resolve().parents[2] /
                     "src/ai_commerce/engineering/minimum_test.py")
     spec = importlib.util.spec_from_file_location("_mt01_main_trusted_registry", trusted_path)
@@ -47,7 +48,11 @@ def approved_groups():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    return module.approved_groups()
+    return module
+
+
+def approved_groups():
+    return _trusted_registry_module().approved_groups()
 
 
 def protected_owner_groups():
@@ -1230,7 +1235,7 @@ def reusable_modules_across_integrated_trees(
         api: Callable, repo_path: str, *, old_source: str,
         old_parents: tuple[str, str], new_source: str,
         new_parents: tuple[str, str], executed_modules: frozenset[str],
-        required_modules: tuple[str, ...]) -> frozenset[str]:
+        required_modules: tuple[str, ...], _verified_trees=None) -> frozenset[str]:
     """Conservative owner-closure component of BAO-R06 DELTA proof.
 
     Caller must separately authenticate historical run/attempt/artifact,
@@ -1239,8 +1244,11 @@ def reusable_modules_across_integrated_trees(
     Unknown/shared/global input drift invalidates reuse, never the fresh plan.
     """
     try:
-        old = _integrated_tree_files(api, repo_path, old_source, old_parents)
-        new = _integrated_tree_files(api, repo_path, new_source, new_parents)
+        if _verified_trees is None:
+            old = _integrated_tree_files(api, repo_path, old_source, old_parents)
+            new = _integrated_tree_files(api, repo_path, new_source, new_parents)
+        else:
+            old, new = _verified_trees
         if old is None or new is None or old.keys() != new.keys():
             return frozenset()
         groups = protected_owner_groups()
@@ -1317,6 +1325,418 @@ def unchanged_reviewed_delta(api: Callable[[str], Any], base: str,
     def signature(files):
         return sorted((item["filename"], item["status"]) for item in files)
     return signature(historical) == signature(pr_files)
+
+
+
+# BAO-R06: reuse one independently authenticated, ordinary complete predecessor.
+# No recursive receipt chains, candidate-generated dependency claims or cache.
+DELTA_STEP = "MT-01 trusted DELTA evidence preflight"
+DELTA_CONTROLS = frozenset({
+    CI_WORKFLOW, ".github/scripts/pr-merge-gate.py",
+    ".github/scripts/mt01_v21_proof.py", ".github/scripts/mt01_v21_oracle.py",
+    ".github/scripts/ef02-pr-ci-tests.py", ".github/ef02/verify-profiles.json",
+    "src/ai_commerce/engineering/minimum_test.py",
+    "src/ai_commerce/engineering/impact_v21.py", "pyproject.toml",
+})
+
+
+def _delta_plan_digest(plan: dict) -> str:
+    return hashlib.sha256(json.dumps(
+        plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _delta_run_identity(run: dict, repository: str, number: int):
+    """Return (head, base, branch) only for the exact same-repository PR."""
+    try:
+        links = run["pull_requests"]
+        link = links[0]
+        head, base = link["head"]["sha"], link["base"]["sha"]
+        repo_id = run["repository"]["id"]
+        branch = link["head"]["ref"]
+        if (type(run["id"]) is not int or run["id"] <= 0 or
+                type(run["run_attempt"]) is not int or run["run_attempt"] < 1 or
+                run["event"] != "pull_request" or
+                str(run["path"]).split("@")[0] != CI_WORKFLOW or
+                len(links) != 1 or link["number"] != number or
+                run["repository"]["full_name"] != repository or
+                run["head_repository"]["id"] != repo_id or
+                link["head"]["repo"]["id"] != repo_id or
+                link["base"]["repo"]["id"] != repo_id or
+                link["base"]["ref"] != "main" or
+                run["head_sha"] != head or run["head_branch"] != branch or
+                not isinstance(branch, str) or not branch or
+                not SHA.fullmatch(head) or not SHA.fullmatch(base) or
+                _github_utc_epoch(run["created_at"]) is None):
+            return None
+        return head, base, branch
+    except (KeyError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def _delta_previous_run(api, repository, number, current):
+    identity = _delta_run_identity(current, repository, number)
+    if identity is None:
+        return None
+    query = urllib.parse.urlencode(
+        {"event": "pull_request", "branch": identity[2], "per_page": 100})
+    history = api(f"/repos/{repository}/actions/workflows/ef02-tests.yml/runs?{query}")
+    runs = history.get("workflow_runs")
+    if (not isinstance(runs, list) or len(runs) >= 100 or
+            type(history.get("total_count")) is not int or history["total_count"] != len(runs) or
+            any(type(r) is not dict for r in runs)):
+        return None
+    current_order = (_github_utc_epoch(current["created_at"]), current["id"])
+    older = []
+    current_seen = False
+    for run in runs:
+        created = _github_utc_epoch(run.get("created_at"))
+        if created is None or type(run.get("id")) is not int:
+            return None
+        if run["id"] == current["id"]:
+            current_seen = (_delta_run_identity(run, repository, number) == identity and
+                            run.get("run_attempt") == current["run_attempt"])
+            continue
+        if (created, run["id"]) > current_order:
+            # A later revision/attempt is not evidence for this frozen predecessor.
+            return None
+        if (created, run["id"]) < current_order:
+            older.append((created, run["id"], run))
+    if not current_seen or not older:
+        return None
+    prior = max(older, key=lambda entry: entry[:2])[2]
+    # Do not jump across an unresolved or failed previous attempt to an older green one.
+    ended = _github_utc_epoch(prior.get("updated_at"))
+    if (_delta_run_identity(prior, repository, number) is None or
+            prior.get("status") != "completed" or prior.get("conclusion") != "success" or
+            ended is None or ended > current_order[0]):
+        return None
+    return prior
+
+
+def _delta_step_verified(jobs: list) -> bool:
+    matches = [job for job in jobs if isinstance(job, dict) and
+               job.get("name") == "tests (windows-latest)"]
+    return (len(matches) == 1 and
+            sum(isinstance(step, dict) and step.get("name") == DELTA_STEP and
+                step.get("conclusion") == "success"
+                for step in matches[0].get("steps", [])) == 1)
+
+
+def _delta_artifact(api, repository, number, run):
+    identity = _delta_run_identity(run, repository, number)
+    if identity is None:
+        return None
+    path = f"/repos/{repository}/actions/runs/{run['id']}"
+    attempt = api(f"{path}/attempts/{run['run_attempt']}")
+    if (attempt.get("id") != run["id"] or
+            attempt.get("run_attempt") != run["run_attempt"] or
+            _delta_run_identity(attempt, repository, number) != identity or
+            attempt.get("status") != "completed" or attempt.get("conclusion") != "success"):
+        return None
+    jobs = api(f"{path}/attempts/{run['run_attempt']}/jobs?per_page=100").get("jobs")
+    if (not isinstance(jobs, list) or len(jobs) >= 100 or
+            not verified_jobs(jobs) or not _delta_step_verified(jobs)):
+        return None
+    artifacts = _artifacts_in_attempt(
+        api(f"{path}/artifacts?per_page=100"),
+        started=attempt.get("run_started_at"), finished=attempt.get("updated_at"))
+    if not verified_v21_artifacts(artifacts, run["id"], identity[0]):
+        return None
+    record = next(a for a in artifacts["artifacts"]
+                  if a["name"] == f"mt01-v21-windows-latest-{run['id']}")
+    data = api.read_artifact(record["id"])
+    if record.get("digest") != "sha256:" + hashlib.sha256(data).hexdigest():
+        return None
+    return record["id"], data
+
+
+def _delta_context_valid(context, run, identity, plan):
+    if type(context) is not dict or identity is None:
+        return False
+    required = {"version", "run_id", "run_attempt", "head_sha", "base_sha",
+                "source_sha", "plan_sha256", "environment_sha256",
+                "inherited_test_files", "previous"}
+    selected = plan.get("selected_tests")
+    inherited = context.get("inherited_test_files")
+    return (set(context) == required and context["version"] == 1 and
+            context["run_id"] == run["id"] and
+            context["run_attempt"] == run["run_attempt"] and
+            context["head_sha"] == identity[0] and context["base_sha"] == identity[1] and
+            plan.get("base_sha") == identity[1] and
+            isinstance(context["source_sha"], str) and SHA.fullmatch(context["source_sha"]) and
+            context["source_sha"] == plan.get("candidate_sha") and
+            context["plan_sha256"] == _delta_plan_digest(plan) and
+            isinstance(context["environment_sha256"], str) and
+            re.fullmatch(r"[0-9a-f]{64}", context["environment_sha256"]) and
+            type(selected) is list and all(isinstance(t, str) for t in selected) and
+            type(inherited) is list and all(isinstance(t, str) for t in inherited) and
+            len(set(inherited)) == len(inherited) and
+            inherited == [t for t in selected if t in set(inherited)] and
+            ((type(context["previous"]) is dict) if inherited else context["previous"] is None))
+
+
+def _delta_protected_tree():
+    root = Path(__file__).resolve().parents[2]
+    raw = subprocess.check_output(
+        ["git", "-C", str(root), "ls-tree", "-r", "-z", "HEAD"], timeout=30)
+    result = {}
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        meta, name = record.split(b"\t", 1)
+        mode, kind, sha = meta.decode("ascii").split()
+        path = name.decode("utf-8")
+        if kind == "blob" and mode in ("100644", "100755"):
+            result[path] = (mode, sha)
+    return result
+
+
+def _delta_controls_match(protected, old, new):
+    keys = set(DELTA_CONTROLS)
+    keys.update(p for tree in (protected, old, new) for p in tree
+                if p.startswith("work_items/mt01-components/"))
+    return all(p in protected and old.get(p) == protected[p] == new.get(p) for p in keys)
+
+
+def _delta_compare_coverage(api, repository, source, base):
+    compare = api(f"/repos/{repository}/compare/{base}...{source}")
+    if (compare.get("status") != "ahead" or compare.get("behind_by") != 0 or
+            type(compare.get("ahead_by")) is not int or compare["ahead_by"] < 1 or
+            compare.get("total_commits") != compare["ahead_by"] or
+            compare.get("merge_base_commit", {}).get("sha") != base):
+        return None
+    return reviewed_coverage_for_changed_files(compare.get("files"))
+
+
+def _delta_import_safe_modules(api, repository, protected, old, new, eligible):
+    """Supplement reviewed owner closure with actual immutable Python import bytes."""
+    if not eligible:
+        return frozenset()
+    root = Path(__file__).resolve().parents[2]
+    module = _trusted_registry_module()
+    incomplete = set()
+    cache = {}
+
+    def git_blob_sha(raw):
+        return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+    def read_source(path):
+        sha = new[path][1]
+        if sha not in cache:
+            if protected.get(path) == new[path]:
+                raw = (root / path).read_bytes()
+                if git_blob_sha(raw) != sha:
+                    raw = raw.replace(b"\r\n", b"\n")
+                if git_blob_sha(raw) != sha:
+                    raise ValueError("DELTA_PROTECTED_WORKTREE_MISMATCH")
+            else:
+                blob = api(f"/repos/{repository}/git/blobs/{sha}")
+                if (blob.get("sha") != sha or blob.get("encoding") != "base64" or
+                        type(blob.get("size")) is not int or not 0 <= blob["size"] <= 2*1024*1024):
+                    raise ValueError("DELTA_BLOB_UNAVAILABLE")
+                raw = base64.b64decode(blob["content"])
+                if len(raw) != blob["size"] or git_blob_sha(raw) != sha:
+                    raise ValueError("DELTA_BLOB_MISMATCH")
+            cache[sha] = raw.decode("utf-8-sig")
+        return cache[sha]
+
+    # Ambiguous module aliases cannot establish a unique dependency graph.
+    names = {}
+    for path in new:
+        if not path.endswith(".py"):
+            continue
+        name = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
+        aliases = {name.removesuffix(".__init__")}
+        if path.startswith("tests/"):
+            aliases.add(Path(path).stem)
+        for alias in aliases:
+            if alias in names and names[alias] != path:
+                return frozenset()
+            names[alias] = path
+    graph, _ = module.import_graph(root, {p: v[1] for p, v in new.items()},
+                                    read_source=read_source, incomplete_paths=incomplete)
+    result = set(eligible)
+    for group in protected_owner_groups():
+        if not result.intersection(group.tests):
+            continue
+        seeds = set(group.paths) | set(group.tests) | set(group.consumers) | set(group.contracts)
+        closure = module._closure(seeds, graph)
+        if (closure & incomplete or
+                any(p not in new or old.get(p) != new[p] for p in closure)):
+            result.difference_update(group.tests)
+    return frozenset(result)
+
+
+def _delta_compute(api, repository, number, current, plan, environment_sha256):
+    """One-hop computation shared by trusted CI preflight and final gate."""
+    identity = _delta_run_identity(current, repository, number)
+    if identity is None:
+        return None
+    context = {
+        "version": 1, "run_id": current["id"], "run_attempt": current["run_attempt"],
+        "head_sha": identity[0], "base_sha": identity[1],
+        "source_sha": plan.get("candidate_sha"), "plan_sha256": _delta_plan_digest(plan),
+        "environment_sha256": environment_sha256,
+        "inherited_test_files": [], "previous": None,
+    }
+    if not _delta_context_valid(context, current, identity, plan):
+        return None
+    if not plan["selected_tests"]:
+        return context
+    try:
+        prior = _delta_previous_run(api, repository, number, current)
+        if prior is None:
+            return context
+        previous_identity = _delta_run_identity(prior, repository, number)
+        artifact = _delta_artifact(api, repository, number, prior)
+        if artifact is None:
+            return context
+        artifact_id, data = artifact
+        metadata = receipt_metadata(data)
+        if metadata is None:
+            return context
+        receipt, old_plan, old_context = metadata
+        if (not _delta_context_valid(old_context, prior, previous_identity, old_plan) or
+                old_context["previous"] is not None or old_context["inherited_test_files"] or
+                old_context["environment_sha256"] != environment_sha256):
+            return context
+        repo_path = f"/repos/{repository}"
+        old_source, new_source = old_context["source_sha"], context["source_sha"]
+        old_parents = (previous_identity[1], previous_identity[0])
+        new_parents = (identity[1], identity[0])
+        old = _integrated_tree_files(api, repo_path, old_source, old_parents)
+        new = _integrated_tree_files(api, repo_path, new_source, new_parents)
+        if old is None or new is None:
+            return context
+        protected = _delta_protected_tree()
+        if not _delta_controls_match(protected, old, new):
+            return context
+        old_coverage = _delta_compare_coverage(api, repository, old_source, old_parents[0])
+        new_coverage = _delta_compare_coverage(api, repository, new_source, new_parents[0])
+        if (old_coverage is None or new_coverage is None or
+                set(new_coverage[0]) != set(plan.get("changed_paths", ())) or
+                not set(new_coverage[1]) <= set(plan["selected_tests"])):
+            return context
+        executed = verified_reusable_test_files(
+            data, expected_head=previous_identity[0], expected_base=previous_identity[1],
+            expected_source=old_source, os_name="windows-latest",
+            expected_changed_paths=old_coverage[0], required_test_files=old_coverage[1])
+        if not executed:
+            return context
+        eligible = reusable_modules_across_integrated_trees(
+            api, repo_path, old_source=old_source, old_parents=old_parents,
+            new_source=new_source, new_parents=new_parents,
+            executed_modules=executed, required_modules=tuple(plan["selected_tests"]),
+            _verified_trees=(old, new))
+        eligible = _delta_import_safe_modules(api, repository, protected, old, new, eligible)
+        if eligible:
+            context["inherited_test_files"] = [t for t in plan["selected_tests"] if t in eligible]
+            context["previous"] = {
+                "run_id": prior["id"], "run_attempt": prior["run_attempt"],
+                "artifact_id": artifact_id, "source_sha": old_source,
+                "head_sha": previous_identity[0], "base_sha": previous_identity[1],
+            }
+        return context
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError,
+            subprocess.SubprocessError, urllib.error.URLError):
+        return context
+
+
+def _delta_environment_sha256():
+    """Stable observed toolchain inputs, no secrets or run-specific environment."""
+    import importlib.metadata
+    import platform
+    import shutil
+    if (os.environ.get("RUNNER_OS") != "Windows" or
+            not os.environ.get("ImageOS") or not os.environ.get("ImageVersion") or
+            not os.environ.get("RUNNER_ARCH")):
+        return None
+    distributions = []
+    for dist in importlib.metadata.distributions():
+        name, record = dist.metadata.get("Name"), dist.read_text("RECORD")
+        if not name or record is None:
+            return None
+        distributions.append((name.lower(), dist.version,
+                              hashlib.sha256(record.encode()).hexdigest()))
+    if len({d[0] for d in distributions}) != len(distributions):
+        return None
+    tools = {}
+    for name in ("ffmpeg", "ffprobe"):
+        path = shutil.which(name)
+        tools[name] = hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
+    data = {
+        "python": sys.version, "executable": hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
+        "platform": platform.platform(), "flags": repr(sys.flags),
+        "image_os": os.environ["ImageOS"], "image_version": os.environ["ImageVersion"],
+        "arch": os.environ["RUNNER_ARCH"], "dependencies": sorted(distributions),
+        "tools": tools, "pytest_addopts": os.environ.get("PYTEST_ADDOPTS", ""),
+        "pytest_plugins": os.environ.get("PYTEST_PLUGINS", ""),
+        "pythonpath": os.environ.get("PYTHONPATH", ""),
+        "workers": os.environ.get("MT01_CI_XDIST_WORKERS", ""),
+    }
+    return _delta_plan_digest(data)
+
+
+def delta_preflight():
+    """Existing Windows CI, before pytest. Missing proof always executes full plan."""
+    target = Path.cwd() / ".local" / "mt01-v21" / "delta-context.json"
+    target.unlink(missing_ok=True)
+    try:
+        repository = os.environ["GITHUB_REPOSITORY"]
+        number = int(os.environ["DELTA_PR_NUMBER"])
+        api = GitHubAPI(repository, os.environ["GH_TOKEN"])
+        run_id = int(os.environ["GITHUB_RUN_ID"])
+        current = api(f"/repos/{repository}/actions/runs/{run_id}")
+        if (current.get("id") != run_id or
+                current.get("run_attempt") != int(os.environ["GITHUB_RUN_ATTEMPT"])):
+            return 0
+        plan = json.loads(target.with_name("plan.json").read_text(encoding="utf-8"))
+        source = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], timeout=20).decode().strip()
+        if source != plan.get("candidate_sha"):
+            return 0
+        environment = _delta_environment_sha256()
+        if environment is None:
+            return 0
+        context = _delta_compute(api, repository, number, current, plan, environment)
+        if context is not None:
+            target.write_text(json.dumps(context, sort_keys=True, separators=(",", ":")),
+                              encoding="utf-8")
+            print("MT01_DELTA_INHERITED=" + json.dumps(context["inherited_test_files"]))
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError,
+            subprocess.SubprocessError, urllib.error.URLError):
+        target.unlink(missing_ok=True)
+    return 0
+
+
+def _delta_verify_current(api, repository, number, latest, jobs, record, data,
+                          actual_changed, required_tests, eligible_bases):
+    """Independently reconstruct union; a partial receipt alone never passes."""
+    try:
+        if not _delta_step_verified(jobs):
+            return False
+        if record.get("digest") != "sha256:" + hashlib.sha256(data).hexdigest():
+            return False
+        metadata = receipt_metadata(data)
+        if metadata is None:
+            return False
+        receipt, plan, context = metadata
+        identity = _delta_run_identity(latest, repository, number)
+        if (not _delta_context_valid(context, latest, identity, plan) or
+                identity[1] not in eligible_bases or not context["inherited_test_files"]):
+            return False
+        expected = _delta_compute(api, repository, number, latest, plan,
+                                  context["environment_sha256"])
+        if expected != context:
+            return False
+        return validate_receipt_zip(
+            data, expected_head=identity[0], expected_base=identity[1],
+            expected_source=context["source_sha"], os_name="windows-latest",
+            expected_changed_paths=actual_changed, required_test_files=required_tests,
+            inherited_test_files=tuple(context["inherited_test_files"]))
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError,
+            subprocess.SubprocessError, urllib.error.URLError):
+        return False
 
 
 def verify_one(api: Callable[[str], Any], repository: str, number: int,
@@ -1492,12 +1912,16 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
         # Bind to the original authenticated review/receipt base. If GitHub
         # refreshed the base and the latest run actually tested that new base,
         # it is also eligible after the independent delta/impact proof above.
+        eligible_bases = tuple(dict.fromkeys((proof_base, base_sha)))
         if not any(validate_receipt_zip(
                 data, expected_head=head, expected_base=eligible_base,
                 os_name=os_name, expected_changed_paths=actual_changed,
                 required_test_files=required_tests)
-                for eligible_base in dict.fromkeys((proof_base, base_sha))):
-            return Verdict("WAIT_EVIDENCE", "V21_CONTENT_PROOF_INVALID", number, head, latest["id"])
+                for eligible_base in eligible_bases):
+            if not _delta_verify_current(
+                    api, repository, number, latest, jobs["jobs"], record, data,
+                    actual_changed, required_tests, eligible_bases):
+                return Verdict("WAIT_EVIDENCE", "V21_CONTENT_PROOF_INVALID", number, head, latest["id"])
     return Verdict("READY_FOR_MERGE", "EXACT_HEAD_WINDOWS_CI_VERIFIED", number, head,
                    latest["id"], verified_main=live_sha, verified_base=base_sha)
 
@@ -1769,4 +2193,5 @@ def ef02_reuse_preflight() -> int:
 
 if __name__ == "__main__":
     sys.exit(ef02_reuse_preflight() if sys.argv[1:] == ["--ef02-reuse-preflight"]
+             else delta_preflight() if sys.argv[1:] == ["--delta-preflight"]
              else main())
