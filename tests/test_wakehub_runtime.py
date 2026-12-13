@@ -14789,10 +14789,6 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            if script == doorbell._PROJECT_PROMPT_RECEIVED:
-                if args["baseline"] is None:
-                    return {"stop": False, "content": [], "processing": [], "failures": []}
-                return "WAIT_USER_RECEIPT"
             assert args["url"] == selection.project_url and args["documentClock"] == self.clock
             assert args["nativeProjectSend"] and args["reservedNewChat"]
             if script == doorbell._CHECK:
@@ -17652,10 +17648,6 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
             if script == doorbell._EXISTING_USER_TURN:
                 assert args["pinnedNativeReadback"] is True and args["text"] == self.text
                 return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.clicked else False
-            if script == doorbell._PROJECT_PROMPT_RECEIVED:
-                return {"stop": False, "content": 0, "processing": 0} if args["baseline"] is None else "RECEIVED"
-            if script == doorbell._PROJECT_DRAFT_PRESENT:
-                return False
             raise AssertionError("unexpected script")
 
         def wait_for_function(self, script, *, arg, **_):
@@ -17892,30 +17884,14 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
             personal._validate_wakehub_operational_snapshot(bad_receipt)
 
 
-@pytest.fixture(scope="module")
-def project_receipt_dom_results():
-    from test_ef02_cdp_doorbell import _project_receipt_dom
-
-    # Run the real JS probe on synthetic DOM before the function-scoped audit
-    # hook denies process launches inside the protected supervisor test.
-    cases = _project_receipt_dom((
-        "thinking-no-user", "fast-no-user", "hidden-user", "wrapper-text", "click-only", "draft", "draft-only",
-        "attachment", "failed", "later-user", "stale-reply", "stale-stop", "navigated",
-    ))
-    cases.update(_project_receipt_dom(("stream-no-user",), stream=True))
-    return cases
-
-
 @pytest.mark.parametrize("fault", [
-    None, "observed", "failed-commit", "accepted-then-error", "probe-error", "chrome-hold",
-    "ambiguous-close", "lost-close-ack",
-    "last-page", "pre-click", "click-only", "receipt-first", "receipt-first-user", "draft", "attachment", "later-user", "stream-receipt",
-    "receipt-draft", "receipt-probe-error", "receipt-guard-failed", "strict-error",
-    "fast-no-user", "hidden-user", "wrapper-text", "stale-reply", "stale-stop", "failed", "navigated",
+    None, "observed", "failed-commit", "click-timeout", "disconnected", "chrome-hold",
+    "ambiguous-close", "lost-close-ack", "last-page", "pre-click", "click-only", "draft",
+    "generating", "context-changed", "strict-error", "navigated", "replaced-target",
     "restart", "pause", "upgrade", "stop", "browser", "revoked",
 ])
-def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receipt(
-        project_wake, request, monkeypatch, project_receipt_dom_results, fault):
+def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
+        project_wake, request, monkeypatch, fault):
     # Use the synthetic Windows inventory and process handle for the same browser generation.
     monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
     f = request.getfixturevalue("synthetic_project_activation")
@@ -17945,9 +17921,11 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_wake.project_ui)
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     cdp_clock = 0.0
+    sleeps = []
 
     def cdp_sleep(seconds):
         nonlocal cdp_clock
+        sleeps.append(seconds)
         cdp_clock += seconds
 
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: cdp_clock, sleep=cdp_sleep))
@@ -17999,11 +17977,9 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
         monkeypatch.setattr(r._SupervisorChrome, "run_once", intermittent_health)
 
     interrupts = {"pause", "upgrade", "stop"}
-    strict_success = {"observed", "failed-commit", "receipt-draft", "receipt-first-user"}
-    no_activity = {"click-only", "restart", "chrome-hold", *interrupts}
-    dom_faults = {"fast-no-user", "hidden-user", "wrapper-text", "stale-reply", "stale-stop", "failed", "navigated"}
+    strict_success = {"observed", "failed-commit", "draft", "ambiguous-close"}
     other = SimpleNamespace(url="about:blank", target="d" * 32)
-    opened, sent, samples, closed, attaches, close_calls, blanks = [], [], [], [], [], [], []
+    opened, sent, closed, attaches, close_calls, blanks = [], [], [], [], [], []
     active, reads = [], []
     original_process_date = s.i["process"]["CreationDate"]
     context = SimpleNamespace(pages=[] if fault == "last-page" else [other])
@@ -18037,17 +18013,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             self.index = len(opened)
             self.target = f"{self.index + 1:032x}"
             self.clock = 1800 + self.index
-            self.native_samples = []
             self.strict_samples = 0
-            self.baselines = []
-            self.listeners = {}
-
-        def on(self, name, callback):
-            assert name == "response" and not self.listeners
-            self.listeners[name] = callback
-
-        def remove_listener(self, name, callback):
-            assert self.listeners.pop(name) is callback
 
         def goto(self, url, **_):
             assert active and url == selection.project_url
@@ -18070,48 +18036,14 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                 self.strict_samples += 1
                 if fault == "strict-error":
                     return "AMBIGUOUS PROJECT TURN"
-                return (doorbell._EXACT_BUBBLE_WITHOUT_REF
-                        if self.submitted and fault in strict_success
-                        and (fault != "receipt-first-user" or self.strict_samples >= 2)
-                        else False)
-            if script == doorbell._PROJECT_DRAFT_PRESENT:
-                assert self.submitted and args == {"composer": doorbell._COMPOSER}
-                samples.append((self.index, s.clock.now))
-                if fault == "probe-error":
-                    raise RuntimeError("fixture draft probe CDP error")
-                mode = {"receipt-draft": "draft", "accepted-then-error": "failed"}.get(fault, fault)
-                return project_receipt_dom_results.get(mode, project_receipt_dom_results["click-only"])[2]
-            assert script == doorbell._PROJECT_PROMPT_RECEIVED
-            assert self.message.splitlines()[0] == "[AI COMMERCE PROJECT DECISION WAKE]"
-            if args.get("streamAccepted"):
-                assert fault == "stream-receipt" and self.submitted
-                self.native_samples.append("stream-no-user")
-                return project_receipt_dom_results["stream-no-user"][1]
-            assert set(args) == {"composer", "stop", "documentClock", "baseline"}
-            assert (args["composer"], args["stop"]) == (doorbell._COMPOSER, doorbell._STOP)
-            mode = fault if fault in dom_faults else "thinking-no-user"
-            if fault in no_activity or fault in {"observed", "failed-commit"} or (fault is None and self.index == 0):
-                mode = "click-only"
-            if fault == "strict-error" and self.strict_samples == 0:
-                mode = "click-only"
-            if fault == "receipt-draft":
-                mode = "draft-only"
-            baseline, receipt, _ = project_receipt_dom_results[mode]
-            if args["baseline"] is None:
-                assert not self.submitted and self.clock == args["documentClock"]
-                self.baselines.append(baseline)
-                return baseline
-            assert self.submitted and self.baselines == [args["baseline"]]
-            if fault == "browser":
-                s.i["process"]["CreationDate"] = "2026-12-07T07:00:03Z"
-            elif fault == "revoked":
-                del f.deployment["Run"]
-            elif fault == "receipt-probe-error":
-                raise RuntimeError("fixture receipt CDP error")
-            elif fault == "receipt-guard-failed":
-                active[0].contexts = []
-            self.native_samples.append(mode)
-            return receipt
+                if fault in strict_success:
+                    if self.strict_samples == 2:
+                        cdp_sleep(self.clicked_at + 2 - cdp_clock)
+                    return doorbell._EXACT_BUBBLE_WITHOUT_REF
+                # Model a final read consuming the remaining observation budget.
+                cdp_sleep(self.clicked_at + 45 - cdp_clock)
+                return False
+            raise AssertionError("Unexpected DOM probe")
 
         def wait_for_function(self, script, **_):
             assert script == doorbell._READY
@@ -18132,12 +18064,23 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             self.submitted = True
             self.sent_tick = s.clock.now
             sent.append(self)
-            if fault == "stream-receipt":
-                url = "https://chatgpt.com/backend-api/f/conversation"
-                req = SimpleNamespace(method="POST", url=url, post_data_json={"action": "next",
-                    "messages": [{"author": {"role": "user"}, "content": {"parts": [self.message]}}]})
-                self.listeners["response"](SimpleNamespace(request=req, url=url, status=200,
-                    headers={"content-type": "text/event-stream"}))
+            self.clicked_at = cdp_clock
+            self.generating = fault == "generating"
+            self.draft = "unfinished" if fault == "draft" else ""
+            if fault == "browser":
+                s.i["process"]["CreationDate"] = "2026-12-07T07:00:03Z"
+            elif fault == "revoked":
+                del f.deployment["Run"]
+            elif fault == "context-changed":
+                active[0].contexts = []
+            elif fault == "replaced-target":
+                self.target = "f" * 32
+            elif fault == "disconnected":
+                active[0].is_connected = lambda: False
+                raise RuntimeError("CDP disconnected")
+            elif fault == "click-timeout":
+                cdp_sleep(10)
+                raise TimeoutError("ambiguous click")
             if (fault is None and self.index == 1) or fault == "navigated":
                 self.url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000050"
                 if fault == "navigated":
@@ -18147,9 +18090,9 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
             assert active and r._SUPERVISOR_TICK_MUTEX in held and len(context.pages) > 1
             decision = json.loads(self.message.splitlines()[1])["decision_id"]
             phase = json.loads(rows()[len(historical) + self.index][3])["phase"]
-            assert (decision in commits) == (fault in {"observed", "failed-commit", "receipt-first-user"})
-            assert phase == ("UI_TURN_OBSERVED" if fault in {"observed", "receipt-first-user"} else "SEND_RESERVED")
-            self.closed_tick = s.clock.now
+            assert (decision in commits) == (fault in strict_success)
+            observed = fault in strict_success and fault != "failed-commit"
+            assert phase == ("UI_TURN_OBSERVED" if observed else "SEND_RESERVED")
             closed.append(self)
             context.pages.remove(self)
 
@@ -18179,6 +18122,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                                     for candidate in context.pages]}
         assert method == "Target.closeTarget"
         page, = (candidate for candidate in context.pages if candidate.target == params["targetId"])
+        page.close_at = cdp_clock
         close_calls.append(page)
         if fault == "ambiguous-close":
             raise RuntimeError("fixture lost the close reply while the target remained visible")
@@ -18226,8 +18170,8 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     final_rows = rows()
     assert final_rows[:len(historical)] == historical and not s.requests
     if fault == "pre-click":
-        assert len(opened) == 1 and not sent and not samples and not close_calls
-        assert len(opened[0].baselines) == 1 and not opened[0].native_samples
+        assert len(opened) == 1 and not sent and not close_calls
+        assert cdp_clock < 45
         assert json.loads(final_rows[-1][3])["phase"] == "PRE_SEND"
         assert len(attaches) == 1
     else:
@@ -18239,7 +18183,7 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
         for index, (delivery, row) in deliveries.items():
             assert final_rows[len(historical) + index] == row
             record = json.loads(row[3])
-            if fault in {"observed", "receipt-draft", "receipt-first-user"}:
+            if fault in strict_success and fault != "failed-commit":
                 assert delivery.status == record["phase"] == "UI_TURN_OBSERVED"
                 assert record["turn_ref"]
             else:
@@ -18247,7 +18191,13 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                 assert record.get("turn_ref") is None
                 if fault == "navigated":
                     assert delivery.code == "PROJECT_POST_SEND_DOCUMENT_CHANGED"
-                elif fault == "receipt-guard-failed":
+                elif fault == "disconnected":
+                    assert delivery.code == "PROJECT_CDP_UNAVAILABLE"
+                elif fault == "click-timeout":
+                    assert delivery.code == "PROJECT_NATIVE_CLICK_TIMEOUT"
+                elif fault == "replaced-target":
+                    assert delivery.code == "PROJECT_POST_SEND_DOCUMENT_CHANGED"
+                elif fault == "context-changed":
                     assert delivery.code == "PROJECT_POST_SEND_CONTEXT_CHANGED"
                 elif fault == "strict-error":
                     assert delivery.code == "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"
@@ -18256,39 +18206,25 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
                 elif fault != "failed-commit":
                     assert delivery.code == "PROJECT_USER_TURN_UNVERIFIED"
 
-    closed_faults = {"observed", "failed-commit", "accepted-then-error", "receipt-first", "receipt-first-user", "last-page",
-                     "lost-close-ack", "strict-error", "fast-no-user", "hidden-user", "wrapper-text", "later-user",
-                     "stream-receipt"}
-    if fault is None:
-        assert close_calls == closed == [opened[1]] and context.pages == [other, opened[0]]
-        assert opened[1].closed_tick == opened[1].sent_tick
-        assert samples == [(1, opened[1].sent_tick)] * 2
-    elif fault in closed_faults:
-        assert close_calls == closed == opened and context.pages == (blanks if fault == "last-page" else [other])
-        assert len(blanks) == (fault == "last-page")
-        assert opened[0].closed_tick == opened[0].sent_tick
-        assert len(samples) == 2
-        if fault in {"observed", "failed-commit"}:
-            assert opened[0].strict_samples == len(opened[0].native_samples) == 2
-            assert set(opened[0].native_samples) == {"click-only"}
-        elif fault == "strict-error":
-            assert opened[0].strict_samples == 1 and opened[0].native_samples == ["click-only", "thinking-no-user"]
-        elif fault == "receipt-first-user":
-            assert opened[0].strict_samples == 3 and opened[0].native_samples == ["thinking-no-user"]
-        else:
-            assert opened[0].strict_samples > 0 and len(opened[0].native_samples) == 1
-    elif fault == "ambiguous-close":
-        assert close_calls == opened and not closed and context.pages == [other, *opened]
-        assert samples == [(0, opened[0].sent_tick)] * 2
+    if fault in {"pre-click", "browser", "revoked", "disconnected", "context-changed", "replaced-target"}:
+        assert not close_calls and context.pages == [other, *opened]
     else:
-        assert not close_calls
-        if fault in no_activity:
-            assert sent[0].native_samples and set(sent[0].native_samples) == {"click-only"}
-        if fault in no_activity | {"receipt-probe-error", "receipt-guard-failed", "stale-reply", "stale-stop",
-                                   "failed", "navigated"}:
-            assert not samples and context.pages == [other, *opened]
+        assert close_calls == sent
+        assert all(page.close_at == pytest.approx(page.clicked_at + 45) for page in sent)
+        if fault == "ambiguous-close":
+            assert not closed and context.pages == [other, *opened]
+        else:
+            assert closed == sent and context.pages == (blanks if fault == "last-page" else [other])
+            assert len(blanks) == (fault == "last-page")
+        if fault in strict_success:
+            assert sent[0].strict_samples == 2 and sleeps[-1] == pytest.approx(43)
+        if fault == "click-only":
+            assert sent[0].strict_samples == 1 and sleeps[-1] == 45
+        if fault == "draft":
+            assert closed[0].draft
+        if fault == "generating":
+            assert closed[0].generating
     assert len(reads) == len(close_calls)
-    assert all(not page.listeners for page in opened)
 
     diagnostic = r._read_project_wake_diagnostic(journal.path, journal.repository_root, principal,
                                                  r.time_ns() // 1_000_000)
@@ -18313,21 +18249,15 @@ def test_protected_supervisor_closes_only_fresh_clicked_project_tab_after_receip
     if close_calls:
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] == ("CLOSED" if closed else "CLOSE_UNKNOWN")
         if fault is None:
-            assert opened[1].native_samples == ["thinking-no-user"] and opened[1].strict_samples > 0
-            assert [status for _, status in close_records] == ["WAIT_USER_RECEIPT", "CLOSED"]
+            assert [status for _, status in close_records] == ["CLOSED", "CLOSED"]
     elif fault == "pre-click":
         assert "TAB_CLOSE" not in diagnostic["phases"]
-    elif fault in no_activity | {"stale-reply", "stale-stop", "failed", "navigated"}:
-        assert diagnostic["phases"]["TAB_CLOSE"]["status"] == "WAIT_USER_RECEIPT"
-    elif fault in {"draft", "attachment", "probe-error", "receipt-draft", "receipt-probe-error", "receipt-guard-failed"}:
-        assert diagnostic["phases"]["TAB_CLOSE"]["status"] == {
-            "draft": "WAIT_DRAFT", "attachment": "WAIT_DRAFT", "probe-error": "PROBE_ERROR",
-            "receipt-draft": "WAIT_DRAFT", "receipt-probe-error": "PROBE_ERROR", "receipt-guard-failed": "PROBE_ERROR",
-        }[fault]
+    elif fault in {"disconnected", "context-changed", "replaced-target"}:
+        assert diagnostic["phases"]["TAB_CLOSE"]["status"] == "WAIT_BROWSER"
     else:
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] in {"RETIRED", "PROBE_ERROR"}
 
-    # Existing reservations, including a still-thinking tab, have no custody in another Supervisor.
+    # Another Supervisor cannot reclaim a historical tab, even after an ambiguous close.
     s.clock.on_wait = None
     if fault == "pause":
         s.i["save"](f.config, runtime.raw)

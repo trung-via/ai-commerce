@@ -775,6 +775,91 @@ def test_gate_reuses_ci_for_disjoint_registered_main_test_and_remote_owner(gate,
         assert api.writes == [{"sha": api.head, "merge_method": "merge"}]
 
 
+def test_bao_r06_registered_independent_contract_reuses_exact_ci(gate, monkeypatch):
+    from ai_commerce.engineering.minimum_test import TestGroup
+
+    contract = "contracts/Independent.v1.schema.json"
+    monkeypatch.setattr(gate, "approved_groups", lambda: (
+        TestGroup("original", ("tests/test_minimum_test.py",), ("fixture.ac",),
+                  ("src/ai_commerce/product/identity.py",)),
+        TestGroup("other", ("tests/test_creative_owner.py",), ("other.ac",),
+                  ("src/ai_commerce/creative/independent.py",), contracts=(contract,)),
+    ))
+    for path in (contract, ".github/workflows/brain-pass-auto-merge.yml"):
+        api = _MainAdvanceGitHub(gate, drift_path=path)
+        result = gate.process(api, api.repo, _approval_event(gate))[0]
+        assert result["status"] == "MERGED"
+        assert result["ci_run"] == 200
+        assert len(api.writes) == 1
+
+    api = _MainAdvanceGitHub(gate, drift_path="contracts/Unknown.v1.schema.json")
+    assert gate.process(api, api.repo, _approval_event(gate))[0]["status"] == "WAIT_REBASE"
+    assert api.writes == []
+
+
+def test_bao_r06_shared_contract_or_shared_consumer_still_requires_fresh_proof(gate, monkeypatch):
+    from ai_commerce.engineering.minimum_test import TestGroup
+
+    contract = "contracts/Shared.v1.schema.json"
+    monkeypatch.setattr(gate, "approved_groups", lambda: (
+        TestGroup("original", ("tests/test_minimum_test.py",), ("fixture.ac",),
+                  ("src/ai_commerce/product/identity.py",), contracts=(contract,)),
+        TestGroup("other", ("tests/test_creative_owner.py",), ("other.ac",),
+                  ("src/ai_commerce/creative/independent.py",), contracts=(contract,)),
+    ))
+    api = _MainAdvanceGitHub(gate, drift_path=contract)
+    assert gate.process(api, api.repo, _approval_event(gate))[0]["status"] == "WAIT_REBASE"
+    assert api.writes == []
+
+
+@pytest.mark.parametrize("complete", (True, False))
+def test_bao_r06_forward_distance_is_not_evidence_invalidation(gate, monkeypatch, complete):
+    _two_independent_owner_groups(gate, monkeypatch)
+
+    class LongAdvance(_MainAdvanceGitHub):
+        def __call__(self, path, method="GET", body=None):
+            result = super().__call__(path, method, body)
+            if "/compare/" in path:
+                result.update(ahead_by=35, total_commits=35 if complete else 34)
+            return result
+
+    api = LongAdvance(gate, drift_path="src/ai_commerce/creative/independent.py")
+    decision = gate.process(api, api.repo, _approval_event(gate))[0]
+    assert decision["status"] == ("MERGED" if complete else "WAIT_REBASE")
+    assert len(api.writes) == int(complete)
+
+
+@pytest.mark.parametrize("delta_ok, drift_ok, receipt_ok, expected", (
+    (True, True, True, "MERGED"),
+    (False, True, True, "WAIT_REBASE"),
+    (True, False, True, "WAIT_REBASE"),
+    (True, True, False, "WAIT_EVIDENCE"),
+))
+def test_bao_r06_refreshed_base_reuses_only_original_proven_head(
+        gate, monkeypatch, delta_ok, drift_ok, receipt_ok, expected):
+    _two_independent_owner_groups(gate, monkeypatch)
+
+    class RefreshedBase(_MainAdvanceGitHub):
+        def __call__(self, path, method="GET", body=None):
+            if path == f"/repos/{self.repo}/compare/{self.base}...{self.head}":
+                return {"status": "ahead", "ahead_by": 1, "behind_by": 0,
+                        "total_commits": 1, "merge_base_commit": {"sha": self.base},
+                        "files": [{"filename": "src/ai_commerce/product/identity.py",
+                                   "status": "modified" if delta_ok else "added"}]}
+            result = super().__call__(path, method, body)
+            if path == f"/repos/{self.repo}/pulls/{self.pr}":
+                result["base"]["sha"] = self.live_main
+            return result
+
+    api = RefreshedBase(gate, drift_path=(
+        "src/ai_commerce/creative/independent.py" if drift_ok else
+        "src/ai_commerce/product/identity.py"))
+    api.receipt_ok = receipt_ok
+    result = gate.process(api, api.repo, _approval_event(gate))[0]
+    assert result["status"] == expected
+    assert len(api.writes) == int(expected == "MERGED")
+
+
 def test_gate_reuses_ci_after_trusted_main_merge_gate_upgrade(gate, monkeypatch):
     """The gate's own reviewed update must not invalidate unrelated old CI proof."""
     from ai_commerce.engineering.minimum_test import TestGroup
