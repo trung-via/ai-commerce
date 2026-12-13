@@ -63,21 +63,32 @@ def _local(value, *, directory=False, missing=False, under=None):
     path = Path(value)
     _need(path.is_absolute(), "ABSOLUTE_PATH_REQUIRED")
     pieces = normalized.split("/")
+    devices = {"CON", "PRN", "AUX", "NUL", *("COM" + str(n) for n in range(10)),
+               *("LPT" + str(n) for n in range(10))}
     for i, piece in enumerate(pieces):
         if i == 0 and re.fullmatch(r"[A-Za-z]:", piece):
             continue
         _need(piece not in {".", ".."} and not piece.endswith((" ", "."))
               and not any(ord(c) < 32 or c in ':<>|?*' for c in piece), "PATH_AMBIGUITY_DENIED")
-        _need(piece.split(".")[0].upper() not in
-              {"CON", "PRN", "AUX", "NUL", *("COM" + str(n) for n in range(10)),
-               *("LPT" + str(n) for n in range(10))}, "DEVICE_PATH_DENIED")
+        _need(piece.split(".")[0].upper() not in devices, "DEVICE_PATH_DENIED")
+    # One nofollow observation per path supplies existence, reparse and type.
+    # Keep explicit link/junction checks and all ancestor checks; do not
+    # reuse metadata across calls or source-stream custody boundaries.
+    target = None
     for part in (path, *path.parents):
         _need(not part.is_symlink() and not getattr(part, "is_junction", lambda: False)(), "PATH_LINK_DENIED")
-        if part.exists():
-            _need(not (getattr(part.lstat(), "st_file_attributes", 0) & 0x400), "PATH_REPARSE_DENIED")
-    _need(path.exists() or (missing and path.parent.is_dir()), "LOCAL_PATH_MISSING")
-    if path.exists():
-        _need(path.is_dir() if directory else path.is_file(), "LOCAL_PATH_TYPE_INVALID")
+        try:
+            info = part.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        _need(info.st_mode & 0o170000 != 0o120000, "PATH_LINK_DENIED")
+        _need(not (getattr(info, "st_file_attributes", 0) & 0x400), "PATH_REPARSE_DENIED")
+        if part == path:
+            target = info
+    _need(target is not None or (missing and path.parent.is_dir()), "LOCAL_PATH_MISSING")
+    if target is not None:
+        _need(target.st_mode & 0o170000 == (0o040000 if directory else 0o100000),
+              "LOCAL_PATH_TYPE_INVALID")
     if under is not None:
         _need(Path(under) in path.parents, "ASSET_PATH_ESCAPE")
     return path
