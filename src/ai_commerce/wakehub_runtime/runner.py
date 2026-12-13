@@ -10792,19 +10792,18 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             guard()
         update(phase="SEND_RESERVED")
 
-    receipt_status: cdp_doorbell._ProjectReceiptStatus | None = None
+    close_deadline = None
 
-    def record_receipt_status(status: cdp_doorbell._ProjectReceiptStatus) -> None:
-        nonlocal receipt_status
-        if receipt_status != "RECEIVED":
-            receipt_status = status
+    def record_deadline(deadline: float) -> None:
+        nonlocal close_deadline
+        close_deadline = deadline
 
     try:
         with ExitStack() as connection:
             surface = inspect()
             _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
 
-            ownership = {"_receipt": (fresh_tab, record_receipt_status)} if fresh_tab is not None else {}
+            ownership = {"_owned_click": (fresh_tab, record_deadline)} if fresh_tab is not None else {}
             try:
                 with timing("NATIVE_SEND") as (note_step, finish):
                     timed = {"note_step": note_step} if note_step is not None else {}
@@ -10832,16 +10831,17 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                 return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                               outcome.code, evidence, replayed=replayed)
             finally:
-                if receipt_status is not None and fresh_tab is not None:
-                    status: str = receipt_status
-                    if status == "RECEIVED":
+                if close_deadline is not None and fresh_tab is not None:
+                    # Keep the delivery connection alive. Cleanup cannot change the Send result.
+                    with suppress(Exception):
+                        remaining = close_deadline - cdp_doorbell.time.monotonic()
+                        if remaining > 0:
+                            cdp_doorbell.time.sleep(remaining)
                         with timing("TAB_CLOSE") as (note_step, finish):
                             status = adapter._cleanup_project_tab(
                                 binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,
                                 revalidate=close_guard, note_step=note_step)
                             finish(status)
-                    else:
-                        diagnostic.record_phase("TAB_CLOSE", status, {})
     except Exception as exc:
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                       _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence, replayed=replayed)
