@@ -115,7 +115,7 @@ def project(facts, refreshed):
         for f in events:
             label = ""
             if f.ref in superseded:
-                label = "SUPERSEDED"
+                label = "HISTORICAL" if f.tier == "PULSE offline" else "SUPERSEDED"
             elif f.ci:
                 pr, workflow, run, attempt, latest = f.ci
                 if (heads[pr] != {f.sha} or attempt != latest

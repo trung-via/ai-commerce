@@ -479,3 +479,48 @@ def test_overview_cli_composed(tmp_path, monkeypatch):
     before = snapshot(tmp_path)
     assert cli_main(args + ["--pulse", str(report)]) == 2
     assert snapshot(tmp_path) == before
+
+
+def test_pulse_current_obligation_by_position_and_unresolved_effect(tmp_path):
+    path = tmp_path / "journal.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE metadata(source_sha)")
+        db.execute("INSERT INTO metadata VALUES(?)", (SHA,))
+        db.execute("CREATE TABLE records(position,event_id,journey_id,at,kind,payload)")
+        at = 1796100000
+        db.executemany("INSERT INTO records VALUES(?,?,?,?,?,?)", [
+            (1, "z-qa", "held", at, "TRANSITION", '{"kind":"QA_PASSED"}'),
+            (2, "qa-effect", "effect", at, "TRANSITION", '{"kind":"QA_PASSED"}'),
+            (3, "a-hold", "held", at, "TRANSITION", '{"kind":"HOLD"}'),
+            (4, "reserve", "effect", at, "EFFECT_RESERVED", "{}"),
+            (5, "qa-wait", "waiting", at, "TRANSITION", '{"kind":"QA_PASSED"}'),
+            (6, "observation", "effect", at, "MODELED_OBSERVATION", '{"outcome":"CONFIRMED"}'),
+        ])
+        db.commit()
+        before = snapshot(tmp_path)
+        status, facts = readers.local(path, "pulse", NOW)
+        assert status == "OBSERVED"
+        assert snapshot(tmp_path) == before
+        model = project(facts, NOW)
+        assert model == project(reversed(facts), NOW)
+        streams = {s["name"]: s for s in model["streams"]}
+        held, effect, waiting = (streams["journey:" + key] for key in ("held", "effect", "waiting"))
+        assert held["attention"] == ["HOLD"] and held["brain"] == "UNKNOWN"
+        assert effect["attention"] == ["UNKNOWN_EFFECT"] and effect["brain"] == "UNKNOWN"
+        assert waiting["attention"] == ["WAIT_BRAIN"] and "Waiting" in waiting["brain"]
+        assert any(label == "HISTORICAL" and f.ref == "z-qa" for label, f in held["stages"]["PULSE"])
+        assert any(label == "" and f.ref == "observation" and f.state == "UNKNOWN_EFFECT"
+                   for label, f in effect["stages"]["PULSE"])
+        # A bounded slice can omit the reserve and still include its modeled
+        # observation. Never infer a real effect or mark that journey complete.
+        db.executemany("INSERT INTO records VALUES(?,?,?,?,?,?)", [
+            (i, "extra-" + str(i), "extra", at, "TRANSITION", '{"kind":"START"}')
+            for i in range(7, 206)])
+        db.commit()
+        before = snapshot(tmp_path)
+        status, facts = readers.local(path, "pulse", NOW)
+        assert status == "TRUNCATED" and len(facts) == 200
+        assert not any(f.ref == "reserve" for f in facts)
+        stream = next(s for s in project(facts, NOW)["streams"] if s["name"] == "journey:effect")
+        assert stream["attention"] == ["UNKNOWN_EFFECT"]
+        assert snapshot(tmp_path) == before

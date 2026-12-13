@@ -120,15 +120,37 @@ def _local(db, kind, observed):
 
     if kind == "pulse":
         sha = digest(db.execute("SELECT source_sha FROM metadata LIMIT 1").fetchone()[0])
-        for event, journey, at, state, transition in rows(
-                "SELECT event_id,journey_id,at,kind,json_extract(payload,'$.kind') "
-                "FROM records WHERE journey_id IS NOT NULL ORDER BY position DESC"):
-            if state == "TRANSITION":
-                state = "WAIT_BRAIN" if transition == "QA_PASSED" else identifier(transition)
-            elif state == "EFFECT_RESERVED":
+        # A journal position, not a timestamp or event name, orders a journey.
+        # The bounded descending slice contains the newest row of every included
+        # journey. Keep older observations as evidence, not current obligations.
+        recent = list(rows(
+            "SELECT event_id,journey_id,at,kind,json_extract(payload,'$.kind') "
+            "FROM records WHERE journey_id IS NOT NULL ORDER BY position DESC"))
+        previous = {}
+        reserved = set()
+        facts = []
+        for event, journey, at, kind, transition in reversed(recent):
+            root = "journey:" + identifier(journey)
+            ref = identifier(event)
+            state = kind
+            if kind == "TRANSITION":
+                state = {"QA_PASSED": "WAIT_BRAIN", "START": "RUNNING",
+                         "OUTPUT_READY": "TECHNICAL_QA", "STOP": "STOPPED"}.get(
+                             identifier(transition), transition)
+            elif kind == "JOURNEY_CREATED":
+                state = "INPUT_VALIDATED"
+            elif kind in ("EFFECT_RESERVED", "MODELED_OBSERVATION"):
+                # Offline modeled observations, even CONFIRMED, never prove
+                # provider effects. The reservation remains unresolved.
+                reserved.add(root)
+            if root in reserved:
                 state = "UNKNOWN_EFFECT"
-            yield Fact(identifier(event), "PULSE", identifier(state), utc(at), sha,
-                       root="journey:" + identifier(journey), tier="PULSE offline")
+            detail = identifier(transition) if kind == "TRANSITION" else identifier(kind)
+            facts.append(Fact(ref, "PULSE", identifier(state), utc(at), sha,
+                              root=root, tier="PULSE offline", detail=detail,
+                              replaces=previous.get(root, "")))
+            previous[root] = ref
+        yield from reversed(facts)
     elif kind == "production":
         routes = {"A10.M05": ("local_handoff", "A03", "a10-m05-to-a03"),
                   "A03.creative": ("package_handoff", "A04", "a03-to-a04"),
