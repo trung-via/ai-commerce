@@ -1134,30 +1134,68 @@ def test_brain_pass_gate_workflow_replaces_old_queue():
     assert "python .github/scripts/pr-merge-gate.py" in text
 
 
-def test_brain_pass_concurrency_is_isolated_per_exact_pr_head():
-    """Prevent GitHub's one-pending-run replacement from dropping other PRs.
-
-    The review wake and completed EF02 CI run must share the SAME head lane.
-    A different PR's CI must not replace the pending wake for this head.
-    This asserts the actual trusted workflow expression, not a mock runner.
-    """
+def test_brain_pass_uses_one_native_queued_merge_lane():
+    """Only merge jobs serialize; native multi-pending preserves sibling wakes."""
     workflow = (ROOT / ".github" / "workflows" /
                 "brain-pass-auto-merge.yml").read_text(encoding="utf-8")
     groups = [line.strip() for line in workflow.splitlines()
               if line.strip().startswith("group: ai-commerce-brain-pass-merge-")]
-    assert groups == [
-        "group: ai-commerce-brain-pass-merge-${{ github.repository }}-"
-        "${{ github.event.workflow_run.head_sha || "
-        "github.event.pull_request.head.sha || github.run_id }}"
-    ]
-    assert "  cancel-in-progress: false" in workflow.splitlines()
-    assert ("group: ai-commerce-brain-pass-merge-${{ github.repository }}"
-            not in [line.strip() for line in workflow.splitlines()])
-    # Other event families and the protected review/CI proof gate are intact.
+    assert groups == ["group: ai-commerce-brain-pass-merge-${{ github.repository }}"]
+    assert ("    concurrency:\n"
+            "      group: ai-commerce-brain-pass-merge-${{ github.repository }}\n"
+            "      queue: max\n"
+            "      cancel-in-progress: false\n") in workflow
+    assert "AI_COMMERCE_MERGE_SERIAL_LANE: 'v1'" in workflow
     assert "  pull_request_review:" in workflow
     assert "  workflow_run:" in workflow
     assert "ref: main" in workflow
     assert "python .github/scripts/pr-merge-gate.py" in workflow
+
+
+@pytest.mark.parametrize("move_base", [False, True])
+def test_gate_does_not_merge_if_main_moves_during_proof(gate, move_base):
+    class RacingMain(FakeGitHub):
+        def __init__(self, g):
+            super().__init__(g, ci="completed")
+            self.main_reads = 0
+
+        def __call__(self, path, method="GET", body=None):
+            if path == f"/repos/{self.repo}/branches/main":
+                self.main_reads += 1
+                return {"commit": {"sha": self.base if self.main_reads == 1 else "f" * 40}}
+            value = super().__call__(path, method, body)
+            if (move_base and self.main_reads and
+                    path == f"/repos/{self.repo}/pulls/{self.pr}"):
+                value["base"]["sha"] = "f" * 40
+            return value
+
+    api = RacingMain(gate)
+    decision = gate.process(api, api.repo, _approval_event(gate))[0]
+    assert decision["status"] == "WAIT_RECHECK"
+    assert decision["reason"] == "PR_CHANGED_DURING_MERGE"
+    assert api.writes == []
+
+
+def test_legacy_merge_workflow_cannot_write_through_current_gate(gate, monkeypatch, tmp_path):
+    import json
+
+    api = FakeGitHub(gate, ci="completed")
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(_approval_event(gate)), encoding="utf-8")
+    output_path = tmp_path / "output.txt"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("AI_COMMERCE_MERGE_SERIAL_LANE", raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", api.repo)
+    monkeypatch.setenv("GH_TOKEN", "fixture")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    monkeypatch.setattr(gate, "GitHubAPI", lambda *_: api)
+    assert gate.main() == 0
+    assert api.writes == []
+    assert "wake_outcome=DECISION" in output_path.read_text()
+    monkeypatch.setenv("AI_COMMERCE_MERGE_SERIAL_LANE", "v1")
+    assert gate.main() == 0
+    assert api.writes == [{"sha": api.head, "merge_method": "merge"}]
 
 
 def test_brain_pass_exact_identity_and_revision(gate):
