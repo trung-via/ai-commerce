@@ -2409,6 +2409,9 @@ class DeltaEvidenceGitHub(FakeGitHub):
         self.current_zip = b""
         self.old_digest_override = None
         self.newer = None
+        self.prior_attempt_override = {}
+        self.prior_job_override = {}
+        self.checkout_source_override = {}
 
     def plan(self, source):
         return {"version": 2, "base_sha": self.base, "candidate_sha": source,
@@ -2487,7 +2490,8 @@ class DeltaEvidenceGitHub(FakeGitHub):
         return {1000: self.old_zip, 1001: self.current_zip}[artifact_id]
 
     def read_job_logs(self, job_id):
-        source = {100: self.old_source, 200: self.new_source}[job_id]
+        source = self.checkout_source_override.get(
+            job_id, {100: self.old_source, 200: self.new_source}[job_id])
         return "\n".join((
             "##[group]Run actions/checkout@v4",
             f'[command]git fetch +{source}:refs/remotes/pull/{self.pr}/merge',
@@ -2509,12 +2513,16 @@ class DeltaEvidenceGitHub(FakeGitHub):
                 (self.current, self.new_source, "5"*40, self.new_tree, 1001)):
             run_path = f"{prefix}/actions/runs/{run['id']}"
             if path == run_path + "/attempts/1":
-                return run
+                return {**run, **(self.prior_attempt_override if run is self.prior else {})}
             if path == run_path + "/attempts/1/jobs?per_page=100":
                 return {"total_count": 1, "jobs": [{"name": "tests (windows-latest)",
                                   "id": run["id"], "run_id": run["id"], "run_attempt": 1,
                                   "head_sha": run["head_sha"], "status": "completed",
-                                  "conclusion": "success", "steps": [
+                                  "conclusion": "success",
+                                  "started_at": run["run_started_at"],
+                                  "completed_at": run["updated_at"],
+                                  **(self.prior_job_override if run is self.prior else {}),
+                                  "steps": [
                                       {"name": "Run actions/checkout@v4", "number": 2,
                                        "conclusion": "success"}] + [
                                       {"name": s, "conclusion": "success"} for s in
@@ -2551,6 +2559,8 @@ class DeltaEvidenceGitHub(FakeGitHub):
     "mixed", "missing_fresh", "skipped_fresh", "failed_predecessor",
     "wrong_environment", "tampered_predecessor", "changed_control",
     "changed_fixture", "later_failure", "recursive_predecessor",
+    "late_exact_attempt", "late_exact_job", "missing_job_time",
+    "wrong_old_checkout", "wrong_current_checkout",
 ))
 def test_bao_r06_composed_delta_receipt_gate(gate, monkeypatch, case):
     from ai_commerce.engineering.minimum_test import TestGroup
@@ -2582,6 +2592,16 @@ def test_bao_r06_composed_delta_receipt_gate(gate, monkeypatch, case):
     elif case == "later_failure":
         api.newer = api.make_run(300, "9"*40, "03")
         api.newer["conclusion"] = "failure"
+    elif case == "late_exact_attempt":
+        api.prior_attempt_override["updated_at"] = "2026-12-13T02:01:00Z"
+    elif case == "late_exact_job":
+        api.prior_job_override["completed_at"] = "2026-12-13T02:01:00Z"
+    elif case == "missing_job_time":
+        api.prior_job_override["completed_at"] = None
+    elif case == "wrong_old_checkout":
+        api.checkout_source_override[100] = "9"*40
+    elif case == "wrong_current_checkout":
+        api.checkout_source_override[200] = "9"*40
     elif case == "recursive_predecessor":
         api.old_context["previous"] = {"run_id": 99}
         api.old_context["inherited_test_files"] = [api.tb]
@@ -2596,7 +2616,7 @@ def test_bao_r06_composed_delta_receipt_gate(gate, monkeypatch, case):
     verdict = gate.verify_one(api, api.repo, api.pr)
     assert verdict.status == ("READY_FOR_MERGE" if case == "mixed" else "WAIT_EVIDENCE")
     assert api.writes == []
-    if case not in ("mixed", "missing_fresh", "skipped_fresh"):
+    if case not in ("mixed", "missing_fresh", "skipped_fresh", "wrong_current_checkout"):
         fallback = gate._delta_compute(api, api.repo, api.pr, api.current, api.new_plan, api.env)
         assert fallback["inherited_test_files"] == []
         api.current_zip = api.zip(api.new_plan, fallback)
@@ -2657,3 +2677,21 @@ def test_bao_r06_delta_listing_completeness(gate):
     assert gate._delta_complete_listing({"total_count": 1, "jobs": [{}]}, "jobs")
     assert not gate._delta_complete_listing({"total_count": 2, "jobs": [{}]}, "jobs")
     assert not gate._delta_complete_listing({"jobs": [{}]}, "jobs")
+
+
+def test_bao_r06_distribution_fingerprint_reads_installed_bytes(gate, tmp_path):
+    from types import SimpleNamespace
+    target = tmp_path / "package.py"
+    target.write_bytes(b"value = 1\n")
+    dist = SimpleNamespace(
+        metadata={"Name": "Example"}, version="1",
+        read_text=lambda name: "same claimed RECORD",
+        files=["package.py"], locate_file=lambda entry: tmp_path / entry,
+    )
+    first = gate._delta_distribution_fingerprint(dist)
+    assert first is not None
+    assert gate._delta_distribution_fingerprint(dist) == first
+    target.write_bytes(b"value = 2\n")
+    assert gate._delta_distribution_fingerprint(dist) != first
+    target.unlink()
+    assert gate._delta_distribution_fingerprint(dist) is None

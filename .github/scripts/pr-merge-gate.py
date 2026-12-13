@@ -1482,7 +1482,7 @@ def _delta_complete_listing(value, key):
             value["total_count"] == len(value[key]) < 100)
 
 
-def _delta_artifact(api, repository, number, run):
+def _delta_artifact(api, repository, number, run, *, before):
     identity = _delta_run_identity(run, repository, number)
     if identity is None:
         return None
@@ -1493,12 +1493,25 @@ def _delta_artifact(api, repository, number, run):
             _delta_run_identity(attempt, repository, number) != identity or
             attempt.get("status") != "completed" or attempt.get("conclusion") != "success"):
         return None
+    # The exact attempt, not the mutable run summary, must have finished
+    # before the current run was created.
+    started = _github_utc_epoch(attempt.get("run_started_at"))
+    finished = _github_utc_epoch(attempt.get("updated_at"))
+    if (started is None or finished is None or before is None or
+            not started <= finished <= before):
+        return None
     job_listing = api(f"{path}/attempts/{run['run_attempt']}/jobs?per_page=100")
     if not _delta_complete_listing(job_listing, "jobs"):
         return None
     jobs = job_listing["jobs"]
     if not verified_jobs(jobs) or not _delta_step_verified(jobs):
         return None
+    for job in jobs:
+        job_start = _github_utc_epoch(job.get("started_at"))
+        job_end = _github_utc_epoch(job.get("completed_at"))
+        if (job_start is None or job_end is None or
+                not started <= job_start <= job_end <= finished):
+            return None
     source = _delta_checkout_source(api, jobs, attempt, number)
     if source is None:
         return None
@@ -1659,7 +1672,9 @@ def _delta_compute(api, repository, number, current, plan, environment_sha256):
         if prior is None:
             return context
         previous_identity = _delta_run_identity(prior, repository, number)
-        artifact = _delta_artifact(api, repository, number, prior)
+        artifact = _delta_artifact(
+            api, repository, number, prior,
+            before=_github_utc_epoch(current.get("created_at")))
         if artifact is None:
             return context
         artifact_id, data = artifact
@@ -1713,6 +1728,25 @@ def _delta_compute(api, repository, number, current, plan, environment_sha256):
         return context
 
 
+def _delta_distribution_fingerprint(dist):
+    """Bind actual installed bytes, not just the package's claimed RECORD."""
+    name, record, files = dist.metadata.get("Name"), dist.read_text("RECORD"), dist.files
+    if not name or record is None or not files:
+        return None
+    entries = {}
+    for entry in files:
+        key = str(entry)
+        if key in entries:
+            return None
+        path = Path(dist.locate_file(entry))
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            entries[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return (name.lower(), dist.version, hashlib.sha256(record.encode()).hexdigest(),
+            sorted(entries.items()))
+
+
 def _delta_environment_sha256():
     """Stable observed toolchain inputs, no secrets or run-specific environment."""
     import importlib.metadata
@@ -1724,11 +1758,10 @@ def _delta_environment_sha256():
         return None
     distributions = []
     for dist in importlib.metadata.distributions():
-        name, record = dist.metadata.get("Name"), dist.read_text("RECORD")
-        if not name or record is None:
+        fingerprint = _delta_distribution_fingerprint(dist)
+        if fingerprint is None:
             return None
-        distributions.append((name.lower(), dist.version,
-                              hashlib.sha256(record.encode()).hexdigest()))
+        distributions.append(fingerprint)
     if len({d[0] for d in distributions}) != len(distributions):
         return None
     tools = {}
@@ -1737,11 +1770,14 @@ def _delta_environment_sha256():
         tools[name] = hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
     data = {
         "python": sys.version, "executable": hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
+        "fingerprint_version": 2,
         "platform": platform.platform(), "flags": repr(sys.flags),
         "image_os": os.environ["ImageOS"], "image_version": os.environ["ImageVersion"],
         "arch": os.environ["RUNNER_ARCH"], "dependencies": sorted(distributions),
         "tools": tools, "pytest_addopts": os.environ.get("PYTEST_ADDOPTS", ""),
         "pytest_plugins": os.environ.get("PYTEST_PLUGINS", ""),
+        "pytest_disable_plugin_autoload": os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD", ""),
+        "python_no_user_site": os.environ.get("PYTHONNOUSERSITE", ""),
         "pythonpath": os.environ.get("PYTHONPATH", ""),
         "workers": os.environ.get("MT01_CI_XDIST_WORKERS", ""),
     }

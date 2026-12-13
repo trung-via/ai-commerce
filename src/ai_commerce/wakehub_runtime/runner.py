@@ -194,6 +194,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
     # #2316 adds the bounded frozen-journal READ discriminator.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
+    # Read-only paginated reservation inventory, exact source and publisher pair.
+    ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -252,6 +254,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
     # #2316 adds the bounded frozen-journal READ discriminator.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
+    # Read-only paginated reservation inventory, exact source and publisher pair.
+    ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -2004,7 +2008,9 @@ def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple
              and row["schema"] == "ai-commerce.personal-hostops.v1" and type(row["parameters"]) is dict, code)
     operation, params = row["operation"], row["parameters"]
     if title.startswith("[HOSTOPS READ] "):
-        _require(operation in _HOSTOPS_READS and not params, code)
+        from ai_commerce.hostops_v3.personal import _wake_snapshot_params_valid
+        _require(operation in _HOSTOPS_READS and (
+            _wake_snapshot_params_valid(params) if operation == _HOSTOPS_SNAPSHOT else not params), code)
     elif operation == _HOSTOPS_SYNC:
         _require(params.keys() == {"expected_local_sha", "target_sha"} and all(map(_hostops_sha, params.values())), code)
     elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
@@ -2038,6 +2044,9 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
 
         try:
             _validate_wakehub_operational_snapshot({key: row[key] for key in fields})
+            inventory = row["wakehub_snapshot"]["journal"].get("reservation_inventory")
+            _require((inventory is None) == (not params) and (
+                inventory is None or inventory["before"] == params["reservation_before"]), invalid)
         except Denied:
             raise RuntimeHold(invalid) from None
         return
@@ -10173,10 +10182,13 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         native_created = (_check_project_browser_generation(initial, created)
                           if registration.project_only and eligible else None)
 
+        def check_generation() -> None:
+            _check_project_browser_generation(initial, created, native_created=native_created)
+
         def guard_connected() -> None:
             _require(not chrome.stop(), "SUPERVISOR_STOPPED")
             check_launch()
-            _check_project_browser_generation(initial, created, native_created=native_created)
+            check_generation()
 
         def guard() -> None:
             check_launch()
@@ -10186,7 +10198,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             _require(same_browser and _owned_chrome_process(current[4], current[5])[0] == data["chrome"]["process"],
                      "CHROME_OBSERVATION_CHANGED")
             if registration.project_only:
-                guard_connected()
+                _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+                check_generation()
 
         adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=chrome.sender.adapter.inventory)
         outcome = waiting
@@ -10402,13 +10415,18 @@ _PROJECT_WAKE_PATH_DETAILS = {
     for kind in ("PERCENT_SEPARATOR", "PERCENT_OTHER", "SEMICOLON", "BRACKET", "BACKSLASH", "OTHER_CHAR",
                  "DOUBLE_SLASH", "DOT_SEGMENT")
 }
+_PROJECT_PRE_OPEN_STEPS = (
+    "T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK",
+)
 _PROJECT_TAB_CLOSE_STEPS = (
     "T13_CLOSE_CALL", "T14_CLOSE_ACK", "T14_CLOSE_ACK_UNKNOWN", "T14_CLOSE_REJECTED",
     "T15_TARGET_ABSENT", "T15_TARGET_PRESENT", "T15_CLOSE_READBACK_FAILED",
     "T16_SURVIVOR_OBSERVED", "T16_SURVIVOR_UNVERIFIED",
 )
 _PROJECT_WAKE_STEPS = (
-    "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
+    "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED",
+    *_PROJECT_PRE_OPEN_STEPS,
+    "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
     "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
     "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
@@ -10418,6 +10436,18 @@ _PROJECT_WAKE_STEPS = (
     *_PROJECT_WAKE_PATH_DETAILS,
     *_PROJECT_TAB_CLOSE_STEPS,
 )
+_PROJECT_PREFLIGHT_HOLDS = frozenset({
+    "TARGET_PAGE_CHANGED", "PROJECT_CDP_UNAVAILABLE", "EXACT_CHAT_CONTEXT_AMBIGUOUS",
+    "EXACT_CHAT_CDP_TARGET_UNPROVEN", "PROJECT_TARGET_UNVERIFIED", "PROJECT_DOORBELL_INVALID",
+    "PROJECT_PAYLOAD_CHANGED", "PROJECT_SURFACE_UNVERIFIED", "PROJECT_SURFACE_AMBIGUOUS",
+    "PROJECT_FRESH_SURFACE_UNVERIFIED", "PROJECT_DRAFT_RECONCILE_REQUIRED",
+    "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE", "PROJECT_AUTH_SURFACE",
+    "SUPERVISOR_STOPPED", _LAUNCH_UNKNOWN, "CHROME_OBSERVATION_CHANGED",
+    "CHROME_NOT_RUNNING_NATIVE_LAUNCH_CAPABILITY_REQUIRED", "CHROME_OWNER_UNPROVEN",
+    "CHROME_OWNER_SCOPE_CHANGED", "CHROME_ENROLLMENT_DRIFT", "LOCAL_AUTHORITY_DRIFT",
+    "JOURNAL_OWNER_DRIFT", "JOURNAL_SCHEMA_INCOMPATIBLE",
+    "PROJECT_RESERVATION_INVALID", "PROJECT_TARGET_NOT_FRESH",
+})
 _PROJECT_CLICK_FAILURE_STEPS = frozenset({
     "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
 })
@@ -10433,7 +10463,8 @@ _PROJECT_NATIVE_READBACK_FAILURES = frozenset({
     *_PROJECT_NATIVE_CLICK_FAILURES,
 })
 _PROJECT_WAKE_PHASE_OUTCOMES = {
-    "PREFLIGHT": ("READY", "HOLD", "EXCEPTION"), "STANDBY": ("READY", "HOLD", "EXCEPTION"),
+    "PREFLIGHT": ("READY", "HOLD", "EXCEPTION", *sorted(_PROJECT_PREFLIGHT_HOLDS)),
+    "STANDBY": ("READY", "HOLD", "EXCEPTION"),
     "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION",
                     *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES | _PROJECT_NATIVE_READBACK_FAILURES)),
     "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
@@ -10481,6 +10512,7 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
         steps = entry["elapsed_ms"]
         if ((phase == "TAB_CLOSE" and not steps.keys() <= set(_PROJECT_TAB_CLOSE_STEPS))
                 or (phase != "TAB_CLOSE" and steps.keys() & set(_PROJECT_TAB_CLOSE_STEPS))
+                or (phase != "PREFLIGHT" and steps.keys() & set(_PROJECT_PRE_OPEN_STEPS))
                 or (phase != "NATIVE_SEND" and _PROJECT_NATIVE_SEND_STEPS.intersection(steps))
                 or "T11_BRAIN_RESPONSE" in steps
                 or len(_PROJECT_CLICK_OUTCOME_STEPS.intersection(steps)) > 1
@@ -10621,6 +10653,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
                          if ms is not None or (not step.startswith(("T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
                                                and step not in _PROJECT_CLICK_FAILURE_STEPS
+                                               and step not in _PROJECT_PRE_OPEN_STEPS
                                                and step not in _PROJECT_TAB_CLOSE_STEPS))
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
@@ -10677,18 +10710,29 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             if note_step is not None:
                 options["note_step"] = note_step
             if scoped:
-                guard()
+                try:
+                    guard()
+                except RuntimeHold as exc:
+                    if finish is not None:
+                        code = str(exc)
+                        finish(code if code in _PROJECT_PREFLIGHT_HOLDS else "HOLD")
+                    raise
                 note_step("T02_CDP_CONNECT_BEGIN")
                 try:
                     args["_attached_browser"] = connection.enter_context(adapter.inventory._browser(
                         request.binding.cdp_endpoint))
                 except Exception:
-                    finish("HOLD")
+                    finish("PROJECT_CDP_UNAVAILABLE")
                     return cdp_doorbell.LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
                 note_step("T02_CDP_CONNECTED")
             result = adapter.project_decision_ui(**args, **options)
             if finish is not None:
-                finish("READY" if result.code == "READY" else "HOLD")
+                if result.code == "READY":
+                    finish("READY")
+                elif type(result.code) is str and result.code in _PROJECT_PREFLIGHT_HOLDS:
+                    finish(result.code)
+                else:
+                    finish("HOLD")
             return result
 
     def update(**changes) -> None:

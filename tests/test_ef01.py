@@ -715,13 +715,13 @@ def test_corrupted_policy_state_fails_closed(tmp_path):
     assert resolve_model(repo, override=explicit).selection == explicit
 
 
-def test_project_policy_prefers_codex_62_and_neon_high():
+def test_project_policy_prefers_codex_63_astra_medium_and_neon_high():
     policy_path = (Path(__file__).resolve().parents[1]
                    / "config" / "engineering" / "model-defaults.v1.json")
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
     assert policy["hard_default"] is False
     assert policy["preferred"] == {
-        "executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        "executor": "codex", "model": "gpt-6.3-astra", "effort": "medium"}
     assert policy["fallback"] == {
         "executor": "antigravity", "model": "gemini-4-neon", "effort": "high"}
 

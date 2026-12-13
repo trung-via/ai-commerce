@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import datetime, timezone
+import copy
 import faulthandler
 import hashlib
 import hmac
@@ -17576,6 +17577,315 @@ def test_direct_project_diagnostic_follows_call_boundaries_without_changing_cust
                     assert raw_record(db) == reserved_record
 
 
+def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_wake, request, monkeypatch):
+    """Verify guard() runs check_launch once per invocation and avoids redundant full snapshots."""
+    monkeypatch.setattr(r, "_owned_chrome_process", project_wake.owned_chrome_process)
+    f = request.getfixturevalue("synthetic_project_activation")
+    s, doorbell = f.supervisor, r.cdp_doorbell
+    assert f.activate() == r._PROJECT_ACTIVATED
+    # Activation deliberately forbids Send; restore the actual adapter only after activation.
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", project_wake.project_ui)
+    runtime = r._read_runtime_config(f.config, f.root)
+    journal, registration, principal = runtime.journal, runtime.registration, runtime.principal
+    selection = runtime.project
+    base = _seed_offline_project_demand(runtime, project_wake)
+    journal.record_decision_demand(registration, replace(base, obligation="trace-direct-guard"), principal=principal)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    from itertools import count
+
+    ticks = count(step=0.1)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+
+    events = []
+    orig_pending = r.chrome_acquisition._clean_launch_pending
+    orig_snapshot = r._SupervisorChrome._route_snapshot
+    orig_gen = r._check_project_browser_generation
+
+    def traced_pending():
+        events.append("check_launch")
+        return orig_pending()
+
+    def traced_snapshot(self, txn, origin=None):
+        events.append("route_snapshot")
+        return orig_snapshot(self, txn, origin)
+
+    def traced_gen(snapshot, created, *, native_created=None):
+        events.append("check_generation")
+        return orig_gen(snapshot, created, native_created=native_created)
+
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", traced_pending)
+    monkeypatch.setattr(r._SupervisorChrome, "_route_snapshot", traced_snapshot)
+    monkeypatch.setattr(r, "_check_project_browser_generation", traced_gen)
+
+    class FreshPage:
+        url = "about:blank"
+        clock = 4200
+        target_id = "a" * 32
+        context_id = "b" * 32
+        clicked = False
+        text = None
+
+        def goto(self, url, **_):
+            events.append("goto")
+            self.url = url + "/"
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                assert self.text is None and args["nativeProjectSend"] is True
+                self.text = args["text"]
+                events.append("insert")
+                return True
+            if script == doorbell._READY:
+                return self.text == args["text"]
+            if script == doorbell._EXISTING_USER_TURN:
+                assert args["pinnedNativeReadback"] is True and args["text"] == self.text
+                return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.clicked else False
+            if script == doorbell._PROJECT_PROMPT_RECEIVED:
+                return {"stop": False, "content": 0, "processing": 0} if args["baseline"] is None else "RECEIVED"
+            if script == doorbell._PROJECT_DRAFT_PRESENT:
+                return False
+            raise AssertionError("unexpected script")
+
+        def wait_for_function(self, script, *, arg, **_):
+            assert self.evaluate(script, arg) is True
+
+        def evaluate_handle(self, script, _args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON and _args["text"] == self.text
+
+            class Send:
+                def evaluate(self, script, args):
+                    assert script == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                    return args["text"] == page.text
+
+                def click(self, *, timeout):
+                    assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS and not page.clicked
+                    events.append("click")
+                    page.clicked = True
+
+            return SimpleNamespace(as_element=lambda: Send())
+
+    page = FreshPage()
+    other = SimpleNamespace(url="https://chatgpt.com/c/other")
+
+    def new_page():
+        assert page not in context.pages
+        events.append("new_page")
+        context.pages.append(page)
+        return page
+
+    def cdp_session(candidate):
+        assert candidate is page
+        info = {"type": "page", "targetId": candidate.target_id, "browserContextId": candidate.context_id,
+                "url": "about:blank"}
+        return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+    def browser_session():
+        def send(method, params=None):
+            if method == "Target.getTargets":
+                targets = [{"targetId": "d" * 32, "type": "page", "browserContextId": page.context_id}]
+                if not getattr(browser_session, "closed", False):
+                    targets.append({"targetId": page.target_id, "type": "page", "browserContextId": page.context_id})
+                return {"targetInfos": targets}
+            if method == "Target.closeTarget":
+                assert params == {"targetId": page.target_id} and page.clicked
+                browser_session.closed = True
+                context.pages.remove(page)
+                return {"success": True}
+            raise AssertionError(method)
+
+        return SimpleNamespace(send=send, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[other], new_page=new_page, new_cdp_session=cdp_session)
+    attached = SimpleNamespace(contexts=[context], new_browser_cdp_session=browser_session)
+
+    @contextmanager
+    def connect_browser(endpoint):
+        assert endpoint == "http://127.0.0.1:9444"
+        events.append("connect")
+        yield attached
+
+    chrome = r._compose_supervisor_chrome(runtime, lambda: False)
+    chrome._operational_custody = lambda: None
+    chrome.sender.adapter.inventory = SimpleNamespace(_browser=connect_browser)
+    health = chrome.run_once(start_after=0)
+    assert health.code == "CHROME_OWNED"
+    events.clear()
+
+    result = r._run_project_wake(chrome, health)
+    assert result.status == "UI_TURN_OBSERVED"
+    assert events.count("new_page") == events.count("insert") == events.count("click") == 1
+    assert other in context.pages and other.url == "https://chatgpt.com/c/other"
+
+    # Inside every single guard() call (route_snapshot -> check_generation), check_launch never repeats.
+    for idx, name in enumerate(events):
+        if name == "route_snapshot":
+            assert idx > 0 and events[idx - 1] == "check_launch"
+            if idx + 1 < len(events):
+                assert events[idx + 1] != "check_launch"
+
+    # After connect, no redundant full route_snapshot runs before the pre-new_page guard;
+    # every real effect boundary (connect, new_page, goto, insert, click) has a full route_snapshot immediately before it.
+    connect_i = events.index("connect")
+    new_page_i = events.index("new_page")
+    goto_i = events.index("goto")
+    insert_i = events.index("insert")
+    click_i = events.index("click")
+    assert events[:connect_i].count("route_snapshot") == 2  # initial snapshot + pre-connect guard
+    assert events[connect_i + 1:new_page_i].count("route_snapshot") == 1  # only pre-new_page guard, no post-connect duplicate
+    assert "check_generation" in events[connect_i + 1:new_page_i]
+    assert events[new_page_i + 1:goto_i].count("route_snapshot") == 1
+    assert events[goto_i + 1:insert_i].count("route_snapshot") == 1  # only pre-insert guard, no post-attach duplicate
+    assert events[insert_i + 1:click_i].count("route_snapshot") == 1
+
+    diag = r._read_project_wake_diagnostic(journal.path, journal.repository_root, principal, r.time_ns() // 1_000_000)
+    assert diag is not None and diag["phases"]["PREFLIGHT"]["status"] == "READY"
+    assert {"T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK",
+            "T03_FRESH_TAB", "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED",
+            "T05_COMPOSER_READY"} <= set(diag["phases"]["PREFLIGHT"]["elapsed_ms"])
+
+
+@pytest.mark.parametrize(("fault", "expected_result_code", "expected_diag_status", "expected_present", "expected_absent"), [
+    ("context-ambiguous", "EXACT_CHAT_CONTEXT_AMBIGUOUS", "EXACT_CHAT_CONTEXT_AMBIGUOUS",
+     ("T02_CDP_CONNECTED",), ("T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB")),
+    ("context-lost-after-before-open", "TARGET_PAGE_CHANGED", "TARGET_PAGE_CHANGED",
+     ("T02_CDP_CONNECTED", "T03_OPENING_RESERVED"), ("T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB")),
+    ("guard-drift-before-new-page", "CHROME_OBSERVATION_CHANGED", "CHROME_OBSERVATION_CHANGED",
+     ("T02_CDP_CONNECTED", "T03_OPENING_RESERVED"), ("T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB")),
+    ("new-page-throws", "PROJECT_CDP_UNAVAILABLE", "PROJECT_CDP_UNAVAILABLE",
+     ("T02_CDP_CONNECTED", "T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK"), ("T03_FRESH_TAB",)),
+    ("auth-surface", "PROJECT_AUTH_SURFACE", "PROJECT_AUTH_SURFACE",
+     ("T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB"), ("T05_COMPOSER_READY",)),
+    ("draft-present", "DRAFT_PRESENT", "DRAFT_PRESENT",
+     ("T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB"), ("T05_COMPOSER_READY",)),
+    ("unknown-adapter-code", "PRIVATE_UNALLOWLISTED_CODE", "HOLD",
+     ("T02_CDP_CONNECTED",), ("T03_FRESH_TAB",)),
+])
+def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_markers(
+        project_wake, monkeypatch, fault, expected_result_code, expected_diag_status, expected_present, expected_absent):
+    """Actual adapter/guard PREFLIGHT holds carry sanitized allowlisted codes through runner + HostOps validation."""
+    from ai_commerce.hostops_v3 import personal
+
+    f = project_wake
+    # This test exercises emitted adapter outcomes, not project_wake.synthetic_ui.
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", f.project_ui)
+    f.save()
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    packet = f.journal.build_continuity_packet(f.registration, f.demand.execution_id, f.demand.decision_id,
+                                               principal=f.owner)
+    d = r.cdp_doorbell
+    monkeypatch.setattr(d, "_is_windows", lambda: True)
+    monkeypatch.setattr(d, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None))
+
+    opened = []
+
+    class Page:
+        url = "about:blank"
+        clock = 5100
+        target_id = "a" * 32
+        context_id = "b" * 32
+
+        def goto(self, url, **_):
+            self.url = url
+
+        def evaluate(self, script, _args=None):
+            if script == d._DOCUMENT_CLOCK:
+                return self.clock
+            if script == d._CHECK:
+                return "PROJECT_AUTH_SURFACE" if fault == "auth-surface" else "DRAFT_PRESENT"
+            raise AssertionError("unexpected script")
+
+    page = Page()
+
+    def new_page():
+        opened.append(page)
+        if fault == "new-page-throws":
+            raise RuntimeError("private crash at C:\\Users\\secret\\profile https://chatgpt.com/private")
+        context.pages.append(page)
+        return page
+
+    def session(candidate):
+        info = {"type": "page", "targetId": candidate.target_id, "browserContextId": candidate.context_id,
+                "url": candidate.url}
+        return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[], new_page=new_page, new_cdp_session=session)
+    attached = SimpleNamespace(contexts=[context, SimpleNamespace(pages=[])] if fault == "context-ambiguous" else [context])
+
+    @contextmanager
+    def connect_browser(_endpoint):
+        yield attached
+
+    guard_calls = 0
+
+    def guard():
+        nonlocal guard_calls
+        guard_calls += 1
+        if fault == "context-lost-after-before-open" and guard_calls == 2:
+            attached.contexts.append(SimpleNamespace(pages=[]))
+        if fault == "guard-drift-before-new-page" and guard_calls == 2:
+            raise r.RuntimeHold("CHROME_OBSERVATION_CHANGED")
+        if fault == "unknown-adapter-code" and guard_calls == 2:
+            raise r.RuntimeHold("PRIVATE_UNALLOWLISTED_CODE")
+
+    adapter = d.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True,
+                                           inventory=SimpleNamespace(_browser=connect_browser))
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        txn.registration = replace(f.registration, binding=replace(
+            f.registration.binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url))
+        result = r._deliver_project_wake(
+            txn, adapter, selection, packet, None, guard, ("1" * 64, "2" * 64, 7), False, frozenset(),
+            guard_connected=lambda: None, close_guard=lambda: True,
+        )
+    assert (result.status, result.code) == ("HOLD", expected_result_code)
+    assert len(opened) == int(fault in {"new-page-throws", "auth-surface", "draft-present"})
+    assert not f.sent
+    saved, = f.rows().values()
+    assert saved["phase"] == "PRE_SEND" and not saved["native_staging"]
+    now = r.time_ns() // 1_000_000
+    evidence = r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root, f.owner, now)
+    assert evidence is not None
+    preflight = evidence["phases"]["PREFLIGHT"]
+    assert preflight["status"] == expected_diag_status
+    for marker in expected_present:
+        assert marker in preflight["elapsed_ms"]
+    for marker in expected_absent:
+        assert marker not in preflight["elapsed_ms"]
+    serialized = json.dumps(evidence)
+    assert "private" not in serialized.lower() and "https://" not in serialized
+
+    # Verify HostOps operational snapshot accepts both the emitted diagnostic and legacy HOLD,
+    # and rejects arbitrary text or pre-open markers outside PREFLIGHT.
+    journal = personal._wake_observe_journal(r, f.journal.path, f.journal.repository_root, f.owner, now)
+    assert journal["project_timing"] == "OBSERVED" and journal["project_diagnostic"] == evidence
+    receipt = project_diagnostic_receipt(journal, now)
+    personal._validate_wakehub_operational_snapshot(receipt)
+
+    legacy = copy.deepcopy(evidence)
+    legacy["phases"]["PREFLIGHT"] = {"observed_at_ms": now, "status": "HOLD", "elapsed_ms": {"T02_CDP_CONNECTED": 5100}}
+    assert r._valid_project_wake_diagnostic(legacy, now)
+    legacy_receipt = project_diagnostic_receipt(dict(journal, project_diagnostic=legacy), now)
+    personal._validate_wakehub_operational_snapshot(legacy_receipt)
+
+    for bad_phase, bad_status, bad_steps in (
+        ("PREFLIGHT", "PRIVATE_FREE_TEXT", {"T02_CDP_CONNECTED": 10}),
+        ("NATIVE_SEND", "RETURNED", {"T03_OPENING_RESERVED": 10}),
+        ("READBACK", "RETURNED", {"T03_PRE_OPEN_GUARD_OK": 10}),
+        ("TAB_CLOSE", "CLOSED", {"T03_OPENING_RESERVED": 10}),
+    ):
+        bad = copy.deepcopy(evidence)
+        bad["phases"][bad_phase] = {"observed_at_ms": now, "status": bad_status, "elapsed_ms": bad_steps}
+        assert not r._valid_project_wake_diagnostic(bad, now)
+        bad_receipt = project_diagnostic_receipt(dict(journal, project_diagnostic=bad), now)
+        with pytest.raises(personal.Denied, match="INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+            personal._validate_wakehub_operational_snapshot(bad_receipt)
+
+
 @pytest.fixture(scope="module")
 def project_receipt_dom_results():
     from test_ef02_cdp_doorbell import _project_receipt_dom
@@ -19374,7 +19684,7 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
 
     workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
     personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
-    assert workflow_sha == "1f9edf5c3cf662f158bbaf7c988688590b039cb8"
+    assert workflow_sha == "34d870f584751574aefa59376ad1880f39c1048a"
     current_pair = (workflow_sha, personal_sha)
     historical_pair = ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
     for allowlist in (
@@ -19384,7 +19694,8 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
     ):
         assert current_pair in allowlist
         assert historical_pair in allowlist
-        assert (workflow_sha, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7") in allowlist
+        assert ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7") in allowlist
+        assert (workflow_sha, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7") not in allowlist
         assert ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", personal_sha) not in allowlist
         assert ("81cad912cf6d645629e5b56f7987a309120a0004", personal_sha) not in allowlist
         assert (workflow_sha, "0" * 40) not in allowlist
