@@ -196,6 +196,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
+    # GHA-R5 recovered source-only candidate with current legacy ingress; final cutover requires its exact pair.
+    ("34d870f584751574aefa59376ad1880f39c1048a", "94f92ea9006ab414beb71a229299d29bd6121caf"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -256,6 +258,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
+    # GHA-R5 recovered source-only candidate with current legacy ingress; final cutover requires its exact pair.
+    ("34d870f584751574aefa59376ad1880f39c1048a", "94f92ea9006ab414beb71a229299d29bd6121caf"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -266,6 +270,7 @@ _HOSTOPS_SNAPSHOT = "wakehub_operational_snapshot"
 _HOSTOPS_READS = (_HOSTOPS_PROBE, _HOSTOPS_SNAPSHOT)
 _HOSTOPS_SYNC = "git_sync_main"
 _HOSTOPS_DEPLOY = "deploy_wakehub_supervisor"
+_HOSTOPS_EXECUTE_LABEL = "hostops-execute"
 _HOSTOPS_STATUSES = ("OBSERVED", "HOLD", "BLOCKED", "UNKNOWN_EFFECT")
 _PROJECT_ISSUE_OBLIGATION = "github-issue-assessment"
 _HOSTOPS_ISSUE_OBLIGATION = "hostops-receipt-assessment"
@@ -1868,14 +1873,20 @@ class GitHubIssueCreatedSource:
         read = operation in _HOSTOPS_READS
         approval_id = row.get("approval_comment_id")
         approval_time = None
-        if not read:
+        if read:
+            event = "issues"
+            labeled_write = False
+        else:
             _require(_github_id(approval_id), "HOSTOPS_APPROVAL_UNPROVEN")
             approval = self._issue_comment(issue["url"], approval_id, _HOSTOPS_OWNER_ID, "trung-via", "User")
             approval_time = approval["created_at"]
             _require(approval.get("performed_via_github_app") is None
                      and approval.get("body") == f"APPROVE WRITE #{number}"
                      and _timestamp(approval_time) >= _timestamp(issue["created_at"]), "HOSTOPS_APPROVAL_UNPROVEN")
-        event = "issues" if read else "issue_comment"
+            row_event = row.get("event_name")
+            _require(row_event in ("issue_comment", "issues"), "HOSTOPS_BOUND_RECEIPT_INVALID")
+            event = row_event
+            labeled_write = event == "issues"
         expected = {
             "operation": operation, "repository_id": _HOSTOPS_REPOSITORY_ID,
             "repository_owner_id": _HOSTOPS_OWNER_ID, "issue_id": issue["id"], "issue_number": number,
@@ -1887,12 +1898,20 @@ class GitHubIssueCreatedSource:
             "approval_channel": "CHATGPT_TO_AI_COMMERCE_ISSUE" if read else "OWNER_GITHUB_COMMENT",
         }
         _validate_bound_hostops_result(row, expected, params)
-        admitted_event = _timestamp(approval_time if approval_time is not None else issue["created_at"])
-        _require(admitted_event >= _timestamp(self.standing["not_before"]), "HOSTOPS_EVENT_OUTSIDE_SCOPE")
+        if labeled_write:
+            admitted_event = self._verify_bound_hostops_label_history(
+                root, issue, approval_id, approval_time, comment_id,
+            )
+            _require(_timestamp(approval_time) >= _timestamp(self.standing["not_before"])
+                     and admitted_event >= _timestamp(self.standing["not_before"]), "HOSTOPS_EVENT_OUTSIDE_SCOPE")
+        else:
+            admitted_event = _timestamp(approval_time if approval_time is not None else issue["created_at"])
+            _require(admitted_event >= _timestamp(self.standing["not_before"]), "HOSTOPS_EVENT_OUTSIDE_SCOPE")
         published = _timestamp(comment["created_at"])
         attempt_url = f"{root}/actions/runs/{run}/attempts/{attempt}"
         recorded = self._get(attempt_url)
-        title = f"{issue['title']} (#{number}, {'opened' if read else 'created'})"
+        action = "opened" if read else ("labeled" if labeled_write else "created")
+        title = f"{issue['title']} (#{number}, {action})"
         _validate_bound_hostops_run(recorded, int(run), int(attempt), sha, event, title, admitted_event, published)
         jobs = self._get(attempt_url + "/jobs?per_page=100")
         _validate_bound_hostops_jobs(jobs, int(run), int(attempt), sha, row["status"], admitted_event, published)
@@ -1932,6 +1951,55 @@ class GitHubIssueCreatedSource:
                 "run_id": int(run), "attempt": int(attempt), "source_sha": sha,
                 "status": row["status"], "result": result, "effect_observed": effect_observed,
                 "event_at": int(admitted_event), "published_at": int(published)}
+
+    def _verify_bound_hostops_label_history(self, root: str, issue: dict, approval_id: int,
+                                            approval_time: str, receipt_comment_id: int) -> float:
+        code = "HOSTOPS_APPROVAL_UNPROVEN"
+        number = issue["number"]
+        issue_url = issue["url"]
+        labels = issue.get("labels")
+        _require(type(labels) is list and any(type(item) is dict and item.get("name") == _HOSTOPS_EXECUTE_LABEL
+                                              for item in labels), code)
+        events = self._get(f"{issue_url}/events?per_page=100")
+        _require(type(events) is list and 1 <= len(events) < 100, code)
+        seen_events, labeled = set(), []
+        for item in events:
+            _require(type(item) is dict and _github_id(item.get("id"))
+                     and item["id"] not in seen_events and type(item.get("event")) is str, code)
+            seen_events.add(item["id"])
+            kind = item["event"]
+            if kind in ("labeled", "unlabeled"):
+                item_label = item.get("label")
+                _require(type(item_label) is dict and type(item_label.get("name")) is str, code)
+                if item_label["name"] == _HOSTOPS_EXECUTE_LABEL:
+                    _require(kind == "labeled", code)
+                    labeled.append(item)
+        _require(len(labeled) == 1, code)
+        label_event = labeled[0]
+        _require(_github_actor(label_event.get("actor"), _HOSTOPS_OWNER_ID, "trung-via", "User")
+                 and label_event.get("url") == f"{root}/issues/events/{label_event['id']}", code)
+        label_ts = _timestamp(label_event.get("created_at"))
+        _require(_timestamp(issue["created_at"]) <= _timestamp(approval_time) <= label_ts, code)
+
+        count = issue.get("comments")
+        _require(type(count) is int and 2 <= count < 100, code)
+        comments = self._get(f"{issue_url}/comments?per_page=100")
+        _require(type(comments) is list and len(comments) == count, code)
+        seen_comments, approvals, receipts = set(), [], []
+        expected_approval = f"APPROVE WRITE #{number}"
+        for item in comments:
+            _require(type(item) is dict and _github_id(item.get("id"))
+                     and item["id"] not in seen_comments and item.get("issue_url") == issue_url
+                     and item.get("url") == f"{root}/issues/comments/{item['id']}"
+                     and type(item.get("body")) is str, code)
+            seen_comments.add(item["id"])
+            if item["body"] == expected_approval:
+                approvals.append(item["id"])
+            if (_github_actor(item.get("user"), 41898282, "github-actions[bot]", "Bot")
+                    and item["body"].startswith(_HOSTOPS_RECEIPT_PREFIX)):
+                receipts.append(item["id"])
+        _require(approvals == [approval_id] and receipts == [receipt_comment_id], code)
+        return label_ts
 
     def _issue_comment(self, issue_url: str, comment_id: int, author_id: int, login: str, kind: str) -> dict:
         url = f"{_API}/repos/{REPOSITORY}/issues/comments/{comment_id}"
@@ -2098,7 +2166,11 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
 def _validate_bound_hostops_run(run: object, run_id: int, attempt: int, sha: str, event: str,
                                 title: str, event_at: float, published: float) -> None:
     invalid = "HOSTOPS_RUN_UNPROVEN"
-    _require(type(run) is dict and all(_github_id(run.get(key)) and run[key] == value for key, value in
+    valid_event_title = (
+        (event == "issue_comment" and type(title) is str and title.endswith(", created)"))
+        or (event == "issues" and type(title) is str and title.endswith((", opened)", ", labeled)")))
+    )
+    _require(valid_event_title and type(run) is dict and all(_github_id(run.get(key)) and run[key] == value for key, value in
              (("id", run_id), ("workflow_id", _HOSTOPS_WORKFLOW_ID), ("run_attempt", attempt)))
              and run.get("path") in (_HOSTOPS_WORKFLOW, _HOSTOPS_WORKFLOW + "@refs/heads/main")
              and run.get("event") == event and run.get("display_title") == title
@@ -8208,7 +8280,7 @@ class _OwnerDecisionAuthority:
     def project_issue_source(self, *, eligibility: bool = False,
                              discover_receipt: bool = False) -> GitHubIssueCreatedSource:
         self.project_issue_scope()
-        reads = 2 if eligibility else 10 if discover_receipt else 9
+        reads = 2 if eligibility else 12 if discover_receipt else 11
         return GitHubIssueCreatedSource(
             None, token=_issue_read_token(self.registration), read_budget=GitHubReadBudget(
                 max_reads=reads, max_seconds=6 if eligibility else 60, max_attempts=1),

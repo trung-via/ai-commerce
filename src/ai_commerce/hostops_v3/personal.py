@@ -44,6 +44,12 @@ _OWNER_ID = 301941572
 SCHEMA = "ai-commerce.personal-hostops.v1"
 READ_TITLE = "[HOSTOPS READ] "
 WRITE_TITLE = "[HOSTOPS WRITE] "
+HOSTOPS_EXECUTE_LABEL = "hostops-execute"
+_HOSTOPS_D5_TITLE = "[HOSTOPS D5] "
+_HOSTOPS_PERSONAL_RECEIPT_PREFIX = "AI_COMMERCE_PERSONAL_HOSTOPS_RESULT_V1\n"
+_HOSTOPS_D5_RECEIPT_PREFIX = "AI_COMMERCE_D5_RESULT_V1\n"
+_LABEL_HISTORY_LIMIT = 100
+_VERIFIED_LABEL_SEAL = object()
 ROOTS = {
     "workspace": Path("C:/TOOL/ai-commerce"),
     "scratch": Path("C:/TOOL/AI-Commerce-HostOps-Approved"),
@@ -191,7 +197,290 @@ def _project_ef02_deploy_selection(selection):
     return {key: value for key, value in selection.items() if key != "clear_pending"}
 
 
-def parse_event(event, mode):
+_VerifiedLabelEvidence = namedtuple(
+    "_VerifiedLabelEvidence",
+    (
+        "route",
+        "event_sha256",
+        "issue_number",
+        "issue_id",
+        "issue_url",
+        "issue_created_at",
+        "label_name",
+        "label_event_id",
+        "label_event_created_at",
+        "approval_comment",
+        "approval_comment_id",
+        "approval_comment_created_at",
+        "approval_comment_updated_at",
+        "approval_comment_body",
+        "seal",
+    ),
+)
+
+
+def _is_github_id(value) -> bool:
+    return type(value) is int and 0 < value <= 2**53 - 1
+
+
+def _is_owner_actor(value) -> bool:
+    return (type(value) is dict and _is_github_id(value.get("id")) and value["id"] == _OWNER_ID
+            and value.get("login") == OWNER and value.get("type") == "User")
+
+
+def _parse_github_timestamp(value, *, code="LABEL_HISTORY_UNPROVEN") -> float:
+    if (type(value) is not str
+            or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value) is None):
+        deny(code)
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        deny(code)
+
+
+def _canonical_event_digest(event) -> str:
+    try:
+        encoded = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        deny("WRITE_EVENT_DENIED")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _default_github_read_json(url: str) -> dict | list:
+    from ai_commerce.wakehub_runtime.runner import GitHubIssueCreatedSource
+
+    token = os.environ.get("GITHUB_TOKEN")
+    if type(token) is not str or not token or any(ch in token for ch in "\r\n\x00"):
+        token = None
+    return GitHubIssueCreatedSource._read_json(url, token, timeout=10.0)
+
+
+def _has_execute_label(labels) -> bool:
+    if type(labels) is not list:
+        return False
+    return any(type(item) is dict and item.get("name") == HOSTOPS_EXECUTE_LABEL for item in labels)
+
+
+def _require_verified_label_for_event(event, verified_label, *, route: Literal["personal_write", "d5"]):
+    if (type(verified_label) is not _VerifiedLabelEvidence
+            or verified_label.seal is not _VERIFIED_LABEL_SEAL
+            or verified_label.route != route
+            or verified_label.label_name != HOSTOPS_EXECUTE_LABEL
+            or type(event) is not dict
+            or event.get("action") != "labeled"
+            or "comment" in event
+            or type(event.get("label")) is not dict
+            or event["label"].get("name") != HOSTOPS_EXECUTE_LABEL
+            or verified_label.event_sha256 != _canonical_event_digest(event)):
+        deny("WRITE_EVENT_DENIED")
+    issue = event.get("issue")
+    if (type(issue) is not dict or issue.get("number") != verified_label.issue_number
+            or issue.get("id") != verified_label.issue_id):
+        deny("WRITE_EVENT_DENIED")
+    return verified_label
+
+
+def _write_event_name_and_approval(event, *, verified_label=None):
+    if verified_label is not None:
+        evidence = _require_verified_label_for_event(event, verified_label, route="personal_write")
+        return "issues", evidence.approval_comment
+    return "issue_comment", event["comment"]
+
+
+def resolve_verified_label_event(
+    event,
+    *,
+    route: Literal["personal_write", "d5"] = "personal_write",
+    read_json: Callable[[str], dict | list] | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_reconcile: bool = False,
+) -> _VerifiedLabelEvidence:
+    """Resolve one-shot issues:labeled wake signal against bounded official GitHub REST state.
+
+    The execution label is strictly a wake signal, never an authorization grant.
+    Authorization continues to come exclusively from the verified unique, unedited,
+    direct-owner approval or signed-envelope comment on the exact same open issue.
+    """
+    if route not in ("personal_write", "d5"):
+        deny("INVALID_MODE")
+    if route == "d5" and allow_reconcile:
+        deny("PROTECTED_HOSTOPS_ONLY")
+    current_env = os.environ if env is None else env
+    expected_env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_EVENT_NAME": "issues",
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_REPOSITORY_OWNER": OWNER,
+        "GITHUB_REPOSITORY_ID": str(_REPOSITORY_ID),
+        "GITHUB_REPOSITORY_OWNER_ID": str(_OWNER_ID),
+        "GITHUB_ACTOR": OWNER,
+        "GITHUB_TRIGGERING_ACTOR": OWNER,
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_WORKFLOW_REF": REPO + "/.github/workflows/issue-ingress.yml@refs/heads/main",
+    }
+    sha = current_env.get("GITHUB_SHA", "")
+    attempt = current_env.get("GITHUB_RUN_ATTEMPT", "")
+    if (any(current_env.get(key) != value for key, value in expected_env.items())
+            or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+            or re.fullmatch(r"[1-9][0-9]{0,19}" if allow_reconcile else "1", attempt) is None):
+        deny("PROTECTED_HOSTOPS_ONLY")
+
+    event = _dict(event)
+    if event.get("action") != "labeled" or "comment" in event:
+        deny("WRITE_EVENT_DENIED")
+    label = _dict(event.get("label"))
+    if label.get("name") != HOSTOPS_EXECUTE_LABEL:
+        deny("WRITE_EVENT_DENIED")
+    repo = _dict(event.get("repository"))
+    if (repo.get("full_name") != REPO or repo.get("private") is not False
+            or not _is_github_id(repo.get("id")) or repo["id"] != _REPOSITORY_ID
+            or not _is_owner_actor(repo.get("owner"))):
+        deny("EXPECTED_PUBLIC_AI_COMMERCE_REPOSITORY")
+    if not _is_owner_actor(event.get("sender")):
+        deny("NON_OWNER_EVENT")
+
+    issue = _dict(event.get("issue"))
+    number = issue.get("number")
+    issue_id = issue.get("id")
+    repo_api_url = f"https://api.github.com/repos/{REPO}"
+    if (not _is_owner_actor(issue.get("user")) or not _is_github_id(number) or not _is_github_id(issue_id)
+            or issue.get("state") != "open" or "pull_request" in issue
+            or issue.get("closed_at") is not None
+            or not _has_execute_label(issue.get("labels"))):
+        deny("ISSUE_OWNER_OR_STATE_DENIED")
+    issue_url = f"{repo_api_url}/issues/{number}"
+    if issue.get("url") != issue_url or issue.get("repository_url") != repo_api_url:
+        deny("ISSUE_OWNER_OR_STATE_DENIED")
+    title = issue.get("title")
+    expected_prefix = WRITE_TITLE if route == "personal_write" else _HOSTOPS_D5_TITLE
+    if type(title) is not str or not title.startswith(expected_prefix):
+        deny("WRITE_EVENT_DENIED")
+    body = issue.get("body")
+    max_body = 12000 if route == "personal_write" else 32768
+    if (type(body) is not str or len(body.encode("utf-8")) > max_body
+            or (route == "personal_write" and len(body.encode("utf-8")) == 0)):
+        deny("INVALID_ISSUE_BODY")
+    issue_created_at = issue.get("created_at")
+    issue_created_ts = _parse_github_timestamp(issue_created_at, code="ISSUE_OWNER_OR_STATE_DENIED")
+
+    reader = _default_github_read_json if read_json is None else read_json
+
+    def fetch(url: str):
+        try:
+            return reader(url)
+        except Denied:
+            raise
+        except Exception:
+            deny("LABEL_PROOF_UNAVAILABLE")
+
+    rest_issue = fetch(issue_url)
+    if (type(rest_issue) is not dict or "pull_request" in rest_issue
+            or rest_issue.get("state") != "open" or rest_issue.get("closed_at") is not None
+            or not _is_github_id(rest_issue.get("id")) or rest_issue["id"] != issue_id
+            or not _is_github_id(rest_issue.get("number")) or rest_issue["number"] != number
+            or rest_issue.get("url") != issue_url or rest_issue.get("repository_url") != repo_api_url
+            or not _is_owner_actor(rest_issue.get("user"))
+            or rest_issue.get("title") != title or rest_issue.get("body") != body
+            or rest_issue.get("created_at") != issue_created_at
+            or not _has_execute_label(rest_issue.get("labels"))):
+        deny("ISSUE_STATE_OR_DRIFT_DENIED")
+    comments_count = rest_issue.get("comments")
+    if type(comments_count) is not int or not 1 <= comments_count < _LABEL_HISTORY_LIMIT:
+        deny("APPROVAL_HISTORY_UNPROVEN")
+
+    rest_events = fetch(f"{issue_url}/events?per_page={_LABEL_HISTORY_LIMIT}")
+    if type(rest_events) is not list or not 1 <= len(rest_events) < _LABEL_HISTORY_LIMIT:
+        deny("LABEL_HISTORY_UNPROVEN")
+    seen_event_ids = set()
+    exec_labeled = []
+    for item in rest_events:
+        if (type(item) is not dict or not _is_github_id(item.get("id"))
+                or item["id"] in seen_event_ids or type(item.get("event")) is not str):
+            deny("LABEL_HISTORY_UNPROVEN")
+        seen_event_ids.add(item["id"])
+        kind = item["event"]
+        if kind in ("closed", "reopened"):
+            deny("STALE_OR_ADMITTED_ISSUE")
+        if kind in ("labeled", "unlabeled"):
+            item_label = item.get("label")
+            if type(item_label) is not dict or type(item_label.get("name")) is not str:
+                deny("LABEL_HISTORY_UNPROVEN")
+            if item_label["name"] == HOSTOPS_EXECUTE_LABEL:
+                if kind == "unlabeled":
+                    deny("EXECUTION_LABEL_REPEATED_OR_REMOVED")
+                exec_labeled.append(item)
+    if len(exec_labeled) != 1:
+        deny("EXECUTION_LABEL_REPEATED_OR_REMOVED" if len(exec_labeled) > 1 else "LABEL_HISTORY_UNPROVEN")
+    label_ev = exec_labeled[0]
+    label_ev_id = label_ev["id"]
+    if (not _is_owner_actor(label_ev.get("actor"))
+            or label_ev.get("url") != f"{repo_api_url}/issues/events/{label_ev_id}"):
+        deny("LABEL_HISTORY_UNPROVEN")
+    label_ev_created_at = label_ev.get("created_at")
+    label_ev_ts = _parse_github_timestamp(label_ev_created_at, code="LABEL_HISTORY_UNPROVEN")
+    if label_ev_ts < issue_created_ts:
+        deny("LABEL_HISTORY_UNPROVEN")
+
+    rest_comments = fetch(f"{issue_url}/comments?per_page={_LABEL_HISTORY_LIMIT}")
+    if type(rest_comments) is not list or len(rest_comments) != comments_count:
+        deny("APPROVAL_HISTORY_UNPROVEN")
+    seen_comment_ids = set()
+    candidates = []
+    expected_approval = "APPROVE WRITE #" + str(number)
+    for item in rest_comments:
+        if (type(item) is not dict or not _is_github_id(item.get("id"))
+                or item["id"] in seen_comment_ids
+                or item.get("issue_url") != issue_url
+                or item.get("url") != f"{repo_api_url}/issues/comments/{item['id']}"
+                or type(item.get("body")) is not str):
+            deny("APPROVAL_HISTORY_UNPROVEN")
+        _parse_github_timestamp(item.get("created_at"), code="APPROVAL_HISTORY_UNPROVEN")
+        _parse_github_timestamp(item.get("updated_at"), code="APPROVAL_HISTORY_UNPROVEN")
+        seen_comment_ids.add(item["id"])
+        item_body = item["body"]
+        if item_body.startswith((_HOSTOPS_PERSONAL_RECEIPT_PREFIX, _HOSTOPS_D5_RECEIPT_PREFIX)):
+            deny("STALE_OR_ADMITTED_ISSUE")
+        if route == "personal_write":
+            if item_body == expected_approval:
+                candidates.append(item)
+        else:
+            if item_body.lstrip().startswith("{"):
+                candidates.append(item)
+    if len(candidates) != 1:
+        deny("EXACT_WRITE_APPROVAL_REQUIRED")
+    approval = candidates[0]
+    approval_created_at = approval["created_at"]
+    approval_updated_at = approval["updated_at"]
+    approval_ts = _parse_github_timestamp(approval_created_at, code="EXACT_WRITE_APPROVAL_REQUIRED")
+    if (not _is_owner_actor(approval.get("user"))
+            or approval.get("performed_via_github_app") is not None
+            or approval_created_at != approval_updated_at
+            or not (issue_created_ts <= approval_ts <= label_ev_ts)):
+        deny("EXACT_WRITE_APPROVAL_REQUIRED")
+    if route == "d5" and not 0 < len(approval["body"].encode("utf-8")) <= 32768:
+        deny("EXACT_WRITE_APPROVAL_REQUIRED")
+
+    approval_copy = json.loads(json.dumps(approval), object_pairs_hook=_object_unique)
+    return _VerifiedLabelEvidence(
+        route=route,
+        event_sha256=_canonical_event_digest(event),
+        issue_number=number,
+        issue_id=issue_id,
+        issue_url=issue_url,
+        issue_created_at=issue_created_at,
+        label_name=HOSTOPS_EXECUTE_LABEL,
+        label_event_id=label_ev_id,
+        label_event_created_at=label_ev_created_at,
+        approval_comment=approval_copy,
+        approval_comment_id=approval_copy["id"],
+        approval_comment_created_at=approval_created_at,
+        approval_comment_updated_at=approval_updated_at,
+        approval_comment_body=approval_copy["body"],
+        seal=_VERIFIED_LABEL_SEAL,
+    )
+
+
+def parse_event(event, mode, *, verified_label=None):
     event = _dict(event)
     repo = _dict(event.get("repository"))
     if (repo.get("full_name") != REPO or repo.get("private") is not False or
@@ -210,16 +499,27 @@ def parse_event(event, mode):
     if type(title) is not str:
         deny("INVALID_ISSUE_TITLE")
     if mode == "read":
-        if event.get("action") != "opened" or not title.startswith(READ_TITLE):
+        if verified_label is not None or event.get("action") != "opened" or not title.startswith(READ_TITLE):
             deny("READ_EVENT_DENIED")
     elif mode == "write":
-        if event.get("action") != "created" or not title.startswith(WRITE_TITLE):
-            deny("WRITE_EVENT_DENIED")
-        comment = _dict(event.get("comment"))
-        comment_user = comment.get("user")
-        if (type(comment_user) is not dict or comment_user.get("login") != OWNER or
-                comment.get("body") != "APPROVE WRITE #" + str(number)):
-            deny("EXACT_WRITE_APPROVAL_REQUIRED")
+        if verified_label is not None:
+            evidence = _require_verified_label_for_event(event, verified_label, route="personal_write")
+            if not title.startswith(WRITE_TITLE):
+                deny("WRITE_EVENT_DENIED")
+            comment = _dict(evidence.approval_comment)
+            comment_user = comment.get("user")
+            if (not _is_owner_actor(comment_user)
+                    or comment.get("performed_via_github_app") is not None
+                    or comment.get("body") != "APPROVE WRITE #" + str(number)):
+                deny("EXACT_WRITE_APPROVAL_REQUIRED")
+        else:
+            if event.get("action") != "created" or not title.startswith(WRITE_TITLE):
+                deny("WRITE_EVENT_DENIED")
+            comment = _dict(event.get("comment"))
+            comment_user = comment.get("user")
+            if (type(comment_user) is not dict or comment_user.get("login") != OWNER or
+                    comment.get("body") != "APPROVE WRITE #" + str(number)):
+                deny("EXACT_WRITE_APPROVAL_REQUIRED")
     else:
         deny("INVALID_MODE")
     raw = issue.get("body")
@@ -613,9 +913,15 @@ def _clean_autostart_receipt(code, *, operation=_CLEAN_AUTOSTART):
     return result
 
 
-def _require_protected_clean_runner(event_name: str, *, reconcile: bool = False):
+def _require_protected_clean_runner(event_name: str, *, reconcile: bool = False, verified_label=None):
     # main() has already validated the exact authenticated event. This narrows
     # the non-TTY bridge to the protected main workflow's dedicated runner.
+    if verified_label is not None:
+        if (type(verified_label) is not _VerifiedLabelEvidence
+                or verified_label.seal is not _VERIFIED_LABEL_SEAL
+                or verified_label.route != "personal_write"
+                or event_name != "issues"):
+            deny("PROTECTED_HOSTOPS_ONLY")
     expected = {
         "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": event_name,
         "GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_OWNER": OWNER,
@@ -624,6 +930,9 @@ def _require_protected_clean_runner(event_name: str, *, reconcile: bool = False)
         "GITHUB_WORKFLOW_REF": REPO + "/.github/workflows/issue-ingress.yml@refs/heads/main",
         "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_NAME": "AI-COMMERCE-HOSTOPS-01",
     }
+    if verified_label is not None:
+        expected["GITHUB_REPOSITORY_ID"] = str(_REPOSITORY_ID)
+        expected["GITHUB_REPOSITORY_OWNER_ID"] = str(_OWNER_ID)
     if (os.name != "nt" or any(os.environ.get(key) != value for key, value in expected.items())
             or not re.fullmatch(r"[1-9][0-9]*" if reconcile else "1", os.environ.get("GITHUB_RUN_ATTEMPT", ""))
             or any(key.startswith("AI_COMMERCE_GIT_GUARD_") for key in os.environ)):
@@ -3978,8 +4287,9 @@ def _complete_supervisor_start(runtime, intent, instance, pending, *, upgrade=No
     return True
 
 
-def _project_scope_deploy_approval(runtime, event, request, failure):
-    repo, issue, comment = event["repository"], event["issue"], event["comment"]
+def _project_scope_deploy_approval(runtime, event, request, failure, *, verified_label=None):
+    _, comment = _write_event_name_and_approval(event, verified_label=verified_label)
+    repo, issue = event["repository"], event["issue"]
     owner = repo["owner"].get("id")
     approved = comment.get("created_at")
     if (repo.get("id") != _PROJECT_EF02_SELECTION["repository_id"] or repo.get("default_branch") != "main"
@@ -3999,8 +4309,10 @@ def _project_scope_deploy_approval(runtime, event, request, failure):
     return approval, approved
 
 
-def _project_ef02_deploy_scope(runtime, event, request):
-    _, approved = _project_scope_deploy_approval(runtime, event, request, "PROJECT_EF02_APPROVAL_UNVERIFIED")
+def _project_ef02_deploy_scope(runtime, event, request, *, verified_label=None):
+    _, approved = _project_scope_deploy_approval(
+        runtime, event, request, "PROJECT_EF02_APPROVAL_UNVERIFIED", verified_label=verified_label,
+    )
     selection = _project_ef02_deploy_selection(request["parameters"]["standing_ef02"])
     return dict(selection, not_before=approved)
 
@@ -4100,10 +4412,11 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
         return runtime._PROJECT_ISSUE_CONFIG_CODES[next(iter(params))]
 
 
-def _deploy_protected_supervisor(event):
-    request = parse_event(event, "write")
+def _deploy_protected_supervisor(event, *, verified_label=None):
+    request = parse_event(event, "write", verified_label=verified_label)
     if request["operation"] != _SUPERVISOR_DEPLOY:
         deny("WRITE_SCOPE_DENIED")
+    event_name, approval_comment = _write_event_name_and_approval(event, verified_label=verified_label)
     issue_number = request["issue_number"]
     params = request["parameters"]
     selection = params.get("standing_ef02")
@@ -4124,14 +4437,14 @@ def _deploy_protected_supervisor(event):
 
     receipt(failure)  # Check projection before native access.
     try:
-        _require_protected_clean_runner("issue_comment", reconcile=True)
+        _require_protected_clean_runner(event_name, reconcile=True, verified_label=verified_label)
         sha = _protected_clean_workflow_sha(write=True)
         from ai_commerce.remote import chrome_acquisition as acquisition
         from ai_commerce.wakehub_runtime import runner as runtime
 
         root = ROOTS["workspace"]
         read, store = runtime._supervisor_deployment_value, runtime._store_supervisor_deployment_value
-        approval = event["comment"].get("id")
+        approval = approval_comment.get("id")
         fresh = (os.environ["GITHUB_RUN_ATTEMPT"] == "1" and runtime._github_id(approval)
                  and approval <= 2**53 - 1)
         failure = "SOURCE_CUSTODY_UNVERIFIED"
@@ -4372,7 +4685,9 @@ def _deploy_protected_supervisor(event):
             ) == (issue_number, approval, sha, approval, runtime._OPERATIONAL_TICK_V1)
             if issue_change:
                 failure = "PROJECT_ISSUE_APPROVAL_UNVERIFIED"
-                issue_proof, approved = _project_scope_deploy_approval(runtime, event, request, failure)
+                issue_proof, approved = _project_scope_deploy_approval(
+                    runtime, event, request, failure, verified_label=verified_label,
+                )
                 if not selected_project() or run is None and not issue_upgrade:
                     deny("PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
                 if (pending is not None or upgrade is not None) and not issue_upgrade:
@@ -4395,7 +4710,7 @@ def _deploy_protected_supervisor(event):
                 if config != project_config_path or state in {"MISSING", "PRIOR_READY"}:
                     deny("PROJECT_EF02_EXISTING_PROJECT_REQUIRED")
                 failure = "PROJECT_EF02_APPROVAL_UNVERIFIED"
-                scope = _project_ef02_deploy_scope(runtime, event, request)
+                scope = _project_ef02_deploy_scope(runtime, event, request, verified_label=verified_label)
                 if clear_pending:
                     failure = clear_failure
                     info = config.with_name("journal.sqlite3").stat()
@@ -4900,17 +5215,18 @@ def _check_wakehub_enrollment_public_receipt(result, *, operation, number, sha, 
         deny("PUBLIC_TRANSPORT_GAP")
 
 
-def _enroll_protected_supervisor_chat(event):
-    request = parse_event(event, "write")
+def _enroll_protected_supervisor_chat(event, *, verified_label=None):
+    request = parse_event(event, "write", verified_label=verified_label)
     operation = request["operation"]
     if operation not in _SUPERVISOR_CHAT_WRITES:
         deny("WRITE_SCOPE_DENIED")
+    event_name, comment = _write_event_name_and_approval(event, verified_label=verified_label)
     number = request["issue_number"]
     result = {"status": "HOLD", "code": "PROTECTED_HOSTOPS_ONLY", "operation": operation,
               "issue_number": number, "approval_channel": "OWNER_GITHUB_COMMENT", "remote_shell_enabled": False,
               "arbitrary_shell_enabled": False, "exact_chat_verified": False, "wake_sent": False}
     try:
-        _require_protected_clean_runner("issue_comment", reconcile=True)
+        _require_protected_clean_runner(event_name, reconcile=True, verified_label=verified_label)
         sha = _protected_clean_workflow_sha()
         # The workflow must opt this exact WRITE into its bound receipt sanitizer.
         if os.environ.get("HOSTOPS_WAKEHUB_ENROLLMENT_DISPATCH") != "WakeHubChatEnrollment.v1":
@@ -4921,7 +5237,6 @@ def _enroll_protected_supervisor_chat(event):
         return result
 
     failure = "WAKEHUB_ENROLLMENT_APPROVAL_UNVERIFIED"
-    comment = event["comment"]
     comment_id = comment.get("id")
     if not runtime._github_id(comment_id) or comment_id > 2**53 - 1:
         return dict(result, code=failure)
@@ -5007,8 +5322,9 @@ def _enroll_protected_supervisor_chat(event):
     return public
 
 
-def _project_activation_receipt(request, event):
-    comment_id = event["comment"].get("id")
+def _project_activation_receipt(request, event, *, verified_label=None):
+    _, comment = _write_event_name_and_approval(event, verified_label=verified_label)
+    comment_id = comment.get("id")
     return {"status": "HOLD", "code": "PROTECTED_HOSTOPS_ONLY", "operation": _SUPERVISOR_ACTIVATE_PROJECT,
             "issue_number": request["issue_number"], "approval_comment_id": (
                 comment_id if type(comment_id) is int and 0 < comment_id <= 2**53 - 1 else None),
@@ -5017,10 +5333,11 @@ def _project_activation_receipt(request, event):
             "arbitrary_shell_enabled": False, "wake_sent": False}
 
 
-def _bind_project_dispatch(receipt, output):
+def _bind_project_dispatch(receipt, output, *, verified_label=None):
     if os.environ.get(_PROJECT_DISPATCH_ENV) != _PROJECT_DISPATCH:
         deny("PROTECTED_HOSTOPS_ONLY")
-    _require_protected_clean_runner("issue_comment")
+    event_name = "issues" if verified_label is not None else "issue_comment"
+    _require_protected_clean_runner(event_name, verified_label=verified_label)
     sha = _protected_clean_workflow_sha()
     workflow_sha = os.environ.get("HOSTOPS_NATIVE_WORKFLOW_SHA")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -5044,8 +5361,8 @@ def _project_setup_source_history(root: Path, sha: str) -> tuple[str, ...]:
     return history[1:]
 
 
-def _project_activation_outcome(event, receipt, output):
-    if _bind_project_dispatch(receipt, output) != receipt:
+def _project_activation_outcome(event, receipt, output, *, verified_label=None, read_json=None):
+    if _bind_project_dispatch(receipt, output, verified_label=verified_label) != receipt:
         deny("PROTECTED_HOSTOPS_ONLY")
     from ai_commerce.remote import chrome_acquisition as acquisition
     from ai_commerce.wakehub_runtime import runner as runtime
@@ -5058,11 +5375,11 @@ def _project_activation_outcome(event, receipt, output):
     failure = "WAKEHUB_PROJECT_APPROVAL_UNVERIFIED"
     allow_rebind = False
     try:
-        request = parse_event(event, "write")
+        request = parse_event(event, "write", verified_label=verified_label)
         if request["operation"] != _SUPERVISOR_ACTIVATE_PROJECT or request["issue_number"] != receipt["issue_number"]:
             deny(failure)
         parameters = request["parameters"]
-        comment = event["comment"]
+        _, comment = _write_event_name_and_approval(event, verified_label=verified_label)
         issue = event["issue"]
         owner_id = event["repository"]["owner"].get("id")
         if (comment.get("created_at") != comment.get("updated_at") or not runtime._github_id(owner_id)
@@ -5096,8 +5413,25 @@ def _project_activation_outcome(event, receipt, output):
         def verify_event():
             # This fixed dispatch independently verifies the public event's approval with GitHub.
             event_path = _fixed_runner_event_path(os.environ["GITHUB_EVENT_PATH"], os.environ)
-            if _exec_v1_read_event(event_path, max_bytes=_PROJECT_ACTIVATION_MAX_EVENT_BYTES) != event:
+            reread = _exec_v1_read_event(event_path, max_bytes=_PROJECT_ACTIVATION_MAX_EVENT_BYTES)
+            if reread != event:
                 deny("SOURCE_CUSTODY_UNVERIFIED")
+            if verified_label is not None:
+                try:
+                    reverified = resolve_verified_label_event(
+                        reread, route="personal_write", read_json=read_json, allow_reconcile=False,
+                    )
+                except Denied:
+                    deny("SOURCE_CUSTODY_UNVERIFIED")
+                if (reverified.issue_id != verified_label.issue_id
+                        or reverified.issue_number != verified_label.issue_number
+                        or reverified.label_event_id != verified_label.label_event_id
+                        or reverified.label_event_created_at != verified_label.label_event_created_at
+                        or reverified.approval_comment_id != verified_label.approval_comment_id
+                        or reverified.approval_comment_created_at != verified_label.approval_comment_created_at
+                        or reverified.approval_comment_updated_at != verified_label.approval_comment_updated_at
+                        or reverified.approval_comment_body != verified_label.approval_comment_body):
+                    deny("SOURCE_CUSTODY_UNVERIFIED")
 
         failure = "SOURCE_CUSTODY_UNVERIFIED"
         verify_event()
@@ -5256,21 +5590,26 @@ def _project_activation_outcome(event, receipt, output):
     return dict(receipt, status="UNKNOWN_EFFECT", code=runtime._PROJECT_ACTIVATION_UNKNOWN)
 
 
-def _write_project_activation(event, receipt, output):
+def _write_project_activation(event, receipt, output, *, verified_label=None, read_json=None):
     # Exclusively reserve the bound receipt before any Windows or browser effects.
     try:
-        receipt = _bind_project_dispatch(receipt, output)
+        receipt = _bind_project_dispatch(receipt, output, verified_label=verified_label)
         if not _exec_v1_no_reparse(output.parent):
             return 2
         with output.open("x", encoding="utf-8") as stream:
-            result = _project_activation_outcome(event, receipt, output)
+            if verified_label is not None:
+                result = _project_activation_outcome(
+                    event, receipt, output, verified_label=verified_label, read_json=read_json,
+                )
+            else:
+                result = _project_activation_outcome(event, receipt, output)
             stream.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
         return 0 if result["status"] == "OBSERVED" else 2
     except (Denied, OSError):
         return 2
 
 
-def _recover_protected_supervisor_health_only(event):
+def _recover_protected_supervisor_health_only(event, *, verified_label=None):
     """Explicitly retire one unresolved prior legacy health-only pending intent and start one fresh attempt.
 
     Requires its own owner-authenticated WRITE grant (attempt 1 only), verified
@@ -5281,9 +5620,10 @@ def _recover_protected_supervisor_health_only(event):
     absent Run/Health, and durable archival of the verbatim original pending
     bytes as HISTORICAL_UNKNOWN with honest source provenance before any mutation.
     """
-    request = parse_event(event, "write")
+    request = parse_event(event, "write", verified_label=verified_label)
     if request["operation"] != _SUPERVISOR_RECOVER_HEALTH_ONLY:
         deny("WRITE_SCOPE_DENIED")
+    event_name, _ = _write_event_name_and_approval(event, verified_label=verified_label)
     issue_number = request["issue_number"]
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
@@ -5296,7 +5636,7 @@ def _recover_protected_supervisor_health_only(event):
 
     receipt(failure, None)
     try:
-        _require_protected_clean_runner("issue_comment", reconcile=False)
+        _require_protected_clean_runner(event_name, reconcile=False, verified_label=verified_label)
         sha = _protected_clean_workflow_sha(write=True)
         failure = "SUPERVISOR_RUNTIME_UNAVAILABLE"
         from ai_commerce.remote import chrome_acquisition as acquisition
@@ -5568,14 +5908,15 @@ def _recover_protected_supervisor_health_only(event):
     return receipt(failure)
 
 
-def _install_protected_clean_autostart(event):
+def _install_protected_clean_autostart(event, *, verified_label=None):
     # Check the public contract before any native call, even on a HOLD.
     _clean_autostart_receipt("PROTECTED_HOSTOPS_ONLY")
     reserved = False
     try:
-        _require_protected_clean_runner("issue_comment")
+        event_name = "issues" if verified_label is not None else "issue_comment"
+        _require_protected_clean_runner(event_name, verified_label=verified_label)
         sha = _protected_clean_workflow_sha(write=True)
-        if parse_event(event, "write")["operation"] != _CLEAN_AUTOSTART:
+        if parse_event(event, "write", verified_label=verified_label)["operation"] != _CLEAN_AUTOSTART:
             deny("PROTECTED_HOSTOPS_ONLY")
         from ai_commerce.remote import chrome_acquisition as acquisition
         owner = acquisition._native_operator()
@@ -5645,7 +5986,7 @@ def _install_protected_clean_autostart(event):
         return _clean_autostart_receipt("UNKNOWN_EFFECT" if reserved else "AUTOSTART_RUNTIME_UNAVAILABLE")
 
 
-def _change_protected_clean_task(event, *, operation):
+def _change_protected_clean_task(event, *, operation, verified_label=None):
     reset = operation == _CLEAN_TASK_RESET
     codes = _CLEAN_RESET_CODES if reset else _CLEAN_MIGRATION_CODES
 
@@ -5655,9 +5996,10 @@ def _change_protected_clean_task(event, *, operation):
     receipt("PROTECTED_HOSTOPS_ONLY")
     dispatched = False
     try:
-        _require_protected_clean_runner("issue_comment")
+        event_name = "issues" if verified_label is not None else "issue_comment"
+        _require_protected_clean_runner(event_name, verified_label=verified_label)
         sha = _protected_clean_workflow_sha(write=True)
-        if parse_event(event, "write")["operation"] != operation:
+        if parse_event(event, "write", verified_label=verified_label)["operation"] != operation:
             deny("PROTECTED_HOSTOPS_ONLY")
         from ai_commerce.remote import chrome_acquisition as acquisition
         owner = acquisition._native_operator()
@@ -11037,12 +11379,23 @@ def perform(request):
     deny("OPERATION_DENIED")
 
 
-def _bind_personal_dispatch(event, request, mode, output):
+def _bind_personal_dispatch(event, request, mode, output, *, verified_label=None):
     operation = request["operation"]
     if operation not in _BOUND_PERSONAL_OPERATIONS:
         deny("PROTECTED_HOSTOPS_ONLY")
-    event_name = "issues" if mode == "read" else "issue_comment"
-    _require_protected_clean_runner(event_name, reconcile=operation == _SUPERVISOR_DEPLOY)
+    if mode == "read":
+        if verified_label is not None:
+            deny("READ_EVENT_DENIED")
+        event_name = "issues"
+        comment = None
+    elif verified_label is not None:
+        event_name, comment = _write_event_name_and_approval(event, verified_label=verified_label)
+    else:
+        event_name = "issue_comment"
+        comment = event["comment"]
+    _require_protected_clean_runner(
+        event_name, reconcile=operation == _SUPERVISOR_DEPLOY, verified_label=verified_label,
+    )
     sha = _protected_clean_workflow_sha()
     env = os.environ
     run_id, attempt = env.get("GITHUB_RUN_ID", ""), env["GITHUB_RUN_ATTEMPT"]
@@ -11069,11 +11422,11 @@ def _bind_personal_dispatch(event, request, mode, output):
 
     comment_id = created = updated = None
     if mode == "write":
-        comment = event["comment"]
         comment_id, created, updated = comment.get("id"), comment.get("created_at"), comment.get("updated_at")
         author_id = comment["user"].get("id")
         if (type(comment_id) is not int or not 0 < comment_id <= 2**53 - 1
                 or type(author_id) is not int or author_id != _OWNER_ID or comment.get("issue_url") != issue_url
+                or (verified_label is not None and comment.get("performed_via_github_app") is not None)
                 or type(created) is not str
                 or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", created) is None
                 or created != updated):
@@ -11105,7 +11458,7 @@ def main():
         return _run_personal_operation(args, receipt_files)
 
 
-def _run_personal_operation(args, receipt_files):
+def _run_personal_operation(args, receipt_files, *, read_json=None):
     output = Path(args.output)
     bound_output = output.name.lower().startswith(_BOUND_PERSONAL_RESULT_PREFIX)
     binding = None
@@ -11120,9 +11473,24 @@ def _run_personal_operation(args, receipt_files):
         else:
             with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
                 event = json.load(stream)
-        request = parse_event(event, args.mode)
+        verified_label = None
+        if args.mode == "write" and type(event) is dict and event.get("action") == "labeled":
+            allow_reconcile = False
+            issue_obj = event.get("issue")
+            if type(issue_obj) is dict and type(issue_obj.get("body")) is str:
+                try:
+                    peek = json.loads(issue_obj["body"], object_pairs_hook=_object_unique)
+                except (ValueError, UnicodeError, RecursionError):
+                    peek = None
+                if type(peek) is dict and peek.get("operation") in (_SUPERVISOR_DEPLOY, *_SUPERVISOR_CHAT_WRITES):
+                    allow_reconcile = True
+            verified_label = resolve_verified_label_event(
+                event, route="personal_write", read_json=read_json, allow_reconcile=allow_reconcile,
+            )
+        label_kw = {"verified_label": verified_label} if verified_label is not None else {}
+        request = parse_event(event, args.mode, **label_kw)
         if bound_output:
-            binding = _bind_personal_dispatch(event, request, args.mode, output)
+            binding = _bind_personal_dispatch(event, request, args.mode, output, **label_kw)
             # An existing receipt, including an incomplete one, blocks this run/attempt.
             newline = "\n" if request["operation"] == _WAKEHUB_OPERATIONAL_SNAPSHOT else None
             receipt_stream = receipt_files.enter_context(output.open("x", encoding="utf-8", newline=newline))
@@ -11134,14 +11502,18 @@ def _run_personal_operation(args, receipt_files):
         elif request["operation"] == _CLEAN_1270_FORENSIC_READ:
             result = _probe_protected_clean_runtime(event, forensic=True)
         elif request["operation"] == _SUPERVISOR_DEPLOY:
-            result = _deploy_protected_supervisor(event)
+            result = _deploy_protected_supervisor(event, **label_kw)
         elif request["operation"] == _SUPERVISOR_RECOVER_HEALTH_ONLY:
-            result = _recover_protected_supervisor_health_only(event)
+            result = _recover_protected_supervisor_health_only(event, **label_kw)
         elif request["operation"] in _SUPERVISOR_CHAT_WRITES:
-            result = _enroll_protected_supervisor_chat(event)
+            result = _enroll_protected_supervisor_chat(event, **label_kw)
         elif request["operation"] == _SUPERVISOR_ACTIVATE_PROJECT:
-            result = _project_activation_receipt(request, event)
+            result = _project_activation_receipt(request, event, **label_kw)
             if os.environ.get(_PROJECT_DISPATCH_ENV) == _PROJECT_DISPATCH:
+                if verified_label is not None:
+                    return _write_project_activation(
+                        event, result, output, verified_label=verified_label, read_json=read_json,
+                    )
                 return _write_project_activation(event, result, output)
             # The older job can report a closed HOLD through its fixed receipt only.
             if (output != _exec_v1_runner_temp() / "personal-hostops-result.json"
@@ -11174,9 +11546,9 @@ def _run_personal_operation(args, receipt_files):
             result = bound_snapshot
         else:
             if request["operation"] == _CLEAN_AUTOSTART:
-                outcome = _install_protected_clean_autostart(event)
+                outcome = _install_protected_clean_autostart(event, **label_kw)
             elif request["operation"] in (_CLEAN_DEMAND_MIGRATION, _CLEAN_TASK_RESET):
-                outcome = _change_protected_clean_task(event, operation=request["operation"])
+                outcome = _change_protected_clean_task(event, operation=request["operation"], **label_kw)
             else:
                 outcome = perform(request)
             result = {

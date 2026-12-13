@@ -12709,8 +12709,11 @@ def test_owned_project_request_survives_supervisor_source_replacement_and_enters
 
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setattr(personal, "ROOTS", {"workspace": f.root})
-    monkeypatch.setattr(personal, "parse_event", lambda event, _: {
-        "operation": personal._SUPERVISOR_DEPLOY, "issue_number": 17, "parameters": {}})
+    def parse_legacy_deploy(event, mode, *, verified_label=None):
+        assert mode == "write" and verified_label is None
+        return {"operation": personal._SUPERVISOR_DEPLOY, "issue_number": 17, "parameters": {}}
+
+    monkeypatch.setattr(personal, "parse_event", parse_legacy_deploy)
     monkeypatch.setattr(personal, "_require_protected_clean_runner", lambda *args, **kwargs: None)
     monkeypatch.setattr(personal, "_protected_clean_workflow_sha", lambda **_: source)
 
@@ -20049,3 +20052,155 @@ def test_gha02_fresh_ci_defers_without_blocking_unrelated_work_and_expires(
     for _ in range(3):
         f.tick()
     assert f.deliver_next()[0].coverage[0].identity.object_id == 400
+
+
+def _stage_labeled_hostops_write(f, bound, receipt):
+    issue = bound.issue
+    issue["labels"] = [{"name": "hostops-execute"}]
+    root = "https://api.github.com/repos/trung-via/ai-commerce"
+    label_event = {
+        "id": 9801, "url": f"{root}/issues/events/9801", "event": "labeled",
+        "actor": {"id": 301941572, "login": "trung-via", "type": "User"},
+        "label": {"name": "hostops-execute"},
+        "created_at": receipt.run["created_at"],
+    }
+    f.replies[f"{issue['url']}/events?per_page=100"] = [label_event]
+    f.replies[f"{issue['url']}/comments?per_page=100"] = [receipt.approval, receipt.public]
+    receipt.row["event_name"] = "issues"
+    receipt.refresh()
+    receipt.run["event"] = "issues"
+    receipt.run["display_title"] = f"{issue['title']} (#{issue['number']}, labeled)"
+    return label_event
+
+
+@pytest.mark.parametrize("mode,operation", [
+    ("legacy_write", r._HOSTOPS_SYNC),
+    ("legacy_write", r._HOSTOPS_DEPLOY),
+    ("legacy_read", r._HOSTOPS_PROBE),
+    ("labeled_write", r._HOSTOPS_SYNC),
+    ("labeled_write", r._HOSTOPS_DEPLOY),
+])
+def test_gha_r5_bound_hostops_receipt_accepts_verified_labeled_write_and_legacy_history(
+    project_issue_ingress, mode, operation,
+):
+    f = project_issue_ingress
+    write = operation in (r._HOSTOPS_SYNC, r._HOSTOPS_DEPLOY)
+    bound = f.bind(number=1963, operation=operation, bound=write)
+    if write:
+        initial = bound.submit()
+        assert initial.operation == bound.intent and initial.operation.state == "PENDING_INTENT"
+    receipt = f.publish(bound, composed_source=(mode != "legacy_write"))
+    if mode == "labeled_write":
+        _stage_labeled_hostops_write(f, bound, receipt)
+    admitted = bound.submit(receipt_comment_id=703)
+    assert admitted.classification == "RECORD_ONLY" and admitted.receipt_sha256
+    if write:
+        assert admitted.operation == replace(bound.intent, state="OBSERVED_COMPLETION")
+        assert admitted.coverage == initial.coverage
+    if mode == "labeled_write":
+        # _project_hostops_comments still recognizes the approval comment without auto-replay.
+        source = r._compose_owner_decision(f.config_path, f.root, bound.execution_id).project_issue_source()
+        receipt_id, approved = source._project_hostops_comments(bound.issue)
+        assert receipt_id == 703 and approved is True
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("write_issues_created_title", "HOSTOPS_RUN_UNPROVEN"),
+    ("write_issues_opened_title", "HOSTOPS_RUN_UNPROVEN"),
+    ("write_comment_labeled_title", "HOSTOPS_RUN_UNPROVEN"),
+    ("read_labeled_title", "HOSTOPS_RUN_UNPROVEN"),
+    ("missing_label_on_issue", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("label_removed_readded", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("label_added_twice", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("foreign_label_actor", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("partial_events_pagination", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("late_approval", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("duplicate_approval_comment", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("extra_receipt_comment", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("app_mediated_approval", "HOSTOPS_APPROVAL_UNPROVEN"),
+    ("edited_approval", "HOSTOPS_COMMENT_UNPROVEN"),
+    ("run_before_label_event", "HOSTOPS_RUN_UNPROVEN"),
+    ("unadopted_producer_pair", "HOSTOPS_SOURCE_UNADOPTED"),
+])
+def test_gha_r5_bound_hostops_labeled_receipt_rejects_mismatches_and_unproven_history(
+    project_issue_ingress, fault, code,
+):
+    f = project_issue_ingress
+    is_read = fault == "read_labeled_title"
+    bound = f.bind(number=1965, operation=r._HOSTOPS_PROBE if is_read else r._HOSTOPS_SYNC)
+    receipt = f.publish(bound, composed_source=True)
+    root = "https://api.github.com/repos/trung-via/ai-commerce"
+    if is_read:
+        receipt.run["display_title"] = f"{bound.issue['title']} (#{bound.issue['number']}, labeled)"
+    elif fault == "write_comment_labeled_title":
+        receipt.run["display_title"] = f"{bound.issue['title']} (#{bound.issue['number']}, labeled)"
+    else:
+        label_event = _stage_labeled_hostops_write(f, bound, receipt)
+        events = f.replies[f"{bound.issue['url']}/events?per_page=100"]
+        comments = f.replies[f"{bound.issue['url']}/comments?per_page=100"]
+        if fault == "write_issues_created_title":
+            receipt.run["display_title"] = f"{bound.issue['title']} (#{bound.issue['number']}, created)"
+        elif fault == "write_issues_opened_title":
+            receipt.run["display_title"] = f"{bound.issue['title']} (#{bound.issue['number']}, opened)"
+        elif fault == "missing_label_on_issue":
+            bound.issue["labels"] = []
+        elif fault == "label_removed_readded":
+            events.append({
+                "id": 9802, "url": f"{root}/issues/events/9802", "event": "unlabeled",
+                "actor": {"id": 301941572, "login": "trung-via", "type": "User"},
+                "label": {"name": "hostops-execute"}, "created_at": receipt.run["created_at"],
+            })
+        elif fault == "label_added_twice":
+            events.append(dict(label_event, id=9802, url=f"{root}/issues/events/9802"))
+        elif fault == "foreign_label_actor":
+            label_event["actor"] = {"id": 999, "login": "outsider", "type": "User"}
+        elif fault == "partial_events_pagination":
+            for idx in range(99):
+                events.append({"id": 20000 + idx, "event": "subscribed", "url": f"{root}/issues/events/{20000 + idx}"})
+        elif fault == "late_approval":
+            label_event["created_at"] = "2026-12-05T00:00:19Z"
+        elif fault == "duplicate_approval_comment":
+            dup = dict(receipt.approval, id=704, url=f"{root}/issues/comments/704")
+            comments.append(dup)
+            bound.issue["comments"] = len(comments)
+        elif fault == "extra_receipt_comment":
+            extra = dict(receipt.public, id=705, url=f"{root}/issues/comments/705")
+            comments.append(extra)
+            bound.issue["comments"] = len(comments)
+        elif fault == "app_mediated_approval":
+            receipt.approval["performed_via_github_app"] = {"id": 42}
+        elif fault == "edited_approval":
+            receipt.approval["updated_at"] = "2026-12-05T00:00:25Z"
+        elif fault == "run_before_label_event":
+            label_event["created_at"] = "2026-12-05T00:00:22Z"
+        elif fault == "unadopted_producer_pair":
+            receipt.blobs[1]["sha"] = "f" * 40
+
+    with pytest.raises(r.RuntimeHold, match=f"^{code}$"):
+        bound.submit(receipt_comment_id=703)
+
+
+def test_gha_r5_validate_bound_hostops_run_enforces_event_title_pairing():
+    sha = "a" * 40
+    repo = {"id": r._HOSTOPS_REPOSITORY_ID, "full_name": r.REPOSITORY}
+    owner = {"id": r._HOSTOPS_OWNER_ID, "login": "trung-via", "type": "User"}
+    run = {
+        "id": 100, "workflow_id": r._HOSTOPS_WORKFLOW_ID, "run_attempt": 1,
+        "path": r._HOSTOPS_WORKFLOW, "event": "issues",
+        "display_title": "[HOSTOPS WRITE] test (#17, labeled)",
+        "head_branch": "main", "head_sha": sha, "status": "completed", "conclusion": "success",
+        "repository": repo, "head_repository": repo, "actor": owner, "triggering_actor": owner,
+        "created_at": "2026-12-13T01:02:00Z", "run_started_at": "2026-12-13T01:02:01Z",
+        "updated_at": "2026-12-13T01:02:10Z",
+    }
+    t0 = r._timestamp("2026-12-13T01:02:00Z")
+    t_pub = r._timestamp("2026-12-13T01:02:05Z")
+    r._validate_bound_hostops_run(run, 100, 1, sha, "issues", run["display_title"], t0, t_pub)
+    for bad_event, bad_title in (
+        ("issues", "[HOSTOPS WRITE] test (#17, created)"),
+        ("issue_comment", "[HOSTOPS WRITE] test (#17, labeled)"),
+        ("issue_comment", "[HOSTOPS READ] test (#17, opened)"),
+    ):
+        bad_run = dict(run, event=bad_event, display_title=bad_title)
+        with pytest.raises(r.RuntimeHold, match="^HOSTOPS_RUN_UNPROVEN$"):
+            r._validate_bound_hostops_run(bad_run, 100, 1, sha, bad_event, bad_title, t0, t_pub)
