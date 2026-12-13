@@ -1764,7 +1764,8 @@ class LocalChromeDoorbellAdapter:
             selection.direct_project and native_send and reserved_new_chat
             and not observe and not resume_draft
             and (direct_fresh_capture or (before_send is not None and before_stage is not None
-                                          and document is not None and capture is None))
+                                          and document is not None and capture is None
+                                          and _attached_browser is not None and _receipt is not None))
         )
         start_url = selection.project_url
         args = {**_ARGS, "url": start_url, "text": message, **selection.page_witness(),

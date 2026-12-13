@@ -1106,6 +1106,36 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
         assert trace[:5] == ["connected", "before_open", "full", "new_page", "full"]
         if case == "trailing-slash-and-lagging-cdp-url-pinned-stage":
             assert len(fresh_tabs) == 1 and fresh_tabs[0].page is fresh
+            # A persisted PRE_SEND document without live fresh-tab custody
+            # must retain the historical strict DOM guard, even for native direct Project.
+            old_url, old_cdp_url, old_pages = fresh.url, fresh.cdp_url, context.pages
+            original_evaluate = fresh.evaluate
+            historical_checks = []
+            def historical_evaluate(script, args=None):
+                if script == doorbell._CHECK:
+                    historical_checks.append(args.get("directFreshSurface", False))
+                    return "DRAFT_PRESENT" if not args.get("directFreshSurface") else "READY"
+                return original_evaluate(script, args)
+            fresh.url = selection.project_url
+            fresh.cdp_url = selection.project_url
+            context.pages = [fresh]
+            fresh.evaluate = historical_evaluate
+            historical_effects = []
+            try:
+                historical = adapter.project_decision_ui(
+                    binding=binding, selection=selection, message=message,
+                    revalidate=lambda: None, revalidate_connected=lambda: None,
+                    before_stage=lambda: historical_effects.append("stage"),
+                    before_send=lambda: historical_effects.append("send"),
+                    document=captured[0].document, reserved_payload_sha256=payload,
+                    native_send=True, _attached_browser=attached,
+                )
+                assert historical.code == "DRAFT_PRESENT" and not historical.staged
+                assert historical_checks == [False] and historical_effects == []
+            finally:
+                fresh.url, fresh.cdp_url, context.pages = old_url, old_cdp_url, old_pages
+                fresh.evaluate = original_evaluate
+
             stage_trace = []
             send_result = adapter.project_decision_ui(
                 binding=binding, selection=selection, message=message,
