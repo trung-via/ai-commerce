@@ -875,8 +875,9 @@ def verified_ef02_candidate(api: Callable[[str], Any], repository: str,
     """Reuse a genuine EF02 Windows PASS on unchanged candidate bytes.
 
     This is independent of candidate-supplied CI flags. A later edited or
-    rebased candidate, missing owner/consumer coverage, failed/expired run or
-    incomplete artifact MUST go through regular PR CI. Only protected-main
+    rebased candidate, missing owner/consumer coverage, expired run or incomplete artifact MUST
+    go through regular PR CI. A terminal partial batch may retain an independent
+    action's verified final invocation; the batch itself is never a PASS. Only protected-main
     code calls this function. A canonical independent Brain PASS is separate.
     """
     _ef02_proof_trace("START")
@@ -962,18 +963,20 @@ def verified_ef02_candidate(api: Callable[[str], Any], repository: str,
                 run.get("event") not in ("issues", "workflow_dispatch") or
                 run.get("head_sha") != evidence.get("source_sha") or
                 run.get("actor", {}).get("login") != repository.split("/")[0] or
-                run.get("status") != "completed" or run.get("conclusion") != "success"):
+                run.get("status") != "completed" or run.get("conclusion") not in ("success", "failure")):
             return False
+        partial = run["conclusion"] == "failure"
+        execution_conclusion = "failure" if partial else "success"
         jobs = api(f"{base}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100")
         if not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list):
             return False
         executors = [j for j in jobs["jobs"] if isinstance(j, dict)
                      and j.get("name") in ("ef02 / execute", "execute")]
-        if len(executors) != 1 or executors[0].get("conclusion") != "success":
+        if len(executors) != 1 or executors[0].get("conclusion") != execution_conclusion:
             return False
         steps = {s.get("name"): s.get("conclusion")
                  for s in executors[0].get("steps", []) if isinstance(s, dict)}
-        if (steps.get("Execute bounded concurrent EF01 jobs") != "success" or
+        if (steps.get("Execute bounded concurrent EF01 jobs") != execution_conclusion or
                 steps.get("Preserve all attempt evidence even when actions fail") != "success"):
             return False
         _ef02_proof_trace("ORIGINAL_WINDOWS_RUN_AND_JOB_VERIFIED")
@@ -1002,7 +1005,8 @@ def verified_ef02_candidate(api: Callable[[str], Any], repository: str,
             if len(names) != 1 or archive.getinfo(names[0]).file_size > 2 * 1024 * 1024:
                 return False
             report = json.loads(archive.read(names[0]))
-            if (not isinstance(report, dict) or report.get("status") != "COMPLETE" or
+            if (not isinstance(report, dict) or
+                    report.get("status") != ("PARTIAL_OR_FAILED" if partial else "COMPLETE") or
                     str(report.get("github_workflow_run_id")) != str(run_id) or
                     not isinstance(report.get("actions"), list)):
                 return False
@@ -1016,8 +1020,43 @@ def verified_ef02_candidate(api: Callable[[str], Any], repository: str,
             if not verified:
                 _ef02_proof_trace("FINAL_EVIDENCE_MISMATCH")
                 return False
-            if not set(required_tests) <= set(argv):
+            if partial:
+                # A failed workflow alone proves nothing. Only a finalized
+                # source batch with a distinct, successful independent action
+                # may reuse its original, action-bound modern Windows proof.
+                actions = report["actions"]
+                if (report.get("kind") != "AI_COMMERCE_REMOTE_BATCH_RESULT"
+                        or report.get("version") != 1
+                        or report.get("source_sha") != evidence.get("source_sha")
+                        or any(not isinstance(a, dict) for a in actions)
+                        or any(not isinstance(a.get(k), str) or not a[k]
+                               for a in actions for k in ("action_id", "attempt_id", "status"))
+                        or any(len({a[k] for a in actions}) != len(actions)
+                               for k in ("action_id", "attempt_id"))
+                        or type(report.get("total")) is not int
+                        or report["total"] != len(actions)
+                        or type(report.get("succeeded")) is not int
+                        or not 0 < report["succeeded"] < report["total"]
+                        or report["succeeded"] != sum(a["status"] == "CANDIDATE_READY" for a in actions)
+                        or type(report.get("unsuccessful")) is not int
+                        or report["unsuccessful"] != report["total"] - report["succeeded"]):
+                    return False
+                action = matching[0]
+                if (action.get("depends_on") != []
+                        or origin.get("dependency_candidates") != []
+                        or evidence.get("effective_source_sha") != evidence.get("source_sha")
+                        or action.get("claim_status") != "CLAIMED"
+                        or action.get("scope_valid") is not True
+                        or action.get("review_required") is not False
+                        or action.get("scope_review_required") is not False
+                        or action.get("out_of_scope_files") != []
+                        or type(action.get("verify_exit_code")) is not int
+                        or action["verify_exit_code"] != 0):
+                    return False
+            if partial or not set(required_tests) <= set(argv):
                 invocation_root = _ef02_final_junit_root(archive, names[0], matching[0], evidence)
+                if partial and invocation_root is None:
+                    return False
                 if not _ef02_verified_junit_closure(
                         archive, verify["evidence_sha256"], set(required_tests),
                         invocation_root=invocation_root):
