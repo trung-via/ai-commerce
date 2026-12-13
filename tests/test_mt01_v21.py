@@ -45,6 +45,32 @@ def test_a12_narrow_unaffected_by_unrelated_new_e04_test(tmp_path):
     assert "tests/test_a14_e04.py:UNRELATED_UNMAPPED_TEST" in polluted.inventory_warnings
 
 
+def test_established_component_test_only_does_not_expand_legacy_source_consumers(tmp_path):
+    fresh = "src/ai_commerce/fresh/service.py"
+    prior = "src/ai_commerce/prior/service.py"
+    fresh_test = "tests/test_fresh.py"
+    prior_test = "tests/test_prior.py"
+    manifest = "work_items/mt01-components/fresh.json"
+    for path in (fresh, prior, fresh_test, prior_test, manifest):
+        mk(tmp_path, path)
+    groups = (
+        group("fresh", (fresh_test,), (fresh,), (prior,), (manifest,)),
+        group("prior", (prior_test,), (prior,)),
+    )
+    plan = select_impact(root=tmp_path, groups=groups, changed_paths=(fresh_test,))
+    assert plan.runnable and plan.selected_tests == (fresh_test,)
+    assert "ONBOARD_CONSUMER_OWNER_CLOSURE" not in plan.reason_codes
+    for changed in (fresh, manifest):
+        plan = select_impact(root=tmp_path, groups=groups, changed_paths=(changed,))
+        assert plan.runnable and plan.selected_tests == (fresh_test, prior_test)
+        assert "ONBOARD_CONSUMER_OWNER_CLOSURE" in plan.reason_codes
+    # Real dependency on a changed test helper is still selected, even though
+    # the declared production interface did not change.
+    mk(tmp_path, prior_test, "from test_fresh import helper\n")
+    plan = select_impact(root=tmp_path, groups=groups, changed_paths=(fresh_test,))
+    assert plan.runnable and plan.selected_tests == (fresh_test, prior_test)
+
+
 def test_indirect_test_harness_import_does_not_fan_out(tmp_path):
     """A03 R2: a CLI test for another product must not select its whole suite."""
     v2 = "src/ai_commerce/creative/v2.py"
