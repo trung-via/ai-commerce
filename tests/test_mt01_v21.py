@@ -1535,27 +1535,147 @@ def test_issue_ingress_and_skipped_cleanup_reviewed_safety_contract():
     for old in ("hostops-readonly.yml", "hostops-v2.yml", "hostops-v3.yml"):
         assert old not in cleanup
     for required in (
-        "status: 'skipped'", "run.status !== 'completed'",
-        "run.conclusion !== 'skipped'", "run.run_attempt !== 1",
-        "allowed.get(run.path) !== run.event",
-        "Date.parse(run.updated_at) > cutoff",
-        "jobs.jobs.every(job =>", "job.conclusion === 'skipped'",
-        "artifacts.total_count !== 0", "const maxChecks = 500",
-        "const maxPages = 10", "audit.checked.length + audit.preserved.length",
-        "actions: read", "contents: read", "dry_run: true",
-        "deleted: []", "preview_matches: []",
-        "audit.preview_matches.push(id)", "skipped-cleanup-receipt.json",
-        "on:\n  workflow_dispatch:\n",
+        "status:'skipped'", "row.status !== 'completed'",
+        "row.conclusion !== 'skipped'", "row.run_attempt !== 1",
+        "Date.parse(row.updated_at) > cutoff",
+        "jobs.jobs.every(j=>", "j.conclusion === 'skipped'",
+        "j.runner_id === null", "j.steps.length === 0",
+        "artifacts.total_count !== 0", "const maxChecks = 200",
+        "first.total_count >= 1000", "remaining_unchecked",
+        "actions: read", "actions: write", "dry_run:!apply",
+        "possible_command_or_unresolved_obligation",
+        "unreviewed_ingress_predicates",
+        "skipped-cleanup-receipt.json", "skipped-cleanup-results.json",
+        "on:\n  workflow_dispatch:\n  push:",
+        "context.ref !== 'refs/heads/main'",
+        "status===204 && missing", "if-no-files-found: error",
     ):
         assert required in cleanup, required
-    for forbidden in (
-        "  push:", "  schedule:", "actions: write", "deleteWorkflowRun",
-        "maxDeletes", "would_delete", "DRY_RUN", "setTimeout",
-        ".github/workflows/issue-ingress.yml",
-        ".github/workflows/ef02-batch.yml",
-        ".github/workflows/brain-pass-auto-merge.yml",
-    ):
-        assert forbidden not in cleanup, forbidden
+    assert cleanup.index("Retain exact pre-delete evidence") < cleanup.index("deleteWorkflowRun")
+    assert "if: steps.plan.outputs.apply == 'true'" in cleanup
+    assert "CLEANUP_APPLY_NOT_AUTHORIZED" in cleanup
+    assert "await prove(github,context,candidate.proof.run,audit.cutoff)" in cleanup
+    assert "JSON.stringify(current) !== JSON.stringify(candidate)" in cleanup
+    assert "setTimeout" not in cleanup
+
+
+def test_skipped_cleanup_proof_rejects_unresolved_and_nonempty(tmp_path):
+    """Execute the real inline proof against fake GitHub; never call live API."""
+    import json
+    import subprocess
+    from textwrap import dedent
+
+    root = Path(__file__).resolve().parents[1]
+    source = (root / ".github/workflows/actions-skipped-cleanup.yml").read_text(encoding="utf-8")
+    proof = dedent(source.split("// PROOF_BEGIN\n", 1)[1].split("            // PROOF_END", 1)[0])
+    import re
+    reviewed = json.loads(re.search(r"const reviewed = (\[.*\]);", proof).group(1))
+    # Build a fixture from the frozen reviewed predicates, not mutable main.
+    ingress = (
+        'name: AI Commerce Issue ingress (EF02 / HostOps Personal)\n'
+        'run-name: "${{ github.event.issue.title }} (#${{ github.event.issue.number }}, ${{ github.event.action }})"\n'
+        'on:\n  issues:\n    types: [opened, labeled]\n  issue_comment:\n    types: [created]\njobs:\n'
+        + ''.join(f'  {name}:\n    if: >-\n      {predicate}\n    runs-on: windows-latest\n'
+                  for name, predicate in reviewed)
+    )
+    script = proof + "\nconst ingress = " + json.dumps(ingress) + ";\n" + r"""
+const assert = require('assert');
+const context = {repo:{owner:'trung-via',repo:'ai-commerce'},runId:999};
+const cutoff = Date.parse('2026-12-13T03:00:00Z');
+const repository = {id:1435558901,full_name:'trung-via/ai-commerce'};
+const row = {id:123,workflow_id:405242924,run_attempt:1,status:'completed',conclusion:'skipped',
+  path:'.github/workflows/issue-ingress.yml',event:'issue_comment',display_title:'Normal PR (#12, created)',
+  head_sha:'a'.repeat(40),head_branch:'main',created_at:'2026-12-13T01:00:00Z',updated_at:'2026-12-13T01:00:01Z'};
+const run = {...row,repository,head_repository:repository};
+const job = {id:456,run_id:123,run_attempt:1,head_sha:row.head_sha,status:'completed',
+  conclusion:'skipped',runner_id:null,runner_name:null,steps:[],name:'ef02'};
+let jobRows = [job], artifactCount=0, src=ingress, issueTitle='Normal PR', readRun=run;
+const gh = {rest:{actions:{
+  getWorkflowRun:async()=>({data:readRun}),
+  listJobsForWorkflowRunAttempt:async()=>({data:{total_count:jobRows.length,jobs:jobRows}}),
+  listWorkflowRunArtifacts:async()=>({data:{total_count:artifactCount,artifacts:artifactCount?[{}]:[]}})
+},repos:{getContent:async()=>({data:{type:'file',sha:'b'.repeat(40),content:Buffer.from(src).toString('base64')}})},
+issues:{get:async()=>({data:{number:12,title:issueTitle,pull_request:{}}})}}};
+(async()=>{
+  let r=await prove(gh,context,row,cutoff);assert(r.proof,JSON.stringify(r));
+  jobRows=[{...job,steps:[{name:'ran'}]}];assert(!(await prove(gh,context,row,cutoff)).proof);jobRows=[job];
+  jobRows=[{...job,runner_id:7}];assert(!(await prove(gh,context,row,cutoff)).proof);jobRows=[job];
+  artifactCount=1;assert(!(await prove(gh,context,row,cutoff)).proof);artifactCount=0;
+  assert(!(await prove(gh,context,{...row,run_attempt:2},cutoff)).proof);
+  assert(!(await prove(gh,context,{...row,conclusion:'success'},cutoff)).proof);
+  assert(!(await prove(gh,context,{...row,id:999},cutoff)).proof);
+  src=ingress.replace("startsWith(github.event.issue.title, '[EF02]')","true");
+  assert(!(await prove(gh,context,row,cutoff)).proof);src=ingress;
+  issueTitle='[EF02] unfinished';
+  const cmd={...row,event:'issues',display_title:'[EF02] unfinished (#12, opened)'};
+  readRun={...cmd,repository,head_repository:repository};
+  assert.equal((await prove(gh,context,cmd,cutoff)).reason,'possible_command_or_unresolved_obligation');
+  issueTitle='Normal PR';readRun=run;
+  assert(!(await prove(gh,context,row,Date.parse('2026-12-12T00:00:00Z'))).proof);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    harness = tmp_path / "cleanup-proof.js"
+    harness.write_text(script, encoding="utf-8")
+    result = subprocess.run(["node", str(harness)], capture_output=True, text=True, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+
+def test_skipped_cleanup_plan_pagination_and_apply_mock(tmp_path):
+    """Run both actual workflow scripts with mocked API and local receipts."""
+    import json
+    import subprocess
+    from textwrap import dedent
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/actions-skipped-cleanup.yml").read_text(encoding="utf-8")
+    plan = dedent(workflow.split("          script: |\n", 1)[1].split("      - name: Retain exact pre-delete evidence", 1)[0])
+    apply = dedent(workflow.split("      - name: Apply only verified empty runs", 1)[1].split("          script: |\n", 1)[1].split("      - name: Retain deletion readback receipt", 1)[0])
+    script = "const plan = " + json.dumps(plan) + ";\nconst apply = " + json.dumps(apply) + ";\n" + r"""
+const assert=require('assert'),fs=require('fs'),path=require('path');
+const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+const run=(code,gh,ctx,core,req=require)=>new AsyncFunction('github','context','core','require',code)(gh,ctx,core,req);
+const ctx={repo:{owner:'trung-via',repo:'ai-commerce'},ref:'refs/heads/main',runId:99999,eventName:'workflow_dispatch'};
+process.env.GITHUB_RUN_ATTEMPT='1';
+Date.now=()=>Date.parse('2026-12-13T03:00:00Z');
+const start=Date.parse('2026-10-27T10:11:27Z');
+const rows=Array.from({length:2505},(_,i)=>({id:i+1,path:'.github/workflows/unreviewed.yml',created_at:new Date(start+i*1500000).toISOString()}));
+let outputs={},calls=0,deletes=0;
+const core={setOutput:(k,v)=>outputs[k]=v,info:()=>{},setFailed:()=>{}};
+const gh={rest:{repos:{get:async()=>({data:{id:1435558901,created_at:new Date(start).toISOString()}})},
+actions:{listWorkflowRunsForRepo:async(q)=>{
+  calls++;
+  const [lo,hi]=q.created.split('..').map(Date.parse);
+  const list=rows.filter(x=>Date.parse(x.created_at)>=lo&&Date.parse(x.created_at)<=hi);
+  return {data:{total_count:Math.min(1000,list.length),workflow_runs:list.slice((q.page-1)*100,q.page*100)}};
+},deleteWorkflowRun:async()=>{deletes++;return {status:204};}}}};
+(async()=>{
+  await run(plan,gh,ctx,core);
+  const receipt=JSON.parse(fs.readFileSync('skipped-cleanup-receipt.json'));
+  assert.equal(receipt.scanned,2505);assert.equal(receipt.preserved.length,2505);
+  assert.equal(receipt.incomplete_ranges.length,0);assert(calls>25);
+  assert.equal(outputs.apply,'false');assert.equal(deletes,0);
+  await assert.rejects(()=>run(apply,gh,ctx,core),/CLEANUP_APPLY_NOT_AUTHORIZED/);
+  const candidate={id:7,reason:'proof',proof:{run:{id:7}}};
+  const next={id:8,reason:'proof',proof:{run:{id:8}}};
+  const audit={run_id:ctx.runId,attempt:1,dry_run:false,cutoff:Date.now(),candidates:[candidate,next],remaining_unchecked:0,incomplete_ranges:[]};
+  const applyCtx={...ctx,eventName:'schedule'};
+  fs.writeFileSync('skipped-cleanup-receipt.json',JSON.stringify(audit));
+  const req=x=>x.endsWith('skipped-cleanup-proof.js')?async(_g,_c,row)=>row.id===7?candidate:next:require(x);
+  gh.rest.actions.getWorkflowRun=async()=>{throw Object.assign(new Error('missing'),{status:404});};
+  await run(apply,gh,applyCtx,core,req);
+  let result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
+  assert.deepEqual(result.deleted,[7,8]);assert.equal(deletes,2);
+  deletes=0;gh.rest.actions.deleteWorkflowRun=async()=>{deletes++;throw Error('ambiguous');};
+  await run(apply,gh,applyCtx,core,req);
+  result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
+  assert.equal(deletes,1);assert.equal(result.unknown.length,1);assert.equal(result.remaining_unchecked,1);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    harness = tmp_path / "cleanup-plan-apply.js"
+    harness.write_text(script, encoding="utf-8")
+    result = subprocess.run(["node", str(harness)], capture_output=True, text=True, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
 
 
 def _v22_two_baseline_owners_in_git(tmp_path, *, cyclic=False, ghost=False):
