@@ -11033,6 +11033,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         unresolved = set()
         eligible = []
         protected = isinstance(chrome, _SupervisorChrome) and chrome._operational_custody is not None
+        fresh_tab_custody = protected and registration.project_only and selection.direct_project and not chrome.hostops
         launch = registration.project_only and health.code in ("CHROME_ABSENT", "CHROME_ACQUISITION_NOT_READY")
         launch_allowed = True
         cutover = None
@@ -11066,7 +11067,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 for prior in attempted.get(demand.obligation_key, ())))
 
         def source_eligible(demand: DecisionDemand, *, allow_resolve: bool = True) -> bool:
-            return (_current_project_issue_demand(txn, runtime, demand, checked_issues)
+            return ((demand.obligation != _PULSE_REVIEW_OBLIGATION or fresh_tab_custody)
+                    and _current_project_issue_demand(txn, runtime, demand, checked_issues)
                     and _current_project_ef02_demand(
                         txn, runtime, demand, checked, current_source,
                         issue_snapshots=ef02_issue_snapshots, allow_resolve=allow_resolve)
@@ -11174,7 +11176,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 if row.document is not None:
                     documents[decision_id] = row.document
         options = {"guard_connected": guard_connected} if registration.project_only else {}
-        if protected and registration.project_only and selection.direct_project and not chrome.hostops:
+        if fresh_tab_custody:
             def close_guard() -> bool:
                 if chrome.stop() or chrome._operational_custody is None:
                     return False

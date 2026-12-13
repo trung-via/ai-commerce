@@ -20598,6 +20598,21 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
         tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="approve", authorization_ref=auth_ref,
     )
     orig_w2_bytes = Path(j_approve["result"]["pulse_receipt_ref"]).read_bytes()
+    # PULSE requires the very same fresh-target custody used by the native adapter.
+    # An unavailable custody path must not consume its one-shot reservation or launch Chrome.
+    no_custody = make_chrome(protected=False)
+    no_custody.demand = lambda *_a, **_k: pytest.fail("PULSE launched without fresh-target custody")
+    counts_before = tuple(cdp_state[key] for key in ("click_count", "open_count", "connect_count"))
+    assert r._run_project_wake(no_custody, absent_health).code == "PROJECT_DECISION_WAITING"
+    hostops_read = make_chrome(protected=True)
+    hostops_read.hostops = True
+    assert r._run_project_wake(hostops_read, owned_health).code == "PROJECT_DECISION_WAITING"
+    assert tuple(cdp_state[key] for key in ("click_count", "open_count", "connect_count")) == counts_before
+    with closing(sqlite3.connect(journal_path)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
+            assert db.execute("SELECT COUNT(*) FROM project_wakes").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM decision_demands WHERE json_extract(contract, '$.obligation')=?",
+                          (r._PULSE_REVIEW_OBLIGATION,)).fetchone()[0] == 1
     observed_at_close = []
 
     def check_approval_close(target_id):
