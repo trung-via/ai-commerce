@@ -1620,6 +1620,64 @@ issues:{get:async()=>({data:{number:12,title:issueTitle,pull_request:{}}})}}};
     assert result.returncode == 0, result.stderr
 
 
+
+def test_skipped_cleanup_plan_pagination_and_apply_mock(tmp_path):
+    """Run both actual workflow scripts with mocked API and local receipts."""
+    import json
+    import subprocess
+    from textwrap import dedent
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/actions-skipped-cleanup.yml").read_text(encoding="utf-8")
+    plan = dedent(workflow.split("          script: |\n", 1)[1].split("      - name: Retain exact pre-delete evidence", 1)[0])
+    apply = dedent(workflow.split("      - name: Apply only verified empty runs", 1)[1].split("          script: |\n", 1)[1].split("      - name: Retain deletion readback receipt", 1)[0])
+    script = "const plan = " + json.dumps(plan) + ";\nconst apply = " + json.dumps(apply) + ";\n" + r"""
+const assert=require('assert'),fs=require('fs'),path=require('path');
+const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+const run=(code,gh,ctx,core,req=require)=>new AsyncFunction('github','context','core','require',code)(gh,ctx,core,req);
+const ctx={repo:{owner:'trung-via',repo:'ai-commerce'},ref:'refs/heads/main',runId:99999,eventName:'workflow_dispatch'};
+process.env.GITHUB_RUN_ATTEMPT='1';
+Date.now=()=>Date.parse('2026-12-13T03:00:00Z');
+const start=Date.parse('2026-10-27T10:11:27Z');
+const rows=Array.from({length:2505},(_,i)=>({id:i+1,path:'.github/workflows/unreviewed.yml',created_at:new Date(start+i*1500000).toISOString()}));
+let outputs={},calls=0,deletes=0;
+const core={setOutput:(k,v)=>outputs[k]=v,info:()=>{},setFailed:()=>{}};
+const gh={rest:{repos:{get:async()=>({data:{id:1435558901,created_at:new Date(start).toISOString()}})},
+actions:{listWorkflowRunsForRepo:async(q)=>{
+  calls++;
+  const [lo,hi]=q.created.split('..').map(Date.parse);
+  const list=rows.filter(x=>Date.parse(x.created_at)>=lo&&Date.parse(x.created_at)<=hi);
+  return {data:{total_count:Math.min(1000,list.length),workflow_runs:list.slice((q.page-1)*100,q.page*100)}};
+},deleteWorkflowRun:async()=>{deletes++;return {status:204};}}}};
+(async()=>{
+  await run(plan,gh,ctx,core);
+  const receipt=JSON.parse(fs.readFileSync('skipped-cleanup-receipt.json'));
+  assert.equal(receipt.scanned,2505);assert.equal(receipt.preserved.length,2505);
+  assert.equal(receipt.incomplete_ranges.length,0);assert(calls>25);
+  assert.equal(outputs.apply,'false');assert.equal(deletes,0);
+  await assert.rejects(()=>run(apply,gh,ctx,core),/CLEANUP_APPLY_NOT_AUTHORIZED/);
+  const candidate={id:7,reason:'proof',proof:{run:{id:7}}};
+  const next={id:8,reason:'proof',proof:{run:{id:8}}};
+  const audit={run_id:ctx.runId,attempt:1,dry_run:false,cutoff:Date.now(),candidates:[candidate,next],remaining_unchecked:0,incomplete_ranges:[]};
+  const applyCtx={...ctx,eventName:'schedule'};
+  fs.writeFileSync('skipped-cleanup-receipt.json',JSON.stringify(audit));
+  const req=x=>x.endsWith('skipped-cleanup-proof.js')?async(_g,_c,row)=>row.id===7?candidate:next:require(x);
+  gh.rest.actions.getWorkflowRun=async()=>{throw Object.assign(new Error('missing'),{status:404});};
+  await run(apply,gh,applyCtx,core,req);
+  let result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
+  assert.deepEqual(result.deleted,[7,8]);assert.equal(deletes,2);
+  deletes=0;gh.rest.actions.deleteWorkflowRun=async()=>{deletes++;throw Error('ambiguous');};
+  await run(apply,gh,applyCtx,core,req);
+  result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
+  assert.equal(deletes,1);assert.equal(result.unknown.length,1);assert.equal(result.remaining_unchecked,1);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    harness = tmp_path / "cleanup-plan-apply.js"
+    harness.write_text(script, encoding="utf-8")
+    result = subprocess.run(["node", str(harness)], capture_output=True, text=True, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
 def _v22_two_baseline_owners_in_git(tmp_path, *, cyclic=False, ghost=False):
     """A lexically earlier manifest consumes a later reviewed source owner."""
     import json
