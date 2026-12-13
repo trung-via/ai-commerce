@@ -1859,6 +1859,7 @@ class ProductionPipelineOrchestrator:
         state_dir: str | Path,
         authorization_ref: str,
         include_decided: bool = False,
+        pulse_key: str | None = None,
     ) -> tuple[PulseWaitBrainCandidate, ...]:
         """Read-only enumeration of genuine committed A04->PULSE SUCCESS outbox rows for one state_dir.
 
@@ -1891,10 +1892,24 @@ class ProductionPipelineOrchestrator:
             ).fetchone()
             if has_outbox is None:
                 return ()
-            rows = db.execute(
+            query = (
                 "SELECT key, completed, witness, dispatched FROM outbox "
-                "WHERE state='SUCCESS' ORDER BY rowid"
-            ).fetchall()
+                "WHERE state='SUCCESS'"
+            )
+            params = ()
+            if pulse_key is not None:
+                query += " AND key=?"
+                params = (pulse_key,)
+            if not include_decided:
+                # This is only a negative admission filter: an existing intake
+                # row for this exact key cannot yield NO_DECISION. Never treat
+                # row presence as a valid accepted receipt or reconcile it here.
+                # Eligible rows still undergo the full journal/lineage check.
+                query += (
+                    " AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.key=outbox.key"
+                    " AND j.kind IN ('BrainDecisionIntakeReserved.v1', 'BrainDecisionAccepted.v1'))"
+                )
+            rows = db.execute(query + " ORDER BY rowid", params).fetchall()
         except sqlite3.Error:
             return ()
         finally:
@@ -1944,7 +1959,12 @@ class ProductionPipelineOrchestrator:
                 )
                 live_request = runtime_receipt.parse_brain_review_evidence_request(live_request_raw)
                 owner._verify_request_matches_witness(live_request, witness, handoff)
-                decision_state = owner.inspect_pulse_brain_decision(row["key"])
+                # The exact snapshot and witness were already verified above.
+                # Inspect the durable decision against that same read-only input,
+                # without reopening and fully re-verifying the media/source again.
+                decision_state = owner._inspect_verified_pulse_brain_decision(
+                    row["key"], checked_completed, live_request,
+                )
                 if not include_decided and decision_state.status != "NO_DECISION":
                     continue
                 freeform = directive.to_dict()["creative"]["freeform"]
@@ -1985,6 +2005,7 @@ class ProductionPipelineOrchestrator:
                 state_dir=state_dir,
                 authorization_ref=authorization_ref,
                 include_decided=True,
+                pulse_key=pulse_key,
             )
             if (pulse_key is None or cand.pulse_key == pulse_key)
             and (request_sha256 is None or cand.request_sha256 == request_sha256)
@@ -3307,6 +3328,14 @@ class ProductionPipelineOrchestrator:
         except (OrchestrationError, runtime_receipt.ReceiptHold, ValueError, TypeError, KeyError, OSError):
             return self._brain_hold("BRAIN_JOURNAL_OR_SOURCE_TAMPERED")
 
+        return self._inspect_verified_pulse_brain_decision(key, completed, live_request)
+
+    def _inspect_verified_pulse_brain_decision(
+        self, key: str, completed: ProductionStageCompleted, live_request: dict,
+    ) -> BrainDecisionIntakeResult:
+        """Inspect W3a using a verified snapshot from this read-only operation only."""
+        handoff = completed.spec.pulse_handoff
+        require(handoff is not None, "LOCAL_ROUTE_MISMATCH")
         try:
             with self._read_database() as db:
                 reserved_pair, accepted_pair, _, _ = self._validate_brain_journal_records(

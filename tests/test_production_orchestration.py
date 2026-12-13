@@ -3239,11 +3239,49 @@ def test_r2_local_discovery_absent_wrong_grant_and_independent_journey_isolation
             "INSERT INTO outbox(key,slot,completed,state,witness,dispatched) VALUES (?,?,?,'SUCCESS','{}','{}')",
             ("0" * 64, "corrupt-slot", '{"not":"valid"}'),
         )
-    found_after = ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
-        state_dir=case["state_dir"],
-        authorization_ref=case["pulse_grant"].authorization_ref,
-    )
-    assert len(found_after) == 1 and found_after[0].pulse_key == wait["pulse_key"]
+    # Count real snapshot verification calls, not a simulated successful read.
+    snapshot_reads = []
+    original_snapshot = attended_worker.load_a04_pulse_wait_brain_snapshot
+    def observed_snapshot(**kwargs):
+        snapshot_reads.append(kwargs["private_dir"])
+        return original_snapshot(**kwargs)
+    decoded_corrupt = []
+    original_from_dict = ProductionStageCompleted.from_dict
+    def observed_from_dict(body):
+        if body == {"not": "valid"}:
+            decoded_corrupt.append(True)
+        return original_from_dict(body)
+    with monkeypatch.context() as mp:
+        mp.setattr(attended_worker, "load_a04_pulse_wait_brain_snapshot", observed_snapshot)
+        mp.setattr(ProductionStageCompleted, "from_dict", staticmethod(observed_from_dict))
+        found_after = ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
+            state_dir=case["state_dir"],
+            authorization_ref=case["pulse_grant"].authorization_ref,
+        )
+        assert len(found_after) == 1 and found_after[0].pulse_key == wait["pulse_key"]
+        assert len(snapshot_reads) == 1 and decoded_corrupt == [True]
+
+        snapshot_reads.clear()
+        decoded_corrupt.clear()
+        opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=case["state_dir"],
+            authorization_ref=case["pulse_grant"].authorization_ref,
+            pulse_key=wait["pulse_key"],
+            request_sha256=cand.request_sha256,
+        )
+        assert opened is not None and opened[1] == cand
+        assert len(snapshot_reads) == 1 and decoded_corrupt == []
+
+        snapshot_reads.clear()
+        assert ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=case["state_dir"],
+            authorization_ref=case["pulse_grant"].authorization_ref,
+            pulse_key="missing",
+        ) is None
+        assert snapshot_reads == [] and decoded_corrupt == []
+        # Each distinct public read revalidates; there is no persistent cache.
+        assert opened[0].inspect_pulse_brain_decision(wait["pulse_key"]).status == "NO_DECISION"
+        assert len(snapshot_reads) == 1
 
 
 @pytest.mark.parametrize("verdict", ["APPROVE_DIRECTIVE", "HOLD", "STOP", "REVISE"])
@@ -3380,6 +3418,28 @@ def test_r2_w3a_wakehub_correlated_four_verdicts_and_r1_reentry(tmp_path, monkey
     assert inspected.status == expected_status and inspected.state == expected_state
     assert inspected.journal_seq == committed.journal_seq and inspected.decision == verdict
     assert inspected.local_correlation == expected_corr
+    # A reserved/accepted row is not fresh work. Discovery may exclude it
+    # without a media read, but an explicit historical read must still verify.
+    if verdict == "HOLD":
+        snapshot_reads = []
+        original_snapshot = attended_worker.load_a04_pulse_wait_brain_snapshot
+        def observed_snapshot(**kwargs):
+            snapshot_reads.append(kwargs["private_dir"])
+            return original_snapshot(**kwargs)
+        with monkeypatch.context() as mp:
+            mp.setattr(attended_worker, "load_a04_pulse_wait_brain_snapshot", observed_snapshot)
+            assert ProductionPipelineOrchestrator.discover_committed_pulse_wait_brain(
+                state_dir=case["state_dir"], authorization_ref=case["pulse_grant"].authorization_ref,
+            ) == ()
+            assert snapshot_reads == []
+            historical = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+                state_dir=case["state_dir"], authorization_ref=case["pulse_grant"].authorization_ref,
+                pulse_key=pulse_key,
+            )
+            assert historical is not None
+            assert historical[1].decision_state.status == expected_status
+            assert historical[1].decision_state.journal_seq == committed.journal_seq
+            assert len(snapshot_reads) == 1
     replayed = owner.accept_pulse_brain_decision(
         pulse_key, decision_input=decision_input, evidence_request=cand.request_raw, at=now_at,
     )
