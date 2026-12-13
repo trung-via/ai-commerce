@@ -1096,6 +1096,82 @@ def test_mt01_junit_class_case_requires_exact_test_module_boundary(gate):
         rewritten("tests.test_unrelated.TestRealClass"), **kwargs)
 
 
+
+@pytest.mark.parametrize("mode, expected", (
+    ("both_pass", {"tests/test_minimum_test.py", "tests/test_pr_merge_gate.py"}),
+    ("all_skipped_second", {"tests/test_minimum_test.py"}),
+    ("part_skipped_second", {"tests/test_minimum_test.py"}),
+    ("foreign_case", set()),
+    ("duplicate_case", set()),
+    ("wrong_source", None),
+    ("tampered_junit", None),
+))
+def test_bao_r06_reuse_extracts_only_fully_executed_exact_tree_modules(gate, mode, expected):
+    import hashlib
+    import io
+    import json
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from mt01_v21_proof import verified_reusable_test_files
+
+    api = FakeGitHub(gate)
+    with zipfile.ZipFile(io.BytesIO(api.read_artifact(1000))) as z:
+        plan = json.loads(z.read("plan.json"))
+        receipt = json.loads(z.read("evidence.json"))
+    targets = ["tests/test_minimum_test.py", "tests/test_pr_merge_gate.py"]
+    plan["selected_tests"] = targets
+    receipt["selected_test_files"] = targets
+    plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    receipt["plan_sha256"] = hashlib.sha256(plan_bytes).hexdigest()
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite")
+
+    def case(module, name, skipped=False):
+        result = ET.SubElement(suite, "testcase", classname=module, name=name)
+        if skipped:
+            ET.SubElement(result, "skipped")
+
+    case("tests.test_minimum_test.TestOwner", "test_ok")
+    case("tests.test_pr_merge_gate", "test_ok", mode == "all_skipped_second")
+    if mode == "part_skipped_second":
+        case("tests.test_pr_merge_gate", "test_optional", True)
+    if mode == "foreign_case":
+        case("tests.test_pr_merge_gate_evil", "test_unrelated")
+    if mode == "duplicate_case":
+        case("tests.test_pr_merge_gate", "test_ok")
+    xml = ET.tostring(root)
+    cases = list(root.iter("testcase"))
+    skipped = sum(c.find("skipped") is not None for c in cases)
+    passed = len(cases) - skipped
+    receipt["chunks"] = [{
+        "test_files": targets, "exit_code": 0,
+        "junit_sha256": hashlib.sha256(xml).hexdigest(),
+        "testcases": len(cases),
+        "counts": {"passed": passed, "skipped": skipped, "failed": 0, "errors": 0},
+        "observed_cases": sorted(c.get("classname") + "::" + c.get("name")
+                                 for c in cases),
+    }]
+    receipt.update(collected_count=len(cases), executed_count=passed,
+                   passed_count=passed, skipped_count=skipped)
+    if mode == "tampered_junit":
+        xml += b" "
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("plan.json", plan_bytes)
+        z.writestr("evidence.json", json.dumps(receipt))
+        z.writestr("chunk-0.xml", xml)
+    kwargs = dict(expected_head=api.head, expected_base=api.base,
+                  os_name="windows-latest",
+                  expected_changed_paths=tuple(plan["changed_paths"]),
+                  required_test_files=tuple(targets))
+    # Preserve existing full-run acceptance; portable proof is stricter.
+    assert gate.validate_receipt_zip(buffer.getvalue(), **kwargs) == (mode != "tampered_junit")
+    actual = verified_reusable_test_files(
+        buffer.getvalue(), expected_source="d" * 40 if mode == "wrong_source" else "c" * 40,
+        **kwargs)
+    assert actual == (None if expected is None else frozenset(expected))
+
+
 def test_merge_gate_v21_rejects_uploaded_forged_receipt_bytes(gate):
     api = FakeGitHub(gate, ci="completed", tampered_artifact=True)
     verdict = gate.process(api, api.repo, _ci_event(gate))

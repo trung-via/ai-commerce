@@ -33,39 +33,40 @@ def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def validate_receipt_zip(
+def _validated_receipt_test_files(
     payload: bytes, *, expected_head: str, expected_base: str, os_name: str,
     expected_changed_paths: tuple[str, ...] | None = None,
     required_test_files: tuple[str, ...] = (),
-) -> bool:
-    """Reject malformed, missing, inconsistent or unverifiable receipts."""
+    expected_source: str | None = None,
+) -> frozenset[str] | None:
+    """Validate once; return fully executed, uniquely attributed test modules."""
     try:
         if not isinstance(payload, bytes) or not 64 < len(payload) <= MAX_ZIP_BYTES:
-            return False
+            return None
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             files = {}
             names = archive.namelist()
             if len(names) > 100 or len(names) != len(set(names)):
-                return False
+                return None
             if sum(info.file_size for info in archive.infolist()) > MAX_UNCOMPRESSED_BYTES:
-                return False
+                return None
             for info in archive.infolist():
                 name = info.filename
                 if (info.is_dir() or "\\" in name or name.startswith("/") or
                     posixpath.normpath(name) != name or
                     ".." in name.split("/") or info.file_size > MAX_UNCOMPRESSED_BYTES or
                     ((info.external_attr >> 16) & 0o170000) == 0o120000):
-                    return False
+                    return None
                 basename = name.rsplit("/", 1)[-1]
                 if basename in files:
-                    return False
+                    return None
                 files[basename] = archive.read(info)
         if not {"evidence.json", "plan.json"} <= set(files):
-            return False
+            return None
         receipt = json.loads(files["evidence.json"])
         plan = json.loads(files["plan.json"])
         if not isinstance(receipt, dict) or not isinstance(plan, dict):
-            return False
+            return None
         expected_platform = {"windows-latest": "Windows"}.get(os_name)
         if (receipt.get("schema") != "MT01_VERIFICATION_EVIDENCE_V2" or
             receipt.get("base_sha") != expected_base or
@@ -76,42 +77,49 @@ def validate_receipt_zip(
             receipt.get("selection_mode") != plan.get("mode") or
             plan.get("mode") not in ("TARGETED", "AFFECTED", "BOUNDED_BROAD",
                                    "NO_PYTEST_APPLICABLE")):
-            return False
+            return None
+        if expected_source is not None and (
+                re.fullmatch(r"[0-9a-f]{40}", expected_source) is None or
+                receipt.get("source_sha") != expected_source):
+            return None
         canonical = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
         if receipt.get("plan_sha256") != _sha(canonical):
-            return False
+            return None
         tests = receipt.get("selected_test_files")
         if (not isinstance(tests, list) or tests != plan.get("selected_tests") or
             len(tests) != len(set(tests)) or
             any(not _valid_pytest_file(t) for t in tests)):
-            return False
+            return None
         changed = plan.get("changed_paths")
         if (not isinstance(changed, list) or not changed or
             len(changed) != len(set(changed)) or
             any(not isinstance(p, str) or not p or p.startswith("/") or
                 ".." in p.split("/") for p in changed)):
-            return False
+            return None
         if expected_changed_paths is not None and set(changed) != set(expected_changed_paths):
             # Candidate-supplied plan is not authoritative over the GitHub PR diff.
-            return False
+            return None
         if not set(required_test_files) <= set(tests):
             # Independently reviewed control-test closure; a self-consistent
             # receipt that drops a required test file cannot satisfy the gate.
-            return False
+            return None
         if not all(isinstance(receipt.get(k), str) and len(receipt[k]) == 64
                    for k in ("selector_sha256", "registry_sha256")):
-            return False
+            return None
         chunks = receipt.get("chunks")
         if not isinstance(chunks, list):
-            return False
+            return None
         if plan.get("mode") == "NO_PYTEST_APPLICABLE":
-            return tests == [] and chunks == [] and all(
+            valid = tests == [] and chunks == [] and all(
                 receipt.get(k) == 0 for k in
                 ("collected_count", "executed_count", "passed_count", "failed_count",
                  "error_count", "skipped_count"))
+            return frozenset() if valid else None
         if not chunks or len(chunks) > 100:
-            return False
+            return None
         covered = []
+        reusable = set()
+        attribution_complete = True
         totals = dict(collected_count=0, executed_count=0, passed_count=0,
                       failed_count=0, error_count=0, skipped_count=0)
         for i, chunk in enumerate(chunks):
@@ -119,18 +127,18 @@ def validate_receipt_zip(
             if (not isinstance(targets, list) or not targets or len(targets) > 40 or
                 any(not isinstance(t, str) for t in targets) or
                 chunk.get("exit_code") != 0):
-                return False
+                return None
             covered.extend(targets)
             xml_name = f"chunk-{i}.xml"
             if xml_name not in files or chunk.get("junit_sha256") != _sha(files[xml_name]):
-                return False
+                return None
             cases = list(ET.fromstring(files[xml_name]).iter("testcase"))
             if not cases or chunk.get("testcases") != len(cases):
-                return False
+                return None
             observed = sorted(str(case.get("classname", "")) + "::" +
                               str(case.get("name", "")) for case in cases)
             if chunk.get("observed_cases") != observed:
-                return False
+                return None
             for target in targets:
                 source_module = target.removesuffix(".py").replace("/", ".")
                 # pytest module functions: classname=tests.test_file
@@ -143,7 +151,32 @@ def validate_receipt_zip(
                 ):
                     # Every selected file must contribute real collected JUnit
                     # cases; a similarly named unrelated module cannot count.
-                    return False
+                    return None
+            # The legacy complete-run verdict remains unchanged. Reuse
+            # requires stronger per-file proof: every case in the chunk has
+            # one exact target module, a unique identity and no skipped case
+            # in the inherited module. Never infer execution from collection.
+            modules = {target: target.removesuffix(".py").replace("/", ".")
+                       for target in targets}
+            passed_by_file = {target: 0 for target in targets}
+            skipped_files = set()
+            identities = set()
+            for case in cases:
+                classname = str(case.get("classname", ""))
+                identity = (classname, str(case.get("name", "")))
+                owners = [target for target, module in modules.items()
+                          if classname == module or classname.startswith(module + ".")]
+                if len(owners) != 1 or not identity[1] or identity in identities:
+                    attribution_complete = False
+                    continue
+                identities.add(identity)
+                target = owners[0]
+                if case.find("skipped") is not None:
+                    skipped_files.add(target)
+                elif case.find("failure") is None and case.find("error") is None:
+                    passed_by_file[target] += 1
+            reusable.update(target for target, count in passed_by_file.items()
+                            if count > 0 and target not in skipped_files)
             observed_counts = dict(passed=0, skipped=0, failed=0, errors=0)
             for case in cases:
                 if case.find("failure") is not None:
@@ -156,7 +189,7 @@ def validate_receipt_zip(
                     observed_counts["passed"] += 1
             if (chunk.get("counts") != observed_counts or
                 observed_counts["failed"] or observed_counts["errors"]):
-                return False
+                return None
             totals["collected_count"] += len(cases)
             totals["executed_count"] += len(cases) - observed_counts["skipped"]
             for category, total_name in (("passed", "passed_count"),
@@ -164,9 +197,48 @@ def validate_receipt_zip(
                                          ("failed", "failed_count"), ("errors", "error_count")):
                 totals[total_name] += observed_counts[category]
         if covered != tests or len(covered) != len(set(covered)):
-            return False
-        return totals["executed_count"] > 0 and all(
-            receipt.get(name) == value for name, value in totals.items())
+            return None
+        if totals["executed_count"] <= 0 or not all(
+                receipt.get(name) == value for name, value in totals.items()):
+            return None
+        return frozenset(reusable) if attribution_complete else frozenset()
     except (ValueError, TypeError, KeyError, OSError, ET.ParseError, zipfile.BadZipFile,
             RuntimeError, OverflowError, MemoryError):
-        return False
+        return None
+
+
+def validate_receipt_zip(
+    payload: bytes, *, expected_head: str, expected_base: str, os_name: str,
+    expected_changed_paths: tuple[str, ...] | None = None,
+    required_test_files: tuple[str, ...] = (),
+) -> bool:
+    """Preserve the existing complete-run acceptance contract."""
+    return _validated_receipt_test_files(
+        payload, expected_head=expected_head, expected_base=expected_base,
+        os_name=os_name, expected_changed_paths=expected_changed_paths,
+        required_test_files=required_test_files) is not None
+
+
+def verified_reusable_test_files(
+    payload: bytes, *, expected_head: str, expected_base: str,
+    expected_source: str, os_name: str,
+    expected_changed_paths: tuple[str, ...],
+    required_test_files: tuple[str, ...],
+) -> frozenset[str] | None:
+    """Return only fully executed modules from a validated historical receipt.
+
+    The caller must independently authenticate the exact run/attempt, artifact,
+    tested integrated source, owner/consumer scope and unchanged test inputs.
+    This is evidence extraction, not permission to inherit proof. None means
+    invalid receipt; an empty set means no module qualifies for reuse. Neither
+    the old receipt nor its original source identity is rewritten.
+    """
+    if (not isinstance(expected_source, str) or
+            re.fullmatch(r"[0-9a-f]{40}", expected_source) is None or
+            not expected_changed_paths or not required_test_files):
+        return None
+    return _validated_receipt_test_files(
+        payload, expected_head=expected_head, expected_base=expected_base,
+        expected_source=expected_source, os_name=os_name,
+        expected_changed_paths=expected_changed_paths,
+        required_test_files=required_test_files)
