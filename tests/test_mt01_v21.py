@@ -1568,8 +1568,16 @@ def test_skipped_cleanup_proof_rejects_unresolved_and_nonempty(tmp_path):
     root = Path(__file__).resolve().parents[1]
     source = (root / ".github/workflows/actions-skipped-cleanup.yml").read_text(encoding="utf-8")
     proof = dedent(source.split("// PROOF_BEGIN\n", 1)[1].split("            // PROOF_END", 1)[0])
-    ingress = (root / ".github/workflows/issue-ingress.yml").read_text(encoding="utf-8")
-    # Use the reviewed source snapshot in the fixture; a changed predicate must fail closed.
+    import re
+    reviewed = json.loads(re.search(r"const reviewed = (\[.*\]);", proof).group(1))
+    # Build a fixture from the frozen reviewed predicates, not mutable main.
+    ingress = (
+        'name: AI Commerce Issue ingress (EF02 / HostOps Personal)\n'
+        'run-name: "${{ github.event.issue.title }} (#${{ github.event.issue.number }}, ${{ github.event.action }})"\n'
+        'on:\n  issues:\n    types: [opened, labeled]\n  issue_comment:\n    types: [created]\njobs:\n'
+        + ''.join(f'  {name}:\n    if: >-\n      {predicate}\n    runs-on: windows-latest\n'
+                  for name, predicate in reviewed)
+    )
     script = proof + "\nconst ingress = " + json.dumps(ingress) + ";\n" + r"""
 const assert = require('assert');
 const context = {repo:{owner:'trung-via',repo:'ai-commerce'},runId:999};
@@ -1606,7 +1614,9 @@ issues:{get:async()=>({data:{number:12,title:issueTitle,pull_request:{}}})}}};
   assert(!(await prove(gh,context,row,Date.parse('2026-12-12T00:00:00Z'))).proof);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
-    result = subprocess.run(["node", "-e", script], capture_output=True, text=True, cwd=tmp_path)
+    harness = tmp_path / "cleanup-proof.js"
+    harness.write_text(script, encoding="utf-8")
+    result = subprocess.run(["node", str(harness)], capture_output=True, text=True, cwd=tmp_path)
     assert result.returncode == 0, result.stderr
 
 
