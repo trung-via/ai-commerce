@@ -45,6 +45,32 @@ def test_a12_narrow_unaffected_by_unrelated_new_e04_test(tmp_path):
     assert "tests/test_a14_e04.py:UNRELATED_UNMAPPED_TEST" in polluted.inventory_warnings
 
 
+def test_established_component_test_only_does_not_expand_legacy_source_consumers(tmp_path):
+    fresh = "src/ai_commerce/fresh/service.py"
+    prior = "src/ai_commerce/prior/service.py"
+    fresh_test = "tests/test_fresh.py"
+    prior_test = "tests/test_prior.py"
+    manifest = "work_items/mt01-components/fresh.json"
+    for path in (fresh, prior, fresh_test, prior_test, manifest):
+        mk(tmp_path, path)
+    groups = (
+        group("fresh", (fresh_test,), (fresh,), (prior,), (manifest,)),
+        group("prior", (prior_test,), (prior,)),
+    )
+    plan = select_impact(root=tmp_path, groups=groups, changed_paths=(fresh_test,))
+    assert plan.runnable and plan.selected_tests == (fresh_test,)
+    assert "ONBOARD_CONSUMER_OWNER_CLOSURE" not in plan.reason_codes
+    for changed in (fresh, manifest):
+        plan = select_impact(root=tmp_path, groups=groups, changed_paths=(changed,))
+        assert plan.runnable and plan.selected_tests == (fresh_test, prior_test)
+        assert "ONBOARD_CONSUMER_OWNER_CLOSURE" in plan.reason_codes
+    # Real dependency on a changed test helper is still selected, even though
+    # the declared production interface did not change.
+    mk(tmp_path, prior_test, "from test_fresh import helper\n")
+    plan = select_impact(root=tmp_path, groups=groups, changed_paths=(fresh_test,))
+    assert plan.runnable and plan.selected_tests == (fresh_test, prior_test)
+
+
 def test_indirect_test_harness_import_does_not_fan_out(tmp_path):
     """A03 R2: a CLI test for another product must not select its whole suite."""
     v2 = "src/ai_commerce/creative/v2.py"
@@ -1714,12 +1740,24 @@ def _v22_two_baseline_owners_in_git(tmp_path, *, cyclic=False, ghost=False):
     return git("rev-parse", "HEAD"), ctx["existing_groups"]
 
 
-def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path):
+def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path, monkeypatch):
     import runpy
+    import subprocess
     from ai_commerce.engineering.impact_v21 import load_baseline_component_owner_records
     base, old_groups = _v22_two_baseline_owners_in_git(tmp_path)
-    records = load_baseline_component_owner_records(
-        root=tmp_path, base_sha=base, existing_groups=old_groups)
+    actual_run = subprocess.run
+    calls = []
+    def observe_git(argv, *args, **kwargs):
+        calls.append(tuple(argv))
+        return actual_run(argv, *args, **kwargs)
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", observe_git)
+        records = load_baseline_component_owner_records(
+            root=tmp_path, base_sha=base, existing_groups=old_groups)
+    assert calls == [
+        ("git", "ls-tree", "-r", "-l", "-z", base),
+        ("git", "cat-file", "--batch"),
+    ]
     assert [item["group"].name for item in records] == [
         "fresh", "aa-dependent"]
     oracle = runpy.run_path(str(Path(__file__).resolve().parents[1] /
@@ -1730,6 +1768,23 @@ def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path)
         "fresh", "aa-dependent"]
     assert [g.tests for g in independent] == [
         ("tests/test_fresh_svc.py",), ("tests/test_aa_dependent.py",)]
+
+
+def test_v22_baseline_batch_truncated_output_fails_closed(tmp_path, monkeypatch):
+    import subprocess
+    import pytest
+    from ai_commerce.engineering.impact_v21 import load_baseline_component_owner_records
+    base, old_groups = _v22_two_baseline_owners_in_git(tmp_path)
+    actual_run = subprocess.run
+    def truncated(argv, *args, **kwargs):
+        result = actual_run(argv, *args, **kwargs)
+        if tuple(argv) == ("git", "cat-file", "--batch"):
+            result.stdout = result.stdout[:-1]
+        return result
+    monkeypatch.setattr(subprocess, "run", truncated)
+    with pytest.raises(ValueError, match="ONBOARD_BASE_TREE_UNAVAILABLE"):
+        load_baseline_component_owner_records(
+            root=tmp_path, base_sha=base, existing_groups=old_groups)
 
 
 def test_v22_baseline_dependency_cycle_stays_denied_by_planner_and_oracle(tmp_path):
@@ -1872,10 +1927,12 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     test_only = select_impact(
         root=root, changed_paths=["tests/test_bq_01a_brief_causality.py"], groups=groups)
     assert test_only.runnable and not test_only.missing_mapping
-    assert test_only.selected_groups == ("a03", "bq-01a")
-    assert test_only.selected_tests == tuple(sorted({
-        path for name in ("a03", "bq-01a") for path in by_name[name].tests
-    }))
+    # BQ-01a exercises the real A03 consumer inside its own tests. Editing
+    # that test does not change the A03 source/interface; the source-change
+    # control above still requires A03 and the genuine B0 consumer closure.
+    assert test_only.selected_groups == ("bq-01a",)
+    assert test_only.selected_tests == tuple(sorted(by_name["bq-01a"].tests))
+    assert "ONBOARD_CONSUMER_OWNER_CLOSURE" not in test_only.reason_codes
     assert not {package, receipt, worker, orchestrator} & set(test_only.affected_paths)
 
 

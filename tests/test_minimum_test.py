@@ -3385,7 +3385,7 @@ def test_pr_ci_hosted_worker_command_is_bounded(pr_ci_module, workers):
     argv = pr_ci_module.pytest_command(("tests/test_minimum_test.py",), workers)
     assert argv[:3] == (sys.executable, "-m", "pytest")
     assert argv[3:5] == ("tests/test_minimum_test.py", "-q")
-    assert argv[5:] == (("-n", str(workers), "--dist", "loadfile") if workers else ())
+    assert argv[5:] == (("-n", str(workers), "--dist", "load") if workers else ())
 
 
 @pytest.mark.parametrize("workers", [-1, 1, 12, "auto", True])
