@@ -9,6 +9,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -2305,18 +2306,24 @@ def test_w3a_pulse03_crash_before_and_after_commit_recovers_safely_once(w2_pulse
 
     assert not invocation_rows(first, "BrainDecisionAccepted.v1")
 
-    # While reservation lease is active, a concurrent caller holds without mutating.
-    busy = second.accept_pulse_brain_decision(
-        key,
-        decision_input=decision_input,
-        evidence_request=req_raw,
-        at=now_at,
-    )
+    # Select the active/expired state using the actual durable lease. Slow
+    # media re-verification or host contention must not decide which case runs.
+    reserved, = invocation_rows(first, "BrainDecisionIntakeReserved.v1")
+    lease_until = reserved["lease_until"]
+    with monkeypatch.context() as mp:
+        mp.setattr("ai_commerce.production_orchestration.orchestrator.time",
+                   SimpleNamespace(time=lambda: lease_until - 1))
+        busy = second.accept_pulse_brain_decision(
+            key,
+            decision_input=decision_input,
+            evidence_request=req_raw,
+            at=now_at,
+        )
     assert busy.status == "HOLD" and busy.reason == "BRAIN_DECISION_INTAKE_IN_PROGRESS" and busy.accepted is False
 
     # After lease expiry, interrupted commit holds without explicit exact-generation reconciliation.
-    expired_now = time.time() + 120
-    monkeypatch.setattr("ai_commerce.production_orchestration.orchestrator.time.time", lambda: expired_now)
+    monkeypatch.setattr("ai_commerce.production_orchestration.orchestrator.time",
+                        SimpleNamespace(time=lambda: lease_until + 1))
     held = second.accept_pulse_brain_decision(
         key,
         decision_input=decision_input,
@@ -3283,6 +3290,21 @@ def test_r2_local_discovery_absent_wrong_grant_and_independent_journey_isolation
         assert opened[0].inspect_pulse_brain_decision(wait["pulse_key"]).status == "NO_DECISION"
         assert len(snapshot_reads) == 1
 
+        # No cross-operation snapshot reuse: changing durable receipt bytes
+        # after the successful read must invalidate the next exact-key open.
+        receipt_path = Path(wait["pulse_receipt_ref"])
+        original_receipt = receipt_path.read_bytes()
+        try:
+            receipt_path.write_bytes(original_receipt + b" ")
+            assert ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+                state_dir=case["state_dir"],
+                authorization_ref=case["pulse_grant"].authorization_ref,
+                pulse_key=wait["pulse_key"],
+            ) is None
+            assert len(snapshot_reads) == 2
+        finally:
+            receipt_path.write_bytes(original_receipt)
+
 
 @pytest.mark.parametrize("verdict", ["APPROVE_DIRECTIVE", "HOLD", "STOP", "REVISE"])
 def test_r2_w3a_wakehub_correlated_four_verdicts_and_r1_reentry(tmp_path, monkeypatch, verdict):
@@ -3940,14 +3962,20 @@ def test_r2_f03_interrupted_wakehub_correlated_reconcile_and_mismatch_hold(tmp_p
         authorization_ref=case_rec["pulse_grant"].authorization_ref,
         pulse_key=wait_rec["pulse_key"],
     )
-    # Active lease -> never bypasses lease.
-    assert reopened_rec.interrupted_pulse_brain_reconcile_generation(
-        wait_rec["pulse_key"], decision_input=dec_in_rec, evidence_request=cand_rec.request_raw,
-    ) is None
-
-    expired_now = time.time() + 120
+    # Active lease -> never bypasses lease, independently of test wall time.
+    rec_reserved, = invocation_rows(owner_rec, "BrainDecisionIntakeReserved.v1")
+    assert not invocation_rows(owner_rec, "BrainDecisionAccepted.v1")
+    rec_lease_until = rec_reserved["lease_until"]
     with monkeypatch.context() as mp:
-        mp.setattr("ai_commerce.production_orchestration.orchestrator.time.time", lambda: expired_now)
+        mp.setattr("ai_commerce.production_orchestration.orchestrator.time",
+                   SimpleNamespace(time=lambda: rec_lease_until - 1))
+        assert reopened_rec.interrupted_pulse_brain_reconcile_generation(
+            wait_rec["pulse_key"], decision_input=dec_in_rec, evidence_request=cand_rec.request_raw,
+        ) is None
+
+    with monkeypatch.context() as mp:
+        mp.setattr("ai_commerce.production_orchestration.orchestrator.time",
+                   SimpleNamespace(time=lambda: rec_lease_until + 1))
         # Mismatched document observation -> stays None / HOLD.
         obs_wrong_doc = _r2_mint_verified_observation(
             monkeypatch, req_data=cand_rec.request_data, decision="HOLD",
@@ -4015,9 +4043,12 @@ def test_r2_f03_interrupted_wakehub_correlated_reconcile_and_mismatch_hold(tmp_p
         authorization_ref=case_res["pulse_grant"].authorization_ref,
         pulse_key=wait_res["pulse_key"],
     )
-    expired_res = time.time() + 120
+    res_reserved, = invocation_rows(owner_res, "BrainDecisionIntakeReserved.v1")
+    assert not invocation_rows(owner_res, "BrainDecisionAccepted.v1")
+    res_lease_until = res_reserved["lease_until"]
     with monkeypatch.context() as mp:
-        mp.setattr("ai_commerce.production_orchestration.orchestrator.time.time", lambda: expired_res)
+        mp.setattr("ai_commerce.production_orchestration.orchestrator.time",
+                   SimpleNamespace(time=lambda: res_lease_until + 1))
         assert reopened_res.interrupted_pulse_brain_reconcile_generation(
             wait_res["pulse_key"], decision_input=dec_in_res, evidence_request=cand_res.request_raw,
         ) is None
