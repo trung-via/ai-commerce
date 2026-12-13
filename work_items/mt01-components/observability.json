@@ -1,0 +1,21 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "observability",
+  "sources": [
+    "src/ai_commerce/observability/__init__.py",
+    "src/ai_commerce/observability/__main__.py",
+    "src/ai_commerce/observability/readers.py",
+    "src/ai_commerce/observability/projection.py",
+    "src/ai_commerce/observability/dashboard.py"
+  ],
+  "tests": [
+    "tests/test_hov01_observability.py"
+  ],
+  "acs": [
+    "HOV01.read-only-observation"
+  ],
+  "consumers": [
+    "src/ai_commerce/cli.py"
+  ],
+  "contracts": []
+}

@@ -423,7 +423,10 @@ def test_ef02_hashed_original_junit_closes_consumer_tests_missing_from_argv(
 
 
 
-@pytest.mark.parametrize(("mutation", "expected"), [
+@pytest.mark.parametrize(("mutation", "expected", "partial"), [
+    (mutation, expected, partial)
+    for partial in (False, True)
+    for mutation, expected in [
     (None, "READY_FOR_MERGE"),
     ("final_hash", "WAIT_CI"),
     ("final_failed", "WAIT_CI"),
@@ -435,9 +438,14 @@ def test_ef02_hashed_original_junit_closes_consumer_tests_missing_from_argv(
     ("result_mismatch", "WAIT_CI"),
     ("extra_round", "WAIT_CI"),
     ("wrong_mapping", "WAIT_CI"),
-])
+    ]
+] + [(mutation, "WAIT_CI", True) for mutation in (
+    "partial_cancelled", "partial_job_success", "partial_upload_failed",
+    "partial_complete_report", "partial_duplicate_action", "partial_dependency",
+    "partial_wrong_source", "partial_bad_counts", "partial_scope_review",
+)])
 def test_ef02_verify_fix_reuses_only_candidate_bound_final_junit(
-    gate, monkeypatch, mutation, expected,
+    gate, monkeypatch, mutation, expected, partial,
 ):
     import hashlib
     import io
@@ -448,8 +456,24 @@ def test_ef02_verify_fix_reuses_only_candidate_bound_final_junit(
                         lambda files: (
                             ("src/ai_commerce/product/identity.py",),
                             ("tests/test_minimum_test.py", "tests/test_consumer.py")))
-    api = EF02JunitConsumerProof(gate, mutation=(
+    class PartialProof(EF02JunitConsumerProof):
+        def __call__(self, path, method="GET", body=None):
+            result = super().__call__(path, method, body)
+            if partial and path.endswith("/actions/runs/401"):
+                result["conclusion"] = "cancelled" if mutation == "partial_cancelled" else "failure"
+            if partial and path.endswith("/actions/runs/401/attempts/1/jobs?per_page=100"):
+                job = result["jobs"][0]
+                job["conclusion"] = "success" if mutation == "partial_job_success" else "failure"
+                job["steps"][0]["conclusion"] = "failure"
+                if mutation == "partial_upload_failed":
+                    job["steps"][1]["conclusion"] = "failure"
+            return result
+
+    api = PartialProof(gate, mutation=(
         "failed_consumer" if mutation == "final_failed" else None))
+    if partial:
+        api.evidence["provenance"]["dependency_candidates"] = (
+            ["c" * 40] if mutation == "partial_dependency" else [])
     api.evidence["tracked_diff_sha256"] = "b" * 64
     owner = b'<testsuite tests="1" failures="0" errors="0"><testcase classname="tests.test_minimum_test" name="owner"/></testsuite>'
     consumer = (b'<testsuite tests="1" failures="0" errors="0"><testcase classname="tests.test_consumer" name="consumer"/></testsuite>'
@@ -465,6 +489,20 @@ def test_ef02_verify_fix_reuses_only_candidate_bound_final_junit(
         with zipfile.ZipFile(io.BytesIO(original(artifact_id))) as old:
             report = json.loads(old.read("batch-id/batch_result.json"))
         action = report["actions"][0]
+        if partial:
+            action.update(depends_on=[], claim_status="CLAIMED", scope_valid=True,
+                          review_required=mutation == "partial_scope_review",
+                          scope_review_required=False, out_of_scope_files=[],
+                          verify_exit_code=0)
+            report.update(kind="AI_COMMERCE_REMOTE_BATCH_RESULT", version=1,
+                          source_sha="d" * 40 if mutation == "partial_wrong_source" else api.base,
+                          status="COMPLETE" if mutation == "partial_complete_report" else "PARTIAL_OR_FAILED",
+                          total=3 if mutation == "partial_bad_counts" else 2,
+                          succeeded=1, unsuccessful=1)
+            report["actions"].append({
+                "action_id": action["action_id"] if mutation == "partial_duplicate_action" else "SIBLING",
+                "attempt_id": "sibling-01", "status": "EXECUTION_UNKNOWN",
+            })
         rounds = [{"attempt_id": api.evidence["attempt_id"],
                    "invocation_id": f"exact-01:invocation-{i:03d}",
                    "evidence_dir": f"invocations/{i:03d}"}

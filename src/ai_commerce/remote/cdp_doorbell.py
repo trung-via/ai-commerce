@@ -1,8 +1,8 @@
 """Opt-in Chrome CDP doorbell for an already-authenticated, exact ChatGPT chat.
 
 Adapted as an independent AI Commerce component after reading the user's
-AIOS-Renew local_chat_wake.py source. Direct Project tab cleanup uses a bounded
-processing receipt observation without exporting assistant content.
+AIOS-Renew local_chat_wake.py source. Fresh direct Project tabs have a
+click-based cleanup deadline independent of delivery evidence.
 
 A witnessed browser user turn is only *UI evidence*, not an authenticated
 ChatGPT server receipt or proof of autonomous Brain continuation. D2 therefore
@@ -19,7 +19,7 @@ import secrets
 import time
 from contextlib import contextmanager, nullcontext, suppress
 from urllib.parse import urlsplit
-from typing import Callable, Literal, Protocol
+from typing import Callable, Protocol
 from pathlib import Path
 
 from ..wakehub_cdp import authenticated_turn as cdp_turn
@@ -49,7 +49,7 @@ _PROJECT_SEND_READINESS_FAILURES = frozenset({
 })
 _PROJECT_NATIVE_SETTLE_SECONDS = 1.5
 _PROJECT_NATIVE_CLICK_MS = 10_000
-_PROJECT_USER_OBSERVE_SECONDS = 30
+_PROJECT_USER_OBSERVE_SECONDS = 45
 _PROJECT_POLL_SECONDS = 0.1
 _LOCAL_UI_REF_PREFIX = "localui-"
 _LOCAL_UI_TURN_REF = re.compile(r"localui-[0-9a-f]{56}\Z")
@@ -580,7 +580,7 @@ _PROJECT_COMPETING_TURN = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES +
    (args.reservedNewChat === true && [...document.querySelectorAll(projectBubbles)].some(competingText));
 }"""
 
-_PROJECT_RECEIPT_DOM = r"""
+_PROJECT_DRAFT_DOM = r"""
  const find = (selector, root = document) => [...root.querySelectorAll(selector)];
  const visible = el => {
    if (!el.getClientRects().length || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
@@ -614,7 +614,7 @@ _PROJECT_HAS_DRAFT = r"""
  };
 """
 
-_PROJECT_DRAFT_PRESENT = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + "return hasDraft(); }"
+_PROJECT_DRAFT_PRESENT = "(args) => { " + _PROJECT_DRAFT_DOM + _PROJECT_HAS_DRAFT + "return hasDraft(); }"
 
 _PULSE_DECISIONS = frozenset({"APPROVE_DIRECTIVE", "REVISE", "HOLD", "STOP"})
 _PULSE_RESPONSE_MAX_BYTES = 8192
@@ -745,122 +745,6 @@ def parse_pulse_assistant_response(
             or not (0 < len(rationale.strip()) <= _PULSE_RATIONALE_MAX_CHARS)):
         raise ValueError("PULSE_RESPONSE_INVALID")
     return decision, rationale.strip(), raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
-
-_PROJECT_PROMPT_RECEIVED = "(args) => { " + _PROJECT_RECEIPT_DOM + _PROJECT_HAS_DRAFT + r"""
- const assistant = '[data-turn="assistant"], [data-message-author-role="assistant"]';
- const excluded = 'form, nav, header, aside, button, [role="toolbar"], [contenteditable], [role="textbox"]';
- const sendFailure = '[data-testid*="send-error" i], [data-testid="retry-send-button"]';
- const failure = sendFailure + ', [data-testid*="stream-error" i], ' +
-   '[data-testid*="response-error" i], [data-testid="conversation-turn-error"], [data-testid="retry-button"], ' +
-   '[data-testid="retry-response-button"], [data-state="error"], [data-state="cancelled"], [data-message-status="error"]';
- const progress = '[aria-busy="true"], [role="progressbar"], [data-is-thinking="true"], ' +
-   '[data-is-streaming="true"], [data-state="thinking"], [data-state="running"], .result-streaming, ' +
-   '[data-testid*="thinking" i], [data-testid*="tool-call" i]';
- const shows = (root, selector) => (root.matches(selector) && visible(root)) || find(selector, root).some(visible);
- const stop = args.stop + ', [data-testid="stop-generating-button"], [data-testid="stop-streaming-button"], ' +
-   'button[aria-label="Stop generating" i], button[aria-label="Stop streaming" i], ' +
-   'button[aria-label="Dừng tạo"], button[aria-label="Dừng tạo phản hồi"]';
- const composerForms = new Set(find(args.composer).map(el => el.closest('form')).filter(Boolean));
- const sendFailed = [...composerForms].some(form => shows(form, sendFailure)) ||
-   find('main :is(' + sendFailure + ')').some(el => visible(el) &&
-       !el.closest(assistant + ', nav, header, aside'));
- // A matching streaming POST response on this owned page does not depend on
- // assistant DOM, URL, or a stable document clock. It is not durable USER proof.
- if (args.streamAccepted) return sendFailed ? 'WAIT_USER_RECEIPT' : hasDraft() ? 'WAIT_DRAFT' : 'RECEIVED';
- if (performance.timeOrigin !== args.documentClock) return 'WAIT_USER_RECEIPT';
- const activeStop = [...composerForms].some(form => find(stop, form).some(el =>
-   visible(el) && !el.closest(assistant + ', nav, header, aside') &&
-   !el.disabled && el.getAttribute('aria-disabled') !== 'true'));
- const turns = new Map();
- for (const el of find('main :is(' + assistant + ')')) {
-   if (!visible(el) || el.closest(excluded)) continue;
-   const turn = el.closest('[data-turn="assistant"]') ?? el;
-   // Prefer the assistant message itself when its turn wrapper has controls.
-   if (!turns.has(turn) || el.matches('[data-message-author-role="assistant"]')) turns.set(turn, el);
- }
- const activity = [...turns].map(([turn, el]) => {
-   const content = el.innerText?.trim() ?? '';
-   const processing = shows(turn, progress);
-   const failed = shows(turn, failure);
-   return {content: Boolean(content), processing, failed};
- });
- const sample = {
-   stop: activeStop,
-   content: activity.filter(turn => turn.content && !turn.failed).length,
-   processing: activity.filter(turn => turn.processing && !turn.failed).length,
- };
- if (args.baseline === null) return sample;
-
- if (sendFailed) return 'WAIT_USER_RECEIPT';
- if ((sample.stop && !args.baseline.stop) || sample.content > args.baseline.content ||
-     sample.processing > args.baseline.processing) return 'RECEIVED';
- return hasDraft() ? 'WAIT_DRAFT' : 'WAIT_USER_RECEIPT';
-}"""
-
-
-_ProjectReceiptStatus = Literal["RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT", "PROBE_ERROR"]
-
-
-def _project_prompt_receipt(page, clock: float, baseline: dict | None, *,
-                            stream_accepted: bool = False) -> dict | _ProjectReceiptStatus:
-    args = {"composer": _COMPOSER, "stop": _STOP, "documentClock": clock, "baseline": baseline}
-    if stream_accepted:
-        args["streamAccepted"] = True
-    return page.evaluate(_PROJECT_PROMPT_RECEIVED, args)
-
-
-def _project_stream_response(response, message: str) -> bool:
-    """Observe a response to the exact fresh native USER POST, not a new request.
-
-    Streaming headers are transport evidence only. The lifecycle also requires
-    a cleared composer and no observed Send error; the durable USER and Send
-    reservation rules are unchanged. No response body or credentials are read.
-    """
-    try:
-        request = response.request
-        url = urlsplit(request.url)
-        if (request.method != "POST" or response.url != request.url
-                or url.scheme != "https" or url.netloc != "chatgpt.com"
-                or response.status != 200
-                or response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream"):
-            return False
-        body = request.post_data_json
-        if type(body) is not dict or body.get("action") != "next":
-            return False
-        messages = body.get("messages")
-        if type(messages) is not list or len(messages) != 1:
-            return False
-        item = messages[0]
-        return (type(item) is dict and type(item.get("author")) is dict
-                and item["author"].get("role") == "user" and type(item.get("content")) is dict
-                and item["content"].get("parts") == [message])
-    except Exception:
-        return False
-
-
-@contextmanager
-def _watch_project_stream(page, message: str):
-    accepted = False
-
-    def observe(response):
-        nonlocal accepted
-        if _project_stream_response(response, message):
-            accepted = True
-
-    watching = False
-    try:
-        try:
-            if callable(getattr(page, "on", None)) and callable(getattr(page, "remove_listener", None)):
-                page.on("response", observe)
-                watching = True
-        except Exception:
-            pass  # The existing UI and strict readback paths remain available.
-        yield lambda: accepted
-    finally:
-        if watching:
-            with suppress(Exception):
-                page.remove_listener("response", observe)
-
 
 def _project_draft_present(page) -> bool:
     result = page.evaluate(_PROJECT_DRAFT_PRESENT, {"composer": _COMPOSER})
@@ -1891,7 +1775,7 @@ class LocalChromeDoorbellAdapter:
                             pulse_return: tuple[str, str] | None = None,
                             _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
                             _attached_browser=None,
-                            _receipt: tuple[_FreshProjectTab, Callable[[_ProjectReceiptStatus], None]] | None = None,
+                            _owned_click: tuple[_FreshProjectTab, Callable[[float], None]] | None = None,
                             ) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the exact USER turn after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
@@ -1910,7 +1794,6 @@ class LocalChromeDoorbellAdapter:
         if pulse_return is not None:
             if (type(pulse_return) is not tuple or len(pulse_return) != 2
                     or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None for v in pulse_return)
-                    or _receipt is not None
                     or capture is not None):
                 return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         reserved_new_chat = selection.direct_project and reserved_payload_sha256 is not None
@@ -1928,8 +1811,10 @@ class LocalChromeDoorbellAdapter:
             and not observe and not resume_draft
             and (direct_fresh_capture or (before_send is not None and before_stage is not None
                                           and document is not None and capture is None
-                                          and _attached_browser is not None and _receipt is not None))
+                                          and _attached_browser is not None and _owned_click is not None))
         )
+        if pulse_return is not None and not observe and (not direct_fresh_surface or direct_fresh_capture):
+            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         start_url = selection.project_url
         args = {**_ARGS, "url": start_url, "text": message, **selection.page_witness(),
                 "project": True, "standbyRefs": [], "priorRefs": list(prior_refs),
@@ -1968,13 +1853,13 @@ class LocalChromeDoorbellAdapter:
                 fresh_page = None
                 fresh_target = None
                 pinned_page = (
-                    _receipt[0].page
-                    if (_receipt is not None and _attached_browser is browser
+                    _owned_click[0].page
+                    if (_owned_click is not None and _attached_browser is browser
                         and direct_fresh_surface and not direct_fresh_capture)
                     else None
                 )
                 pinned_target = (
-                    (_receipt[0].context_id, _receipt[0].target_id)
+                    (_owned_click[0].context_id, _owned_click[0].target_id)
                     if pinned_page is not None else None
                 )
 
@@ -1998,13 +1883,17 @@ class LocalChromeDoorbellAdapter:
                     post_send_page(page)
                     clock = post_send_clock(page)
                     try:
-                        commitment, _ = self._surface_identity(context, page, clock, post_send=True)
+                        commitment, target_url = self._surface_identity(context, page, clock, post_send=True)
                     except ValueError:
                         post_send_page(page)
                         raise
                     post_send_page(page)
                     if commitment != document:
                         raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    if pulse_return is not None:
+                        for route in (target_url, page.url):
+                            if not is_project_home_url(route) and chat_id_for(route) is None:
+                                raise ValueError("PROJECT_POST_SEND_CONVERSATION_CHANGED")
                     return commitment, clock
 
                 def witness(page, url, *, sent=False):
@@ -2207,10 +2096,16 @@ class LocalChromeDoorbellAdapter:
                     expected_req_sha, expected_res_id = pulse_return
                     p_page, p_url, p_identity, p_chat_url, _ = result
                     use_pinned = p_chat_url is None or (reserved_new_chat and native_send and p_page is sent_page)
+
+                    def same_pinned_route():
+                        return (is_project_home_url(p_page.url) if p_chat_url is None else p_page.url == p_url)
+
                     if use_pinned:
                         wit_id, wit_clock = pinned_native_witness(p_page)
                         if wit_id != p_identity:
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        if not same_pinned_route():
+                            return "PENDING", "PULSE_RESPONSE_UNSTABLE"
                         read_args = {**args, "documentClock": wit_clock, "pinnedNativeReadback": True}
                     else:
                         proof = witness(p_page, p_url, sent=p_page is sent_page)
@@ -2249,21 +2144,23 @@ class LocalChromeDoorbellAdapter:
                     if use_pinned:
                         if pinned_native_witness(p_page) != (wit_id, wit_clock):
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        if not same_pinned_route():
+                            return "PENDING", "PULSE_RESPONSE_UNSTABLE"
                     else:
                         if witness(p_page, p_url, sent=p_page is sent_page) != (wit_id, wit_clock):
                             return "PENDING", "PULSE_RESPONSE_UNSTABLE"
                     return "COMPLETE", parsed
 
-                def observe_turn(code, *, wait, sent_page=None, receipt=None, receipt_baseline=None,
-                                 stream_received=None):
-                    timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
-                    deadline = time.monotonic() + (timeout if wait else 0)
+                def observe_turn(code, *, wait, sent_page=None, click_deadline=None):
+                    deadline = click_deadline
+                    if deadline is None:
+                        timeout = _PROJECT_USER_OBSERVE_SECONDS if selection.direct_project else 5
+                        deadline = time.monotonic() + (timeout if wait else 0)
                     # Keep the last positive for contradictions across gaps. Proof
                     # always requires the fresh result and its exact confirmation.
                     observed = None
                     unverified_alias = False
-                    strict_proof = strict_error = previous = None
-                    receipt_status: _ProjectReceiptStatus = "WAIT_USER_RECEIPT"
+                    previous = None
                     if pulse_return is not None:
                         expected_req_sha, expected_res_id = pulse_return
                         last_pending: tuple[str, str | None, str | None] | None = None
@@ -2353,50 +2250,19 @@ class LocalChromeDoorbellAdapter:
                                    else "PROJECT_USER_TURN_UNVERIFIED")
                         return LocalUISendResult(failure, staged=possible_send)
                     while sent_page is None or time.monotonic() < deadline:
-                        if receipt is not None:
-                            # A lifecycle receipt permits cleanup, not durable USER closure.
-                            # Preserve it and use the existing readback budget to correlate
-                            # the exact USER turn before releasing the owned fresh tab.
-                            if receipt_status != "RECEIVED":
-                                try:
-                                    post_send_page(sent_page)
-                                    if stream_received is not None and stream_received():
-                                        sample = _project_prompt_receipt(sent_page, clock, receipt_baseline,
-                                                                         stream_accepted=True)
-                                    else:
-                                        if receipt_baseline is None:
-                                            raise ValueError("PROJECT_RECEIPT_BASELINE_UNPROVEN")
-                                        sample = _project_prompt_receipt(sent_page, clock, receipt_baseline)
-                                    post_send_page(sent_page)
-                                    if sample not in ("RECEIVED", "WAIT_USER_RECEIPT", "WAIT_DRAFT"):
-                                        raise ValueError("PROJECT_RECEIPT_UNPROVEN")
-                                except Exception:
-                                    receipt_status = "PROBE_ERROR"
-                                else:
-                                    receipt_status = sample
-                            if time.monotonic() >= deadline:
-                                break
-                            if strict_error is None:
-                                try:
-                                    result, _ = correlate(sent_page)
-                                    if result is not None:
-                                        if observed is not None and observed != result:
-                                            raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
-                                        observed = result
-                                        if result == previous and time.monotonic() < deadline:
-                                            strict_proof = result
-                                            receipt_status = "RECEIVED"
-                                            break
-                                    previous = result
-                                except Exception as exc:
-                                    strict_error = exc
-                            if receipt_status == "RECEIVED" and strict_error is not None:
-                                break
+                        result, unverified_alias = correlate(sent_page)
+                        if click_deadline is not None:
+                            if result is not None:
+                                if observed is not None and observed != result:
+                                    raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                                observed = result
+                                if result == previous and time.monotonic() < deadline:
+                                    return observed_turn(code, result)
+                            previous = result
                             remaining = deadline - time.monotonic()
                             if remaining > 0:
                                 time.sleep(min(_PROJECT_POLL_SECONDS, remaining))
                             continue
-                        result, unverified_alias = correlate(sent_page)
                         if result is not None:
                             if observed is not None and observed != result:
                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=possible_send)
@@ -2415,12 +2281,6 @@ class LocalChromeDoorbellAdapter:
                         if time.monotonic() >= deadline:
                             break
                         time.sleep(0.1)
-                    if receipt is not None:
-                        receipt[1](receipt_status)
-                    if strict_error is not None:
-                        raise strict_error
-                    if strict_proof is not None:
-                        return observed_turn(code, strict_proof)
                     failure = ("PROJECT_ALIAS_RECONCILE_REQUIRED" if unverified_alias
                                else "PROJECT_USER_TURN_UNVERIFIED")
                     return LocalUISendResult(failure, staged=possible_send)
@@ -2681,8 +2541,8 @@ class LocalChromeDoorbellAdapter:
                     if _fresh_tab is not None and native_send and reserved_new_chat and fresh_page is page:
                         _fresh_tab(_FreshProjectTab(*fresh_target, identity, page))
                     return LocalUISendResult("READY")
-                if _receipt is not None:
-                    tab, _ = _receipt
+                if _owned_click is not None:
+                    tab, _ = _owned_click
                     if (_attached_browser is not browser or not reserved_new_chat
                             or tab.page is not page or tab.document != identity):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
@@ -2731,39 +2591,32 @@ class LocalChromeDoorbellAdapter:
                 before_send()
                 guard(effect=True)
                 if native_send:
-                    receipt_baseline = None
-                    if _receipt is not None:
-                        try:
-                            baseline = _project_prompt_receipt(page, clock, None)
-                            if type(baseline) is dict:
-                                receipt_baseline = baseline
-                        except Exception:
-                            pass  # Strict USER evidence remains available if the lifecycle probe failed.
                     if button.evaluate(_PROJECT_NATIVE_BUTTON_CURRENT, args) is not True:
                         return LocalUISendResult("SEND_BLOCKED")
-                    watch = _watch_project_stream(page, message) if _receipt is not None else nullcontext(None)
-                    with watch as stream_received:
-                        record("T08_CLICK_CALL")
-                        possible_send = True
-                        click_error = None
-                        click_step = None
-                        try:
-                            button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
-                        except Exception as exc:
-                            click_error, click_step = self._native_click_failure(exc, browser)
-                        if click_error is None:
-                            record("T08_CLICK_RETURNED")
-                        else:
-                            record(click_step)
-                            if click_step == "T08_CLICK_DISCONNECTED":
-                                return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=True)
-                        result = observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True,
-                                              sent_page=page if selection.direct_project else None,
-                                              receipt=_receipt, receipt_baseline=receipt_baseline,
-                                              stream_received=stream_received)
-                        if click_error is not None and result.code == "PROJECT_USER_TURN_UNVERIFIED":
-                            return LocalUISendResult(click_error, staged=possible_send)
-                        return result
+                    record("T08_CLICK_CALL")
+                    possible_send = True
+                    click_error = None
+                    click_step = None
+                    click_deadline = None
+                    if _owned_click is not None and pulse_return is None:
+                        click_deadline = time.monotonic() + _PROJECT_USER_OBSERVE_SECONDS
+                        _owned_click[1](click_deadline)
+                    try:
+                        button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
+                    except Exception as exc:
+                        click_error, click_step = self._native_click_failure(exc, browser)
+                    if click_error is None:
+                        record("T08_CLICK_RETURNED")
+                    else:
+                        record(click_step)
+                        if click_step == "T08_CLICK_DISCONNECTED":
+                            return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=True)
+                    result = observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True,
+                                          sent_page=page if selection.direct_project else None,
+                                          click_deadline=click_deadline)
+                    if click_error is not None and result.code == "PROJECT_USER_TURN_UNVERIFIED":
+                        return LocalUISendResult(click_error, staged=possible_send)
+                    return result
                 record("T08_CLICK_CALL")
                 possible_send = True
                 click = page.evaluate(_CLICK, args)
@@ -2938,8 +2791,9 @@ class LocalChromeDoorbellAdapter:
 
     def _cleanup_project_tab(self, *, binding: ResolvedBinding, browser, tab: _FreshProjectTab,
                              revalidate: Callable[[], bool],
-                             note_step: Callable[[str], None] | None = None) -> str:
-        """Close the fresh target after a receipt, using the delivery connection."""
+                             note_step: Callable[[str], None] | None = None,
+                             check_pulse_draft: bool = False) -> str:
+        """Close the exact owned target using the delivery connection."""
 
         def record(step: str) -> None:
             if note_step is not None:
@@ -2959,15 +2813,25 @@ class LocalChromeDoorbellAdapter:
             context = contexts[0]
 
             def owned_target():
+                connected = getattr(browser, "is_connected", None)
+                if callable(connected) and connected() is not True:
+                    return False
                 if (not any(candidate is context for candidate in browser.contexts)
                         or not any(page is tab.page for page in context.pages)):
                     return False
                 context_id, target_id, _ = self._cdp_target_info(context, tab.page)
-                return (context_id, target_id) == target
+                if (context_id, target_id) != target:
+                    return False
+                if check_pulse_draft:
+                    clock = tab.page.evaluate(_DOCUMENT_CLOCK)
+                    return (type(clock) in (int, float) and 0 < clock < 2**53
+                            and hashlib.sha256(f"{context_id}:{target_id}:{float(clock).hex()}".encode("ascii"))
+                            .hexdigest() == tab.document)
+                return True
 
             if not owned_target():
                 return "WAIT_BROWSER"
-            if _project_draft_present(tab.page):
+            if check_pulse_draft and _project_draft_present(tab.page):
                 return "WAIT_DRAFT"
 
             session = browser.new_browser_cdp_session()
@@ -3001,14 +2865,12 @@ class LocalChromeDoorbellAdapter:
                     _, pages = live_targets()
                     if tab.target_id not in pages or blank_target not in pages:
                         return "WAIT_BROWSER"
-                # Recheck the cheap connected custody and draft at the common
-                # effect boundary, including when a survivor already exists.
+                # Recheck connected custody and exact target after any survivor creation.
                 if not revalidate():
                     return "RETIRED"
-                if (not any(candidate is context for candidate in browser.contexts)
-                        or not any(page is tab.page for page in context.pages)):
+                if not owned_target():
                     return "WAIT_BROWSER"
-                if _project_draft_present(tab.page):
+                if check_pulse_draft and _project_draft_present(tab.page):
                     return "WAIT_DRAFT"
                 record("T13_CLOSE_CALL")
                 try:

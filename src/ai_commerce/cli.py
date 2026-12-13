@@ -43,6 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("hello", help="Check local Python CLI entrypoint")
+    overview = commands.add_parser("overview", help="Generate a read-only local Mission Control report")
+    from ai_commerce.observability.__main__ import add_arguments as add_overview_arguments
+    add_overview_arguments(overview)
     about = commands.add_parser("about", help="Show project identity and capability status")
     about.add_argument("--json", action="store_true", dest="as_json")
     validate = commands.add_parser("validate", help="Validate an A02 product JSON contract")
@@ -395,6 +398,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Product Runtime: {info.product_runtime}")
         return 0
     try:
+        if args.command == "overview":
+            from ai_commerce.observability.__main__ import run as overview_run
+            return overview_run(args)
         if args.command == "product":
             from ai_commerce.product.cli import run as product_run
             return product_run(args)

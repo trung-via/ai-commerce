@@ -7887,7 +7887,7 @@ $out | ConvertTo-Json -Compress
               patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
             outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
         self.assertEqual((outcome.status, outcome.code, outcome.chrome_health), (
-            "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", browser_health))
+            "HOLD", "PROJECT_DECISION_WAITING", browser_health))
         self.assertEqual({path: path.read_bytes() for path in before}, before)
         with closing(sqlite3.connect(journal)) as db:
             self.assertEqual(db.execute("SELECT record FROM project_wakes ORDER BY rowid").fetchall(), rows)
@@ -10080,7 +10080,7 @@ $out | ConvertTo-Json -Compress
               patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
             outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
         self.assertEqual((outcome.status, outcome.code, outcome.chrome_health), (
-            "HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", "CHROME_ACQUISITION_NOT_READY"))
+            "HOLD", "PROJECT_DECISION_WAITING", "CHROME_ACQUISITION_NOT_READY"))
         wake.assert_called_once()
         self.assertEqual(self.dispatch()["code"], "SUPERVISOR_REUSED_HEALTH_OBSERVED")
         self.stop_effect.assert_called_once_with(123, 456)
@@ -10197,7 +10197,7 @@ $out | ConvertTo-Json -Compress
         with (patch.object(runtime, "os", fixture_os),
               patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
             outcome = runtime.run_supervisor(self.config, self.workspace, max_ticks=1, _deployment=run)
-        self.assertEqual((outcome.code, outcome.chrome_health), ("PROJECT_DRAFT_RECONCILE_REQUIRED", "CHROME_OWNED"))
+        self.assertEqual((outcome.code, outcome.chrome_health), ("PROJECT_DECISION_WAITING", "CHROME_OWNED"))
         clear_marker.assert_called_once_with("LaunchPending", False)
         self.assertFalse(self.launch_pending)
         final_raw, final_rows = records()

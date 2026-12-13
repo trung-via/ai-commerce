@@ -9516,9 +9516,7 @@ def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = No
         # Frozen reservations are quiet, but a successor for the same obligation is still fenced.
         phase = "CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END"
         excluded += (" AND NOT EXISTS (SELECT 1 FROM decision_demands prior JOIN project_wakes w USING(decision_id) "
-                     f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED' "
-                     f"AND (prior.rowid <= ? OR ({phase}) = 'SEND_RESERVED'))")
-        args += (through,)
+                     f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED')")
     return db.execute("SELECT decision_id FROM decision_demands d WHERE (? IS NULL OR d.rowid > ?) AND "
                       "CASE WHEN json_valid(contract) THEN json_extract(contract, '$.classification') END "
                       "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid", args)
@@ -10590,20 +10588,8 @@ def _pulse_decision_matches_reservation(decision, packet, saved, preview) -> boo
     return True
 
 
-def _reconcile_committed_pulse_reservation(
-    txn: _SQLiteTransaction,
-    runtime: _RuntimeConfig | None,
-    packet: ContinuityPacket,
-    saved: _ProjectReservation,
-):
-    """If W3a already committed durably in production.sqlite, reconcile the SEND_RESERVED wake."""
-    if runtime is None or _PRODUCTION_REVIEW_CONFIG not in runtime.raw or saved.phase != "SEND_RESERVED":
-        return None
-    if saved._withdrawn_scope is not None or saved.document is None or saved.payload_sha256 is None:
-        return None
-    preview = _project_wake_preview(txn.connection, txn.registration, packet)
-    if not _pulse_packet_matches_current_scope(txn.connection, txn.registration, runtime, packet, preview):
-        return None
+def _committed_pulse_reservation(db, registration, runtime, packet, saved, preview):
+    """Read the exact durable W3a correlation without a browser or journal write."""
     scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
     opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
         state_dir=scope["state_dir"],
@@ -10627,21 +10613,42 @@ def _reconcile_committed_pulse_reservation(
         return None
     corr = dec.local_correlation
     chat_url = corr["chat_url"]
-    turn_ref = corr["turn_ref"]
     if chat_url is not None:
         chat_id = saved.selection.chat_id(chat_url)
         if (chat_id is None
-                or (not txn.registration.project_only
-                    and chat_id == _CHAT.fullmatch(txn.registration.binding.chat_url)[1])
-                or txn.connection.execute(
+                or (not registration.project_only
+                    and chat_id == _CHAT.fullmatch(registration.binding.chat_url)[1])
+                or db.execute(
                     "SELECT 1 FROM project_wakes WHERE chat_id=? AND decision_id<>?",
                     (chat_id, packet.decision_id),
                 ).fetchone() is not None):
             return None
+    return dec
+
+
+def _reconcile_committed_pulse_reservation(
+    txn: _SQLiteTransaction,
+    runtime: _RuntimeConfig | None,
+    packet: ContinuityPacket,
+    saved: _ProjectReservation,
+):
+    """If W3a already committed durably in production.sqlite, reconcile the SEND_RESERVED wake."""
+    if runtime is None or _PRODUCTION_REVIEW_CONFIG not in runtime.raw or saved.phase != "SEND_RESERVED":
+        return None
+    if saved._withdrawn_scope is not None or saved.document is None or saved.payload_sha256 is None:
+        return None
+    db, registration = txn.connection, txn.registration
+    preview = _project_wake_preview(db, registration, packet)
+    if not _pulse_packet_matches_current_scope(db, registration, runtime, packet, preview):
+        return None
+    dec = _committed_pulse_reservation(db, registration, runtime, packet, saved, preview)
+    if dec is None:
+        return None
+    corr = dec.local_correlation
     _write_project_wake(
         txn,
         packet,
-        replace(saved, phase="UI_TURN_OBSERVED", chat_url=chat_url, turn_ref=turn_ref),
+        replace(saved, phase="UI_TURN_OBSERVED", chat_url=corr["chat_url"], turn_ref=corr["turn_ref"]),
     )
     return Result("BRAIN_CORRELATED", dec.status, _PULSE_WAIT_BRAIN_EVIDENCE, replayed=True)
 
@@ -10937,30 +10944,44 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             candidate_source = _compose_standing_ef02_source(runtime)
         return candidate_source
 
-    def staged_project_draft(saved):
-        return registration.project_only and saved.phase == "PRE_SEND" and saved.native_staging
-
-    def unresolved_result(saved):
-        if staged_project_draft(saved):
-            return Result("HOLD", "PROJECT_DRAFT_RECONCILE_REQUIRED", evidence, replayed=True)
-        return _unresolved_project_wake_result(saved, evidence)
-
     def report_unfinished(rows, outcome):
-        if registration.project_only and not _normal_source_wait(outcome, health):
-            return outcome
         for saved in rows:
             if outcome.status == "UNKNOWN_EFFECT":
                 break
-            if not registration.project_only or outcome.code != "PROJECT_DRAFT_RECONCILE_REQUIRED":
-                outcome = unresolved_result(saved)
+            outcome = _unresolved_project_wake_result(saved, evidence)
         return outcome
+
+    pulse_configured = registration.project_only and _PRODUCTION_REVIEW_CONFIG in runtime.raw
+
+    def pulse_reservations(db, through):
+        # Project-only rows are one-shot. Select only frozen PULSE sends eligible for local readback.
+        rows = db.execute(
+            "SELECT w.decision_id, w.packet_id, w.chat_id, w.record "
+            "FROM project_wakes w JOIN decision_demands d USING(decision_id) "
+            "WHERE (? IS NULL OR d.rowid > ?) "
+            "AND CASE WHEN json_valid(d.contract) THEN json_extract(d.contract, '$.obligation') END = ? "
+            "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END = 'SEND_RESERVED' "
+            "ORDER BY w.rowid",
+            (through, through, _PULSE_REVIEW_OBLIGATION),
+        )
+        for decision_id, packet_id, chat_id, raw in rows:
+            saved = _ProjectReservation.read(raw, chat_id)
+            if (saved._withdrawn_scope is not None or saved.selection != selection
+                    or saved.document is None or saved.payload_sha256 is None):
+                continue
+            frozen = Journal._read_continuity_packet(db, packet_id)
+            _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
+            if _is_pulse_project_packet(frozen):
+                preview = _project_wake_preview(db, registration, frozen)
+                if _pulse_packet_matches_current_scope(db, registration, runtime, frozen, preview):
+                    yield frozen, saved, preview
 
     try:
         if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
             waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
             if candidate_source is not None and candidate_source._authorized_issue_snapshots:
                 ef02_issue_snapshots.update(candidate_source._authorized_issue_snapshots)
-        if registration.project_only and _PRODUCTION_REVIEW_CONFIG in runtime.raw:
+        if pulse_configured:
             pulse_wait = _registered_result(lambda: _stage_project_pulse_reviews(chrome))
             if waiting.code == "PROJECT_DECISION_WAITING" and pulse_wait.code != "PROJECT_DECISION_WAITING":
                 waiting = pulse_wait
@@ -10977,35 +10998,24 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
             if _unreserved_project_demands(db, has_wakes, through=through,
                                            project_only=registration.project_only).fetchone() is None:
-                idle = waiting
-                # Historical Send reservations and staged Project drafts need no browser readback.
-                for _, frozen, saved in _unfinished_project_wakes(db, through=through) if has_wakes else ():
-                    if registration.project_only and saved.phase == "SEND_RESERVED":
-                        if (_PRODUCTION_REVIEW_CONFIG in runtime.raw
-                                and saved._withdrawn_scope is None and saved.selection == selection
-                                and _is_pulse_project_packet(frozen)):
-                            preview = _project_wake_preview(db, registration, frozen)
-                            if _pulse_packet_matches_current_scope(db, registration, runtime, frozen, preview):
-                                if health.code == "CHROME_OWNED":
-                                    break
-                                pr_scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
-                                opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-                                    state_dir=pr_scope["state_dir"],
-                                    authorization_ref=pr_scope["authorization_ref"],
-                                    pulse_key=preview["pulse_key"],
-                                    request_sha256=preview["request_sha256"],
-                                )
-                                if opened is not None and _pulse_decision_matches_reservation(
-                                    opened[1].decision_state, frozen, saved, preview,
-                                ):
-                                    break
-                        continue
-                    if saved.phase != "SEND_RESERVED" and not staged_project_draft(saved):
-                        break
-                    if first_failure is None and idle.status != "UNKNOWN_EFFECT":
-                        idle = unresolved_result(saved)
+                # Project-only admission consumes the notification slot, even before opening a tab.
+                if registration.project_only:
+                    if not pulse_configured or not has_wakes or not any(
+                        health.code == "CHROME_OWNED" or _committed_pulse_reservation(
+                            db, registration, runtime, frozen, saved, preview,
+                        ) is not None
+                        for frozen, saved, preview in pulse_reservations(db, through)
+                    ):
+                        return waiting
                 else:
-                    return idle
+                    idle = waiting
+                    for _, _, saved in _unfinished_project_wakes(db, through=through) if has_wakes else ():
+                        if saved.phase != "SEND_RESERVED":
+                            break
+                        if idle.status != "UNKNOWN_EFFECT":
+                            idle = _unresolved_project_wake_result(saved, evidence)
+                    else:
+                        return idle
     except sqlite3.DatabaseError as exc:
         code = "JOURNAL_BUSY" if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) \
             else "JOURNAL_CORRUPT"
@@ -11018,7 +11028,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         through = (data.get("standing_ef02_cursor", {}).get("clear", {}).get("through")
                    if registration.project_only else None)
         has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
-        rows = _unfinished_project_wakes(db, through=through) if has_wakes else ()
+        rows = _unfinished_project_wakes(db, through=through) if has_wakes and not registration.project_only else ()
         unfinished = []
         unresolved = set()
         eligible = []
@@ -11065,22 +11075,9 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                         txn, demand, cutover, checked_issues, ef02_issues, current_source,
                         issue_snapshots=ef02_issue_snapshots, runtime=runtime)))
 
-        pulse_reconcile = []
         for obligation_key, frozen, saved in rows:
             unresolved.add(obligation_key)
-            if registration.project_only and saved.phase == "SEND_RESERVED":
-                if (_PRODUCTION_REVIEW_CONFIG in runtime.raw
-                        and saved._withdrawn_scope is None and saved.selection == selection
-                        and _is_pulse_project_packet(frozen)):
-                    preview = _project_wake_preview(db, registration, frozen)
-                    if _pulse_packet_matches_current_scope(db, registration, runtime, frozen, preview):
-                        pulse_reconcile.append((frozen, saved))
-                continue
-            if staged_project_draft(saved):
-                unfinished.append(saved)
-                continue
-            if ((not launch or not protected) and saved.phase == "PRE_SEND"
-                    and saved._withdrawn_scope is None and saved.selection == selection):
+            if saved.phase == "PRE_SEND" and saved._withdrawn_scope is None and saved.selection == selection:
                 demand = journal._read_decision_demand(db, frozen.decision_id)
                 if (launch_eligible(demand) and _project_packet(txn, demand) == frozen
                         and source_eligible(demand, allow_resolve=False)):
@@ -11088,13 +11085,14 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     continue
             unfinished.append(saved)
 
-        remaining_pulse_reconcile = []
-        for frozen, saved in pulse_reconcile:
-            committed = _reconcile_committed_pulse_reservation(txn, runtime, frozen, saved)
-            if committed is not None:
-                return committed
-            remaining_pulse_reconcile.append((frozen, saved))
-        pulse_reconcile = remaining_pulse_reconcile
+        pulse_reconcile = []
+        if pulse_configured and has_wakes:
+            for frozen, saved, _ in pulse_reservations(db, through):
+                committed = _reconcile_committed_pulse_reservation(txn, runtime, frozen, saved)
+                if committed is not None:
+                    return committed
+                if health.code == "CHROME_OWNED":
+                    pulse_reconcile.append((frozen, saved))
 
         for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
                                                        project_only=registration.project_only):
@@ -11105,16 +11103,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if packet is not None and source_eligible(demand):
                 eligible.append((packet, None))
                 break
-        if not eligible and not (pulse_reconcile and health.code == "CHROME_OWNED"):
+        if not eligible and not pulse_reconcile:
             if not unfinished:
                 return waiting
-            if registration.project_only or all(saved.phase == "SEND_RESERVED" for saved in unfinished):
-                outcome = report_unfinished(unfinished, waiting)
-                # Keep the Chrome health result for an unstaged reservation when Chrome is unavailable.
-                if (outcome is not waiting and health.code != "CHROME_OWNED" and outcome.status == "HOLD"
-                        and outcome.code == "PROJECT_RESERVATION_SCOPE_CHANGED"):
-                    return health
-                return outcome
+            if all(saved.phase == "SEND_RESERVED" for saved in unfinished):
+                return report_unfinished(unfinished, waiting)
 
         def preflight() -> None:
             _revalidate_owned(_snapshots((runtime.path, runtime.raw)), journal.repository_root,
@@ -11192,6 +11185,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 return True
 
             options["close_guard"] = close_guard
+
         pulse_reconcile_outcome = None
         for frozen, saved in pulse_reconcile:
             reconciled = _reconcile_project_wake(
@@ -11213,11 +11207,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                                             browser, has_wakes, unavailable, runtime=runtime, **options)
             if outcome.status != "HOLD":
                 return outcome
-            if registration.project_only:
-                if _normal_source_wait(outcome, health):
-                    outcome = first_failure or outcome
-                elif first_failure is None:
-                    first_failure = outcome
+            if registration.project_only and _normal_source_wait(outcome, health):
+                return first_failure or outcome
             if saved is None:
                 return outcome
             chat_id, raw = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
@@ -11688,7 +11679,7 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                 evidence,
                 replayed=replayed,
             )
-    _require(saved is None or saved.phase == "PRE_SEND", "PROJECT_RESERVATION_INVALID")
+    _require(saved is None or (not project_only and saved.phase == "PRE_SEND"), "PROJECT_RESERVATION_INVALID")
     if saved is None:
         formatter = (_ProjectDoorbell.compact_for_packet if project_only and selection.direct_project
                      else _ProjectDoorbell.for_packet)
@@ -11814,23 +11805,21 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             guard()
         update(phase="SEND_RESERVED")
 
-    receipt_status: cdp_doorbell._ProjectReceiptStatus | None = None
+    close_deadline = None
     pulse_close_allowed = False
 
-    def record_receipt_status(status: cdp_doorbell._ProjectReceiptStatus) -> None:
-        nonlocal receipt_status
-        if receipt_status != "RECEIVED":
-            receipt_status = status
+    def record_deadline(deadline: float) -> None:
+        nonlocal close_deadline
+        close_deadline = deadline
 
     try:
         with ExitStack() as connection:
             surface = inspect()
             _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
 
+            ownership = {"_owned_click": (fresh_tab, record_deadline)} if fresh_tab is not None else {}
             if is_pulse:
-                ownership = {"pulse_return": (pulse_preview["request_sha256"], request.event_key)}
-            else:
-                ownership = {"_receipt": (fresh_tab, record_receipt_status)} if fresh_tab is not None else {}
+                ownership["pulse_return"] = (pulse_preview["request_sha256"], request.event_key)
             try:
                 with timing("NATIVE_SEND") as (note_step, finish):
                     timed = {"note_step": note_step} if note_step is not None else {}
@@ -11883,23 +11872,19 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                 return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                               outcome.code, evidence, replayed=replayed)
             finally:
-                if is_pulse:
-                    if pulse_close_allowed and fresh_tab is not None and close_guard is not None:
+                if fresh_tab is not None and (pulse_close_allowed if is_pulse else close_deadline is not None):
+                    # Keep the delivery connection alive and preserve the Send/commit result.
+                    with suppress(Exception):
+                        if not is_pulse:
+                            remaining = close_deadline - cdp_doorbell.time.monotonic()
+                            if remaining > 0:
+                                cdp_doorbell.time.sleep(remaining)
+                        close_options = {"check_pulse_draft": True} if is_pulse else {}
                         with timing("TAB_CLOSE") as (note_step, finish):
                             status = adapter._cleanup_project_tab(
                                 binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,
-                                revalidate=close_guard, note_step=note_step)
+                                revalidate=close_guard, note_step=note_step, **close_options)
                             finish(status)
-                elif receipt_status is not None and fresh_tab is not None:
-                    status: str = receipt_status
-                    if status == "RECEIVED":
-                        with timing("TAB_CLOSE") as (note_step, finish):
-                            status = adapter._cleanup_project_tab(
-                                binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,
-                                revalidate=close_guard, note_step=note_step)
-                            finish(status)
-                    else:
-                        diagnostic.record_phase("TAB_CLOSE", status, {})
     except Exception as exc:
         return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                       _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence, replayed=replayed)
@@ -11919,6 +11904,8 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
         if saved.selection.account_id is None and selection is not None:
             _require(selection.identity() == saved.selection.identity(), "PROJECT_RESERVATION_SCOPE_CHANGED")
         if is_pulse:
+            _require(runtime is not None and runtime.project == saved.selection,
+                     "PROJECT_RESERVATION_SCOPE_CHANGED")
             pulse_preview = _project_wake_preview(txn.connection, txn.registration, packet)
             _require(pulse_preview is not None and pulse_preview.get("provenance") == _PULSE_REVIEW_PROVENANCE,
                      "PULSE_EVIDENCE_INSUFFICIENT")
