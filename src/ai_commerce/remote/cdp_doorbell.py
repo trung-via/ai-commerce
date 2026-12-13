@@ -87,6 +87,9 @@ const visible = sel => [...document.querySelectorAll(sel)].filter(
  e => e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible');
 const composerSel = args.composer, sendSel = args.send;
 const nativeProjectDraft = args.project && args.directProject && args.nativeProjectSend;
+const directFreshSurface = nativeProjectDraft && args.reservedNewChat === true && args.directFreshSurface === true;
+const directProjectHome = href => typeof href === 'string' &&
+  (href === args.projectHome || href === args.projectHome + '/');
 const visibleTextNode = node => node.getClientRects().length &&
   getComputedStyle(node).visibility === 'visible';
 const visibleDraftNode = node => visibleTextNode(node) && opaqueEnough(node) &&
@@ -149,8 +152,11 @@ const matches = () => {
  return candidates.filter(e => e.textContent.replace(/\\r\\n/g,'\\n') === args.text);
 };
 const sameDocument = () => !args.documentClock || performance.timeOrigin === args.documentClock;
-const sameRoute = () => args.documentClock ? location.href === args.url :
-  location.href.replace(/\\/$/,'') === args.url;
+const sameRoute = () => {
+ if (directFreshSurface) return args.url === args.projectHome && directProjectHome(location.href);
+ return args.documentClock ? location.href === args.url :
+   location.href.replace(/\\/$/,'') === args.url;
+};
 const projectLinks = () => visible('a[href]').filter(link => link.innerText.trim() === 'AI COMMERCE');
 // home is the canonical URL from the validated Project selection.
 const projectSelection = (home, links = projectLinks()) =>
@@ -232,26 +238,58 @@ const inspect = (expectText = false) => {
  if (!projectMatches()) return 'SURFACE_UNPROVEN';
  if (!accountMatches()) return 'ACCOUNT_UNPROVEN';
  if (args.directProject && authBlocked()) return 'PROJECT_AUTH_SURFACE';
- if (surfaceBlocked() || (args.project && document.readyState !== 'complete')) return 'SURFACE_UNPROVEN';
+ if (directFreshSurface) {
+   if (document.readyState !== 'interactive' && document.readyState !== 'complete') return 'SURFACE_UNPROVEN';
+   if (visible('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]').some(el => {
+     const rect = el.getBoundingClientRect();
+     return rect.width > 1 && rect.height > 1 && opaqueEnough(el);
+   })) return 'SURFACE_UNPROVEN';
+ } else if (surfaceBlocked() || (args.project && document.readyState !== 'complete')) {
+   return 'SURFACE_UNPROVEN';
+ }
  const boxes = visible(composerSel);
  if (boxes.length !== 1 || boxes[0].getAttribute('aria-disabled') === 'true')
    return 'SURFACE_UNPROVEN';
  if (visible(args.stop).length) return 'GENERATION_ACTIVE';
  const box = boxes[0];
+ if (directFreshSurface) {
+   const visibleMains = visible('main');
+   let boxMain = box.closest('main');
+   if (!boxMain) {
+     for (let p = box.parentElement; p; p = p.parentElement) {
+       if (p.tagName === 'MAIN') { boxMain = p; break; }
+     }
+   }
+   if (!boxMain || !visibleMains.includes(boxMain) ||
+       boxMain.getAttribute('aria-busy') === 'true' ||
+       visible('main[aria-busy="true"]').includes(boxMain)) return 'SURFACE_UNPROVEN';
+ }
  if (args.documentClock && !editableComposer(box, !(expectText && nativeProjectDraft))) return 'SURFACE_UNPROVEN';
  const original = box.textContent || '';
  if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
- const forms = [];
- for(let p=box.parentElement;p;p=p.parentElement) if(p.tagName==='FORM') forms.push(p);
- if(forms.length !== 1) return 'SURFACE_UNPROVEN';
+ let form = null;
+ if (directFreshSurface) {
+   form = box.closest('form');
+   if (!form) {
+     for (let p = box.parentElement; p; p = p.parentElement) {
+       if (p.tagName === 'FORM') { form = p; break; }
+     }
+   }
+   if (!form) return 'SURFACE_UNPROVEN';
+ } else {
+   const forms = [];
+   for(let p=box.parentElement;p;p=p.parentElement) if(p.tagName==='FORM') forms.push(p);
+   if(forms.length !== 1) return 'SURFACE_UNPROVEN';
+   form = forms[0];
+ }
  if (args.documentClock && (
-     [...forms[0].querySelectorAll('input[type="file"]')].some(input => input.files && input.files.length) ||
+     [...form.querySelectorAll('input[type="file"]')].some(input => input.files && input.files.length) ||
      visible('form img, form video, form audio, form object, form embed, form canvas').some(
-       media => forms[0].contains(media)))) return 'DRAFT_PRESENT';
- const buttons = [...forms[0].querySelectorAll(sendSel)].filter(
+       media => form.contains(media)))) return 'DRAFT_PRESENT';
+ const buttons = [...form.querySelectorAll(sendSel)].filter(
   b => b.getClientRects().length && getComputedStyle(b).visibility === 'visible');
  if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : 'SURFACE_UNPROVEN';
- if (args.documentClock && !expectText && buttons.some(
+ if (args.documentClock && !expectText && !directFreshSurface && buttons.some(
      b => !b.disabled && b.getAttribute('aria-disabled') !== 'true')) return 'DRAFT_PRESENT';
  return {box, buttons};
 };
@@ -1882,24 +1920,43 @@ class LocalChromeDoorbellAdapter:
         chat_id_for = selection.reserved_chat_id if reserved_new_chat else selection.chat_id
         if known_url is not None and (not observe or chat_id_for(known_url) is None):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+        can_recover = (selection.direct_project and before_open is not None and capture is not None
+                       and document is None and not resume_draft and not observe and before_send is None)
+        direct_fresh_capture = can_recover and native_send and reserved_new_chat
+        direct_fresh_surface = (
+            selection.direct_project and native_send and reserved_new_chat
+            and not observe and not resume_draft
+            and (direct_fresh_capture or (before_send is not None and before_stage is not None
+                                          and document is not None and capture is None
+                                          and _attached_browser is not None and _receipt is not None))
+        )
         start_url = selection.project_url
         args = {**_ARGS, "url": start_url, "text": message, **selection.page_witness(),
                 "project": True, "standbyRefs": [], "priorRefs": list(prior_refs),
                 "reservedNewChat": reserved_new_chat, "nativeProjectSend": native_send}
+        if direct_fresh_surface:
+            args["directFreshSurface"] = True
         possible_send = False
         # Callers can retain the native listener proof across this connection.
         # New connections, tab creation, navigation, staging and Send still
         # require the complete authority check at their respective boundaries.
         check_connected = revalidate_connected or revalidate
 
+        def is_project_home_url(url: object) -> bool:
+            if direct_fresh_surface:
+                return type(url) is str and url in (start_url, start_url + "/")
+            return url == start_url
+
         def record(step: str) -> None:
             if note_step is not None:
                 note_step(step)
 
         try:
-            revalidate()
             if _attached_browser is None:
+                revalidate()
                 record("T02_CDP_CONNECT_BEGIN")
+            else:
+                check_connected()
             connection = (nullcontext(_attached_browser) if _attached_browser is not None
                           else self.inventory._browser(binding.cdp_endpoint))
             with connection as browser:
@@ -1908,6 +1965,18 @@ class LocalChromeDoorbellAdapter:
                 if len(browser.contexts) != 1:
                     return LocalUISendResult("EXACT_CHAT_CONTEXT_AMBIGUOUS")
                 context = browser.contexts[0]
+                fresh_page = None
+                fresh_target = None
+                pinned_page = (
+                    _receipt[0].page
+                    if (_receipt is not None and _attached_browser is browser
+                        and direct_fresh_surface and not direct_fresh_capture)
+                    else None
+                )
+                pinned_target = (
+                    (_receipt[0].context_id, _receipt[0].target_id)
+                    if pinned_page is not None else None
+                )
 
                 def post_send_page(page):
                     if browser.contexts != [context]:
@@ -1943,6 +2012,23 @@ class LocalChromeDoorbellAdapter:
                     if type(clock) not in (float, int) or not 0 < clock < 2**53:
                         raise ValueError("TARGET_PAGE_CHANGED")
                     if not sent:
+                        if direct_fresh_surface and url == start_url:
+                            if (browser.contexts != [context]
+                                    or not any(candidate is page for candidate in context.pages)
+                                    or not is_project_home_url(page.url)):
+                                raise ValueError("TARGET_PAGE_CHANGED")
+                            ctx_id, tgt_id, _ = self._cdp_target_info(context, page)
+                            expected_target = (fresh_target if fresh_page is page else
+                                               pinned_target if pinned_page is page else None)
+                            if expected_target is not None and (ctx_id, tgt_id) != expected_target:
+                                raise ValueError("TARGET_PAGE_CHANGED")
+                            commitment = hashlib.sha256(
+                                f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")
+                            ).hexdigest()
+                            if (not is_project_home_url(page.url) or browser.contexts != [context]
+                                    or not any(candidate is page for candidate in context.pages)):
+                                raise ValueError("TARGET_PAGE_CHANGED")
+                            return commitment, clock
                         commitment = self._surface_commitment(context, page, clock, expected_url=url)
                         if page.url != url or browser.contexts != [context]:
                             raise ValueError("TARGET_PAGE_CHANGED")
@@ -1966,9 +2052,18 @@ class LocalChromeDoorbellAdapter:
                     return commitment, clock
 
                 def new_chat_candidates(only=None):
+                    if only is not None:
+                        if not any(candidate is only for candidate in context.pages):
+                            return []
+                        if not is_project_home_url(only.url):
+                            return []
+                        identity, clock = witness(only, start_url)
+                        if identity not in unavailable_documents and (document is None or identity == document):
+                            return [(only, identity, clock)]
+                        return []
                     candidates = []
                     for candidate in context.pages:
-                        if candidate.url == start_url and (only is None or candidate is only):
+                        if is_project_home_url(candidate.url):
                             identity, clock = witness(candidate, start_url)
                             if identity not in unavailable_documents and (document is None or identity == document):
                                 candidates.append((candidate, identity, clock))
@@ -1985,6 +2080,7 @@ class LocalChromeDoorbellAdapter:
                     if reserved_new_chat and native_send and sent_page is not None:
                         identity, clock = pinned_native_witness(sent_page)
                         read_args = {**args, "documentClock": clock, "pinnedNativeReadback": True}
+                        read_args.pop("directFreshSurface", None)
                         ref = sent_page.evaluate(_EXISTING_USER_TURN, read_args)
                         if ref == "AMBIGUOUS PROJECT TURN":
                             raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
@@ -2334,33 +2430,52 @@ class LocalChromeDoorbellAdapter:
 
                 # A fresh reservation gets its own direct load. Existing Project
                 # tabs can carry SPA remnants or drafts and remain untouched.
-                fresh_page = None
-                fresh_target = None
-                can_recover = (selection.direct_project and before_open is not None and capture is not None
-                               and document is None and not resume_draft and not observe and before_send is None)
                 recovered = False
                 nav_failure = None
                 if before_open is not None:
-                    check_connected()
-                    existing = [(page, page.url) for page in context.pages]
-                    if browser.contexts != [context]:
-                        return LocalUISendResult("TARGET_PAGE_CHANGED")
-                    before_open()
-                    revalidate()
-                    if browser.contexts != [context] or existing != [(page, page.url) for page in context.pages]:
-                        return LocalUISendResult("TARGET_PAGE_CHANGED")
-                    page = context.new_page()
-                    record("T03_FRESH_TAB")
-                    if page.url != "about:blank" or browser.contexts != [context]:
-                        return LocalUISendResult("TARGET_PAGE_CHANGED")
-                    revalidate()
-                    if page.url != "about:blank" or page not in context.pages or browser.contexts != [context]:
-                        return LocalUISendResult("TARGET_PAGE_CHANGED")
-                    if can_recover:
+                    if direct_fresh_capture:
+                        if _attached_browser is None:
+                            check_connected()
+                        if browser.contexts != [context]:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        before_open()
+                        record("T03_OPENING_RESERVED")
+                        revalidate()
+                        if browser.contexts != [context]:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        record("T03_PRE_OPEN_GUARD_OK")
+                        page = context.new_page()
+                        record("T03_FRESH_TAB")
+                        revalidate()
+                        if (page.url != "about:blank"
+                                or not any(candidate is page for candidate in context.pages)
+                                or browser.contexts != [context]):
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
                         ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, page)
                         if tgt_url != "about:blank":
                             return LocalUISendResult("TARGET_PAGE_CHANGED")
                         fresh_target = (ctx_id, tgt_id)
+                    else:
+                        check_connected()
+                        existing = [(page, page.url) for page in context.pages]
+                        if browser.contexts != [context]:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        before_open()
+                        revalidate()
+                        if browser.contexts != [context] or existing != [(page, page.url) for page in context.pages]:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        page = context.new_page()
+                        record("T03_FRESH_TAB")
+                        if page.url != "about:blank" or browser.contexts != [context]:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        revalidate()
+                        if page.url != "about:blank" or page not in context.pages or browser.contexts != [context]:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        if can_recover:
+                            ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, page)
+                            if tgt_url != "about:blank":
+                                return LocalUISendResult("TARGET_PAGE_CHANGED")
+                            fresh_target = (ctx_id, tgt_id)
                     record("T04_NAVIGATION_BEGIN")
                     if selection.direct_project:
                         try:
@@ -2377,12 +2492,20 @@ class LocalChromeDoorbellAdapter:
                         record("T04_NAVIGATION_RETURNED")
                     fresh_page = page
 
-                def same_fresh_target(expected_url: str) -> bool:
-                    if (browser.contexts != [context] or fresh_page not in context.pages
-                            or fresh_page.url != expected_url):
+                def same_fresh_target(expected_url: str, *, require_cdp_url: bool = True) -> bool:
+                    url_ok = (fresh_page.url == expected_url if expected_url == "about:blank"
+                              else is_project_home_url(fresh_page.url))
+                    if (browser.contexts != [context]
+                            or not any(candidate is fresh_page for candidate in context.pages)
+                            or not url_ok):
                         return False
                     ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, fresh_page)
-                    return (ctx_id, tgt_id) == fresh_target and tgt_url == expected_url
+                    if (ctx_id, tgt_id) != fresh_target:
+                        return False
+                    if not require_cdp_url:
+                        return True
+                    return (tgt_url == expected_url if expected_url == "about:blank"
+                            else is_project_home_url(tgt_url))
 
                 def recovery_hold(code: str) -> LocalUISendResult:
                     return LocalUISendResult(code if code in {
@@ -2425,11 +2548,13 @@ class LocalChromeDoorbellAdapter:
                 already_checked_ready = None
                 if nav_failure is not None:
                     revalidate()
-                    if browser.contexts != [context] or fresh_page not in context.pages:
+                    if browser.contexts != [context] or not any(candidate is fresh_page for candidate in context.pages):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     current_url = fresh_page.url
                     ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, fresh_page)
-                    if (ctx_id, tgt_id) != fresh_target or tgt_url != current_url:
+                    url_matches_cdp = (tgt_url == current_url or (
+                        is_project_home_url(current_url) and is_project_home_url(tgt_url)))
+                    if (ctx_id, tgt_id) != fresh_target or not url_matches_cdp:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     if current_url == "about:blank":
                         blank_clock = fresh_page.evaluate(_DOCUMENT_CLOCK)
@@ -2439,7 +2564,7 @@ class LocalChromeDoorbellAdapter:
                         hold = attempt_recovery("blank", blank_clock)
                         if hold is not None:
                             return hold
-                    elif current_url == start_url:
+                    elif is_project_home_url(current_url):
                         matching = new_chat_candidates(fresh_page)
                         if len(matching) != 1:
                             return LocalUISendResult("PROJECT_SURFACE_AMBIGUOUS" if matching
@@ -2466,15 +2591,25 @@ class LocalChromeDoorbellAdapter:
                         return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
 
                 def acquire_surface(*, require_fresh: bool = False):
+                    target_page = fresh_page if fresh_page is not None else pinned_page
                     if fresh_page is not None:
-                        if require_fresh and (browser.contexts != [context] or fresh_page not in context.pages):
+                        if (require_fresh and (browser.contexts != [context]
+                                               or not any(candidate is fresh_page for candidate in context.pages))):
                             return None, LocalUISendResult("TARGET_PAGE_CHANGED")
-                        if fresh_page.url != start_url or fresh_page not in context.pages:
+                        if (not is_project_home_url(fresh_page.url)
+                                or not any(candidate is fresh_page for candidate in context.pages)):
                             return None, LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
-                        if require_fresh and not same_fresh_target(start_url):
+                        if require_fresh and not same_fresh_target(start_url, require_cdp_url=not direct_fresh_capture):
                             return None, LocalUISendResult("TARGET_PAGE_CHANGED")
-                    found = new_chat_candidates(fresh_page)
+                    elif pinned_page is not None:
+                        if (browser.contexts != [context]
+                                or not any(candidate is pinned_page for candidate in context.pages)
+                                or not is_project_home_url(pinned_page.url)):
+                            return None, LocalUISendResult("TARGET_PAGE_CHANGED")
+                    found = new_chat_candidates(target_page)
                     if len(found) != 1:
+                        if pinned_page is not None:
+                            return None, LocalUISendResult("TARGET_PAGE_CHANGED")
                         return None, LocalUISendResult(
                             "PROJECT_SURFACE_AMBIGUOUS" if found else "PROJECT_SURFACE_UNVERIFIED")
                     candidate, cand_identity, cand_clock = found[0]
@@ -2494,7 +2629,8 @@ class LocalChromeDoorbellAdapter:
                     (revalidate if effect else check_connected)()
                     if native_send:
                         # Once pinned, recheck only that target in this context.
-                        if (page not in context.pages or page.url != start_url
+                        if (not any(candidate is page for candidate in context.pages)
+                                or not is_project_home_url(page.url)
                                 or witness(page, start_url) != (identity, clock)):
                             raise ValueError("TARGET_PAGE_CHANGED")
                     elif new_chat_candidates(fresh_page) != [(page, identity, clock)]:
@@ -2577,7 +2713,9 @@ class LocalChromeDoorbellAdapter:
                         if not isinstance(exc, PlaywrightTimeoutError):
                             raise
                     try:
-                        if page not in context.pages or browser.contexts != [context] or page.url != start_url:
+                        if (not any(candidate is page for candidate in context.pages)
+                                or browser.contexts != [context]
+                                or not is_project_home_url(page.url)):
                             return LocalUISendResult("TARGET_PAGE_CHANGED")
                         status = page.evaluate(_PROJECT_NATIVE_READY_STATUS, args)
                     except Exception:

@@ -237,7 +237,7 @@ def parse_event(event, mode):
     if mode == "read":
         if operation in (_A10_READINESS, _CLEAN_1270_FORENSIC_READ, _SUPERVISOR_CONFIG_PROBE,
                          _SUPERVISOR_TASK_PROBE, _WAKEHUB_OPERATIONAL_SNAPSHOT):
-            if params:
+            if (not _wake_snapshot_params_valid(params) if operation == _WAKEHUB_OPERATIONAL_SNAPSHOT else bool(params)):
                 deny("INVALID_PARAMETERS")
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
@@ -10038,6 +10038,9 @@ _WAKE_EFFECTS = ("UNPROVEN", "CREATE_FENCE", "TARGET_BOUND", "SEND_FENCE", "USER
 _WAKE_RECENT_LIMIT = 5
 _WAKE_SCAN_LIMIT = 32
 _WAKE_EVENT_LIMIT = 8
+_WAKE_INVENTORY_LIMIT = 5
+_WAKE_INVENTORY_SOURCE_LIMIT = 2
+_WAKE_PUBLIC_INT_MAX = 2**53 - 1
 _WAKE_RECORD_LIMIT = 1_048_576  # Retained reservations can contain up to 8192 prior refs.
 _WAKE_TABLES = (
     "project_wakes", "decision_demands", "continuity_packets", "decision_proposals",
@@ -10134,7 +10137,7 @@ def _wake_project_journal_path(runtime, acquisition, root, local, sid):
     return _wake_project_runtime(runtime, acquisition, root, local, sid).journal.path
 
 
-def _wake_correlated_event(db, runtime, coverage):
+def _wake_correlated_event(db, runtime, coverage, *, inventory=False):
     row = db.execute(
         "SELECT events.rowid, source_identities.event_key, events.source_sha, source_identities.identity, "
         "CASE WHEN length(CAST(record AS BLOB)) <= ? THEN record END, "
@@ -10177,8 +10180,20 @@ def _wake_correlated_event(db, runtime, coverage):
         attempt = {}
     agy_code = attempt.get("code", reason)
     agy = _wake_agy_outcome(runtime, agy_code)
+    extra = {}
+    if inventory:
+        identity = coverage.identity
+        if identity.kind == runtime._WORKFLOW_COMPLETED and (
+                runtime.digest(proof) != coverage.payload_sha256 or
+                (proof["repository_id"], proof["run_id"], proof["run_attempt"]) !=
+                (identity.repository_id, identity.object_id, identity.attempt)):
+            deny("UNCORRELATED")
+        extra = {"kind": identity.kind, "object_id": identity.object_id, "attempt": identity.attempt}
+        if not (0 < identity.object_id <= _WAKE_PUBLIC_INT_MAX and
+                (identity.attempt is None or 0 < identity.attempt <= _WAKE_PUBLIC_INT_MAX)):
+            deny("UNCORRELATED")
     return order, {
-        "event_key": coverage.event_key, "source_sha": sha, "state": status,
+        **extra, "event_key": coverage.event_key, "source_sha": sha, "state": status,
         "reason": reason if reason in _WAKE_EVENT_REASONS or
         _wake_agy_outcome(runtime, reason) != "NOT_OBSERVED" else None,
         "ef02_action_state": action_state, "agy": agy,
@@ -10264,7 +10279,174 @@ def _wake_reservation_links(db, runtime, tables, row, events, deadline):
     return packet
 
 
-def _wake_read_journal(db, runtime, section, events, deadline, diagnostic):
+
+def _wake_snapshot_params_valid(params):
+    return type(params) is dict and (not params or (
+        params.keys() == {"reservation_before"}
+        and _wake_count(params["reservation_before"], _WAKE_PUBLIC_INT_MAX)))
+
+
+def _wake_empty_inventory(before):
+    return {
+        "status": "UNAVAILABLE", "before": before, "next_before": None,
+        "watermark_verified": False, "clear_through": None, "clear_approval_comment_id": None,
+        "demand_high_watermark": None, "unreserved_eligible": None, "rows": [],
+    }
+
+
+def _wake_inventory_page(db, runtime, tables, before, deadline):
+    """One read-only keyset page, in the same transaction as its clear watermark.
+
+    A row is never discarded because its phase, linkage or origin is malformed.
+    No URL, raw payload, local path, draft, or private turn is exported.
+    """
+    page = _wake_empty_inventory(before)
+    if "project_wakes" not in tables:
+        return page
+    demand_available = "decision_demands" in tables
+    if demand_available:
+        try:
+            marker = runtime._saved_standing_cursor(db).get("clear")
+            high, = db.execute("SELECT COALESCE(MAX(rowid),0) FROM decision_demands").fetchone()
+            through = marker["through"] if marker else None
+            if (not _wake_count(high, _WAKE_PUBLIC_INT_MAX) or
+                    (through is not None and not _wake_count(through, _WAKE_PUBLIC_INT_MAX))):
+                deny("UNCORRELATED")
+            eligible = runtime._unreserved_project_demands(db, True, through=through, project_only=True)
+            page.update(watermark_verified=True, clear_through=through,
+                        clear_approval_comment_id=marker["approval_comment_id"] if marker else None,
+                        demand_high_watermark=high, unreserved_eligible=eligible.fetchone() is not None)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            pass
+    # A cursor of 0 is the first page; subsequent pages are strictly older.
+    demand_column = "d.rowid" if demand_available else "NULL"
+    join = " LEFT JOIN decision_demands d USING(decision_id)" if demand_available else ""
+    rows = db.execute(
+        "SELECT w.rowid,w.decision_id,w.packet_id,w.chat_id,"
+        "CASE WHEN length(CAST(w.record AS BLOB)) <= ? THEN w.record END," + demand_column
+        + " FROM project_wakes w" + join
+        + " WHERE (?=0 OR w.rowid<?) ORDER BY w.rowid DESC LIMIT ?",
+        (_WAKE_RECORD_LIMIT, before, before, _WAKE_INVENTORY_LIMIT + 1),
+    ).fetchall()
+    for rowid, decision_id, packet_id, chat_id, raw, demand_rowid in rows[:_WAKE_INVENTORY_LIMIT]:
+        if time.monotonic() >= deadline:
+            return _wake_empty_inventory(before)
+        if (not _wake_count(rowid, _WAKE_PUBLIC_INT_MAX) or not rowid
+                or demand_rowid is not None and (not _wake_count(demand_rowid, _WAKE_PUBLIC_INT_MAX) or not demand_rowid)):
+            return _wake_empty_inventory(before)
+        row = {
+            "rowid": rowid, "demand_rowid": demand_rowid,
+            "decision_id": decision_id if _wake_hex(decision_id, 64) else None,
+            "packet_id": packet_id if _wake_hex(packet_id, 64) else None,
+            "phase": None, "opening": None, "native_staging": None, "document_present": None,
+            "turn_ref_present": None, "correlation": "UNAVAILABLE", "coverage_count": None, "sources": [],
+        }
+        page["rows"].append(row)
+        try:
+            saved = runtime._ProjectReservation.read(raw, chat_id)
+            row.update(phase=saved.phase, opening=saved.opening, native_staging=saved.native_staging,
+                       document_present=saved.document is not None, turn_ref_present=saved.turn_ref is not None)
+        except (ValueError, TypeError, KeyError, RecursionError, Denied):
+            row["correlation"] = "MALFORMED"
+            continue
+        if not {"decision_demands", "continuity_packets", "execution_source_events",
+                "source_identities", "events"} <= tables:
+            continue
+        try:
+            if row["decision_id"] is None or row["packet_id"] is None:
+                deny("UNCORRELATED")
+            demand = runtime.Journal._read_decision_demand(db, decision_id)
+            packet = runtime.Journal._read_continuity_packet(db, packet_id)
+            if demand is None or packet is None:
+                row["correlation"] = "MISSING"
+                continue
+            if (packet.decision_id, packet.execution_id) != (decision_id, demand.execution_id):
+                deny("UNCORRELATED")
+            row["coverage_count"] = len(demand.coverage)
+            for coverage in demand.coverage[:_WAKE_INVENTORY_SOURCE_LIMIT]:
+                found = _wake_correlated_event(db, runtime, coverage, inventory=True)
+                if found is None:
+                    continue
+                _, event = found
+                row["sources"].append({key: event[key] for key in (
+                    "kind", "object_id", "attempt", "event_key", "source_sha", "state", "reason",
+                    "ef02_action_state")})
+            row["correlation"] = ("MATCHED" if row["coverage_count"] and
+                                  row["coverage_count"] == len(row["sources"]) else "UNAVAILABLE")
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError, Denied):
+            row["correlation"] = "UNCORRELATED"
+    if time.monotonic() >= deadline:
+        return _wake_empty_inventory(before)
+    page["next_before"] = page["rows"][-1]["rowid"] if len(rows) > _WAKE_INVENTORY_LIMIT else None
+    page["status"] = "OBSERVED"
+    return page
+
+
+def _valid_wake_inventory(page, runtime):
+    def public_int(value, *, zero=False):
+        return _wake_count(value, _WAKE_PUBLIC_INT_MAX) and (zero or value > 0)
+    if (type(page) is not dict or page.keys() != _wake_empty_inventory(0).keys()
+            or page["status"] not in ("OBSERVED", "UNAVAILABLE")
+            or not public_int(page["before"], zero=True) or type(page["watermark_verified"]) is not bool
+            or type(page["rows"]) is not list or len(page["rows"]) > _WAKE_INVENTORY_LIMIT):
+        return False
+    if page["status"] == "UNAVAILABLE":
+        return page == _wake_empty_inventory(page["before"])
+    if page["watermark_verified"]:
+        if (not public_int(page["demand_high_watermark"], zero=True)
+                or type(page["unreserved_eligible"]) is not bool
+                or (page["clear_through"] is None) != (page["clear_approval_comment_id"] is None)
+                or page["clear_through"] is not None and (
+                    not public_int(page["clear_through"], zero=True)
+                    or not public_int(page["clear_approval_comment_id"]))):
+            return False
+    elif any(page[k] is not None for k in ("clear_through", "clear_approval_comment_id",
+                                          "demand_high_watermark", "unreserved_eligible")):
+        return False
+    last = page["before"] or (_WAKE_PUBLIC_INT_MAX + 1)
+    keys = {"rowid", "demand_rowid", "decision_id", "packet_id", "phase", "opening", "native_staging",
+            "document_present", "turn_ref_present", "correlation", "coverage_count", "sources"}
+    agy_codes = (runtime._AGY_HISTORICAL_STANDBY | runtime._AGY_HOLDS | runtime._AGY_UNCERTAIN
+                 | {"AGY_USER_TURN_UNPROVEN"})
+    for row in page["rows"]:
+        if (type(row) is not dict or row.keys() != keys or not public_int(row["rowid"])
+                or row["rowid"] >= last or row["demand_rowid"] is not None and not public_int(row["demand_rowid"])
+                or any(row[k] is not None and not _wake_hex(row[k], 64) for k in ("decision_id", "packet_id"))
+                or row["phase"] is not None and row["phase"] not in _WAKE_PHASES
+                or row["correlation"] not in _WAKE_CORRELATION_STATES
+                or row["coverage_count"] is not None and not public_int(row["coverage_count"], zero=True)
+                or type(row["sources"]) is not list or len(row["sources"]) > _WAKE_INVENTORY_SOURCE_LIMIT
+                or len(row["sources"]) > (row["coverage_count"] or 0)):
+            return False
+        flags = ("opening", "native_staging", "document_present", "turn_ref_present")
+        if (any(type(row[k]) is not bool if row["phase"] is not None else row[k] is not None for k in flags)
+                or row["phase"] is not None and (row["turn_ref_present"] != (row["phase"] == "UI_TURN_OBSERVED")
+                    or row["native_staging"] and not row["document_present"])
+                or row["correlation"] == "MATCHED" and (
+                    row["phase"] is None or row["decision_id"] is None or row["packet_id"] is None
+                    or row["demand_rowid"] is None or not row["coverage_count"]
+                    or row["coverage_count"] != len(row["sources"]))):
+            return False
+        for source in row["sources"]:
+            if (type(source) is not dict or source.keys() != {"kind", "object_id", "attempt", "event_key",
+                    "source_sha", "state", "reason", "ef02_action_state"}
+                    or source["kind"] not in (runtime._ISSUE, runtime._EF02, runtime._WORKFLOW_COMPLETED)
+                    or not public_int(source["object_id"])
+                    or (source["attempt"] is not None if source["kind"] == runtime._ISSUE
+                        else not public_int(source["attempt"]))
+                    or not _wake_hex(source["event_key"], 64) or not _wake_hex(source["source_sha"], 40)
+                    or source["state"] not in _WAKE_EVENT_STATES
+                    or source["reason"] is not None and (type(source["reason"]) is not str or
+                        source["reason"] not in _WAKE_EVENT_REASONS and source["reason"] not in agy_codes)
+                    or source["ef02_action_state"] is not None and (
+                        source["kind"] != runtime._EF02 or source["ef02_action_state"] not in runtime.FINAL_ACTION_STATUSES)):
+                return False
+        last = row["rowid"]
+    return (page["next_before"] is None or (public_int(page["next_before"])
+            and len(page["rows"]) == _WAKE_INVENTORY_LIMIT and page["next_before"] == last))
+
+
+def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, reservation_before=None):
     if (db.execute("PRAGMA application_id").fetchone() != (runtime._APP_ID,) or
             db.execute("PRAGMA user_version").fetchone() not in ((2,), (3,))):
         section["status"] = "UNSUPPORTED"
@@ -10284,6 +10466,9 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic):
     if section["tables"]["project_wakes"] == "UNSUPPORTED":
         section["status"] = "UNSUPPORTED"
     if "project_wakes" not in tables:
+        return
+    if reservation_before is not None:
+        section["reservation_inventory"] = _wake_inventory_page(db, runtime, tables, reservation_before, deadline)
         return
     summary = section["unresolved"]
     recent = db.execute(
@@ -10340,7 +10525,7 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic):
             break
 
 
-def _wake_observe_journal(runtime, path, root, sid, observed_at_ms):
+def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservation_before=None):
     section = _wake_journal_section("OBSERVED")
     events = []
     diagnostic = runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
@@ -10377,8 +10562,8 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms):
                 db.execute("PRAGMA query_only=ON")
                 db.execute("PRAGMA temp_store=MEMORY")
                 db.execute("BEGIN")
-                _wake_read_journal(db, runtime, section, events, deadline, diagnostic)
-                if diagnostic is not None and section["project_diagnostic"] is None:
+                _wake_read_journal(db, runtime, section, events, deadline, diagnostic, reservation_before=reservation_before)
+                if reservation_before is None and diagnostic is not None and section["project_diagnostic"] is None:
                     runtime._project_wake_diagnostic_log("FROZEN_IDENTITY_NOT_OBSERVED")
     except FileNotFoundError:
         return _wake_journal_section("ABSENT")
@@ -10474,7 +10659,7 @@ def _wake_ef02_observation(local):
     return result
 
 
-def _collect_wakehub_operational_snapshot(issue_number, source_sha):
+def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservation_before=None):
     """Phase A collector. The protected dispatcher must verify custody before calling."""
     from ai_commerce.hostops_v3.contract import Denied as OwnerDenied
     from ai_commerce.hostops_v3.security import windows_identity
@@ -10504,7 +10689,11 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha):
         if sid and not elevated:
             local = acquisition._native_local_app_data()
             path = _wake_project_journal_path(runtime, acquisition, root, local, sid)
-            snapshot["journal"] = _wake_observe_journal(runtime, path, root, sid, snapshot["observed_at_ms"])
+            if reservation_before is None:
+                snapshot["journal"] = _wake_observe_journal(runtime, path, root, sid, snapshot["observed_at_ms"])
+            else:
+                snapshot["journal"] = _wake_observe_journal(runtime, path, root, sid, snapshot["observed_at_ms"],
+                                                            reservation_before=reservation_before)
     except (OSError, ValueError, TypeError, KeyError, Denied, OwnerDenied, RecursionError):
         pass
     try:
@@ -10516,6 +10705,8 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha):
     except (OSError, ValueError, Denied, subprocess.TimeoutExpired):
         pass
     snapshot["ef02"] = _wake_ef02_observation(local)
+    if reservation_before is not None:
+        snapshot["journal"].setdefault("reservation_inventory", _wake_empty_inventory(reservation_before))
     _trim_wakehub_operational_snapshot(result)
     return _validate_wakehub_operational_snapshot(result)
 
@@ -10629,6 +10820,10 @@ def _validate_wakehub_operational_snapshot(receipt):
             },
         },
     }
+    if (type(receipt) is dict and type(receipt.get("wakehub_snapshot")) is dict
+            and type(receipt["wakehub_snapshot"].get("journal")) is dict
+            and "reservation_inventory" in receipt["wakehub_snapshot"]["journal"]):
+        receipt_spec["wakehub_snapshot"]["journal"]["reservation_inventory"] = lambda page: _valid_wake_inventory(page, runtime)
     if not matches(receipt, receipt_spec) or not receipt.keys() <= _WAKEHUB_SNAPSHOT_FIELDS:
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     snapshot = receipt["wakehub_snapshot"]
@@ -10708,7 +10903,7 @@ def perform(request):
     op = request["operation"]
     params = request["parameters"]
     if op == _WAKEHUB_OPERATIONAL_SNAPSHOT:
-        if type(params) is not dict or params:
+        if not _wake_snapshot_params_valid(params):
             deny("INVALID_PARAMETERS")
         deny("PROTECTED_HOSTOPS_ONLY")
     if op == _A10_READINESS:
@@ -10961,9 +11156,14 @@ def _run_personal_operation(args, receipt_files):
                 deny("PUBLIC_TRANSPORT_GAP")
             try:
                 observed = _validate_wakehub_operational_snapshot(
-                    _collect_wakehub_operational_snapshot(request["issue_number"], binding["source_sha"])
+                    _collect_wakehub_operational_snapshot(request["issue_number"], binding["source_sha"],
+                        **request["parameters"])
                 )
             except Denied:
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+            inventory = observed["wakehub_snapshot"]["journal"].get("reservation_inventory")
+            if ((inventory is None) != (not request["parameters"]) or
+                    inventory is not None and inventory["before"] != request["parameters"]["reservation_before"]):
                 deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
             if any(observed[key] != binding[key] for key in observed.keys() & binding.keys()):
                 deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
