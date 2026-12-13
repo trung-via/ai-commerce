@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import datetime, timezone
+import copy
 import faulthandler
 import hashlib
 import hmac
