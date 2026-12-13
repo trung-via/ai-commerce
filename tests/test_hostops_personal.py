@@ -2725,6 +2725,23 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
                 collected = self.collect(owner)
                 validated = hostops._validate_wakehub_operational_snapshot(collected)
                 self.assertEqual(validated["wakehub_snapshot"]["journal"]["project_diagnostic"], typed)
+        for preflight_status, steps in (
+            ("HOLD", {"T02_CDP_CONNECTED": 5100}),
+            ("TARGET_PAGE_CHANGED", {"T02_CDP_CONNECTED": 100, "T03_OPENING_RESERVED": 120}),
+            ("PROJECT_CDP_UNAVAILABLE", {"T02_CDP_CONNECTED": 100, "T03_OPENING_RESERVED": 120,
+                                         "T03_PRE_OPEN_GUARD_OK": 150}),
+            ("CHROME_OBSERVATION_CHANGED", {"T02_CDP_CONNECTED": 100, "T03_OPENING_RESERVED": 120}),
+            ("PROJECT_AUTH_SURFACE", {"T02_CDP_CONNECTED": 100, "T03_OPENING_RESERVED": 120,
+                                      "T03_PRE_OPEN_GUARD_OK": 150, "T03_FRESH_TAB": 200}),
+            ("DRAFT_PRESENT", {"T02_CDP_CONNECTED": 100, "T03_FRESH_TAB": 200}),
+        ):
+            typed_pre = copy.deepcopy(evidence)
+            typed_pre["agy"] = None
+            typed_pre["phases"] = {"PREFLIGHT": {"observed_at_ms": now, "status": preflight_status, "elapsed_ms": steps}}
+            path.write_text(json.dumps(typed_pre), encoding="ascii")
+            with self.subTest(typed_preflight_status=preflight_status):
+                validated = hostops._validate_wakehub_operational_snapshot(self.collect(owner))
+                self.assertEqual(validated["wakehub_snapshot"]["journal"]["project_diagnostic"], typed_pre)
         for label, bad_phase, bad_status, bad_steps in (
             ("duplicate-click-outcome", "NATIVE_SEND", "PROJECT_NATIVE_CLICK_TIMEOUT",
              {"T08_CLICK_RETURNED": 100, "T08_CLICK_TIMEOUT": 10100}),
@@ -2736,6 +2753,12 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
              {"T05_COMPOSER_READY": 12, "T08_CLICK_TIMEOUT": 10100}),
             ("click-status-in-readback", "READBACK", "PROJECT_NATIVE_CLICK_TIMEOUT",
              {"T05_COMPOSER_READY": 12}),
+            ("unknown-preflight-status", "PREFLIGHT", "PRIVATE_PREFLIGHT_REASON",
+             {"T02_CDP_CONNECTED": 12}),
+            ("preflight-only-status-in-readback", "READBACK", "PROJECT_AUTH_SURFACE",
+             {"T05_COMPOSER_READY": 12}),
+            ("pre-open-step-in-send", "NATIVE_SEND", "RETURNED", {"T03_OPENING_RESERVED": 12}),
+            ("pre-open-guard-step-in-close", "TAB_CLOSE", "CLOSED", {"T03_PRE_OPEN_GUARD_OK": 12}),
             ("unknown-click-status", "NATIVE_SEND", "PROJECT_NATIVE_CLICK_ARBITRARY",
              {"T08_CLICK_CALL": 100, "T08_CLICK_ERROR": 250}),
             ("unknown-close-status", "TAB_CLOSE", "PROJECT_TAB_ARBITRARY", {}),

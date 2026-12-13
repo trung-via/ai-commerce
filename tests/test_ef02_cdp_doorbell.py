@@ -910,9 +910,11 @@ def test_project_fresh_capture_adaptive_recovery_adapter_flows(
     assert context.pages == [old1, old2, fresh]
     assert (old1.draft, old2.draft) == ("historical tab", "historical tab")
     assert set(steps) <= {
-        "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED", "T03_FRESH_TAB",
+        "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED",
+        "T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB",
         "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "T05_COMPOSER_READY",
     }
+    assert steps.index("T03_OPENING_RESERVED") < steps.index("T03_PRE_OPEN_GUARD_OK") < steps.index("T03_FRESH_TAB")
     assert ("T05_COMPOSER_READY" in steps) == (expected_code == "READY")
     if expected_captures:
         expected_identity = hashlib.sha256(
@@ -921,6 +923,447 @@ def test_project_fresh_capture_adaptive_recovery_adapter_flows(
         assert captured[0] == doorbell.LocalUISurface(expected_identity, expected_clock, ())
     if case == "nav-timeout-already-ready":
         assert fresh.probes == 0
+
+
+@pytest.mark.parametrize("case", [
+    "other-tab-navigates-in-before-open",
+    "other-tab-added-in-revalidate",
+    "other-tab-closed-in-revalidate",
+    "trailing-slash-and-lagging-cdp-url-pinned-stage",
+    "context-changed-before-open",
+    "context-changed-before-new-page",
+    "revalidate-stopped-before-new-page",
+    "new-page-exception-no-retry",
+    "new-page-not-blank",
+    "new-page-cdp-not-blank",
+    "post-nav-wrong-query",
+    "post-nav-wrong-origin",
+    "legacy-non-direct-still-rejects-tab-churn",
+])
+def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail_closed_custody(monkeypatch, case):
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None))
+    direct = case != "legacy-non-direct-still-rejects-tab-churn"
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID if direct else "g-p-fixture")
+    binding = ResolvedBinding(BIND.route_id, BIND.generation, selection.project_url, BIND.cdp_endpoint)
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\nDirect flat fixture"
+    payload = hashlib.sha256(message.encode("ascii")).hexdigest() if direct else None
+
+    class UntouchedTab:
+        def __init__(self, initial_url, *, forbid_url=False):
+            self._url = initial_url
+            self._forbid_url = forbid_url
+            self.draft = "unrelated owner tab"
+
+        @property
+        def url(self):
+            if self._forbid_url:
+                raise AssertionError("direct fresh capture/stage must not inspect unrelated tab URLs")
+            return self._url
+
+        @url.setter
+        def url(self, value):
+            self._url = value
+
+        def evaluate(self, *_args, **_kwargs):
+            raise AssertionError("unrelated tab must never be evaluated")
+
+    other1 = UntouchedTab("https://chatgpt.com/c/unrelated", forbid_url=direct)
+    other2 = UntouchedTab(selection.project_url, forbid_url=direct)
+    opens, reservations, captured, steps, trace = [], [], [], [], []
+    fresh_tabs = []
+
+    class FreshPage:
+        url = "about:blank"
+        clock = 3100
+        target_id = "a" * 32
+        context_id = "b" * 32
+        gotos = 0
+        cdp_url = None
+        staged = False
+        clicked = False
+
+        def goto(self, url, *, wait_until, timeout):
+            assert url == selection.project_url
+            self.gotos += 1
+            if case == "trailing-slash-and-lagging-cdp-url-pinned-stage":
+                self.url = url + "/"
+                self.cdp_url = "about:blank"
+            elif case == "post-nav-wrong-query":
+                self.url = url + "?extra=1"
+            elif case == "post-nav-wrong-origin":
+                self.url = url.replace("chatgpt.com", "evil.example")
+            else:
+                self.url = url
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._CHECK:
+                assert args.get("directFreshSurface") is True
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                self.staged = True
+                trace.append("insert")
+                return True
+            if script == doorbell._READY:
+                return self.staged
+            if script == doorbell._EXISTING_USER_TURN:
+                assert "directFreshSurface" not in args
+                return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.clicked else False
+            raise AssertionError("unexpected script")
+
+        def wait_for_function(self, script, *, arg, **_):
+            assert script == doorbell._READY and self.evaluate(script, arg) is True
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON and args.get("directFreshSurface") is True
+
+            class SendButton:
+                def evaluate(self, s, a):
+                    assert s == doorbell._PROJECT_NATIVE_BUTTON_CURRENT and a.get("directFreshSurface") is True
+                    return True
+
+                def click(self, *, timeout):
+                    fresh.clicked = True
+                    trace.append("click")
+
+            return SimpleNamespace(as_element=lambda: SendButton())
+
+    fresh = FreshPage()
+
+    def new_page():
+        trace.append("new_page")
+        opens.append(fresh)
+        if case == "new-page-exception-no-retry":
+            raise RuntimeError("private new_page failure https://chatgpt.com/secret")
+        if case == "new-page-not-blank":
+            fresh.url = "https://chatgpt.com/other"
+        if case == "new-page-cdp-not-blank":
+            fresh.cdp_url = "https://chatgpt.com/other"
+        context.pages.append(fresh)
+        return fresh
+
+    def session(candidate):
+        assert candidate is fresh
+        info = {
+            "type": "page", "targetId": candidate.target_id, "browserContextId": candidate.context_id,
+            "url": candidate.cdp_url if candidate.cdp_url is not None else candidate.url,
+        }
+        return SimpleNamespace(send=lambda method: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=[other1, other2], new_page=new_page, new_cdp_session=session)
+    attached = SimpleNamespace(contexts=[context], is_connected=lambda: True)
+
+    @contextmanager
+    def browser(endpoint):
+        assert endpoint == BIND.cdp_endpoint
+        yield attached
+
+    def before_open():
+        reservations.append("opening")
+        trace.append("before_open")
+        if case in ("other-tab-navigates-in-before-open", "legacy-non-direct-still-rejects-tab-churn"):
+            other1._url = "https://chatgpt.com/c/navigated-elsewhere"
+        if case == "context-changed-before-new-page":
+            attached.contexts.append(SimpleNamespace(pages=[]))
+
+    def revalidate():
+        trace.append("full")
+        if reservations and not opens:
+            if case == "other-tab-added-in-revalidate":
+                context.pages.append(UntouchedTab("https://chatgpt.com/c/new-human-tab", forbid_url=True))
+            elif case == "other-tab-closed-in-revalidate":
+                context.pages.remove(other2)
+            elif case == "revalidate-stopped-before-new-page":
+                raise ValueError("SUPERVISOR_STOPPED")
+
+    def revalidate_connected():
+        trace.append("connected")
+        if case == "context-changed-before-open":
+            attached.contexts.append(SimpleNamespace(pages=[]))
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, inventory=SimpleNamespace(_browser=browser))
+    kwargs = dict(
+        binding=binding, selection=selection, message=message,
+        revalidate=revalidate, revalidate_connected=revalidate_connected,
+        capture=captured.append, before_open=before_open, note_step=steps.append,
+    )
+    if direct:
+        kwargs.update(reserved_payload_sha256=payload, native_send=True,
+                      _attached_browser=attached, _fresh_tab=fresh_tabs.append)
+
+    result = adapter.project_decision_ui(**kwargs)
+    assert (other1.draft, other2.draft) == ("unrelated owner tab", "unrelated owner tab")
+
+    if case in ("other-tab-navigates-in-before-open", "other-tab-added-in-revalidate",
+                "other-tab-closed-in-revalidate", "trailing-slash-and-lagging-cdp-url-pinned-stage"):
+        assert result.code == "READY" and not result.staged
+        assert len(reservations) == 1 and len(opens) == 1 and fresh.gotos == 1 and len(captured) == 1
+        assert steps.index("T03_OPENING_RESERVED") < steps.index("T03_PRE_OPEN_GUARD_OK") < steps.index("T03_FRESH_TAB")
+        assert trace[:5] == ["connected", "before_open", "full", "new_page", "full"]
+        if case == "trailing-slash-and-lagging-cdp-url-pinned-stage":
+            assert len(fresh_tabs) == 1 and fresh_tabs[0].page is fresh
+            stage_trace = []
+            send_result = adapter.project_decision_ui(
+                binding=binding, selection=selection, message=message,
+                revalidate=lambda: stage_trace.append("full"),
+                revalidate_connected=lambda: stage_trace.append("connected"),
+                before_stage=lambda: stage_trace.append("before_stage"),
+                before_send=lambda: stage_trace.append("before_send"),
+                document=captured[0].document, reserved_payload_sha256=payload,
+                native_send=True, _attached_browser=attached,
+                _receipt=(fresh_tabs[0], lambda _status: None),
+            )
+            assert send_result.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED and send_result.staged
+            assert stage_trace[0] == "connected" and "full" not in stage_trace[:stage_trace.index("before_stage")]
+            assert stage_trace[stage_trace.index("before_stage") + 1] == "full"
+            assert stage_trace[stage_trace.index("before_send") + 1] == "full"
+    elif case == "context-changed-before-open":
+        assert result.code == "TARGET_PAGE_CHANGED" and not reservations and not opens
+    elif case == "context-changed-before-new-page":
+        assert result.code == "TARGET_PAGE_CHANGED" and len(reservations) == 1 and not opens
+        assert "T03_OPENING_RESERVED" in steps and "T03_PRE_OPEN_GUARD_OK" not in steps
+    elif case == "revalidate-stopped-before-new-page":
+        assert result.code == "SUPERVISOR_STOPPED" and len(reservations) == 1 and not opens
+        assert "T03_OPENING_RESERVED" in steps and "T03_PRE_OPEN_GUARD_OK" not in steps
+    elif case == "new-page-exception-no-retry":
+        assert result.code == "PROJECT_CDP_UNAVAILABLE" and len(reservations) == 1 and len(opens) == 1
+        assert "T03_PRE_OPEN_GUARD_OK" in steps and "T03_FRESH_TAB" not in steps and fresh.gotos == 0
+    elif case in ("new-page-not-blank", "new-page-cdp-not-blank"):
+        assert result.code == "TARGET_PAGE_CHANGED" and len(reservations) == 1 and len(opens) == 1 and fresh.gotos == 0
+    elif case in ("post-nav-wrong-query", "post-nav-wrong-origin"):
+        assert result.code == "PROJECT_SURFACE_UNVERIFIED" and len(captured) == 0 and fresh.gotos == 1
+    elif case == "legacy-non-direct-still-rejects-tab-churn":
+        assert result.code == "TARGET_PAGE_CHANGED" and len(reservations) == 1 and not opens
+
+
+def test_direct_project_fresh_dom_semantics():
+    """Execute production _GUARD scripts in Node.js for direct fresh surface rules and legacy isolation."""
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    program = r"""
+const check = eval(input.check), insert = eval(input.insert), ready = eval(input.ready);
+const nativeButton = eval(input.nativeButton), nativeStatus = eval(input.nativeStatus);
+const refs = eval(input.refs);
+
+Object.assign(args, input.directProject);
+args.project = true;
+args.nativeProjectSend = true;
+args.reservedNewChat = true;
+args.directFreshSurface = true;
+args.url = location.href = args.projectHome;
+forbidSidebar = true;
+forbidAccountLookup = true;
+roles = [];
+ids = [];
+bubbles = [];
+
+const outerForm = {tagName: 'FORM', parentElement: main, querySelectorAll: () => [], contains: () => false};
+const innerForm = {
+  tagName: 'FORM',
+  parentElement: outerForm,
+  querySelectorAll: selector => selector === args.send ? buttons : attachments,
+  contains: el => mediaNodes.includes(el),
+};
+let mediaNodes = [];
+let inMain = main;
+let owningForm = innerForm;
+editor.parentElement = innerForm;
+editor.closest = selector => {
+  if (selector === 'main') return inMain;
+  if (selector === 'form') return owningForm;
+  return null;
+};
+const unrelatedMain = node();
+unrelatedMain.getAttribute = name => name === 'aria-busy' ? 'true' : null;
+
+const assertEq = (actual, expected, label) => {
+  if (actual !== expected) throw Error(label + ': expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual));
+};
+
+// DOMContentLoaded (interactive) + benign alert/progress/iframe + unrelated busy main + nested form + enabled Send alone.
+document.readyState = 'interactive';
+mains = [main, unrelatedMain];
+surfaceNodes.set('main[aria-busy="true"]', [unrelatedMain]);
+surfaceNodes.set('main [role="progressbar"]', [prompt]);
+surfaceNodes.set('[role="alert"]', [prompt]);
+surfaceNodes.set('iframe', [prompt]);
+buttons = [button];
+button.disabled = false;
+assertEq(check(args), 'READY', 'interactive direct fresh surface with benign DOM noise and enabled Send');
+assertEq(JSON.stringify(refs(args)), '[]', 'fresh refs with interactive direct surface');
+// Canonical trailing slash is accepted with exact pinned document.
+location.href = args.projectHome + '/';
+assertEq(check(args), 'READY', 'canonical trailing slash direct project home');
+assertEq(JSON.stringify(refs(args)), '[]', 'refs on canonical trailing slash');
+// Empty composer cannot Send before exact payload is staged.
+assertEq(ready(args), false, 'empty composer cannot report send-ready');
+assertEq(nativeButton(args), null, 'empty composer yields no Send button');
+assertEq(nativeStatus(args), 'DRAFT_PRESENT', 'empty composer fails exact payload check before Send');
+
+// Staging exact payload succeeds on interactive surface with trailing slash and nested form.
+editor.focus = () => { document.activeElement = editor; };
+globalThis.window = {getSelection: () => ({removeAllRanges() {}, addRange() {}})};
+document.createRange = () => ({selectNodeContents() {}, collapse() {}});
+document.execCommand = (cmd, _ui, text) => {
+  if (cmd !== 'insertText') return false;
+  editor.textContent = editor.innerText = text;
+  editor.childNodes = [{nodeType: 3, textContent: text}];
+  return true;
+};
+assertEq(insert(args), true, 'direct fresh insert on interactive trailing-slash surface');
+assertEq(ready(args), true, 'exact staged payload is send-ready');
+assertEq(nativeButton(args), button, 'unique nearest-form Send button returned');
+assertEq(nativeStatus(args), 'READY', 'native status ready for exact staged payload');
+
+// Mismatched staged payload remains blocked.
+editor.textContent = editor.innerText = args.text + ' extra';
+editor.childNodes = [{nodeType: 3, textContent: editor.textContent}];
+assertEq(ready(args), false, 'mismatched payload rejected');
+assertEq(nativeStatus(args), 'DRAFT_PRESENT', 'mismatched payload status');
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+
+// Loading state before DOMContentLoaded remains blocked.
+document.readyState = 'loading';
+assertEq(check(args), 'SURFACE_UNPROVEN', 'loading state blocked');
+document.readyState = 'interactive';
+
+// True blocking modals remain blocked.
+for (const modal of ['dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]']) {
+  surfaceNodes.set(modal, [prompt]);
+  assertEq(check(args), 'SURFACE_UNPROVEN', 'true modal blocked: ' + modal);
+  surfaceNodes.delete(modal);
+}
+
+// Obscuring overlay hitting composer or Send remains blocked.
+covered = editor;
+assertEq(check(args), 'SURFACE_UNPROVEN', 'covered composer blocked');
+covered = null;
+editor.textContent = editor.innerText = args.text;
+editor.childNodes = [{nodeType: 3, textContent: args.text}];
+covered = button;
+assertEq(nativeStatus(args), 'SEND_BUTTON_UNPROVEN', 'covered Send button blocked');
+covered = null;
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+
+// Auth/workspace/verification surfaces remain blocked.
+for (const [label, setup, teardown] of [
+  ['login', () => { login = [prompt]; }, () => { login = []; }],
+  ['workspace', () => { workspace = [prompt]; }, () => { workspace = []; }],
+  ['password', () => surfaceNodes.set('input[type="password"]', [prompt]), () => surfaceNodes.delete('input[type="password"]')],
+  ['otp', () => surfaceNodes.set('input[autocomplete="one-time-code"]', [prompt]), () => surfaceNodes.delete('input[autocomplete="one-time-code"]')],
+  ['auth-form', () => surfaceNodes.set('form[action^="/auth/"]', [prompt]), () => surfaceNodes.delete('form[action^="/auth/"]')],
+]) {
+  setup();
+  assertEq(check(args), 'PROJECT_AUTH_SURFACE', 'auth blocked: ' + label);
+  teardown();
+}
+
+// Composer outside visible main or inside busy own main remains blocked.
+inMain = null;
+editor.parentElement = {tagName: 'FORM', querySelectorAll: () => [], contains: () => false};
+assertEq(check(args), 'SURFACE_UNPROVEN', 'composer outside main blocked');
+inMain = main;
+editor.parentElement = innerForm;
+surfaceNodes.set('main[aria-busy="true"]', [main, unrelatedMain]);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'composer own main busy blocked');
+surfaceNodes.set('main[aria-busy="true"]', [unrelatedMain]);
+
+// Composer without owning form remains blocked; global Send button outside owning form never selected.
+owningForm = null;
+editor.parentElement = {tagName: 'DIV', parentElement: main};
+assertEq(check(args), 'SURFACE_UNPROVEN', 'composer without owning form blocked');
+owningForm = innerForm;
+editor.parentElement = innerForm;
+
+// Wrong account when configured remains blocked.
+forbidAccountLookup = false;
+args.account_id = 'expected-owner';
+accounts = [node('', {'data-account-id': 'other-owner'})];
+assertEq(check(args), 'ACCOUNT_UNPROVEN', 'wrong configured account blocked');
+delete args.account_id;
+accounts = [];
+forbidAccountLookup = true;
+
+// Actual draft, file attachment, form media, active generation, ambiguous composer/Send, existing turns remain blocked.
+editor.textContent = editor.innerText = 'human draft';
+assertEq(check(args), 'DRAFT_PRESENT', 'actual text draft blocked');
+editor.textContent = editor.innerText = '';
+attachments = [{files: ['secret.pdf']}];
+assertEq(check(args), 'DRAFT_PRESENT', 'file attachment blocked');
+attachments = [];
+const media = node();
+mediaNodes = [media];
+surfaceNodes.set('form img', [media]);
+assertEq(check(args), 'DRAFT_PRESENT', 'form media blocked');
+surfaceNodes.delete('form img');
+mediaNodes = [];
+busy = [prompt];
+assertEq(check(args), 'GENERATION_ACTIVE', 'active generation blocked');
+busy = [];
+composers = [editor, node()];
+assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous composers blocked');
+composers = [editor];
+buttons = [button, node()];
+assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous send buttons in capture blocked');
+editor.textContent = editor.innerText = args.text;
+editor.childNodes = [{nodeType: 3, textContent: args.text}];
+assertEq(nativeStatus(args), 'SEND_BUTTON_AMBIGUOUS', 'ambiguous send buttons in stage blocked');
+buttons = [button];
+ids = [old];
+assertEq(refs(args), false, 'existing turn id blocks refs');
+assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'existing turn blocks send');
+ids = [];
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+
+// Wrong origin, project, query, fragment, alias, double slash, chat route, and document drift all reject.
+for (const badUrl of [
+  args.projectHome + '//',
+  args.projectHome + '?x=1',
+  args.projectHome + '#section',
+  args.projectHome.replace('/project', '-ai-commerce/project'),
+  args.projectHome.replace('g-p-6ae033d2225881919f3ef290406403b1', 'g-p-other'),
+  args.projectHome.replace('https://chatgpt.com', 'http://chatgpt.com'),
+  args.projectHome.replace('https://chatgpt.com', 'https://chatgpt.com.evil'),
+  args.projectHome.replace('/project', '/c/ba7f841f-a0b9-4acc-b168-0602e2404e21'),
+]) {
+  location.href = badUrl;
+  assertEq(check(args), 'TARGET_PAGE_CHANGED', 'bad route rejected: ' + badUrl);
+}
+location.href = args.projectHome;
+performance.timeOrigin++;
+assertEq(check(args), 'TARGET_PAGE_CHANGED', 'document clock drift rejected');
+performance.timeOrigin--;
+
+// Legacy path without directFreshSurface retains all strict legacy gates unchanged.
+delete args.directFreshSurface;
+assertEq(check(args), 'SURFACE_UNPROVEN', 'legacy path rejects interactive/multi-main/noise');
+document.readyState = 'complete';
+mains = [main];
+surfaceNodes.clear();
+assertEq(check(args), 'SURFACE_UNPROVEN', 'legacy path rejects nested ancestor forms');
+innerForm.parentElement = main;
+assertEq(check(args), 'DRAFT_PRESENT', 'legacy path still treats enabled Send with empty composer as draft');
+button.disabled = true;
+location.href = args.projectHome + '/';
+assertEq(check(args), 'TARGET_PAGE_CHANGED', 'legacy path still rejects trailing slash');
+"""
+    _run_doorbell_dom(program, **{
+        "check": doorbell._CHECK,
+        "insert": doorbell._INSERT,
+        "ready": doorbell._READY,
+        "nativeButton": doorbell._PROJECT_NATIVE_BUTTON,
+        "nativeStatus": doorbell._PROJECT_NATIVE_READY_STATUS,
+        "refs": doorbell._PRE_STAGE_REFS,
+        "directProject": selection.page_witness(),
+        "args": {**doorbell._ARGS, "url": selection.project_url, "documentClock": 100,
+                 "text": "[AI COMMERCE PROJECT DECISION WAKE]\nDirect DOM fixture"},
+    })
 
 
 @pytest.mark.parametrize(("case", "expected_code"), [
