@@ -194,6 +194,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
     # #2316 adds the bounded frozen-journal READ discriminator.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
+    # Read-only paginated reservation inventory, exact source and publisher pair.
+    ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -252,6 +254,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
     # #2316 adds the bounded frozen-journal READ discriminator.
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
+    # Read-only paginated reservation inventory, exact source and publisher pair.
+    ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -2004,7 +2008,9 @@ def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple
              and row["schema"] == "ai-commerce.personal-hostops.v1" and type(row["parameters"]) is dict, code)
     operation, params = row["operation"], row["parameters"]
     if title.startswith("[HOSTOPS READ] "):
-        _require(operation in _HOSTOPS_READS and not params, code)
+        from ai_commerce.hostops_v3.personal import _wake_snapshot_params_valid
+        _require(operation in _HOSTOPS_READS and (
+            _wake_snapshot_params_valid(params) if operation == _HOSTOPS_SNAPSHOT else not params), code)
     elif operation == _HOSTOPS_SYNC:
         _require(params.keys() == {"expected_local_sha", "target_sha"} and all(map(_hostops_sha, params.values())), code)
     elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
@@ -2038,6 +2044,9 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
 
         try:
             _validate_wakehub_operational_snapshot({key: row[key] for key in fields})
+            inventory = row["wakehub_snapshot"]["journal"].get("reservation_inventory")
+            _require((inventory is None) == (not params) and (
+                inventory is None or inventory["before"] == params["reservation_before"]), invalid)
         except Denied:
             raise RuntimeHold(invalid) from None
         return
