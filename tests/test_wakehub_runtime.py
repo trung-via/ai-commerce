@@ -21299,7 +21299,8 @@ def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_pat
     )
     verdict_plan["by_journey"][j_sib["journey_id"]] = "STOP"
     with monkeypatch.context() as mp:
-        mp.setattr("ai_commerce.production_orchestration.orchestrator.time.time", lambda: expired_inc)
+        mp.setattr("ai_commerce.production_orchestration.orchestrator.time",
+                   SimpleNamespace(time=lambda: inc_lease_until + 1))
         t_sib = r._run_project_wake(make_chrome(), owned_health)
         assert t_sib.status == "BRAIN_CORRELATED" and t_sib.code == "BRAIN_STOPPED"
         assert cdp_state["click_count"] == clicks_after_inc + 1
