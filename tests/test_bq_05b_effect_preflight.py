@@ -177,17 +177,28 @@ def test_closed_redacted_brain_handoff(journey, record_property):
     record_property("brain_authentication", "NOT_PROVEN")
 
 
-def test_actual_native_asset_receipt_and_journal_damage(journey):
+def test_actual_native_asset_receipt_and_journal_damage(journey, monkeypatch):
     saved = snapshot(journey)
     old = positive(journey)
     qa = bridge.inspect_wait_brain(str(journey["session"]))
+    replays = []
+    original_recheck = bridge.recheck_sidecar
+    def observed_recheck(raw, path, **kwargs):
+        replays.append(True)
+        return original_recheck(raw, path, **kwargs)
+    monkeypatch.setattr(bridge, "recheck_sidecar", observed_recheck)
     for damage in ("mutated-video", "foreign-video", "different-native-asset", "receipt", "packet",
                    "checkpoint", "journal-edit", "journal-reorder", "audit", "admission"):
         restore_test_fixture(saved)
         _tamper_native_asset(journey, damage)
+        replays.clear()
         hold(journey)
         with pytest.raises(preflight.PreflightHold):
             preflight.recheck_preflight(old.raw, str(journey["session"]))
+        # These are genuine damaged native inputs, not mocked HOLD reports.
+        # For this definite failure neither call needs a second observation.
+        if damage == "mutated-video":
+            assert replays == []
         with pytest.raises(bridge.BridgeHold):
             bridge.recheck_sidecar(qa.raw, str(journey["session"]))
     restore_test_fixture(saved)

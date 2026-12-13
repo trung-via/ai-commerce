@@ -126,17 +126,26 @@ def test_no_live_authority_translation_or_provider_effect(journey, monkeypatch, 
     record_property("ac", "BQ-05b1.no-live-authority-translation")
 
 
-def test_stale_media_journal_receipt_and_current_native_replay_hold(journey):
+def test_stale_media_journal_receipt_and_current_native_replay_hold(journey, monkeypatch):
     saved = snapshot(journey)
     original = _positive(journey)
+    replays = []
+    actual_recheck = preflight.recheck_preflight
+    def observed_recheck(raw, path, **kwargs):
+        replays.append(True)
+        return actual_recheck(raw, path, **kwargs)
+    monkeypatch.setattr(preflight, "recheck_preflight", observed_recheck)
     for damage in ("mutated-video", "foreign-video", "receipt", "packet",
                    "checkpoint", "journal-edit", "journal-reorder", "admission"):
         restore_test_fixture(saved)
         _tamper_native_asset(journey, damage)
+        replays.clear()
         result = _hold(journey)
         assert result.to_dict()["reason_codes"] == [trial.REASONS[1]]
         with pytest.raises(trial.BrokerTrialHold, match="CURRENT_NATIVE_REPLAY_REQUIRED"):
             trial.recheck_broker_trial_handoff(original.raw, str(journey["session"]))
+        if damage == "mutated-video":
+            assert replays == []
     restore_test_fixture(saved)
 
 

@@ -219,6 +219,9 @@ def prepare_broker_trial_handoff(session_path, *, selection=None, at=None,
     elif valid_selection:
         try:
             fresh = preflight.inspect_effect_preflight(session_path, selection=selection, at=at)
+            # Rechecking a HOLD cannot yield the same bytes with READY status.
+            # Positive reports still require the independent native replay.
+            _need(fresh.to_dict()["offline_status"] == preflight.OFFLINE_READY)
             checked = preflight.recheck_preflight(fresh.raw, session_path, selection=selection, at=at)
             source = checked.to_dict()
             _need(source["offline_status"] == preflight.OFFLINE_READY
