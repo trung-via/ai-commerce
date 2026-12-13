@@ -10311,19 +10311,166 @@ def _current_project_pulse_review_demand(
         return False
 
 
-def _commit_pulse_brain_decision(
+def _pulse_packet_matches_current_scope(
+    db,
+    registration: Registration,
     runtime: _RuntimeConfig | None,
+    packet: ContinuityPacket,
+    preview: dict | None,
+) -> bool:
+    """Compare a frozen PULSE packet's decision revision and coverage scope to current production_review."""
+    if (runtime is None or not registration.project_only
+            or type(runtime.raw.get(_PRODUCTION_REVIEW_CONFIG)) is not dict
+            or preview is None or preview.get("provenance") != _PULSE_REVIEW_PROVENANCE):
+        return False
+    try:
+        scope_pin = _project_pulse_review_scope(registration, runtime.raw[_PRODUCTION_REVIEW_CONFIG])
+        context = _decode_unique(packet.context)
+        decision_ctx = context.get("decision")
+        exec_ctx = context.get("execution")
+        if (type(decision_ctx) is not dict or type(exec_ctx) is not dict
+                or decision_ctx.get("obligation") != _PULSE_REVIEW_OBLIGATION
+                or decision_ctx.get("coverage_count") != 1
+                or exec_ctx.get("consumer") != _PULSE_REVIEW_CONSUMER):
+            return False
+        covered_rows = [
+            row for row in context.get("source_evidence", {}).get("rows", ())
+            if type(row) is dict and row.get("in_decision_coverage")
+        ]
+        if len(covered_rows) != 1:
+            return False
+        coverage = DecisionCoverage._from_record(covered_rows[0]["event"])
+        identity = coverage.identity
+        if (identity.kind != _PULSE_WAIT_BRAIN or identity.repository != REPOSITORY
+                or preview.get("request_sha256") != identity.object_id):
+            return False
+        expected_revision = f"{scope_pin}:{identity.object_id}"
+        if decision_ctx.get("revision") != expected_revision:
+            return False
+        demand = Journal._read_decision_demand(db, packet.decision_id)
+        if (demand is None
+                or demand.obligation != _PULSE_REVIEW_OBLIGATION
+                or demand.consumer != _PULSE_REVIEW_CONSUMER
+                or demand.revision != expected_revision
+                or demand.coverage != (coverage,)):
+            return False
+        stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (identity.key,)).fetchone()
+        if stored is None:
+            return False
+        stored_id, event_key, record, aliases = Journal._read_execution_source(db, identity, registration, stored[0])
+        if (stored_id != identity or event_key != coverage.event_key or coverage.selector not in aliases
+                or record["event"]["payload_sha256"] != coverage.payload_sha256):
+            return False
+        if Journal._read_execution_request(db, packet.execution_id) != _pulse_review_request(identity):
+            return False
+        proof = _decode_unique(stored[0])
+        return (
+            proof.get("scope_sha256") == scope_pin
+            and proof.get("request_sha256") == identity.object_id
+            and proof.get("pulse_key") == preview.get("pulse_key")
+        )
+    except (RuntimeHold, ValueError, TypeError, KeyError, sqlite3.DatabaseError):
+        return False
+
+
+def _validate_pulse_observation_for_reservation(
+    txn: _SQLiteTransaction,
+    packet: ContinuityPacket,
+    saved: _ProjectReservation,
     preview: dict,
     reservation_id: str,
-    observation: cdp_doorbell.ProjectAssistantObservation,
+    outcome: cdp_doorbell.LocalUISendResult,
+) -> cdp_doorbell.ProjectAssistantObservation:
+    """Bind a doorbell assistant observation to the exact reserved document, reservation, and outcome turn."""
+    _require(
+        saved.phase == "SEND_RESERVED"
+        and saved._withdrawn_scope is None
+        and _chrome_digest(saved.document)
+        and _chrome_digest(saved.payload_sha256),
+        "PROJECT_RESERVATION_INVALID",
+    )
+    expected_res_id = saved.id_for(packet, saved.selection)
+    _require(reservation_id == expected_res_id, "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED")
+    obs = outcome.assistant_decision
+    _require(
+        isinstance(obs, cdp_doorbell.ProjectAssistantObservation)
+        and obs.verified_by_doorbell
+        and obs.request_sha256 == preview["request_sha256"]
+        and obs.reservation_id == expected_res_id,
+        "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
+    )
+    _require(obs.document == saved.document, "PROJECT_POST_SEND_DOCUMENT_CHANGED")
+    _require(
+        obs.chat_url == outcome.chat_url and obs.turn_ref == outcome.turn_ref,
+        "PROJECT_USER_TURN_UNVERIFIED",
+    )
+    direct_reservation = saved.selection.direct_project and saved.payload_sha256 is not None
+    _require(
+        type(obs.turn_ref) is str
+        and cdp_doorbell._UI_TURN_REF.fullmatch(obs.turn_ref) is not None
+        and obs.turn_ref not in saved.prior_refs,
+        "PROJECT_USER_TURN_UNVERIFIED",
+    )
+    if obs.chat_url is None:
+        _require(
+            saved.chat_url is None
+            and direct_reservation
+            and saved.native_staging
+            and not saved.prior_refs
+            and ((outcome.staged is True and outcome.code == _UI_TURN_OBSERVED)
+                 or outcome.code == _UI_TURN_RECONCILED)
+            and obs.turn_ref == cdp_doorbell._local_project_turn_ref(
+                saved.document, None, saved.payload_sha256,
+            ),
+            "PROJECT_USER_TURN_UNVERIFIED",
+        )
+    else:
+        chat_id = saved.selection.chat_id(obs.chat_url)
+        _require(chat_id is not None, "PROJECT_USER_TURN_UNVERIFIED")
+        canonical = f"https://chatgpt.com/g/{saved.selection.project_id}/c/{chat_id}"
+        _require(
+            (not direct_reservation or obs.chat_url == canonical)
+            and (saved.chat_url is None or saved.chat_url == obs.chat_url),
+            "PROJECT_USER_TURN_UNVERIFIED",
+        )
+        if cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(obs.turn_ref):
+            _require(
+                direct_reservation
+                and not saved.prior_refs
+                and obs.turn_ref == cdp_doorbell._local_project_turn_ref(
+                    saved.document, canonical, saved.payload_sha256,
+                ),
+                "PROJECT_USER_TURN_UNVERIFIED",
+            )
+        _require(
+            (txn.registration.project_only or chat_id != _CHAT.fullmatch(
+                txn.registration.binding.chat_url)[1])
+            and txn.connection.execute(
+                "SELECT 1 FROM project_wakes WHERE chat_id=? AND decision_id<>?",
+                (chat_id, packet.decision_id),
+            ).fetchone() is None,
+            "PROJECT_TARGET_NOT_FRESH",
+        )
+    return obs
+
+
+def _commit_pulse_brain_decision(
+    txn: _SQLiteTransaction,
+    runtime: _RuntimeConfig | None,
+    packet: ContinuityPacket,
+    saved: _ProjectReservation,
+    preview: dict,
+    reservation_id: str,
+    outcome: cdp_doorbell.LocalUISendResult,
 ):
     _require(runtime is not None and _PRODUCTION_REVIEW_CONFIG in runtime.raw, "PRODUCTION_REVIEW_CONFIG_INVALID")
     _require(
-        isinstance(observation, cdp_doorbell.ProjectAssistantObservation)
-        and observation.verified_by_doorbell
-        and observation.request_sha256 == preview["request_sha256"]
-        and observation.reservation_id == reservation_id,
-        "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
+        _pulse_packet_matches_current_scope(txn.connection, txn.registration, runtime, packet, preview),
+        "PROJECT_RESERVATION_SCOPE_CHANGED",
+    )
+    observation = _validate_pulse_observation_for_reservation(
+        txn, packet, saved, preview, reservation_id, outcome,
     )
     scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
     opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
@@ -10343,6 +10490,19 @@ def _commit_pulse_brain_decision(
         decision_input=decision_input,
         evidence_request=cand.request_raw,
     )
+    if not intake.decision_committed and intake.reason == "BRAIN_INTERRUPTED_COMMIT_HOLD":
+        reconcile_gen = owner.interrupted_pulse_brain_reconcile_generation(
+            cand.pulse_key,
+            decision_input=decision_input,
+            evidence_request=cand.request_raw,
+        )
+        if reconcile_gen is not None:
+            intake = owner.accept_pulse_brain_decision(
+                cand.pulse_key,
+                decision_input=decision_input,
+                evidence_request=cand.request_raw,
+                reconcile_fencing_generation=reconcile_gen,
+            )
     if not intake.decision_committed:
         return intake
     reopened = owner.inspect_pulse_brain_decision(cand.pulse_key)
@@ -10352,19 +10512,73 @@ def _commit_pulse_brain_decision(
         and reopened.state == intake.state
         and reopened.decision_sha256 == intake.decision_sha256
         and reopened.accepted_receipt_sha256 == intake.accepted_receipt_sha256
-        and reopened.journal_seq == intake.journal_seq,
+        and reopened.journal_seq == intake.journal_seq
+        and reopened.local_correlation == intake.local_correlation
+        and reopened.local_correlation is not None
+        and reopened.local_correlation["document"] == saved.document
+        and reopened.local_correlation["turn_ref"] == outcome.turn_ref
+        and reopened.local_correlation["chat_url"] == outcome.chat_url
+        and reopened.local_correlation["assistant_sha256"] == observation.assistant_sha256,
         "BRAIN_RECEIPT_TAMPERED",
     )
     return intake
 
 
 def _pulse_decision_matches_reservation(decision, packet, saved, preview) -> bool:
-    return (
+    if not (
         decision.decision_committed
         and decision.origin_kind == "WAKEHUB_CORRELATED_LOCAL"
         and decision.origin_ref == "wakehub-correlated:" + saved.id_for(packet, saved.selection)
         and decision.evidence_request_sha256 == preview["request_sha256"]
-    )
+        and saved.phase == "SEND_RESERVED"
+        and saved._withdrawn_scope is None
+        and _chrome_digest(saved.document)
+        and _chrome_digest(saved.payload_sha256)
+    ):
+        return False
+    corr = decision.local_correlation
+    if (type(corr) is not dict
+            or set(corr.keys()) != {"document", "turn_ref", "chat_url", "assistant_sha256"}):
+        return False
+    if corr["document"] != saved.document or not _chrome_digest(corr["assistant_sha256"]):
+        return False
+    chat_url = corr["chat_url"]
+    turn_ref = corr["turn_ref"]
+    if (type(turn_ref) is not str
+            or cdp_doorbell._UI_TURN_REF.fullmatch(turn_ref) is None
+            or turn_ref in saved.prior_refs):
+        return False
+    direct_reservation = saved.selection.direct_project and saved.payload_sha256 is not None
+    if chat_url is None:
+        return (
+            saved.chat_url is None
+            and direct_reservation
+            and saved.native_staging
+            and not saved.prior_refs
+            and decision.chat_ref == f"chat:localui:{turn_ref}"
+            and turn_ref == cdp_doorbell._local_project_turn_ref(
+                saved.document, None, saved.payload_sha256,
+            )
+        )
+    if type(chat_url) is not str:
+        return False
+    chat_id = saved.selection.chat_id(chat_url)
+    if chat_id is None:
+        return False
+    canonical = f"https://chatgpt.com/g/{saved.selection.project_id}/c/{chat_id}"
+    if (direct_reservation and chat_url != canonical) or (saved.chat_url is not None and saved.chat_url != chat_url):
+        return False
+    if decision.chat_ref != f"chat:chatgpt:{chat_id}":
+        return False
+    if cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(turn_ref):
+        return (
+            direct_reservation
+            and not saved.prior_refs
+            and turn_ref == cdp_doorbell._local_project_turn_ref(
+                saved.document, canonical, saved.payload_sha256,
+            )
+        )
+    return True
 
 
 def _reconcile_committed_pulse_reservation(
@@ -10379,7 +10593,7 @@ def _reconcile_committed_pulse_reservation(
     if saved._withdrawn_scope is not None or saved.document is None or saved.payload_sha256 is None:
         return None
     preview = _project_wake_preview(txn.connection, txn.registration, packet)
-    if preview is None or preview.get("provenance") != _PULSE_REVIEW_PROVENANCE:
+    if not _pulse_packet_matches_current_scope(txn.connection, txn.registration, runtime, packet, preview):
         return None
     scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
     opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
@@ -10391,16 +10605,30 @@ def _reconcile_committed_pulse_reservation(
     if opened is None:
         return None
     _, cand = opened
+    if (
+        cand.source_sha != preview["source_sha"]
+        or cand.journey_id != preview["journey_id"]
+        or cand.logical_identity != preview["logical_identity"]
+        or cand.directive_version != preview["directive_version"]
+        or cand.directive_sha256 != preview["directive_sha256"]
+    ):
+        return None
     dec = cand.decision_state
     if not _pulse_decision_matches_reservation(dec, packet, saved, preview):
         return None
-    chat_url: str | None = saved.chat_url
-    if chat_url is None and type(dec.chat_ref) is str and dec.chat_ref.startswith("chat:chatgpt:"):
-        cid = dec.chat_ref.removeprefix("chat:chatgpt:")
-        candidate_url = f"https://chatgpt.com/g/{saved.selection.project_id}/c/{cid}"
-        if saved.selection.chat_id(candidate_url) == cid:
-            chat_url = candidate_url
-    turn_ref = cdp_doorbell._local_project_turn_ref(saved.document, chat_url, saved.payload_sha256)
+    corr = dec.local_correlation
+    chat_url = corr["chat_url"]
+    turn_ref = corr["turn_ref"]
+    if chat_url is not None:
+        chat_id = saved.selection.chat_id(chat_url)
+        if (chat_id is None
+                or (not txn.registration.project_only
+                    and chat_id == _CHAT.fullmatch(txn.registration.binding.chat_url)[1])
+                or txn.connection.execute(
+                    "SELECT 1 FROM project_wakes WHERE chat_id=? AND decision_id<>?",
+                    (chat_id, packet.decision_id),
+                ).fetchone() is not None):
+            return None
     _write_project_wake(
         txn,
         packet,
@@ -10747,10 +10975,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                         if (_PRODUCTION_REVIEW_CONFIG in runtime.raw
                                 and saved._withdrawn_scope is None and saved.selection == selection
                                 and _is_pulse_project_packet(frozen)):
-                            if health.code == "CHROME_OWNED":
-                                break
                             preview = _project_wake_preview(db, registration, frozen)
-                            if preview is not None and preview.get("provenance") == _PULSE_REVIEW_PROVENANCE:
+                            if _pulse_packet_matches_current_scope(db, registration, runtime, frozen, preview):
+                                if health.code == "CHROME_OWNED":
+                                    break
                                 pr_scope = runtime.raw[_PRODUCTION_REVIEW_CONFIG]
                                 opened = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
                                     state_dir=pr_scope["state_dir"],
@@ -10835,7 +11063,9 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 if (_PRODUCTION_REVIEW_CONFIG in runtime.raw
                         and saved._withdrawn_scope is None and saved.selection == selection
                         and _is_pulse_project_packet(frozen)):
-                    pulse_reconcile.append((frozen, saved))
+                    preview = _project_wake_preview(db, registration, frozen)
+                    if _pulse_packet_matches_current_scope(db, registration, runtime, frozen, preview):
+                        pulse_reconcile.append((frozen, saved))
                 continue
             if staged_project_draft(saved):
                 unfinished.append(saved)
@@ -11416,6 +11646,15 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
         evidence = _PULSE_WAIT_BRAIN_EVIDENCE
         _require(pulse_preview is not None and pulse_preview.get("provenance") == _PULSE_REVIEW_PROVENANCE,
                  "PULSE_EVIDENCE_INSUFFICIENT")
+        if not _pulse_packet_matches_current_scope(
+            txn.connection, txn.registration, runtime, packet, pulse_preview,
+        ):
+            return Result(
+                "UNKNOWN_EFFECT" if (saved is not None and saved.phase == "SEND_RESERVED") else "HOLD",
+                "PROJECT_RESERVATION_SCOPE_CHANGED",
+                evidence,
+                replayed=replayed,
+            )
     _require(saved is None or saved.phase == "PRE_SEND", "PROJECT_RESERVATION_INVALID")
     if saved is None:
         formatter = (_ProjectDoorbell.compact_for_packet if project_only and selection.direct_project
@@ -11559,8 +11798,11 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                         if (outcome.code == _UI_TURN_OBSERVED
                                 and isinstance(outcome.assistant_decision, cdp_doorbell.ProjectAssistantObservation)
                                 and outcome.assistant_decision.verified_by_doorbell):
+                            _validate_pulse_observation_for_reservation(
+                                txn, packet, saved, pulse_preview, request.event_key, outcome,
+                            )
                             intake = _commit_pulse_brain_decision(
-                                runtime, pulse_preview, request.event_key, outcome.assistant_decision,
+                                txn, runtime, packet, saved, pulse_preview, request.event_key, outcome,
                             )
                             if not intake.decision_committed:
                                 if finish is not None:
@@ -11633,16 +11875,21 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
         if saved.selection.account_id is None and selection is not None:
             _require(selection.identity() == saved.selection.identity(), "PROJECT_RESERVATION_SCOPE_CHANGED")
         if is_pulse:
+            pulse_preview = _project_wake_preview(txn.connection, txn.registration, packet)
+            _require(pulse_preview is not None and pulse_preview.get("provenance") == _PULSE_REVIEW_PROVENANCE,
+                     "PULSE_EVIDENCE_INSUFFICIENT")
+            _require(
+                _pulse_packet_matches_current_scope(txn.connection, txn.registration, runtime, packet, pulse_preview),
+                "PROJECT_RESERVATION_SCOPE_CHANGED",
+            )
             committed = _reconcile_committed_pulse_reservation(txn, runtime, packet, saved)
             if committed is not None:
                 return committed
+        else:
+            pulse_preview = None
         request = _project_request(txn.connection, txn.registration, packet, saved)
         _require(saved.payload_sha256 is None or saved.payload_sha256 == bytes_digest(request.canonical_bytes),
                  "PROJECT_PAYLOAD_CHANGED")
-        pulse_preview = _project_wake_preview(txn.connection, txn.registration, packet) if is_pulse else None
-        if is_pulse:
-            _require(pulse_preview is not None and pulse_preview.get("provenance") == _PULSE_REVIEW_PROVENANCE,
-                     "PULSE_EVIDENCE_INSUFFICIENT")
         if (saved.payload_sha256 is not None and saved.selection.chat_route_alias is None and selection is not None
                 and selection.identity() == saved.selection.identity() and selection.chat_route_alias is not None):
             # A later owner-pinned alias expands only the read of the already reserved document.
@@ -11664,8 +11911,11 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
                 if (outcome.code == _UI_TURN_RECONCILED
                         and isinstance(outcome.assistant_decision, cdp_doorbell.ProjectAssistantObservation)
                         and outcome.assistant_decision.verified_by_doorbell):
+                    _validate_pulse_observation_for_reservation(
+                        txn, packet, saved, pulse_preview, request.event_key, outcome,
+                    )
                     intake = _commit_pulse_brain_decision(
-                        runtime, pulse_preview, request.event_key, outcome.assistant_decision,
+                        txn, runtime, packet, saved, pulse_preview, request.event_key, outcome,
                     )
                     if not intake.decision_committed:
                         if finish is not None:
