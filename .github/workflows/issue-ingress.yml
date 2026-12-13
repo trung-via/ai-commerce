@@ -323,7 +323,9 @@ jobs:
                   issueScopeValid = verdict.trim() === 'ISSUE_CONFIG_VALIDATED';
                 } catch (_) {}
               }
-              const paramsValid = read ? exactEnrollmentKeys(params, []) :
+              const reservationPage = snapshot && exactEnrollmentKeys(params, ['reservation_before']) &&
+                Number.isSafeInteger(params.reservation_before) && params.reservation_before >= 0;
+              const paramsValid = read ? (exactEnrollmentKeys(params, []) || reservationPage) :
                 sync ? exactEnrollmentKeys(params, ['expected_local_sha','target_sha']) &&
                   enrollmentHex(params.expected_local_sha, 40) && enrollmentHex(params.target_sha, 40) :
                   exactEnrollmentKeys(params, []) || (exactEnrollmentKeys(params, ['standing_ef02']) &&
@@ -421,6 +423,11 @@ jobs:
                 return;
               }
               if (snapshot && observed) {
+                const inventory = row.wakehub_snapshot?.journal?.reservation_inventory;
+                if (reservationPage ? inventory?.before !== params.reservation_before : inventory !== undefined) {
+                  reject();
+                  return;
+                }
                 // Reuse the source-owned closed nested validator from the pinned checkout.
                 // The outer event/run binding and canonical bytes are independently checked above.
                 // No receipt content becomes a command, argument, path or diagnostic output.

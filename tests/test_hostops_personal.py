@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "1f9edf5c3cf662f158bbaf7c988688590b039cb8")
+        self.assertEqual(workflow, "34d870f584751574aefa59376ad1880f39c1048a")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -172,7 +172,8 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         for pairs in (runner._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS, runner._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS):
             self.assertIn((workflow, producer), pairs)
             self.assertIn((workflow, producer), runner._HOSTOPS_PRODUCER_PAIRS)
-            self.assertIn((workflow, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"), pairs)
+            self.assertIn(("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"), pairs)
+            self.assertNotIn((workflow, "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"), pairs)
             self.assertNotIn((historical_workflow, producer), pairs)
             self.assertNotIn((previous_workflow, producer), pairs)
             self.assertIn((last_workflow, previous_producer), pairs)
@@ -511,6 +512,31 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                     reject_snapshot("unapproved_code", lambda b: change_row(b, lambda x: x.update(code="PRIVATE_SECRET")))
                     reject_snapshot("blocked_nested", lambda b: change_row(b, lambda x:
                         x.update(wakehub_snapshot=snapshot["wakehub_snapshot"])))
+
+        native_page = dict(fixture.collect(reservation_before=0), source_sha=self.SHA)
+        with self.dispatch("read", "wakehub_operational_snapshot") as (payload, env, output), \
+             patch.object(hostops, "_collect_wakehub_operational_snapshot", return_value=native_page) as collect:
+            payload["issue"]["body"] = event("read", "wakehub_operational_snapshot",
+                                              {"reservation_before": 0})["issue"]["body"]
+            self.assertEqual(self.run_main("read", payload, output), 0)
+            collect.assert_called_once_with(17, self.SHA, reservation_before=0)
+            raw = output.read_text(encoding="utf-8")
+            row = json.loads(raw)
+            ctx = {"eventName": "issues", "actor": hostops.OWNER,
+                   "ref": env["GITHUB_REF"], "sha": self.SHA,
+                   "repo": {"owner": hostops.OWNER, "repo": "ai-commerce"},
+                   "issue": {"number": 17}, "payload": payload}
+            case = {"name": "reservation_inventory_page", "ctx": ctx,
+                    "env": {**env, "HOSTOPS_BOUND_RECEIPT_FRESH": "true",
+                            "GITHUB_WORKSPACE": str(MODULE.parents[3])},
+                    "file": output.name, "raw": raw, "expected": row, "accept": True}
+            cases.append(case)
+            bad = copy.deepcopy(case)
+            bad.update(name="reservation_inventory_wrong_cursor", accept=False)
+            changed = json.loads(bad["raw"])
+            changed["wakehub_snapshot"]["journal"]["reservation_inventory"]["before"] = 2
+            bad["raw"] = encode(changed)
+            cases.append(bad)
 
         harness = r"""
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -2452,7 +2478,7 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.db.execute("INSERT INTO project_wakes VALUES (?, ?, ?, ?)",
                         (decision_id, packet_id, self.selection.chat_id(saved.chat_url), saved.record()))
 
-    def collect(self, owner="owner"):
+    def collect(self, owner="owner", **kwargs):
         from ai_commerce.hostops_v3 import security
 
         probes = {
@@ -2475,7 +2501,7 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
              patch.object(hostops, "_cdp_9444_topology", return_value=cdp), \
              patch.object(hostops, "_runner_runtime_inventory", return_value={"runners": [ef02] * 3}), \
              patch.object(hostops.time, "time_ns", return_value=1_800_000_000_000_000_000):
-            return hostops._collect_wakehub_operational_snapshot(17, self.SHA)
+            return hostops._collect_wakehub_operational_snapshot(17, self.SHA, **kwargs)
 
     def test_live_wal_reads_recent_current_and_retained_without_writing(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
@@ -2589,6 +2615,17 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
                          ("UNKNOWN_EFFECT", "EXECUTION_UNKNOWN", "UNKNOWN", 50))
         self.assertEqual(journal["project_agy"], "NOT_OBSERVED")
         self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+        inventory = self.collect(reservation_before=0)["wakehub_snapshot"]["journal"]["reservation_inventory"]
+        self.assertTrue(inventory["watermark_verified"])
+        self.assertIsNone(inventory["clear_through"])
+        detail, = inventory["rows"]
+        self.assertEqual((detail["decision_id"], detail["demand_rowid"], detail["phase"], detail["correlation"]),
+                         (demand.decision_id, 1, "SEND_RESERVED", "MATCHED"))
+        origin, = detail["sources"]
+        self.assertEqual((origin["kind"], origin["object_id"], origin["attempt"], origin["state"],
+                          origin["ef02_action_state"]),
+                         (r._EF02, 102, 1, "UNKNOWN_EFFECT", "EXECUTION_UNKNOWN"))
+        self.assertNotIn(self.SECRET, hostops._wake_json(inventory))
 
         def assert_unproven(state):
             observed = self.collect()["wakehub_snapshot"]["journal"]
@@ -2852,6 +2889,49 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertEqual(snap["supervisor"]["log"], "LOG_UNAVAILABLE")
         self.assertLessEqual(len(hostops._wake_json(receipt).encode("ascii")) + 1, 8192)
         self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+
+    def test_inventory_keyset_pages_include_all_rows_and_never_mutate(self):
+        r = self.runtime
+        self.db.execute(r._DECISION_TABLES["decision_demands"])
+        self.db.execute(r._STANDING_CURSOR_TABLE)
+        cursor = {"scope": "a" * 64, "page": 1, "offset": 0,
+                  "clear": {"through": 2, "approval_comment_id": 17}}
+        self.db.execute("INSERT INTO standing_ef02_cursor VALUES (1, ?)", (json.dumps(cursor),))
+        for number in range(40):
+            self.write_reservation(f"{number:064x}", f"{number + 80:064x}", "PRE_SEND",
+                                   payload_sha256="c" * 64)
+        self.db.execute("INSERT INTO project_wakes VALUES (?, ?, NULL, ?)", ("d" * 64, "e" * 64, self.SECRET))
+        original = self.path.read_bytes()
+        before = 0
+        observed = []
+        for _ in range(10):
+            receipt = self.collect(reservation_before=before)
+            page = receipt["wakehub_snapshot"]["journal"]["reservation_inventory"]
+            self.assertEqual(page["status"], "OBSERVED")
+            self.assertTrue(page["watermark_verified"])
+            self.assertEqual((page["clear_through"], page["clear_approval_comment_id"]), (2, 17))
+            self.assertEqual(page["before"], before)
+            self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+            self.assertLessEqual(len(hostops._wake_json(receipt)) + 1, 8192)
+            observed.extend(page["rows"])
+            before = page["next_before"]
+            if before is None:
+                break
+        self.assertIsNone(before)
+        self.assertEqual([row["rowid"] for row in observed], list(range(41, 0, -1)))
+        self.assertIsNone(observed[0]["phase"])
+        self.assertEqual(observed[0]["correlation"], "MALFORMED")
+        self.assertTrue(all(row["phase"] == "PRE_SEND" for row in observed[1:]))
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertNotIn("reservation_inventory", self.collect()["wakehub_snapshot"]["journal"])
+        bad = self.collect(reservation_before=0)
+        bad["wakehub_snapshot"]["journal"]["reservation_inventory"]["rows"][0]["private"] = self.SECRET
+        with self.assertRaisesRegex(hostops.Denied, "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+            hostops._validate_wakehub_operational_snapshot(bad)
+        for params in ({"reservation_before": True}, {"reservation_before": -1},
+                       {"reservation_before": 2**53}, {"reservation_before": 1.0},
+                       {"reservation_before": 0, "path": self.SECRET}):
+            self.assertFalse(hostops._wake_snapshot_params_valid(params))
 
     def test_absent_malformed_unsupported_and_locked_journal(self):
         self.db.execute("PRAGMA user_version=99")
