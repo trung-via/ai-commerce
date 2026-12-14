@@ -6,8 +6,6 @@ run-name: "${{ github.event.issue.title }} (#${{ github.event.issue.number }}, $
 on:
   issues:
     types: [opened, labeled]
-  issue_comment:
-    types: [created]
 
 permissions:
   contents: read
@@ -40,12 +38,12 @@ jobs:
          github.event.action == 'opened' &&
          github.event.issue.user.login == github.repository_owner &&
          startsWith(github.event.issue.title, '[HOSTOPS READ] ')) ||
-        (github.event_name == 'issue_comment' &&
-         github.event.action == 'created' &&
+        (github.event_name == 'issues' &&
+         github.event.action == 'labeled' &&
+         github.event.label.name == 'hostops-execute' &&
+         github.run_attempt == 1 &&
          github.event.issue.user.login == github.repository_owner &&
-         github.event.comment.user.login == github.repository_owner &&
-         startsWith(github.event.issue.title, '[HOSTOPS WRITE] ') &&
-         github.event.comment.body == format('APPROVE WRITE #{0}', github.event.issue.number))
+         startsWith(github.event.issue.title, '[HOSTOPS WRITE] '))
       )
     # Dedicated operator-interactive instance; EF02 uses only ai-commerce-ef02.
     runs-on: [self-hosted, Windows, ai-commerce-hostops]
@@ -65,7 +63,8 @@ jobs:
         id: personal_native
         shell: pwsh
         env:
-          HOSTOPS_PERSONAL_MODE: ${{ github.event_name == 'issues' && 'read' || 'write' }}
+          HOSTOPS_PERSONAL_MODE: ${{ github.event.action == 'opened' && 'read' || 'write' }}
+          GITHUB_TOKEN: ${{ github.event.action == 'labeled' && github.token || '' }}
           # A10-O2b READ only: no activation for unrelated HostOps issues.
           HOSTOPS_A10_READINESS_DISPATCH: ${{ github.event_name == 'issues' && github.event.action == 'opened' && startsWith(github.event.issue.title, '[HOSTOPS READ] A10-O2b ') && 'A10CodexHostReadiness.v1' || '' }}
           GITHUB_WORKFLOW_SHA: ${{ github.event_name == 'issues' && github.event.action == 'opened' && startsWith(github.event.issue.title, '[HOSTOPS READ] A10-O2b ') && github.sha || '' }}
@@ -75,17 +74,26 @@ jobs:
         run: |
           $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE "src"
           $receipt = Join-Path $env:RUNNER_TEMP 'personal-hostops-result.json'
+          $labelWrite = $env:HOSTOPS_PERSONAL_MODE -ceq 'write' -and $env:GITHUB_EVENT_NAME -ceq 'issues'
+          if ($labelWrite) {
+            $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-labeled-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
+          }
           $operation = @'
           import json
           import os
-          from ai_commerce.hostops_v3.personal import _BOUND_PERSONAL_OPERATIONS, _SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, parse_event
+          from ai_commerce.hostops_v3.personal import _BOUND_PERSONAL_OPERATIONS, _SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT, parse_event, resolve_verified_label_event
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+              event = json.load(stream)
+          labeled = event.get("action") == "labeled"
           try:
-              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
-                  request = parse_event(json.load(stream), os.environ["HOSTOPS_PERSONAL_MODE"])
+              proof = resolve_verified_label_event(event) if labeled else None
+              kwargs = {"verified_label": proof} if labeled else {}
+              request = parse_event(event, os.environ["HOSTOPS_PERSONAL_MODE"], **kwargs)
               if request["operation"] in (*_BOUND_PERSONAL_OPERATIONS, *_SUPERVISOR_CHAT_WRITES, _SUPERVISOR_ACTIVATE_PROJECT):
                   print(request["operation"])
           except Exception:
-              pass
+              if labeled:
+                  raise
           '@ | python -B -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bound = $operation -cin @('git_sync_main', 'deploy_wakehub_supervisor', 'wakehub_supervisor_task_probe', 'wakehub_operational_snapshot')
@@ -107,8 +115,12 @@ jobs:
               $receipt = Join-Path $env:RUNNER_TEMP ('personal-hostops-project-activation-{0}-{1}.json' -f $env:GITHUB_RUN_ID,$env:GITHUB_RUN_ATTEMPT)
             }
           }
+          if ($labelWrite -and (Test-Path -LiteralPath $receipt)) { exit 2 }
           python -m ai_commerce.hostops_v3.personal --mode "$env:HOSTOPS_PERSONAL_MODE" --output "$receipt"
           $nativeExit = $LASTEXITCODE
+          if ($labelWrite -and (Test-Path -LiteralPath $receipt -PathType Leaf)) {
+            'label_receipt_fresh=true' >> $env:GITHUB_OUTPUT
+          }
           if ($bound -and (Test-Path -LiteralPath $receipt -PathType Leaf)) {
             'bound_receipt_fresh=true' >> $env:GITHUB_OUTPUT
           }
@@ -119,6 +131,8 @@ jobs:
         env:
           HOSTOPS_NATIVE_WORKFLOW_SHA: ${{ github.workflow_sha }}
           HOSTOPS_BOUND_RECEIPT_FRESH: ${{ steps.personal_native.outputs.bound_receipt_fresh }}
+          HOSTOPS_LABEL_RECEIPT_FRESH: ${{ steps.personal_native.outputs.label_receipt_fresh }}
+          GITHUB_TOKEN: ${{ github.event.action == 'labeled' && github.token || '' }}
         with:
           script: |
             const fs = require('fs');
@@ -130,7 +144,29 @@ jobs:
             const enrollmentHex = (value, size) => typeof value === 'string' &&
               value.length === size && !/[^0-9a-f]/.test(value);
             const enrollmentId = value => Number.isSafeInteger(value) && value > 0;
-            const {issue, comment, repository, sender, action} = context.payload || {};
+            const {issue, repository, sender, action} = context.payload || {};
+            let comment = context.payload?.comment;
+            const labeledWrite = context.eventName === 'issues' && action === 'labeled';
+            const writeEvent = labeledWrite || (context.eventName === 'issue_comment' && action === 'created');
+            if (labeledWrite) {
+              // Read the original webhook and independently resolve approval from current GitHub REST history.
+              // No native output supplies the approval, and no synthetic comment webhook is created.
+              try {
+                if (comment != null || context.payload?.label?.name !== 'hostops-execute' ||
+                    process.env.GITHUB_RUN_ATTEMPT !== '1' ||
+                    process.env.HOSTOPS_LABEL_RECEIPT_FRESH !== 'true') throw Error();
+                const resolver = "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.hostops_v3.personal import resolve_verified_label_event; print(json.dumps(resolve_verified_label_event(json.load(sys.stdin)).approval_comment,separators=(',',':')))";
+                const proof = require('child_process').execFileSync('python', ['-I','-B','-c',resolver], {
+                  cwd: process.env.GITHUB_WORKSPACE, input: JSON.stringify(context.payload), encoding: 'utf8',
+                  timeout: 45000, maxBuffer: 65536, windowsHide: true, stdio: ['pipe','pipe','pipe'],
+                });
+                comment = JSON.parse(proof);
+                if (!comment || comment.performed_via_github_app != null) throw Error();
+              } catch (_) {
+                core.setFailed('INVALID_PUBLIC_LABEL_APPROVAL_PROOF');
+                return;
+              }
+            }
             let enrollmentRequest;
             try { enrollmentRequest = JSON.parse(issue?.body || ''); } catch (_) {}
             const enrollmentOperation = enrollmentRequest?.operation;
@@ -139,7 +175,7 @@ jobs:
               const owner = context.repo.owner;
               const reject = () => core.setFailed('INVALID_PUBLIC_WAKEHUB_ENROLLMENT_RECEIPT');
               const run = process.env.GITHUB_RUN_ID, attempt = process.env.GITHUB_RUN_ATTEMPT;
-              if (context.eventName !== 'issue_comment' || action !== 'created' ||
+              if (!writeEvent ||
                   context.ref !== 'refs/heads/main' || context.actor !== owner ||
                   process.env.GITHUB_TRIGGERING_ACTOR !== owner || sender?.login !== owner ||
                   repository?.full_name !== 'trung-via/ai-commerce' || repository.private !== false ||
@@ -216,7 +252,7 @@ jobs:
                 params.allow_demand_task_rebind === true;
               const setup = exactEnrollmentKeys(params, ['allow_setup_chrome_start']) &&
                 params.allow_setup_chrome_start === true;
-              if (context.eventName !== 'issue_comment' || action !== 'created' ||
+              if (!writeEvent ||
                   context.ref !== 'refs/heads/main' || context.actor !== owner ||
                   process.env.GITHUB_TRIGGERING_ACTOR !== owner || sender?.login !== owner ||
                   repository?.full_name !== 'trung-via/ai-commerce' || repository.private !== false ||
@@ -298,7 +334,7 @@ jobs:
               const owner = 'trung-via', ownerId = 301941572, repoId = 1435558901;
               const snapshot = enrollmentOperation === 'wakehub_operational_snapshot';
               const read = snapshot || enrollmentOperation === 'wakehub_supervisor_task_probe';
-              const eventName = read ? 'issues' : 'issue_comment';
+              const eventName = read || labeledWrite ? 'issues' : 'issue_comment';
               const workflowRef = 'trung-via/ai-commerce/.github/workflows/issue-ingress.yml@refs/heads/main';
               const issueUrl = 'https://api.github.com/repos/trung-via/ai-commerce/issues/' + issue?.number;
               const params = enrollmentRequest.parameters;
@@ -334,7 +370,7 @@ jobs:
                     ((scope.title_prefix === '[EF02] [WAKE-01] ' && scope.batch_prefix === 'wake_') ||
                      (scope.title_prefix === '[EF02] ' && scope.batch_prefix === ''))) || issueScopeValid;
               if (process.env.HOSTOPS_BOUND_RECEIPT_FRESH !== 'true' ||
-                  context.eventName !== eventName || action !== (read ? 'opened' : 'created') ||
+                  context.eventName !== eventName || action !== (read ? 'opened' : labeledWrite ? 'labeled' : 'created') ||
                   context.ref !== 'refs/heads/main' || context.actor !== owner ||
                   process.env.GITHUB_TRIGGERING_ACTOR !== owner || context.repo.owner !== owner ||
                   context.repo.repo !== 'ai-commerce' || repository?.full_name !== 'trung-via/ai-commerce' ||
@@ -454,7 +490,9 @@ jobs:
               });
               return;
             }
-            const file = path.join(process.env.RUNNER_TEMP, 'personal-hostops-result.json');
+            const file = path.join(process.env.RUNNER_TEMP, labeledWrite
+              ? 'personal-hostops-labeled-' + process.env.GITHUB_RUN_ID + '-' + process.env.GITHUB_RUN_ATTEMPT + '.json'
+              : 'personal-hostops-result.json');
             let record = {status:'BLOCKED',code:'NO_NATIVE_RECEIPT'};
             let rawNativeText = null;
             if (fs.existsSync(file)) {
@@ -817,9 +855,9 @@ jobs:
       vars.HOSTOPS_D5_PROTECTED_ENABLE == 'REVIEWED' &&
       github.repository == 'trung-via/ai-commerce' &&
       github.actor == github.repository_owner &&
-      github.event_name == 'issue_comment' && github.event.action == 'created' &&
+      github.event_name == 'issues' && github.event.action == 'labeled' &&
+      github.event.label.name == 'hostops-execute' && github.run_attempt == 1 &&
       github.event.issue.user.login == github.repository_owner &&
-      github.event.comment.user.login == github.repository_owner &&
       startsWith(github.event.issue.title, '[HOSTOPS D5] ')
     runs-on: [self-hosted, Windows, ai-commerce-hostops]
     timeout-minutes: 3
@@ -835,18 +873,29 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
       - name: Materialize and relay fixed signed envelope
+        id: d5_native
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE 'src'
           $request = Join-Path $env:RUNNER_TEMP "d5-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)-request.json"
           $receipt = Join-Path $env:RUNNER_TEMP "d5-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)-receipt.json"
           python -B -m ai_commerce.hostops_v3.d5_control --prepare-event "$env:GITHUB_EVENT_PATH" --output "$request"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath $receipt) { exit 2 }
           python -B -m ai_commerce.hostops_v3.d5_control --request "$request" --output "$receipt"
-          exit $LASTEXITCODE
+          $nativeExit = $LASTEXITCODE
+          if (Test-Path -LiteralPath $receipt -PathType Leaf) {
+            'receipt_fresh=true' >> $env:GITHUB_OUTPUT
+          }
+          exit $nativeExit
       - name: Publish independently sanitized receipt to same Issue
         if: always()
         uses: actions/github-script@v7
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOSTOPS_D5_RECEIPT_FRESH: ${{ steps.d5_native.outputs.receipt_fresh }}
         with:
           script: |
             const fs = require('fs'), path = require('path');
@@ -879,7 +928,14 @@ jobs:
                   (r.operation !== undefined && ![...ops,'UNKNOWN'].includes(r.operation)) ||
                   flags.some(k => r[k] !== undefined && typeof r[k] !== 'boolean') ||
                   ['wake_sent','login_verified','manifest_verified'].some(k => r[k] !== undefined && r[k] !== false)) throw Error();
-              const signed = JSON.parse(context.payload.comment.body).body;
+              if (context.eventName !== 'issues' || context.payload?.action !== 'labeled' ||
+                  context.payload?.label?.name !== 'hostops-execute' ||
+                  process.env.HOSTOPS_D5_RECEIPT_FRESH !== 'true') throw Error();
+              const resolver = "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.hostops_v3.d5_control import prepare_event; print(json.dumps(prepare_event(json.load(sys.stdin))['body'],separators=(',',':')))";
+              const signed = JSON.parse(require('child_process').execFileSync('python', ['-I','-B','-c',resolver], {
+                cwd: process.env.GITHUB_WORKSPACE, input: JSON.stringify(context.payload), encoding: 'utf8',
+                timeout: 45000, maxBuffer: 65536, windowsHide: true, stdio: ['pipe','pipe','pipe'],
+              }));
               if (r.status === 'OBSERVED' &&
                   (!ops.includes(r.operation) || r.operation !== signed.op ||
                    !/^[0-9a-f]{32}$/.test(r.request_id) || r.request_id !== signed.request_id ||

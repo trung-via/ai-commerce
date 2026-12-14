@@ -183,3 +183,16 @@ def test_default_transport_receives_remaining_deadline(monkeypatch):
     monkeypatch.setattr(module, "_fetch", fetch)
     assert authority._get(authority._read_json, URL, "t") == {"id": 120}
     assert seen == [2]
+
+def test_timeout_never_exceeds_configured_budget():
+    clock = Clock()
+    # At this monotonic offset, deadline subtraction rounds above six seconds.
+    clock.now = 2047.9999999999998
+    budget = clock.budget(max_seconds=6)
+    assert budget.deadline - clock.now > 6
+    assert budget.timeout() == 6
+    clock.now += 1
+    assert 0 < budget.timeout() < 6
+    clock.now = budget.deadline
+    with pytest.raises(GitHubReadBlocked, match="DEADLINE_EXHAUSTED"):
+        budget.timeout()
