@@ -5702,6 +5702,16 @@ def test_m00_a10_research_return_capture_bounds_mutual_exclusion_and_negative_ga
         assistant_sequence=[{"status": "COMPLETE", "text": large_text}],
     )
     page.chat_after_first_read = chat_url
+    # The protocol test must not depend on host load or the first import of
+    # the A10 validator fitting inside the fake browser's 50 ms deadline.
+    # Model the passage of poll time, keeping the bounded retry and timeout.
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += max(seconds, 0.001)
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv)
     tab = doorbell._FreshProjectTab("a" * 32, "b" * 32, doc_id, page)
 
@@ -5730,6 +5740,8 @@ def test_m00_a10_research_return_capture_bounds_mutual_exclusion_and_negative_ga
     assert ok.assistant_research.verified_by_doorbell is True
     assert ok.assistant_research.kind == "A10_RESEARCH"
     assert ok.assistant_research.assistant_bytes == large_text.encode("utf-8")
+    assert page.url == chat_url
+    assert page.assistant_reads >= 3  # discard the route-changing read, then two stable reads
     assert ok.assistant_research.research_result["outcome"] == "SELECT"
 
     # PULSE parser still rejects >8192 bytes.
