@@ -3595,7 +3595,7 @@ def test_r2_w3a_wakehub_correlated_four_verdicts_and_r1_reentry(tmp_path, monkey
             db.close()
 
 
-def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, monkeypatch):
+def test_r2_f02_manual_row_preservation_and_terminal_lineage(tmp_path, monkeypatch):
     _w2_require_windows_media()
     import time
     from ai_commerce.production_runtime import attended_worker
@@ -3637,6 +3637,14 @@ def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, m
                 directive_version=2,
                 directive_sha256="3" * 64,
             )
+
+
+def test_r2_f02_reserved_only_revise_denies_successor(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
 
     # 2) Reserved-only REVISE (not committed!) MUST reject any successor version.
     res_only_case = _make_r1_journey_case(tmp_path / "f02-res-only", monkeypatch)
@@ -3685,42 +3693,58 @@ def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, m
                 directive_sha256="6" * 64,
             )
 
+
+@pytest.mark.parametrize("term_verdict", ["APPROVE_DIRECTIVE", "HOLD", "STOP"])
+def test_r2_f02_terminal_predecessor_denies_successor(tmp_path, monkeypatch, term_verdict):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
+
     # 3) Terminal predecessors (APPROVE_DIRECTIVE, HOLD, STOP) deny successor versions.
-    for term_verdict in ("APPROVE_DIRECTIVE", "HOLD", "STOP"):
-        t_case = _make_r1_journey_case(tmp_path / f"f02-term-{term_verdict.lower()}", monkeypatch)
-        t_media = _make_r1_local_media_inputs(
-            tmp_path / f"f02-term-{term_verdict.lower()}",
-            journey_id=t_case["journey_id"],
-            source_sha=t_case["source_sha"],
-            pulse_grant=t_case["pulse_grant"],
-        )
-        t_wait = attended_worker.run_local_production_journey(**{**t_case["kwargs"], **t_media})
-        t_owner, t_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-            state_dir=t_case["state_dir"],
-            authorization_ref=t_case["pulse_grant"].authorization_ref,
-            pulse_key=t_wait["pulse_key"],
-        )
-        t_obs = _r2_mint_verified_observation(
-            monkeypatch, req_data=t_cand.request_data, decision=term_verdict, rationale=f"Terminal {term_verdict}.",
-        )
-        _, t_in = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
-            t_cand.request_data, observation=t_obs,
-        )
-        assert t_owner.accept_pulse_brain_decision(
-            t_wait["pulse_key"], decision_input=t_in, evidence_request=t_cand.request_raw, at=now_at,
-        ).decision_committed is True
-        with sqlite3.connect(t_case["state_dir"] / "production.sqlite") as db:
-            db.row_factory = sqlite3.Row
-            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
-                t_owner._validate_brain_journal_records(
-                    db,
-                    key="7" * 64,
-                    logical_identity=f"logical:f02-after-{term_verdict.lower()}",
-                    journey_id=t_cand.journey_id,
-                    completed_sha256="8" * 64,
-                    directive_version=2,
-                    directive_sha256="9" * 64,
-                )
+    t_case = _make_r1_journey_case(tmp_path / f"f02-term-{term_verdict.lower()}", monkeypatch)
+    t_media = _make_r1_local_media_inputs(
+        tmp_path / f"f02-term-{term_verdict.lower()}",
+        journey_id=t_case["journey_id"],
+        source_sha=t_case["source_sha"],
+        pulse_grant=t_case["pulse_grant"],
+    )
+    t_wait = attended_worker.run_local_production_journey(**{**t_case["kwargs"], **t_media})
+    t_owner, t_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+        state_dir=t_case["state_dir"],
+        authorization_ref=t_case["pulse_grant"].authorization_ref,
+        pulse_key=t_wait["pulse_key"],
+    )
+    t_obs = _r2_mint_verified_observation(
+        monkeypatch, req_data=t_cand.request_data, decision=term_verdict, rationale=f"Terminal {term_verdict}.",
+    )
+    _, t_in = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+        t_cand.request_data, observation=t_obs,
+    )
+    assert t_owner.accept_pulse_brain_decision(
+        t_wait["pulse_key"], decision_input=t_in, evidence_request=t_cand.request_raw, at=now_at,
+    ).decision_committed is True
+    with sqlite3.connect(t_case["state_dir"] / "production.sqlite") as db:
+        db.row_factory = sqlite3.Row
+        with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+            t_owner._validate_brain_journal_records(
+                db,
+                key="7" * 64,
+                logical_identity=f"logical:f02-after-{term_verdict.lower()}",
+                journey_id=t_cand.journey_id,
+                completed_sha256="8" * 64,
+                directive_version=2,
+                directive_sha256="9" * 64,
+            )
+
+
+def test_r2_f02_revision_custody_lineage(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
 
     # 4) Committed REVISE chain: forward distinct version permitted, same/backwards/same-digest denied,
     #    and older committed REVISE remains readable after a valid terminal successor!
@@ -3869,6 +3893,14 @@ def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, m
     assert reopened_v1.decision_sha256 == v1_committed.decision_sha256
     assert reopened_v1.local_correlation == v1_committed.local_correlation
 
+
+def test_r2_f02_historical_incomplete_correlation_preservation(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
+
     # 5) Historical incomplete WAKEHUB_CORRELATED_LOCAL row (no local_correlation) is preserved as unproven
     #    on readback and never rewritten on replay.
     hist_case = _make_r1_journey_case(tmp_path / "f02-hist", monkeypatch)
@@ -4008,6 +4040,14 @@ def test_r2_f03_interrupted_wakehub_correlated_reconcile_and_mismatch_hold(tmp_p
         }
         assert len(invocation_rows(reopened_rec, "BrainDecisionIntakeReserved.v1")) == 1
         assert len(invocation_rows(reopened_rec, "BrainDecisionAccepted.v1")) == 1
+
+
+def test_r2_f03_reserved_without_receipt_remains_hold(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
 
     # 2) Crash after_reserve (missing receipt files) -> stays HOLD even after lease expiry.
     case_res = _make_r1_journey_case(tmp_path / "f03-res", monkeypatch)

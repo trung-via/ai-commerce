@@ -1585,7 +1585,10 @@ def test_issue_ingress_and_skipped_cleanup_reviewed_safety_contract():
     assert "CLEANUP_APPLY_NOT_AUTHORIZED" in cleanup
     assert "await prove(github,context,candidate.proof.run,audit.cutoff)" in cleanup
     assert "JSON.stringify(current) !== JSON.stringify(candidate)" in cleanup
-    assert "setTimeout" not in cleanup
+    # No unconditional pacing or DELETE retry; only bounded post-204 presence readback.
+    assert cleanup.count("setTimeout") == 1
+    assert "if (status!==204 || read===2) break;" in cleanup
+    assert "for (let read=0; read<3; read++)" in cleanup
 
 
 def test_skipped_cleanup_proof_rejects_unresolved_and_nonempty(tmp_path):
@@ -1690,15 +1693,35 @@ actions:{listWorkflowRunsForRepo:async(q)=>{
   const audit={run_id:ctx.runId,attempt:1,dry_run:false,cutoff:Date.now(),candidates:[candidate,next],remaining_unchecked:0,incomplete_ranges:[]};
   const applyCtx={...ctx,eventName:'schedule'};
   fs.writeFileSync('skipped-cleanup-receipt.json',JSON.stringify(audit));
-  const req=x=>x.endsWith('skipped-cleanup-proof.js')?async(_g,_c,row)=>row.id===7?candidate:next:require(x);
+  let waits=[];
+  const req=x=>x.endsWith('skipped-cleanup-proof.js')?async(_g,_c,row)=>row.id===7?candidate:next:
+    x==='node:timers/promises'?{setTimeout:async ms=>{waits.push(ms);}}:require(x);
   gh.rest.actions.getWorkflowRun=async()=>{throw Object.assign(new Error('missing'),{status:404});};
   await run(apply,gh,applyCtx,core,req);
   let result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
-  assert.deepEqual(result.deleted,[7,8]);assert.equal(deletes,2);
-  deletes=0;gh.rest.actions.deleteWorkflowRun=async()=>{deletes++;throw Error('ambiguous');};
+  assert.deepEqual(result.deleted,[7,8]);assert.equal(deletes,2);assert.deepEqual(waits,[]);
+  // Observed incident: 204, still present twice, then 404; never resend DELETE.
+  deletes=0;waits=[];let reads=0;
+  gh.rest.actions.getWorkflowRun=async()=>{reads++;if(reads<=2)return {data:{id:7}};throw Object.assign(new Error('missing'),{status:404});};
   await run(apply,gh,applyCtx,core,req);
   result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
-  assert.equal(deletes,1);assert.equal(result.unknown.length,1);assert.equal(result.remaining_unchecked,1);
+  assert.deepEqual(result.deleted,[7,8]);assert.equal(deletes,2);assert.equal(reads,4);assert.deepEqual(waits,[1000,2000]);
+  // Persistent presence remains UNKNOWN and halts the batch.
+  deletes=0;waits=[];reads=0;gh.rest.actions.getWorkflowRun=async()=>{reads++;return {data:{id:7}};};
+  await run(apply,gh,applyCtx,core,req);
+  result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
+  assert.equal(deletes,1);assert.equal(reads,3);assert.deepEqual(waits,[1000,2000]);assert.equal(result.unknown.length,1);assert.equal(result.remaining_unchecked,1);
+  // Rate-limited GET after 204 is not retried; no further delete.
+  deletes=0;waits=[];reads=0;gh.rest.actions.getWorkflowRun=async()=>{reads++;throw Object.assign(new Error('limited'),{status:429});};
+  await run(apply,gh,applyCtx,core,req);
+  result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
+  assert.equal(deletes,1);assert.equal(reads,1);assert.deepEqual(waits,[]);assert.equal(result.unknown.length,1);
+  // Ambiguous DELETE is not retried even if readback reports absence.
+  deletes=0;waits=[];gh.rest.actions.getWorkflowRun=async()=>{throw Object.assign(new Error('missing'),{status:404});};
+  gh.rest.actions.deleteWorkflowRun=async()=>{deletes++;throw Error('ambiguous');};
+  await run(apply,gh,applyCtx,core,req);
+  result=JSON.parse(fs.readFileSync('skipped-cleanup-results.json'));
+  assert.equal(deletes,1);assert.deepEqual(waits,[]);assert.equal(result.unknown.length,1);assert.equal(result.remaining_unchecked,1);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     harness = tmp_path / "cleanup-plan-apply.js"
