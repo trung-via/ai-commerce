@@ -121,6 +121,55 @@ def test_create_reopen_replay_and_initial_null_product(prepared):
     assert first.anti_rollback_proof == "NOT_PROVEN"
 
 
+def test_verified_replay_canonicalizes_each_record_payload_once(prepared, monkeypatch):
+    from ai_commerce.production_runtime import journal as journal_owner
+
+    journal, lease, record = prepared
+    advance(journal, lease, record)
+    intent = reserve(journal, lease, record)
+    observation(journal, lease, intent)
+    before = journal.inspect()
+    original = journal_owner.canonical_bytes
+    payloads = {item.payload for item in before.records}
+    calls = []
+
+    def counted(value):
+        raw = original(value)
+        if raw in payloads:
+            calls.append(raw)
+        return raw
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal_owner, "canonical_bytes", counted)
+        after = journal.inspect()
+    assert after == before
+    assert sorted(calls) == sorted(item.payload for item in before.records)
+    assert all(sha256(item.payload).hexdigest() == item.payload_sha256 for item in after.records)
+
+
+@pytest.mark.parametrize("damage", ["noncanonical", "wrong-digest"])
+def test_replay_rejects_payload_bytes_or_digest_independently(prepared, damage):
+    journal, _, _ = prepared
+    with sqlite3.connect(journal.path) as conn:
+        trigger = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='immutable_records_update'"
+        ).fetchone()[0]
+        conn.execute("DROP TRIGGER immutable_records_update")
+        raw = conn.execute("SELECT payload FROM records WHERE position=2").fetchone()[0]
+        if damage == "noncanonical":
+            # Even a correct hash of noncanonical bytes does not make them valid.
+            raw += " "
+            conn.execute("UPDATE records SET payload=?, payload_sha256=? WHERE position=2",
+                         (raw, sha256(raw.encode("ascii")).hexdigest()))
+        else:
+            conn.execute("UPDATE records SET payload_sha256=? WHERE position=2", ("0" * 64,))
+        conn.execute(trigger)
+    before = Path(journal.path).read_bytes()
+    with pytest.raises(JournalHold, match="^PAYLOAD_HASH_MISMATCH$"):
+        journal.inspect()
+    assert Path(journal.path).read_bytes() == before
+
+
 def test_directive_and_private_text_are_not_persisted(prepared):
     journal, _, record = prepared
     raw = Path(journal.path).read_bytes()
