@@ -5627,3 +5627,152 @@ def test_r2_pulse_return_capture_strict_json_repeat_read_and_negative_gates(monk
     assert late.assistant_decision.verified_by_doorbell is True
     assert late.assistant_decision.decision == "REVISE"
     assert late.assistant_decision.rationale == "Tighten the opening hook."
+
+
+def test_m00_a10_research_return_capture_bounds_mutual_exclusion_and_negative_gates(monkeypatch):
+    import json
+
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = ResolvedBinding(
+        route_id="decision-project",
+        generation=1,
+        chat_url=selection.project_url,
+        cdp_endpoint="http://127.0.0.1:9444",
+    )
+    req_sha = "3" * 64
+    res_id = "4" * 64
+    message = '[AI COMMERCE PROJECT DECISION WAKE]\n{"a10_research":true}\nResearch.'
+    payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
+    chat_url = f"https://chatgpt.com/g/{selection.project_id}/c/22222222-3333-4444-5555-666666666666"
+
+    def _valid_reply(padding: str = "", *, outcome="SELECT", selected="c1", rsha=req_sha, resid=res_id):
+        return json.dumps({
+            "schema_version": "A10ResearchResult.v1",
+            "request_sha256": rsha,
+            "reservation_id": resid,
+            "outcome": outcome,
+            "sources": [{
+                "source_key": "s1",
+                "url": "https://example.org/synthetic/source1",
+                "publisher": "Synthetic Data Hub",
+                "retrieved_at": "2026-12-13T12:00:00Z",
+                "published_at": "2026-12-13T00:00:00Z",
+                "excerpt": "Synthetic excerpt." + padding,
+                "metric": "search_interest",
+                "metric_kind": "RELATIVE_INDEX",
+                "unit": "index",
+                "denominator": None,
+                "query_context": "synthetic",
+                "geo": "US",
+                "locale": "en-US",
+                "timezone": "UTC",
+                "baseline_id": "base-1",
+                "normalization_id": "norm-1",
+                "query_batch": "batch-1",
+                "relative_scale": [0, 100],
+                "window_kind": "POINT",
+            }],
+            "candidates": [{
+                "candidate_key": "c1",
+                "topic": "synthetic ergonomics",
+                "primary_source_key": "s1",
+                "observations": [
+                    {"observed_at": "2026-12-01T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 20, "evidence_excerpt": "obs1"},
+                    {"observed_at": "2026-12-07T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 30, "evidence_excerpt": "obs2"},
+                    {"observed_at": "2026-12-12T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 70, "evidence_excerpt": "obs3"},
+                ],
+                "evidence_source_keys": ["s1"],
+                "audience_findings": {"text": "Synthetic inference", "source_keys": ["s1"]},
+                "rationale": {"text": "Synthetic rationale", "source_keys": ["s1"]},
+                "counterevidence": {"text": "Synthetic counterevidence", "source_keys": ["s1"]},
+            }] if outcome == "SELECT" else [],
+            "selected_candidate_key": selected if outcome == "SELECT" else None,
+            "limitations": ["Synthetic test limitation"],
+        })
+
+    # Verify M00 allows >8192 and <=32768 bytes while PULSE remains strictly <=8192.
+    large_reply = _valid_reply()
+    large_with_lims = json.loads(large_reply)
+    large_with_lims["limitations"] = ["x" * 500 for _ in range(16)]
+    large_text = json.dumps(large_with_lims)
+    assert 8192 < len(large_text.encode("utf-8")) <= 32768
+
+    inv, page, doc_id = _make_pulse_dom_browser(
+        monkeypatch, selection=selection, chat_url=None, message=message,
+        assistant_sequence=[{"status": "COMPLETE", "text": large_text}],
+    )
+    page.chat_after_first_read = chat_url
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv)
+    tab = doorbell._FreshProjectTab("a" * 32, "b" * 32, doc_id, page)
+
+    # Mutual exclusion: pulse_return + a10_research_return together is rejected.
+    with inv._browser(binding.cdp_endpoint) as browser:
+        both = adapter.project_decision_ui(
+            binding=binding, selection=selection, message=message, revalidate=lambda: None,
+            before_stage=lambda: None, before_send=lambda: None, document=doc_id,
+            reserved_payload_sha256=payload_sha, native_send=True,
+            pulse_return=(req_sha, res_id), a10_research_return=(req_sha, res_id),
+            _owned_click=(tab, lambda _d: None), _attached_browser=browser,
+        )
+        assert both.code == "PROJECT_DOORBELL_INVALID"
+        assert both.assistant_decision is None and both.assistant_research is None
+
+        ok = adapter.project_decision_ui(
+            binding=binding, selection=selection, message=message, revalidate=lambda: None,
+            before_stage=lambda: None, before_send=lambda: None, document=doc_id,
+            reserved_payload_sha256=payload_sha, native_send=True,
+            a10_research_return=(req_sha, res_id),
+            _owned_click=(tab, lambda _d: None), _attached_browser=browser,
+        )
+    assert ok.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
+    assert ok.assistant_decision is None
+    assert ok.assistant_research is not None
+    assert ok.assistant_research.verified_by_doorbell is True
+    assert ok.assistant_research.kind == "A10_RESEARCH"
+    assert ok.assistant_research.assistant_bytes == large_text.encode("utf-8")
+    assert ok.assistant_research.research_result["outcome"] == "SELECT"
+
+    # PULSE parser still rejects >8192 bytes.
+    with pytest.raises(ValueError, match="PULSE_RESPONSE_TOO_LARGE"):
+        doorbell.parse_pulse_assistant_response(
+            "{" + " " * 8200 + "}", expected_request_sha256=req_sha, expected_reservation_id=res_id,
+        )
+    # A10 parser rejects >32768 bytes and duplicate keys / nonfinite numbers.
+    with pytest.raises(ValueError, match="A10_RESEARCH_RESPONSE_TOO_LARGE"):
+        doorbell.parse_a10_research_assistant_response(
+            "{" + " " * 32768 + "}", expected_request_sha256=req_sha, expected_reservation_id=res_id,
+        )
+    with pytest.raises(ValueError, match="A10_RESEARCH_RESPONSE_INVALID"):
+        doorbell.parse_a10_research_assistant_response(
+            '{"a":1,"a":2}', expected_request_sha256=req_sha, expected_reservation_id=res_id,
+        )
+
+    # Negative observation gates (streaming, error, conflict, wrong request/reservation, unstable repeat).
+    bad_cases = [
+        ("streaming", [{"status": "STREAMING"}], "A10_RESEARCH_RESPONSE_PENDING"),
+        ("error", [{"status": "RESPONSE_ERROR"}], "A10_RESEARCH_RESPONSE_ERROR"),
+        ("conflict", [{"status": "AMBIGUOUS_ASSISTANT_TURN"}], "A10_RESEARCH_RESPONSE_CONFLICT"),
+        ("too-large", [{"status": "RESPONSE_TOO_LARGE"}], "A10_RESEARCH_RESPONSE_TOO_LARGE"),
+        ("wrong-req", [{"status": "COMPLETE", "text": _valid_reply(rsha="9" * 64)}], "A10_RESEARCH_RESPONSE_REQUEST_MISMATCH"),
+        ("wrong-res", [{"status": "COMPLETE", "text": _valid_reply(resid="8" * 64)}], "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH"),
+        ("unstable", [
+            {"status": "COMPLETE", "text": _valid_reply(outcome="SELECT")},
+            {"status": "COMPLETE", "text": _valid_reply(outcome="NO_SUITABLE_OPPORTUNITY", selected=None)},
+        ], "A10_RESEARCH_RESPONSE_UNSTABLE"),
+    ]
+    for label, sequence, expected_code in bad_cases:
+        inv_b, page_b, doc_b = _make_pulse_dom_browser(
+            monkeypatch, selection=selection, chat_url=chat_url, message=message,
+            assistant_sequence=sequence,
+        )
+        page_b.sent = True
+        page_b.url = chat_url
+        adapter_b = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv_b)
+        res = adapter_b.project_decision_ui(
+            binding=binding, selection=selection, message=message, revalidate=lambda: None,
+            observe=True, document=doc_b, reserved_payload_sha256=payload_sha,
+            a10_research_return=(req_sha, res_id),
+        )
+        assert res.code == expected_code, (label, res)
+        assert res.assistant_research is None and res.assistant_decision is None, label
+

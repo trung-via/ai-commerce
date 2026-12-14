@@ -33,7 +33,18 @@ from ai_commerce.contracts.schema import validate_record
 from ai_commerce.core.provenance import canonical_bytes as artifact_bytes
 from ai_commerce.media import generation as media_generation
 from ai_commerce.opportunity.bridge.briefs import validate_bridge
-from ai_commerce.opportunity.core.models import validate_opportunity_decision
+from ai_commerce.opportunity.core.models import (
+    RESEARCH_CHOICE_POLICY,
+    RESEARCH_REQUIRED_EFFECTS,
+    RESEARCH_RESULT_MAX_BYTES,
+    OpportunityError,
+    make_a10_research_receipt,
+    validate_a10_research_receipt,
+    validate_opportunity_decision,
+    validate_research_request,
+    validate_research_result_bytes,
+    verify_research_job_artifacts,
+)
 from ai_commerce.opportunity.signals.files import local_path, read_local
 from ai_commerce.opportunity.signals.files import ledger_path
 from ai_commerce.production_runtime import attended_worker, receipt as runtime_receipt
@@ -86,6 +97,22 @@ class PulseWaitBrainCandidate:
     request_data: dict
     decision_state: BrainDecisionIntakeResult
     grant: LocalAuthorization
+
+
+@dataclass(frozen=True, kw_only=True)
+class A10ResearchCandidate:
+    """Verified committed A10 M00 research request discovered from production.sqlite."""
+    request_sha256: str
+    journey_id: str
+    cycle_id: str
+    job_id: str
+    source_sha: str
+    authorization_ref: str
+    a10_state_dir: str
+    authorized_effects: tuple[str, ...]
+    request: dict
+    grant: LocalAuthorization
+    accepted_receipt: dict | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -368,14 +395,55 @@ class ProductionPipelineOrchestrator:
                 and binding.get("manifest_sha256") == result.get("manifest_sha256")
                 and binding["manifest"]["source_sha"] == grant.source_sha
                 and bytes_digest(artifact_bytes(binding["manifest"])) == result["manifest_sha256"]
-                and binding["manifest"].get("decision_mode", "autonomous") == "autonomous"
-                and binding.get("mode") in ("offline", "execute"), "PRODUCER_BINDING_MISMATCH")
+                and binding.get("mode") in ("offline", "execute", "brain-research"), "PRODUCER_BINDING_MISMATCH")
         decision, _ = self._read_json(result_ref.parent / "decision.json")
         require(decision == result.get("decision") and decision.get("outcome") == "SELECT"
                 and result.get("decision_sha256") == bytes_digest(artifact_bytes(decision)), "PRODUCER_DECISION_MISMATCH")
-        validate_opportunity_decision(decision, proposals=result["proposals"], job_id=grant.job_id,
-            manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
-            assessment=result.get("assessment"), assessment_task=result.get("ai_task"))
+        if binding.get("mode") == "brain-research":
+            job_dir = result_ref.parent
+            req_sha = binding.get("request_sha256")
+            require(type(req_sha) is str and result.get("research_request_sha256") == req_sha
+                    and decision.get("policy") == RESEARCH_CHOICE_POLICY, "PRODUCER_BINDING_MISMATCH")
+            committed = self._load_committed_a10_research_pair(req_sha)
+            require(committed is not None, "PRODUCER_BINDING_MISMATCH")
+            reg_body, acc_body = committed
+            require(acc_body is not None
+                    and reg_body["job_id"] == grant.job_id
+                    and reg_body["journey_id"] == grant.journey_id
+                    and reg_body["cycle_id"] == grant.cycle_id
+                    and reg_body["source_sha"] == grant.source_sha
+                    and reg_body["authorization_ref"] == grant.authorization_ref
+                    and local_path(reg_body["a10_state_dir"]) == job_dir.parent
+                    and reg_body["request"] == binding.get("request"), "PRODUCER_BINDING_MISMATCH")
+            saved_receipt, _ = self._read_json(job_dir / "research_receipt.json", limit=1024 * 1024)
+            saved_response = read_local(job_dir / "research_response.json", limit=RESEARCH_RESULT_MAX_BYTES)
+            require(saved_receipt["receipt_id"] == acc_body["receipt_id"]
+                    and bytes_digest(artifact_bytes(saved_receipt)) == acc_body["receipt_sha256"]
+                    and bytes_digest(saved_response) == acc_body["response_bytes_sha256"]
+                    and result.get("research_receipt_id") == saved_receipt["receipt_id"]
+                    and result.get("research_receipt_sha256") == acc_body["receipt_sha256"],
+                    "PRODUCER_BINDING_MISMATCH")
+            prov_receipt = decision.get("provenance", {}).get("research_receipt")
+            require(type(prov_receipt) is dict and type(prov_receipt.get("candidate_mappings")) is dict,
+                    "PRODUCER_DECISION_MISMATCH")
+            research_context = {
+                "request": reg_body["request"],
+                "request_sha256": req_sha,
+                "research_receipt": saved_receipt,
+                "response_bytes": saved_response,
+                "manifest": binding["manifest"],
+                "candidate_mappings": prov_receipt["candidate_mappings"],
+            }
+            verify_research_job_artifacts(job_dir, research_context)
+            validate_opportunity_decision(decision, proposals=result["proposals"], job_id=grant.job_id,
+                manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
+                research_context=research_context)
+        else:
+            require(binding["manifest"].get("decision_mode", "autonomous") == "autonomous",
+                    "PRODUCER_BINDING_MISMATCH")
+            validate_opportunity_decision(decision, proposals=result["proposals"], job_id=grant.job_id,
+                manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
+                assessment=result.get("assessment"), assessment_task=result.get("ai_task"))
         bridge = validate_bridge(brief.get("opportunity_bridge"))
         automation = brief.get("opportunity_automation", {})
         require(type(automation) is dict, "M05_INPUT_BINDING")
@@ -2690,7 +2758,8 @@ class ProductionPipelineOrchestrator:
         local_correlation: dict | None = None
         if wakehub_local:
             obs = decision_input.observation
-            if not (isinstance(obs, ProjectAssistantObservation) and obs.verified_by_doorbell):
+            if not (isinstance(obs, ProjectAssistantObservation) and obs.verified_by_doorbell
+                    and obs.kind == "PULSE_REVIEW"):
                 return self._brain_hold(
                     "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
                     live_request=live_request,
@@ -3198,7 +3267,8 @@ class ProductionPipelineOrchestrator:
             decision = decision_contract.to_dict()
             decision_bytes_sha256 = bytes_digest(decision_bytes)
             obs = decision_input.observation
-            if not (isinstance(obs, ProjectAssistantObservation) and obs.verified_by_doorbell):
+            if not (isinstance(obs, ProjectAssistantObservation) and obs.verified_by_doorbell
+                    and obs.kind == "PULSE_REVIEW"):
                 return None
             expected_chat_ref = self._correlated_chat_ref(obs)
             local_correlation = self._observation_local_correlation(obs, chat_ref=expected_chat_ref)
@@ -3377,3 +3447,449 @@ class ProductionPipelineOrchestrator:
             state="WAIT_BRAIN",
             live_request=live_request,
         )
+
+    # -----------------------------------------------------------------------
+    # A10-M00-R1 Brain-owned live acquisition journal registration & intake
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_a10_research_journal_rows(db) -> tuple[dict[str, dict], dict[str, dict]]:
+        """Validate integrity of A10ResearchRequestRegistered.v1 and A10ResearchResultAccepted.v1 rows."""
+        rows = db.execute(
+            "SELECT seq, key, kind, body FROM journal "
+            "WHERE kind IN ('A10ResearchRequestRegistered.v1', 'A10ResearchResultAccepted.v1') "
+            "ORDER BY seq"
+        ).fetchall()
+        registered: dict[str, dict] = {}
+        accepted: dict[str, dict] = {}
+        reg_fields = {
+            "schema_version", "request_sha256", "journey_id", "cycle_id", "job_id",
+            "source_sha", "authorization_ref", "a10_state_dir", "authorized_effects", "request",
+        }
+        acc_fields = {
+            "schema_version", "request_sha256", "journey_id", "cycle_id", "job_id",
+            "source_sha", "authorization_ref", "reservation_id", "receipt_id",
+            "receipt_sha256", "response_bytes_sha256", "outcome", "selected_candidate_key",
+            "local_correlation", "record_sha256",
+        }
+        for row in rows:
+            row_key, kind, raw_body = row["key"], row["kind"], row["body"]
+            try:
+                body = json.loads(raw_body)
+            except (ValueError, TypeError):
+                raise OrchestrationError("A10_RESEARCH_JOURNAL_TAMPERED") from None
+            require(type(body) is dict and raw_body == canonical_bytes(body).decode("utf-8"),
+                    "A10_RESEARCH_JOURNAL_TAMPERED")
+            if kind == "A10ResearchRequestRegistered.v1":
+                require(set(body) == reg_fields and body["schema_version"] == kind,
+                        "A10_RESEARCH_JOURNAL_TAMPERED")
+                expected_sha = digest({k: v for k, v in body.items() if k != "request_sha256"})
+                require(row_key == body["request_sha256"] == expected_sha
+                        and row_key not in registered, "A10_RESEARCH_JOURNAL_TAMPERED")
+                try:
+                    validate_research_request(body["request"])
+                except OpportunityError:
+                    raise OrchestrationError("A10_RESEARCH_JOURNAL_TAMPERED") from None
+                require(body["request"]["job_id"] == body["job_id"]
+                        and body["request"]["source_sha"] == body["source_sha"],
+                        "A10_RESEARCH_JOURNAL_TAMPERED")
+                registered[row_key] = body
+            else:
+                require(set(body) == acc_fields and body["schema_version"] == kind,
+                        "A10_RESEARCH_JOURNAL_TAMPERED")
+                expected_rec = digest({k: v for k, v in body.items() if k != "record_sha256"})
+                require(row_key == body["request_sha256"] and body["record_sha256"] == expected_rec
+                        and row_key in registered and row_key not in accepted,
+                        "A10_RESEARCH_JOURNAL_TAMPERED")
+                reg = registered[row_key]
+                require(
+                    body["journey_id"] == reg["journey_id"]
+                    and body["cycle_id"] == reg["cycle_id"]
+                    and body["job_id"] == reg["job_id"]
+                    and body["source_sha"] == reg["source_sha"]
+                    and body["authorization_ref"] == reg["authorization_ref"],
+                    "A10_RESEARCH_JOURNAL_TAMPERED",
+                )
+                accepted[row_key] = body
+        return registered, accepted
+
+    def _load_committed_a10_research_pair(self, request_sha256: str) -> tuple[dict, dict | None] | None:
+        try:
+            with self._read_database() as db:
+                registered, accepted = self._validate_a10_research_journal_rows(db)
+        except OrchestrationError as exc:
+            if str(exc) == "JOURNAL_ABSENT":
+                return None
+            raise
+        if request_sha256 not in registered:
+            return None
+        return registered[request_sha256], accepted.get(request_sha256)
+
+    def register_a10_research_request(
+        self,
+        *,
+        request: dict,
+        a10_state_dir: str | Path,
+        authorized_effects: Iterable[str],
+    ) -> tuple[str, bool]:
+        """Durably register one immutable A10ResearchRequest.v1 in production.sqlite journal."""
+        grant = self._grant()
+        require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
+        try:
+            validated = validate_research_request(request)
+        except OpportunityError as exc:
+            raise OrchestrationError(exc.code) from None
+        canonical_req = json.loads(artifact_bytes(validated).decode("utf-8"))
+        require(canonical_req["job_id"] == grant.job_id, "JOB_ID_MISMATCH")
+        require(canonical_req["source_sha"] == grant.source_sha, "JOB_SOURCE_SHA_MISMATCH")
+        a10_root = local_path(a10_state_dir)
+        require(a10_root != self._state_dir, "A10_RESEARCH_STATE_DIR_CONFLICT")
+        effects = sorted(set(authorized_effects))
+        require(
+            all(type(e) is str for e in effects)
+            and RESEARCH_REQUIRED_EFFECTS <= set(effects)
+            and set(effects) <= set(canonical_req["allowed_effects"]),
+            "PERMISSION_DENIED",
+        )
+        reg_body = {
+            "schema_version": "A10ResearchRequestRegistered.v1",
+            "journey_id": grant.journey_id,
+            "cycle_id": grant.cycle_id,
+            "job_id": grant.job_id,
+            "source_sha": grant.source_sha,
+            "authorization_ref": grant.authorization_ref,
+            "a10_state_dir": str(a10_root),
+            "authorized_effects": effects,
+            "request": canonical_req,
+        }
+        request_sha256 = digest(reg_body)
+        full_record = {**reg_body, "request_sha256": request_sha256}
+        with self._database() as db:
+            registered, _ = self._validate_a10_research_journal_rows(db)
+            if request_sha256 in registered:
+                require(registered[request_sha256] == full_record, "A10_RESEARCH_REQUEST_CONFLICT")
+                return request_sha256, True
+            for existing in registered.values():
+                if existing["job_id"] == grant.job_id:
+                    raise OrchestrationError("A10_RESEARCH_REQUEST_CONFLICT")
+            self._journal(db, request_sha256, "A10ResearchRequestRegistered.v1", full_record)
+        return request_sha256, False
+
+    @classmethod
+    def discover_committed_a10_research(
+        cls,
+        *,
+        state_dir: str | Path,
+        a10_state_dir: str | Path,
+        authorization_ref: str,
+        include_accepted: bool = False,
+        request_sha256: str | None = None,
+    ) -> tuple[A10ResearchCandidate, ...]:
+        """Read-only discovery of committed A10 M00 research requests for one explicit scope."""
+        require(type(authorization_ref) is str and 0 < len(authorization_ref.strip()) <= 512,
+                "LOCAL_AUTHORIZATION_REQUIRED")
+        resolved_state = local_path(state_dir)
+        resolved_a10 = local_path(a10_state_dir)
+        require(resolved_state != resolved_a10, "A10_RESEARCH_STATE_DIR_CONFLICT")
+        db_file = resolved_state / "production.sqlite"
+        if not db_file.exists():
+            return ()
+        probe = cls(state_dir=resolved_state)
+        try:
+            with probe._read_database() as db:
+                registered, accepted = cls._validate_a10_research_journal_rows(db)
+        except OrchestrationError as exc:
+            if str(exc) == "JOURNAL_ABSENT":
+                return ()
+            raise
+        found: list[A10ResearchCandidate] = []
+        for req_sha, reg in registered.items():
+            if request_sha256 is not None and req_sha != request_sha256:
+                continue
+            if reg["authorization_ref"] != authorization_ref:
+                continue
+            try:
+                if local_path(reg["a10_state_dir"]) != resolved_a10:
+                    continue
+                job_dir = local_path(resolved_a10 / reg["job_id"])
+                req_path = local_path(job_dir / "research_request.json")
+                if not req_path.is_file():
+                    continue
+                req_raw = read_local(req_path, limit=256 * 1024 + 16)
+                if req_raw != artifact_bytes(reg["request"]) + b"\n":
+                    continue
+                acc = accepted.get(req_sha)
+                accepted_receipt = None
+                if acc is not None:
+                    if not include_accepted:
+                        continue
+                    receipt_path = local_path(job_dir / "research_receipt.json")
+                    resp_path = local_path(job_dir / "research_response.json")
+                    if not receipt_path.is_file() or not resp_path.is_file():
+                        continue
+                    saved_receipt, _ = cls._read_json(receipt_path, limit=1024 * 1024)
+                    saved_resp = read_local(resp_path, limit=RESEARCH_RESULT_MAX_BYTES)
+                    if (
+                        saved_receipt["receipt_id"] != acc["receipt_id"]
+                        or bytes_digest(artifact_bytes(saved_receipt)) != acc["receipt_sha256"]
+                        or bytes_digest(saved_resp) != acc["response_bytes_sha256"]
+                    ):
+                        continue
+                    validate_a10_research_receipt(
+                        saved_receipt,
+                        request_sha256=req_sha,
+                        job_id=reg["job_id"],
+                        source_sha=reg["source_sha"],
+                    )
+                    accepted_receipt = saved_receipt
+                grant = LocalAuthorization(
+                    journey_id=reg["journey_id"],
+                    cycle_id=reg["cycle_id"],
+                    job_id=reg["job_id"],
+                    source_sha=reg["source_sha"],
+                    authorization_ref=reg["authorization_ref"],
+                    route_id="a10-m05-to-a03",
+                    scope="SOURCE_ONLY_LOCAL",
+                )
+                found.append(A10ResearchCandidate(
+                    request_sha256=req_sha,
+                    journey_id=reg["journey_id"],
+                    cycle_id=reg["cycle_id"],
+                    job_id=reg["job_id"],
+                    source_sha=reg["source_sha"],
+                    authorization_ref=reg["authorization_ref"],
+                    a10_state_dir=str(resolved_a10),
+                    authorized_effects=tuple(reg["authorized_effects"]),
+                    request=reg["request"],
+                    grant=grant,
+                    accepted_receipt=accepted_receipt,
+                ))
+            except Exception:
+                continue
+        return tuple(found)
+
+    @classmethod
+    def open_committed_a10_research(
+        cls,
+        *,
+        state_dir: str | Path,
+        a10_state_dir: str | Path,
+        authorization_ref: str,
+        request_sha256: str,
+    ) -> tuple[ProductionPipelineOrchestrator, A10ResearchCandidate] | None:
+        """Open a single verified committed A10 research owner + candidate by request digest."""
+        matches = cls.discover_committed_a10_research(
+            state_dir=state_dir,
+            a10_state_dir=a10_state_dir,
+            authorization_ref=authorization_ref,
+            include_accepted=True,
+            request_sha256=request_sha256,
+        )
+        if len(matches) != 1:
+            return None
+        cand = matches[0]
+        owner = cls(
+            state_dir=local_path(state_dir),
+            source_sha=cand.source_sha,
+            local_authorization=cand.grant,
+        )
+        return owner, cand
+
+    def inspect_a10_research(self, request_sha256: str) -> tuple[dict, bytes] | None:
+        """Read-only reopen check of persisted A10 M00 research receipt and raw response bytes."""
+        grant = self._grant()
+        require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
+        pair = self._load_committed_a10_research_pair(request_sha256)
+        if pair is None:
+            return None
+        reg, acc = pair
+        require(
+            reg["journey_id"] == grant.journey_id
+            and reg["cycle_id"] == grant.cycle_id
+            and reg["job_id"] == grant.job_id
+            and reg["source_sha"] == grant.source_sha
+            and reg["authorization_ref"] == grant.authorization_ref,
+            "A10_RESEARCH_SCOPE_MISMATCH",
+        )
+        if acc is None:
+            return None
+        job_dir = local_path(local_path(reg["a10_state_dir"]) / reg["job_id"])
+        receipt_path = local_path(job_dir / "research_receipt.json")
+        resp_path = local_path(job_dir / "research_response.json")
+        require(receipt_path.is_file() and resp_path.is_file(), "A10_RESEARCH_RECEIPT_TAMPERED")
+        saved_receipt, _ = self._read_json(receipt_path, limit=1024 * 1024)
+        saved_resp = read_local(resp_path, limit=RESEARCH_RESULT_MAX_BYTES)
+        require(
+            saved_receipt["receipt_id"] == acc["receipt_id"]
+            and bytes_digest(artifact_bytes(saved_receipt)) == acc["receipt_sha256"]
+            and bytes_digest(saved_resp) == acc["response_bytes_sha256"]
+            and saved_receipt["local_correlation"] == acc["local_correlation"],
+            "A10_RESEARCH_RECEIPT_TAMPERED",
+        )
+        try:
+            validate_a10_research_receipt(
+                saved_receipt,
+                request_sha256=request_sha256,
+                job_id=grant.job_id,
+                source_sha=grant.source_sha,
+            )
+            validate_research_result_bytes(
+                saved_resp,
+                expected_request_sha256=request_sha256,
+                expected_reservation_id=saved_receipt["reservation_id"],
+            )
+        except OpportunityError:
+            raise OrchestrationError("A10_RESEARCH_RECEIPT_TAMPERED") from None
+        return saved_receipt, saved_resp
+
+    @staticmethod
+    def _write_immutable_bytes(path: Path, raw: bytes, *, limit: int) -> None:
+        path = local_path(path)
+        if path.exists():
+            require(read_local(path, limit=limit) == raw, "A10_RESEARCH_RESULT_CONFLICT")
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        local_path(path)
+        try:
+            with path.open("xb") as stream:
+                stream.write(raw)
+                stream.flush()
+        except FileExistsError:
+            require(read_local(path, limit=limit) == raw, "A10_RESEARCH_RESULT_CONFLICT")
+
+    def accept_a10_research_result(
+        self,
+        request_sha256: str,
+        *,
+        observation: ProjectAssistantObservation,
+    ) -> tuple[dict, bool]:
+        """Persist exact Brain research response bytes + receipt before downstream processing."""
+        grant = self._grant()
+        require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
+        require(
+            isinstance(observation, ProjectAssistantObservation)
+            and observation.verified_by_doorbell
+            and observation.kind == "A10_RESEARCH"
+            and observation.request_sha256 == request_sha256
+            and type(observation.assistant_bytes) is bytes
+            and bytes_digest(observation.assistant_bytes) == observation.assistant_sha256,
+            "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
+        )
+        try:
+            _, checked_bytes, checked_sha = validate_research_result_bytes(
+                observation.assistant_bytes,
+                expected_request_sha256=request_sha256,
+                expected_reservation_id=observation.reservation_id,
+            )
+        except OpportunityError as exc:
+            raise OrchestrationError(exc.code) from None
+        require(checked_bytes == observation.assistant_bytes and checked_sha == observation.assistant_sha256,
+                "A10_RESEARCH_RESPONSE_INVALID")
+
+        pair = self._load_committed_a10_research_pair(request_sha256)
+        require(pair is not None, "A10_RESEARCH_REQUEST_NOT_FOUND")
+        reg, _ = pair
+        require(
+            reg["journey_id"] == grant.journey_id
+            and reg["cycle_id"] == grant.cycle_id
+            and reg["job_id"] == grant.job_id
+            and reg["source_sha"] == grant.source_sha
+            and reg["authorization_ref"] == grant.authorization_ref,
+            "A10_RESEARCH_SCOPE_MISMATCH",
+        )
+        job_dir = local_path(local_path(reg["a10_state_dir"]) / reg["job_id"])
+        req_path = local_path(job_dir / "research_request.json")
+        require(req_path.is_file() and read_local(req_path, limit=256 * 1024 + 16) == artifact_bytes(reg["request"]) + b"\n",
+                "A10_RESEARCH_REQUEST_TAMPERED")
+        resp_path = local_path(job_dir / "research_response.json")
+        receipt_path = local_path(job_dir / "research_receipt.json")
+        local_correlation = {
+            "document": observation.document,
+            "turn_ref": observation.turn_ref,
+            "chat_url": observation.chat_url,
+            "assistant_sha256": observation.assistant_sha256,
+            "reservation_id": observation.reservation_id,
+        }
+        try:
+            receipt = make_a10_research_receipt(
+                request_sha256=request_sha256,
+                journey_id=grant.journey_id,
+                cycle_id=grant.cycle_id,
+                job_id=grant.job_id,
+                source_sha=grant.source_sha,
+                authorization_ref=grant.authorization_ref,
+                reservation_id=observation.reservation_id,
+                local_correlation=local_correlation,
+                response_bytes=checked_bytes,
+                response_ref=str(resp_path),
+            )
+        except OpportunityError as exc:
+            raise OrchestrationError(exc.code) from None
+        receipt_sha = bytes_digest(artifact_bytes(receipt))
+        acc_body = {
+            "schema_version": "A10ResearchResultAccepted.v1",
+            "request_sha256": request_sha256,
+            "journey_id": grant.journey_id,
+            "cycle_id": grant.cycle_id,
+            "job_id": grant.job_id,
+            "source_sha": grant.source_sha,
+            "authorization_ref": grant.authorization_ref,
+            "reservation_id": observation.reservation_id,
+            "receipt_id": receipt["receipt_id"],
+            "receipt_sha256": receipt_sha,
+            "response_bytes_sha256": checked_sha,
+            "outcome": receipt["outcome"],
+            "selected_candidate_key": receipt["selected_candidate_key"],
+            "local_correlation": local_correlation,
+        }
+        acc_full = {**acc_body, "record_sha256": digest(acc_body)}
+
+        with self._database() as db:
+            registered, accepted = self._validate_a10_research_journal_rows(db)
+            require(request_sha256 in registered, "A10_RESEARCH_REQUEST_NOT_FOUND")
+            if request_sha256 in accepted:
+                require(accepted[request_sha256] == acc_full, "A10_RESEARCH_RESULT_CONFLICT")
+                require(
+                    resp_path.is_file() and read_local(resp_path, limit=RESEARCH_RESULT_MAX_BYTES) == checked_bytes
+                    and receipt_path.is_file() and read_local(receipt_path, limit=1024 * 1024) == artifact_bytes(receipt) + b"\n",
+                    "A10_RESEARCH_RECEIPT_TAMPERED",
+                )
+                return receipt, True
+            # Persist immutable files before committing acceptance row.
+            self._write_immutable_bytes(resp_path, checked_bytes, limit=RESEARCH_RESULT_MAX_BYTES)
+            self._write_immutable_bytes(receipt_path, artifact_bytes(receipt) + b"\n", limit=1024 * 1024)
+            self._journal(db, request_sha256, "A10ResearchResultAccepted.v1", acc_full)
+
+        reopened = self.inspect_a10_research(request_sha256)
+        require(reopened is not None and reopened == (receipt, checked_bytes),
+                "A10_RESEARCH_RECEIPT_TAMPERED")
+        return receipt, False
+
+    def continue_a10_research(self, request_sha256: str) -> tuple[dict, DispatchResult | None]:
+        """Resume M00 -> M01/M02/M04/M05 -> A03 intake from a committed accepted M00 receipt."""
+        from ai_commerce.opportunity.bridge.cli import run_automation
+
+        grant = self._grant()
+        require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
+        pair = self._load_committed_a10_research_pair(request_sha256)
+        require(pair is not None and pair[1] is not None, "A10_RESEARCH_RECEIPT_REQUIRED")
+        reg, _ = pair
+        require(
+            reg["journey_id"] == grant.journey_id
+            and reg["cycle_id"] == grant.cycle_id
+            and reg["job_id"] == grant.job_id
+            and reg["source_sha"] == grant.source_sha
+            and reg["authorization_ref"] == grant.authorization_ref,
+            "A10_RESEARCH_SCOPE_MISMATCH",
+        )
+        a10_root = local_path(reg["a10_state_dir"])
+        producer_result = run_automation(
+            reg["request"],
+            base_dir=a10_root,
+            source_sha=grant.source_sha,
+            state_dir=a10_root,
+            mode="brain-research",
+            permissions=tuple(reg["authorized_effects"]),
+            production=self,
+        )
+        return producer_result, self.last_result

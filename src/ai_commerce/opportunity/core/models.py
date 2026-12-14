@@ -27,14 +27,15 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Thread
 from typing import Callable, ContextManager, Literal, Protocol, TypedDict
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jsonschema import Draft202012Validator
 
-from ai_commerce.contracts.schema import _format_checker
+from ai_commerce.contracts.schema import _format_checker, _valid_datetime
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
 
-from .schemas import DEFINITIONS, schema
+from .schemas import BRAIN_RESEARCH_SOURCE_STATUS, DEFINITIONS, SOURCE_STATUS, schema
 
 
 class OpportunityError(ValueError):
@@ -1568,12 +1569,14 @@ def _bound_assessment(assessment: dict, task: dict, *, proposals: list[dict], jo
 def make_opportunity_decision(*, proposals: list[dict], job_id: str, manifest_sha256: str, source_sha: str,
                                actor: str = "SYSTEM", assessment: dict | None = None,
                                assessment_task: dict | None = None, selection: dict | None = None,
-                               human_identity: dict | None = None) -> A10OpportunityDecision:
+                               human_identity: dict | None = None,
+                               research_context: dict | None = None) -> A10OpportunityDecision:
     """Build from replayed M04 and trusted runtime inputs, never model identity claims.
 
     SYSTEM is the explicit offline policy. BRAIN requires an authenticated
     connector receipt (or explicitly labelled mock) with a bound structured
-    choice. An attended self-report cannot become BRAIN. HUMAN
+    choice, OR an explicit research-receipt-bound A10BrainResearchChoice.v1
+    context. An attended self-report cannot become BRAIN. HUMAN
     requires a separate trusted runner identity attestation for the exact user
     selection; neither the job nor a provider response can supply that identity.
     Local hashes detect alteration; they are not cryptographic provider attestation.
@@ -1583,20 +1586,37 @@ def make_opportunity_decision(*, proposals: list[dict], job_id: str, manifest_sh
             and isinstance(source_sha, str) and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", source_sha), "DECISION_SOURCE_INVALID")
     scores = opportunity_policy_scores(proposals)
     require(actor in ("SYSTEM", "BRAIN", "HUMAN"), "DECISION_ACTOR_INVALID")
-    choice, applied, identity = _ranked_choice(scores), None, None
+    choice, applied, identity, research_provenance = _ranked_choice(scores), None, None, None
+    research_receipt_id, research_receipt_sha256 = None, None
     if actor == "SYSTEM":
-        require(selection is None and human_identity is None and assessment is None and assessment_task is None,
+        require(selection is None and human_identity is None and assessment is None
+                and assessment_task is None and research_context is None,
                 "DECISION_SYSTEM_OFFLINE_ONLY")
         policy = "A10EligibleFallback.v1"
     elif actor == "BRAIN":
         require(selection is None and human_identity is None, "DECISION_ACTOR_INVALID")
-        _bound_assessment(assessment, assessment_task, proposals=proposals, job_id=job_id,
-                          manifest_sha256=manifest_sha256, source_sha=source_sha)
-        require(assessment["effect"] == "PROCESS_INVOKED" and assessment["execution"] is not None,
-                "DECISION_AUTHENTICATED_CHOOSER_REQUIRED")
-        require(assessment["decision"] is not None, "AI_DECISION_REQUIRED")
-        choice, applied, policy = deepcopy(assessment["decision"]), assessment, "A10ModelChoice.v1"
+        if research_context is not None:
+            require(assessment is None and assessment_task is None, "DECISION_RESEARCH_EXCLUSIVE")
+            choice, research_receipt_id, research_receipt_sha256, research_provenance = (
+                _bound_brain_research_choice(
+                    research_context,
+                    proposals=proposals,
+                    scores=scores,
+                    job_id=job_id,
+                    manifest_sha256=manifest_sha256,
+                    source_sha=source_sha,
+                )
+            )
+            policy = RESEARCH_CHOICE_POLICY
+        else:
+            _bound_assessment(assessment, assessment_task, proposals=proposals, job_id=job_id,
+                              manifest_sha256=manifest_sha256, source_sha=source_sha)
+            require(assessment["effect"] == "PROCESS_INVOKED" and assessment["execution"] is not None,
+                    "DECISION_AUTHENTICATED_CHOOSER_REQUIRED")
+            require(assessment["decision"] is not None, "AI_DECISION_REQUIRED")
+            choice, applied, policy = deepcopy(assessment["decision"]), assessment, "A10ModelChoice.v1"
     else:
+        require(research_context is None, "DECISION_ACTOR_INVALID")
         _ai_object(selection, {"schema_version", "job_id", "manifest_sha256", "proposal_id", "proposal_sha256",
                                "actor", "decision", "use_ai_assessment", "assessment_receipt_id"}, "JOB_SELECTION_INVALID")
         require(selection["schema_version"] == "A10OpportunitySelection.v1" and selection["job_id"] == job_id
@@ -1619,18 +1639,22 @@ def make_opportunity_decision(*, proposals: list[dict], job_id: str, manifest_sh
         choice.update(outcome="SELECT", selected_proposal_id=selected["proposal_id"],
                       selected_proposal_sha256=selected["proposal_sha256"])
         policy, identity = "A10HumanOverride.v1", deepcopy(human_identity)
+    provenance = {"source_refs": sorted({r for p in proposals for r in p["source_refs"]}),
+                  "execution": deepcopy(applied["execution"]) if applied else None,
+                  "human_identity": identity, "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN"}
+    if research_provenance is not None:
+        provenance["research_receipt"] = deepcopy(research_provenance)
     body = {"schema_version": "A10OpportunityDecision.v1", "job_id": job_id,
             "manifest_sha256": manifest_sha256, "source_sha": source_sha,
             "proposals": [{"proposal_id": s["proposal_id"], "proposal_sha256": s["proposal_sha256"]} for s in scores],
             "actor": actor, "policy": policy, "outcome": choice["outcome"],
             "selected_proposal_id": choice["selected_proposal_id"], "selected_proposal_sha256": choice["selected_proposal_sha256"],
-            "assessment_receipt_id": applied["receipt_id"] if applied else None,
-            "assessment_sha256": digest(applied) if applied else None, "scoring": deepcopy(choice["scores"]),
+            "assessment_receipt_id": research_receipt_id if research_provenance is not None else (applied["receipt_id"] if applied else None),
+            "assessment_sha256": research_receipt_sha256 if research_provenance is not None else (digest(applied) if applied else None),
+            "scoring": deepcopy(choice["scores"]),
             "counterevidence": [{"proposal_id": p["proposal_id"], "reasons": deepcopy([
                 r for r in p["reasons"] if r["polarity"] in ("COUNTEREVIDENCE", "LIMITATION")])} for p in proposals],
-            "provenance": {"source_refs": sorted({r for p in proposals for r in p["source_refs"]}),
-                           "execution": deepcopy(applied["execution"]) if applied else None,
-                           "human_identity": identity, "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN"}}
+            "provenance": provenance}
     record = {"decision_id": "a10decision-" + digest(body), **body}
     _ai_bounded(record)
     return deepcopy(record)
@@ -1641,3 +1665,660 @@ def validate_opportunity_decision(record: dict, **context) -> A10OpportunityDeci
     expected = make_opportunity_decision(actor=record.get("actor"), **context)
     require(record == expected, "DECISION_BINDING_OR_IDENTITY_MISMATCH")
     return record
+
+
+# ---------------------------------------------------------------------------
+# A10-M00-R1 Brain-owned live acquisition contracts, normalization and policy
+# ---------------------------------------------------------------------------
+
+RESEARCH_REQUEST_SCHEMA = "A10ResearchRequest.v1"
+RESEARCH_RESULT_SCHEMA = "A10ResearchResult.v1"
+RESEARCH_RECEIPT_SCHEMA = "A10ResearchReceipt.v1"
+RESEARCH_MANIFEST_SCHEMA = "A10ResearchInputManifest.v1"
+RESEARCH_CHOICE_POLICY = "A10BrainResearchChoice.v1"
+RESEARCH_REQUEST_MAX_BYTES = 256 * 1024
+RESEARCH_RESULT_MAX_BYTES = 32768
+RESEARCH_RESULT_MAX_CHARS = 32768
+RESEARCH_ALLOWED_EFFECTS = ("IMPORT_SIGNALS", "APPEND_HUMAN_AUDIENCE", "AI_RESEARCH", "CREATE_BRIEF")
+RESEARCH_REQUIRED_EFFECTS = frozenset({"IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"})
+RESEARCH_OUTCOMES = frozenset({"SELECT", "NO_SUITABLE_OPPORTUNITY", "INSUFFICIENT_EVIDENCE"})
+_RESEARCH_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_RESEARCH_METRIC_KINDS = frozenset({"COUNT", "RATE", "RELATIVE_INDEX", "UNKNOWN"})
+_RESEARCH_WINDOW_KINDS = frozenset({"POINT", "INTERVAL", "UNKNOWN"})
+
+
+def _research_text(value: object, *, max_len: int, code: str, allow_newlines: bool = False) -> str:
+    require(isinstance(value, str) and 0 < len(value.strip()) <= max_len and len(value) <= max_len, code)
+    if allow_newlines:
+        require(not any(ord(c) < 32 and c not in "\n\r\t" or ord(c) == 127 for c in value), code)
+    else:
+        require(not any(ord(c) < 32 or ord(c) == 127 for c in value), code)
+    return value
+
+
+def _research_datetime(value: object, code: str) -> str:
+    require(isinstance(value, str) and 0 < len(value) <= 64 and _valid_datetime(value), code)
+    try:
+        parsed = datetime.fromisoformat(value.replace("t", "T").replace("z", "Z").replace("Z", "+00:00"))
+    except ValueError:
+        raise SignalValidationError(code) from None
+    require(parsed.utcoffset() is not None, code)
+    return value
+
+
+def _research_public_url(value: object, code: str = "A10_RESEARCH_RESPONSE_INVALID") -> str:
+    require(isinstance(value, str) and 1 <= len(value) <= 2048, code)
+    require(not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value), code)
+    parts = urlsplit(value)
+    require(parts.scheme in ("http", "https") and bool(parts.netloc) and parts.username is None
+            and parts.password is None, code)
+    host = (parts.hostname or "").lower()
+    require(bool(host) and "." in host and host != "localhost" and not host.endswith(".local")
+            and not host.startswith("127.") and not host.startswith("10.")
+            and not host.startswith("192.168.") and not host.startswith("169.254.")
+            and host != "::1" and host != "0.0.0.0", code)
+    if host.startswith("172."):
+        octets = host.split(".")
+        if len(octets) == 4 and octets[1].isdigit() and 16 <= int(octets[1]) <= 31:
+            raise SignalValidationError(code)
+    return value
+
+
+def validate_research_request(request: dict) -> dict:
+    """Validate bounded A10ResearchRequest.v1 without mutating legacy A10AutomationJob.v1."""
+    require(isinstance(request, dict), "RESEARCH_REQUEST_INVALID")
+    try:
+        require(len(canonical_bytes(request)) <= RESEARCH_REQUEST_MAX_BYTES, "RESEARCH_REQUEST_TOO_LARGE")
+    except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
+        raise SignalValidationError("RESEARCH_REQUEST_INVALID") from None
+    _ai_object(request, {
+        "schema_version", "job_id", "source_sha", "objective", "market",
+        "locale", "as_of", "lookback_days", "topic", "allowed_effects",
+    }, "RESEARCH_REQUEST_INVALID")
+    require(request["schema_version"] == RESEARCH_REQUEST_SCHEMA, "RESEARCH_REQUEST_VERSION")
+    require(isinstance(request["job_id"], str)
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", request["job_id"]) is not None,
+            "JOB_ID_INVALID")
+    require(isinstance(request["source_sha"], str)
+            and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", request["source_sha"]) is not None,
+            "JOB_SOURCE_SHA_INVALID")
+    _research_text(request["objective"], max_len=512, code="RESEARCH_OBJECTIVE_INVALID")
+    _research_text(request["market"], max_len=64, code="RESEARCH_MARKET_INVALID")
+    _research_text(request["locale"], max_len=64, code="RESEARCH_LOCALE_INVALID")
+    _research_datetime(request["as_of"], "RESEARCH_AS_OF_INVALID")
+    require(type(request["lookback_days"]) is int and 1 <= request["lookback_days"] <= 90,
+            "RESEARCH_LOOKBACK_INVALID")
+    if request["topic"] is not None:
+        _research_text(request["topic"], max_len=256, code="RESEARCH_TOPIC_INVALID")
+    effects = request["allowed_effects"]
+    require(isinstance(effects, list)
+            and all(isinstance(e, str) and e in RESEARCH_ALLOWED_EFFECTS for e in effects)
+            and len(set(effects)) == len(effects),
+            "JOB_EFFECT_INVALID")
+    return request
+
+
+def _validate_research_inference_block(value: object, *, source_keys: set[str], code: str) -> None:
+    _ai_object(value, {"text", "source_keys"}, code)
+    _research_text(value["text"], max_len=2048, code=code, allow_newlines=True)
+    refs = value["source_keys"]
+    require(isinstance(refs, list) and 1 <= len(refs) <= 8
+            and all(isinstance(k, str) and k in source_keys for k in refs)
+            and len(set(refs)) == len(refs), code)
+
+
+def validate_research_result_bytes(
+    raw: bytes | str,
+    *,
+    expected_request_sha256: str | None = None,
+    expected_reservation_id: str | None = None,
+) -> tuple[dict, bytes, str]:
+    """Fail-closed parser and validator for a single bounded A10ResearchResult.v1 reply."""
+    invalid = "A10_RESEARCH_RESPONSE_INVALID"
+    if type(raw) is str:
+        trimmed = raw.strip()
+        require(bool(trimmed), invalid)
+        require(len(trimmed) <= RESEARCH_RESULT_MAX_CHARS, "A10_RESEARCH_RESPONSE_TOO_LARGE")
+        try:
+            raw_bytes = trimmed.encode("utf-8")
+        except UnicodeError:
+            raise SignalValidationError(invalid) from None
+        require(len(raw_bytes) <= RESEARCH_RESULT_MAX_BYTES, "A10_RESEARCH_RESPONSE_TOO_LARGE")
+    elif type(raw) is bytes:
+        require(0 < len(raw) <= RESEARCH_RESULT_MAX_BYTES,
+                "A10_RESEARCH_RESPONSE_TOO_LARGE" if len(raw) > RESEARCH_RESULT_MAX_BYTES else invalid)
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeError:
+            raise SignalValidationError(invalid) from None
+        trimmed = decoded.strip()
+        require(bool(trimmed) and decoded == trimmed, invalid)
+        require(len(trimmed) <= RESEARCH_RESULT_MAX_CHARS, "A10_RESEARCH_RESPONSE_TOO_LARGE")
+        raw_bytes = raw
+    else:
+        raise SignalValidationError(invalid)
+
+    try:
+        parsed = parse_json(raw_bytes)
+    except SignalValidationError:
+        raise SignalValidationError(invalid) from None
+
+    _ai_object(parsed, {
+        "schema_version", "request_sha256", "reservation_id", "outcome",
+        "sources", "candidates", "selected_candidate_key", "limitations",
+    }, invalid)
+    require(parsed["schema_version"] == RESEARCH_RESULT_SCHEMA, invalid)
+    require(isinstance(parsed["request_sha256"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", parsed["request_sha256"]) is not None, invalid)
+    require(isinstance(parsed["reservation_id"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", parsed["reservation_id"]) is not None, invalid)
+    if expected_request_sha256 is not None:
+        require(parsed["request_sha256"] == expected_request_sha256, "A10_RESEARCH_RESPONSE_REQUEST_MISMATCH")
+    if expected_reservation_id is not None:
+        require(parsed["reservation_id"] == expected_reservation_id, "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
+    outcome = parsed["outcome"]
+    require(isinstance(outcome, str) and outcome in RESEARCH_OUTCOMES, invalid)
+
+    sources = parsed["sources"]
+    require(isinstance(sources, list) and len(sources) <= 8, invalid)
+    source_keys: set[str] = set()
+    for src in sources:
+        _ai_object(src, {
+            "source_key", "url", "publisher", "retrieved_at", "published_at", "excerpt",
+            "metric", "metric_kind", "unit", "denominator", "query_context", "geo",
+            "locale", "timezone", "baseline_id", "normalization_id", "query_batch",
+            "relative_scale", "window_kind",
+        }, invalid)
+        skey = src["source_key"]
+        require(isinstance(skey, str) and _RESEARCH_KEY_RE.fullmatch(skey) is not None
+                and skey not in source_keys, invalid)
+        source_keys.add(skey)
+        _research_public_url(src["url"], invalid)
+        _research_text(src["publisher"], max_len=256, code=invalid)
+        _research_datetime(src["retrieved_at"], invalid)
+        if src["published_at"] is not None:
+            _research_datetime(src["published_at"], invalid)
+        _research_text(src["excerpt"], max_len=1000, code=invalid, allow_newlines=True)
+        _research_text(src["metric"], max_len=128, code=invalid)
+        require(isinstance(src["metric_kind"], str) and src["metric_kind"] in _RESEARCH_METRIC_KINDS, invalid)
+        _research_text(src["unit"], max_len=64, code=invalid)
+        if src["denominator"] is not None:
+            _research_text(src["denominator"], max_len=256, code=invalid)
+        _research_text(src["query_context"], max_len=256, code=invalid)
+        _research_text(src["geo"], max_len=64, code=invalid)
+        _research_text(src["locale"], max_len=64, code=invalid)
+        try:
+            validate_timezone(src["timezone"])
+        except SignalValidationError:
+            raise SignalValidationError(invalid) from None
+        for opt_field in ("baseline_id", "normalization_id", "query_batch"):
+            if src[opt_field] is not None:
+                _research_text(src[opt_field], max_len=256, code=invalid)
+        scale = src["relative_scale"]
+        if scale is not None:
+            require(isinstance(scale, list) and len(scale) == 2
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in scale)
+                    and scale[0] < scale[1], invalid)
+        require(isinstance(src["window_kind"], str) and src["window_kind"] in _RESEARCH_WINDOW_KINDS, invalid)
+
+    candidates = parsed["candidates"]
+    require(isinstance(candidates, list) and len(candidates) <= 8, invalid)
+    candidate_keys: set[str] = set()
+    for cand in candidates:
+        _ai_object(cand, {
+            "candidate_key", "topic", "primary_source_key", "observations",
+            "evidence_source_keys", "audience_findings", "rationale", "counterevidence",
+        }, invalid)
+        ckey = cand["candidate_key"]
+        require(isinstance(ckey, str) and _RESEARCH_KEY_RE.fullmatch(ckey) is not None
+                and ckey not in candidate_keys, invalid)
+        candidate_keys.add(ckey)
+        _research_text(cand["topic"], max_len=256, code=invalid)
+        require(isinstance(cand["primary_source_key"], str) and cand["primary_source_key"] in source_keys, invalid)
+        obs_list = cand["observations"]
+        require(isinstance(obs_list, list) and len(obs_list) <= 100, invalid)
+        for obs in obs_list:
+            _ai_object(obs, {"observed_at", "observation_window", "status", "value", "evidence_excerpt"}, invalid)
+            _research_datetime(obs["observed_at"], invalid)
+            if obs["observation_window"] is not None:
+                try:
+                    validate_window(obs["observation_window"])
+                except SignalValidationError:
+                    raise SignalValidationError(invalid) from None
+            status = obs["status"]
+            require(status in ("AVAILABLE", "NOT_AVAILABLE"), invalid)
+            val = obs["value"]
+            if status == "NOT_AVAILABLE":
+                require(val is None, invalid)
+            else:
+                require(isinstance(val, (int, float)) and not isinstance(val, bool), invalid)
+            _research_text(obs["evidence_excerpt"], max_len=500, code=invalid, allow_newlines=True)
+        ev_keys = cand["evidence_source_keys"]
+        require(isinstance(ev_keys, list) and len(ev_keys) <= 8
+                and all(isinstance(k, str) and k in source_keys for k in ev_keys)
+                and len(set(ev_keys)) == len(ev_keys), invalid)
+        _validate_research_inference_block(cand["audience_findings"], source_keys=source_keys, code=invalid)
+        _validate_research_inference_block(cand["rationale"], source_keys=source_keys, code=invalid)
+        _validate_research_inference_block(cand["counterevidence"], source_keys=source_keys, code=invalid)
+
+    sel = parsed["selected_candidate_key"]
+    if outcome == "SELECT":
+        require(isinstance(sel, str) and sel in candidate_keys, invalid)
+    else:
+        require(sel is None, invalid)
+
+    limitations = parsed["limitations"]
+    require(isinstance(limitations, list) and len(limitations) <= 16, invalid)
+    for item in limitations:
+        _research_text(item, max_len=512, code=invalid, allow_newlines=True)
+
+    return parsed, raw_bytes, sha256_bytes(raw_bytes)
+
+
+def make_a10_research_receipt(
+    *,
+    request_sha256: str,
+    journey_id: str,
+    cycle_id: str,
+    job_id: str,
+    source_sha: str,
+    authorization_ref: str,
+    reservation_id: str,
+    local_correlation: dict,
+    response_bytes: bytes,
+    response_ref: str,
+) -> dict:
+    """Build immutable A10ResearchReceipt.v1 from exact correlated Brain response bytes."""
+    parsed, checked_bytes, response_sha = validate_research_result_bytes(
+        response_bytes,
+        expected_request_sha256=request_sha256,
+        expected_reservation_id=reservation_id,
+    )
+    require(checked_bytes == response_bytes, "RESEARCH_RESPONSE_BYTES_MISMATCH")
+    inferences = [
+        {
+            "candidate_key": cand["candidate_key"],
+            "topic": cand["topic"],
+            "primary_source_key": cand["primary_source_key"],
+            "evidence_source_keys": list(cand["evidence_source_keys"]),
+            "audience_findings": deepcopy(cand["audience_findings"]),
+            "rationale": deepcopy(cand["rationale"]),
+            "counterevidence": deepcopy(cand["counterevidence"]),
+            "inference_origin": "BRAIN_MODEL_INFERENCE_NOT_HUMAN_AUDIENCE",
+        }
+        for cand in sorted(parsed["candidates"], key=lambda item: item["candidate_key"])
+    ]
+    limitations = list(parsed["limitations"])
+    honest_note = (
+        "All source excerpts and metric values are Brain-reported captures, not provider-authenticated raw bytes; "
+        "model/effort are UNKNOWN unless actually observed and rights remain UNKNOWN."
+    )
+    if honest_note not in limitations:
+        limitations.append(honest_note)
+    body = {
+        "schema_version": RESEARCH_RECEIPT_SCHEMA,
+        "request_sha256": request_sha256,
+        "journey_id": journey_id,
+        "cycle_id": cycle_id,
+        "job_id": job_id,
+        "source_sha": source_sha,
+        "authorization_ref": authorization_ref,
+        "reservation_id": reservation_id,
+        "local_correlation": deepcopy(local_correlation),
+        "response_bytes_sha256": response_sha,
+        "response_ref": response_ref,
+        "outcome": parsed["outcome"],
+        "selected_candidate_key": parsed["selected_candidate_key"],
+        "source_status": BRAIN_RESEARCH_SOURCE_STATUS,
+        "factual_status": "UNVERIFIED",
+        "rights_status": "UNKNOWN",
+        "capture_provenance": "BRAIN_REPORTED_NOT_PROVIDER_AUTHENTICATED",
+        "reported_model": "UNKNOWN",
+        "reported_effort": "UNKNOWN",
+        "cli_execution_receipt": None,
+        "candidate_inferences": inferences,
+        "limitations": limitations,
+    }
+    receipt = {"receipt_id": "a10researchreceipt-" + digest(body), **body}
+    return validate_a10_research_receipt(
+        receipt, request_sha256=request_sha256, job_id=job_id, source_sha=source_sha,
+    )
+
+
+def validate_a10_research_receipt(
+    receipt: dict,
+    *,
+    request_sha256: str | None = None,
+    job_id: str | None = None,
+    source_sha: str | None = None,
+) -> dict:
+    """Validate immutable A10ResearchReceipt.v1; never accepts fabricated CLI/provider proof."""
+    _ai_bounded(receipt)
+    _ai_object(receipt, {
+        "schema_version", "receipt_id", "request_sha256", "journey_id", "cycle_id",
+        "job_id", "source_sha", "authorization_ref", "reservation_id", "local_correlation",
+        "response_bytes_sha256", "response_ref", "outcome", "selected_candidate_key",
+        "source_status", "factual_status", "rights_status", "capture_provenance",
+        "reported_model", "reported_effort", "cli_execution_receipt",
+        "candidate_inferences", "limitations",
+    }, "RESEARCH_RECEIPT_INVALID")
+    require(receipt["schema_version"] == RESEARCH_RECEIPT_SCHEMA, "RESEARCH_RECEIPT_INVALID")
+    for sha_key in ("request_sha256", "reservation_id", "response_bytes_sha256"):
+        require(isinstance(receipt[sha_key], str) and re.fullmatch(r"[a-f0-9]{64}", receipt[sha_key]) is not None,
+                "RESEARCH_RECEIPT_INVALID")
+    require(isinstance(receipt["job_id"], str)
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", receipt["job_id"]) is not None,
+            "RESEARCH_RECEIPT_INVALID")
+    require(isinstance(receipt["source_sha"], str)
+            and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", receipt["source_sha"]) is not None,
+            "RESEARCH_RECEIPT_INVALID")
+    for text_key in ("journey_id", "cycle_id", "authorization_ref", "response_ref"):
+        _research_text(receipt[text_key], max_len=1024, code="RESEARCH_RECEIPT_INVALID")
+    corr = receipt["local_correlation"]
+    _ai_object(corr, {"document", "turn_ref", "chat_url", "assistant_sha256", "reservation_id"},
+               "RESEARCH_RECEIPT_CORRELATION_INVALID")
+    require(isinstance(corr["document"], str) and re.fullmatch(r"[a-f0-9]{64}", corr["document"]) is not None
+            and isinstance(corr["turn_ref"], str) and re.fullmatch(r"[0-9a-zA-Z._-]{1,64}", corr["turn_ref"]) is not None
+            and (corr["chat_url"] is None or (isinstance(corr["chat_url"], str) and 0 < len(corr["chat_url"]) <= 512))
+            and corr["assistant_sha256"] == receipt["response_bytes_sha256"]
+            and corr["reservation_id"] == receipt["reservation_id"],
+            "RESEARCH_RECEIPT_CORRELATION_INVALID")
+    require(receipt["outcome"] in RESEARCH_OUTCOMES, "RESEARCH_RECEIPT_INVALID")
+    if receipt["outcome"] == "SELECT":
+        require(isinstance(receipt["selected_candidate_key"], str)
+                and _RESEARCH_KEY_RE.fullmatch(receipt["selected_candidate_key"]) is not None,
+                "RESEARCH_RECEIPT_INVALID")
+    else:
+        require(receipt["selected_candidate_key"] is None, "RESEARCH_RECEIPT_INVALID")
+    require(receipt["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+            and receipt["factual_status"] == "UNVERIFIED"
+            and receipt["rights_status"] == "UNKNOWN"
+            and receipt["capture_provenance"] == "BRAIN_REPORTED_NOT_PROVIDER_AUTHENTICATED"
+            and receipt["reported_model"] == "UNKNOWN"
+            and receipt["reported_effort"] == "UNKNOWN"
+            and receipt["cli_execution_receipt"] is None,
+            "RESEARCH_RECEIPT_PROVENANCE_INVALID")
+    require(isinstance(receipt["candidate_inferences"], list) and len(receipt["candidate_inferences"]) <= 8,
+            "RESEARCH_RECEIPT_INVALID")
+    for item in receipt["candidate_inferences"]:
+        _ai_object(item, {
+            "candidate_key", "topic", "primary_source_key", "evidence_source_keys",
+            "audience_findings", "rationale", "counterevidence", "inference_origin",
+        }, "RESEARCH_RECEIPT_INVALID")
+        require(item["inference_origin"] == "BRAIN_MODEL_INFERENCE_NOT_HUMAN_AUDIENCE",
+                "RESEARCH_RECEIPT_PROVENANCE_INVALID")
+    require(isinstance(receipt["limitations"], list) and 1 <= len(receipt["limitations"]) <= 20,
+            "RESEARCH_RECEIPT_INVALID")
+    if request_sha256 is not None:
+        require(receipt["request_sha256"] == request_sha256, "RESEARCH_RECEIPT_BINDING_MISMATCH")
+    if job_id is not None:
+        require(receipt["job_id"] == job_id, "RESEARCH_RECEIPT_BINDING_MISMATCH")
+    if source_sha is not None:
+        require(receipt["source_sha"] == source_sha, "RESEARCH_RECEIPT_BINDING_MISMATCH")
+    require(receipt["receipt_id"] == "a10researchreceipt-" + digest({
+        k: v for k, v in receipt.items() if k != "receipt_id"
+    }), "RESEARCH_RECEIPT_ID_MISMATCH")
+    return receipt
+
+
+def build_research_input_manifest(
+    request: dict,
+    *,
+    request_sha256: str,
+    research_receipt: dict,
+    response_bytes: bytes,
+) -> tuple[dict, dict[str, bytes]]:
+    """Deterministically convert accepted Brain captures into M01/M02-compatible local inputs."""
+    validate_research_request(request)
+    validate_a10_research_receipt(
+        research_receipt,
+        request_sha256=request_sha256,
+        job_id=request["job_id"],
+        source_sha=request["source_sha"],
+    )
+    require(isinstance(response_bytes, bytes)
+            and sha256_bytes(response_bytes) == research_receipt["response_bytes_sha256"],
+            "RESEARCH_RESPONSE_BYTES_MISMATCH")
+    parsed, _, response_sha = validate_research_result_bytes(
+        response_bytes,
+        expected_request_sha256=request_sha256,
+        expected_reservation_id=research_receipt["reservation_id"],
+    )
+    sources_by_key = {src["source_key"]: src for src in parsed["sources"]}
+    manifest_sources: list[dict] = []
+    files: dict[str, bytes] = {}
+    for cand in sorted(parsed["candidates"], key=lambda item: item["candidate_key"]):
+        if not cand["observations"]:
+            continue
+        src = sources_by_key[cand["primary_source_key"]]
+        rows: list[dict] = []
+        for obs in cand["observations"]:
+            ev_refs = [
+                f"sha256:{response_sha}",
+                f"source:{src['source_key']}:{src['url']}"[:1024],
+                f"excerpt:{obs['evidence_excerpt']}"[:1024],
+                f"source_excerpt:{src['excerpt']}"[:1024],
+            ]
+            rows.append({
+                "topic": cand["topic"],
+                "signal_type": "TOPIC",
+                "source_type": f"BRAIN_RESEARCH:{src['source_key']}"[:64],
+                "locale": src["locale"],
+                "geo": src["geo"],
+                "query_context": src["query_context"],
+                "observed_at": obs["observed_at"],
+                "observation_window": deepcopy(obs["observation_window"]),
+                "collected_at": src["retrieved_at"],
+                "timezone": src["timezone"],
+                "unit": src["unit"],
+                "denominator": src["denominator"],
+                "status": obs["status"],
+                "value": obs["value"],
+                "rights_status": "UNKNOWN",
+                "evidence_refs": ev_refs,
+            })
+        raw_bytes = canonical_bytes({"schema_version": "ManualSignalRows.v1", "rows": rows})
+        raw_sha = sha256_bytes(raw_bytes)
+        rel_path = f"research_captures/{cand['candidate_key']}.json"
+        files[rel_path] = raw_bytes
+        snapshot = validate_source_snapshot({
+            "schema_version": "SignalSourceSnapshot.v1",
+            "source_id": f"m00-{cand['candidate_key']}-{src['source_key']}"[:128],
+            "source_kind": "BRAIN_WEB_RESEARCH_CAPTURE",
+            "source_ref": f"m00:{response_sha}:{src['source_key']}:{src['url']}"[:1024],
+            "captured_at": src["retrieved_at"],
+            "collected_at": src["retrieved_at"],
+            "sha256": raw_sha,
+            "rights_status": "UNKNOWN",
+            "verification_status": BRAIN_RESEARCH_SOURCE_STATUS,
+            "jurisdiction": None,
+            "geo": src["geo"],
+            "locale": src["locale"],
+            "purpose": f"A10 M00 Brain research capture for job {request['job_id']} candidate {cand['candidate_key']}"[:512],
+            "terms_url": src["url"][:2048],
+            "notes": f"Brain-reported capture (not provider-verified). Publisher: {src['publisher']}. Excerpt: {src['excerpt']}"[:2048],
+        })
+        comparison_context = {
+            "schema_version": "TrendComparisonContext.v1",
+            "metric": src["metric"],
+            "metric_kind": src["metric_kind"],
+            "baseline_id": src["baseline_id"],
+            "normalization_id": src["normalization_id"],
+            "query_batch": src["query_batch"],
+            "relative_scale": deepcopy(src["relative_scale"]),
+            "window_kind": src["window_kind"],
+            "evidence_refs": [
+                f"sha256:{response_sha}",
+                f"source:{src['source_key']}:{src['url']}"[:1024],
+            ],
+            "source_status": BRAIN_RESEARCH_SOURCE_STATUS,
+        }
+        manifest_sources.append({
+            "candidate_key": cand["candidate_key"],
+            "topic": cand["topic"],
+            "primary_source_key": cand["primary_source_key"],
+            "file": rel_path,
+            "format": "json",
+            "sha256": raw_sha,
+            "snapshot": snapshot,
+            "comparison_context": comparison_context,
+        })
+    manifest = {
+        "schema_version": RESEARCH_MANIFEST_SCHEMA,
+        "job_id": request["job_id"],
+        "source_sha": request["source_sha"],
+        "request_sha256": request_sha256,
+        "research_receipt_id": research_receipt["receipt_id"],
+        "research_receipt_sha256": digest(research_receipt),
+        "response_bytes_sha256": response_sha,
+        "as_of": request["as_of"],
+        "sources": manifest_sources,
+    }
+    _ai_bounded(manifest)
+    return manifest, files
+
+
+def verify_research_job_artifacts(job_dir: Path, research_context: dict) -> None:
+    """Reopen and verify committed request, accepted response, receipt and normalized captures."""
+    from ..signals.files import local_path, read_local
+
+    root = local_path(job_dir)
+    require(isinstance(research_context, dict), "RESEARCH_CONTEXT_INVALID")
+    req_raw = read_local(root / "research_request.json", limit=RESEARCH_REQUEST_MAX_BYTES + 16)
+    require(req_raw == canonical_bytes(research_context["request"]) + b"\n", "RESEARCH_REQUEST_TAMPERED")
+    resp_raw = read_local(root / "research_response.json", limit=RESEARCH_RESULT_MAX_BYTES)
+    require(resp_raw == research_context["response_bytes"]
+            and sha256_bytes(resp_raw) == research_context["research_receipt"]["response_bytes_sha256"],
+            "RESEARCH_RESPONSE_TAMPERED")
+    receipt_raw = read_local(root / "research_receipt.json", limit=AI_MAX_BYTES)
+    require(receipt_raw == canonical_bytes(research_context["research_receipt"]) + b"\n",
+            "RESEARCH_RECEIPT_TAMPERED")
+    manifest = research_context["manifest"]
+    manifest_raw = read_local(root / "research_manifest.json", limit=AI_MAX_BYTES)
+    require(manifest_raw == canonical_bytes(manifest) + b"\n", "RESEARCH_MANIFEST_TAMPERED")
+    expected_manifest, expected_files = build_research_input_manifest(
+        research_context["request"],
+        request_sha256=research_context["request_sha256"],
+        research_receipt=research_context["research_receipt"],
+        response_bytes=resp_raw,
+    )
+    require(manifest == expected_manifest, "RESEARCH_MANIFEST_MISMATCH")
+    for source in manifest["sources"]:
+        rel = source["file"]
+        capture_path = local_path(root / rel)
+        require(capture_path.is_relative_to(root), "RESEARCH_CAPTURE_PATH_INVALID")
+        saved_bytes = read_local(capture_path, limit=8 * 1024 * 1024)
+        require(saved_bytes == expected_files[rel] and sha256_bytes(saved_bytes) == source["sha256"],
+                "RESEARCH_CAPTURE_TAMPERED")
+
+
+def _bound_brain_research_choice(
+    research_context: dict,
+    *,
+    proposals: list[dict],
+    scores: list[dict],
+    job_id: str,
+    manifest_sha256: str,
+    source_sha: str,
+) -> tuple[dict, str, str, dict]:
+    """Validate A10BrainResearchChoice.v1 against accepted M00 receipt and replayed M04."""
+    _ai_object(research_context, {
+        "request", "request_sha256", "research_receipt", "response_bytes",
+        "manifest", "candidate_mappings",
+    }, "RESEARCH_CONTEXT_INVALID")
+    request = validate_research_request(research_context["request"])
+    require(request["job_id"] == job_id and request["source_sha"] == source_sha,
+            "RESEARCH_REQUEST_BINDING_MISMATCH")
+    req_sha = research_context["request_sha256"]
+    require(isinstance(req_sha, str) and re.fullmatch(r"[a-f0-9]{64}", req_sha) is not None,
+            "RESEARCH_CONTEXT_INVALID")
+    receipt = validate_a10_research_receipt(
+        research_context["research_receipt"],
+        request_sha256=req_sha,
+        job_id=job_id,
+        source_sha=source_sha,
+    )
+    response_bytes = research_context["response_bytes"]
+    require(isinstance(response_bytes, bytes)
+            and sha256_bytes(response_bytes) == receipt["response_bytes_sha256"],
+            "RESEARCH_RESPONSE_BYTES_MISMATCH")
+    parsed, _, _ = validate_research_result_bytes(
+        response_bytes,
+        expected_request_sha256=req_sha,
+        expected_reservation_id=receipt["reservation_id"],
+    )
+    require(parsed["outcome"] == receipt["outcome"]
+            and parsed["selected_candidate_key"] == receipt["selected_candidate_key"],
+            "RESEARCH_RECEIPT_BINDING_MISMATCH")
+    require(parsed["outcome"] in ("SELECT", "NO_SUITABLE_OPPORTUNITY"), "M00_INSUFFICIENT_EVIDENCE")
+    expected_manifest, _ = build_research_input_manifest(
+        request,
+        request_sha256=req_sha,
+        research_receipt=receipt,
+        response_bytes=response_bytes,
+    )
+    manifest = research_context["manifest"]
+    require(manifest == expected_manifest and digest(manifest) == manifest_sha256,
+            "RESEARCH_MANIFEST_MISMATCH")
+
+    candidates_by_key = {c["candidate_key"]: c for c in parsed["candidates"]}
+    proposals_by_id = {p["proposal_id"]: p for p in proposals}
+    mappings = research_context["candidate_mappings"]
+    require(isinstance(mappings, dict), "M00_DECISION_CONFLICT")
+    mapped_proposal_ids: set[str] = set()
+    for ckey, entry in mappings.items():
+        require(ckey in candidates_by_key, "M00_DECISION_CONFLICT")
+        _ai_object(entry, {
+            "candidate_key", "topic", "primary_source_key", "import_id",
+            "series_id", "proposal_id", "proposal_sha256",
+        }, "M00_DECISION_CONFLICT")
+        cand = candidates_by_key[ckey]
+        require(entry["candidate_key"] == ckey
+                and entry["topic"] == cand["topic"]
+                and entry["primary_source_key"] == cand["primary_source_key"],
+                "M00_DECISION_CONFLICT")
+        pid = entry["proposal_id"]
+        require(pid in proposals_by_id and pid not in mapped_proposal_ids, "M00_DECISION_CONFLICT")
+        mapped_proposal_ids.add(pid)
+        prop = proposals_by_id[pid]
+        require(entry["proposal_sha256"] == digest(prop)
+                and prop["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+                and prop["trend"] is not None
+                and prop["trend"]["series_id"] == entry["series_id"]
+                and {s["import_id"] for s in prop["signal_evidence"]} == {entry["import_id"]},
+                "M00_DECISION_CONFLICT")
+    require(mapped_proposal_ids == set(proposals_by_id), "M00_DECISION_CONFLICT")
+
+    if parsed["outcome"] == "NO_SUITABLE_OPPORTUNITY":
+        selected_pid = None
+        selected_psha = None
+    else:
+        sel_key = parsed["selected_candidate_key"]
+        require(sel_key in mappings, "M00_DECISION_CONFLICT")
+        target_pid = mappings[sel_key]["proposal_id"]
+        target_score = next((s for s in scores if s["proposal_id"] == target_pid), None)
+        require(target_score is not None and target_score["eligible"] is True and target_score["score"] >= 60,
+                "M00_DECISION_CONFLICT")
+        selected_pid = target_score["proposal_id"]
+        selected_psha = target_score["proposal_sha256"]
+
+    choice = {
+        "schema_version": RESEARCH_CHOICE_POLICY,
+        "outcome": parsed["outcome"],
+        "selected_proposal_id": selected_pid,
+        "selected_proposal_sha256": selected_psha,
+        "scores": deepcopy(scores),
+    }
+    receipt_sha = digest(receipt)
+    provenance = {
+        "receipt_id": receipt["receipt_id"],
+        "receipt_sha256": receipt_sha,
+        "request_sha256": req_sha,
+        "reservation_id": receipt["reservation_id"],
+        "response_bytes_sha256": receipt["response_bytes_sha256"],
+        "selected_candidate_key": parsed["selected_candidate_key"],
+        "candidate_mappings": {k: deepcopy(mappings[k]) for k in sorted(mappings)},
+        "local_correlation": deepcopy(receipt["local_correlation"]),
+        "source_status": BRAIN_RESEARCH_SOURCE_STATUS,
+    }
+    return choice, receipt["receipt_id"], receipt_sha, provenance

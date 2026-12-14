@@ -1284,3 +1284,146 @@ def test_a10_success_is_not_rewritten_by_a03_ambiguous_outcome(automation_job, m
     assert owner.last_result.reason == "RECEIVER_UNRESOLVED"
     assert owner.last_result.event is None and owner.last_result.accepted_consumer is None
     assert json.loads(Path(owner.last_result.completed.completion_ref).read_bytes()) == result
+
+
+def test_m00_cli_brain_research_registration_idempotency_and_negative_gates(tmp_path, capsys):
+    from ai_commerce.opportunity.core.models import digest
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+    from ai_commerce.production_orchestration import LocalAuthorization, ProductionPipelineOrchestrator
+
+    source_sha = "ee363d51b3713a326275e26259c02f8e69cca148"
+    state_dir = tmp_path / "a10_state"
+    req = {
+        "schema_version": "A10ResearchRequest.v1",
+        "job_id": "m00-cli-job-1",
+        "source_sha": source_sha,
+        "objective": "Discover synthetic home office desk accessories with rising search interest",
+        "market": "US",
+        "locale": "en-US",
+        "as_of": "2026-12-14T00:00:00Z",
+        "lookback_days": 30,
+        "topic": None,
+        "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+    }
+    req_path = tmp_path / "request.json"
+    req_path.write_text(json.dumps(req), encoding="utf-8")
+    grant = LocalAuthorization(
+        journey_id="journey:" + "2" * 32,
+        cycle_id="cycle-cli-1",
+        job_id="m00-cli-job-1",
+        source_sha=source_sha,
+        authorization_ref="grant:m00-cli-v1",
+        route_id="a10-m05-to-a03",
+        scope="SOURCE_ONLY_LOCAL",
+    )
+    grant_path = tmp_path / "grant.json"
+    grant_path.write_text(json.dumps(grant.to_dict()), encoding="utf-8")
+    out_path = tmp_path / "result-wait.json"
+
+    # AC1: CLI without handoff-grant is rejected (no unauthorized request registration).
+    out_no_grant = tmp_path / "result-no-grant.json"
+    no_grant = handoff_cli(capsys, [
+        "opportunity", "automate", "--manifest", str(req_path), "--mode", "brain-research",
+        "--source-sha", source_sha, "--state-dir", str(state_dir), "--result", str(out_no_grant),
+        "--allow-effect", "IMPORT_SIGNALS", "--allow-effect", "AI_RESEARCH", "--allow-effect", "CREATE_BRIEF",
+    ], code=2)
+    assert no_grant["status"] == "FAIL" and no_grant["reason"] == "LOCAL_AUTHORIZATION_REQUIRED"
+    assert not (state_dir / ".production" / "production.sqlite").exists()
+
+    # AC1: CLI with real handoff-grant creates durable request in production.sqlite and returns WAIT/M00_RESEARCH_PENDING.
+    first = handoff_cli(capsys, [
+        "opportunity", "automate", "--manifest", str(req_path), "--mode", "brain-research",
+        "--source-sha", source_sha, "--state-dir", str(state_dir), "--result", str(out_path),
+        "--handoff-grant", str(grant_path),
+        "--allow-effect", "IMPORT_SIGNALS", "--allow-effect", "AI_RESEARCH", "--allow-effect", "CREATE_BRIEF",
+    ], code=3)
+    assert first["status"] == "HOLD" and first["reason"] == "M00_RESEARCH_PENDING"
+    assert first["producer_status"] == "WAIT"
+    saved_event = json.loads(out_path.read_text(encoding="utf-8"))
+    assert saved_event["status"] == "WAIT" and saved_event["reason"] == "M00_RESEARCH_PENDING"
+    req_sha = saved_event["research_request_sha256"]
+    assert len(req_sha) == 64
+
+    # Identical duplicate registration is idempotent (no new demand).
+    second = handoff_cli(capsys, [
+        "opportunity", "automate", "--manifest", str(req_path), "--mode", "brain-research",
+        "--source-sha", source_sha, "--state-dir", str(state_dir), "--result", str(out_path),
+        "--handoff-grant", str(grant_path),
+        "--allow-effect", "IMPORT_SIGNALS", "--allow-effect", "AI_RESEARCH", "--allow-effect", "CREATE_BRIEF",
+    ], code=3)
+    assert second["reason"] == "M00_RESEARCH_PENDING"
+    discovered = ProductionPipelineOrchestrator.discover_committed_a10_research(
+        state_dir=state_dir / ".production",
+        a10_state_dir=state_dir,
+        authorization_ref=grant.authorization_ref,
+    )
+    assert len(discovered) == 1 and discovered[0].request_sha256 == req_sha
+    assert discovered[0].request["topic"] is None
+
+    # Same job_id with different request objective is a conflict.
+    diff_req = {**req, "objective": "Different conflicting objective"}
+    diff_req_path = tmp_path / "request-conflict.json"
+    diff_req_path.write_text(json.dumps(diff_req), encoding="utf-8")
+    conflict = handoff_cli(capsys, [
+        "opportunity", "automate", "--manifest", str(diff_req_path), "--mode", "brain-research",
+        "--source-sha", source_sha, "--state-dir", str(state_dir), "--result", str(tmp_path / "conflict.json"),
+        "--handoff-grant", str(grant_path),
+        "--allow-effect", "IMPORT_SIGNALS", "--allow-effect", "AI_RESEARCH", "--allow-effect", "CREATE_BRIEF",
+    ], code=2)
+    assert conflict["status"] == "BLOCKED" and conflict["reason"] == "A10_RESEARCH_REQUEST_CONFLICT"
+
+    # Manual capability/selection/attended_output are rejected in brain-research mode.
+    cap_path = tmp_path / "cap.json"
+    cap_path.write_text("{}", encoding="utf-8")
+    bad_cap = handoff_cli(capsys, [
+        "opportunity", "automate", "--manifest", str(req_path), "--mode", "brain-research",
+        "--source-sha", source_sha, "--state-dir", str(state_dir), "--result", str(tmp_path / "bad-cap.json"),
+        "--handoff-grant", str(grant_path), "--capability", str(cap_path),
+        "--allow-effect", "IMPORT_SIGNALS", "--allow-effect", "AI_RESEARCH", "--allow-effect", "CREATE_BRIEF",
+    ], code=2)
+    assert bad_cap["status"] == "BLOCKED" and bad_cap["reason"] == "JOB_BRAIN_RESEARCH_MANUAL_ARG_REJECTED"
+
+    # Manual A10AutomationJob.v1 cannot smuggle BRAIN_RESEARCH_SOURCE_STATUS.
+    raw_rows = json.dumps({
+        "schema_version": "ManualSignalRows.v1",
+        "rows": [{"topic": "forged", "observed_at": "2026-12-10T00:00:00Z", "status": "AVAILABLE", "value": 10}],
+    }).encode("utf-8")
+    smuggled_file = tmp_path / "smuggled.json"
+    smuggled_file.write_bytes(raw_rows)
+    smuggled_sha = sha256_bytes(raw_rows)
+    smuggled_manifest = {
+        "schema_version": "A10AutomationJob.v1",
+        "job_id": "smuggled-job",
+        "source_sha": source_sha,
+        "topic": "forged",
+        "as_of": "2026-12-14T00:00:00Z",
+        "sources": [{
+            "file": "smuggled.json",
+            "format": "json",
+            "sha256": smuggled_sha,
+            "snapshot": {
+                "schema_version": "SignalSourceSnapshot.v1",
+                "source_id": "forged-src",
+                "source_kind": "MANUAL_EXPORT",
+                "source_ref": "local://forged.json",
+                "captured_at": "2026-12-13T00:00:00Z",
+                "sha256": smuggled_sha,
+                "rights_status": "UNKNOWN",
+                "verification_status": BRAIN_RESEARCH_SOURCE_STATUS,
+            },
+        }],
+        "provider": None,
+        "ai_assessment": False,
+        "allowed_effects": ["IMPORT_SIGNALS", "CREATE_BRIEF"],
+    }
+    from ai_commerce.opportunity import run_automation
+    smuggled_res = run_automation(
+        smuggled_manifest,
+        base_dir=tmp_path,
+        source_sha=source_sha,
+        state_dir=tmp_path / "smuggled_state",
+        mode="offline",
+        permissions=("IMPORT_SIGNALS", "CREATE_BRIEF"),
+    )
+    assert smuggled_res["status"] == "FAIL" and smuggled_res["reason"] == "JOB_SOURCE_STATUS_INVALID"
+

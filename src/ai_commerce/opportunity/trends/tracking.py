@@ -82,6 +82,10 @@ def _cohort(signal: dict, record: dict, context: dict | None) -> tuple[dict, lis
         unknown.append("EMPTY_OBSERVATION_WINDOW")
     if record["source_snapshot"]["sha256"] != record["raw_sha256"]:
         unknown.append("DECLARED_RAW_HASH_MISMATCH")
+    if (record["source_status"] != signal["source_status"]
+            or record["source_snapshot"]["verification_status"] != signal["source_status"]
+            or (context is not None and context["source_status"] != signal["source_status"])):
+        unknown.append("SOURCE_STATUS_MISMATCH")
     key = {
         "topic": signal["topic"], "category": _category(signal["signal_type"]), "signal_type": signal["signal_type"],
         "source_id": record["source_snapshot"]["source_id"], "source_kind": record["source_snapshot"]["source_kind"],
@@ -153,10 +157,20 @@ def build_series(
         cohort["signal_ids"].sort()
     status = "INCOMPARABLE" if len(cohorts) > 1 else (
         "UNKNOWN" if not points or any(p["unknown_reasons"] for p in points) else "COMPARABLE")
+    if points:
+        contributing_statuses = {p["signal"]["source_status"] for p in points}
+        require(len(contributing_statuses) == 1, "MIXED_SERIES_SOURCE_STATUS")
+        series_source_status = next(iter(contributing_statuses))
+    elif imports:
+        import_statuses = {r["source_status"] for r in imports}
+        require(len(import_statuses) == 1, "MIXED_SERIES_SOURCE_STATUS")
+        series_source_status = next(iter(import_statuses))
+    else:
+        series_source_status = "USER_SUPPLIED_NOT_LIVE_VERIFIED"
     result = {
         "schema_version": "TrendSeries.v1", "topic": topic, "signal_type": signal_type,
         "category": _category(signal_type), "comparison_status": status,
-        "replay_status": "M01_REPLAY_VERIFIED_AT_BUILD", "source_status": imports[0]["source_status"] if imports else "USER_SUPPLIED_NOT_LIVE_VERIFIED",
+        "replay_status": "M01_REPLAY_VERIFIED_AT_BUILD", "source_status": series_source_status,
         "imports": imports, "points": points, "cohorts": [cohorts[k] for k in sorted(cohorts)],
         "excluded_signal_ids": sorted(excluded), "limitations": list(LIMITATIONS),
     }
@@ -195,6 +209,14 @@ def validate_series(value: dict) -> dict:
     expected_status = "INCOMPARABLE" if len(expected) > 1 else (
         "UNKNOWN" if not point_ids or any(p["unknown_reasons"] for p in value["points"]) else "COMPARABLE")
     require(value["comparison_status"] == expected_status and value["category"] == _category(value["signal_type"]), "SERIES_STATUS_MISMATCH")
+    if value["points"]:
+        contributing_statuses = {p["signal"]["source_status"] for p in value["points"]}
+        require(contributing_statuses == {value["source_status"]}, "SERIES_SOURCE_STATUS_MISMATCH")
+    elif value["imports"]:
+        import_statuses = {r["source_status"] for r in value["imports"]}
+        require(import_statuses == {value["source_status"]}, "SERIES_SOURCE_STATUS_MISMATCH")
+    else:
+        require(value["source_status"] == "USER_SUPPLIED_NOT_LIVE_VERIFIED", "SERIES_SOURCE_STATUS_MISMATCH")
     return value
 
 

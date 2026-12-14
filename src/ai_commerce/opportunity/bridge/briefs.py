@@ -6,6 +6,7 @@ import unicodedata
 from collections.abc import Mapping
 from copy import deepcopy
 from functools import lru_cache
+from pathlib import Path
 
 from jsonschema import Draft202012Validator
 from referencing import Registry
@@ -14,8 +15,11 @@ from ai_commerce.contracts.schema import _format_checker, validate_record
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
 from ai_commerce.creative.briefs import intake_brief
 
-from ..core.models import OpportunityError, digest, validate_opportunity_decision
-from ..core.schemas import SOURCE_STATUS
+from ..core.models import (
+    RESEARCH_CHOICE_POLICY, OpportunityError, digest,
+    validate_opportunity_decision, verify_research_job_artifacts,
+)
+from ..core.schemas import BRAIN_RESEARCH_SOURCE_STATUS, SOURCE_STATUS
 from ..proposals import validate_proposal
 from .schemas import EDITS, MAX_RECORD_BYTES, MAX_TEXT_BYTES, schema
 
@@ -87,9 +91,11 @@ def validate_bridge(receipt: dict) -> dict:
     if receipt["mode"] == "OPPORTUNITY":
         proposal = validate_proposal(receipt["proposal"])
         _check(receipt["proposal_sha256"] == digest(proposal), "BRIDGE_PROPOSAL_HASH_MISMATCH")
+        _check(receipt["source_status"] == proposal["source_status"], "BRIDGE_SOURCE_STATUS_MISMATCH")
         refs = [proposal["proposal_id"], *proposal["source_refs"]]
     else:
         source = receipt["human_input"]
+        _check(receipt["source_status"] == SOURCE_STATUS, "BRIDGE_SOURCE_STATUS_MISMATCH")
         _text(source["text"], creative=True)
         _check(source["text_sha256"] == sha256_bytes(source["text"].encode("utf-8")), "BRIDGE_TEXT_HASH_MISMATCH")
         _check((source["raw_sha256"] is None) == (source["raw_size_bytes"] is None), "BRIDGE_RAW_RECEIPT_MISMATCH")
@@ -117,7 +123,7 @@ def _receipt(*, proposal: dict | None, human_input: dict | None, edits: dict, sy
         "proposal": deepcopy(proposal), "proposal_sha256": digest(proposal) if proposal else None,
         "human_input": deepcopy(human_input), "human_edits": edits, "source_refs": sorted(set(refs)),
         "data_kind": "SYNTHETIC_FIXTURE" if synthetic else "USER_SUPPLIED",
-        "source_status": SOURCE_STATUS, "factual_status": "UNVERIFIED",
+        "source_status": proposal["source_status"] if proposal else SOURCE_STATUS, "factual_status": "UNVERIFIED",
         "epistemic_status": "INFERRED" if proposal else "HUMAN_CREATIVE_INPUT",
         "rights_status": "UNKNOWN", "suggestion_only": True, "publication_status": "NOT_ATTEMPTED",
         "validation_scope": "SERIALIZED_PROPOSAL_INTEGRITY_ONLY" if proposal else "HUMAN_TEXT_ONLY",
@@ -161,19 +167,28 @@ def opportunity_to_brief(proposal: dict, *, edits: Mapping | None = None,
 def selected_opportunity_to_brief(proposals: list[dict], decision: dict, *, job_id: str,
                                    manifest_sha256: str, source_sha: str, assessment: dict | None = None,
                                    assessment_task: dict | None = None, selection: dict | None = None,
-                                   human_identity: dict | None = None) -> dict:
+                                   human_identity: dict | None = None,
+                                   research_context: dict | None = None,
+                                   job_dir: Path | None = None) -> dict:
     """Transfer a validated immutable decision through the existing M05/A03 intake.
 
     AI choice/rationale remains in its decision receipt, never manual_idea, Human
     edits, observations or mutations of the deterministic M04 proposal. This
     prepares an A03 brief; dispatch belongs to the future orchestrator consumer.
     """
+    if isinstance(decision, dict) and decision.get("policy") == RESEARCH_CHOICE_POLICY:
+        _check(research_context is not None, "RESEARCH_CONTEXT_REQUIRED")
+        if job_dir is not None:
+            verify_research_job_artifacts(job_dir, research_context)
     validate_opportunity_decision(decision, proposals=proposals, job_id=job_id,
         manifest_sha256=manifest_sha256, source_sha=source_sha, assessment=assessment,
-        assessment_task=assessment_task, selection=selection, human_identity=human_identity)
+        assessment_task=assessment_task, selection=selection, human_identity=human_identity,
+        research_context=research_context)
     _check(decision["outcome"] == "SELECT", "JOB_SELECT_EXACT_PROPOSAL")
     choices = [p for p in proposals if p["proposal_id"] == decision["selected_proposal_id"]]
     _check(len(choices) == 1 and digest(choices[0]) == decision["selected_proposal_sha256"], "JOB_SELECT_EXACT_PROPOSAL")
+    if decision["policy"] == RESEARCH_CHOICE_POLICY:
+        _check(choices[0]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS, "BRIDGE_SOURCE_STATUS_MISMATCH")
     brief = opportunity_to_brief(choices[0])
     receipt = {"schema_version": "A10AutomationDecisionReceipt.v1", "job_id": job_id,
         "manifest_sha256": manifest_sha256, "source_sha": source_sha, "decision": deepcopy(decision),

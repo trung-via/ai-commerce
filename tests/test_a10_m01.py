@@ -789,3 +789,40 @@ def test_offline_zero_sockets(monkeypatch, tmp_path, snapshot):
     assert res["duplicate"] is False
     assert ledger.inspect(res["import"]["import_id"])["verified"] is True
 
+
+def test_m00_brain_research_source_status_preserved_across_prepare_and_replay(tmp_path, snapshot):
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+    from ai_commerce.opportunity.signals.importer import prepare_pinned_source
+
+    payload = json.dumps({
+        "schema_version": "ManualSignalRows.v1",
+        "rows": [{
+            "topic": "synthetic matcha whisk",
+            "observed_at": "2026-12-10T00:00:00Z",
+            "status": "AVAILABLE",
+            "value": 0,
+            "unit": "index",
+            "rights_status": "UNKNOWN",
+        }],
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw_sha = sha256(payload).hexdigest()
+    m00_snap = {
+        **snapshot,
+        "sha256": raw_sha,
+        "verification_status": BRAIN_RESEARCH_SOURCE_STATUS,
+        "rights_status": "UNKNOWN",
+    }
+    prepared = prepare_pinned_source(payload, expected_sha256=raw_sha, source_snapshot=m00_snap, file_format="json")
+    assert prepared.record["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert prepared.signals[0]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert prepared.signals[0]["value"] == 0 and prepared.signals[0]["status"] == "AVAILABLE"
+
+    ledger = SignalLedger(tmp_path / "m00_ledger.sqlite")
+    stored = ledger.import_bytes(payload, source_snapshot=m00_snap, file_format="json")
+    assert stored["import"]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert stored["signals"][0]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    replayed = ledger.get(stored["import"]["import_id"])
+    assert replayed["import"]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert replayed["signals"] == stored["signals"]
+
+

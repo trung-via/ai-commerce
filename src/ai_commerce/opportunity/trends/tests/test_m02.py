@@ -531,3 +531,47 @@ def test_overlap_exclusion_does_not_hide_fresh_measurement(ledger):
     assert result["independent_timestamp_count"] == 1
     assert "STALE" not in result["conditions"]
     assert "OVERLAPPING_OR_REPLAYED_OBSERVATION" in result["reason_codes"]
+
+
+def test_m00_brain_research_source_status_derived_from_contributing_evidence_and_rejects_mixing(ledger):
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+
+    manual_imp, _ = add(ledger, source_id="manual-src")
+    brain_imp, _ = add(ledger, source_id="brain-src", verification_status=BRAIN_RESEARCH_SOURCE_STATUS)
+    bid = brain_imp["import"]["import_id"]
+    mid = manual_imp["import"]["import_id"]
+
+    series = build_series(
+        ledger,
+        import_ids=[bid],
+        topic="coffee",
+        comparison_contexts={bid: context(source_status=BRAIN_RESEARCH_SOURCE_STATUS)},
+    )
+    assert series["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert series["comparison_status"] == "COMPARABLE"
+    hyp = evaluate_trend(series, as_of=AS_OF)
+    assert hyp["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert hyp["status"] == "GROWING"
+
+    # Mismatched comparison context source_status is UNKNOWN (never silently comparable).
+    mismatch_series = build_series(
+        ledger,
+        import_ids=[bid],
+        topic="coffee",
+        comparison_contexts={bid: context(source_status=SOURCE_STATUS)},
+    )
+    assert mismatch_series["comparison_status"] == "UNKNOWN"
+    assert "SOURCE_STATUS_MISMATCH" in evaluate_trend(mismatch_series, as_of=AS_OF)["reason_codes"]
+
+    # Mixing manual and Brain research source_status in one series is rejected (never uses arbitrary first import).
+    with pytest.raises(SignalValidationError, match="MIXED_SERIES_SOURCE_STATUS"):
+        build_series(
+            ledger,
+            import_ids=[mid, bid],
+            topic="coffee",
+            comparison_contexts={
+                mid: context(source_status=SOURCE_STATUS),
+                bid: context(source_status=BRAIN_RESEARCH_SOURCE_STATUS),
+            },
+        )
+

@@ -73,11 +73,13 @@ from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
 from ..audience import AudienceLedger, signal_evidence_ref
 from ..audience.models import MAX_NOTES_BYTES, prepare_bytes as prepare_notes, prepare_human_audience
 from ..core.models import (
-    AI_MAX_BYTES, OpportunityError, ai_connector_selector, ai_handoff_packet,
-    ai_research_receipt, digest, make_ai_research_task, parse_json, require,
-    run_ai_research, validate_ai_research_receipt, make_opportunity_decision,
-    validate_ai_provider_name, validate_opportunity_decision,
+    AI_MAX_BYTES, RESEARCH_REQUIRED_EFFECTS, OpportunityError, ai_connector_selector,
+    ai_handoff_packet, ai_research_receipt, build_research_input_manifest, digest,
+    make_ai_research_task, make_opportunity_decision, parse_json, require,
+    run_ai_research, validate_ai_provider_name, validate_ai_research_receipt,
+    validate_opportunity_decision, validate_research_request, validate_research_result_bytes,
 )
+from ..core.schemas import BRAIN_RESEARCH_SOURCE_STATUS, SOURCE_STATUS
 from ..proposals import propose_opportunities
 from ..signals import SignalLedger, load_mapping, load_source_snapshot, read_local
 from ..signals.files import local_path
@@ -152,8 +154,8 @@ def add_parser(commands) -> None:
     bridge.add_argument("--store", type=Path, help="Optional local A03 CreativeStore; no concept/model generation")
     automate = operations.add_parser("automate", help="Guarded local A10 job; no scheduling, UI, fallback or publish",
                                     description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    automate.add_argument("--manifest", type=Path, required=True, help="Bounded A10AutomationJob.v1 local JSON")
-    automate.add_argument("--mode", choices=("plan", "offline", "execute"), required=True)
+    automate.add_argument("--manifest", type=Path, required=True, help="Bounded A10AutomationJob.v1 or A10ResearchRequest.v1 local JSON")
+    automate.add_argument("--mode", choices=("plan", "offline", "execute", "brain-research"), required=True)
     automate.add_argument("--source-sha", required=True, help="Independent authorized runner checkout SHA pin")
     automate.add_argument("--state-dir", type=Path, required=True, help="Existing A10 journals and immutable job receipts")
     automate.add_argument("--result", type=Path, required=True, help="Bounded immutable A10AutomationResult.v1 event file")
@@ -282,6 +284,8 @@ def _execute_automation(args, manifest_path: Path, manifest: dict, *, production
             capability = _json(args.capability, limit=MAX_JOB_BYTES)
         except (OpportunityError, OSError, ValueError, TypeError, RecursionError):
             capability = {}  # Invalid grants follow the provider WAIT path.
+    elif args.mode == "brain-research" and args.capability:
+        capability = {}  # Explicitly rejected by brain-research lane.
     return run_automation(
         manifest, base_dir=manifest_path.parent, source_sha=args.source_sha,
         state_dir=args.state_dir, mode=args.mode, permissions=args.allow_effect,
@@ -442,6 +446,26 @@ def _write_job_record(path: Path, value: dict) -> bool:
         return False
 
 
+def _write_raw_record(path: Path, raw: bytes, *, limit: int = 8 * 1024 * 1024) -> bool:
+    """Immutable raw-byte write, exclusive creation or exact byte replay only."""
+    require(isinstance(raw, bytes) and 0 < len(raw) <= limit, "JOB_RESULT_TOO_LARGE")
+    path = local_path(path)
+    if path.exists():
+        require(path.stat().st_nlink == 1 and read_local(path, limit=limit) == raw, "JOB_STATE_CONFLICT")
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    local_path(path)
+    try:
+        with path.open("xb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return True
+    except FileExistsError:
+        require(read_local(path, limit=limit) == raw, "JOB_STATE_CONFLICT")
+        return False
+
+
 def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir: Path,
                    mode: str, permissions=(), selection: dict | None = None,
                    capability: dict | None = None, runner=None,
@@ -461,9 +485,17 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
         if type(production) is not ProductionPipelineOrchestrator:
             raise CreativeBridgeError("JOB_PRODUCTION_OWNER_REQUIRED")
         production.last_result = None
-    result = _run_automation(manifest, base_dir=base_dir, source_sha=source_sha, state_dir=state_dir,
-        mode=mode, permissions=permissions, selection=selection, capability=capability, runner=runner,
-        attended_output=attended_output, human_identity=human_identity)
+    if mode == "brain-research":
+        result = _run_brain_research_automation(
+            manifest, source_sha=source_sha, state_dir=state_dir,
+            permissions=permissions, selection=selection, capability=capability,
+            runner=runner, attended_output=attended_output, human_identity=human_identity,
+            production=production,
+        )
+    else:
+        result = _run_automation(manifest, base_dir=base_dir, source_sha=source_sha, state_dir=state_dir,
+            mode=mode, permissions=permissions, selection=selection, capability=capability, runner=runner,
+            attended_output=attended_output, human_identity=human_identity)
     if result_path is not None:
         _write_job_record(result_path, result)
     if production is not None and (result["status"], result["reason"], result["next_step"]) == (
@@ -471,6 +503,261 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
         job_dir = local_path(state_dir) / result["job_id"]
         production.complete_a10(result, result_ref=job_dir / (result["event_id"] + ".json"),
                                 brief_ref=job_dir / "brief.json")
+    return result
+
+
+def _run_brain_research_automation(
+    request: dict,
+    *,
+    source_sha: str,
+    state_dir: Path,
+    permissions=(),
+    selection: dict | None = None,
+    capability: dict | None = None,
+    runner=None,
+    attended_output: bytes | None = None,
+    human_identity: dict | None = None,
+    production=None,
+) -> dict:
+    """Bounded A10-M00-R1 Brain-owned live acquisition lane; zero model/browser effects here."""
+    from ai_commerce.production_orchestration import OrchestrationError
+
+    result = {
+        "schema_version": "A10AutomationResult.v1",
+        "job_id": None,
+        "manifest_sha256": None,
+        "source_sha": source_sha if isinstance(source_sha, str) and len(source_sha) <= 64 else None,
+        "status": "FAIL",
+        "reason": "JOB_INPUT_INVALID",
+        "next_step": "FIX_INPUT",
+        "source_hashes": [],
+        "import_ids": [],
+        "insight_ids": [],
+        "series": [],
+        "hypotheses": [],
+        "proposals": [],
+        "ai_task": None,
+        "assessment": None,
+        "handoff": None,
+        "brief": None,
+        "selection_template": None,
+        "decision": None,
+        "decision_sha256": None,
+        "brief_sha256": None,
+        "metrics": {"time_seconds": "UNKNOWN", "tokens": "UNKNOWN", "human_actions": "UNKNOWN"},
+        "publication_status": "NOT_ATTEMPTED",
+        "dispatch_status": "NOT_ATTEMPTED",
+        "brief_ref": None,
+        "brief_bytes_sha256": None,
+        "research_request_sha256": None,
+        "research_receipt_id": None,
+        "research_receipt_sha256": None,
+    }
+    job_dir, persist_event = None, False
+
+    def finish(status: str, reason: str, next_step: str) -> dict:
+        result.update(status=status, reason=reason, next_step=next_step, next_state=next_step)
+        result["event_id"] = "a10event-" + digest({k: v for k, v in result.items() if k != "event_id"})
+        require(len(canonical_bytes(result)) < MAX_JOB_RESULT_BYTES, "JOB_RESULT_TOO_LARGE")
+        if persist_event and job_dir is not None:
+            _write_job_record(job_dir / (result["event_id"] + ".json"), result)
+        return result
+
+    try:
+        require(
+            selection is None and human_identity is None and capability is None
+            and attended_output is None and runner is None,
+            "JOB_BRAIN_RESEARCH_MANUAL_ARG_REJECTED",
+        )
+        require(production is not None, "LOCAL_AUTHORIZATION_REQUIRED")
+        validate_research_request(request)
+        request = parse_json(canonical_bytes(request))
+        result["job_id"] = request["job_id"]
+        require(source_sha == request["source_sha"], "JOB_SOURCE_SHA_MISMATCH")
+        grant = production._grant()
+        require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
+        require(grant.job_id == request["job_id"], "JOB_ID_MISMATCH")
+        require(grant.source_sha == source_sha, "JOB_SOURCE_SHA_MISMATCH")
+
+        result["required_effects"] = sorted(RESEARCH_REQUIRED_EFFECTS)
+        authorized_effects = sorted(set(request["allowed_effects"]) & set(permissions))
+        if not RESEARCH_REQUIRED_EFFECTS <= set(authorized_effects):
+            return finish("WAIT", "PERMISSION_DENIED", "GRANT_REQUIRED_EFFECTS")
+
+        a10_root = local_path(state_dir)
+        job_dir = local_path(a10_root / request["job_id"])
+        request_sha256, _ = production.register_a10_research_request(
+            request=request,
+            a10_state_dir=a10_root,
+            authorized_effects=authorized_effects,
+        )
+        result["research_request_sha256"] = request_sha256
+        _write_job_record(job_dir / "research_request.json", request)
+
+        accepted = production.inspect_a10_research(request_sha256)
+        if accepted is None:
+            return finish("WAIT", "M00_RESEARCH_PENDING", "WAIT_FOR_BRAIN_RESEARCH")
+
+        research_receipt, response_bytes = accepted
+        result["research_receipt_id"] = research_receipt["receipt_id"]
+        result["research_receipt_sha256"] = digest(research_receipt)
+        parsed_result, resp_bytes, _ = validate_research_result_bytes(
+            response_bytes,
+            expected_request_sha256=request_sha256,
+            expected_reservation_id=research_receipt["reservation_id"],
+        )
+        research_manifest, capture_files = build_research_input_manifest(
+            request,
+            request_sha256=request_sha256,
+            research_receipt=research_receipt,
+            response_bytes=resp_bytes,
+        )
+        manifest_sha = digest(research_manifest)
+        result["manifest_sha256"] = manifest_sha
+        for rel_path, raw_bytes in capture_files.items():
+            target_path = local_path(job_dir / rel_path)
+            require(target_path.is_relative_to(job_dir), "RESEARCH_CAPTURE_PATH_INVALID")
+            _write_raw_record(target_path, raw_bytes)
+        _write_job_record(job_dir / "research_manifest.json", research_manifest)
+        binding = {
+            "schema_version": "A10AutomationBinding.v1",
+            "job_id": request["job_id"],
+            "manifest_sha256": manifest_sha,
+            "manifest": research_manifest,
+            "request_sha256": request_sha256,
+            "request": request,
+            "mode": "brain-research",
+        }
+        _write_job_record(job_dir / "job.json", binding)
+        persist_event = True
+
+        if parsed_result["outcome"] == "INSUFFICIENT_EVIDENCE":
+            return finish("WAIT", "M00_INSUFFICIENT_EVIDENCE", "NEW_AUTHORIZED_RESEARCH_CYCLE")
+
+        candidate_series: list[tuple[str, dict, str, dict]] = []
+        signals = None
+        if research_manifest["sources"]:
+            signals = SignalLedger(job_dir / "signals.sqlite")
+            for src in research_manifest["sources"]:
+                raw_bytes = capture_files[src["file"]]
+                kwargs = {
+                    "source_snapshot": src["snapshot"],
+                    "file_format": "json",
+                    "profile": None,
+                    "dialect": None,
+                }
+                item = prepare_pinned_source(raw_bytes, expected_sha256=src["sha256"], **kwargs)
+                require(item.record["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS, "JOB_SOURCE_STATUS_INVALID")
+                require(item.record["import_id"] not in result["import_ids"], "JOB_DUPLICATE_SOURCE")
+                imported = signals.import_bytes(item.raw, **kwargs)
+                require(imported["import"]["import_id"] == item.record["import_id"], "JOB_IMPORT_REPLAY_MISMATCH")
+                result["source_hashes"].append(item.record["raw_sha256"])
+                result["import_ids"].append(item.record["import_id"])
+                series = build_series(
+                    signals,
+                    import_ids=[item.record["import_id"]],
+                    topic=src["topic"],
+                    comparison_contexts={item.record["import_id"]: src["comparison_context"]},
+                )
+                hypothesis = evaluate_trend(series, as_of=request["as_of"])
+                result["series"].append(series)
+                result["hypotheses"].append(hypothesis)
+                candidate_series.append((src["candidate_key"], src, item.record["import_id"], series))
+
+        try:
+            proposals = propose_opportunities(
+                trend_series=[series for _, _, _, series in candidate_series],
+                audience_insight_ids=(),
+                signal_ledger=signals,
+                audience_ledger=None,
+                as_of=request["as_of"],
+            )
+        except OpportunityError:
+            return finish("WAIT", "M00_DECISION_CONFLICT", "REVIEW_RESEARCH_RECEIPT")
+        result["proposals"] = proposals
+
+        candidate_mappings: dict[str, dict] = {}
+        mapped_pids: set[str] = set()
+        for ckey, src, imp_id, series in candidate_series:
+            matched = [
+                p for p in proposals
+                if p["trend"] is not None
+                and p["trend"]["series_id"] == series["series_id"]
+                and {s["import_id"] for s in p["signal_evidence"]} == {imp_id}
+            ]
+            if len(matched) != 1 or matched[0]["proposal_id"] in mapped_pids:
+                return finish("WAIT", "M00_DECISION_CONFLICT", "REVIEW_RESEARCH_RECEIPT")
+            prop = matched[0]
+            mapped_pids.add(prop["proposal_id"])
+            candidate_mappings[ckey] = {
+                "candidate_key": ckey,
+                "topic": src["topic"],
+                "primary_source_key": src["primary_source_key"],
+                "import_id": imp_id,
+                "series_id": series["series_id"],
+                "proposal_id": prop["proposal_id"],
+                "proposal_sha256": digest(prop),
+            }
+        if mapped_pids != {p["proposal_id"] for p in proposals}:
+            return finish("WAIT", "M00_DECISION_CONFLICT", "REVIEW_RESEARCH_RECEIPT")
+
+        research_context = {
+            "request": request,
+            "request_sha256": request_sha256,
+            "research_receipt": research_receipt,
+            "response_bytes": resp_bytes,
+            "manifest": research_manifest,
+            "candidate_mappings": candidate_mappings,
+        }
+        decision_kwargs = {
+            "proposals": proposals,
+            "job_id": request["job_id"],
+            "manifest_sha256": manifest_sha,
+            "source_sha": source_sha,
+            "research_context": research_context,
+        }
+        try:
+            decision = make_opportunity_decision(actor="BRAIN", **decision_kwargs)
+        except OpportunityError as exc:
+            if exc.code == "M00_INSUFFICIENT_EVIDENCE":
+                return finish("WAIT", "M00_INSUFFICIENT_EVIDENCE", "NEW_AUTHORIZED_RESEARCH_CYCLE")
+            if exc.code == "M00_DECISION_CONFLICT":
+                return finish("WAIT", "M00_DECISION_CONFLICT", "REVIEW_RESEARCH_RECEIPT")
+            raise
+        decision_path = job_dir / "decision.json"
+        if decision_path.exists():
+            validate_opportunity_decision(_json(decision_path, limit=AI_MAX_BYTES), **decision_kwargs)
+        _write_job_record(decision_path, decision)
+        result.update(decision=decision, decision_sha256=digest(decision))
+        if decision["outcome"] == "NO_SUITABLE_OPPORTUNITY":
+            return finish("COMPLETE", "NO_SUITABLE_OPPORTUNITY", "NO_SUITABLE_OPPORTUNITY")
+        brief = selected_opportunity_to_brief(decision=decision, job_dir=job_dir, **decision_kwargs)
+        _write_job_record(job_dir / "brief.json", brief)
+        brief_path = local_path(job_dir / "brief.json")
+        brief_raw = read_local(brief_path, limit=MAX_RECORD_BYTES)
+        require(brief_raw == canonical_bytes(brief) + b"\n", "JOB_BRIEF_BYTES_MISMATCH")
+        result.update(
+            brief=brief,
+            brief_sha256=digest(brief),
+            brief_ref=str(brief_path),
+            brief_bytes_sha256=sha256_bytes(brief_raw),
+        )
+        return finish("COMPLETE", "A03_BRIEF_CREATED", "READY_FOR_A03_DISPATCH")
+    except OrchestrationError as exc:
+        result.update(status="FAIL", reason=str(exc), next_step="FIX_INPUT")
+    except OpportunityError as exc:
+        if exc.code in ("M00_INSUFFICIENT_EVIDENCE", "M00_DECISION_CONFLICT"):
+            result.update(status="WAIT", reason=exc.code, next_step="REVIEW_RESEARCH_RECEIPT")
+        else:
+            result.update(status="FAIL", reason=exc.code, next_step="FIX_INPUT")
+    except (OSError, ValueError, UnicodeError, TypeError, KeyError, RecursionError):
+        result.update(status="FAIL", reason="JOB_INPUT_OR_STORAGE_INVALID", next_step="FIX_INPUT")
+    result["brief"] = None
+    result["brief_sha256"] = None
+    result["brief_ref"] = None
+    result["brief_bytes_sha256"] = None
+    result["next_state"] = result["next_step"]
+    result["event_id"] = "a10event-" + digest({k: v for k, v in result.items() if k != "event_id"})
     return result
 
 
@@ -531,6 +818,7 @@ def _run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_di
             kwargs = {"source_snapshot": source["snapshot"], "file_format": source["format"],
                       "profile": source.get("profile"), "dialect": source.get("dialect")}
             item = prepare_pinned_source(raw, expected_sha256=source["sha256"], **kwargs)
+            require(item.record["source_status"] == SOURCE_STATUS, "JOB_SOURCE_STATUS_INVALID")
             require(item.record["import_id"] not in result["import_ids"], "JOB_DUPLICATE_SOURCE")
             result["source_hashes"].append(item.record["raw_sha256"])
             result["import_ids"].append(item.record["import_id"])

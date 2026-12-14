@@ -11,7 +11,7 @@ from ai_commerce.contracts.schema import _format_checker
 from ai_commerce.opportunity.core.models import require
 from ai_commerce.opportunity.core.schemas import (
     LINEAGE, SHA, SIGNAL_ID, SIGNAL_IMPORT, SIGNAL_SOURCE_SNAPSHOT,
-    SOURCE_STATUS, TREND_SIGNAL, nullable_text, obj, text,
+    SOURCE_STATUS, SOURCE_STATUSES, TREND_SIGNAL, nullable_text, obj, text,
 )
 from ai_commerce.core.provenance import canonical_bytes
 
@@ -45,7 +45,7 @@ COMPARISON_CONTEXT = obj({
     ]},
     "window_kind": {"enum": ["POINT", "INTERVAL", "UNKNOWN"]},
     "evidence_refs": {**array(text(1024), 100), "minItems": 1},
-    "source_status": {"const": SOURCE_STATUS},
+    "source_status": {"enum": SOURCE_STATUSES},
 })
 
 COHORT_KEY = obj({
@@ -69,7 +69,7 @@ TREND_SERIES = obj({
     "topic": text(256), "signal_type": text(64), "category": {"enum": CATEGORIES},
     "comparison_status": {"enum": ["COMPARABLE", "INCOMPARABLE", "UNKNOWN"]},
     "replay_status": {"const": "M01_REPLAY_VERIFIED_AT_BUILD"},
-    "source_status": {"const": SOURCE_STATUS},
+    "source_status": {"enum": SOURCE_STATUSES},
     "imports": array(deepcopy(SIGNAL_IMPORT), MAX_IMPORTS),
     "points": array(obj({
         "signal": deepcopy(TREND_SIGNAL),
@@ -97,7 +97,7 @@ TREND_HYPOTHESIS = obj({
     "series_id": identity("series"), "as_of": DATE,
     "status": {"enum": BLOCKERS + DIRECTIONS}, "conditions": array({"enum": BLOCKERS}, len(BLOCKERS)),
     "direction": {"enum": DIRECTIONS + [None]},
-    "epistemic_status": {"const": "INFERRED"}, "source_status": {"const": SOURCE_STATUS},
+    "epistemic_status": {"const": "INFERRED"}, "source_status": {"enum": SOURCE_STATUSES},
     "rule": RULE,
     "observation_count": {"type": "integer", "minimum": 0, "maximum": MAX_POINTS},
     "independent_timestamp_count": {"type": "integer", "minimum": 0, "maximum": MAX_POINTS},

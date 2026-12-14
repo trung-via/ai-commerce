@@ -156,6 +156,13 @@ def validate_proposal(record: dict) -> dict:
             _check(value == record["creative_overrides"][field], "PROPOSAL_OVERRIDE_MISMATCH")
     if record["topic"] is not None:
         _text(record["topic"])
+    contributing = {s["source_status"] for s in record["signal_evidence"]} | {
+        a["source_status"] for a in record["audience_insights"]
+    }
+    if contributing:
+        _check(contributing == {record["source_status"]}, "PROPOSAL_SOURCE_STATUS_MISMATCH")
+    else:
+        _check(record["source_status"] == SOURCE_STATUS, "PROPOSAL_SOURCE_STATUS_MISMATCH")
     return record
 
 
@@ -328,9 +335,19 @@ def _build(*, series: dict | None, insights: list[dict], manual: str | None, ove
         limitations.append("Unlinked audience statements are context only; a shared note does not establish a signal relationship.")
     for receipt in receipts.values():
         source_refs.update((receipt["signal_id"], receipt["import_id"], receipt["raw_ref"]))
+    contributing_statuses = set()
+    if series is not None:
+        contributing_statuses.add(series["source_status"])
+    contributing_statuses.update(r["source_status"] for r in receipts.values())
+    contributing_statuses.update(a["source_status"] for a in audience)
+    if not contributing_statuses:
+        proposal_source_status = SOURCE_STATUS
+    else:
+        _check(len(contributing_statuses) == 1, "PROPOSAL_MIXED_SOURCE_STATUS")
+        proposal_source_status = next(iter(contributing_statuses))
     body = {
         "schema_version": "OpportunityProposal.v1", "kind": kind, "status": "HYPOTHESIS",
-        "epistemic_status": "INFERRED", "source_status": SOURCE_STATUS, "rights_status": "UNKNOWN",
+        "epistemic_status": "INFERRED", "source_status": proposal_source_status, "rights_status": "UNKNOWN",
         "suggestion_only": True, "publication_status": "NOT_ATTEMPTED",
         "as_of": clock.isoformat().replace("+00:00", "Z"), "freshness_max_age_seconds": max_age,
         "topic": series["topic"] if series else None,
