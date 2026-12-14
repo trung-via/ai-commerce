@@ -20465,7 +20465,8 @@ def test_r2_runtime_config_production_review_whitelist_and_validation(flat05):
         r._runtime_config_contents(non_project, registration_only=False)
 
 
-def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(flat05, tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario", ("journey-verdicts", "frozen-preclick-crash-recovery"))
+def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(flat05, tmp_path, monkeypatch, scenario):
     import shutil
     from ai_commerce.creative.live import InvocationAuthorization
     from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
@@ -20574,195 +20575,198 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
     owned_health = r.Result("ACK", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
     absent_health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
 
-    # 1) Absent production.sqlite -> Silent Idle, zero Chrome effects, DB not created.
-    idle_res = r._run_project_wake(make_chrome(), absent_health)
-    assert idle_res.status == "HOLD" and idle_res.code == "PROJECT_DECISION_WAITING"
-    assert not prod_state_dir.exists()
-    assert cdp_state["open_count"] == 0 and cdp_state["click_count"] == 0
+    if scenario == "journey-verdicts":
+        # 1) Absent production.sqlite -> Silent Idle, zero Chrome effects, DB not created.
+        idle_res = r._run_project_wake(make_chrome(), absent_health)
+        assert idle_res.status == "HOLD" and idle_res.code == "PROJECT_DECISION_WAITING"
+        assert not prod_state_dir.exists()
+        assert cdp_state["open_count"] == 0 and cdp_state["click_count"] == 0
 
-    # 2) Oversized directive_freeform -> typed HOLD (PULSE_EVIDENCE_TOO_LARGE), zero Chrome effects, no send.
-    oversized_dir = tmp_path / "r2-oversized"
-    _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=oversized_dir, journey_tag="oversize",
-        authorization_ref=auth_ref, freeform="A" * 7800,
-    )
-    over_cfg = {**raw_cfg, "production_review": {"state_dir": str(oversized_dir), "authorization_ref": auth_ref}}
-    i["save"](cfg_path, over_cfg)
-    over_res = r._run_project_wake(make_chrome(), absent_health)
-    assert over_res.status == "HOLD" and over_res.code == "PULSE_EVIDENCE_TOO_LARGE"
-    assert cdp_state["open_count"] == 0 and cdp_state["click_count"] == 0
-    i["save"](cfg_path, raw_cfg)
-
-    # 3) Full E2E for APPROVE_DIRECTIVE: real R1 -> Supervisor tick -> prompt hygiene -> CDP -> W3a -> tab close -> R1 reentry.
-    j_approve = _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="approve", authorization_ref=auth_ref,
-    )
-    orig_w2_bytes = Path(j_approve["result"]["pulse_receipt_ref"]).read_bytes()
-    # PULSE requires the very same fresh-target custody used by the native adapter.
-    # An unavailable custody path must not consume its one-shot reservation or launch Chrome.
-    no_custody = make_chrome(protected=False)
-    no_custody.demand = lambda *_a, **_k: pytest.fail("PULSE launched without fresh-target custody")
-    counts_before = tuple(cdp_state[key] for key in ("click_count", "open_count", "connect_count"))
-    assert r._run_project_wake(no_custody, absent_health).code == "PROJECT_DECISION_WAITING"
-    hostops_read = make_chrome(protected=True)
-    hostops_read.hostops = True
-    assert r._run_project_wake(hostops_read, owned_health).code == "PROJECT_DECISION_WAITING"
-    assert tuple(cdp_state[key] for key in ("click_count", "open_count", "connect_count")) == counts_before
-    with closing(sqlite3.connect(journal_path)) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
-            assert db.execute("SELECT COUNT(*) FROM project_wakes").fetchone()[0] == 0
-        assert db.execute("SELECT COUNT(*) FROM decision_demands WHERE json_extract(contract, '$.obligation')=?",
-                          (r._PULSE_REVIEW_OBLIGATION,)).fetchone()[0] == 1
-    observed_at_close = []
-
-    def check_approval_close(target_id):
-        with closing(sqlite3.connect(journal_path)) as db:
-            packet_id, chat_id, raw = db.execute(
-                "SELECT packet_id, chat_id, record FROM project_wakes"
-            ).fetchone()
-            completed = r._ProjectReservation.read(raw, chat_id)
-        _, cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-            state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_approve["pulse_key"],
+        # 2) Oversized directive_freeform -> typed HOLD (PULSE_EVIDENCE_TOO_LARGE), zero Chrome effects, no send.
+        oversized_dir = tmp_path / "r2-oversized"
+        _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=oversized_dir, journey_tag="oversize",
+            authorization_ref=auth_ref, freeform="A" * 7800,
         )
-        observed_at_close.append((target_id, packet_id, completed, cand.decision_state))
+        over_cfg = {**raw_cfg, "production_review": {"state_dir": str(oversized_dir), "authorization_ref": auth_ref}}
+        i["save"](cfg_path, over_cfg)
+        over_res = r._run_project_wake(make_chrome(), absent_health)
+        assert over_res.status == "HOLD" and over_res.code == "PULSE_EVIDENCE_TOO_LARGE"
+        assert cdp_state["open_count"] == 0 and cdp_state["click_count"] == 0
+        i["save"](cfg_path, raw_cfg)
 
-    cdp_state["before_close"] = check_approval_close
-    verdict_plan["mode"] = "APPROVE_DIRECTIVE"
-    verdict_plan["close_ok"] = True
-    tick_approve = r._run_project_wake(make_chrome(protected=True), owned_health)
-    assert tick_approve.status == "BRAIN_CORRELATED" and tick_approve.code == "BRAIN_ACCEPTED"
-    assert cdp_state["open_count"] == 1 and cdp_state["click_count"] == 1
-    assert cdp_state["closed_targets"] == [cdp_state["pages"][0].target_id]
-    del cdp_state["before_close"]
-    (closed_target, packet_id, completed, decision), = observed_at_close
-    assert closed_target == cdp_state["pages"][0].target_id and cdp_clock < 45
-    assert completed.phase == "UI_TURN_OBSERVED" and completed.selection == selection
-    assert decision.decision_committed
-    manifest = json.loads(cdp_state["sent_messages"][0].splitlines()[1])
-    assert decision.origin_ref == "wakehub-correlated:" + digest(
-        [r._PROJECT_WAKE_SCHEMA, packet_id, selection.identity()]
-    ) == "wakehub-correlated:" + manifest["reservation_id"]
-    assert decision.evidence_request_sha256 == manifest["continuation"]["request_sha256"]
-    assert decision.local_correlation["document"] == completed.document
-    assert decision.local_correlation["turn_ref"] == completed.turn_ref
-    assert decision.local_correlation["chat_url"] == completed.chat_url
+        # 3) Full E2E for APPROVE_DIRECTIVE: real R1 -> Supervisor tick -> prompt hygiene -> CDP -> W3a -> tab close -> R1 reentry.
+        j_approve = _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="approve", authorization_ref=auth_ref,
+        )
+        orig_w2_bytes = Path(j_approve["result"]["pulse_receipt_ref"]).read_bytes()
+        # PULSE requires the very same fresh-target custody used by the native adapter.
+        # An unavailable custody path must not consume its one-shot reservation or launch Chrome.
+        no_custody = make_chrome(protected=False)
+        no_custody.demand = lambda *_a, **_k: pytest.fail("PULSE launched without fresh-target custody")
+        counts_before = tuple(cdp_state[key] for key in ("click_count", "open_count", "connect_count"))
+        assert r._run_project_wake(no_custody, absent_health).code == "PROJECT_DECISION_WAITING"
+        hostops_read = make_chrome(protected=True)
+        hostops_read.hostops = True
+        assert r._run_project_wake(hostops_read, owned_health).code == "PROJECT_DECISION_WAITING"
+        assert tuple(cdp_state[key] for key in ("click_count", "open_count", "connect_count")) == counts_before
+        with closing(sqlite3.connect(journal_path)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone():
+                assert db.execute("SELECT COUNT(*) FROM project_wakes").fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM decision_demands WHERE json_extract(contract, '$.obligation')=?",
+                              (r._PULSE_REVIEW_OBLIGATION,)).fetchone()[0] == 1
+        observed_at_close = []
 
-    # Prompt hygiene: contains exact W2 evidence & directive_freeform, ZERO private paths or authorization_ref.
-    sent_prompt = cdp_state["sent_messages"][-1]
-    assert sent_prompt.isascii() and len(sent_prompt) <= 8192
-    assert str(prod_state_dir) not in sent_prompt
-    assert auth_ref not in sent_prompt
-    assert "actual_media_observed\":false" in sent_prompt
-    assert "R2 verified offline local visual render approve" in sent_prompt
-    assert Path(j_approve["result"]["pulse_receipt_ref"]).read_bytes() == orig_w2_bytes
+        def check_approval_close(target_id):
+            with closing(sqlite3.connect(journal_path)) as db:
+                packet_id, chat_id, raw = db.execute(
+                    "SELECT packet_id, chat_id, record FROM project_wakes"
+                ).fetchone()
+                completed = r._ProjectReservation.read(raw, chat_id)
+            _, cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+                state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_approve["pulse_key"],
+            )
+            observed_at_close.append((target_id, packet_id, completed, cand.decision_state))
 
-    # R1 reentry sees READY_FOR_HUMAN_RELEASE with zero additional model calls or renders.
-    model_before = len(j_approve["cli"].packets)
-    reentered = attended_worker.run_local_production_journey(**j_approve["kwargs"])
-    assert reentered["stage"] == "READY_FOR_HUMAN_RELEASE" and reentered["wait_brain"] is False
-    assert len(j_approve["cli"].packets) == model_before
+        cdp_state["before_close"] = check_approval_close
+        verdict_plan["mode"] = "APPROVE_DIRECTIVE"
+        verdict_plan["close_ok"] = True
+        tick_approve = r._run_project_wake(make_chrome(protected=True), owned_health)
+        assert tick_approve.status == "BRAIN_CORRELATED" and tick_approve.code == "BRAIN_ACCEPTED"
+        assert cdp_state["open_count"] == 1 and cdp_state["click_count"] == 1
+        assert cdp_state["closed_targets"] == [cdp_state["pages"][0].target_id]
+        del cdp_state["before_close"]
+        (closed_target, packet_id, completed, decision), = observed_at_close
+        assert closed_target == cdp_state["pages"][0].target_id and cdp_clock < 45
+        assert completed.phase == "UI_TURN_OBSERVED" and completed.selection == selection
+        assert decision.decision_committed
+        manifest = json.loads(cdp_state["sent_messages"][0].splitlines()[1])
+        assert decision.origin_ref == "wakehub-correlated:" + digest(
+            [r._PROJECT_WAKE_SCHEMA, packet_id, selection.identity()]
+        ) == "wakehub-correlated:" + manifest["reservation_id"]
+        assert decision.evidence_request_sha256 == manifest["continuation"]["request_sha256"]
+        assert decision.local_correlation["document"] == completed.document
+        assert decision.local_correlation["turn_ref"] == completed.turn_ref
+        assert decision.local_correlation["chat_url"] == completed.chat_url
 
-    # Next tick is silent idle (already decided, no resend!).
-    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
-    assert cdp_state["click_count"] == 1
+        # Prompt hygiene: contains exact W2 evidence & directive_freeform, ZERO private paths or authorization_ref.
+        sent_prompt = cdp_state["sent_messages"][-1]
+        assert sent_prompt.isascii() and len(sent_prompt) <= 8192
+        assert str(prod_state_dir) not in sent_prompt
+        assert auth_ref not in sent_prompt
+        assert "actual_media_observed\":false" in sent_prompt
+        assert "R2 verified offline local visual render approve" in sent_prompt
+        assert Path(j_approve["result"]["pulse_receipt_ref"]).read_bytes() == orig_w2_bytes
 
-    # 4) REVISE with cleanup guard denied (no tab close, no resend) + R1 reentry missing vs supplied capability.
-    j_revise = _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="revise", authorization_ref=auth_ref,
-    )
-    verdict_plan["mode"] = "REVISE"
-    verdict_plan["close_ok"] = False  # Cleanup guard fails -> tab must stay open, never resend!
-    closed_before = len(cdp_state["closed_targets"])
-    tick_revise = r._run_project_wake(make_chrome(protected=True), owned_health)
-    assert tick_revise.status == "BRAIN_CORRELATED" and tick_revise.code == "BRAIN_REVISION_REQUESTED"
-    assert len(cdp_state["closed_targets"]) == closed_before  # Cleanup guard prevented close!
-    assert r._run_project_wake(make_chrome(protected=True), owned_health).code == "PROJECT_DECISION_WAITING"
-    assert cdp_state["click_count"] == 2  # Never resent!
-    rev_missing = attended_worker.run_local_production_journey(**j_revise["kwargs"])
-    assert rev_missing["status"] == "REVISION_INPUT_REQUIRED"
-    # A genuine revision must differ from the parent package (A03 NO_MATERIAL_CHANGE).
-    j_revise["r3_sampler"].variant = "r2-supervisor-rev-02"
-    rev_ok = attended_worker.run_local_production_journey(
-        **j_revise["kwargs"],
-        revision_inputs={
-            "attempt": 2,
-            "correlation_id": "corr:r2-revise-v2",
-            "configuration": j_revise["cli"].config,
-            "authorization": InvocationAuthorization(True, True, "fixture:r2-revise-v2"),
-            "reasoner": j_revise["reasoner"],
-        },
-    )
-    assert rev_ok["status"] == "REVISION_PRODUCED", rev_ok["reason"]
-    assert rev_ok["revision_result"].package.revision == 2
+        # R1 reentry sees READY_FOR_HUMAN_RELEASE with zero additional model calls or renders.
+        model_before = len(j_approve["cli"].packets)
+        reentered = attended_worker.run_local_production_journey(**j_approve["kwargs"])
+        assert reentered["stage"] == "READY_FOR_HUMAN_RELEASE" and reentered["wait_brain"] is False
+        assert len(j_approve["cli"].packets) == model_before
 
-    # 5) Two independent journeys + timeout/late response without resend + independent progress!
-    j_late = _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="late", authorization_ref=auth_ref,
-    )
-    verdict_plan["by_journey"][j_late["journey_id"]] = "PENDING"
-    verdict_plan["close_ok"] = True
-    closed_before = len(cdp_state["closed_targets"])
-    started_at = cdp_clock
-    tick_pending = r._run_project_wake(make_chrome(protected=True), owned_health)
-    assert tick_pending.status == "UNKNOWN_EFFECT" and tick_pending.code == "PULSE_RESPONSE_PENDING"
-    assert cdp_clock - started_at == 45
-    advance_cdp_clock(1)
-    late_target = cdp_state["pages"][-1].target_id
-    assert len(cdp_state["closed_targets"]) == closed_before
-    assert cdp_state["click_count"] == 3
-    with closing(sqlite3.connect(journal_path)) as db:
-        frozen_late = db.execute("SELECT * FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
-    late_decision = frozen_late[0]
-    assert json.loads(frozen_late[3])["phase"] == "SEND_RESERVED"
+        # Next tick is silent idle (already decided, no resend!).
+        assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+        assert cdp_state["click_count"] == 1
 
-    for mode, code in (
-        ("MALFORMED", "PULSE_RESPONSE_INVALID"),
-        ("FOREIGN", "PULSE_RESPONSE_RESERVATION_MISMATCH"),
-    ):
-        verdict_plan["by_journey"][j_late["journey_id"]] = mode
-        before_read = cdp_clock
-        rejected = r._run_project_wake(make_chrome(), owned_health)
-        assert (rejected.status, rejected.code) == ("UNKNOWN_EFFECT", code)
-        assert cdp_clock == before_read
-        assert (cdp_state["click_count"], cdp_state["open_count"]) == (3, 3)
+        # 4) REVISE with cleanup guard denied (no tab close, no resend) + R1 reentry missing vs supplied capability.
+        j_revise = _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="revise", authorization_ref=auth_ref,
+        )
+        verdict_plan["mode"] = "REVISE"
+        verdict_plan["close_ok"] = False  # Cleanup guard fails -> tab must stay open, never resend!
+        closed_before = len(cdp_state["closed_targets"])
+        tick_revise = r._run_project_wake(make_chrome(protected=True), owned_health)
+        assert tick_revise.status == "BRAIN_CORRELATED" and tick_revise.code == "BRAIN_REVISION_REQUESTED"
+        assert len(cdp_state["closed_targets"]) == closed_before  # Cleanup guard prevented close!
+        assert r._run_project_wake(make_chrome(protected=True), owned_health).code == "PROJECT_DECISION_WAITING"
+        assert cdp_state["click_count"] == 2  # Never resent!
+        rev_missing = attended_worker.run_local_production_journey(**j_revise["kwargs"])
+        assert rev_missing["status"] == "REVISION_INPUT_REQUIRED"
+        # A genuine revision must differ from the parent package (A03 NO_MATERIAL_CHANGE).
+        j_revise["r3_sampler"].variant = "r2-supervisor-rev-02"
+        rev_ok = attended_worker.run_local_production_journey(
+            **j_revise["kwargs"],
+            revision_inputs={
+                "attempt": 2,
+                "correlation_id": "corr:r2-revise-v2",
+                "configuration": j_revise["cli"].config,
+                "authorization": InvocationAuthorization(True, True, "fixture:r2-revise-v2"),
+                "reasoner": j_revise["reasoner"],
+            },
+        )
+        assert rev_ok["status"] == "REVISION_PRODUCED", rev_ok["reason"]
+        assert rev_ok["revision_result"].package.revision == 2
+
+        # 5) Two independent journeys + timeout/late response without resend + independent progress!
+        j_late = _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="late", authorization_ref=auth_ref,
+        )
+        verdict_plan["by_journey"][j_late["journey_id"]] = "PENDING"
+        verdict_plan["close_ok"] = True
+        closed_before = len(cdp_state["closed_targets"])
+        started_at = cdp_clock
+        tick_pending = r._run_project_wake(make_chrome(protected=True), owned_health)
+        assert tick_pending.status == "UNKNOWN_EFFECT" and tick_pending.code == "PULSE_RESPONSE_PENDING"
+        assert cdp_clock - started_at == 45
+        advance_cdp_clock(1)
+        late_target = cdp_state["pages"][-1].target_id
         assert len(cdp_state["closed_targets"]) == closed_before
+        assert cdp_state["click_count"] == 3
+        with closing(sqlite3.connect(journal_path)) as db:
+            frozen_late = db.execute("SELECT * FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
+        late_decision = frozen_late[0]
+        assert json.loads(frozen_late[3])["phase"] == "SEND_RESERVED"
+
+        for mode, code in (
+            ("MALFORMED", "PULSE_RESPONSE_INVALID"),
+            ("FOREIGN", "PULSE_RESPONSE_RESERVATION_MISMATCH"),
+        ):
+            verdict_plan["by_journey"][j_late["journey_id"]] = mode
+            before_read = cdp_clock
+            rejected = r._run_project_wake(make_chrome(), owned_health)
+            assert (rejected.status, rejected.code) == ("UNKNOWN_EFFECT", code)
+            assert cdp_clock == before_read
+            assert (cdp_state["click_count"], cdp_state["open_count"]) == (3, 3)
+            assert len(cdp_state["closed_targets"]) == closed_before
+            with closing(sqlite3.connect(journal_path)) as db:
+                assert db.execute("SELECT * FROM project_wakes WHERE decision_id=?", (late_decision,)).fetchone() == frozen_late
+
+        # Add a second independent journey while j_late remains frozen with a mismatched reply.
+        j_indep = _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="indep", authorization_ref=auth_ref,
+        )
+        verdict_plan["by_journey"][j_indep["journey_id"]] = "STOP"
+        # The foreign reply leaves j_late frozen while j_indep delivers and commits STOP.
+        tick_stop = r._run_project_wake(make_chrome(protected=True), owned_health)
+        assert tick_stop.status == "BRAIN_CORRELATED" and tick_stop.code == "BRAIN_STOPPED"
+        assert cdp_state["click_count"] == 4  # Only j_indep sent; j_late was NOT resent!
         with closing(sqlite3.connect(journal_path)) as db:
             assert db.execute("SELECT * FROM project_wakes WHERE decision_id=?", (late_decision,)).fetchone() == frozen_late
+        assert attended_worker.run_local_production_journey(**j_indep["kwargs"])["status"] == "STOPPED"
+        assert attended_worker.run_local_production_journey(**j_late["kwargs"])["stage"] == "WAIT_BRAIN"
 
-    # Add a second independent journey while j_late remains frozen with a mismatched reply.
-    j_indep = _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="indep", authorization_ref=auth_ref,
-    )
-    verdict_plan["by_journey"][j_indep["journey_id"]] = "STOP"
-    # The foreign reply leaves j_late frozen while j_indep delivers and commits STOP.
-    tick_stop = r._run_project_wake(make_chrome(protected=True), owned_health)
-    assert tick_stop.status == "BRAIN_CORRELATED" and tick_stop.code == "BRAIN_STOPPED"
-    assert cdp_state["click_count"] == 4  # Only j_indep sent; j_late was NOT resent!
-    with closing(sqlite3.connect(journal_path)) as db:
-        assert db.execute("SELECT * FROM project_wakes WHERE decision_id=?", (late_decision,)).fetchone() == frozen_late
-    assert attended_worker.run_local_production_journey(**j_indep["kwargs"])["status"] == "STOPPED"
-    assert attended_worker.run_local_production_journey(**j_late["kwargs"])["stage"] == "WAIT_BRAIN"
+        # Now j_late's late response arrives -> bounded read-only observe commits HOLD with ZERO resend and ZERO fresh tab!
+        verdict_plan["by_journey"][j_late["journey_id"]] = "HOLD"
+        clicks_before_late = cdp_state["click_count"]
+        opens_before_late = cdp_state["open_count"]
+        tick_late = r._run_project_wake(make_chrome(protected=True), owned_health)
+        assert tick_late.status == "BRAIN_CORRELATED" and tick_late.code == "BRAIN_HELD"
+        assert cdp_state["click_count"] == clicks_before_late  # Zero resend!
+        assert cdp_state["open_count"] == opens_before_late  # Zero fresh tab!
+        assert late_target not in cdp_state["closed_targets"]
+        assert attended_worker.run_local_production_journey(**j_late["kwargs"])["status"] == "HOLD"
+        late_owner, late_candidate = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_late["pulse_key"],
+        )
+        connections_after_late = cdp_state["connect_count"]
+        assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+        assert cdp_state["connect_count"] == connections_after_late
+        assert late_owner.inspect_pulse_brain_decision(j_late["pulse_key"]).journal_seq == (
+            late_candidate.decision_state.journal_seq
+        )
+        return
 
-    # Now j_late's late response arrives -> bounded read-only observe commits HOLD with ZERO resend and ZERO fresh tab!
-    verdict_plan["by_journey"][j_late["journey_id"]] = "HOLD"
-    clicks_before_late = cdp_state["click_count"]
-    opens_before_late = cdp_state["open_count"]
-    tick_late = r._run_project_wake(make_chrome(protected=True), owned_health)
-    assert tick_late.status == "BRAIN_CORRELATED" and tick_late.code == "BRAIN_HELD"
-    assert cdp_state["click_count"] == clicks_before_late  # Zero resend!
-    assert cdp_state["open_count"] == opens_before_late  # Zero fresh tab!
-    assert late_target not in cdp_state["closed_targets"]
-    assert attended_worker.run_local_production_journey(**j_late["kwargs"])["status"] == "HOLD"
-    late_owner, late_candidate = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-        state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_late["pulse_key"],
-    )
-    connections_after_late = cdp_state["connect_count"]
-    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
-    assert cdp_state["connect_count"] == connections_after_late
-    assert late_owner.inspect_pulse_brain_decision(j_late["pulse_key"]).journal_seq == (
-        late_candidate.decision_state.journal_seq
-    )
-
+    assert scenario == "frozen-preclick-crash-recovery"
     # A fresh pre-click rejection freezes PRE_SEND even if the restored tab is ready.
     j_preclick = _r2_build_real_r1_wait_brain(
         tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="preclick", authorization_ref=auth_ref,
@@ -20892,7 +20896,8 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
     assert (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"])) == counts_f
 
 
-def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario", ("scope-document-turn", "interrupted-receipt-recovery"))
+def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_path, monkeypatch, scenario):
     import shutil
     from ai_commerce.production_orchestration.contracts import canonical_bytes
     from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
@@ -20978,139 +20983,142 @@ def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_pat
     owned_health = r.Result("ACK", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
     absent_health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
 
-    # 1) Wrong production_review scope on a frozen PULSE reservation cannot commit to different owner state
-    #    or close; restoring original scope allows exact same-scope readback with zero resend!
-    j_scope = _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="scopechk", authorization_ref=auth_ref,
-    )
-    verdict_plan["by_journey"][j_scope["journey_id"]] = "PENDING"
-    t_s1 = r._run_project_wake(make_chrome(), owned_health)
-    assert t_s1.status == "UNKNOWN_EFFECT" and t_s1.code == "PULSE_RESPONSE_PENDING"
-    with closing(sqlite3.connect(journal_path)) as db:
-        pkt_s, chat_s, raw_s = db.execute(
-            "SELECT packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1"
-        ).fetchone()
-        row_s = db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_s,)).fetchone()
-        packet_s = r.Journal._read_continuity_packet(db, pkt_s)
-        saved_s = r._ProjectReservation.read(raw_s, chat_s)
-
-    verdict_plan["by_journey"][j_scope["journey_id"]] = "APPROVE_DIRECTIVE"
-    other_state_dir = tmp_path / "r2-custody-other-scope"
-    i["save"](cfg_path, {
-        **raw_cfg,
-        "production_review": {"state_dir": str(other_state_dir), "authorization_ref": "grant:r2-other-scope"},
-    })
-    counts_s = (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"]))
-    connections_before = cdp_state["connect_count"]
-    wrong_scope_chrome = make_chrome()
-    with monkeypatch.context() as idle:
-        idle.setattr(r.Journal, "locked", lambda *_a, **_k: pytest.fail("wrong-scope idle acquired the write lock"))
-        t_wrong_scope = r._run_project_wake(wrong_scope_chrome, owned_health)
-    assert t_wrong_scope.status == "HOLD" and t_wrong_scope.code == "PROJECT_DECISION_WAITING"
-    assert cdp_state["connect_count"] == connections_before
-    assert (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"])) == counts_s
-    assert not other_state_dir.exists()
-    # Direct _reconcile_project_wake under changed scope fails closed with PROJECT_RESERVATION_SCOPE_CHANGED.
-    rt_wrong = r._read_runtime_config(cfg_path, i["root"])
-    with rt_wrong.journal.locked(registration, execution_owner=rt_wrong.principal) as (txn_w, _):
-        rec_wrong = r._reconcile_project_wake(
-            txn_w,
-            r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv),
-            packet_s, saved_s, lambda: None, selection=selection, runtime=rt_wrong,
+    if scenario == "scope-document-turn":
+        # 1) Wrong production_review scope on a frozen PULSE reservation cannot commit to different owner state
+        #    or close; restoring original scope allows exact same-scope readback with zero resend!
+        j_scope = _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="scopechk", authorization_ref=auth_ref,
         )
-    assert rec_wrong.status == "UNKNOWN_EFFECT" and rec_wrong.code == "PROJECT_RESERVATION_SCOPE_CHANGED"
-    with closing(sqlite3.connect(journal_path)) as db:
-        assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_s,)).fetchone() == row_s
-    owner_s, _ = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-        state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_scope["pulse_key"],
-    )
-    assert owner_s.inspect_pulse_brain_decision(j_scope["pulse_key"]).status == "NO_DECISION"
+        verdict_plan["by_journey"][j_scope["journey_id"]] = "PENDING"
+        t_s1 = r._run_project_wake(make_chrome(), owned_health)
+        assert t_s1.status == "UNKNOWN_EFFECT" and t_s1.code == "PULSE_RESPONSE_PENDING"
+        with closing(sqlite3.connect(journal_path)) as db:
+            pkt_s, chat_s, raw_s = db.execute(
+                "SELECT packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            row_s = db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_s,)).fetchone()
+            packet_s = r.Journal._read_continuity_packet(db, pkt_s)
+            saved_s = r._ProjectReservation.read(raw_s, chat_s)
 
-    # Restore original production_review scope -> same-scope exact readback commits & closes cleanly!
-    i["save"](cfg_path, raw_cfg)
-    t_s_ok = r._run_project_wake(make_chrome(), owned_health)
-    assert t_s_ok.status == "BRAIN_CORRELATED" and t_s_ok.code == "BRAIN_ACCEPTED"
-    assert cdp_state["click_count"] == counts_s[0]  # Zero resend!
-    assert cdp_state["open_count"] == counts_s[1]  # Zero new tab!
+        verdict_plan["by_journey"][j_scope["journey_id"]] = "APPROVE_DIRECTIVE"
+        other_state_dir = tmp_path / "r2-custody-other-scope"
+        i["save"](cfg_path, {
+            **raw_cfg,
+            "production_review": {"state_dir": str(other_state_dir), "authorization_ref": "grant:r2-other-scope"},
+        })
+        counts_s = (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"]))
+        connections_before = cdp_state["connect_count"]
+        wrong_scope_chrome = make_chrome()
+        with monkeypatch.context() as idle:
+            idle.setattr(r.Journal, "locked", lambda *_a, **_k: pytest.fail("wrong-scope idle acquired the write lock"))
+            t_wrong_scope = r._run_project_wake(wrong_scope_chrome, owned_health)
+        assert t_wrong_scope.status == "HOLD" and t_wrong_scope.code == "PROJECT_DECISION_WAITING"
+        assert cdp_state["connect_count"] == connections_before
+        assert (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"])) == counts_s
+        assert not other_state_dir.exists()
+        # Direct _reconcile_project_wake under changed scope fails closed with PROJECT_RESERVATION_SCOPE_CHANGED.
+        rt_wrong = r._read_runtime_config(cfg_path, i["root"])
+        with rt_wrong.journal.locked(registration, execution_owner=rt_wrong.principal) as (txn_w, _):
+            rec_wrong = r._reconcile_project_wake(
+                txn_w,
+                r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv),
+                packet_s, saved_s, lambda: None, selection=selection, runtime=rt_wrong,
+            )
+        assert rec_wrong.status == "UNKNOWN_EFFECT" and rec_wrong.code == "PROJECT_RESERVATION_SCOPE_CHANGED"
+        with closing(sqlite3.connect(journal_path)) as db:
+            assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_s,)).fetchone() == row_s
+        owner_s, _ = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_scope["pulse_key"],
+        )
+        assert owner_s.inspect_pulse_brain_decision(j_scope["pulse_key"]).status == "NO_DECISION"
 
-    # 2) Contradictory turn / mismatched document observation during reconcile MUST NOT commit W3a or close!
-    j_contra = _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="contradict", authorization_ref=auth_ref,
-    )
-    verdict_plan["by_journey"][j_contra["journey_id"]] = "PENDING"
-    assert r._run_project_wake(make_chrome(), owned_health).code == "PULSE_RESPONSE_PENDING"
-    with closing(sqlite3.connect(journal_path)) as db:
-        pkt_k, chat_k, raw_k = db.execute(
-            "SELECT packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1"
-        ).fetchone()
-        row_k = db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_k,)).fetchone()
-        packet_k = r.Journal._read_continuity_packet(db, pkt_k)
-        saved_k = r._ProjectReservation.read(raw_k, chat_k)
-        req_k = r._project_request(db, registration, packet_k, saved_k)
-    owner_k, cand_k = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-        state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_contra["pulse_key"],
-    )
-    res_k = saved_k.id_for(packet_k, saved_k.selection)
-    obs_diff_doc = _r2_po_helpers()._r2_mint_verified_observation(
-        monkeypatch, req_data=cand_k.request_data, decision="APPROVE_DIRECTIVE",
-        rationale="Wrong document observation.", reservation_id=res_k,
-    )
-    assert obs_diff_doc.document != saved_k.document
-    rt_ok = r._read_runtime_config(cfg_path, i["root"])
-    # (a) Adapter returns observation from a DIFFERENT document -> rejected before W3a intake!
-    fake_adapter_diff = SimpleNamespace(
-        project_decision_ui=lambda **kw: r.cdp_doorbell.LocalUISendResult(
-            r._UI_TURN_RECONCILED, staged=True, chat_url=obs_diff_doc.chat_url,
-            turn_ref=obs_diff_doc.turn_ref, assistant_decision=obs_diff_doc,
-        )
-    )
-    with rt_ok.journal.locked(registration, execution_owner=rt_ok.principal) as (txn_k, _):
-        res_diff = r._reconcile_project_wake(
-            txn_k, fake_adapter_diff, packet_k, saved_k, lambda: None, selection=selection, runtime=rt_ok,
-        )
-    assert res_diff.status == "UNKNOWN_EFFECT" and res_diff.code == "PROJECT_POST_SEND_DOCUMENT_CHANGED"
-    assert owner_k.inspect_pulse_brain_decision(j_contra["pulse_key"]).status == "NO_DECISION"
-    # (b) Adapter returns real same-document observation with CONTRADICTORY outcome.turn_ref -> rejected before intake!
-    verdict_plan["by_journey"][j_contra["journey_id"]] = "APPROVE_DIRECTIVE"
-    real_obs_k = r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv).project_decision_ui(
-        binding=replace(req_k.binding, chat_url=saved_k.selection.project_url),
-        selection=saved_k.selection,
-        message=req_k.canonical_bytes.decode("ascii"),
-        revalidate=lambda: None, observe=True, document=saved_k.document,
-        known_url=saved_k.chat_url, prior_refs=saved_k.prior_refs,
-        reserved_payload_sha256=saved_k.payload_sha256,
-        pulse_return=(cand_k.request_sha256, res_k),
-    ).assistant_decision
-    assert real_obs_k is not None and real_obs_k.document == saved_k.document
-    fake_adapter_turn = SimpleNamespace(
-        project_decision_ui=lambda **kw: r.cdp_doorbell.LocalUISendResult(
-            r._UI_TURN_RECONCILED, staged=True, chat_url=real_obs_k.chat_url,
-            turn_ref="contradictory-turn-ref", assistant_decision=real_obs_k,
-        )
-    )
-    with rt_ok.journal.locked(registration, execution_owner=rt_ok.principal) as (txn_k, _):
-        res_turn = r._reconcile_project_wake(
-            txn_k, fake_adapter_turn, packet_k, saved_k, lambda: None, selection=selection, runtime=rt_ok,
-        )
-    assert res_turn.status == "UNKNOWN_EFFECT" and res_turn.code == "PROJECT_USER_TURN_UNVERIFIED"
-    assert owner_k.inspect_pulse_brain_decision(j_contra["pulse_key"]).status == "NO_DECISION"
-    with closing(sqlite3.connect(journal_path)) as db:
-        assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_k,)).fetchone() == row_k
+        # Restore original production_review scope -> same-scope exact readback commits & closes cleanly!
+        i["save"](cfg_path, raw_cfg)
+        t_s_ok = r._run_project_wake(make_chrome(), owned_health)
+        assert t_s_ok.status == "BRAIN_CORRELATED" and t_s_ok.code == "BRAIN_ACCEPTED"
+        assert cdp_state["click_count"] == counts_s[0]  # Zero resend!
+        assert cdp_state["open_count"] == counts_s[1]  # Zero new tab!
 
-    # (c) W3a committed from a DIFFERENT document with SAME request/reservation -> crash readback MUST NOT close!
-    _, dec_in_diff = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
-        cand_k.request_data, observation=obs_diff_doc,
-    )
-    assert owner_k.accept_pulse_brain_decision(
-        j_contra["pulse_key"], decision_input=dec_in_diff, evidence_request=cand_k.request_raw,
-    ).decision_committed is True
-    counts_k = (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"]))
-    t_diff_absent = r._run_project_wake(make_chrome(), absent_health)
-    assert t_diff_absent.status != "BRAIN_CORRELATED"
-    assert (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"])) == counts_k
-    with closing(sqlite3.connect(journal_path)) as db:
-        assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_k,)).fetchone() == row_k
+        # 2) Contradictory turn / mismatched document observation during reconcile MUST NOT commit W3a or close!
+        j_contra = _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=prod_state_dir, journey_tag="contradict", authorization_ref=auth_ref,
+        )
+        verdict_plan["by_journey"][j_contra["journey_id"]] = "PENDING"
+        assert r._run_project_wake(make_chrome(), owned_health).code == "PULSE_RESPONSE_PENDING"
+        with closing(sqlite3.connect(journal_path)) as db:
+            pkt_k, chat_k, raw_k = db.execute(
+                "SELECT packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            row_k = db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_k,)).fetchone()
+            packet_k = r.Journal._read_continuity_packet(db, pkt_k)
+            saved_k = r._ProjectReservation.read(raw_k, chat_k)
+            req_k = r._project_request(db, registration, packet_k, saved_k)
+        owner_k, cand_k = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=prod_state_dir, authorization_ref=auth_ref, pulse_key=j_contra["pulse_key"],
+        )
+        res_k = saved_k.id_for(packet_k, saved_k.selection)
+        obs_diff_doc = _r2_po_helpers()._r2_mint_verified_observation(
+            monkeypatch, req_data=cand_k.request_data, decision="APPROVE_DIRECTIVE",
+            rationale="Wrong document observation.", reservation_id=res_k,
+        )
+        assert obs_diff_doc.document != saved_k.document
+        rt_ok = r._read_runtime_config(cfg_path, i["root"])
+        # (a) Adapter returns observation from a DIFFERENT document -> rejected before W3a intake!
+        fake_adapter_diff = SimpleNamespace(
+            project_decision_ui=lambda **kw: r.cdp_doorbell.LocalUISendResult(
+                r._UI_TURN_RECONCILED, staged=True, chat_url=obs_diff_doc.chat_url,
+                turn_ref=obs_diff_doc.turn_ref, assistant_decision=obs_diff_doc,
+            )
+        )
+        with rt_ok.journal.locked(registration, execution_owner=rt_ok.principal) as (txn_k, _):
+            res_diff = r._reconcile_project_wake(
+                txn_k, fake_adapter_diff, packet_k, saved_k, lambda: None, selection=selection, runtime=rt_ok,
+            )
+        assert res_diff.status == "UNKNOWN_EFFECT" and res_diff.code == "PROJECT_POST_SEND_DOCUMENT_CHANGED"
+        assert owner_k.inspect_pulse_brain_decision(j_contra["pulse_key"]).status == "NO_DECISION"
+        # (b) Adapter returns real same-document observation with CONTRADICTORY outcome.turn_ref -> rejected before intake!
+        verdict_plan["by_journey"][j_contra["journey_id"]] = "APPROVE_DIRECTIVE"
+        real_obs_k = r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv).project_decision_ui(
+            binding=replace(req_k.binding, chat_url=saved_k.selection.project_url),
+            selection=saved_k.selection,
+            message=req_k.canonical_bytes.decode("ascii"),
+            revalidate=lambda: None, observe=True, document=saved_k.document,
+            known_url=saved_k.chat_url, prior_refs=saved_k.prior_refs,
+            reserved_payload_sha256=saved_k.payload_sha256,
+            pulse_return=(cand_k.request_sha256, res_k),
+        ).assistant_decision
+        assert real_obs_k is not None and real_obs_k.document == saved_k.document
+        fake_adapter_turn = SimpleNamespace(
+            project_decision_ui=lambda **kw: r.cdp_doorbell.LocalUISendResult(
+                r._UI_TURN_RECONCILED, staged=True, chat_url=real_obs_k.chat_url,
+                turn_ref="contradictory-turn-ref", assistant_decision=real_obs_k,
+            )
+        )
+        with rt_ok.journal.locked(registration, execution_owner=rt_ok.principal) as (txn_k, _):
+            res_turn = r._reconcile_project_wake(
+                txn_k, fake_adapter_turn, packet_k, saved_k, lambda: None, selection=selection, runtime=rt_ok,
+            )
+        assert res_turn.status == "UNKNOWN_EFFECT" and res_turn.code == "PROJECT_USER_TURN_UNVERIFIED"
+        assert owner_k.inspect_pulse_brain_decision(j_contra["pulse_key"]).status == "NO_DECISION"
+        with closing(sqlite3.connect(journal_path)) as db:
+            assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_k,)).fetchone() == row_k
 
+        # (c) W3a committed from a DIFFERENT document with SAME request/reservation -> crash readback MUST NOT close!
+        _, dec_in_diff = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+            cand_k.request_data, observation=obs_diff_doc,
+        )
+        assert owner_k.accept_pulse_brain_decision(
+            j_contra["pulse_key"], decision_input=dec_in_diff, evidence_request=cand_k.request_raw,
+        ).decision_committed is True
+        counts_k = (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"]))
+        t_diff_absent = r._run_project_wake(make_chrome(), absent_health)
+        assert t_diff_absent.status != "BRAIN_CORRELATED"
+        assert (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"])) == counts_k
+        with closing(sqlite3.connect(journal_path)) as db:
+            assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_k,)).fetchone() == row_k
+        return
+
+    assert scenario == "interrupted-receipt-recovery"
     # 3) F03 interrupted W3a receipt recovery via Supervisor tick (separate isolated journal + state_dir).
     f03_state_dir = tmp_path / "r2-f03-prod"
     f03_journal = cfg_path.with_name("r2-f03-wakehub.sqlite3")
