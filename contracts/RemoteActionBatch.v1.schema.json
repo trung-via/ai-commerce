@@ -44,7 +44,7 @@
     "max_parallel": {
       "type": "integer",
       "minimum": 1,
-      "default": 2,
+      "default": 3,
       "maximum": 128
     },
     "actions": {
