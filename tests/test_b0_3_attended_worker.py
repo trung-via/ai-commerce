@@ -85,6 +85,29 @@ def test_runtime_hash_streams_full_source_with_legacy_delimiter(source_tree, mon
     assert sum(reads) == size + len(b"# last\n") + len(b"# synthetic shipped worker\n")
 
 
+def test_local_existing_path_uses_nofollow_metadata_without_redundant_probes(source_tree, monkeypatch):
+    root, module = source_tree
+    absent = root / "absent.py"
+    assert worker._local(str(absent), missing=True, under=root) == absent
+    with pytest.raises(worker.WorkerHold, match="^LOCAL_PATH_MISSING$"):
+        worker._local(str(absent))
+    with pytest.raises(worker.WorkerHold, match="^LOCAL_PATH_MISSING$"):
+        worker._local(str(absent / "child"), missing=True)
+    def redundant(*args, **kwargs):
+        pytest.fail("existing-path validation repeated a follow-link stat")
+    with monkeypatch.context() as mp:
+        for name in ("exists", "is_file", "is_dir"):
+            mp.setattr(Path, name, redundant)
+        assert worker._local(str(module), under=root) == module
+        assert worker._local(str(root), directory=True) == root
+        with pytest.raises(worker.WorkerHold, match="^LOCAL_PATH_TYPE_INVALID$"):
+            worker._local(str(module), directory=True)
+        with pytest.raises(worker.WorkerHold, match="^LOCAL_PATH_TYPE_INVALID$"):
+            worker._local(str(root))
+        with pytest.raises(worker.WorkerHold, match="^ASSET_PATH_ESCAPE$"):
+            worker._local(str(module), under=root / "other")
+
+
 def test_runtime_hash_current_sources_match_legacy_digest(record_property):
     root = Path(worker.__file__).parent.parent
     files = sorted(root.rglob("*.py"))

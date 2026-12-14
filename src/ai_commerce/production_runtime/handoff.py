@@ -41,7 +41,7 @@ def _bundle(session, root, directive, intent):
         "flags": ["SANITIZED", "NOT_AUTHENTICATED", "NOT_PUBLISHED", "NO_PROVIDER_EFFECT"],
         "manual_transfer": "Manually share ONLY the receipt, attended-evidence and this summary with Brain in the SAME ChatGPT chat. Wait for independent review. No authenticated channel or approval is supplied."})
     expected = {RECEIPT: receipt.raw, PACKET: packet, SUMMARY: summary}
-    return receipt, packet, expected
+    return receipt, packet, parsed, expected
 
 
 def _check(session, expected):
@@ -60,13 +60,15 @@ def _check(session, expected):
 
 
 def check_existing(session, root, directive, intent):
-    _, _, expected = _bundle(session, root, directive, intent)
+    """Verify native evidence and exact existing export in the same operation."""
+    receipt, packet, parsed, expected = _bundle(session, root, directive, intent)
     _, _, _, present = _check(session, expected)
     w._need(all(present), "HANDOFF_PARTIAL_OR_MISSING")
+    return receipt, packet, parsed
 
 
 def export(session, root, directive, intent):
-    receipt, packet, expected = _bundle(session, root, directive, intent)
+    receipt, packet, _, expected = _bundle(session, root, directive, intent)
     dest, marker, seal, _ = _check(session, expected)
     export_packet(dest, receipt, packet)
     put_new(dest / SUMMARY, expected[SUMMARY])

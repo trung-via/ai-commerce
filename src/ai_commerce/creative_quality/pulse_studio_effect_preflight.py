@@ -215,6 +215,10 @@ def inspect_effect_preflight(session_path, *, effect="REVIEW_ONLY", selection=No
     else:
         try:
             fresh = bridge.inspect_wait_brain(session_path, sample=True)
+            # A HOLD cannot satisfy recheck_sidecar's equal-bytes + positive
+            # status contract. Do not repeat expensive native observation for
+            # a result already known to fail. Recheck every positive result.
+            _need(fresh.to_dict()["status"] == "OFFLINE_TECHNICAL_REVIEW_ONLY")
             current = bridge.recheck_sidecar(fresh.raw, session_path, sample=True)
             data = current.to_dict()
             _need(data["status"] == "OFFLINE_TECHNICAL_REVIEW_ONLY"
