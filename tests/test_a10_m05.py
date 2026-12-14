@@ -37,6 +37,10 @@ spec.loader.exec_module(demo)
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
+    # Load SSL's socket subclass before replacing the socket constructor.
+    # Cold imports on isolated workers must not defeat the offline guard.
+    import ssl  # noqa: F401
+
     def deny(*args, **kwargs):
         raise AssertionError("Network access attempted")
     monkeypatch.setattr(socket, "socket", deny)
