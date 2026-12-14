@@ -21474,9 +21474,27 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
         assert len(sent_text) <= 8192 and sent_text.isascii()
         assert str(prod_state_dir) not in sent_text and str(a10_state_dir) not in sent_text
         assert auth_ref not in sent_text
-        manifest = json.loads(sent_text.split("\n", 2)[1])
+        import re
+
+        _, manifest_text, guidance = sent_text.split("\n", 2)
+        manifest = json.loads(manifest_text)
         cont = manifest["continuation"]
         job_id = cont["job_id"]
+        example = json.loads(_synthetic_reply(cont["request_sha256"], manifest["reservation_id"], tag=job_id))
+
+        def object_keys(value):
+            if isinstance(value, dict):
+                return set(value).union(*(object_keys(item) for item in value.values()))
+            if isinstance(value, list):
+                return set().union(*(object_keys(item) for item in value))
+            return set()
+
+        # A real Brain has the compact wake, not the synthetic response builder.
+        # Every strict return key must be discoverable from the actual wire guidance.
+        assert object_keys(example) <= set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", guidance))
+        for value in ("COUNT", "RATE", "RELATIVE_INDEX", "UNKNOWN", "POINT", "INTERVAL",
+                      "AVAILABLE", "NOT_AVAILABLE", "NO_SUITABLE_OPPORTUNITY", "INSUFFICIENT_EVIDENCE"):
+            assert value in guidance
         mode = plan["by_job"].get(job_id, "COMPLETE")
         if mode == "STREAMING":
             return {"status": "STREAMING"}
