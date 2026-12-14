@@ -97,6 +97,7 @@ _A10_RESEARCH_OBLIGATION = "A10_RESEARCH"
 _A10_RESEARCH_LINEAGE = "A10_RESEARCH_BOUND"
 _A10_RESEARCH_PROVENANCE = "LOCAL_PRODUCTION_A10_RESEARCH"
 _PRODUCTION_RESEARCH_CONFIG = "production_research"
+_PRODUCTION_RESEARCH_AUTH_REF = "owner:301941572:a10-research-v1"
 _A10_RESEARCH_GUIDANCE = (
     "A10 M00 Market Research (Brain-owned): use your actually available Web Research to read primary sources "
     "and relevant internal evidence if actually available (broad discovery or targeted). Verify observation "
@@ -259,6 +260,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
+    # A10-M00-R2 candidate-core compatibility pair (workflow publisher integration is Brain-owned).
+    ("34d870f584751574aefa59376ad1880f39c1048a", "b85f4fa012275f3fc7f169803ca4e28fce14c516"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -319,10 +322,13 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
     # Read-only paginated reservation inventory, exact source and publisher pair.
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
+    # A10-M00-R2 candidate-core compatibility pair (workflow publisher integration is Brain-owned).
+    ("34d870f584751574aefa59376ad1880f39c1048a", "b85f4fa012275f3fc7f169803ca4e28fce14c516"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
     "owner_decision_ingress": "PROJECT_ISSUE_BINDINGS_CONFIGURED",
+    _PRODUCTION_RESEARCH_CONFIG: "PROJECT_A10_RESEARCH_REGISTERED",
 }
 _HOSTOPS_PROBE = "wakehub_supervisor_task_probe"
 _HOSTOPS_SNAPSHOT = "wakehub_operational_snapshot"
@@ -8888,8 +8894,8 @@ def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]
         _require(selection.keys() == {"repository_id", "creator_id", "title_prefix"}
                  and type(selection["creator_id"]) is int and selection["creator_id"] == _HOSTOPS_OWNER_ID
                  and _standing_issue_prefix(selection["title_prefix"], project_only=True), code)
-    else:
-        _require(kind == "owner_decision_ingress" and type(selection.get("owner_id")) is int
+    elif kind == "owner_decision_ingress":
+        _require(type(selection.get("owner_id")) is int
                  and selection["owner_id"] == _HOSTOPS_OWNER_ID, code)
         try:
             bindings = _parse_owner_decision_bindings(selection)
@@ -8898,6 +8904,29 @@ def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]
         _require(all(binding.body_sha256 is not None
                      and max(binding.issue_number, binding.identity.object_id) <= 2**53 - 1
                      for binding in bindings.values()), code)
+    elif kind == _PRODUCTION_RESEARCH_CONFIG:
+        _require(selection.keys() == {"repository_id", "owner_id", "request"}
+                 and type(selection.get("owner_id")) is int
+                 and selection["owner_id"] == _HOSTOPS_OWNER_ID
+                 and type(selection.get("request")) is dict, code)
+        from ai_commerce.opportunity.core.models import (
+            OpportunityError, RESEARCH_REQUIRED_EFFECTS, validate_research_request,
+        )
+
+        req = selection["request"]
+        try:
+            validate_research_request(req)
+        except (OpportunityError, ValueError, TypeError, KeyError, RecursionError):
+            raise RuntimeHold(code) from None
+        _require(
+            _hostops_sha(req["source_sha"])
+            and type(req["allowed_effects"]) is list
+            and len(req["allowed_effects"]) == len(RESEARCH_REQUIRED_EFFECTS)
+            and set(req["allowed_effects"]) == RESEARCH_REQUIRED_EFFECTS,
+            code,
+        )
+    else:
+        raise RuntimeHold(code)
     return kind, selection
 
 
@@ -13293,7 +13322,9 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
                 else:
                     before, params, approved = expected_issue_config_predecessor
                     _require(snapshot == before, "LOCAL_CONFIG_CHANGED")
-                    expected, _ = _project_issue_config_payload(old, snapshot, params, approved)
+                    expected, _ = _project_issue_config_payload(
+                        old, snapshot, params, approved, config_path=path, repository_root=root,
+                    )
                     _require(payload == expected and payload != snapshot, "LOCAL_CONFIG_CHANGED")
                 if os.name == "nt":
                     os.replace(temp, path)
@@ -13532,8 +13563,371 @@ def _project_json_member(text: str, start: int, name: str) -> tuple[int, int]:
         position = text.index(",", end) + 1
 
 
+def _norm_resolved(path: Path) -> Path:
+    return Path(os.path.normcase(str(path.resolve())))
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra, rb = _norm_resolved(a), _norm_resolved(b)
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _validate_production_research_request_bounds(req: dict) -> None:
+    job_id = req["job_id"]
+    representative_proof = {
+        "schema": _A10_RESEARCH_PROOF,
+        "repository": REPOSITORY,
+        "request_sha256": "0" * 64,
+        "scope_sha256": "0" * 64,
+        "source_sha": req["source_sha"],
+        "journey_id": f"journey:a10:{job_id}",
+        "cycle_id": f"cycle:a10:{job_id}",
+        "job_id": job_id,
+        "objective": req["objective"],
+        "market": req["market"],
+        "locale": req["locale"],
+        "as_of": req["as_of"],
+        "lookback_days": req["lookback_days"],
+        "topic": req["topic"],
+    }
+    try:
+        _check_a10_research_prompt_bounds(representative_proof)
+    except RuntimeHold as exc:
+        if str(exc) == "PROJECT_DOORBELL_INVALID":
+            raise RuntimeHold("A10_RESEARCH_PROMPT_UNSAFE") from None
+        raise
+
+
+def _derive_production_research_scope(raw: dict, config_path: Path, repository_root: Path) -> dict:
+    from ai_commerce.analytics.files import AnalyticsError, local_path as analytics_local_path
+
+    _require(
+        config_path.is_absolute() and config_path.name == "runtime-config.json"
+        and config_path.parent.name == "WakeHub"
+        and config_path.parent.parent.name == "AI-Commerce",
+        "PRODUCTION_RESEARCH_CONFIG_INVALID",
+    )
+    ai_commerce_dir = config_path.parent.parent
+    journal_path = config_path.with_name("journal.sqlite3")
+    try:
+        _private_path(ai_commerce_dir, repository_root, directory=True)
+        _require(ai_commerce_dir.is_dir(), "PRODUCTION_RESEARCH_CONFIG_INVALID")
+        ai_commerce_root = analytics_local_path(ai_commerce_dir)
+    except (RuntimeHold, AnalyticsError, OSError, ValueError):
+        raise RuntimeHold("PRODUCTION_RESEARCH_CONFIG_INVALID") from None
+
+    if _PRODUCTION_REVIEW_CONFIG in raw:
+        pr = raw[_PRODUCTION_REVIEW_CONFIG]
+        _require(
+            type(pr) is dict and set(pr.keys()) == {"state_dir", "authorization_ref"}
+            and type(pr["state_dir"]) is str and type(pr["authorization_ref"]) is str,
+            "PRODUCTION_RESEARCH_CONFIG_INVALID",
+        )
+        _require(pr["authorization_ref"] != _PRODUCTION_RESEARCH_AUTH_REF, "PROJECT_A10_RESEARCH_SCOPE_CONFLICT")
+        state_candidate = Path(pr["state_dir"])
+    else:
+        state_candidate = ai_commerce_root / "Production"
+    a10_candidate = ai_commerce_root / "A10"
+
+    validated_roots: list[Path] = []
+    for candidate in (state_candidate, a10_candidate):
+        raw_str = str(candidate)
+        _require(
+            0 < len(raw_str) < 4096 and "\x00" not in raw_str
+            and candidate.is_absolute() and not candidate.drive.startswith("\\\\")
+            and not raw_str.replace("\\", "/").startswith(("//", "/??/"))
+            and ".." not in candidate.parts and ":" not in candidate.name,
+            "PRODUCTION_RESEARCH_CONFIG_INVALID",
+        )
+        try:
+            _private_path(candidate, repository_root, directory=True)
+            checked = analytics_local_path(candidate)
+        except (RuntimeHold, AnalyticsError, OSError, ValueError):
+            raise RuntimeHold("PRODUCTION_RESEARCH_CONFIG_INVALID") from None
+        validated_roots.append(checked)
+
+    state_root, a10_root = validated_roots
+    _require(not _paths_overlap(state_root, a10_root), "PRODUCTION_RESEARCH_CONFIG_INVALID")
+    forbidden = (config_path, config_path.parent, journal_path, repository_root, _CODE_ROOT)
+    for root_dir in (state_root, a10_root):
+        _require(_norm_resolved(root_dir) != _norm_resolved(ai_commerce_root), "PRODUCTION_RESEARCH_CONFIG_INVALID")
+        _require(not any(_paths_overlap(root_dir, target) for target in forbidden), "PRODUCTION_RESEARCH_CONFIG_INVALID")
+    return {
+        "state_dir": str(state_root),
+        "a10_state_dir": str(a10_root),
+        "authorization_ref": _PRODUCTION_RESEARCH_AUTH_REF,
+    }
+
+
+def _a10_research_registration_context(scope: dict, request: dict, expected_source_sha: str):
+    from ai_commerce.analytics.files import AnalyticsError, local_path as analytics_local_path
+    from ai_commerce.opportunity.core.models import (
+        OpportunityError, RESEARCH_REQUIRED_EFFECTS, validate_research_request,
+    )
+    from ai_commerce.production_orchestration.contracts import LocalAuthorization
+
+    _require(type(request) is dict and request.get("source_sha") == expected_source_sha,
+             "PROJECT_A10_RESEARCH_SOURCE_MISMATCH")
+    try:
+        validate_research_request(request)
+    except (OpportunityError, ValueError, TypeError, KeyError, RecursionError):
+        raise RuntimeHold("PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED") from None
+    _require(
+        _hostops_sha(request["source_sha"])
+        and type(request["allowed_effects"]) is list
+        and len(request["allowed_effects"]) == len(RESEARCH_REQUIRED_EFFECTS)
+        and set(request["allowed_effects"]) == RESEARCH_REQUIRED_EFFECTS,
+        "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED",
+    )
+    canonical_req = json.loads(canonical_bytes(request).decode("utf-8"))
+    _validate_production_research_request_bounds(canonical_req)
+    job_id = canonical_req["job_id"]
+    journey_id = f"journey:a10:{job_id}"
+    cycle_id = f"cycle:a10:{job_id}"
+    auth_ref = scope["authorization_ref"]
+    try:
+        state_dir = analytics_local_path(scope["state_dir"])
+        a10_state_dir = analytics_local_path(scope["a10_state_dir"])
+    except (AnalyticsError, OSError, ValueError):
+        raise RuntimeHold("PRODUCTION_RESEARCH_CONFIG_INVALID") from None
+    grant = LocalAuthorization(
+        journey_id=journey_id,
+        cycle_id=cycle_id,
+        job_id=job_id,
+        source_sha=expected_source_sha,
+        authorization_ref=auth_ref,
+        route_id="a10-m05-to-a03",
+        scope="SOURCE_ONLY_LOCAL",
+    )
+    expected_effects = tuple(sorted(RESEARCH_REQUIRED_EFFECTS))
+    expected_reg_body = {
+        "schema_version": "A10ResearchRequestRegistered.v1",
+        "journey_id": journey_id,
+        "cycle_id": cycle_id,
+        "job_id": job_id,
+        "source_sha": expected_source_sha,
+        "authorization_ref": auth_ref,
+        "a10_state_dir": str(a10_state_dir),
+        "authorized_effects": list(expected_effects),
+        "request": canonical_req,
+    }
+    expected_request_sha256 = digest(expected_reg_body)
+    owner = ProductionPipelineOrchestrator(
+        state_dir=state_dir,
+        source_sha=expected_source_sha,
+        local_authorization=grant,
+    )
+    return (
+        canonical_req, state_dir, a10_state_dir, auth_ref, grant,
+        expected_effects, expected_reg_body, expected_request_sha256, owner,
+    )
+
+
+def _inspect_existing_a10_research_state(
+    canonical_req: dict,
+    state_dir: Path,
+    a10_state_dir: Path,
+    auth_ref: str,
+    grant,
+    expected_effects: tuple[str, ...],
+    expected_reg_body: dict,
+    expected_request_sha256: str,
+    owner: ProductionPipelineOrchestrator,
+) -> bool:
+    """Return True if exact complete durable job already exists (pending or accepted); False if absent/incomplete."""
+    from ai_commerce.analytics.files import AnalyticsError, local_path as analytics_local_path
+    from ai_commerce.opportunity.core.models import OpportunityError
+    from ai_commerce.opportunity.signals.files import read_local
+
+    def matches(cand) -> bool:
+        return (
+            cand.request_sha256 == expected_request_sha256
+            and cand.journey_id == grant.journey_id
+            and cand.cycle_id == grant.cycle_id
+            and cand.job_id == grant.job_id
+            and cand.source_sha == grant.source_sha
+            and cand.authorization_ref == auth_ref
+            and analytics_local_path(cand.a10_state_dir) == a10_state_dir
+            and tuple(cand.authorized_effects) == expected_effects
+            and canonical_bytes(cand.request) == canonical_bytes(canonical_req)
+            and cand.grant == grant
+        )
+
+    try:
+        discovered = ProductionPipelineOrchestrator.discover_committed_a10_research(
+            state_dir=state_dir,
+            a10_state_dir=a10_state_dir,
+            authorization_ref=auth_ref,
+            include_accepted=True,
+            request_sha256=expected_request_sha256,
+        )
+    except OrchestrationError as exc:
+        raise RuntimeHold(_safe_code(exc, "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")) from None
+    except (AnalyticsError, OpportunityError, OSError, ValueError, TypeError, KeyError):
+        raise RuntimeHold("PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED") from None
+
+    if discovered:
+        _require(len(discovered) == 1 and matches(discovered[0]), "A10_RESEARCH_REQUEST_CONFLICT")
+        try:
+            inspected = owner.inspect_a10_research(expected_request_sha256)
+        except OrchestrationError as exc:
+            code = _safe_code(exc, "A10_RESEARCH_RECEIPT_TAMPERED")
+            if code in ("A10_RESEARCH_JOURNAL_TAMPERED", "A10_RESEARCH_SCOPE_MISMATCH"):
+                raise RuntimeHold(code) from None
+            raise RuntimeHold("A10_RESEARCH_RECEIPT_TAMPERED") from None
+        except (AnalyticsError, OpportunityError, OSError, ValueError, TypeError, KeyError):
+            raise RuntimeHold("A10_RESEARCH_RECEIPT_TAMPERED") from None
+        if discovered[0].accepted_receipt is not None:
+            _require(inspected is not None, "A10_RESEARCH_RECEIPT_TAMPERED")
+        else:
+            _require(inspected is None, "A10_RESEARCH_RECEIPT_TAMPERED")
+        return True
+
+    try:
+        inspected = owner.inspect_a10_research(expected_request_sha256)
+    except OrchestrationError as exc:
+        code = _safe_code(exc, "A10_RESEARCH_RECEIPT_TAMPERED")
+        if code in ("A10_RESEARCH_JOURNAL_TAMPERED", "A10_RESEARCH_SCOPE_MISMATCH", "A10_RESEARCH_RECEIPT_TAMPERED"):
+            raise RuntimeHold(code) from None
+        raise RuntimeHold("A10_RESEARCH_RECEIPT_TAMPERED") from None
+    except (AnalyticsError, OpportunityError, OSError, ValueError, TypeError, KeyError):
+        raise RuntimeHold("A10_RESEARCH_RECEIPT_TAMPERED") from None
+    if inspected is not None:
+        raise RuntimeHold("A10_RESEARCH_RECEIPT_TAMPERED")
+
+    db_file = state_dir / "production.sqlite"
+    if db_file.exists():
+        try:
+            with owner._read_database() as db:
+                registered, accepted = owner._validate_a10_research_journal_rows(db)
+        except OrchestrationError as exc:
+            if str(exc) != "JOURNAL_ABSENT":
+                raise RuntimeHold(_safe_code(exc, "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")) from None
+        else:
+            if expected_request_sha256 in accepted:
+                raise RuntimeHold("A10_RESEARCH_RECEIPT_TAMPERED")
+            if expected_request_sha256 in registered:
+                expected_full = {**expected_reg_body, "request_sha256": expected_request_sha256}
+                _require(registered[expected_request_sha256] == expected_full, "A10_RESEARCH_REQUEST_CONFLICT")
+            else:
+                for existing in registered.values():
+                    if existing["job_id"] == grant.job_id:
+                        raise RuntimeHold("A10_RESEARCH_REQUEST_CONFLICT")
+
+    req_path = a10_state_dir / grant.job_id / "research_request.json"
+    if req_path.exists() or req_path.is_symlink():
+        try:
+            checked_req_path = analytics_local_path(req_path)
+            raw_req = read_local(checked_req_path, limit=256 * 1024 + 16)
+        except (AnalyticsError, OpportunityError, OSError, ValueError):
+            raise RuntimeHold("A10_RESEARCH_REQUEST_CONFLICT") from None
+        _require(raw_req == canonical_bytes(canonical_req) + b"\n", "A10_RESEARCH_REQUEST_CONFLICT")
+
+    return False
+
+
+def _preflight_project_a10_research(scope: dict, request: dict, expected_source_sha: str) -> None:
+    """Read-only preflight before config publication to reject conflicts/tampering without mutating state."""
+    ctx = _a10_research_registration_context(scope, request, expected_source_sha)
+    _inspect_existing_a10_research_state(*ctx)
+
+
+def _register_project_a10_research_request(
+    scope: dict,
+    request: dict,
+    expected_source_sha: str,
+    *,
+    can_mutate: bool,
+    before_mutate: Callable[[], None] | None = None,
+) -> str:
+    """Register or read back one exact durable A10 M00 research request."""
+    from ai_commerce.analytics.files import AnalyticsError, local_path as analytics_local_path
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.opportunity.core.models import OpportunityError
+
+    ctx = _a10_research_registration_context(scope, request, expected_source_sha)
+    (
+        canonical_req, state_dir, a10_state_dir, auth_ref, grant,
+        expected_effects, expected_reg_body, expected_request_sha256, owner,
+    ) = ctx
+    if _inspect_existing_a10_research_state(*ctx):
+        return expected_request_sha256
+    _require(can_mutate, "PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+    if before_mutate is not None:
+        before_mutate()
+    try:
+        reg_sha, _ = owner.register_a10_research_request(
+            request=canonical_req,
+            a10_state_dir=a10_state_dir,
+            authorized_effects=expected_effects,
+        )
+        _require(reg_sha == expected_request_sha256, "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")
+        _require(owner.inspect_a10_research(expected_request_sha256) is None, "A10_RESEARCH_RECEIPT_TAMPERED")
+        result = run_automation(
+            canonical_req,
+            base_dir=a10_state_dir,
+            source_sha=expected_source_sha,
+            state_dir=a10_state_dir,
+            mode="brain-research",
+            permissions=expected_effects,
+            production=owner,
+        )
+    except RuntimeHold:
+        raise
+    except OrchestrationError as exc:
+        code = _safe_code(exc, "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")
+        if code in ("A10_RESEARCH_REQUEST_CONFLICT", "A10_RESEARCH_RECEIPT_TAMPERED", "A10_RESEARCH_JOURNAL_TAMPERED"):
+            raise RuntimeHold(code) from None
+        raise RuntimeHold("PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED") from None
+    except (OpportunityError, AnalyticsError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        raise RuntimeHold("PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED") from None
+
+    if type(result) is not dict:
+        raise RuntimeHold("PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")
+    reason = result.get("reason")
+    if reason in ("A10_RESEARCH_REQUEST_CONFLICT", "JOB_STATE_CONFLICT"):
+        raise RuntimeHold("A10_RESEARCH_REQUEST_CONFLICT")
+    if reason in ("A10_RESEARCH_RECEIPT_TAMPERED", "A10_RESEARCH_JOURNAL_TAMPERED"):
+        raise RuntimeHold(reason)
+    _require(
+        result.get("status") == "WAIT"
+        and reason == "M00_RESEARCH_PENDING"
+        and result.get("research_request_sha256") == expected_request_sha256,
+        "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED",
+    )
+
+    try:
+        verified = ProductionPipelineOrchestrator.discover_committed_a10_research(
+            state_dir=state_dir,
+            a10_state_dir=a10_state_dir,
+            authorization_ref=auth_ref,
+            include_accepted=True,
+            request_sha256=expected_request_sha256,
+        )
+    except (OrchestrationError, AnalyticsError, OpportunityError, OSError, ValueError, TypeError, KeyError):
+        raise RuntimeHold("PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED") from None
+
+    _require(
+        len(verified) == 1
+        and verified[0].request_sha256 == expected_request_sha256
+        and verified[0].journey_id == grant.journey_id
+        and verified[0].cycle_id == grant.cycle_id
+        and verified[0].job_id == grant.job_id
+        and verified[0].source_sha == grant.source_sha
+        and verified[0].authorization_ref == auth_ref
+        and analytics_local_path(verified[0].a10_state_dir) == a10_state_dir
+        and tuple(verified[0].authorized_effects) == expected_effects
+        and canonical_bytes(verified[0].request) == canonical_bytes(canonical_req)
+        and verified[0].grant == grant
+        and verified[0].accepted_receipt is None,
+        "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED",
+    )
+    return expected_request_sha256
+
+
 def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
-                                  approved: str) -> tuple[bytes, tuple[_OwnerDecisionBinding, ...]]:
+                                  approved: str, *, config_path: Path | None = None,
+                                  repository_root: Path | None = None) -> tuple[bytes, tuple[_OwnerDecisionBinding, ...]]:
     kind, selection = _project_issue_config_selection(params, "INVALID_PARAMETERS")
     consent = raw["ui_delivery"]
     _require(_PROJECT_WAKE in raw, "PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
@@ -13549,6 +13943,22 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
         scope = dict(selection, not_before=approved)
         _validate_ui_delivery(dict(consent, standing_issue=scope), project_only=True)
         _, end = _project_json_member(text, start, "ui_delivery")
+        tail = json.dumps({kind: scope}, sort_keys=True)[1:-1]
+    elif kind == _PRODUCTION_RESEARCH_CONFIG:
+        _require(config_path is not None and repository_root is not None, "LOCAL_CONFIG_INVALID")
+        _validate_production_research_request_bounds(selection["request"])
+        scope = _derive_production_research_scope(raw, config_path, repository_root)
+        if kind in raw:
+            existing = raw[kind]
+            _require(
+                type(existing) is dict
+                and existing.keys() == {"state_dir", "a10_state_dir", "authorization_ref"}
+                and existing == scope,
+                "PROJECT_A10_RESEARCH_SCOPE_CONFLICT",
+            )
+            return snapshot, added
+        _runtime_config_contents(dict(raw, **{kind: scope}), registration_only=True)
+        end = len(text.rstrip())
         tail = json.dumps({kind: scope}, sort_keys=True)[1:-1]
     else:
         _require(current is not None and (current["repository_id"], current["creator_id"])
@@ -13588,7 +13998,8 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
 
 
 def _project_issue_config_delta(config: Path, root: Path, owner: tuple[Path, int, str], params: dict,
-                                approved: str) -> tuple[_RuntimeConfig, bytes, bytes, tuple[_OwnerDecisionBinding, ...]]:
+                                approved: str, *, expected_source_sha: str | None = None,
+                                ) -> tuple[_RuntimeConfig, bytes, bytes, tuple[_OwnerDecisionBinding, ...]]:
     raw, snapshot = _read_owned_json_snapshot(config, root)
     runtime = _read_runtime_config(config, root, registration_only=True)
     _require(config == owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0]
@@ -13597,7 +14008,16 @@ def _project_issue_config_delta(config: Path, root: Path, owner: tuple[Path, int
              and runtime.chrome_lifecycle == "demand-start" and runtime.journal.path == config.with_name("journal.sqlite3"),
              "PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
     _require(_continuity_json(raw) == _continuity_json(runtime.raw), "LOCAL_CONFIG_CHANGED")
-    payload, added = _project_issue_config_payload(raw, snapshot, params, approved)
+    if _PRODUCTION_RESEARCH_CONFIG in params and expected_source_sha is not None:
+        selection = params[_PRODUCTION_RESEARCH_CONFIG]
+        _require(
+            type(selection) is dict and type(selection.get("request")) is dict
+            and selection["request"].get("source_sha") == expected_source_sha,
+            "PROJECT_A10_RESEARCH_SOURCE_MISMATCH",
+        )
+    payload, added = _project_issue_config_payload(
+        raw, snapshot, params, approved, config_path=config, repository_root=root,
+    )
     return runtime, snapshot, payload, added
 
 
@@ -15769,6 +16189,7 @@ def _observe_only_config(config_path: Path, repository_root: Path, owner: tuple[
         # readback. Keep all other observation inputs bound across a reload.
         raw = dict(raw, ui_delivery={key: value for key, value in consent.items() if key != _STANDING_ISSUE})
         raw.pop("owner_decision_ingress", None)
+        raw.pop(_PRODUCTION_RESEARCH_CONFIG, None)
     pins = [str(config_path), raw, chrome.config, registrations]
     if protected and (runtime.registration.project_only or runtime.direct and runtime.targets
                       or runtime.project is not None and not standing):
@@ -16490,8 +16911,9 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                          and raw_run == _supervisor_deployment_value("Run"), "LOCAL_CONFIG_CHANGED")
                 grant = runtime.raw["ui_delivery"].get(_STANDING_ISSUE)
                 ingress = runtime.raw.get("owner_decision_ingress")
+                research = runtime.raw.get(_PRODUCTION_RESEARCH_CONFIG)
                 if issue_config_seen and issue_config_scope is not None:
-                    prior_grant, prior_ingress = issue_config_scope
+                    prior_grant, prior_ingress, prior_research = issue_config_scope
                     _require(prior_grant is None or prior_grant == grant, "LOCAL_CONFIG_CHANGED")
                     if prior_ingress is not None and canonical_bytes(prior_ingress) != canonical_bytes(ingress):
                         _require(type(prior_ingress) is dict and type(prior_ingress.get("bindings")) is list,
@@ -16500,7 +16922,17 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                         _require(type(ingress) is dict and type(ingress.get("bindings")) is list
                                  and canonical_bytes(dict(ingress, bindings=ingress["bindings"][:len(old_rows)]))
                                  == canonical_bytes(prior_ingress), "LOCAL_CONFIG_CHANGED")
-                issue_config_scope = grant, ingress
+                    if prior_research is not None:
+                        _require(research == prior_research, "LOCAL_CONFIG_CHANGED")
+                    elif research is not None:
+                        try:
+                            expected_research = _derive_production_research_scope(
+                                runtime.raw, config_path, repository_root,
+                            )
+                        except RuntimeHold:
+                            raise RuntimeHold("LOCAL_CONFIG_CHANGED") from None
+                        _require(research == expected_research, "LOCAL_CONFIG_CHANGED")
+                issue_config_scope = grant, ingress, research
             if runtime.registration.project_only:
                 chrome_context.sender.project_context = (owner, _deployment["desktop"])
             else:
