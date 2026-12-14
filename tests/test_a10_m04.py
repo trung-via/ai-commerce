@@ -1327,3 +1327,231 @@ def test_schema_mirror_is_lf_self_contained_and_valid():
     Draft202012Validator.check_schema(schema())
     proposal, = propose_opportunities(as_of=AS_OF, manual_idea="A story with no required format")
     assert Draft202012Validator(schema()).is_valid(proposal)
+
+
+def test_m00_brain_research_multi_candidate_proposals_and_ac3_negative_gates(tmp_path):
+    from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
+    from ai_commerce.opportunity.core.models import (
+        OpportunityError,
+        build_research_input_manifest,
+        digest,
+        make_a10_research_receipt,
+        make_opportunity_decision,
+        opportunity_policy_scores,
+        validate_research_request,
+        validate_research_result_bytes,
+    )
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+    from ai_commerce.opportunity.signals import SignalLedger
+    from ai_commerce.opportunity.signals.importer import prepare_pinned_source
+    from ai_commerce.opportunity.trends import build_series
+
+    req = validate_research_request({
+        "schema_version": "A10ResearchRequest.v1",
+        "job_id": "m00-ac3-job",
+        "source_sha": "ee363d51b3713a326275e26259c02f8e69cca148",
+        "objective": "Synthetic market discovery for home coffee tools",
+        "market": "VN",
+        "locale": "vi-VN",
+        "as_of": "2026-12-14T00:00:00Z",
+        "lookback_days": 30,
+        "topic": None,
+        "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+    })
+    req_sha = digest(req)
+    res_id = "a" * 64
+
+    def _source(key, **overrides):
+        base = {
+            "source_key": key,
+            "url": f"https://example.org/synthetic/{key}",
+            "publisher": "Synthetic Observatory",
+            "retrieved_at": "2026-12-13T12:00:00Z",
+            "published_at": "2026-12-13T00:00:00Z",
+            "excerpt": f"Synthetic captured excerpt for {key}.",
+            "metric": "search_interest",
+            "metric_kind": "RELATIVE_INDEX",
+            "unit": "index",
+            "denominator": None,
+            "query_context": "synthetic query",
+            "geo": "VN",
+            "locale": "vi-VN",
+            "timezone": "UTC",
+            "baseline_id": "base-2026-12",
+            "normalization_id": "norm-0-100",
+            "query_batch": "batch-synth-1",
+            "relative_scale": [0, 100],
+            "window_kind": "POINT",
+        }
+        base.update(overrides)
+        return base
+
+    def _cand(key, topic, skey, obs):
+        return {
+            "candidate_key": key,
+            "topic": topic,
+            "primary_source_key": skey,
+            "observations": obs,
+            "evidence_source_keys": [skey],
+            "audience_findings": {"text": f"Synthetic inference for {key}", "source_keys": [skey]},
+            "rationale": {"text": f"Synthetic rationale for {key}", "source_keys": [skey]},
+            "counterevidence": {"text": f"Synthetic counterevidence for {key}", "source_keys": [skey]},
+        }
+
+    def _obs(ts, val, status="AVAILABLE", window=None):
+        return {
+            "observed_at": ts,
+            "observation_window": window,
+            "status": status,
+            "value": val,
+            "evidence_excerpt": f"Synthetic obs at {ts}",
+        }
+
+    # AC3: URL without excerpt, unbound inference, or null-as-available are rejected at parse boundary.
+    bad_no_excerpt = {
+        "schema_version": "A10ResearchResult.v1",
+        "request_sha256": req_sha,
+        "reservation_id": res_id,
+        "outcome": "INSUFFICIENT_EVIDENCE",
+        "sources": [_source("s1", excerpt="   ")],
+        "candidates": [],
+        "selected_candidate_key": None,
+        "limitations": ["missing excerpt"],
+    }
+    with pytest.raises(OpportunityError, match="A10_RESEARCH_RESPONSE_INVALID"):
+        validate_research_result_bytes(json.dumps(bad_no_excerpt), expected_request_sha256=req_sha, expected_reservation_id=res_id)
+
+    bad_unbound = {
+        "schema_version": "A10ResearchResult.v1",
+        "request_sha256": req_sha,
+        "reservation_id": res_id,
+        "outcome": "SELECT",
+        "sources": [_source("s1")],
+        "candidates": [{
+            **_cand("c1", "synthetic dripper", "s1", [_obs("2026-12-12T00:00:00Z", 50)]),
+            "rationale": {"text": "Invented ref", "source_keys": ["s_invented"]},
+        }],
+        "selected_candidate_key": "c1",
+        "limitations": [],
+    }
+    with pytest.raises(OpportunityError, match="A10_RESEARCH_RESPONSE_INVALID"):
+        validate_research_result_bytes(json.dumps(bad_unbound), expected_request_sha256=req_sha, expected_reservation_id=res_id)
+
+    # Multi-candidate fixture testing AC3 eligibility gates:
+    # - c_good: 3 fresh comparable observations (0 -> 20 -> 80, verifying 0 != null)
+    # - c_stale: retrieved_at is fresh, but observed_at is stale (>7d old)
+    # - c_future: observed_at in the future relative to as_of
+    # - c_one: single observation only (insufficient history)
+    # - c_null: NOT_AVAILABLE / null values only
+    # - c_incompat: metric_kind=COUNT with unit=index (incompatible metric/unit)
+    good_payload = {
+        "schema_version": "A10ResearchResult.v1",
+        "request_sha256": req_sha,
+        "reservation_id": res_id,
+        "outcome": "SELECT",
+        "sources": [
+            _source("s_good"),
+            _source("s_stale"),
+            _source("s_future"),
+            _source("s_one"),
+            _source("s_null"),
+            _source("s_incompat", metric_kind="COUNT", unit="index", relative_scale=None, query_batch=None),
+        ],
+        "candidates": [
+            _cand("c_good", "synthetic cold brew carafe", "s_good", [
+                _obs("2026-12-08T00:00:00Z", 0),
+                _obs("2026-12-10T00:00:00Z", 20),
+                _obs("2026-12-12T00:00:00Z", 80),
+            ]),
+            _cand("c_stale", "synthetic stale topic", "s_stale", [
+                _obs("2026-11-01T00:00:00Z", 10),
+                _obs("2026-11-10T00:00:00Z", 20),
+                _obs("2026-11-20T00:00:00Z", 60),
+            ]),
+            _cand("c_future", "synthetic future topic", "s_future", [
+                _obs("2026-12-08T00:00:00Z", 10),
+                _obs("2026-12-10T00:00:00Z", 20),
+                _obs("2026-12-20T00:00:00Z", 60),
+            ]),
+            _cand("c_one", "synthetic single point", "s_one", [
+                _obs("2026-12-12T00:00:00Z", 90),
+            ]),
+            _cand("c_null", "synthetic null series", "s_null", [
+                _obs("2026-12-08T00:00:00Z", None, status="NOT_AVAILABLE"),
+                _obs("2026-12-10T00:00:00Z", None, status="NOT_AVAILABLE"),
+                _obs("2026-12-12T00:00:00Z", None, status="NOT_AVAILABLE"),
+            ]),
+            _cand("c_incompat", "synthetic incompatible metric", "s_incompat", [
+                _obs("2026-12-08T00:00:00Z", 10),
+                _obs("2026-12-10T00:00:00Z", 20),
+                _obs("2026-12-12T00:00:00Z", 80),
+            ]),
+        ],
+        "selected_candidate_key": "c_good",
+        "limitations": ["Synthetic multi-candidate test"],
+    }
+    raw_resp = json.dumps(good_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    resp_sha = sha256_bytes(raw_resp)
+    receipt = make_a10_research_receipt(
+        request_sha256=req_sha,
+        journey_id="journey:" + "1" * 32,
+        cycle_id="cycle-1",
+        job_id=req["job_id"],
+        source_sha=req["source_sha"],
+        authorization_ref="grant:m00-ac3",
+        reservation_id=res_id,
+        local_correlation={
+            "document": "b" * 64,
+            "turn_ref": "turn-ac3",
+            "chat_url": None,
+            "assistant_sha256": resp_sha,
+            "reservation_id": res_id,
+        },
+        response_bytes=raw_resp,
+        response_ref=str(tmp_path / "research_response.json"),
+    )
+    assert receipt["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert receipt["reported_model"] == "UNKNOWN" and receipt["reported_effort"] == "UNKNOWN"
+    assert receipt["cli_execution_receipt"] is None
+
+    manifest, files = build_research_input_manifest(
+        req, request_sha256=req_sha, research_receipt=receipt, response_bytes=raw_resp,
+    )
+    ledger = SignalLedger(tmp_path / "signals.sqlite")
+    series_list = []
+    for src in manifest["sources"]:
+        raw_bytes = files[src["file"]]
+        item = prepare_pinned_source(raw_bytes, expected_sha256=src["sha256"], source_snapshot=src["snapshot"], file_format="json")
+        ledger.import_bytes(item.raw, source_snapshot=src["snapshot"], file_format="json")
+        series_list.append(build_series(
+            ledger, import_ids=[item.record["import_id"]], topic=src["topic"],
+            comparison_contexts={item.record["import_id"]: src["comparison_context"]},
+        ))
+    proposals = propose_opportunities(trend_series=series_list, signal_ledger=ledger, as_of=req["as_of"])
+    assert len(proposals) == 6
+    assert all(p["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS and p["rights_status"] == "UNKNOWN" for p in proposals)
+    scores_by_topic = {
+        next(p["topic"] for p in proposals if p["proposal_id"] == s["proposal_id"]): s
+        for s in opportunity_policy_scores(proposals)
+    }
+    assert scores_by_topic["synthetic cold brew carafe"]["eligible"] is True
+    for bad_topic in (
+        "synthetic stale topic",
+        "synthetic future topic",
+        "synthetic single point",
+        "synthetic null series",
+        "synthetic incompatible metric",
+    ):
+        assert scores_by_topic[bad_topic]["eligible"] is False, bad_topic
+
+    # Forged HUMAN identity / forged CLI assessment cannot hijack Brain research context.
+    with pytest.raises(OpportunityError, match="DECISION_ACTOR_INVALID"):
+        make_opportunity_decision(
+            actor="HUMAN",
+            proposals=proposals,
+            job_id=req["job_id"],
+            manifest_sha256=digest(manifest),
+            source_sha=req["source_sha"],
+            research_context={"forged": True},
+        )
+

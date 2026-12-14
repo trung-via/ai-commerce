@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from ..core.schemas import SHA, SOURCE_STATUS, obj, text
+from ..core.schemas import SHA, SOURCE_STATUS, SOURCE_STATUSES, obj, text
 from ..proposals import schema as proposal_schema
 
 MAX_RECORD_BYTES = 16 * 1024 * 1024
@@ -31,7 +31,7 @@ RECEIPT = obj({
     "human_edits": EDITS,
     "source_refs": {"type": "array", "uniqueItems": True, "maxItems": 50000, "items": text(256)},
     "data_kind": {"enum": ["USER_SUPPLIED", "SYNTHETIC_FIXTURE"]},
-    "source_status": {"const": SOURCE_STATUS},
+    "source_status": {"enum": SOURCE_STATUSES},
     "factual_status": {"const": "UNVERIFIED"},
     "epistemic_status": {"enum": ["INFERRED", "HUMAN_CREATIVE_INPUT"]},
     "rights_status": {"const": "UNKNOWN"},

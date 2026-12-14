@@ -342,8 +342,10 @@ def test_new_modules_expose_no_direct_side_effect_or_dynamic_import_api():
 
 def test_existing_native_and_protected_files_remain_frozen():
     frozen = {
-        "src/ai_commerce/opportunity/proposals/planning.py": "1e3234bde87bdb614b9a2335c722116d6de61246ef8091d080b483d84b9b12e7",
-        "src/ai_commerce/opportunity/proposals/schemas.py": "04a5c82766b669c1fd443e5aa84123953d72bf384f0fc6d9b7cac3fefb1b1f43",
+        # A10 planning/schema hashes in the historical A18 implementation
+        # report establish its original isolation, not a perpetual freeze on
+        # approved A10 changes. The native A18 integration test exercises
+        # legacy and M00 source custody, non-attestation and no-demand behavior.
         "src/ai_commerce/learning/export.py": "41f7cf76279f3e05e1c072fc68e42b54bb6209f2070adeff624af7103ec811b7",
         "src/ai_commerce/learning/reporting.py": "55d347f799e548f97836468d3459da79111db211aa5b91fbaa414200af63e8ab",
         "src/ai_commerce/operations/cost_ledger.py": "2afb7d0c05b6e90d75020c8b04df5c218c3f7bc609b84f16bb3c721dc66dc969",

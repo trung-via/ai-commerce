@@ -32,6 +32,8 @@ RIGHTS_STATUSES = [
     "NOT_APPLICABLE",
 ]
 SOURCE_STATUS = "USER_SUPPLIED_NOT_LIVE_VERIFIED"
+BRAIN_RESEARCH_SOURCE_STATUS = "BRAIN_RESEARCH_REPORTED_NOT_PROVIDER_VERIFIED"
+SOURCE_STATUSES = [SOURCE_STATUS, BRAIN_RESEARCH_SOURCE_STATUS]
 SIGNAL_STATUSES = ["AVAILABLE", "NOT_AVAILABLE"]
 
 SHA = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
@@ -56,7 +58,7 @@ SIGNAL_SOURCE_SNAPSHOT = obj(
         "collected_at": {"type": ["string", "null"], "format": "date-time", "maxLength": 64},
         "sha256": SHA,
         "rights_status": {"enum": RIGHTS_STATUSES},
-        "verification_status": {"const": SOURCE_STATUS},
+        "verification_status": {"enum": SOURCE_STATUSES},
         "jurisdiction": nullable_text(64),
         "geo": nullable_text(64),
         "locale": nullable_text(64),
@@ -96,7 +98,7 @@ TREND_SIGNAL = obj(
         "denominator": nullable_text(256),
         "status": {"enum": SIGNAL_STATUSES},
         "value": {"type": ["number", "null"]},
-        "source_status": {"const": SOURCE_STATUS},
+        "source_status": {"enum": SOURCE_STATUSES},
         "rights_status": {"enum": RIGHTS_STATUSES},
         "evidence_refs": {"type": "array", "maxItems": 100, "items": text(1024)},
     },
@@ -169,7 +171,7 @@ SIGNAL_IMPORT = obj(
         "scope_sha256": SHA,
         "lineage": {"$ref": "#/$defs/SignalLineage"},
         "signal_count": {"type": "integer", "minimum": 1, "maximum": 10000},
-        "source_status": {"const": SOURCE_STATUS},
+        "source_status": {"enum": SOURCE_STATUSES},
         "recorded_at": {"type": "string", "format": "date-time", "maxLength": 64},
     },
     required=[

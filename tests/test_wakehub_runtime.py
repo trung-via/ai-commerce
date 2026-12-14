@@ -21326,3 +21326,504 @@ def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_pat
             "SELECT COUNT(*) FROM journal WHERE key=? AND kind='BrainDecisionAccepted.v1'",
             (j_inc["pulse_key"],),
         ).fetchone()[0] == 0
+
+
+def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkeypatch):
+    """Composed AC1-AC8: genuine owner request -> WakeHub discovery/admission/reservation -> mock DOM -> M01/M02/M04/M05 -> A03."""
+    from ai_commerce.creative.store import CreativeStore
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+    from ai_commerce.production_orchestration import LocalAuthorization, ProductionPipelineOrchestrator
+
+    i = flat05.i
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
+    registration = replace(i["registration"], binding=binding)
+    source_sha = registration.source_sha
+    auth_ref = "grant:m00-wakehub-e2e-v1"
+    prod_state_dir = tmp_path / "m00-prod"
+    a10_state_dir = tmp_path / "m00-a10"
+
+    cfg_path = i["config_path"].with_name("m00-project-research.json")
+    journal_path = cfg_path.with_name("m00-wakehub.sqlite3")
+    base_cfg = {
+        "schema": "WakeHubRuntimeR1.v1",
+        "registration": asdict(registration),
+        "journal": str(journal_path),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity()},
+        # AC1/AC6: production_review alone must NEVER activate or escalate to production_research!
+        "production_review": {"state_dir": str(prod_state_dir), "authorization_ref": auth_ref},
+    }
+    i["save"](cfg_path, base_cfg)
+    runtime0 = r._read_runtime_config(cfg_path, i["root"])
+    with runtime0.journal.locked(registration) as (txn, _):
+        txn.write_chrome({"scope": digest("m00-scope"), "process": digest("m00-proc"), "launch": None}, migrate=True)
+
+    monkeypatch.setattr(r, "_owned_chrome_process", lambda _p, _d: (digest("m00-proc"), 200))
+    monkeypatch.setattr(r, "_check_project_browser_generation", lambda *a, **k: 200)
+    monkeypatch.setattr(r, "_same_project_browser", lambda a, b: True)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _k: None)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _k: False)
+
+    def _make_request(job_id: str, objective: str):
+        return {
+            "schema_version": "A10ResearchRequest.v1",
+            "job_id": job_id,
+            "source_sha": source_sha,
+            "objective": objective,
+            "market": "US",
+            "locale": "en-US",
+            "as_of": "2026-12-14T00:00:00Z",
+            "lookback_days": 30,
+            "topic": None,
+            "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+        }
+
+    def _register_owner_job(job_id: str, cycle_id: str, objective: str, *, auth: str = auth_ref):
+        grant = LocalAuthorization(
+            journey_id="journey:" + digest(job_id)[:32],
+            cycle_id=cycle_id,
+            job_id=job_id,
+            source_sha=source_sha,
+            authorization_ref=auth,
+            route_id="a10-m05-to-a03",
+            scope="SOURCE_ONLY_LOCAL",
+        )
+        owner = ProductionPipelineOrchestrator(state_dir=prod_state_dir, source_sha=source_sha, local_authorization=grant)
+        res = run_automation(
+            _make_request(job_id, objective),
+            base_dir=a10_state_dir,
+            source_sha=source_sha,
+            state_dir=a10_state_dir,
+            mode="brain-research",
+            permissions=("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"),
+            production=owner,
+        )
+        assert res["status"] == "WAIT" and res["reason"] == "M00_RESEARCH_PENDING"
+        return res["research_request_sha256"], grant
+
+    def _synthetic_reply(req_sha: str, res_id: str, *, tag: str, selected: str = "c_two"):
+        def _src(key):
+            return {
+                "source_key": key,
+                "url": f"https://example.org/synthetic/{tag}/{key}",
+                "publisher": f"Synthetic Publisher {tag}",
+                "retrieved_at": "2026-12-13T12:00:00Z",
+                "published_at": "2026-12-13T00:00:00Z",
+                "excerpt": f"Synthetic excerpt for {tag}/{key}.",
+                "metric": "search_interest",
+                "metric_kind": "RELATIVE_INDEX",
+                "unit": "index",
+                "denominator": None,
+                "query_context": f"synthetic-{tag}",
+                "geo": "US",
+                "locale": "en-US",
+                "timezone": "UTC",
+                "baseline_id": f"base-{tag}",
+                "normalization_id": "norm-0-100",
+                "query_batch": f"batch-{tag}-{key}",
+                "relative_scale": [0, 100],
+                "window_kind": "POINT",
+            }
+        return json.dumps({
+            "schema_version": "A10ResearchResult.v1",
+            "request_sha256": req_sha,
+            "reservation_id": res_id,
+            "outcome": "SELECT",
+            "sources": [_src("s_one"), _src("s_two")],
+            "candidates": [
+                {
+                    "candidate_key": "c_one",
+                    "topic": f"synthetic {tag} desk lamp",
+                    "primary_source_key": "s_one",
+                    "observations": [
+                        {"observed_at": "2026-12-08T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 10, "evidence_excerpt": "o1"},
+                        {"observed_at": "2026-12-10T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 20, "evidence_excerpt": "o2"},
+                        {"observed_at": "2026-12-12T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 45, "evidence_excerpt": "o3"},
+                    ],
+                    "evidence_source_keys": ["s_one"],
+                    "audience_findings": {"text": "Synthetic inference one", "source_keys": ["s_one"]},
+                    "rationale": {"text": "Synthetic rationale one", "source_keys": ["s_one"]},
+                    "counterevidence": {"text": "Synthetic counter one", "source_keys": ["s_one"]},
+                },
+                {
+                    "candidate_key": "c_two",
+                    "topic": f"synthetic {tag} ergonomic footrest",
+                    "primary_source_key": "s_two",
+                    "observations": [
+                        {"observed_at": "2026-12-08T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 15, "evidence_excerpt": "p1"},
+                        {"observed_at": "2026-12-10T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 25, "evidence_excerpt": "p2"},
+                        {"observed_at": "2026-12-12T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 85, "evidence_excerpt": "p3"},
+                    ],
+                    "evidence_source_keys": ["s_two", "s_one"],
+                    "audience_findings": {"text": "Synthetic inference two", "source_keys": ["s_two"]},
+                    "rationale": {"text": "Synthetic rationale two", "source_keys": ["s_two"]},
+                    "counterevidence": {"text": "Synthetic counter two", "source_keys": ["s_two"]},
+                },
+            ],
+            "selected_candidate_key": selected,
+            "limitations": [f"Synthetic {tag} fixture"],
+        }, sort_keys=True, separators=(",", ":"))
+
+    plan = {"by_job": {}}
+
+    def responder(_page, sent_text):
+        assert len(sent_text) <= 8192 and sent_text.isascii()
+        assert str(prod_state_dir) not in sent_text and str(a10_state_dir) not in sent_text
+        assert auth_ref not in sent_text
+        import re
+
+        _, manifest_text, guidance = sent_text.split("\n", 2)
+        manifest = json.loads(manifest_text)
+        cont = manifest["continuation"]
+        job_id = cont["job_id"]
+        example = json.loads(_synthetic_reply(cont["request_sha256"], manifest["reservation_id"], tag=job_id))
+
+        def object_keys(value):
+            if isinstance(value, dict):
+                return set(value).union(*(object_keys(item) for item in value.values()))
+            if isinstance(value, list):
+                return set().union(*(object_keys(item) for item in value))
+            return set()
+
+        # A real Brain has the compact wake, not the synthetic response builder.
+        # Every strict return key must be discoverable from the actual wire guidance.
+        assert object_keys(example) <= set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", guidance))
+        for value in ("COUNT", "RATE", "RELATIVE_INDEX", "UNKNOWN", "POINT", "INTERVAL",
+                      "AVAILABLE", "NOT_AVAILABLE", "NO_SUITABLE_OPPORTUNITY", "INSUFFICIENT_EVIDENCE"):
+            assert value in guidance
+        mode = plan["by_job"].get(job_id, "COMPLETE")
+        if mode == "STREAMING":
+            return {"status": "STREAMING"}
+        if mode == "WRONG_RESERVATION":
+            return {"status": "COMPLETE", "text": _synthetic_reply(cont["request_sha256"], "f" * 64, tag=job_id)}
+        return {"status": "COMPLETE", "text": _synthetic_reply(cont["request_sha256"], manifest["reservation_id"], tag=job_id)}
+
+    inv, cdp_state = _r2_make_cdp_inventory(monkeypatch, selection=selection, decision_responder=responder)
+    cdp_clock = 0.0
+
+    def _adv_sleep(secs):
+        nonlocal cdp_clock
+        cdp_clock += secs
+
+    monkeypatch.setattr(r.cdp_doorbell, "time", SimpleNamespace(monotonic=lambda: cdp_clock, sleep=_adv_sleep))
+    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 45)
+    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_POLL_SECONDS", 1)
+
+    def make_chrome():
+        rt = r._read_runtime_config(cfg_path, i["root"])
+        chrome = object.__new__(r._SupervisorChrome)
+        chrome.runtime = rt
+        chrome.stop = lambda: False
+        chrome.hostops = False
+        chrome.config = {}
+        chrome.sender = SimpleNamespace(adapter=SimpleNamespace(inventory=inv))
+        chrome._operational_custody = lambda: None
+        chrome._route_snapshot = lambda _txn: (Path("C:/local"), 1, "S-1", None, object(), "desktop")
+        return chrome
+
+    owned_health = r.Result("ACK", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
+    absent_health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
+
+    # AC1: Register genuine job, but production_research scope is absent -> NO Send!
+    req1_sha, _ = _register_owner_job("m00-job-1", "cyc-1", "Discover synthetic desk ergonomics")
+    idle_no_scope = r._run_project_wake(make_chrome(), owned_health)
+    assert idle_no_scope.status == "HOLD" and idle_no_scope.code == "PROJECT_DECISION_WAITING"
+    assert cdp_state["click_count"] == 0
+
+    # AC1: Provision foreign authorization_ref -> NO Send!
+    i["save"](cfg_path, {
+        **base_cfg,
+        "production_research": {
+            "state_dir": str(prod_state_dir),
+            "a10_state_dir": str(a10_state_dir),
+            "authorization_ref": "grant:foreign-ref",
+        },
+    })
+    idle_foreign = r._run_project_wake(make_chrome(), owned_health)
+    assert idle_foreign.status == "HOLD" and idle_foreign.code == "PROJECT_DECISION_WAITING"
+    assert cdp_state["click_count"] == 0
+
+    # AC2: Provision exact production_research scope -> full composed discovery -> admission -> reservation ->
+    #      mock DOM -> commit/readback -> M01/M02/M04 (2 candidates) -> Brain-selected M05 -> real A03 store once!
+    i["save"](cfg_path, {
+        **base_cfg,
+        "production_research": {
+            "state_dir": str(prod_state_dir),
+            "a10_state_dir": str(a10_state_dir),
+            "authorization_ref": auth_ref,
+        },
+    })
+    res1 = r._run_project_wake(make_chrome(), owned_health)
+    assert res1.status == "BRAIN_CORRELATED" and res1.code == "A10_RESEARCH_A03_ACCEPTED"
+    assert cdp_state["click_count"] == 1
+    assert len(cdp_state["closed_targets"]) == 1
+
+    # Verify M01/M02/M04/M05/A03 artifacts and real CreativeStore readback.
+    job1_dir = a10_state_dir / "m00-job-1"
+    saved_brief = json.loads((job1_dir / "brief.json").read_bytes())
+    saved_decision = json.loads((job1_dir / "decision.json").read_bytes())
+    assert saved_decision["policy"] == "A10BrainResearchChoice.v1"
+    assert len(saved_decision["proposals"]) == 2
+    assert saved_decision["provenance"]["research_receipt"]["selected_candidate_key"] == "c_two"
+    assert saved_brief["opportunity_bridge"]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert saved_brief["opportunity_bridge"]["proposal"]["topic"] == "synthetic m00-job-1 ergonomic footrest"
+    from ai_commerce.creative.briefs import brief_digest
+    store = CreativeStore(prod_state_dir / "creative")
+    assert store.load_brief(brief_digest(saved_brief)) == saved_brief
+
+    # Subsequent tick is idle (no replay / no second send).
+    idle_after = r._run_project_wake(make_chrome(), owned_health)
+    assert idle_after.status == "HOLD" and idle_after.code == "PROJECT_DECISION_WAITING"
+    assert cdp_state["click_count"] == 1
+
+    # AC5: Slow research (>45s STREAMING) leaves SEND_RESERVED without second send, does NOT block
+    #      an independent fresh job on the next tick, then reconciles READ-ONLY when complete!
+    req_slow_sha, _ = _register_owner_job("m00-slow", "cyc-slow", "Discover synthetic slow category")
+    plan["by_job"]["m00-slow"] = "STREAMING"
+    t_slow = r._run_project_wake(make_chrome(), owned_health)
+    assert t_slow.status == "UNKNOWN_EFFECT" and t_slow.code == "A10_RESEARCH_RESPONSE_PENDING"
+    assert cdp_state["click_count"] == 2
+    assert len(cdp_state["closed_targets"]) == 1  # Slow tab NOT closed!
+
+    # Independent fresh job progresses while m00-slow is still STREAMING!
+    req_ind_sha, _ = _register_owner_job("m00-indep", "cyc-indep", "Discover synthetic independent category")
+    plan["by_job"]["m00-indep"] = "COMPLETE"
+    t_ind = r._run_project_wake(make_chrome(), owned_health)
+    assert t_ind.status == "BRAIN_CORRELATED" and t_ind.code == "A10_RESEARCH_A03_ACCEPTED"
+    assert cdp_state["click_count"] == 3  # Only m00-indep sent; m00-slow NOT re-sent!
+
+    # Now m00-slow finishes -> read-only reconcile commits and completes A03 with ZERO additional send!
+    plan["by_job"]["m00-slow"] = "COMPLETE"
+    t_slow_done = r._run_project_wake(make_chrome(), owned_health)
+    assert t_slow_done.status == "BRAIN_CORRELATED" and t_slow_done.code == "A10_RESEARCH_A03_ACCEPTED"
+    assert cdp_state["click_count"] == 3  # Zero second send!
+    slow_brief = json.loads((a10_state_dir / "m00-slow" / "brief.json").read_bytes())
+    assert store.load_brief(brief_digest(slow_brief)) == slow_brief
+
+    # AC5: Crash after A03 success but before _complete_project_wake -> next tick
+    #      reconciles the committed receipt and same outbox without browser or re-send!
+    req_crash_sha, _ = _register_owner_job("m00-crash", "cyc-crash", "Discover synthetic crash recovery")
+    plan["by_job"]["m00-crash"] = "COMPLETE"
+    real_invoke = ProductionPipelineOrchestrator._invoke_a03
+    invokes = []
+
+    def count_invoke(self, *args, **kwargs):
+        invokes.append(1)
+        return real_invoke(self, *args, **kwargs)
+
+    def crash_before_close(*a, **k):
+        raise RuntimeError("synthetic crash after A03 before wake close")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", count_invoke)
+        with mp.context() as cut:
+            cut.setattr(r, "_complete_project_wake", crash_before_close)
+            t_crash = r._run_project_wake(make_chrome(), owned_health)
+        assert t_crash.status == "UNKNOWN_EFFECT"
+        assert cdp_state["click_count"] == 4
+        crash_brief = json.loads((a10_state_dir / "m00-crash" / "brief.json").read_bytes())
+        assert store.load_brief(brief_digest(crash_brief)) == crash_brief
+
+        # Recovery after A03 effect must reuse the same outbox witness.
+        t_rec = r._run_project_wake(make_chrome(), absent_health)
+        assert t_rec.status == "BRAIN_CORRELATED" and t_rec.code == "A10_RESEARCH_A03_ACCEPTED"
+        assert cdp_state["click_count"] == 4
+        assert invokes == [1]
+        assert store.load_brief(brief_digest(crash_brief)) == crash_brief
+
+    # AC5: Repeated downstream exception after durable M00 acceptance must leave
+    # recoverable custody, not monopolize the next tick or reopen its browser.
+    req_error_sha, _ = _register_owner_job("m00-downstream-error", "cyc-err", "Synthetic downstream fault")
+    real_continue = ProductionPipelineOrchestrator.continue_a10_research
+
+    def fail_downstream(self, request_sha256):
+        if request_sha256 == req_error_sha:
+            raise RuntimeError("synthetic unavailable downstream")
+        return real_continue(self, request_sha256)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ProductionPipelineOrchestrator, "continue_a10_research", fail_downstream)
+        t_error = r._run_project_wake(make_chrome(), owned_health)
+        assert t_error.status == "UNKNOWN_EFFECT" and t_error.code == "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
+        assert cdp_state["click_count"] == 5
+        assert (a10_state_dir / "m00-downstream-error" / "research_receipt.json").is_file()
+        assert not (a10_state_dir / "m00-downstream-error" / "brief.json").exists()
+        again = r._run_project_wake(make_chrome(), absent_health)
+        assert again.status == "UNKNOWN_EFFECT" and again.code == "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
+        assert cdp_state["click_count"] == 5
+
+        _register_owner_job("m00-error-independent", "cyc-err-ind", "Synthetic independent during fault")
+        independent = r._run_project_wake(make_chrome(), owned_health)
+        assert independent.status == "BRAIN_CORRELATED" and independent.code == "A10_RESEARCH_A03_ACCEPTED"
+        assert cdp_state["click_count"] == 6
+
+    recovered = r._run_project_wake(make_chrome(), absent_health)
+    assert recovered.status == "BRAIN_CORRELATED" and recovered.code == "A10_RESEARCH_A03_ACCEPTED"
+    assert cdp_state["click_count"] == 6
+    recovered_brief = json.loads((a10_state_dir / "m00-downstream-error" / "brief.json").read_bytes())
+    assert store.load_brief(brief_digest(recovered_brief)) == recovered_brief
+
+    # AC5: the real CLI catches storage errors and RETURNS WAIT rather than raising.
+    # Exercise that path in both the first acceptance and the committed-result tick.
+    import sqlite3
+    from ai_commerce.opportunity.bridge import cli as research_cli
+    from ai_commerce.opportunity.core.models import OpportunityError
+
+    _register_owner_job("m00-storage-error", "cyc-storage", "Synthetic capture storage fault")
+    real_write_capture = research_cli._write_raw_record
+    busy = sqlite3.OperationalError("synthetic busy ledger")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    busy_ledger = OpportunityError("LEDGER_DATABASE_ERROR")
+    busy_ledger.__cause__ = busy
+    corrupt = sqlite3.DatabaseError("synthetic corrupt ledger")
+    corrupt.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+    corrupt_ledger = OpportunityError("LEDGER_DATABASE_ERROR")
+    corrupt_ledger.__cause__ = corrupt
+    assert research_cli._m00_transient_sqlite(busy_ledger)
+    assert not research_cli._m00_transient_sqlite(corrupt_ledger)
+    faults = [OSError("synthetic unavailable capture"), OpportunityError("FILE_IO_ERROR"), busy_ledger]
+    storage_invokes = []
+
+    def unavailable_capture(path, raw, **kwargs):
+        if "m00-storage-error" in path.parts and faults:
+            raise faults.pop(0)
+        return real_write_capture(path, raw, **kwargs)
+
+    def count_storage_invoke(self, *args, **kwargs):
+        if self._grant().job_id == "m00-storage-error":
+            storage_invokes.append(1)
+        return real_invoke(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(research_cli, "_write_raw_record", unavailable_capture)
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", count_storage_invoke)
+        first = r._run_project_wake(make_chrome(), owned_health)
+        assert (first.status, first.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+        assert cdp_state["click_count"] == 7
+        storage_dir = a10_state_dir / "m00-storage-error"
+        original_receipt = (storage_dir / "research_receipt.json").read_bytes()
+        again = r._run_project_wake(make_chrome(), absent_health)
+        assert (again.status, again.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+        assert len(faults) == 1 and not storage_invokes
+        assert cdp_state["click_count"] == 7
+        assert not (storage_dir / "brief.json").exists()
+        _register_owner_job("m00-storage-independent", "cyc-storage-ind", "Synthetic independent during storage fault")
+        independent = r._run_project_wake(make_chrome(), owned_health)
+        assert (independent.status, independent.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+        assert not faults and not storage_invokes
+        assert cdp_state["click_count"] == 8
+        assert not (storage_dir / "brief.json").exists()
+        restored = r._run_project_wake(make_chrome(), absent_health)
+        assert (restored.status, restored.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+        assert storage_invokes == [1] and cdp_state["click_count"] == 8
+        assert (storage_dir / "research_receipt.json").read_bytes() == original_receipt
+        stored_brief = json.loads((storage_dir / "brief.json").read_bytes())
+        assert store.load_brief(brief_digest(stored_brief)) == stored_brief
+
+    # A conflicting immutable postimage is NOT an availability error. Preserve
+    # even a partial file and never silently overwrite or dispatch from it.
+    _register_owner_job("m00-partial-capture", "cyc-partial", "Synthetic partial capture")
+    partial = {}
+
+    def write_partial_capture(path, raw, **kwargs):
+        if "m00-partial-capture" in path.parts and not partial:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            prefix = raw[:max(1, len(raw) // 2)]
+            path.write_bytes(prefix)
+            partial.update(path=path, raw=prefix)
+            raise OSError("synthetic interrupted write")
+        return real_write_capture(path, raw, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(research_cli, "_write_raw_record", write_partial_capture)
+        first = r._run_project_wake(make_chrome(), owned_health)
+        assert (first.status, first.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+    assert cdp_state["click_count"] == 9
+    conflict = r._run_project_wake(make_chrome(), absent_health)
+    assert conflict.code == "JOB_STATE_CONFLICT"
+    assert partial["path"].read_bytes() == partial["raw"]
+    assert cdp_state["click_count"] == 9
+    assert not (a10_state_dir / "m00-partial-capture" / "brief.json").exists()
+
+    # AC5: the actual outbox returns RETRY_SAFE after pre-invocation input
+    # failure. Do not close M00 until the existing bounded consumer retry.
+    _register_owner_job("m00-consumer-retry", "cyc-consumer-retry", "Synthetic A03 input outage")
+    real_verified_input = ProductionPipelineOrchestrator._verified_input
+    retry_keys = []
+    retry_invokes = []
+
+    def unavailable_consumer_input(self, completed):
+        if self._grant().job_id == "m00-consumer-retry":
+            retry_keys.append(completed.spec.idempotency_key)
+            if len(retry_keys) == 1:
+                raise OSError("synthetic pre-invocation input outage")
+        return real_verified_input(self, completed)
+
+    def count_retry_invoke(self, *args, **kwargs):
+        if self._grant().job_id == "m00-consumer-retry":
+            retry_invokes.append(1)
+        return real_invoke(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ProductionPipelineOrchestrator, "_verified_input", unavailable_consumer_input)
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", count_retry_invoke)
+        pending = r._run_project_wake(make_chrome(), owned_health)
+        assert (pending.status, pending.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+        assert cdp_state["click_count"] == 10 and not retry_invokes
+        retry_dir = a10_state_dir / "m00-consumer-retry"
+        retry_receipt = (retry_dir / "research_receipt.json").read_bytes()
+        retry_brief = (retry_dir / "brief.json").read_bytes()
+        with closing(sqlite3.connect(prod_state_dir / "production.sqlite")) as db:
+            assert db.execute("SELECT state,attempts,witness FROM outbox WHERE key=?", (retry_keys[0],)).fetchone() == ("RETRY_SAFE", 1, None)
+        recovered = r._run_project_wake(make_chrome(), absent_health)
+        assert (recovered.status, recovered.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+        assert retry_invokes == [1] and cdp_state["click_count"] == 10
+        assert len(set(retry_keys)) == 1
+        assert (retry_dir / "research_receipt.json").read_bytes() == retry_receipt
+        assert (retry_dir / "brief.json").read_bytes() == retry_brief
+        checked_brief = json.loads(retry_brief)
+        assert store.load_brief(brief_digest(checked_brief)) == checked_brief
+        with closing(sqlite3.connect(prod_state_dir / "production.sqlite")) as db:
+            assert db.execute("SELECT state,attempts FROM outbox WHERE key=?", (retry_keys[0],)).fetchone() == ("SUCCESS", 2)
+
+    # AC8: a failure AFTER invocation is ambiguous, not retry-safe. Preserve
+    # producer success and original outbox UNKNOWN; do not invoke again.
+    _register_owner_job("m00-consumer-unknown", "cyc-consumer-unknown", "Synthetic A03 unresolved result")
+    unknown_keys = []
+
+    def unresolved_consumer(self, completed, raw):
+        if self._grant().job_id == "m00-consumer-unknown":
+            unknown_keys.append(completed.spec.idempotency_key)
+            real_invoke(self, completed, raw)
+            raise RuntimeError("synthetic lost A03 result")
+        return real_invoke(self, completed, raw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", unresolved_consumer)
+        unknown = r._run_project_wake(make_chrome(), owned_health)
+        assert (unknown.status, unknown.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_CONSUMER_UNKNOWN")
+        assert cdp_state["click_count"] == 11 and len(unknown_keys) == 1
+        unknown_dir = a10_state_dir / "m00-consumer-unknown"
+        unknown_brief = json.loads((unknown_dir / "brief.json").read_bytes())
+        assert store.load_brief(brief_digest(unknown_brief)) == unknown_brief
+        r._run_project_wake(make_chrome(), absent_health)
+        assert len(unknown_keys) == 1 and cdp_state["click_count"] == 11
+        with closing(sqlite3.connect(prod_state_dir / "production.sqlite")) as db:
+            assert db.execute("SELECT state,attempts,witness FROM outbox WHERE key=?", (unknown_keys[0],)).fetchone() == ("UNKNOWN", 1, None)
+    # Existing live lease is still pending; UNKNOWN/FAILED are not retry states.
+    for status in ("PENDING", "RUNNING", "RETRY_SAFE", "UNKNOWN", "FAILED"):
+        expected = ("A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED" if status in ("PENDING", "RUNNING", "RETRY_SAFE")
+                    else "A10_RESEARCH_CONSUMER_" + status)
+        assert r._a10_research_downstream_code({"reason": "A03_BRIEF_CREATED"}, SimpleNamespace(status=status)) == expected
+
+    # AC5: Wrong reservation in assistant reply is typed error and never closes as success.
+    _register_owner_job("m00-badres", "cyc-badres", "Discover synthetic bad reservation")
+    plan["by_job"]["m00-badres"] = "WRONG_RESERVATION"
+    t_bad = r._run_project_wake(make_chrome(), owned_health)
+    assert t_bad.status == "UNKNOWN_EFFECT" and t_bad.code == "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH"
+    assert not (a10_state_dir / "m00-badres" / "brief.json").exists()
+

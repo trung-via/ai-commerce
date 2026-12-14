@@ -1076,7 +1076,7 @@ def run_local_production_journey(
     *,
     state_dir,
     a10_state_dir,
-    base_dir,
+    base_dir=None,
     source_sha,
     manifest,
     mode,
@@ -1118,6 +1118,7 @@ def run_local_production_journey(
     )
     from ai_commerce.media.generation import A04CreativeHandoffReceipt
     from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.opportunity.core.models import OpportunityError, validate_research_request
     from ai_commerce.opportunity.signals.files import local_path, read_local
     from ai_commerce.production_orchestration import (
         LocalAuthorization,
@@ -1192,8 +1193,15 @@ def run_local_production_journey(
     )
     _need(a10_grant.job_id == manifest["job_id"], "A10_JOB_ID_MISMATCH")
     _need(manifest.get("source_sha") == source_sha, "SOURCE_SHA_MISMATCH")
-    _need(manifest.get("decision_mode", "autonomous") == "autonomous", "MANUAL_MODE_NOT_ALLOWED")
-    _need(type(mode) is str and mode in ("offline", "execute"), "INVALID_A10_MODE")
+    _need(type(mode) is str and mode in ("offline", "execute", "brain-research"), "INVALID_A10_MODE")
+    if mode == "brain-research":
+        try:
+            validate_research_request(manifest)
+        except OpportunityError as exc:
+            raise WorkerHold(exc.code) from None
+        _need(capability is None, "INVALID_CAPABILITY")
+    else:
+        _need(manifest.get("decision_mode", "autonomous") == "autonomous", "MANUAL_MODE_NOT_ALLOWED")
     _need(
         type(permissions) in (tuple, list, set, frozenset)
         and all(type(item) is str for item in permissions),
@@ -1217,23 +1225,28 @@ def run_local_production_journey(
     _need(
         isinstance(state_dir, (str, Path))
         and isinstance(a10_state_dir, (str, Path))
-        and isinstance(base_dir, (str, Path)),
+        and (isinstance(base_dir, (str, Path)) or (mode == "brain-research" and base_dir is None)),
         "LOCAL_PATH_REQUIRED",
     )
     prod_dir = local_path(state_dir)
     a10_dir = local_path(a10_state_dir)
-    base_dir_path = local_path(base_dir)
+    base_dir_path = local_path(base_dir) if base_dir is not None else a10_dir
     _need(
         prod_dir != a10_dir
         and prod_dir not in a10_dir.parents
         and a10_dir not in prod_dir.parents
         and prod_dir != base_dir_path
-        and a10_dir != base_dir_path,
+        and (mode == "brain-research" and base_dir is None or a10_dir != base_dir_path),
         "SEPARATE_STATE_DIRS_REQUIRED",
     )
-    _need(base_dir_path.is_dir(), "BASE_DIR_MISSING")
+    if base_dir is not None:
+        _need(base_dir_path.is_dir(), "BASE_DIR_MISSING")
 
-    a10_selection_mode = "OFFLINE_DETERMINISTIC" if mode == "offline" else "EXECUTE_AI_ASSESSMENT"
+    a10_selection_mode = (
+        "OFFLINE_DETERMINISTIC"
+        if mode == "offline"
+        else ("BRAIN_RESEARCH" if mode == "brain-research" else "EXECUTE_AI_ASSESSMENT")
+    )
 
     def _result(
         *,
@@ -1328,6 +1341,7 @@ def run_local_production_journey(
             stage="A10",
             status=blocked_status,
             reason=a10_reason,
+            wait_brain=(mode == "brain-research" and a10_reason == "M00_RESEARCH_PENDING"),
             a10_result=a10_result,
             a10_dispatch=a10_dispatch,
         )

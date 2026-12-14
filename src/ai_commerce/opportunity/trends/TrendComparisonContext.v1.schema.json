@@ -78,7 +78,10 @@
       "minItems": 1
     },
     "source_status": {
-      "const": "USER_SUPPLIED_NOT_LIVE_VERIFIED"
+      "enum": [
+        "USER_SUPPLIED_NOT_LIVE_VERIFIED",
+        "BRAIN_RESEARCH_REPORTED_NOT_PROVIDER_VERIFIED"
+      ]
     }
   },
   "required": [
@@ -143,7 +146,10 @@
           ]
         },
         "verification_status": {
-          "const": "USER_SUPPLIED_NOT_LIVE_VERIFIED"
+          "enum": [
+            "USER_SUPPLIED_NOT_LIVE_VERIFIED",
+            "BRAIN_RESEARCH_REPORTED_NOT_PROVIDER_VERIFIED"
+          ]
         },
         "jurisdiction": {
           "type": [

@@ -3595,7 +3595,7 @@ def test_r2_w3a_wakehub_correlated_four_verdicts_and_r1_reentry(tmp_path, monkey
             db.close()
 
 
-def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, monkeypatch):
+def test_r2_f02_manual_row_preservation_and_terminal_lineage(tmp_path, monkeypatch):
     _w2_require_windows_media()
     import time
     from ai_commerce.production_runtime import attended_worker
@@ -3637,6 +3637,14 @@ def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, m
                 directive_version=2,
                 directive_sha256="3" * 64,
             )
+
+
+def test_r2_f02_reserved_only_revise_denies_successor(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
 
     # 2) Reserved-only REVISE (not committed!) MUST reject any successor version.
     res_only_case = _make_r1_journey_case(tmp_path / "f02-res-only", monkeypatch)
@@ -3685,42 +3693,58 @@ def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, m
                 directive_sha256="6" * 64,
             )
 
+
+@pytest.mark.parametrize("term_verdict", ["APPROVE_DIRECTIVE", "HOLD", "STOP"])
+def test_r2_f02_terminal_predecessor_denies_successor(tmp_path, monkeypatch, term_verdict):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
+
     # 3) Terminal predecessors (APPROVE_DIRECTIVE, HOLD, STOP) deny successor versions.
-    for term_verdict in ("APPROVE_DIRECTIVE", "HOLD", "STOP"):
-        t_case = _make_r1_journey_case(tmp_path / f"f02-term-{term_verdict.lower()}", monkeypatch)
-        t_media = _make_r1_local_media_inputs(
-            tmp_path / f"f02-term-{term_verdict.lower()}",
-            journey_id=t_case["journey_id"],
-            source_sha=t_case["source_sha"],
-            pulse_grant=t_case["pulse_grant"],
-        )
-        t_wait = attended_worker.run_local_production_journey(**{**t_case["kwargs"], **t_media})
-        t_owner, t_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-            state_dir=t_case["state_dir"],
-            authorization_ref=t_case["pulse_grant"].authorization_ref,
-            pulse_key=t_wait["pulse_key"],
-        )
-        t_obs = _r2_mint_verified_observation(
-            monkeypatch, req_data=t_cand.request_data, decision=term_verdict, rationale=f"Terminal {term_verdict}.",
-        )
-        _, t_in = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
-            t_cand.request_data, observation=t_obs,
-        )
-        assert t_owner.accept_pulse_brain_decision(
-            t_wait["pulse_key"], decision_input=t_in, evidence_request=t_cand.request_raw, at=now_at,
-        ).decision_committed is True
-        with sqlite3.connect(t_case["state_dir"] / "production.sqlite") as db:
-            db.row_factory = sqlite3.Row
-            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
-                t_owner._validate_brain_journal_records(
-                    db,
-                    key="7" * 64,
-                    logical_identity=f"logical:f02-after-{term_verdict.lower()}",
-                    journey_id=t_cand.journey_id,
-                    completed_sha256="8" * 64,
-                    directive_version=2,
-                    directive_sha256="9" * 64,
-                )
+    t_case = _make_r1_journey_case(tmp_path / f"f02-term-{term_verdict.lower()}", monkeypatch)
+    t_media = _make_r1_local_media_inputs(
+        tmp_path / f"f02-term-{term_verdict.lower()}",
+        journey_id=t_case["journey_id"],
+        source_sha=t_case["source_sha"],
+        pulse_grant=t_case["pulse_grant"],
+    )
+    t_wait = attended_worker.run_local_production_journey(**{**t_case["kwargs"], **t_media})
+    t_owner, t_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+        state_dir=t_case["state_dir"],
+        authorization_ref=t_case["pulse_grant"].authorization_ref,
+        pulse_key=t_wait["pulse_key"],
+    )
+    t_obs = _r2_mint_verified_observation(
+        monkeypatch, req_data=t_cand.request_data, decision=term_verdict, rationale=f"Terminal {term_verdict}.",
+    )
+    _, t_in = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+        t_cand.request_data, observation=t_obs,
+    )
+    assert t_owner.accept_pulse_brain_decision(
+        t_wait["pulse_key"], decision_input=t_in, evidence_request=t_cand.request_raw, at=now_at,
+    ).decision_committed is True
+    with sqlite3.connect(t_case["state_dir"] / "production.sqlite") as db:
+        db.row_factory = sqlite3.Row
+        with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+            t_owner._validate_brain_journal_records(
+                db,
+                key="7" * 64,
+                logical_identity=f"logical:f02-after-{term_verdict.lower()}",
+                journey_id=t_cand.journey_id,
+                completed_sha256="8" * 64,
+                directive_version=2,
+                directive_sha256="9" * 64,
+            )
+
+
+def test_r2_f02_revision_custody_lineage(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
 
     # 4) Committed REVISE chain: forward distinct version permitted, same/backwards/same-digest denied,
     #    and older committed REVISE remains readable after a valid terminal successor!
@@ -3869,6 +3893,14 @@ def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, m
     assert reopened_v1.decision_sha256 == v1_committed.decision_sha256
     assert reopened_v1.local_correlation == v1_committed.local_correlation
 
+
+def test_r2_f02_historical_incomplete_correlation_preservation(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
+
     # 5) Historical incomplete WAKEHUB_CORRELATED_LOCAL row (no local_correlation) is preserved as unproven
     #    on readback and never rewritten on replay.
     hist_case = _make_r1_journey_case(tmp_path / "f02-hist", monkeypatch)
@@ -4009,6 +4041,14 @@ def test_r2_f03_interrupted_wakehub_correlated_reconcile_and_mismatch_hold(tmp_p
         assert len(invocation_rows(reopened_rec, "BrainDecisionIntakeReserved.v1")) == 1
         assert len(invocation_rows(reopened_rec, "BrainDecisionAccepted.v1")) == 1
 
+
+def test_r2_f03_reserved_without_receipt_remains_hold(tmp_path, monkeypatch):
+    _w2_require_windows_media()
+    import time
+    from ai_commerce.production_runtime import attended_worker
+
+    now_at = int(time.time())
+
     # 2) Crash after_reserve (missing receipt files) -> stays HOLD even after lease expiry.
     case_res = _make_r1_journey_case(tmp_path / "f03-res", monkeypatch)
     media_res = _make_r1_local_media_inputs(
@@ -4057,3 +4097,359 @@ def test_r2_f03_interrupted_wakehub_correlated_reconcile_and_mismatch_hold(tmp_p
         )
         assert still_held.status == "HOLD" and still_held.reason == "BRAIN_INTERRUPTED_COMMIT_HOLD"
         assert not invocation_rows(reopened_res, "BrainDecisionAccepted.v1")
+
+
+def _m00_mint_verified_research_observation(monkeypatch, *, request_sha256: str, payload: dict,
+                                            reservation_id: str | None = None, chat_url: str | None = None):
+    """Run real LocalChromeDoorbellAdapter.project_decision_ui on a fake DOM to mint a verified M00 observation."""
+    import hashlib
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from ai_commerce.remote import cdp_doorbell as doorbell
+    from ai_commerce.remote.conversation_binding import ResolvedBinding
+
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
+    monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
+
+    # Advance only simulated poll time, not host scheduling or validator import time.
+    # Keep the finite 50 ms deadline and real repeated-read validation.
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += max(seconds, 0.001)
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+
+    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = ResolvedBinding(
+        route_id="decision-project",
+        generation=1,
+        chat_url=selection.project_url,
+        cdp_endpoint="http://127.0.0.1:9444",
+    )
+    res_id = reservation_id or ("6" * 64)
+    target_chat = chat_url or f"https://chatgpt.com/g/{selection.project_id}/c/bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+    message = '[AI COMMERCE PROJECT DECISION WAKE]\n{"m00":true}\nResearch.'
+    payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
+    reply_json = json.dumps({
+        **payload,
+        "schema_version": "A10ResearchResult.v1",
+        "request_sha256": request_sha256,
+        "reservation_id": res_id,
+    }, sort_keys=True, separators=(",", ":"))
+    ctx_id, tgt_id, clock = "a" * 32, "c" * 32, 23456.0
+    doc_id = hashlib.sha256(f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")).hexdigest()
+
+    class _Btn:
+        def evaluate(self, _s, _a):
+            return True
+
+        def click(self, timeout=None):
+            page.sent = True
+            page.url = target_chat
+
+    class _Session:
+        def send(self, method, params=None):
+            assert method == "Target.getTargetInfo"
+            return {"targetInfo": {"type": "page", "targetId": tgt_id, "browserContextId": ctx_id, "url": page.url}}
+
+        def detach(self):
+            pass
+
+    class _Page:
+        def __init__(self):
+            self.url = selection.project_url
+            self.staged = False
+            self.sent = False
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return clock
+            if script == doorbell._CHECK:
+                return "DRAFT_PRESENT" if self.staged else "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return []
+            if script == doorbell._INSERT:
+                self.staged = True
+                return True
+            if script == doorbell._READY:
+                return self.staged
+            if script == doorbell._EXISTING_USER_TURN:
+                return "turn-m00-1" if self.sent and args["text"] == message else False
+            if script == doorbell._PROJECT_COMPETING_TURN:
+                return False
+            if script == doorbell._PROJECT_ASSISTANT_DECISION:
+                return {"status": "COMPLETE", "text": reply_json}
+            raise AssertionError(script[:60])
+
+        def evaluate_handle(self, script, args=None):
+            return SimpleNamespace(as_element=lambda: _Btn())
+
+        def wait_for_function(self, *a, **k):
+            return True
+
+    page = _Page()
+    ctx = SimpleNamespace(pages=[page], new_cdp_session=lambda _p: _Session())
+    browser = SimpleNamespace(contexts=[ctx], is_connected=lambda: True)
+
+    class _Inv:
+        @contextmanager
+        def _browser(self, _ep):
+            yield browser
+
+    adapter = doorbell.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=_Inv())
+    tab = doorbell._FreshProjectTab(ctx_id, tgt_id, doc_id, page)
+    res = adapter.project_decision_ui(
+        binding=binding, selection=selection, message=message, revalidate=lambda: None,
+        before_stage=lambda: None, before_send=lambda: None, document=doc_id,
+        reserved_payload_sha256=payload_sha, native_send=True,
+        a10_research_return=(request_sha256, res_id),
+        _owned_click=(tab, lambda _d: None), _attached_browser=browser,
+    )
+    assert res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
+    assert res.assistant_research is not None and res.assistant_research.verified_by_doorbell
+    return res.assistant_research
+
+
+def _m00_synthetic_research_payload(*, outcome="SELECT", selected="c_beta", stale_selected=False):
+    def _src(key):
+        return {
+            "source_key": key,
+            "url": f"https://example.org/synthetic/{key}",
+            "publisher": "Synthetic Market Index",
+            "retrieved_at": "2026-12-13T12:00:00Z",
+            "published_at": "2026-12-13T00:00:00Z",
+            "excerpt": f"Synthetic captured excerpt for {key}.",
+            "metric": "search_interest",
+            "metric_kind": "RELATIVE_INDEX",
+            "unit": "index",
+            "denominator": None,
+            "query_context": "synthetic-home-goods",
+            "geo": "US",
+            "locale": "en-US",
+            "timezone": "UTC",
+            "baseline_id": "base-2026-12",
+            "normalization_id": "norm-0-100",
+            "query_batch": f"batch-{key}",
+            "relative_scale": [0, 100],
+            "window_kind": "POINT",
+        }
+
+    def _obs(ts, val):
+        return {
+            "observed_at": ts, "observation_window": None, "status": "AVAILABLE",
+            "value": val, "evidence_excerpt": f"Synthetic obs {ts}={val}",
+        }
+
+    if outcome == "INSUFFICIENT_EVIDENCE":
+        return {
+            "outcome": "INSUFFICIENT_EVIDENCE",
+            "sources": [_src("s_alpha")],
+            "candidates": [],
+            "selected_candidate_key": None,
+            "limitations": ["Synthetic insufficient evidence"],
+        }
+    if outcome == "NO_SUITABLE_OPPORTUNITY":
+        return {
+            "outcome": "NO_SUITABLE_OPPORTUNITY",
+            "sources": [_src("s_alpha")],
+            "candidates": [{
+                "candidate_key": "c_alpha",
+                "topic": "synthetic flat kettle",
+                "primary_source_key": "s_alpha",
+                "observations": [
+                    _obs("2026-12-08T00:00:00Z", 50),
+                    _obs("2026-12-10T00:00:00Z", 40),
+                    _obs("2026-12-12T00:00:00Z", 10),
+                ],
+                "evidence_source_keys": ["s_alpha"],
+                "audience_findings": {"text": "Declining interest", "source_keys": ["s_alpha"]},
+                "rationale": {"text": "No suitable rising trend", "source_keys": ["s_alpha"]},
+                "counterevidence": {"text": "Dropping sharply", "source_keys": ["s_alpha"]},
+            }],
+            "selected_candidate_key": None,
+            "limitations": ["No suitable candidate found"],
+        }
+    beta_obs = (
+        [_obs("2026-11-01T00:00:00Z", 10), _obs("2026-11-10T00:00:00Z", 20), _obs("2026-11-20T00:00:00Z", 80)]
+        if stale_selected
+        else [_obs("2026-12-08T00:00:00Z", 15), _obs("2026-12-10T00:00:00Z", 25), _obs("2026-12-12T00:00:00Z", 85)]
+    )
+    return {
+        "outcome": "SELECT",
+        "sources": [_src("s_alpha"), _src("s_beta")],
+        "candidates": [
+            {
+                "candidate_key": "c_alpha",
+                "topic": "synthetic modular desk shelf",
+                "primary_source_key": "s_alpha",
+                "observations": [
+                    _obs("2026-12-08T00:00:00Z", 20),
+                    _obs("2026-12-10T00:00:00Z", 25),
+                    _obs("2026-12-12T00:00:00Z", 60),
+                ],
+                "evidence_source_keys": ["s_alpha"],
+                "audience_findings": {"text": "Synthetic desk organization interest", "source_keys": ["s_alpha"]},
+                "rationale": {"text": "Growing synthetic candidate alpha", "source_keys": ["s_alpha"]},
+                "counterevidence": {"text": "Moderate competition", "source_keys": ["s_alpha"]},
+            },
+            {
+                "candidate_key": "c_beta",
+                "topic": "synthetic ceramic pour over dripper",
+                "primary_source_key": "s_beta",
+                "observations": beta_obs,
+                "evidence_source_keys": ["s_beta", "s_alpha"],
+                "audience_findings": {"text": "Synthetic home coffee ritual interest", "source_keys": ["s_beta"]},
+                "rationale": {"text": "Strongest comparable growth in beta", "source_keys": ["s_beta"]},
+                "counterevidence": {"text": "Seasonal holiday spike possible", "source_keys": ["s_beta"]},
+            },
+        ],
+        "selected_candidate_key": selected,
+        "limitations": ["Synthetic dual-candidate research fixture"],
+    }
+
+
+def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(tmp_path, monkeypatch):
+    from ai_commerce.creative.store import CreativeStore
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+    from ai_commerce.production_runtime import attended_worker
+
+    # 1) Read-only discovery on absent DB is idle and does not create DB.
+    absent_prod = tmp_path / "absent-prod"
+    absent_a10 = tmp_path / "absent-a10"
+    assert ProductionPipelineOrchestrator.discover_committed_a10_research(
+        state_dir=absent_prod, a10_state_dir=absent_a10, authorization_ref="grant:absent",
+    ) == ()
+    assert not absent_prod.exists()
+
+    # 2) run_local_production_journey in brain-research mode: initial WAIT before A03 reasoning,
+    #    then accept + continue -> real M01/M02/M04/M05 -> A03 CreativeStore, then reentry reuses accepted receipt!
+    case = _make_r1_journey_case(tmp_path / "m00-journey", monkeypatch)
+    req = {
+        "schema_version": "A10ResearchRequest.v1",
+        "job_id": case["kwargs"]["a10_grant"].job_id,
+        "source_sha": case["source_sha"],
+        "objective": "Synthetic discovery for home workspace products",
+        "market": "US",
+        "locale": "en-US",
+        "as_of": "2026-12-14T00:00:00Z",
+        "lookback_days": 30,
+        "topic": None,
+        "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+    }
+    journey_kwargs = {
+        **case["kwargs"],
+        "base_dir": None,
+        "manifest": req,
+        "mode": "brain-research",
+        "permissions": ("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"),
+    }
+    wait_res = attended_worker.run_local_production_journey(**journey_kwargs)
+    assert wait_res["stage"] == "A10"
+    assert wait_res["status"] == "WAIT"
+    assert wait_res["reason"] == "M00_RESEARCH_PENDING"
+    assert wait_res["wait_brain"] is True
+    assert wait_res["a10_selection_mode"] == "BRAIN_RESEARCH"
+    assert len(case["cli"].packets) == 0  # Zero live A03 reasoner calls on initial WAIT!
+    req_sha = wait_res["a10_result"]["research_request_sha256"]
+
+    opened = ProductionPipelineOrchestrator.open_committed_a10_research(
+        state_dir=case["state_dir"],
+        a10_state_dir=case["a10_state_dir"],
+        authorization_ref=case["kwargs"]["a10_grant"].authorization_ref,
+        request_sha256=req_sha,
+    )
+    assert opened is not None
+    owner, cand = opened
+    assert cand.accepted_receipt is None
+
+    obs = _m00_mint_verified_research_observation(
+        monkeypatch, request_sha256=req_sha, payload=_m00_synthetic_research_payload(selected="c_beta"),
+    )
+    receipt, dup1 = owner.accept_a10_research_result(req_sha, observation=obs)
+    assert dup1 is False and receipt["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    # Idempotent replay on identical bytes succeeds; conflicting bytes are rejected!
+    receipt2, dup2 = owner.accept_a10_research_result(req_sha, observation=obs)
+    assert dup2 is True and receipt2 == receipt
+    diff_obs = _m00_mint_verified_research_observation(
+        monkeypatch, request_sha256=req_sha, payload=_m00_synthetic_research_payload(selected="c_alpha"),
+    )
+    with pytest.raises(OrchestrationError, match="A10_RESEARCH_RESULT_CONFLICT"):
+        owner.accept_a10_research_result(req_sha, observation=diff_obs)
+
+    prod_res, dispatch_res = owner.continue_a10_research(req_sha)
+    assert prod_res["status"] == "COMPLETE" and prod_res["reason"] == "A03_BRIEF_CREATED"
+    assert len(prod_res["proposals"]) == 2
+    assert prod_res["decision"]["policy"] == "A10BrainResearchChoice.v1"
+    assert prod_res["decision"]["provenance"]["research_receipt"]["selected_candidate_key"] == "c_beta"
+    assert prod_res["brief"]["opportunity_bridge"]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert prod_res["brief"]["opportunity_bridge"]["proposal"]["topic"] == "synthetic ceramic pour over dripper"
+    assert dispatch_res is not None and dispatch_res.status == "SUCCESS"
+    store = CreativeStore(case["state_dir"] / "creative")
+    assert store.load_brief(prod_res["brief_sha256"]) == prod_res["brief"]
+
+    # Later caller reentry reuses exact accepted A10 + A03 receipt (no second research dispatch) and proceeds to A03/A04.
+    reentry = attended_worker.run_local_production_journey(**journey_kwargs)
+    assert reentry["stage"] == "A04_PREPARED" and reentry["status"] == "SOURCE_HANDOFF_VERIFIED"
+    assert reentry["a03_brief_digest"] == prod_res["brief_sha256"]
+
+    # 3) AC4: Ineligible selected candidate -> WAIT / M00_DECISION_CONFLICT, NO A03.
+    #    NO_SUITABLE_OPPORTUNITY -> terminal COMPLETE, NO A03.
+    #    INSUFFICIENT_EVIDENCE -> distinct WAIT / M00_INSUFFICIENT_EVIDENCE, NO A03.
+    for label, payload, exp_status, exp_reason in (
+        ("stale-selected", _m00_synthetic_research_payload(stale_selected=True), "WAIT", "M00_DECISION_CONFLICT"),
+        ("no-suitable", _m00_synthetic_research_payload(outcome="NO_SUITABLE_OPPORTUNITY"), "COMPLETE", "NO_SUITABLE_OPPORTUNITY"),
+        ("insufficient", _m00_synthetic_research_payload(outcome="INSUFFICIENT_EVIDENCE"), "WAIT", "M00_INSUFFICIENT_EVIDENCE"),
+    ):
+        sub_state = tmp_path / f"ac4-{label}-prod"
+        sub_a10 = tmp_path / f"ac4-{label}-a10"
+        grant = LocalAuthorization(
+            journey_id="journey:" + "4" * 32, cycle_id=f"cyc-{label}", job_id=f"job-{label}",
+            source_sha=case["source_sha"], authorization_ref=f"grant:{label}",
+            route_id="a10-m05-to-a03", scope="SOURCE_ONLY_LOCAL",
+        )
+        sub_owner = ProductionPipelineOrchestrator(state_dir=sub_state, source_sha=case["source_sha"], local_authorization=grant)
+        sub_req = {**req, "job_id": grant.job_id}
+        from ai_commerce.opportunity.bridge.cli import run_automation
+        w = run_automation(sub_req, base_dir=sub_a10, source_sha=case["source_sha"], state_dir=sub_a10,
+                           mode="brain-research", permissions=("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"),
+                           production=sub_owner)
+        assert w["status"] == "WAIT" and w["reason"] == "M00_RESEARCH_PENDING"
+        rsha = w["research_request_sha256"]
+        obs_sub = _m00_mint_verified_research_observation(monkeypatch, request_sha256=rsha, payload=payload)
+        sub_owner.accept_a10_research_result(rsha, observation=obs_sub)
+        p_out, d_out = sub_owner.continue_a10_research(rsha)
+        assert (p_out["status"], p_out["reason"]) == (exp_status, exp_reason), (label, p_out)
+        assert d_out is None and not (sub_state / "creative").exists(), label
+
+    # 4) AC8: Downstream A03 UNKNOWN preserves committed A10 producer success; resume_local reconciles without new attempt.
+    ac8_state = tmp_path / "ac8-prod"
+    ac8_a10 = tmp_path / "ac8-a10"
+    ac8_grant = LocalAuthorization(
+        journey_id="journey:" + "5" * 32, cycle_id="cyc-ac8", job_id="job-ac8",
+        source_sha=case["source_sha"], authorization_ref="grant:ac8",
+        route_id="a10-m05-to-a03", scope="SOURCE_ONLY_LOCAL",
+    )
+    ac8_owner = ProductionPipelineOrchestrator(state_dir=ac8_state, source_sha=case["source_sha"], local_authorization=ac8_grant)
+    ac8_req = {**req, "job_id": ac8_grant.job_id}
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    ac8_wait = run_automation(ac8_req, base_dir=ac8_a10, source_sha=case["source_sha"], state_dir=ac8_a10,
+                              mode="brain-research", permissions=("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"),
+                              production=ac8_owner)
+    ac8_rsha = ac8_wait["research_request_sha256"]
+    ac8_obs = _m00_mint_verified_research_observation(
+        monkeypatch, request_sha256=ac8_rsha, payload=_m00_synthetic_research_payload(selected="c_beta"),
+    )
+    ac8_owner.accept_a10_research_result(ac8_rsha, observation=ac8_obs)
+    with monkeypatch.context() as mp:
+        mp.setattr(ac8_owner, "_invoke_a03", lambda *a: (_ for _ in ()).throw(ValueError("synthetic a03 ambiguity")))
+        p_ac8, d_ac8 = ac8_owner.continue_a10_research(ac8_rsha)
+    assert p_ac8["status"] == "COMPLETE" and p_ac8["reason"] == "A03_BRIEF_CREATED"
+    assert d_ac8 is not None and d_ac8.status == "UNKNOWN" and d_ac8.reason == "RECEIVER_UNRESOLVED"
+    # Producer result on disk is intact and NOT rewritten.
+    saved_p_ac8 = json.loads((ac8_a10 / ac8_grant.job_id / f"{p_ac8['event_id']}.json").read_bytes())
+    assert saved_p_ac8 == p_ac8
+

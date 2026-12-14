@@ -6,7 +6,7 @@ from copy import deepcopy
 from ..audience.schemas import INSIGHT_ID, RAW_REF, REVISION, STATUSES
 from ..core.schemas import (
     IMPORT_ID, LINEAGE, RIGHTS_STATUSES, SHA, SIGNAL_ID, SOURCE_STATUS,
-    WINDOW, nullable_text, obj, text,
+    SOURCE_STATUSES, WINDOW, nullable_text, obj, text,
 )
 from ..trends.schemas import BLOCKERS, DIRECTIONS, RULE, identity
 
@@ -40,7 +40,7 @@ SIGNAL_EVIDENCE = obj({
     "import_id": IMPORT_ID, "signal_id": SIGNAL_ID, "raw_sha256": SHA, "raw_ref": RAW_REF,
     "import_sha256": SHA, "signal_sha256": SHA,
     "context_sha256": SHA, "scope_sha256": SHA, "lineage": LINEAGE,
-    "source_status": {"const": SOURCE_STATUS},
+    "source_status": {"enum": SOURCE_STATUSES},
     "source_rights_status": {"enum": RIGHTS_STATUSES},
     "signal_rights_status": {"enum": RIGHTS_STATUSES},
     "signal_status": {"enum": ["AVAILABLE", "NOT_AVAILABLE"]},
@@ -100,7 +100,7 @@ PROPOSAL = obj({
     "schema_version": {"const": "OpportunityProposal.v1"}, "proposal_id": identity("opp"),
     "kind": {"enum": ["TREND_CONTENT", "AUDIENCE_CONTENT", "MANUAL_CONTENT"]},
     "status": {"const": "HYPOTHESIS"}, "epistemic_status": {"const": "INFERRED"},
-    "source_status": {"const": SOURCE_STATUS}, "rights_status": {"const": "UNKNOWN"},
+    "source_status": {"enum": SOURCE_STATUSES}, "rights_status": {"const": "UNKNOWN"},
     "suggestion_only": {"const": True}, "publication_status": {"const": "NOT_ATTEMPTED"},
     "as_of": DATE, "freshness_max_age_seconds": {"type": "integer", "minimum": 0},
     "topic": nullable_text(256), "creative": obj(CREATIVE_FIELDS), "creative_overrides": OVERRIDES,

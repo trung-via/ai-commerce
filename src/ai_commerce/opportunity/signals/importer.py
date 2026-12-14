@@ -168,7 +168,7 @@ def _csv_rows(raw: bytes, mapping: dict[str, Any], dialect: str, snapshot: dict[
                 "denominator": denominator,
                 "status": status,
                 "value": value,
-                "source_status": SOURCE_STATUS,
+                "source_status": snapshot["verification_status"],
                 "rights_status": rights_status,
                 "evidence_refs": ev_refs,
             }
@@ -216,7 +216,7 @@ def _json_rows(raw: bytes, snapshot: dict[str, Any]):
             "denominator": raw_row.get("denominator"),
             "status": status,
             "value": val,
-            "source_status": SOURCE_STATUS,
+            "source_status": snapshot["verification_status"],
             "rights_status": raw_row.get("rights_status") or snapshot.get("rights_status") or "UNKNOWN",
             "evidence_refs": raw_row.get("evidence_refs") or [snapshot.get("source_ref", "local://unknown")],
         }
@@ -326,7 +326,7 @@ def prepare_bytes(
         "scope_sha256": scope_sha256,
         "lineage": lineage,
         "signal_count": len(signals),
-        "source_status": SOURCE_STATUS,
+        "source_status": snapshot["verification_status"],
         "recorded_at": timestamp_utc(),
     }
     validate_signal_import(import_record)

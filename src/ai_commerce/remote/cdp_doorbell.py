@@ -619,6 +619,8 @@ _PROJECT_DRAFT_PRESENT = "(args) => { " + _PROJECT_DRAFT_DOM + _PROJECT_HAS_DRAF
 _PULSE_DECISIONS = frozenset({"APPROVE_DIRECTIVE", "REVISE", "HOLD", "STOP"})
 _PULSE_RESPONSE_MAX_BYTES = 8192
 _PULSE_RATIONALE_MAX_CHARS = 4096
+_A10_RESEARCH_RESPONSE_MAX_BYTES = 32768
+_A10_RESEARCH_RESPONSE_MAX_CHARS = 32768
 _ASSISTANT_OBSERVATION_TOKEN = object()
 
 _PROJECT_ASSISTANT_DECISION = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + r"""
@@ -694,7 +696,8 @@ _PROJECT_ASSISTANT_DECISION = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDAT
  if (shows(turn, progress)) return {status: 'STREAMING'};
  const text = (el.innerText ?? el.textContent ?? '').replace(/\r\n/g, '\n').trim();
  if (!text) return {status: 'NO_ASSISTANT_TURN'};
- if (text.length > 8192) return {status: 'RESPONSE_TOO_LARGE'};
+ const maxChars = Number.isSafeInteger(args.assistantMaxChars) && args.assistantMaxChars > 0 ? args.assistantMaxChars : 8192;
+ if (text.length > maxChars) return {status: 'RESPONSE_TOO_LARGE'};
  return {status: 'COMPLETE', text};
 }"""
 
@@ -745,6 +748,22 @@ def parse_pulse_assistant_response(
             or not (0 < len(rationale.strip()) <= _PULSE_RATIONALE_MAX_CHARS)):
         raise ValueError("PULSE_RESPONSE_INVALID")
     return decision, rationale.strip(), raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
+
+
+def parse_a10_research_assistant_response(
+    raw_text: object, *, expected_request_sha256: str, expected_reservation_id: str,
+) -> tuple[dict, bytes, str]:
+    """Fail-closed parser for a single bounded A10ResearchResult.v1 assistant reply (max 32768 bytes/chars)."""
+    from ai_commerce.opportunity.core.models import OpportunityError, validate_research_result_bytes
+
+    try:
+        return validate_research_result_bytes(
+            raw_text,
+            expected_request_sha256=expected_request_sha256,
+            expected_reservation_id=expected_reservation_id,
+        )
+    except OpportunityError as exc:
+        raise ValueError(exc.code) from None
 
 def _project_draft_present(page) -> bool:
     result = page.evaluate(_PROJECT_DRAFT_PRESENT, {"composer": _COMPOSER})
@@ -1556,7 +1575,7 @@ def diagnose_authenticated_wake(
 
 @dataclass(frozen=True, repr=False)
 class ProjectAssistantObservation:
-    """Owner-local bounded observation of a single correlated PULSE assistant JSON reply.
+    """Owner-local bounded observation of a single correlated Project assistant JSON reply.
 
     Minted only by LocalChromeDoorbellAdapter after exact-page user-turn
     correlation, completion/no-stream/no-error verification, strict JSON
@@ -1564,14 +1583,16 @@ class ProjectAssistantObservation:
     """
     request_sha256: str
     reservation_id: str
-    decision: Literal["APPROVE_DIRECTIVE", "REVISE", "HOLD", "STOP"]
-    rationale: str
+    decision: Literal["APPROVE_DIRECTIVE", "REVISE", "HOLD", "STOP"] | None
+    rationale: str | None
     assistant_bytes: bytes
     assistant_sha256: str
     document: str
     chat_url: str | None
     turn_ref: str
     _token: object = field(default=None, repr=False, compare=False)
+    kind: Literal["PULSE_REVIEW", "A10_RESEARCH"] = "PULSE_REVIEW"
+    research_result: dict | None = None
 
     @property
     def verified_by_doorbell(self) -> bool:
@@ -1585,6 +1606,7 @@ class LocalUISendResult:
     turn_ref: str | None = None
     chat_url: str | None = None
     assistant_decision: ProjectAssistantObservation | None = None
+    assistant_research: ProjectAssistantObservation | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -1773,6 +1795,7 @@ class LocalChromeDoorbellAdapter:
                             revalidate_connected: Callable[[], None] | None = None,
                             native_send: bool = False,
                             pulse_return: tuple[str, str] | None = None,
+                            a10_research_return: tuple[str, str] | None = None,
                             _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
                             _attached_browser=None,
                             _owned_click: tuple[_FreshProjectTab, Callable[[float], None]] | None = None,
@@ -1791,9 +1814,13 @@ class LocalChromeDoorbellAdapter:
                 or (native_send and before_send is not None and before_stage is None)
                 or (before_send is not None and not self.allow_submit)):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
-        if pulse_return is not None:
-            if (type(pulse_return) is not tuple or len(pulse_return) != 2
-                    or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None for v in pulse_return)
+        if pulse_return is not None and a10_research_return is not None:
+            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+        assistant_return = pulse_return if pulse_return is not None else a10_research_return
+        is_a10_research = a10_research_return is not None
+        if assistant_return is not None:
+            if (type(assistant_return) is not tuple or len(assistant_return) != 2
+                    or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None for v in assistant_return)
                     or capture is not None):
                 return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         reserved_new_chat = selection.direct_project and reserved_payload_sha256 is not None
@@ -1813,7 +1840,7 @@ class LocalChromeDoorbellAdapter:
                                           and document is not None and capture is None
                                           and _attached_browser is not None and _owned_click is not None))
         )
-        if pulse_return is not None and not observe and (not direct_fresh_surface or direct_fresh_capture):
+        if assistant_return is not None and not observe and (not direct_fresh_surface or direct_fresh_capture):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         start_url = selection.project_url
         args = {**_ARGS, "url": start_url, "text": message, **selection.page_witness(),
@@ -1890,7 +1917,7 @@ class LocalChromeDoorbellAdapter:
                     post_send_page(page)
                     if commitment != document:
                         raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                    if pulse_return is not None:
+                    if assistant_return is not None:
                         for route in (target_url, page.url):
                             if not is_project_home_url(route) and chat_id_for(route) is None:
                                 raise ValueError("PROJECT_POST_SEND_CONVERSATION_CHANGED")
@@ -1979,7 +2006,7 @@ class LocalChromeDoorbellAdapter:
                         revalidate()
                         if pinned_native_witness(sent_page) != (identity, clock):
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                        if pulse_return is not None:
+                        if assistant_return is not None:
                             current_url = sent_page.url
                             chat_id = chat_id_for(current_url)
                             if chat_id is not None:
@@ -2058,8 +2085,8 @@ class LocalChromeDoorbellAdapter:
                                 matches.append((page, url, identity, read_args["canonicalChatUrl"], ref))
                             else:
                                 unverified_alias = True
-                    if pulse_return is not None and observe and reserved_new_chat and known_url is None and not matches:
-                        # Bounded read-only observe of a reserved PULSE document still at project home.
+                    if assistant_return is not None and observe and reserved_new_chat and known_url is None and not matches:
+                        # Bounded read-only observe of a reserved assistant-return document still at project home.
                         for page, url in pages:
                             if url != start_url:
                                 continue
@@ -2092,8 +2119,9 @@ class LocalChromeDoorbellAdapter:
                     record("T10_EXACT_USER")
                     return LocalUISendResult(code, staged=possible_send, chat_url=chat_url, turn_ref=ref)
 
-                def sample_pulse_decision(result, *, sent_page=None):
-                    expected_req_sha, expected_res_id = pulse_return
+                def sample_assistant_response(result, *, sent_page=None):
+                    expected_req_sha, expected_res_id = assistant_return
+                    prefix = "A10_RESEARCH_RESPONSE" if is_a10_research else "PULSE_RESPONSE"
                     p_page, p_url, p_identity, p_chat_url, _ = result
                     use_pinned = p_chat_url is None or (reserved_new_chat and native_send and p_page is sent_page)
 
@@ -2105,39 +2133,48 @@ class LocalChromeDoorbellAdapter:
                         if wit_id != p_identity:
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
                         if not same_pinned_route():
-                            return "PENDING", "PULSE_RESPONSE_UNSTABLE"
+                            return "PENDING", f"{prefix}_UNSTABLE"
                         read_args = {**args, "documentClock": wit_clock, "pinnedNativeReadback": True}
                     else:
                         proof = witness(p_page, p_url, sent=p_page is sent_page)
                         if proof is None:
-                            return "PENDING", "PULSE_RESPONSE_PENDING"
+                            return "PENDING", f"{prefix}_PENDING"
                         wit_id, wit_clock = proof
                         if wit_id != p_identity:
                             raise ValueError("TARGET_PAGE_CHANGED")
                         read_args = {**args, "url": p_url, "documentClock": wit_clock,
                                      "canonicalChatUrl": p_chat_url}
+                    if is_a10_research:
+                        read_args["assistantMaxChars"] = _A10_RESEARCH_RESPONSE_MAX_CHARS
                     raw = p_page.evaluate(_PROJECT_ASSISTANT_DECISION, read_args)
                     if type(raw) is not dict or type(raw.get("status")) is not str:
-                        return "PENDING", "PULSE_RESPONSE_PENDING"
+                        return "PENDING", f"{prefix}_PENDING"
                     status = raw["status"]
                     if status in ("STREAMING", "NO_ASSISTANT_TURN"):
-                        return "PENDING", "PULSE_RESPONSE_PENDING"
+                        return "PENDING", f"{prefix}_PENDING"
                     if status == "RESPONSE_ERROR":
-                        return "TERMINAL", "PULSE_RESPONSE_ERROR"
+                        return "TERMINAL", f"{prefix}_ERROR"
                     if status == "AMBIGUOUS_ASSISTANT_TURN":
-                        return "TERMINAL", "PULSE_RESPONSE_CONFLICT"
+                        return "TERMINAL", f"{prefix}_CONFLICT"
                     if status == "AMBIGUOUS_USER_TURN":
                         return "TERMINAL", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS"
                     if status == "RESPONSE_TOO_LARGE":
-                        return "TERMINAL", "PULSE_RESPONSE_TOO_LARGE"
+                        return "TERMINAL", f"{prefix}_TOO_LARGE"
                     if status != "COMPLETE":
                         return "PENDING", "PROJECT_USER_TURN_UNVERIFIED"
                     try:
-                        parsed = parse_pulse_assistant_response(
-                            raw.get("text"),
-                            expected_request_sha256=expected_req_sha,
-                            expected_reservation_id=expected_res_id,
-                        )
+                        if is_a10_research:
+                            parsed = parse_a10_research_assistant_response(
+                                raw.get("text"),
+                                expected_request_sha256=expected_req_sha,
+                                expected_reservation_id=expected_res_id,
+                            )
+                        else:
+                            parsed = parse_pulse_assistant_response(
+                                raw.get("text"),
+                                expected_request_sha256=expected_req_sha,
+                                expected_reservation_id=expected_res_id,
+                            )
                     except ValueError as exc:
                         return "TERMINAL", str(exc)
                     revalidate()
@@ -2145,10 +2182,10 @@ class LocalChromeDoorbellAdapter:
                         if pinned_native_witness(p_page) != (wit_id, wit_clock):
                             raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
                         if not same_pinned_route():
-                            return "PENDING", "PULSE_RESPONSE_UNSTABLE"
+                            return "PENDING", f"{prefix}_UNSTABLE"
                     else:
                         if witness(p_page, p_url, sent=p_page is sent_page) != (wit_id, wit_clock):
-                            return "PENDING", "PULSE_RESPONSE_UNSTABLE"
+                            return "PENDING", f"{prefix}_UNSTABLE"
                     return "COMPLETE", parsed
 
                 def observe_turn(code, *, wait, sent_page=None, click_deadline=None):
@@ -2161,8 +2198,9 @@ class LocalChromeDoorbellAdapter:
                     observed = None
                     unverified_alias = False
                     previous = None
-                    if pulse_return is not None:
-                        expected_req_sha, expected_res_id = pulse_return
+                    if assistant_return is not None:
+                        expected_req_sha, expected_res_id = assistant_return
+                        prefix = "A10_RESEARCH_RESPONSE" if is_a10_research else "PULSE_RESPONSE"
                         last_pending: tuple[str, str | None, str | None] | None = None
                         while True:
                             result, unverified_alias = correlate(sent_page)
@@ -2181,7 +2219,7 @@ class LocalChromeDoorbellAdapter:
                                 _, _, p_identity, p_chat_url, p_ref = result
                                 final_ref = (p_ref if p_chat_url is not None
                                              else _local_project_turn_ref(p_identity, None, reserved_payload_sha256))
-                                kind, detail = sample_pulse_decision(result, sent_page=sent_page)
+                                kind, detail = sample_assistant_response(result, sent_page=sent_page)
                                 if kind == "TERMINAL":
                                     return LocalUISendResult(detail, staged=possible_send,
                                                              chat_url=p_chat_url, turn_ref=final_ref)
@@ -2189,7 +2227,7 @@ class LocalChromeDoorbellAdapter:
                                     if wait:
                                         remaining = deadline - time.monotonic()
                                         if remaining <= 0:
-                                            last_pending = ("PULSE_RESPONSE_PENDING", p_chat_url, final_ref)
+                                            last_pending = (f"{prefix}_PENDING", p_chat_url, final_ref)
                                             break
                                         time.sleep(min(_PROJECT_POLL_SECONDS, remaining))
                                     confirmed, _ = correlate(sent_page)
@@ -2205,12 +2243,33 @@ class LocalChromeDoorbellAdapter:
                                                 return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS",
                                                                          staged=possible_send)
                                         if not wait:
-                                            return LocalUISendResult("PULSE_RESPONSE_UNSTABLE", staged=possible_send,
+                                            return LocalUISendResult(f"{prefix}_UNSTABLE", staged=possible_send,
                                                                      chat_url=p_chat_url, turn_ref=final_ref)
-                                        last_pending = ("PULSE_RESPONSE_UNSTABLE", p_chat_url, final_ref)
+                                        last_pending = (f"{prefix}_UNSTABLE", p_chat_url, final_ref)
                                     else:
-                                        kind2, detail2 = sample_pulse_decision(confirmed, sent_page=sent_page)
+                                        kind2, detail2 = sample_assistant_response(confirmed, sent_page=sent_page)
                                         if kind2 == "COMPLETE" and detail2 == detail:
+                                            if is_a10_research:
+                                                parsed_result, raw_bytes, raw_sha = detail
+                                                obs = ProjectAssistantObservation(
+                                                    request_sha256=expected_req_sha,
+                                                    reservation_id=expected_res_id,
+                                                    decision=None,
+                                                    rationale=None,
+                                                    assistant_bytes=raw_bytes,
+                                                    assistant_sha256=raw_sha,
+                                                    document=p_identity,
+                                                    chat_url=p_chat_url,
+                                                    turn_ref=final_ref,
+                                                    _token=_ASSISTANT_OBSERVATION_TOKEN,
+                                                    kind="A10_RESEARCH",
+                                                    research_result=parsed_result,
+                                                )
+                                                record("T10_EXACT_USER")
+                                                return LocalUISendResult(
+                                                    code, staged=possible_send, chat_url=p_chat_url,
+                                                    turn_ref=final_ref, assistant_research=obs,
+                                                )
                                             decision_val, rationale_val, raw_bytes, raw_sha = detail
                                             obs = ProjectAssistantObservation(
                                                 request_sha256=expected_req_sha,
@@ -2223,6 +2282,8 @@ class LocalChromeDoorbellAdapter:
                                                 chat_url=p_chat_url,
                                                 turn_ref=final_ref,
                                                 _token=_ASSISTANT_OBSERVATION_TOKEN,
+                                                kind="PULSE_REVIEW",
+                                                research_result=None,
                                             )
                                             record("T10_EXACT_USER")
                                             return LocalUISendResult(
@@ -2233,9 +2294,9 @@ class LocalChromeDoorbellAdapter:
                                             return LocalUISendResult(detail2, staged=possible_send,
                                                                      chat_url=p_chat_url, turn_ref=final_ref)
                                         if not wait:
-                                            return LocalUISendResult("PULSE_RESPONSE_UNSTABLE", staged=possible_send,
+                                            return LocalUISendResult(f"{prefix}_UNSTABLE", staged=possible_send,
                                                                      chat_url=p_chat_url, turn_ref=final_ref)
-                                        last_pending = ("PULSE_RESPONSE_UNSTABLE", p_chat_url, final_ref)
+                                        last_pending = (f"{prefix}_UNSTABLE", p_chat_url, final_ref)
                                 else:
                                     last_pending = (detail, p_chat_url, final_ref)
                             if not wait or time.monotonic() >= deadline:
@@ -2598,7 +2659,7 @@ class LocalChromeDoorbellAdapter:
                     click_error = None
                     click_step = None
                     click_deadline = None
-                    if _owned_click is not None and pulse_return is None:
+                    if _owned_click is not None and assistant_return is None:
                         click_deadline = time.monotonic() + _PROJECT_USER_OBSERVE_SECONDS
                         _owned_click[1](click_deadline)
                     try:

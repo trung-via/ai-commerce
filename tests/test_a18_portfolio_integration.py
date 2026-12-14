@@ -429,16 +429,35 @@ def test_source_pin_and_context_pin_are_mandatory_on_each_read(tmp_path):
         recommend_portfolio(evaluation(snapshot), EvidenceBundle(reports=(rs,)))
 
 
-def test_native_a10_hypothesis_alone_no_demand_and_removed_origin_fails_reopen(tmp_path):
+@pytest.mark.parametrize("brain_capture", [False, True], ids=["legacy", "m00-brain-reported"])
+def test_native_a10_hypothesis_alone_no_demand_and_removed_origin_fails_reopen(tmp_path, brain_capture):
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS, SOURCE_STATUS
+
     snapshot, _, _, _ = analytics(tmp_path)
     signals = SignalLedger(tmp_path / "signals.sqlite")
-    series, _, _ = add_series(signals)
+    # Synthetic data exercises the real A10 import/series/proposal and A18
+    # replay interfaces. This is not an authenticated M00 response or live proof.
+    status = BRAIN_RESEARCH_SOURCE_STATUS if brain_capture else SOURCE_STATUS
+    source_kind = "BRAIN_WEB_RESEARCH_CAPTURE" if brain_capture else "SYNTHETIC_FIXTURE"
+    series, _, _ = add_series(
+        signals, snapshot_changes={"source_kind": source_kind, "verification_status": status},
+        context_changes={"source_status": status},
+    )
     proposal, = propose_opportunities(trend_series=[series], signal_ledger=signals, as_of=A10_CLOCK)
+    assert series["source_status"] == proposal["source_status"] == status
+    assert proposal["signal_evidence"] and all(
+        row["source_status"] == status for row in proposal["signal_evidence"]
+    )
     raw = canonical_bytes(proposal)
     source = ProposalSource(raw, sha256(raw).hexdigest(), (canonical_bytes(series),), signals)
     value = recommend_portfolio(evaluation(snapshot), EvidenceBundle(proposals=(source,))).to_dict()
     assert value["sources"][0]["epistemic_status"] == "HYPOTHESIS"
+    assert value["sources"][0]["custody"] == "NATIVE_REPLAY"
+    assert value["sources"][0]["attestation"] == "NOT_PROVIDER_ATTESTED"
+    assert value["sources"][0]["data_kind"] == ("UNVERIFIED" if brain_capture else "SYNTHETIC_FIXTURE")
     assert value["decision"] == "INCONCLUSIVE" and value["measurements"] == []
+    assert value["live_outcome_verified"] is False
+    assert value["human_action"]["execution_authority"] == "NONE"
     assert "A10_HYPOTHESIS_NOT_OBSERVED_DEMAND" in value["reason_codes"]
     Path(signals.path).unlink()
     with pytest.raises(PortfolioError, match="NATIVE_SOURCE_VERIFICATION_FAILED"):

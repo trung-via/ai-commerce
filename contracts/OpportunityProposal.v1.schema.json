@@ -27,7 +27,10 @@
       "const": "INFERRED"
     },
     "source_status": {
-      "const": "USER_SUPPLIED_NOT_LIVE_VERIFIED"
+      "enum": [
+        "USER_SUPPLIED_NOT_LIVE_VERIFIED",
+        "BRAIN_RESEARCH_REPORTED_NOT_PROVIDER_VERIFIED"
+      ]
     },
     "rights_status": {
       "const": "UNKNOWN"
@@ -735,7 +738,10 @@
             ]
           },
           "source_status": {
-            "const": "USER_SUPPLIED_NOT_LIVE_VERIFIED"
+            "enum": [
+              "USER_SUPPLIED_NOT_LIVE_VERIFIED",
+              "BRAIN_RESEARCH_REPORTED_NOT_PROVIDER_VERIFIED"
+            ]
           },
           "source_rights_status": {
             "enum": [
