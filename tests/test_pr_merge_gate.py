@@ -2249,8 +2249,17 @@ class _IntegratedTreeGitHub(_AttemptScopedGitHub):
 
 
 @pytest.mark.parametrize("later_drift", (None, ".github/scripts/pr-merge-gate.py"))
-def test_bao_r06_integrated_tree_reuses_exact_attempt(gate, later_drift):
+def test_bao_r06_integrated_tree_reuses_exact_attempt(gate, monkeypatch, later_drift):
+    # This fixture models the actual #2301 closure, which does not execute
+    # merge-gate/minimum-test control tests. Shared tests are still rejected.
+    from ai_commerce.engineering.minimum_test import TestGroup
+
+    monkeypatch.setattr(gate, "approved_groups", lambda: (
+        TestGroup("original", ("tests/test_fixture_owner.py",), ("fixture.ac",),
+                  ("src/ai_commerce/product/identity.py",)),
+    ))
     api = _IntegratedTreeGitHub(gate, later_drift=later_drift)
+    api.source_test_path = "tests/test_fixture_owner.py"
     verdict = gate.verify_one(api, api.repo, api.pr)
     assert (verdict.status, verdict.reason) == (
         "READY_FOR_MERGE", "EXACT_INTEGRATED_WINDOWS_CI_VERIFIED")
