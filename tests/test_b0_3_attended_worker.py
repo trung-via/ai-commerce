@@ -58,6 +58,52 @@ def legacy_source_digest(root):
     return digest.hexdigest()
 
 
+def test_anchor_checks_every_retained_prefix_in_one_verified_read(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    journal = Journal.create(str(tmp_path / "journal.sqlite"), journal_id="fixture:anchors",
+                             source_sha=worker.SOURCE_SHA)
+    genesis = journal.inspect().checkpoint
+    lease = journal.acquire(owner="writer:anchors", at=10, ttl=100, event_id="lease:acquire")
+    prior = journal.inspect().checkpoint
+    journal.release(lease, at=11, event_id="lease:release")
+    latest = journal.inspect().checkpoint
+
+    def write(checkpoint):
+        path = tmp_path / f"checkpoint-{checkpoint.position:06d}.json"
+        path.write_bytes(canonical_bytes(asdict(checkpoint)))
+        return path
+
+    for checkpoint in (genesis, prior, latest):
+        write(checkpoint)
+    calls = []
+    original = Journal._verify
+
+    def counted(self, conn, **kwargs):
+        calls.append(self.anchor)
+        return original(self, conn, **kwargs)
+
+    monkeypatch.setattr(Journal, "_verify", counted)
+    anchored = worker._anchor(tmp_path, journal)
+    assert anchored.anchor == latest and calls == [latest]
+    assert anchored.inspect().checkpoint == latest and calls == [latest, latest]
+
+    # A valid latest checkpoint must not hide damage to any older prefix.
+    for bad in (replace(genesis, generation=1), replace(prior, sha256="0" * 64),
+                replace(prior, generation=prior.generation + 1),
+                replace(prior, journal_id="fixture:foreign")):
+        path = write(bad)
+        with pytest.raises(JournalHold):
+            worker._anchor(tmp_path, journal)
+        write(genesis if bad.position == 0 else prior)
+        assert path.is_file()
+    future = write(replace(latest, position=latest.position + 1))
+    with pytest.raises(JournalHold, match="^ROLLED_BACK_OR_TRUNCATED_JOURNAL$"):
+        worker._anchor(tmp_path, journal)
+    future.unlink()
+    assert worker._anchor(tmp_path, journal).anchor == latest
+
+
 @pytest.mark.parametrize("size", [0, 131072, 131073, 3 * 65536 + 17, 8 * 1024 * 1024])
 def test_runtime_hash_streams_full_source_with_legacy_delimiter(source_tree, monkeypatch, size):
     root, _ = source_tree
