@@ -21667,6 +21667,88 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     recovered_brief = json.loads((a10_state_dir / "m00-downstream-error" / "brief.json").read_bytes())
     assert store.load_brief(brief_digest(recovered_brief)) == recovered_brief
 
+    # AC5: the real CLI catches storage errors and RETURNS WAIT rather than raising.
+    # Exercise that path in both the first acceptance and the committed-result tick.
+    import sqlite3
+    from ai_commerce.opportunity.bridge import cli as research_cli
+    from ai_commerce.opportunity.core.models import OpportunityError
+
+    _register_owner_job("m00-storage-error", "cyc-storage", "Synthetic capture storage fault")
+    real_write_capture = research_cli._write_raw_record
+    busy = sqlite3.OperationalError("synthetic busy ledger")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    busy_ledger = OpportunityError("LEDGER_DATABASE_ERROR")
+    busy_ledger.__cause__ = busy
+    corrupt = sqlite3.DatabaseError("synthetic corrupt ledger")
+    corrupt.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+    corrupt_ledger = OpportunityError("LEDGER_DATABASE_ERROR")
+    corrupt_ledger.__cause__ = corrupt
+    assert research_cli._m00_transient_sqlite(busy_ledger)
+    assert not research_cli._m00_transient_sqlite(corrupt_ledger)
+    faults = [OSError("synthetic unavailable capture"), OpportunityError("FILE_IO_ERROR"), busy_ledger]
+    storage_invokes = []
+
+    def unavailable_capture(path, raw, **kwargs):
+        if "m00-storage-error" in path.parts and faults:
+            raise faults.pop(0)
+        return real_write_capture(path, raw, **kwargs)
+
+    def count_storage_invoke(self, *args, **kwargs):
+        if self._grant().job_id == "m00-storage-error":
+            storage_invokes.append(1)
+        return real_invoke(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(research_cli, "_write_raw_record", unavailable_capture)
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", count_storage_invoke)
+        first = r._run_project_wake(make_chrome(), owned_health)
+        assert (first.status, first.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+        assert cdp_state["click_count"] == 7
+        storage_dir = a10_state_dir / "m00-storage-error"
+        original_receipt = (storage_dir / "research_receipt.json").read_bytes()
+        again = r._run_project_wake(make_chrome(), absent_health)
+        assert (again.status, again.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+        assert len(faults) == 1 and not storage_invokes
+        assert cdp_state["click_count"] == 7
+        assert not (storage_dir / "brief.json").exists()
+        _register_owner_job("m00-storage-independent", "cyc-storage-ind", "Synthetic independent during storage fault")
+        independent = r._run_project_wake(make_chrome(), owned_health)
+        assert (independent.status, independent.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+        assert not faults and not storage_invokes
+        assert cdp_state["click_count"] == 8
+        assert not (storage_dir / "brief.json").exists()
+        restored = r._run_project_wake(make_chrome(), absent_health)
+        assert (restored.status, restored.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+        assert storage_invokes == [1] and cdp_state["click_count"] == 8
+        assert (storage_dir / "research_receipt.json").read_bytes() == original_receipt
+        stored_brief = json.loads((storage_dir / "brief.json").read_bytes())
+        assert store.load_brief(brief_digest(stored_brief)) == stored_brief
+
+    # A conflicting immutable postimage is NOT an availability error. Preserve
+    # even a partial file and never silently overwrite or dispatch from it.
+    _register_owner_job("m00-partial-capture", "cyc-partial", "Synthetic partial capture")
+    partial = {}
+
+    def write_partial_capture(path, raw, **kwargs):
+        if "m00-partial-capture" in path.parts and not partial:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            prefix = raw[:max(1, len(raw) // 2)]
+            path.write_bytes(prefix)
+            partial.update(path=path, raw=prefix)
+            raise OSError("synthetic interrupted write")
+        return real_write_capture(path, raw, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(research_cli, "_write_raw_record", write_partial_capture)
+        first = r._run_project_wake(make_chrome(), owned_health)
+        assert (first.status, first.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+    assert cdp_state["click_count"] == 9
+    conflict = r._run_project_wake(make_chrome(), absent_health)
+    assert conflict.code == "JOB_STATE_CONFLICT"
+    assert partial["path"].read_bytes() == partial["raw"]
+    assert cdp_state["click_count"] == 9
+    assert not (a10_state_dir / "m00-partial-capture" / "brief.json").exists()
+
     # AC5: Wrong reservation in assistant reply is typed error and never closes as success.
     _register_owner_job("m00-badres", "cyc-badres", "Discover synthetic bad reservation")
     plan["by_job"]["m00-badres"] = "WRONG_RESERVATION"

@@ -11317,6 +11317,10 @@ def _validate_a10_research_observation_for_reservation(
 
 def _a10_research_downstream_code(producer_result: dict, dispatch_result) -> str:
     reason = producer_result.get("reason")
+    if (producer_result.get("status"), reason, producer_result.get("next_step")) == (
+        "WAIT", "M00_STORAGE_UNAVAILABLE", "RESUME_RESEARCH_RECEIPT",
+    ) and dispatch_result is None:
+        return "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
     if reason == "A03_BRIEF_CREATED":
         if dispatch_result is not None and dispatch_result.status == "SUCCESS":
             return "A10_RESEARCH_A03_ACCEPTED"
@@ -11368,6 +11372,8 @@ def _commit_a10_research_result(
     except Exception:
         return Result("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED",
                       _A10_RESEARCH_EVIDENCE, replayed=replayed)
+    if code == "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED":
+        return Result("UNKNOWN_EFFECT", code, _A10_RESEARCH_EVIDENCE, replayed=replayed)
     _complete_project_wake(txn, packet, saved, outcome)
     return Result("BRAIN_CORRELATED", code, _A10_RESEARCH_EVIDENCE, replayed=replayed)
 
@@ -11489,6 +11495,8 @@ def _reconcile_committed_a10_research_reservation(
     except Exception:
         return Result("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED",
                       _A10_RESEARCH_EVIDENCE, replayed=True)
+    if code == "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED":
+        return Result("UNKNOWN_EFFECT", code, _A10_RESEARCH_EVIDENCE, replayed=True)
     _write_project_wake(
         txn,
         packet,

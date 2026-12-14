@@ -64,6 +64,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -506,6 +507,16 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
     return result
 
 
+def _m00_transient_sqlite(exc: Exception) -> bool:
+    """Only retry known availability errors, not corrupt or invalid journals."""
+    cause = exc.__cause__ or exc.__context__
+    code = getattr(cause, "sqlite_errorcode", None)
+    return isinstance(cause, sqlite3.Error) and isinstance(code, int) and (code & 0xff) in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN,
+    )
+
+
 def _run_brain_research_automation(
     request: dict,
     *,
@@ -744,13 +755,22 @@ def _run_brain_research_automation(
         )
         return finish("COMPLETE", "A03_BRIEF_CREATED", "READY_FOR_A03_DISPATCH")
     except OrchestrationError as exc:
-        result.update(status="FAIL", reason=str(exc), next_step="FIX_INPUT")
+        if str(exc) in ("JOURNAL_UNAVAILABLE", "JOURNAL_INVALID") and _m00_transient_sqlite(exc):
+            result.update(status="WAIT", reason="M00_STORAGE_UNAVAILABLE", next_step="RESUME_RESEARCH_RECEIPT")
+        else:
+            result.update(status="FAIL", reason=str(exc), next_step="FIX_INPUT")
     except OpportunityError as exc:
         if exc.code in ("M00_INSUFFICIENT_EVIDENCE", "M00_DECISION_CONFLICT"):
             result.update(status="WAIT", reason=exc.code, next_step="REVIEW_RESEARCH_RECEIPT")
+        elif exc.code == "FILE_IO_ERROR" or (
+            exc.code == "LEDGER_DATABASE_ERROR" and _m00_transient_sqlite(exc)
+        ):
+            result.update(status="WAIT", reason="M00_STORAGE_UNAVAILABLE", next_step="RESUME_RESEARCH_RECEIPT")
         else:
             result.update(status="FAIL", reason=exc.code, next_step="FIX_INPUT")
-    except (OSError, ValueError, UnicodeError, TypeError, KeyError, RecursionError):
+    except OSError:
+        result.update(status="WAIT", reason="M00_STORAGE_UNAVAILABLE", next_step="RESUME_RESEARCH_RECEIPT")
+    except (ValueError, UnicodeError, TypeError, KeyError, RecursionError):
         result.update(status="FAIL", reason="JOB_INPUT_OR_STORAGE_INVALID", next_step="FIX_INPUT")
     result["brief"] = None
     result["brief_sha256"] = None
