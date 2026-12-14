@@ -4073,6 +4073,16 @@ def _m00_mint_verified_research_observation(monkeypatch, *, request_sha256: str,
     monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
     monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
 
+    # Advance only simulated poll time, not host scheduling or validator import time.
+    # Keep the finite 50 ms deadline and real repeated-read validation.
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += max(seconds, 0.001)
+
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
     binding = ResolvedBinding(
         route_id="decision-project",
@@ -4280,7 +4290,7 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
     case = _make_r1_journey_case(tmp_path / "m00-journey", monkeypatch)
     req = {
         "schema_version": "A10ResearchRequest.v1",
-        "job_id": case["a10_grant"].job_id,
+        "job_id": case["kwargs"]["a10_grant"].job_id,
         "source_sha": case["source_sha"],
         "objective": "Synthetic discovery for home workspace products",
         "market": "US",
@@ -4309,7 +4319,7 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
     opened = ProductionPipelineOrchestrator.open_committed_a10_research(
         state_dir=case["state_dir"],
         a10_state_dir=case["a10_state_dir"],
-        authorization_ref=case["a10_grant"].authorization_ref,
+        authorization_ref=case["kwargs"]["a10_grant"].authorization_ref,
         request_sha256=req_sha,
     )
     assert opened is not None
