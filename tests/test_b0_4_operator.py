@@ -86,7 +86,7 @@ def call(*a,**k):
     if os.environ.get("B04_EXCEPTION"): raise ValueError(os.environ["B04_EXCEPTION"])
     return original(*a,**k)
 w.run_once=call
-record({"python_pid":os.getpid(),"audited":True})
+record({"python_pid":os.getpid(),"audited":True,"cli_call":os.environ.get("B04_CLI_CALL")})
 '''
 
 
@@ -152,7 +152,11 @@ def args(c, command, extra=()):
 
 
 def cli(c, command, extra=(), expected=0, *, env=None):
-    result = subprocess.run([*CLI, *args(c, command, extra)], cwd=c["root"], env=env or c["env"],
+    calls = c.setdefault("cli_calls", [])
+    call_id = str(len(calls) + 1)
+    calls.append(call_id)
+    call_env = {**(env or c["env"]), "B04_CLI_CALL": call_id}
+    result = subprocess.run([*CLI, *args(c, command, extra)], cwd=c["root"], env=call_env,
         capture_output=True, text=True, encoding="utf-8", timeout=CLI_SECONDS)
     assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
     text = result.stdout + result.stderr
@@ -259,7 +263,12 @@ def test_windows_independent_cli_session_handoff_learning_metrics(case, record_p
     assert observed["active_invocation_ns"] >= 0 and observed["elapsed_wall_ns"] >= 0
     assert journal_bytes(case) == before and count(case, "render_call") == count(case, "native_run_call") == 1
     rows = audit(case)
-    assert len({r["python_pid"] for r in rows if "python_pid" in r}) == 9
+    # Windows can reuse a PID after a sequential subprocess exits. Match each
+    # independently launched CLI to its own audited startup, not lifetime PID uniqueness.
+    startups = [r for r in rows if "python_pid" in r]
+    assert len(startups) == len(case["cli_calls"]) == 9
+    assert [r["cli_call"] for r in startups] == case["cli_calls"]
+    assert all(r["audited"] is True and r["python_pid"] > 0 for r in startups)
     assert any(r.get("media_process") == "ffprobe" for r in rows)
     assert any(r.get("media_process") == "ffmpeg" and r["decode"] for r in rows)
     assert not any(r.get("denied_process") or r.get("denied_network") for r in rows)

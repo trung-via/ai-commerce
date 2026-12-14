@@ -1102,7 +1102,7 @@ def test_returned_to_brain_plan_blocks_actionable_reinspection(real_media_bundle
     ],
     ids=["is_synthetic", "type_synthetic", "synthetic_flag"],
 )
-def test_synthetic_and_forged_receipts_excluded_from_technical_success(real_media_bundle, receipt):
+def test_synthetic_and_forged_receipts_excluded_from_technical_success(real_media_bundle, receipt, tmp_path):
     rev = make_native_defect_review(real_media_bundle)
     asset = real_media_bundle["asset"]
     dec = rp.decide_repair(rev, review_digest=rev.digest, asset_sha256=asset.expected_sha256)
@@ -1115,8 +1115,8 @@ def test_synthetic_and_forged_receipts_excluded_from_technical_success(real_medi
     )
     req = r_re.request_reinspection(plan, plan_digest=plan.digest)
 
-    tmp = real_media_bundle["root"]
-    asset2 = make_mp4(tmp, segmented=False, name=f"movie_receipt_{receipt.get('type', 'synth')}.mp4")
+    tmp = tmp_path
+    asset2 = make_mp4(tmp, segmented=False, name="movie_receipt.mp4")
     src2, sampled2 = probe(tmp, asset2, frames=("1/10", "3/10"))
     pre2 = real_media_bundle["preflight"]
     orig2 = qr.adversarial_review(
