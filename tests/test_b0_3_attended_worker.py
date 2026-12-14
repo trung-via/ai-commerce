@@ -884,6 +884,56 @@ def test_export_conflict_and_atomic_concurrent_byte_identical_publication(case):
     assert atomic.read_bytes() == b"identical"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file-sharing semantics")
+@pytest.mark.parametrize("entry", ["existing", "rename_collision"])
+@pytest.mark.parametrize("outcome", ["identical", "divergent", "persistent", "access_denied"])
+def test_put_new_windows_read_sharing_is_bounded(tmp_path, monkeypatch, entry, outcome):
+    target = tmp_path / "receipt.json"
+    winner = b"different" if outcome == "divergent" else b"identical"
+    if entry == "existing":
+        target.write_bytes(winner)
+    else:
+        def publish_winner(source, destination):
+            assert Path(destination) == target
+            assert not target.exists()
+            target.write_bytes(winner)
+            raise FileExistsError(17, "already exists", str(target))
+        monkeypatch.setattr(receipt_owner.os, "rename", publish_winner)
+
+    original_read = Path.read_bytes
+    reads, sleeps = [], []
+
+    def read_with_sharing(path):
+        if path != target:
+            return original_read(path)
+        reads.append(path)
+        if outcome == "access_denied":
+            raise PermissionError(13, "access denied", str(path), 5)
+        if outcome == "persistent" or len(reads) == 1:
+            # Match the CRT EACCES from CI, without a Win32 code.
+            raise PermissionError(13, "temporarily denied", str(path))
+        return original_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_with_sharing)
+    monkeypatch.setattr(receipt_owner.time, "sleep", sleeps.append)
+    if outcome == "identical":
+        put_new(target, b"identical")
+    elif outcome == "divergent":
+        with pytest.raises(ReceiptHold, match="^EXPORT_CONFLICT$"):
+            put_new(target, b"identical")
+    else:
+        with pytest.raises(PermissionError):
+            put_new(target, b"identical")
+
+    expected = [] if outcome == "access_denied" else (
+        [0.01, 0.02, 0.04, 0.08, 0.16, 0.32] if outcome == "persistent" else [0.01]
+    )
+    assert sleeps == expected
+    assert len(reads) == len(expected) + 1
+    assert original_read(target) == winner
+    assert list(tmp_path.iterdir()) == [target]
+
+
 @pytest.mark.parametrize("mode", ["missing", "expired", "wrong-hash", "valid"])
 def test_human_import_requires_matching_local_rights_with_freshness(case, mode):
     body = deepcopy(case["body"])
@@ -948,7 +998,7 @@ def test_b02_reserved_publish_unknown_is_preserved_and_not_rekeyed(case):
 
 def test_finite_literal_dependencies_and_no_dynamic_dispatch_or_authority_context():
     expected = {"attended_worker.py": {"os", "pathlib", "time", "uuid", "msvcrt"},
-                "attended_cli.py": {"argparse", "sys"}, "receipt.py": {"os", "pathlib", "tempfile"}}
+                "attended_cli.py": {"argparse", "sys"}, "receipt.py": {"os", "pathlib", "tempfile", "time"}}
     for name, permitted in expected.items():
         tree = ast.parse((ROOT / "src/ai_commerce/production_runtime" / name).read_text(encoding="utf-8"))
         actual = set()

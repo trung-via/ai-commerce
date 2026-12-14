@@ -12,10 +12,27 @@ from .contracts import canonical_bytes, draft_authorization, parse_contract, sea
 os = __import__("os")
 Path = __import__("pathlib").Path
 tempfile = __import__("tempfile")
+time = __import__("time")
 
 
 class ReceiptHold(ValueError):
     pass
+
+
+def _verify_existing(path, raw):
+    """Check exact bytes after publication; Windows may briefly deny read access."""
+    for delay in (0.01, 0.02, 0.04, 0.08, 0.16, 0.32, None):
+        try:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
+                raise ReceiptHold("EXPORT_CONFLICT")
+            return
+        except PermissionError as exc:
+            # CPython's CRT file open may expose EACCES without a Win32 code.
+            # Never retry a known non-sharing Win32 error or a POSIX denial.
+            if (os.name != "nt" or delay is None
+                    or getattr(exc, "winerror", None) not in (None, 32, 33)):
+                raise
+            time.sleep(delay)
 
 
 def put_new(path, raw):
@@ -27,8 +44,7 @@ def put_new(path, raw):
     """
     path = Path(path)
     if path.exists():
-        if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
-            raise ReceiptHold("EXPORT_CONFLICT")
+        _verify_existing(path, raw)
         return
     fd, name = tempfile.mkstemp(prefix=".b03-", dir=path.parent)
     temporary = Path(name)
@@ -43,8 +59,7 @@ def put_new(path, raw):
             else:
                 os.link(temporary, path)
         except FileExistsError:
-            if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
-                raise ReceiptHold("EXPORT_CONFLICT") from None
+            _verify_existing(path, raw)
     finally:
         temporary.unlink(missing_ok=True)
 
