@@ -248,8 +248,14 @@ jobs:
               try {status = (await github.rest.actions.deleteWorkflowRun({...p,run_id:id})).status;}
               catch(e) {status=e.status || null;}
               let missing = false;
-              try {await github.rest.actions.getWorkflowRun({...p,run_id:id});}
-              catch(e) {missing=e.status===404;}
+              // A successful DELETE can precede visibility of its effect. Read only,
+              // bounded to two extra GETs after a positive presence response.
+              for (let read=0; read<3; read++) {
+                try {await github.rest.actions.getWorkflowRun({...p,run_id:id});}
+                catch(e) {missing=e.status===404;break;}
+                if (status!==204 || read===2) break;
+                await require('node:timers/promises').setTimeout(1000*(read+1));
+              }
               if (status===204 && missing) result.deleted.push(id);
               else if (status===404 && missing) result.preserved.push({id,reason:'already_absent_not_our_delete'});
               else result.unknown.push({id,delete_status:status,absence_observed:missing});
