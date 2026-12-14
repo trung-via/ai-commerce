@@ -1527,6 +1527,9 @@ def test_v22_committed_component_owner_persists_in_followup_pr(tmp_path, monkeyp
     with pytest.raises(ValueError, match="ONBOARD_BASELINE_MANIFEST_DRIFT"):
         load_baseline_component_owner_records(
             root=tmp_path, base_sha=base, existing_groups=old_groups)
+    with pytest.raises(ValueError, match="BASELINE_OWNER_MANIFEST_CHANGED"):
+        independent["trusted_baseline_manifest_groups"](
+            repo=tmp_path, base_sha=base, base_groups=old_groups)
 
 
 def test_issue_ingress_and_skipped_cleanup_reviewed_safety_contract():
@@ -1762,8 +1765,16 @@ def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path,
         "fresh", "aa-dependent"]
     oracle = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                 ".github/scripts/mt01_v21_oracle.py"))
-    independent = oracle["trusted_baseline_manifest_groups"](
-        repo=tmp_path, base_sha=base, base_groups=old_groups)
+    calls.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", observe_git)
+        independent = oracle["trusted_baseline_manifest_groups"](
+            repo=tmp_path, base_sha=base, base_groups=old_groups)
+    assert calls == [
+        ("git", "-C", str(tmp_path), "ls-tree", "-r", "--name-only", "-z", base),
+        ("git", "-C", str(tmp_path), "show", f"{base}:work_items/mt01-components/aa-dependent.json"),
+        ("git", "-C", str(tmp_path), "show", f"{base}:work_items/mt01-components/fresh.json"),
+    ]
     assert [item.name for item in independent] == [
         "fresh", "aa-dependent"]
     assert [g.tests for g in independent] == [
