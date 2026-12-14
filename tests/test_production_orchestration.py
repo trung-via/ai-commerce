@@ -3595,98 +3595,107 @@ def test_r2_w3a_wakehub_correlated_four_verdicts_and_r1_reentry(tmp_path, monkey
             db.close()
 
 
-def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario", (
+    "manual", "reserved-only", "APPROVE_DIRECTIVE", "HOLD", "STOP",
+    "revision-chain", "historical",
+))
+def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, monkeypatch, scenario):
     _w2_require_windows_media()
     import time
     from ai_commerce.production_runtime import attended_worker
 
     now_at = int(time.time())
 
-    # 1) Legacy manual TEST_ONLY row shape is preserved (no decision/rationale/local_correlation),
-    #    and terminal manual approval denies any successor version.
-    manual_case = _make_r1_journey_case(tmp_path / "f02-manual", monkeypatch)
-    manual_media = _make_r1_local_media_inputs(
-        tmp_path / "f02-manual",
-        journey_id=manual_case["journey_id"],
-        source_sha=manual_case["source_sha"],
-        pulse_grant=manual_case["pulse_grant"],
-    )
-    manual_wait = attended_worker.run_local_production_journey(**{**manual_case["kwargs"], **manual_media})
-    manual_owner, manual_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-        state_dir=manual_case["state_dir"],
-        authorization_ref=manual_case["pulse_grant"].authorization_ref,
-        pulse_key=manual_wait["pulse_key"],
-    )
-    _, _, manual_input = _w3a_make_test_only_decision_input(manual_cand.request_data)
-    manual_acc = manual_owner.accept_pulse_brain_decision(
-        manual_wait["pulse_key"], decision_input=manual_input, evidence_request=manual_cand.request_raw, at=now_at,
-    )
-    assert manual_acc.status == "BRAIN_ACCEPTED" and manual_acc.local_correlation is None
-    for kind in ("BrainDecisionIntakeReserved.v1", "BrainDecisionAccepted.v1"):
-        row_body = invocation_rows(manual_owner, kind)[0]
-        assert "decision" not in row_body and "rationale" not in row_body and "local_correlation" not in row_body
-    with sqlite3.connect(manual_case["state_dir"] / "production.sqlite") as db:
-        db.row_factory = sqlite3.Row
-        with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
-            manual_owner._validate_brain_journal_records(
-                db,
-                key="1" * 64,
-                logical_identity="logical:f02-after-manual",
-                journey_id=manual_cand.journey_id,
-                completed_sha256="2" * 64,
-                directive_version=2,
-                directive_sha256="3" * 64,
-            )
-
-    # 2) Reserved-only REVISE (not committed!) MUST reject any successor version.
-    res_only_case = _make_r1_journey_case(tmp_path / "f02-res-only", monkeypatch)
-    res_only_media = _make_r1_local_media_inputs(
-        tmp_path / "f02-res-only",
-        journey_id=res_only_case["journey_id"],
-        source_sha=res_only_case["source_sha"],
-        pulse_grant=res_only_case["pulse_grant"],
-    )
-    res_only_wait = attended_worker.run_local_production_journey(**{**res_only_case["kwargs"], **res_only_media})
-    res_owner, res_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-        state_dir=res_only_case["state_dir"],
-        authorization_ref=res_only_case["pulse_grant"].authorization_ref,
-        pulse_key=res_only_wait["pulse_key"],
-    )
-    obs_res_only = _r2_mint_verified_observation(
-        monkeypatch, req_data=res_cand.request_data, decision="REVISE", rationale="Reserved only.",
-    )
-    _, dec_in_res_only = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
-        res_cand.request_data, observation=obs_res_only,
-    )
-    monkeypatch.setattr(
-        res_owner,
-        "_brain_decision_cut",
-        lambda name: (_ for _ in ()).throw(LocalCrash()) if name == "after_reserve" else None,
-    )
-    with pytest.raises(LocalCrash):
-        res_owner.accept_pulse_brain_decision(
-            res_only_wait["pulse_key"],
-            decision_input=dec_in_res_only,
-            evidence_request=res_cand.request_raw,
-            at=now_at,
+    if scenario == "manual":
+        # 1) Legacy manual TEST_ONLY row shape is preserved (no decision/rationale/local_correlation),
+        #    and terminal manual approval denies any successor version.
+        manual_case = _make_r1_journey_case(tmp_path / "f02-manual", monkeypatch)
+        manual_media = _make_r1_local_media_inputs(
+            tmp_path / "f02-manual",
+            journey_id=manual_case["journey_id"],
+            source_sha=manual_case["source_sha"],
+            pulse_grant=manual_case["pulse_grant"],
         )
-    assert len(invocation_rows(res_owner, "BrainDecisionIntakeReserved.v1")) == 1
-    assert not invocation_rows(res_owner, "BrainDecisionAccepted.v1")
-    with sqlite3.connect(res_only_case["state_dir"] / "production.sqlite") as db:
-        db.row_factory = sqlite3.Row
-        with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
-            res_owner._validate_brain_journal_records(
-                db,
-                key="4" * 64,
-                logical_identity="logical:f02-after-reserved-revise",
-                journey_id=res_cand.journey_id,
-                completed_sha256="5" * 64,
-                directive_version=2,
-                directive_sha256="6" * 64,
-            )
+        manual_wait = attended_worker.run_local_production_journey(**{**manual_case["kwargs"], **manual_media})
+        manual_owner, manual_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=manual_case["state_dir"],
+            authorization_ref=manual_case["pulse_grant"].authorization_ref,
+            pulse_key=manual_wait["pulse_key"],
+        )
+        _, _, manual_input = _w3a_make_test_only_decision_input(manual_cand.request_data)
+        manual_acc = manual_owner.accept_pulse_brain_decision(
+            manual_wait["pulse_key"], decision_input=manual_input, evidence_request=manual_cand.request_raw, at=now_at,
+        )
+        assert manual_acc.status == "BRAIN_ACCEPTED" and manual_acc.local_correlation is None
+        for kind in ("BrainDecisionIntakeReserved.v1", "BrainDecisionAccepted.v1"):
+            row_body = invocation_rows(manual_owner, kind)[0]
+            assert "decision" not in row_body and "rationale" not in row_body and "local_correlation" not in row_body
+        with sqlite3.connect(manual_case["state_dir"] / "production.sqlite") as db:
+            db.row_factory = sqlite3.Row
+            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+                manual_owner._validate_brain_journal_records(
+                    db,
+                    key="1" * 64,
+                    logical_identity="logical:f02-after-manual",
+                    journey_id=manual_cand.journey_id,
+                    completed_sha256="2" * 64,
+                    directive_version=2,
+                    directive_sha256="3" * 64,
+                )
+        return
 
-    # 3) Terminal predecessors (APPROVE_DIRECTIVE, HOLD, STOP) deny successor versions.
-    for term_verdict in ("APPROVE_DIRECTIVE", "HOLD", "STOP"):
+    if scenario == "reserved-only":
+        # 2) Reserved-only REVISE (not committed!) MUST reject any successor version.
+        res_only_case = _make_r1_journey_case(tmp_path / "f02-res-only", monkeypatch)
+        res_only_media = _make_r1_local_media_inputs(
+            tmp_path / "f02-res-only",
+            journey_id=res_only_case["journey_id"],
+            source_sha=res_only_case["source_sha"],
+            pulse_grant=res_only_case["pulse_grant"],
+        )
+        res_only_wait = attended_worker.run_local_production_journey(**{**res_only_case["kwargs"], **res_only_media})
+        res_owner, res_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=res_only_case["state_dir"],
+            authorization_ref=res_only_case["pulse_grant"].authorization_ref,
+            pulse_key=res_only_wait["pulse_key"],
+        )
+        obs_res_only = _r2_mint_verified_observation(
+            monkeypatch, req_data=res_cand.request_data, decision="REVISE", rationale="Reserved only.",
+        )
+        _, dec_in_res_only = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+            res_cand.request_data, observation=obs_res_only,
+        )
+        monkeypatch.setattr(
+            res_owner,
+            "_brain_decision_cut",
+            lambda name: (_ for _ in ()).throw(LocalCrash()) if name == "after_reserve" else None,
+        )
+        with pytest.raises(LocalCrash):
+            res_owner.accept_pulse_brain_decision(
+                res_only_wait["pulse_key"],
+                decision_input=dec_in_res_only,
+                evidence_request=res_cand.request_raw,
+                at=now_at,
+            )
+        assert len(invocation_rows(res_owner, "BrainDecisionIntakeReserved.v1")) == 1
+        assert not invocation_rows(res_owner, "BrainDecisionAccepted.v1")
+        with sqlite3.connect(res_only_case["state_dir"] / "production.sqlite") as db:
+            db.row_factory = sqlite3.Row
+            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+                res_owner._validate_brain_journal_records(
+                    db,
+                    key="4" * 64,
+                    logical_identity="logical:f02-after-reserved-revise",
+                    journey_id=res_cand.journey_id,
+                    completed_sha256="5" * 64,
+                    directive_version=2,
+                    directive_sha256="6" * 64,
+                )
+        return
+
+    if scenario in ("APPROVE_DIRECTIVE", "HOLD", "STOP"):
+        # 3) Terminal predecessors (APPROVE_DIRECTIVE, HOLD, STOP) deny successor versions.
+        term_verdict = scenario
         t_case = _make_r1_journey_case(tmp_path / f"f02-term-{term_verdict.lower()}", monkeypatch)
         t_media = _make_r1_local_media_inputs(
             tmp_path / f"f02-term-{term_verdict.lower()}",
@@ -3721,154 +3730,158 @@ def test_r2_f02_revision_custody_lineage_and_manual_row_preservation(tmp_path, m
                     directive_version=2,
                     directive_sha256="9" * 64,
                 )
+        return
 
-    # 4) Committed REVISE chain: forward distinct version permitted, same/backwards/same-digest denied,
-    #    and older committed REVISE remains readable after a valid terminal successor!
-    chain_case = _make_r1_journey_case(tmp_path / "f02-chain", monkeypatch)
-    chain_media = _make_r1_local_media_inputs(
-        tmp_path / "f02-chain",
-        journey_id=chain_case["journey_id"],
-        source_sha=chain_case["source_sha"],
-        pulse_grant=chain_case["pulse_grant"],
-    )
-    chain_wait = attended_worker.run_local_production_journey(**{**chain_case["kwargs"], **chain_media})
-    v1_key = chain_wait["pulse_key"]
-    c_owner, c_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-        state_dir=chain_case["state_dir"],
-        authorization_ref=chain_case["pulse_grant"].authorization_ref,
-        pulse_key=v1_key,
-    )
-    v1_obs = _r2_mint_verified_observation(
-        monkeypatch, req_data=c_cand.request_data, decision="REVISE", rationale="Revise v1 to v2.",
-    )
-    _, v1_in = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
-        c_cand.request_data, observation=v1_obs,
-    )
-    v1_committed = c_owner.accept_pulse_brain_decision(
-        v1_key, decision_input=v1_in, evidence_request=c_cand.request_raw, at=now_at,
-    )
-    assert v1_committed.status == "BRAIN_REVISION_REQUESTED"
-    v1_res_row = invocation_rows(c_owner, "BrainDecisionIntakeReserved.v1")[0]
-    v1_acc_row = invocation_rows(c_owner, "BrainDecisionAccepted.v1")[0]
+    if scenario == "revision-chain":
+        # 4) Committed REVISE chain: forward distinct version permitted, same/backwards/same-digest denied,
+        #    and older committed REVISE remains readable after a valid terminal successor!
+        chain_case = _make_r1_journey_case(tmp_path / "f02-chain", monkeypatch)
+        chain_media = _make_r1_local_media_inputs(
+            tmp_path / "f02-chain",
+            journey_id=chain_case["journey_id"],
+            source_sha=chain_case["source_sha"],
+            pulse_grant=chain_case["pulse_grant"],
+        )
+        chain_wait = attended_worker.run_local_production_journey(**{**chain_case["kwargs"], **chain_media})
+        v1_key = chain_wait["pulse_key"]
+        c_owner, c_cand = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=chain_case["state_dir"],
+            authorization_ref=chain_case["pulse_grant"].authorization_ref,
+            pulse_key=v1_key,
+        )
+        v1_obs = _r2_mint_verified_observation(
+            monkeypatch, req_data=c_cand.request_data, decision="REVISE", rationale="Revise v1 to v2.",
+        )
+        _, v1_in = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+            c_cand.request_data, observation=v1_obs,
+        )
+        v1_committed = c_owner.accept_pulse_brain_decision(
+            v1_key, decision_input=v1_in, evidence_request=c_cand.request_raw, at=now_at,
+        )
+        assert v1_committed.status == "BRAIN_REVISION_REQUESTED"
+        v1_res_row = invocation_rows(c_owner, "BrainDecisionIntakeReserved.v1")[0]
+        v1_acc_row = invocation_rows(c_owner, "BrainDecisionAccepted.v1")[0]
 
-    def _insert_paired_version(db, *, key, logical_identity, directive_version, directive_sha256,
-                               decision_val, decision_id, event_id, accepted_state):
-        res_body = {k: v for k, v in v1_res_row.items() if k != "record_sha256"}
-        res_body.update({
-            "completed_sha256": "c" * 64,
-            "logical_identity": logical_identity,
-            "directive_version": directive_version,
-            "directive_sha256": directive_sha256,
-            "decision": decision_val,
-            "decision_id": decision_id,
-            "event_id": event_id,
-        })
-        res_sha = digest(res_body)
-        res_full = {**res_body, "record_sha256": res_sha}
-        db.execute(
-            "INSERT INTO journal(key,kind,body) VALUES (?,?,?)",
-            (key, "BrainDecisionIntakeReserved.v1", canonical_bytes(res_full).decode("utf-8")),
-        )
-        res_seq = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-        acc_body = {k: v for k, v in v1_acc_row.items() if k not in ("record_sha256", "revision_route")}
-        acc_body.update({
-            "completed_sha256": "c" * 64,
-            "logical_identity": logical_identity,
-            "directive_version": directive_version,
-            "directive_sha256": directive_sha256,
-            "reserved_seq": res_seq,
-            "reserved_record_sha256": res_sha,
-            "decision": decision_val,
-            "decision_id": decision_id,
-            "event_id": event_id,
-            "accepted_state": accepted_state,
-            "rationale": f"Chain {decision_val} v{directive_version}.",
-        })
-        if decision_val == "REVISE":
-            acc_body["revision_route"] = dict(v1_acc_row["revision_route"])
-        acc_full = {**acc_body, "record_sha256": digest(acc_body)}
-        db.execute(
-            "INSERT INTO journal(key,kind,body) VALUES (?,?,?)",
-            (key, "BrainDecisionAccepted.v1", canonical_bytes(acc_full).decode("utf-8")),
-        )
-
-    # Same version or same directive digest after committed REVISE is denied.
-    with sqlite3.connect(chain_case["state_dir"] / "production.sqlite") as db:
-        db.row_factory = sqlite3.Row
-        for bad_ver, bad_hash in (
-            (1, "a" * 64),  # same version
-            (2, c_cand.directive_sha256),  # same directive digest
-        ):
-            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
-                c_owner._validate_brain_journal_records(
-                    db,
-                    key="d" * 64,
-                    logical_identity="logical:" + "d" * 64,
-                    journey_id=c_cand.journey_id,
-                    completed_sha256="c" * 64,
-                    directive_version=bad_ver,
-                    directive_sha256=bad_hash,
-                )
-        # Valid v2 committed REVISE -> then check backwards version (v1) and same version (v2) denied,
-        # forward v3 permitted!
-        _insert_paired_version(
-            db,
-            key="e" * 64,
-            logical_identity="logical:" + "e" * 64,
-            directive_version=2,
-            directive_sha256="2" * 64,
-            decision_val="REVISE",
-            decision_id="decision:chain-v2",
-            event_id="event:brain-revise-v2",
-            accepted_state="HOLD",
-        )
-        for bad_ver, bad_hash in (
-            (1, "3" * 64),  # backwards version!
-            (2, "3" * 64),  # same version!
-            (3, c_cand.directive_sha256),  # reusing v1 digest!
-            (3, "2" * 64),  # reusing v2 digest!
-        ):
-            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
-                c_owner._validate_brain_journal_records(
-                    db,
-                    key="f" * 64,
-                    logical_identity="logical:" + "f" * 64,
-                    journey_id=c_cand.journey_id,
-                    completed_sha256="c" * 64,
-                    directive_version=bad_ver,
-                    directive_sha256=bad_hash,
-                )
-        # Valid v3 terminal APPROVE_DIRECTIVE successor.
-        _insert_paired_version(
-            db,
-            key="f" * 64,
-            logical_identity="logical:" + "f" * 64,
-            directive_version=3,
-            directive_sha256="3" * 64,
-            decision_val="APPROVE_DIRECTIVE",
-            decision_id="decision:chain-v3",
-            event_id="event:brain-accepted-v3",
-            accepted_state="READY_FOR_HUMAN_RELEASE",
-        )
-        # v4 after terminal v3 MUST be denied.
-        with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
-            c_owner._validate_brain_journal_records(
-                db,
-                key="0" * 64,
-                logical_identity="logical:" + "0" * 64,
-                journey_id=c_cand.journey_id,
-                completed_sha256="c" * 64,
-                directive_version=4,
-                directive_sha256="4" * 64,
+        def _insert_paired_version(db, *, key, logical_identity, directive_version, directive_sha256,
+                                   decision_val, decision_id, event_id, accepted_state):
+            res_body = {k: v for k, v in v1_res_row.items() if k != "record_sha256"}
+            res_body.update({
+                "completed_sha256": "c" * 64,
+                "logical_identity": logical_identity,
+                "directive_version": directive_version,
+                "directive_sha256": directive_sha256,
+                "decision": decision_val,
+                "decision_id": decision_id,
+                "event_id": event_id,
+            })
+            res_sha = digest(res_body)
+            res_full = {**res_body, "record_sha256": res_sha}
+            db.execute(
+                "INSERT INTO journal(key,kind,body) VALUES (?,?,?)",
+                (key, "BrainDecisionIntakeReserved.v1", canonical_bytes(res_full).decode("utf-8")),
+            )
+            res_seq = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            acc_body = {k: v for k, v in v1_acc_row.items() if k not in ("record_sha256", "revision_route")}
+            acc_body.update({
+                "completed_sha256": "c" * 64,
+                "logical_identity": logical_identity,
+                "directive_version": directive_version,
+                "directive_sha256": directive_sha256,
+                "reserved_seq": res_seq,
+                "reserved_record_sha256": res_sha,
+                "decision": decision_val,
+                "decision_id": decision_id,
+                "event_id": event_id,
+                "accepted_state": accepted_state,
+                "rationale": f"Chain {decision_val} v{directive_version}.",
+            })
+            if decision_val == "REVISE":
+                acc_body["revision_route"] = dict(v1_acc_row["revision_route"])
+            acc_full = {**acc_body, "record_sha256": digest(acc_body)}
+            db.execute(
+                "INSERT INTO journal(key,kind,body) VALUES (?,?,?)",
+                (key, "BrainDecisionAccepted.v1", canonical_bytes(acc_full).decode("utf-8")),
             )
 
-    # Older committed REVISE (v1) remains readable after valid terminal v3 successor!
-    reopened_v1 = c_owner.inspect_pulse_brain_decision(v1_key)
-    assert reopened_v1.status == "BRAIN_REVISION_REQUESTED"
-    assert reopened_v1.journal_seq == v1_committed.journal_seq
-    assert reopened_v1.decision_sha256 == v1_committed.decision_sha256
-    assert reopened_v1.local_correlation == v1_committed.local_correlation
+        # Same version or same directive digest after committed REVISE is denied.
+        with sqlite3.connect(chain_case["state_dir"] / "production.sqlite") as db:
+            db.row_factory = sqlite3.Row
+            for bad_ver, bad_hash in (
+                (1, "a" * 64),  # same version
+                (2, c_cand.directive_sha256),  # same directive digest
+            ):
+                with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+                    c_owner._validate_brain_journal_records(
+                        db,
+                        key="d" * 64,
+                        logical_identity="logical:" + "d" * 64,
+                        journey_id=c_cand.journey_id,
+                        completed_sha256="c" * 64,
+                        directive_version=bad_ver,
+                        directive_sha256=bad_hash,
+                    )
+            # Valid v2 committed REVISE -> then check backwards version (v1) and same version (v2) denied,
+            # forward v3 permitted!
+            _insert_paired_version(
+                db,
+                key="e" * 64,
+                logical_identity="logical:" + "e" * 64,
+                directive_version=2,
+                directive_sha256="2" * 64,
+                decision_val="REVISE",
+                decision_id="decision:chain-v2",
+                event_id="event:brain-revise-v2",
+                accepted_state="HOLD",
+            )
+            for bad_ver, bad_hash in (
+                (1, "3" * 64),  # backwards version!
+                (2, "3" * 64),  # same version!
+                (3, c_cand.directive_sha256),  # reusing v1 digest!
+                (3, "2" * 64),  # reusing v2 digest!
+            ):
+                with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+                    c_owner._validate_brain_journal_records(
+                        db,
+                        key="f" * 64,
+                        logical_identity="logical:" + "f" * 64,
+                        journey_id=c_cand.journey_id,
+                        completed_sha256="c" * 64,
+                        directive_version=bad_ver,
+                        directive_sha256=bad_hash,
+                    )
+            # Valid v3 terminal APPROVE_DIRECTIVE successor.
+            _insert_paired_version(
+                db,
+                key="f" * 64,
+                logical_identity="logical:" + "f" * 64,
+                directive_version=3,
+                directive_sha256="3" * 64,
+                decision_val="APPROVE_DIRECTIVE",
+                decision_id="decision:chain-v3",
+                event_id="event:brain-accepted-v3",
+                accepted_state="READY_FOR_HUMAN_RELEASE",
+            )
+            # v4 after terminal v3 MUST be denied.
+            with pytest.raises(OrchestrationError, match="BRAIN_DECISION_CONFLICT"):
+                c_owner._validate_brain_journal_records(
+                    db,
+                    key="0" * 64,
+                    logical_identity="logical:" + "0" * 64,
+                    journey_id=c_cand.journey_id,
+                    completed_sha256="c" * 64,
+                    directive_version=4,
+                    directive_sha256="4" * 64,
+                )
 
+        # Older committed REVISE (v1) remains readable after valid terminal v3 successor!
+        reopened_v1 = c_owner.inspect_pulse_brain_decision(v1_key)
+        assert reopened_v1.status == "BRAIN_REVISION_REQUESTED"
+        assert reopened_v1.journal_seq == v1_committed.journal_seq
+        assert reopened_v1.decision_sha256 == v1_committed.decision_sha256
+        assert reopened_v1.local_correlation == v1_committed.local_correlation
+        return
+
+    assert scenario == "historical"
     # 5) Historical incomplete WAKEHUB_CORRELATED_LOCAL row (no local_correlation) is preserved as unproven
     #    on readback and never rewritten on replay.
     hist_case = _make_r1_journey_case(tmp_path / "f02-hist", monkeypatch)
