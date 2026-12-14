@@ -286,25 +286,25 @@ class Journal:
         return cls.open(path, journal_id=journal_id, source_sha=source_sha)
 
     @classmethod
-    def open(cls, path: str, *, journal_id: str, source_sha: str, checkpoint=None):
+    def open(cls, path: str, *, journal_id: str, source_sha: str, checkpoint=None, checkpoints=()):
         journal = cls(_path(path), journal_id, source_sha, checkpoint)
-        journal.inspect()
+        journal.inspect(checkpoints=checkpoints)
         return journal
 
-    def inspect(self):
+    def inspect(self, *, checkpoints=()):
         """Idempotent read-only verified replay; never initializes storage."""
         conn = None
         try:
             conn = _connect(_path(self.path), "ro")
             conn.execute("BEGIN")
-            return self._verify(conn)
+            return self._verify(conn, checkpoints=checkpoints)
         except (sqlite3.Error, OSError):
             raise JournalHold("MISSING_OR_CORRUPT_JOURNAL") from None
         finally:
             if conn is not None:
                 conn.close()
 
-    def _verify(self, conn):
+    def _verify(self, conn, *, checkpoints=()):
         _need(_ref(self.journal_id) and _sha(self.source_sha, 40), "INVALID_JOURNAL_IDENTITY")
         _need(conn.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID
               and conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION, "FOREIGN_OR_VERSIONED_JOURNAL")
@@ -320,15 +320,19 @@ class Journal:
         records, journeys, intents, owner_pins, evidence_pins, owners = [], {}, {}, {}, {}, set()
         rows = conn.execute("SELECT * FROM records ORDER BY position LIMIT ?", (MAX_RECORDS + 1,)).fetchall()
         _need(len(rows) <= MAX_RECORDS, "JOURNAL_BOUND_EXCEEDED")
-        anchor_seen = self.anchor is None
-        if self.anchor is not None:
-            a = self.anchor
+        # All caller-retained checkpoints describe prefixes of this one
+        # verified read transaction. The journal's own anchor stays pinned
+        # for subsequent independent reads and write transactions.
+        anchors = {}
+        for a in (*checkpoints, *((self.anchor,) if self.anchor is not None else ())):
             _need(type(a) is Checkpoint and a.journal_id == self.journal_id and a.source_sha == self.source_sha
                   and type(a.position) is int and a.position >= 0 and _sha(a.sha256)
                   and type(a.generation) is int and a.generation >= 0, "INVALID_CHECKPOINT")
-            if a.position == 0:
-                _need(a.sha256 == genesis and a.generation == 0, "CHECKPOINT_MISMATCH")
-                anchor_seen = True
+            _need(a.position not in anchors or anchors[a.position] == a, "CHECKPOINT_MISMATCH")
+            anchors[a.position] = a
+        zero = anchors.pop(0, None)
+        if zero is not None:
+            _need(zero.sha256 == genesis and zero.generation == 0, "CHECKPOINT_MISMATCH")
         for row in rows:
             try:
                 r = Record(*row[:8], row[8].encode("ascii"), *row[9:])
@@ -424,13 +428,13 @@ class Journal:
                     journeys[r.journey_id] = [*prior, r]
                 records.append(r)
                 previous, last_at = r.sha256, r.at
-                if self.anchor is not None and r.position == self.anchor.position:
-                    _need(r.sha256 == self.anchor.sha256 and generation == self.anchor.generation, "CHECKPOINT_MISMATCH")
-                    anchor_seen = True
+                a = anchors.pop(r.position, None)
+                if a is not None:
+                    _need(r.sha256 == a.sha256 and generation == a.generation, "CHECKPOINT_MISMATCH")
             except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError):
                 # Keep our diagnostic, but never reflect attacker-supplied text.
                 raise JournalHold("INVALID_OR_CORRUPT_RECORD") from None
-        _need(anchor_seen, "ROLLED_BACK_OR_TRUNCATED_JOURNAL")
+        _need(not anchors, "ROLLED_BACK_OR_TRUNCATED_JOURNAL")
         _need(conn.execute("SELECT journey_id,position FROM journeys ORDER BY journey_id").fetchall() ==
               sorted((key, values[0].position) for key, values in journeys.items()), "JOURNEY_INDEX_MISMATCH")
         _need(conn.execute("SELECT semantic_sha256,effect_key,journey_id,position FROM intents ORDER BY semantic_sha256").fetchall() ==

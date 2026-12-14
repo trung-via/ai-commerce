@@ -343,15 +343,15 @@ def _step(name):
 def _anchor(root, journal):
     checkpoints = sorted(root.glob("checkpoint-*.json"))
     _need(len(checkpoints) <= 64, "CHECKPOINT_LIMIT")
-    checkpoint = None
+    items = []
     for path in checkpoints:
         _need(re.fullmatch(r"checkpoint-[0-9]{6}\.json", path.name) is not None, "CHECKPOINT_INVALID")
         item = Checkpoint(**_json(path))
         _need(path.name == f"checkpoint-{item.position:06d}.json", "CHECKPOINT_INVALID")
-        Journal.open(journal.path, journal_id=journal.journal_id, source_sha=journal.source_sha, checkpoint=item)
-        checkpoint = item
-    _need(checkpoint is not None, "CHECKPOINT_MISSING")
-    return Journal.open(journal.path, journal_id=journal.journal_id, source_sha=journal.source_sha, checkpoint=checkpoint)
+        items.append(item)
+    _need(bool(items), "CHECKPOINT_MISSING")
+    return Journal.open(journal.path, journal_id=journal.journal_id, source_sha=journal.source_sha,
+                        checkpoint=items[-1], checkpoints=tuple(items[:-1]))
 
 
 def _checkpoint(root, journal):
