@@ -44,6 +44,9 @@ TOOL = "tool:a06-e01-offline-local-stills"
 PARAMETERS = {"width": 64, "height": 96, "fps": 12, "frames": 3, "silence": False}
 MAX_ASSET_BYTES = 4 * 1024 * 1024
 MAX_TREE_BYTES = 32 * 1024 * 1024
+_PATH_AMBIGUOUS_CHAR = re.compile(r"[\x00-\x1f:<>|?*]")
+_PATH_DEVICES = frozenset({"CON", "PRN", "AUX", "NUL", *("COM" + str(n) for n in range(10)),
+                          *("LPT" + str(n) for n in range(10))})
 
 
 class WorkerHold(ValueError):
@@ -63,14 +66,12 @@ def _local(value, *, directory=False, missing=False, under=None):
     path = Path(value)
     _need(path.is_absolute(), "ABSOLUTE_PATH_REQUIRED")
     pieces = normalized.split("/")
-    devices = {"CON", "PRN", "AUX", "NUL", *("COM" + str(n) for n in range(10)),
-               *("LPT" + str(n) for n in range(10))}
     for i, piece in enumerate(pieces):
         if i == 0 and re.fullmatch(r"[A-Za-z]:", piece):
             continue
         _need(piece not in {".", ".."} and not piece.endswith((" ", "."))
-              and not any(ord(c) < 32 or c in ':<>|?*' for c in piece), "PATH_AMBIGUITY_DENIED")
-        _need(piece.split(".")[0].upper() not in devices, "DEVICE_PATH_DENIED")
+              and _PATH_AMBIGUOUS_CHAR.search(piece) is None, "PATH_AMBIGUITY_DENIED")
+        _need(piece.split(".")[0].upper() not in _PATH_DEVICES, "DEVICE_PATH_DENIED")
     # One nofollow observation per path supplies existence, reparse and type.
     # Keep explicit link/junction checks and all ancestor checks; do not
     # reuse metadata across calls or source-stream custody boundaries.

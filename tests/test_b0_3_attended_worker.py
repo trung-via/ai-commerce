@@ -108,6 +108,27 @@ def test_local_existing_path_uses_nofollow_metadata_without_redundant_probes(sou
             worker._local(str(module), under=root / "other")
 
 
+def test_local_compiled_path_predicate_matches_legacy_and_rejects_before_io(source_tree, monkeypatch):
+    root, module = source_tree
+    for value in ("", *map(chr, range(256)), "\u0100", "\u1ebf", "\U0001f600", "normal.txt"):
+        assert bool(worker._PATH_AMBIGUOUS_CHAR.search(value)) == any(
+            ord(c) < 32 or c in ':<>|?*' for c in value)
+    assert worker._local(str(module), under=root) == module
+    def no_io(*args, **kwargs):
+        pytest.fail("ambiguous or device path reached filesystem metadata")
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", no_io)
+        for char in (*map(chr, range(1, 32)), *':<>|?*'):
+            with pytest.raises(worker.WorkerHold, match="^PATH_AMBIGUITY_DENIED$"):
+                worker._local(str(root / ("bad" + char + "name")))
+        for name in ("con.txt", "COM0.py", "lpt9", "NUL.txt", "aux", "PRN"):
+            with pytest.raises(worker.WorkerHold, match="^DEVICE_PATH_DENIED$"):
+                worker._local(str(root / name))
+        for name in ("bad.", "bad "):
+            with pytest.raises(worker.WorkerHold, match="^PATH_AMBIGUITY_DENIED$"):
+                worker._local(str(root / name))
+
+
 def test_runtime_hash_current_sources_match_legacy_digest(record_property):
     root = Path(worker.__file__).parent.parent
     files = sorted(root.rglob("*.py"))
