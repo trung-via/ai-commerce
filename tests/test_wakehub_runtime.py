@@ -21749,6 +21749,77 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     assert cdp_state["click_count"] == 9
     assert not (a10_state_dir / "m00-partial-capture" / "brief.json").exists()
 
+    # AC5: the actual outbox returns RETRY_SAFE after pre-invocation input
+    # failure. Do not close M00 until the existing bounded consumer retry.
+    _register_owner_job("m00-consumer-retry", "cyc-consumer-retry", "Synthetic A03 input outage")
+    real_verified_input = ProductionPipelineOrchestrator._verified_input
+    retry_keys = []
+    retry_invokes = []
+
+    def unavailable_consumer_input(self, completed):
+        if self._grant().job_id == "m00-consumer-retry":
+            retry_keys.append(completed.spec.idempotency_key)
+            if len(retry_keys) == 1:
+                raise OSError("synthetic pre-invocation input outage")
+        return real_verified_input(self, completed)
+
+    def count_retry_invoke(self, *args, **kwargs):
+        if self._grant().job_id == "m00-consumer-retry":
+            retry_invokes.append(1)
+        return real_invoke(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ProductionPipelineOrchestrator, "_verified_input", unavailable_consumer_input)
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", count_retry_invoke)
+        pending = r._run_project_wake(make_chrome(), owned_health)
+        assert (pending.status, pending.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED")
+        assert cdp_state["click_count"] == 10 and not retry_invokes
+        retry_dir = a10_state_dir / "m00-consumer-retry"
+        retry_receipt = (retry_dir / "research_receipt.json").read_bytes()
+        retry_brief = (retry_dir / "brief.json").read_bytes()
+        with closing(sqlite3.connect(prod_state_dir / "production.sqlite")) as db:
+            assert db.execute("SELECT state,attempts,witness FROM outbox WHERE key=?", (retry_keys[0],)).fetchone() == ("RETRY_SAFE", 1, None)
+        recovered = r._run_project_wake(make_chrome(), absent_health)
+        assert (recovered.status, recovered.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+        assert retry_invokes == [1] and cdp_state["click_count"] == 10
+        assert len(set(retry_keys)) == 1
+        assert (retry_dir / "research_receipt.json").read_bytes() == retry_receipt
+        assert (retry_dir / "brief.json").read_bytes() == retry_brief
+        checked_brief = json.loads(retry_brief)
+        assert store.load_brief(brief_digest(checked_brief)) == checked_brief
+        with closing(sqlite3.connect(prod_state_dir / "production.sqlite")) as db:
+            assert db.execute("SELECT state,attempts FROM outbox WHERE key=?", (retry_keys[0],)).fetchone() == ("SUCCESS", 2)
+
+    # AC8: a failure AFTER invocation is ambiguous, not retry-safe. Preserve
+    # producer success and original outbox UNKNOWN; do not invoke again.
+    _register_owner_job("m00-consumer-unknown", "cyc-consumer-unknown", "Synthetic A03 unresolved result")
+    unknown_keys = []
+
+    def unresolved_consumer(self, completed, raw):
+        if self._grant().job_id == "m00-consumer-unknown":
+            unknown_keys.append(completed.spec.idempotency_key)
+            real_invoke(self, completed, raw)
+            raise RuntimeError("synthetic lost A03 result")
+        return real_invoke(self, completed, raw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", unresolved_consumer)
+        unknown = r._run_project_wake(make_chrome(), owned_health)
+        assert (unknown.status, unknown.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_CONSUMER_UNKNOWN")
+        assert cdp_state["click_count"] == 11 and len(unknown_keys) == 1
+        unknown_dir = a10_state_dir / "m00-consumer-unknown"
+        unknown_brief = json.loads((unknown_dir / "brief.json").read_bytes())
+        assert store.load_brief(brief_digest(unknown_brief)) == unknown_brief
+        r._run_project_wake(make_chrome(), absent_health)
+        assert len(unknown_keys) == 1 and cdp_state["click_count"] == 11
+        with closing(sqlite3.connect(prod_state_dir / "production.sqlite")) as db:
+            assert db.execute("SELECT state,attempts,witness FROM outbox WHERE key=?", (unknown_keys[0],)).fetchone() == ("UNKNOWN", 1, None)
+    # Existing live lease is still pending; UNKNOWN/FAILED are not retry states.
+    for status in ("PENDING", "RUNNING", "RETRY_SAFE", "UNKNOWN", "FAILED"):
+        expected = ("A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED" if status in ("PENDING", "RUNNING", "RETRY_SAFE")
+                    else "A10_RESEARCH_CONSUMER_" + status)
+        assert r._a10_research_downstream_code({"reason": "A03_BRIEF_CREATED"}, SimpleNamespace(status=status)) == expected
+
     # AC5: Wrong reservation in assistant reply is typed error and never closes as success.
     _register_owner_job("m00-badres", "cyc-badres", "Discover synthetic bad reservation")
     plan["by_job"]["m00-badres"] = "WRONG_RESERVATION"

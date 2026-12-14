@@ -11322,6 +11322,10 @@ def _a10_research_downstream_code(producer_result: dict, dispatch_result) -> str
     ) and dispatch_result is None:
         return "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
     if reason == "A03_BRIEF_CREATED":
+        # The existing outbox owns its bounded retry and lease.  Keep M00
+        # custody open for nonterminal states; UNKNOWN is never replayed.
+        if dispatch_result is not None and dispatch_result.status in ("PENDING", "RETRY_SAFE", "RUNNING"):
+            return "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
         if dispatch_result is not None and dispatch_result.status == "SUCCESS":
             return "A10_RESEARCH_A03_ACCEPTED"
         status = dispatch_result.status if dispatch_result is not None else "UNKNOWN"
