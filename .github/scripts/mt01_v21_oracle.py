@@ -191,11 +191,15 @@ def _independent_baseline_manifest_dependency_order(paths, repo, base_sha):
     Cycles, duplicate source ownership, malformed data fail closed.
     """
     docs = {}
+    raw_by_path = {}
     owners = {}
     for path in paths:
         raw = _git(repo, "show", f"{base_sha}:{path}")
         if len(raw) > 32768:
             raise ValueError("BASELINE_OWNER_MANIFEST_UNAVAILABLE")
+        # The exact Git base is immutable. Retain these bounded bytes only
+        # for this invocation; admission still compares the live worktree.
+        raw_by_path[path] = raw
         try:
             item = json.loads(raw.decode("utf-8-sig"))
         except (ValueError, UnicodeError) as exc:
@@ -225,7 +229,7 @@ def _independent_baseline_manifest_dependency_order(paths, repo, base_sha):
         next_path = ready[0]
         pending.remove(next_path)
         resolved.append(next_path)
-    return tuple(resolved)
+    return tuple(resolved), raw_by_path
 
 
 def trusted_baseline_manifest_groups(*, repo: Path, base_sha: str,
@@ -245,14 +249,14 @@ def trusted_baseline_manifest_groups(*, repo: Path, base_sha: str,
     paths = sorted(p for p in base_paths if p.startswith("work_items/mt01-components/"))
     if len(paths) > 256:
         raise ValueError("BASELINE_OWNER_LIMIT")
-    paths = _independent_baseline_manifest_dependency_order(paths, repo, base_sha)
+    paths, raw_by_path = _independent_baseline_manifest_dependency_order(paths, repo, base_sha)
     accepted = []
     names = {g.name for g in base_groups}
     owned = {p for g in base_groups for p in _owned(g)}
     for path in paths:
         if not re.fullmatch(r"work_items/mt01-components/[a-z][a-z0-9_-]{1,63}\.json", path):
             raise ValueError("BASELINE_OWNER_BAD_MANIFEST_PATH")
-        raw = _git(repo, "show", f"{base_sha}:{path}")
+        raw = raw_by_path[path]
         target = repo / path
         if (len(raw) > 32768 or not target.is_file() or target.is_symlink()):
             raise ValueError("BASELINE_OWNER_MANIFEST_UNAVAILABLE")
