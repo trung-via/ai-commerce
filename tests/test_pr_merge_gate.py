@@ -2193,6 +2193,104 @@ def test_merge_gate_duplicate_or_missing_same_attempt_artifact_remains_blocked(g
             "WAIT_EVIDENCE", "V21_EXACT_RUN_WINDOWS_ARTIFACT_PROOF_MISSING")
         assert api.read_ids == []
 
+
+class _IntegratedTreeGitHub(_AttemptScopedGitHub):
+    """Exact Windows CI tested merge tree despite stale PR base metadata."""
+    tested_main = "d" * 40
+    tested_merge = "c" * 40
+    tree = "f" * 40
+
+    def __init__(self, gate, *, defect=None, later_drift=None, **kwargs):
+        super().__init__(gate, **kwargs)
+        self.defect = defect
+        self.later_drift = later_drift
+        self.live_main = "e" * 40 if later_drift else self.tested_main
+
+    def __call__(self, path, method="GET", body=None):
+        base = f"/repos/{self.repo}"
+        if path == f"{base}/branches/main":
+            return {"commit": {"sha": self.live_main}}
+        if path == f"{base}/pulls/{self.pr}":
+            pr = super().__call__(path, method, body)
+            pr["merge_commit_sha"] = self.tested_merge
+            return pr
+        if path == f"{base}/actions/runs/200/attempts/2":
+            result = super().__call__(path, method, body)
+            result["pull_requests"] = [{
+                "number": self.pr + 1 if self.defect == "foreign_pr" else self.pr,
+                "head": {"sha": self.head},
+                "base": {"sha": self.base},
+            }]
+            return result
+        if path == f"{base}/git/commits/{self.tested_merge}":
+            return {
+                "sha": self.tested_merge,
+                "tree": {"sha": "1" * 40 if self.defect == "tree" else self.tree},
+                "parents": [
+                    {"sha": self.tested_main},
+                    {"sha": "2" * 40 if self.defect == "parent" else self.head},
+                ],
+            }
+        if path == f"{base}/git/commits/{self.head}":
+            return {"sha": self.head, "tree": {"sha": self.tree}}
+        if path.startswith(f"{base}/compare/"):
+            older, newer = path.rsplit("/", 1)[-1].split("...")
+            file = "src/ai_commerce/product/identity.py"
+            if (older, newer) == (self.tested_main, self.live_main):
+                file = self.later_drift
+            if self.defect == "lineage" and (older, newer) == (self.tested_main, self.head):
+                return {"status": "diverged", "files": []}
+            return {
+                "status": "ahead", "ahead_by": 1, "behind_by": 0,
+                "total_commits": 1, "merge_base_commit": {"sha": older},
+                "files": [{"filename": file, "status": "modified"}],
+            }
+        return super().__call__(path, method, body)
+
+
+@pytest.mark.parametrize("later_drift", (None, ".github/scripts/pr-merge-gate.py"))
+def test_bao_r06_integrated_tree_reuses_exact_attempt(gate, monkeypatch, later_drift):
+    # This fixture models the actual #2301 closure, which does not execute
+    # merge-gate/minimum-test control tests. Shared tests are still rejected.
+    from ai_commerce.engineering.minimum_test import TestGroup
+
+    monkeypatch.setattr(gate, "approved_groups", lambda: (
+        TestGroup("original", ("tests/test_fixture_owner.py",), ("fixture.ac",),
+                  ("src/ai_commerce/product/identity.py",)),
+    ))
+    api = _IntegratedTreeGitHub(gate, later_drift=later_drift)
+    api.source_test_path = "tests/test_fixture_owner.py"
+    verdict = gate.verify_one(api, api.repo, api.pr)
+    assert (verdict.status, verdict.reason) == (
+        "READY_FOR_MERGE", "EXACT_INTEGRATED_WINDOWS_CI_VERIFIED")
+    assert verdict.verified_main == api.live_main
+    assert api.read_ids == [1001]
+    assert gate.process(api, api.repo, _approval_event(gate))[0]["status"] == "MERGED"
+    assert api.writes == [{"sha": api.head, "merge_method": "merge"}]
+
+
+@pytest.mark.parametrize("defect", ("foreign_pr", "tree", "parent", "lineage"))
+def test_bao_r06_integrated_tree_rejects_unproven_checkout(gate, defect):
+    api = _IntegratedTreeGitHub(gate, defect=defect)
+    assert gate.process(api, api.repo, _approval_event(gate))[0]["status"] == "WAIT_REBASE"
+    assert api.writes == []
+
+
+def test_bao_r06_integrated_tree_preserves_later_overlap_and_all_existing_gates(gate):
+    later = _IntegratedTreeGitHub(
+        gate, later_drift="src/ai_commerce/product/identity.py")
+    assert gate.verify_one(later, later.repo, later.pr).status == "WAIT_REBASE"
+    no_node = _IntegratedTreeGitHub(gate, nodes_ok=False)
+    assert gate.verify_one(no_node, no_node.repo, no_node.pr).status == "WAIT_EVIDENCE"
+    corrupt = _IntegratedTreeGitHub(gate)
+    corrupt.tampered_artifact = True
+    assert gate.verify_one(corrupt, corrupt.repo, corrupt.pr).status == "WAIT_EVIDENCE"
+    no_pass = _IntegratedTreeGitHub(gate)
+    no_pass.approval = False
+    assert gate.verify_one(no_pass, no_pass.repo, no_pass.pr).reason == "NO_ACTIVE_BRAIN_PASS"
+    assert not any(a.writes for a in (later, no_node, corrupt, no_pass))
+
+
 def test_710_g3_no_model_workflow_has_exact_protected_merge_review(gate):
     # Main review oracle is separate from candidate MT-01 impact mapping.
     path = ".github/workflows/ef02-antigravity-headless-preflight.yml"

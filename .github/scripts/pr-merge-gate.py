@@ -1257,6 +1257,83 @@ def unchanged_reviewed_delta(api: Callable[[str], Any], base: str,
     return signature(historical) == signature(pr_files)
 
 
+def verified_integrated_ci_tree(api: Callable[[str], Any], base: str,
+                                payload: bytes, *, head: str, proof_base: str,
+                                live_sha: str, number: int, attempt_info: dict,
+                                changed_files: list) -> bool:
+    """Reuse a validated exact-run receipt when stale PR base metadata lies.
+
+    Only ordinary PR CI, unchanged proof-producing controls, a historically
+    reviewed delta and a real tested merge tree equal to the candidate qualify.
+    Later main changes still require the existing noninterference proof.
+    The caller has already verified the complete receipt and job/attempt gates.
+    """
+    try:
+        links = attempt_info.get("pull_requests")
+        if not isinstance(links, list) or len(links) != 1:
+            return False
+        link = links[0]
+        if (link.get("number") != number or link.get("head", {}).get("sha") != head
+                or link.get("base", {}).get("sha") != proof_base):
+            return False
+        if any(
+            item["filename"].startswith((".github/", "src/ai_commerce/engineering/",
+                                         "scripts/", "config/"))
+            or item["filename"] in ("pyproject.toml", "requirements.txt", "setup.py",
+                                    "setup.cfg", "tox.ini", "pytest.ini")
+            or item["filename"].endswith("/conftest.py")
+            or item["filename"] == "conftest.py"
+            for item in changed_files
+        ):
+            return False
+        if not unchanged_reviewed_delta(api, base, proof_base, head, changed_files):
+            return False
+        # The same immutable ZIP has already passed validate_receipt_zip,
+        # including bounded size, unique names, plan and JUnit integrity.
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            name = next(n for n in archive.namelist()
+                        if n.rsplit("/", 1)[-1] == "evidence.json")
+            source = json.loads(archive.read(name))["source_sha"]
+        if not isinstance(source, str) or not SHA.fullmatch(source) or source == head:
+            return False
+        tested = api(f"{base}/git/commits/{source}")
+        candidate = api(f"{base}/git/commits/{head}")
+        if tested.get("sha") != source or candidate.get("sha") != head:
+            return False
+        tree = tested.get("tree", {}).get("sha")
+        if (not isinstance(tree, str) or not SHA.fullmatch(tree)
+                or candidate.get("tree", {}).get("sha") != tree):
+            return False
+        parents = tested.get("parents")
+        if not isinstance(parents, list) or len(parents) != 2:
+            return False
+        tested_main = parents[0].get("sha")
+        if (not isinstance(tested_main, str) or not SHA.fullmatch(tested_main)
+                or tested_main == head or parents[1].get("sha") != head):
+            return False
+
+        def forward(older, newer):
+            if older == newer:
+                return True
+            comparison = api(f"{base}/compare/{older}...{newer}")
+            return (
+                comparison.get("status") == "ahead"
+                and comparison.get("merge_base_commit", {}).get("sha") == older
+                and type(comparison.get("ahead_by")) is int
+                and comparison["ahead_by"] > 0
+                and comparison.get("behind_by") == 0
+                and comparison.get("total_commits") == comparison["ahead_by"]
+            )
+
+        if not forward(proof_base, tested_main) or not forward(tested_main, head):
+            return False
+        return (tested_main == live_sha or noninterfering_main_advance(
+            api, base, tested_main, live_sha, changed_files))
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, StopIteration,
+            zipfile.BadZipFile, urllib.error.URLError):
+        return False
+
+
 def verify_one(api: Callable[[str], Any], repository: str, number: int,
                *, event_head: str | None = None) -> Verdict:
     """Read-only preflight. All missing or stale evidence holds the merge."""
@@ -1293,6 +1370,7 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
         "ef02/candidate/")
     candidate_files = None
     original_proof_after_control_advance = False
+    integrated_ci_required = False
     live = api(f"{base}/branches/main")
     live_sha = live.get("commit", {}).get("sha")
     if proof_base != base_sha:
@@ -1312,17 +1390,25 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
         if not noninterfering_main_advance(api, base, proof_base, live_sha,
                                             candidate_files):
             if not original_candidate:
-                return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
-            if not noninterfering_ef02_proof_control_advance(
-                    api, base, proof_base, live_sha, candidate_files):
-                _ef02_proof_trace("MAIN_CONTROL_DRIFT_REJECTED")
-                return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
-            _ef02_proof_trace("MAIN_CONTROL_DRIFT_VERIFIED")
-            if not verified_ef02_candidate(api, repository, head,
-                                           candidate_files):
-                _ef02_proof_trace("MAIN_CONTROL_ORIGINAL_PROOF_REJECTED")
-                return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
-            original_proof_after_control_advance = True
+                # A stale base can include changes already present in HEAD
+                # and in the actual CI checkout. Do not waive proof: require
+                # the ordinary exact-attempt ZIP and tested-tree oracle below.
+                merge_pin = pr.get("merge_commit_sha")
+                if (proof_base != base_sha or not isinstance(merge_pin, str)
+                        or not SHA.fullmatch(merge_pin)):
+                    return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
+                integrated_ci_required = True
+            else:
+                if not noninterfering_ef02_proof_control_advance(
+                        api, base, proof_base, live_sha, candidate_files):
+                    _ef02_proof_trace("MAIN_CONTROL_DRIFT_REJECTED")
+                    return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
+                _ef02_proof_trace("MAIN_CONTROL_DRIFT_VERIFIED")
+                if not verified_ef02_candidate(api, repository, head,
+                                               candidate_files):
+                    _ef02_proof_trace("MAIN_CONTROL_ORIGINAL_PROOF_REJECTED")
+                    return Verdict("WAIT_REBASE", "BASE_MAIN_CHANGED", number, head)
+                original_proof_after_control_advance = True
     if pr.get("mergeable") is not True:
         return Verdict("WAIT_MERGEABILITY", "PR_NOT_MERGEABLE", number, head)
 
@@ -1436,8 +1522,16 @@ def verify_one(api: Callable[[str], Any], repository: str, number: int,
                 required_test_files=required_tests)
                 for eligible_base in dict.fromkeys((proof_base, base_sha))):
             return Verdict("WAIT_EVIDENCE", "V21_CONTENT_PROOF_INVALID", number, head, latest["id"])
-    return Verdict("READY_FOR_MERGE", "EXACT_HEAD_WINDOWS_CI_VERIFIED", number, head,
-                   latest["id"], verified_main=live_sha, verified_base=base_sha)
+        if integrated_ci_required and (
+                attempt is None or not verified_integrated_ci_tree(
+                    api, base, data, head=head, proof_base=proof_base,
+                    live_sha=live_sha, number=number, attempt_info=attempt_info,
+                    changed_files=changed_files)):
+            return Verdict("WAIT_REBASE", "INTEGRATED_CI_TREE_UNPROVEN", number, head,
+                           latest["id"])
+    return Verdict("READY_FOR_MERGE", "EXACT_INTEGRATED_WINDOWS_CI_VERIFIED"
+                   if integrated_ci_required else "EXACT_HEAD_WINDOWS_CI_VERIFIED",
+                   number, head, latest["id"], verified_main=live_sha, verified_base=base_sha)
 
 
 class GitHubAPI:
