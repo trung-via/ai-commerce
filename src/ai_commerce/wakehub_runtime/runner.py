@@ -11360,14 +11360,15 @@ def _commit_a10_research_result(
     except OrchestrationError as exc:
         return Result("UNKNOWN_EFFECT", _safe_code(exc, "A10_RESEARCH_RESULT_CONFLICT"),
                       _A10_RESEARCH_EVIDENCE, replayed=replayed)
-    # Persist and close WakeHub send reservation BEFORE downstream M01-M05/A03
-    # processing so a downstream failure or crash can never cause a second send.
-    _complete_project_wake(txn, packet, saved, outcome)
+    # The accepted receipt prevents another Send. Keep the frozen reservation
+    # discoverable until the downstream continuation returns an actual outcome.
     try:
         producer_result, dispatch_result = owner.continue_a10_research(cand.request_sha256)
         code = _a10_research_downstream_code(producer_result, dispatch_result)
     except Exception:
-        code = "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
+        return Result("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED",
+                      _A10_RESEARCH_EVIDENCE, replayed=replayed)
+    _complete_project_wake(txn, packet, saved, outcome)
     return Result("BRAIN_CORRELATED", code, _A10_RESEARCH_EVIDENCE, replayed=replayed)
 
 
@@ -11468,7 +11469,7 @@ def _reconcile_committed_a10_research_reservation(
     packet: ContinuityPacket,
     saved: _ProjectReservation,
 ):
-    """If M00 research result already committed durably, close SEND_RESERVED and resume downstream without re-send."""
+    """Resume from the durable M00 result, then close SEND_RESERVED without re-send."""
     if runtime is None or _PRODUCTION_RESEARCH_CONFIG not in runtime.raw or saved.phase != "SEND_RESERVED":
         return None
     if saved._withdrawn_scope is not None or saved.document is None or saved.payload_sha256 is None:
@@ -11482,16 +11483,17 @@ def _reconcile_committed_a10_research_reservation(
         return None
     owner, cand, receipt = found
     corr = receipt["local_correlation"]
+    try:
+        producer_result, dispatch_result = owner.continue_a10_research(cand.request_sha256)
+        code = _a10_research_downstream_code(producer_result, dispatch_result)
+    except Exception:
+        return Result("UNKNOWN_EFFECT", "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED",
+                      _A10_RESEARCH_EVIDENCE, replayed=True)
     _write_project_wake(
         txn,
         packet,
         replace(saved, phase="UI_TURN_OBSERVED", chat_url=corr["chat_url"], turn_ref=corr["turn_ref"]),
     )
-    try:
-        producer_result, dispatch_result = owner.continue_a10_research(cand.request_sha256)
-        code = _a10_research_downstream_code(producer_result, dispatch_result)
-    except Exception:
-        code = "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
     return Result("BRAIN_CORRELATED", code, _A10_RESEARCH_EVIDENCE, replayed=True)
 
 
@@ -11980,11 +11982,17 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     pulse_reconcile.append((frozen, saved))
 
         a10_reconcile = []
+        a10_downstream_pending = None
         if a10_research_configured and has_wakes:
             for frozen, saved, _ in a10_research_reservations(db, through):
                 committed = _reconcile_committed_a10_research_reservation(txn, runtime, frozen, saved)
                 if committed is not None:
-                    return committed
+                    if committed.code != "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED":
+                        return committed
+                    # Already accepted; never reopen its browser or block independent work.
+                    if a10_downstream_pending is None:
+                        a10_downstream_pending = committed
+                    continue
                 if health.code == "CHROME_OWNED":
                     a10_reconcile.append((frozen, saved))
 
@@ -11998,6 +12006,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 eligible.append((packet, None))
                 break
         if not eligible and not pulse_reconcile and not a10_reconcile:
+            if a10_downstream_pending is not None:
+                return a10_downstream_pending
             if not unfinished:
                 return waiting
             if all(saved.phase == "SEND_RESERVED" for saved in unfinished):
@@ -12023,7 +12033,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 options["attribution"] = {"decision_id": demand.decision_id, "obligation_key": demand.obligation_key}
             health = chrome.demand(txn, data, preflight, **options)
         if health.code != "CHROME_OWNED":
-            return first_failure or health
+            return a10_downstream_pending or first_failure or health
 
         def check_launch() -> None:
             _require(data["chrome"]["launch"] is None and not chrome_acquisition._clean_launch_pending(), _LAUNCH_UNKNOWN)
@@ -12080,7 +12090,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
             options["close_guard"] = close_guard
 
-        pulse_reconcile_outcome = None
+        pulse_reconcile_outcome = a10_downstream_pending
         for frozen, saved in (*pulse_reconcile, *a10_reconcile):
             reconciled = _reconcile_project_wake(
                 txn, adapter, frozen, saved, guard, selection=selection, runtime=runtime,

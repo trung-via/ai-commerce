@@ -21604,28 +21604,68 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     slow_brief = json.loads((a10_state_dir / "m00-slow" / "brief.json").read_bytes())
     assert store.load_brief(brief_digest(slow_brief)) == slow_brief
 
-    # AC5: Crash after accept_a10_research_result before _complete_project_wake / M05 -> next tick reconciles
-    #      from committed production.sqlite WITHOUT browser or re-send!
+    # AC5: Crash after A03 success but before _complete_project_wake -> next tick
+    #      reconciles the committed receipt and same outbox without browser or re-send!
     req_crash_sha, _ = _register_owner_job("m00-crash", "cyc-crash", "Discover synthetic crash recovery")
     plan["by_job"]["m00-crash"] = "COMPLETE"
-    real_complete_wake = r._complete_project_wake
+    real_invoke = ProductionPipelineOrchestrator._invoke_a03
+    invokes = []
+
+    def count_invoke(self, *args, **kwargs):
+        invokes.append(1)
+        return real_invoke(self, *args, **kwargs)
 
     def crash_before_close(*a, **k):
-        raise RuntimeError("synthetic crash after accept before wake close")
+        raise RuntimeError("synthetic crash after A03 before wake close")
 
     with monkeypatch.context() as mp:
-        mp.setattr(r, "_complete_project_wake", crash_before_close)
-        t_crash = r._run_project_wake(make_chrome(), owned_health)
-    assert t_crash.status == "UNKNOWN_EFFECT"
-    assert cdp_state["click_count"] == 4
-    assert not (a10_state_dir / "m00-crash" / "brief.json").exists()
+        mp.setattr(ProductionPipelineOrchestrator, "_invoke_a03", count_invoke)
+        with mp.context() as cut:
+            cut.setattr(r, "_complete_project_wake", crash_before_close)
+            t_crash = r._run_project_wake(make_chrome(), owned_health)
+        assert t_crash.status == "UNKNOWN_EFFECT"
+        assert cdp_state["click_count"] == 4
+        crash_brief = json.loads((a10_state_dir / "m00-crash" / "brief.json").read_bytes())
+        assert store.load_brief(brief_digest(crash_brief)) == crash_brief
 
-    # Next tick even with CHROME_ABSENT reconciles committed receipt -> closes SEND_RESERVED -> runs M05 -> A03!
-    t_rec = r._run_project_wake(make_chrome(), absent_health)
-    assert t_rec.status == "BRAIN_CORRELATED" and t_rec.code == "A10_RESEARCH_A03_ACCEPTED"
-    assert cdp_state["click_count"] == 4  # Zero re-send!
-    crash_brief = json.loads((a10_state_dir / "m00-crash" / "brief.json").read_bytes())
-    assert store.load_brief(brief_digest(crash_brief)) == crash_brief
+        # Recovery after A03 effect must reuse the same outbox witness.
+        t_rec = r._run_project_wake(make_chrome(), absent_health)
+        assert t_rec.status == "BRAIN_CORRELATED" and t_rec.code == "A10_RESEARCH_A03_ACCEPTED"
+        assert cdp_state["click_count"] == 4
+        assert invokes == [1]
+        assert store.load_brief(brief_digest(crash_brief)) == crash_brief
+
+    # AC5: Repeated downstream exception after durable M00 acceptance must leave
+    # recoverable custody, not monopolize the next tick or reopen its browser.
+    req_error_sha, _ = _register_owner_job("m00-downstream-error", "cyc-err", "Synthetic downstream fault")
+    real_continue = ProductionPipelineOrchestrator.continue_a10_research
+
+    def fail_downstream(self, request_sha256):
+        if request_sha256 == req_error_sha:
+            raise RuntimeError("synthetic unavailable downstream")
+        return real_continue(self, request_sha256)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ProductionPipelineOrchestrator, "continue_a10_research", fail_downstream)
+        t_error = r._run_project_wake(make_chrome(), owned_health)
+        assert t_error.status == "UNKNOWN_EFFECT" and t_error.code == "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
+        assert cdp_state["click_count"] == 5
+        assert (a10_state_dir / "m00-downstream-error" / "research_receipt.json").is_file()
+        assert not (a10_state_dir / "m00-downstream-error" / "brief.json").exists()
+        again = r._run_project_wake(make_chrome(), absent_health)
+        assert again.status == "UNKNOWN_EFFECT" and again.code == "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED"
+        assert cdp_state["click_count"] == 5
+
+        _register_owner_job("m00-error-independent", "cyc-err-ind", "Synthetic independent during fault")
+        independent = r._run_project_wake(make_chrome(), owned_health)
+        assert independent.status == "BRAIN_CORRELATED" and independent.code == "A10_RESEARCH_A03_ACCEPTED"
+        assert cdp_state["click_count"] == 6
+
+    recovered = r._run_project_wake(make_chrome(), absent_health)
+    assert recovered.status == "BRAIN_CORRELATED" and recovered.code == "A10_RESEARCH_A03_ACCEPTED"
+    assert cdp_state["click_count"] == 6
+    recovered_brief = json.loads((a10_state_dir / "m00-downstream-error" / "brief.json").read_bytes())
+    assert store.load_brief(brief_digest(recovered_brief)) == recovered_brief
 
     # AC5: Wrong reservation in assistant reply is typed error and never closes as success.
     _register_owner_job("m00-badres", "cyc-badres", "Discover synthetic bad reservation")
