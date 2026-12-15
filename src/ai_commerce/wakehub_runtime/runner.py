@@ -267,7 +267,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     # A10-M00-R4 bounded evidence readback with the integrated protected publisher.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "0a2112efa6a87cf94bf78dc835f3c8e246bb27b6"),
     # A10-M00-R5 exact original return readback.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "06e67678cb270b4fd50b6c592d7c765220d00848"),
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "6fe84c5777ea9ed318e2efb0470d564d49277dad"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -335,7 +335,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     # A10-M00-R4 bounded evidence readback with the integrated protected publisher.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "0a2112efa6a87cf94bf78dc835f3c8e246bb27b6"),
     # A10-M00-R5 exact original return readback.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "06e67678cb270b4fd50b6c592d7c765220d00848"),
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "6fe84c5777ea9ed318e2efb0470d564d49277dad"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

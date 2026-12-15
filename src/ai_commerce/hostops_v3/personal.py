@@ -11044,9 +11044,9 @@ def _validate_wakehub_operational_snapshot(receipt):
         original = snapshot["a10_research"]["original_return"]
         if original["decision_id"] is not None:
             required = {"execution_requests", "execution_source_events", "source_identities", "events",
-                        "decision_demands"}
+                        "decision_demands", "project_wakes"}
             if original["packet_id"] is not None:
-                required.update(("project_wakes", "continuity_packets"))
+                required.add("continuity_packets")
             if (any(journal["tables"][name] != "OBSERVED" for name in required)
                     or any(row["decision_id"] == original["decision_id"] and
                            (row["packet_id"], row["phase"]) != (original["packet_id"], original["phase"])

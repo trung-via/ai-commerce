@@ -2598,6 +2598,22 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         correlated["wakehub_snapshot"]["journal"]["tables"] = dict.fromkeys(hostops._WAKE_TABLES, "OBSERVED")
         correlated["wakehub_snapshot"]["a10_research"]["original_return"] = exact
         hostops._validate_wakehub_operational_snapshot(correlated)
+        no_reservation = copy.deepcopy(correlated)
+        journal = hostops._wake_journal_section("OBSERVED")
+        journal["tables"] = dict.fromkeys(hostops._WAKE_TABLES, "OBSERVED")
+        journal["tables"]["continuity_packets"] = "ABSENT"
+        no_reservation["wakehub_snapshot"]["journal"] = journal
+        no_reservation["wakehub_snapshot"]["a10_research"]["original_return"] = (
+            self.runtime._a10_return_observation("NO_RESERVATION", decision_id=exact["decision_id"]))
+        hostops._validate_wakehub_operational_snapshot(no_reservation)
+        for state in ("ABSENT", "UNSUPPORTED", "UNAVAILABLE"):
+            bad = copy.deepcopy(no_reservation)
+            bad["wakehub_snapshot"]["journal"]["tables"]["project_wakes"] = state
+            with self.assertRaises(hostops.Denied):
+                hostops._validate_wakehub_operational_snapshot(bad)
+            bad["wakehub_snapshot"]["a10_research"]["original_return"] = (
+                self.runtime._a10_return_observation("UNVERIFIED"))
+            hostops._validate_wakehub_operational_snapshot(bad)
         for change in (dict(phase="NOT_OBSERVED"), dict(phase="NO_RESERVATION"), dict(packet_id=None),
                        dict(decision_id="1" * 65), dict(reservation_id=True), dict(raw=self.SECRET),
                        dict(reason="PROJECT_POST_SEND_PAGE_MISSING"), dict(diagnostic="TAB_CLOSE"),
