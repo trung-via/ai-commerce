@@ -2080,97 +2080,134 @@ def test_w3a_pulse03_local_test_only_decision_accepts_once_and_reopens_idempoten
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
 
 
-def test_w3a_pulse03_negative_mismatches_invalid_bytes_tamper_unknown_and_revoked_auth(w2_pulse_case, monkeypatch):
+@pytest.mark.parametrize("scenario", ("input-rejection", "journal-damage"))
+def test_w3a_pulse03_negative_mismatches_invalid_bytes_tamper_unknown_and_revoked_auth(w2_pulse_case, monkeypatch, scenario):
     _w2_require_windows_media()
     import time
     from ai_commerce.production_orchestration.contracts import LocalBrainDecisionInput
     from ai_commerce.production_runtime import attended_worker, receipt as runtime_receipt
 
-    owner = w2_pulse_case["make_owner"]()
-    done = owner.complete_a04_pulse(**w2_pulse_case["call_kwargs"])
-    key = done.completed.spec.idempotency_key
-    req_raw = owner.build_pulse_brain_evidence_request(key)
-    req_data = runtime_receipt.parse_brain_review_evidence_request(req_raw)
-    now_at = int(time.time())
+    if scenario == "input-rejection":
+        owner = w2_pulse_case["make_owner"]()
+        done = owner.complete_a04_pulse(**w2_pulse_case["call_kwargs"])
+        key = done.completed.spec.idempotency_key
+        req_raw = owner.build_pulse_brain_evidence_request(key)
+        req_data = runtime_receipt.parse_brain_review_evidence_request(req_raw)
+        now_at = int(time.time())
 
-    # LocalBrainDecisionInput enforces TEST_ONLY label honesty.
-    valid_raw, _, valid_input = _w3a_make_test_only_decision_input(req_data)
-    with pytest.raises(OrchestrationError, match="TEST_ONLY_ORIGIN_LABEL_REQUIRED"):
-        LocalBrainDecisionInput(
-            decision_bytes=valid_raw,
-            origin_ref="local:unmarked-fixture",
-            origin_kind="TEST_ONLY",
-        )
-    with pytest.raises(OrchestrationError, match="TEST_ONLY_ORIGIN_LABEL_MISMATCH"):
-        LocalBrainDecisionInput(
-            decision_bytes=valid_raw,
-            origin_ref="TEST_ONLY:disguised-as-live",
-            origin_kind="LOCAL_CHATGPT_TRANSFER",
-        )
+        # LocalBrainDecisionInput enforces TEST_ONLY label honesty.
+        valid_raw, _, valid_input = _w3a_make_test_only_decision_input(req_data)
+        with pytest.raises(OrchestrationError, match="TEST_ONLY_ORIGIN_LABEL_REQUIRED"):
+            LocalBrainDecisionInput(
+                decision_bytes=valid_raw,
+                origin_ref="local:unmarked-fixture",
+                origin_kind="TEST_ONLY",
+            )
+        with pytest.raises(OrchestrationError, match="TEST_ONLY_ORIGIN_LABEL_MISMATCH"):
+            LocalBrainDecisionInput(
+                decision_bytes=valid_raw,
+                origin_ref="TEST_ONLY:disguised-as-live",
+                origin_kind="LOCAL_CHATGPT_TRANSFER",
+            )
 
-    cases = [
-        ("wrong-chat", {"input_chat_ref": "chat:wrong-other-chat"}, "BRAIN_CHAT_MISMATCH"),
-        ("fake-actor-human", {"actor": "HUMAN"}, "BRAIN_ACTOR_MISMATCH"),
-        ("non-human-evidence-type", {"evidence_type": "SYNTHETIC_FIXTURE"}, "BRAIN_ACTOR_MISMATCH"),
-        ("decision-revise", {"decision": "REVISE"}, "BRAIN_DECISION_NOT_APPROVED"),
-        ("decision-hold", {"decision": "HOLD"}, "BRAIN_DECISION_NOT_APPROVED"),
-        ("decision-stop", {"decision": "STOP"}, "BRAIN_DECISION_NOT_APPROVED"),
-        ("wrong-source", {"source_sha": "0" * 40}, "BRAIN_SOURCE_MISMATCH"),
-        ("wrong-journey", {"journey_id": "journey:" + "9" * 32}, "BRAIN_JOURNEY_MISMATCH"),
-        ("wrong-version", {"directive_version": 2}, "BRAIN_VERSION_MISMATCH"),
-        ("wrong-directive", {"directive_sha256": "0" * 64}, "BRAIN_DIRECTIVE_MISMATCH"),
-        ("wrong-scope", {"scope": {"action_class": "PUBLISH", "provider_ref": "provider:x",
-                                   "account_ref": "account:x", "surface": "surface:x", "asset_sha256": "a" * 64}},
-         "BRAIN_SCOPE_MISMATCH"),
-        ("wrong-receipt-ref", {"receipt_ref": "receipt:" + "0" * 64}, "BRAIN_RECEIPT_MISMATCH"),
-        ("wrong-request-sha", {"input_evidence_request_sha256": "0" * 64}, "BRAIN_EVIDENCE_REQUEST_MISMATCH"),
-    ]
-    for label, overrides, expected_reason in cases:
-        _, _, dec_input = _w3a_make_test_only_decision_input(req_data, **overrides)
-        res = owner.accept_pulse_brain_decision(
+        cases = [
+            ("wrong-chat", {"input_chat_ref": "chat:wrong-other-chat"}, "BRAIN_CHAT_MISMATCH"),
+            ("fake-actor-human", {"actor": "HUMAN"}, "BRAIN_ACTOR_MISMATCH"),
+            ("non-human-evidence-type", {"evidence_type": "SYNTHETIC_FIXTURE"}, "BRAIN_ACTOR_MISMATCH"),
+            ("decision-revise", {"decision": "REVISE"}, "BRAIN_DECISION_NOT_APPROVED"),
+            ("decision-hold", {"decision": "HOLD"}, "BRAIN_DECISION_NOT_APPROVED"),
+            ("decision-stop", {"decision": "STOP"}, "BRAIN_DECISION_NOT_APPROVED"),
+            ("wrong-source", {"source_sha": "0" * 40}, "BRAIN_SOURCE_MISMATCH"),
+            ("wrong-journey", {"journey_id": "journey:" + "9" * 32}, "BRAIN_JOURNEY_MISMATCH"),
+            ("wrong-version", {"directive_version": 2}, "BRAIN_VERSION_MISMATCH"),
+            ("wrong-directive", {"directive_sha256": "0" * 64}, "BRAIN_DIRECTIVE_MISMATCH"),
+            ("wrong-scope", {"scope": {"action_class": "PUBLISH", "provider_ref": "provider:x",
+                                       "account_ref": "account:x", "surface": "surface:x", "asset_sha256": "a" * 64}},
+             "BRAIN_SCOPE_MISMATCH"),
+            ("wrong-receipt-ref", {"receipt_ref": "receipt:" + "0" * 64}, "BRAIN_RECEIPT_MISMATCH"),
+            ("wrong-request-sha", {"input_evidence_request_sha256": "0" * 64}, "BRAIN_EVIDENCE_REQUEST_MISMATCH"),
+        ]
+        for label, overrides, expected_reason in cases:
+            _, _, dec_input = _w3a_make_test_only_decision_input(req_data, **overrides)
+            res = owner.accept_pulse_brain_decision(
+                key,
+                decision_input=dec_input,
+                evidence_request=req_raw,
+                at=now_at,
+            )
+            assert res.status == "HOLD" and res.accepted is False and res.state == "WAIT_BRAIN", (label, res)
+            assert res.reason == expected_reason, (label, res.reason, expected_reason)
+
+        # Changed raw bytes (trailing newline), tampered digest, and malformed JSON fail closed.
+        changed_bytes_res = owner.accept_pulse_brain_decision(
             key,
-            decision_input=dec_input,
+            decision_input=replace(valid_input, decision_bytes=valid_raw + b"\n"),
             evidence_request=req_raw,
             at=now_at,
         )
-        assert res.status == "HOLD" and res.accepted is False and res.state == "WAIT_BRAIN", (label, res)
-        assert res.reason == expected_reason, (label, res.reason, expected_reason)
+        assert changed_bytes_res.status == "HOLD" and changed_bytes_res.reason == "BRAIN_DECISION_BYTES_MISMATCH"
 
-    # Changed raw bytes (trailing newline), tampered digest, and malformed JSON fail closed.
-    changed_bytes_res = owner.accept_pulse_brain_decision(
-        key,
-        decision_input=replace(valid_input, decision_bytes=valid_raw + b"\n"),
-        evidence_request=req_raw,
-        at=now_at,
-    )
-    assert changed_bytes_res.status == "HOLD" and changed_bytes_res.reason == "BRAIN_DECISION_BYTES_MISMATCH"
+        tampered_digest_obj = json.loads(valid_raw)
+        tampered_digest_obj["decision_sha256"] = "0" * 64
+        tampered_digest_res = owner.accept_pulse_brain_decision(
+            key,
+            decision_input=replace(valid_input, decision_bytes=canonical_bytes(tampered_digest_obj)),
+            evidence_request=req_raw,
+            at=now_at,
+        )
+        assert tampered_digest_res.status == "HOLD" and tampered_digest_res.reason == "BRAIN_DECISION_INVALID"
 
-    tampered_digest_obj = json.loads(valid_raw)
-    tampered_digest_obj["decision_sha256"] = "0" * 64
-    tampered_digest_res = owner.accept_pulse_brain_decision(
-        key,
-        decision_input=replace(valid_input, decision_bytes=canonical_bytes(tampered_digest_obj)),
-        evidence_request=req_raw,
-        at=now_at,
-    )
-    assert tampered_digest_res.status == "HOLD" and tampered_digest_res.reason == "BRAIN_DECISION_INVALID"
+        bad_json_res = owner.accept_pulse_brain_decision(
+            key,
+            decision_input=replace(valid_input, decision_bytes=b"{not-json"),
+            evidence_request=req_raw,
+            at=now_at,
+        )
+        assert bad_json_res.status == "HOLD" and bad_json_res.reason == "BRAIN_DECISION_INVALID"
 
-    bad_json_res = owner.accept_pulse_brain_decision(
-        key,
-        decision_input=replace(valid_input, decision_bytes=b"{not-json"),
-        evidence_request=req_raw,
-        at=now_at,
-    )
-    assert bad_json_res.status == "HOLD" and bad_json_res.reason == "BRAIN_DECISION_INVALID"
+        bad_req_res = owner.accept_pulse_brain_decision(
+            key,
+            decision_input=valid_input,
+            evidence_request=req_raw + b" ",
+            at=now_at,
+        )
+        assert bad_req_res.status == "HOLD" and bad_req_res.reason == "BRAIN_EVIDENCE_REQUEST_MISMATCH"
 
-    bad_req_res = owner.accept_pulse_brain_decision(
-        key,
-        decision_input=valid_input,
-        evidence_request=req_raw + b" ",
-        at=now_at,
-    )
-    assert bad_req_res.status == "HOLD" and bad_req_res.reason == "BRAIN_EVIDENCE_REQUEST_MISMATCH"
+        assert not invocation_rows(owner, "BrainDecisionAccepted.v1")
 
+        # UNKNOWN_EFFECT on underlying PULSE journal fails closed and preserves UNKNOWN_EFFECT.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                attended_worker,
+                "load_a04_pulse_wait_brain_snapshot",
+                lambda **kw: (_ for _ in ()).throw(attended_worker.WorkerHold("UNKNOWN_EFFECT")),
+            )
+            unk_res = owner.accept_pulse_brain_decision(
+                key,
+                decision_input=valid_input,
+                evidence_request=req_raw,
+                at=now_at,
+            )
+        assert (
+            unk_res.status == "HOLD"
+            and unk_res.state == "UNKNOWN_EFFECT"
+            and unk_res.reason == "BRAIN_UNKNOWN_EFFECT"
+            and unk_res.accepted is False
+        )
+
+        # Revoked caller local authorization cannot intake BrainDecision.
+        owner.revoke_local_authorization()
+        with pytest.raises(OrchestrationError, match="LOCAL_AUTHORIZATION_REQUIRED"):
+            owner.accept_pulse_brain_decision(
+                key,
+                decision_input=valid_input,
+                evidence_request=req_raw,
+                at=now_at,
+            )
+        return
+
+    assert scenario == "journal-damage"
+    now_at = int(time.time())
     # Tampered production.sqlite brain journal row is rejected fail-closed.
     tamper_dir = w2_pulse_case["tmp_path"] / "w3a-tamper-journal"
     tamper_owner = w2_pulse_case["make_owner"](state_dir=tamper_dir)
@@ -2209,37 +2246,6 @@ def test_w3a_pulse03_negative_mismatches_invalid_bytes_tamper_unknown_and_revoke
         at=now_at,
     )
     assert b02_res.status == "HOLD" and b02_res.reason == "BRAIN_JOURNAL_OR_SOURCE_TAMPERED" and b02_res.accepted is False
-    assert not invocation_rows(owner, "BrainDecisionAccepted.v1")
-
-    # UNKNOWN_EFFECT on underlying PULSE journal fails closed and preserves UNKNOWN_EFFECT.
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            attended_worker,
-            "load_a04_pulse_wait_brain_snapshot",
-            lambda **kw: (_ for _ in ()).throw(attended_worker.WorkerHold("UNKNOWN_EFFECT")),
-        )
-        unk_res = owner.accept_pulse_brain_decision(
-            key,
-            decision_input=valid_input,
-            evidence_request=req_raw,
-            at=now_at,
-        )
-    assert (
-        unk_res.status == "HOLD"
-        and unk_res.state == "UNKNOWN_EFFECT"
-        and unk_res.reason == "BRAIN_UNKNOWN_EFFECT"
-        and unk_res.accepted is False
-    )
-
-    # Revoked caller local authorization cannot intake BrainDecision.
-    owner.revoke_local_authorization()
-    with pytest.raises(OrchestrationError, match="LOCAL_AUTHORIZATION_REQUIRED"):
-        owner.accept_pulse_brain_decision(
-            key,
-            decision_input=valid_input,
-            evidence_request=req_raw,
-            at=now_at,
-        )
 
 
 @pytest.mark.parametrize("cut", ["after_reserve", "after_receipt_write", "after_commit"])
