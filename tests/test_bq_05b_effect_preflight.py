@@ -334,12 +334,34 @@ def test_broker_receipt_scope_compared_to_current_native(journey, selection, iso
     inputs = dict(selection=repin_draft(selection), isolation=repin_draft(isolation), receipt=repin_draft(receipt), at=AT)
     result = positive(journey, **inputs)
     assert result.to_dict()["broker"]["native_scope_status"] == "MATCHED_UNTRUSTED"
-    for field, value in (("journey_id", ref("journey", "8")), ("directive_sha256", "0" * 64),
+    # Field comparison is pure: use the actual verified binding, not a
+    # fabricated native observation. The end-to-end match above and mismatch
+    # below exercise the same projection through the full native pipeline.
+    matched = result.to_dict()["binding"]
+    assert matched == native
+    assert preflight._native_scope(inputs["receipt"], matched) == "MATCHED_UNTRUSTED"
+    for field, value in (("journey_id", ref("journey", "8")),
+                         ("directive_version", native["directive_version"] + 1),
+                         ("directive_sha256", "0" * 64),
                          ("final_media_sha256", "0" * 64), ("source_sha", "0" * 40)):
         args = deepcopy(inputs)
         args["receipt"][field] = value
         args["receipt"] = repin_draft(args["receipt"])
-        assert positive(journey, **args).to_dict()["broker"]["native_scope_status"] == "MISMATCH_HOLD"
+        # A malformed draft would HOLD for a different reason; require each
+        # changed draft to remain structurally valid and explicitly untrusted.
+        validated = intake.validate_broker_draft(args["receipt"])
+        assert validated.trust_label == "UNTRUSTED"
+        assert validated.to_dict()[field] == value
+        assert preflight._native_scope(args["receipt"], matched) == "MISMATCH_HOLD"
+        report = preflight._broker_reports(args["selection"], args["isolation"],
+                                           args["receipt"], None, args["at"])
+        assert report["external_effect_decision"] == "HOLD_PRIVATE_VERIFIER_NOT_ENROLLED"
+        if field == "final_media_sha256":
+            mismatch = positive(journey, **args).to_dict()
+            assert mismatch["broker"]["native_scope_status"] == "MISMATCH_HOLD"
+            assert mismatch["binding"] == matched
+            assert mismatch["q4"] == result.to_dict()["q4"]
+            assert mismatch["q5"] == result.to_dict()["q5"]
 
 
 def test_self_resealed_preflight_still_requires_current_owner_replay(journey):
