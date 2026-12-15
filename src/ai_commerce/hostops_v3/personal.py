@@ -10527,7 +10527,8 @@ def _valid_wake_inventory(page, runtime):
             and len(page["rows"]) == _WAKE_INVENTORY_LIMIT and page["next_before"] == last))
 
 
-def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, reservation_before=None):
+def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, reservation_before=None,
+                       a10_context=None):
     if (db.execute("PRAGMA application_id").fetchone() != (runtime._APP_ID,) or
             db.execute("PRAGMA user_version").fetchone() not in ((2,), (3,))):
         section["status"] = "UNSUPPORTED"
@@ -10546,6 +10547,13 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
     tables = {name for name, state in section["tables"].items() if state == "OBSERVED"}
     if section["tables"]["project_wakes"] == "UNSUPPORTED":
         section["status"] = "UNSUPPORTED"
+    if a10_context is not None:
+        config, research = a10_context
+        if research["status"] in ("REGISTERED", "RESULT_VERIFIED"):
+            if section["status"] == "UNSUPPORTED":
+                research["original_return"] = runtime._a10_return_observation("UNVERIFIED")
+            else:
+                research["original_return"] = runtime._observe_a10_return(db, config, research, diagnostic, tables)
     if "project_wakes" not in tables:
         return
     if reservation_before is not None:
@@ -10628,7 +10636,7 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
 
 
 def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservation_before=None,
-                          include_reconciliation=False):
+                          include_reconciliation=False, a10_context=None):
     section = _wake_journal_section("OBSERVED")
     events = []
     diagnostic = runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
@@ -10665,7 +10673,8 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
                 db.execute("PRAGMA query_only=ON")
                 db.execute("PRAGMA temp_store=MEMORY")
                 db.execute("BEGIN")
-                _wake_read_journal(db, runtime, section, events, deadline, diagnostic, reservation_before=reservation_before)
+                _wake_read_journal(db, runtime, section, events, deadline, diagnostic,
+                                   reservation_before=reservation_before, a10_context=a10_context)
                 if reservation_before is None and diagnostic is not None and section["project_diagnostic"] is None:
                     runtime._project_wake_diagnostic_log("FROZEN_IDENTITY_NOT_OBSERVED")
     except FileNotFoundError:
@@ -10807,7 +10816,8 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
                     saved.raw.get(runtime._PRODUCTION_RESEARCH_CONFIG), a10_job_id)
             if reservation_before is None:
                 snapshot["journal"] = _wake_observe_journal(
-                    runtime, path, root, sid, snapshot["observed_at_ms"], include_reconciliation=True)
+                    runtime, path, root, sid, snapshot["observed_at_ms"], include_reconciliation=True,
+                    a10_context=(saved, snapshot["a10_research"]) if a10_job_id is not None else None)
             else:
                 snapshot["journal"] = _wake_observe_journal(runtime, path, root, sid, snapshot["observed_at_ms"],
                                                             reservation_before=reservation_before)
@@ -11000,6 +11010,14 @@ def _validate_wakehub_operational_snapshot(receipt):
             prefix = "a10researchreceipt-"
             return type(value) is str and value.startswith(prefix) and identifier(value[len(prefix):])
 
+        original = research.get("original_return") if type(research) is dict else None
+        phase = original.get("phase") if type(original) is dict else None
+        reserved = phase in _WAKE_PHASES
+        can_diagnose = phase in ("PRE_SEND", "SEND_RESERVED", "UI_TURN_OBSERVED")
+        native = can_diagnose and original.get("diagnostic") == "NATIVE_SEND"
+        phases_allowed = ("NOT_OBSERVED",)
+        if registered:
+            phases_allowed += ("UNVERIFIED", "CONFLICT", "NO_RESERVATION", *_WAKE_PHASES)
         receipt_spec["wakehub_snapshot"]["a10_research"] = {
             "job_id": runtime._valid_a10_job_id,
             "status": ("NOT_OBSERVED", "CONFLICT", "UNVERIFIED", "REGISTERED", "RESULT_VERIFIED"),
@@ -11008,12 +11026,32 @@ def _validate_wakehub_operational_snapshot(receipt):
             "receipt_id": receipt_id if verified else absent,
             "response_bytes_sha256": identifier if verified else absent,
             "downstream_status": ("NOT_OBSERVED",), "downstream_receipt_id": absent,
+            "original_return": {
+                "phase": phases_allowed,
+                "decision_id": identifier if reserved or phase == "NO_RESERVATION" else absent,
+                "packet_id": identifier if reserved else absent,
+                "reservation_id": identifier if reserved else absent,
+                "diagnostic": ("NOT_OBSERVED", "NATIVE_SEND", "READBACK") if can_diagnose else ("NOT_OBSERVED",),
+                "reason": ("UNKNOWN", *runtime._A10_RETURN_REASONS) if native else ("UNKNOWN",),
+            },
         }
     if not matches(receipt, receipt_spec) or not receipt.keys() <= _WAKEHUB_SNAPSHOT_FIELDS:
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     snapshot = receipt["wakehub_snapshot"]
     journal = snapshot["journal"]
     diagnostic = journal["project_diagnostic"]
+    if "a10_research" in snapshot:
+        original = snapshot["a10_research"]["original_return"]
+        if original["decision_id"] is not None:
+            required = {"execution_requests", "execution_source_events", "source_identities", "events",
+                        "decision_demands", "project_wakes"}
+            if original["packet_id"] is not None:
+                required.add("continuity_packets")
+            if (any(journal["tables"][name] != "OBSERVED" for name in required)
+                    or any(row["decision_id"] == original["decision_id"] and
+                           (row["packet_id"], row["phase"]) != (original["packet_id"], original["phase"])
+                           for row in journal["recent"])):
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     if (diagnostic is not None and not runtime._valid_project_wake_diagnostic(diagnostic, snapshot["observed_at_ms"])
             or len(_wake_json(receipt)) + 1 > MAX_READ):
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")

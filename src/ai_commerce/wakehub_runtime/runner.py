@@ -266,6 +266,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "4715b59b06bcc7da85328776e6a027fa1472a37e"),
     # A10-M00-R4 bounded evidence readback with the integrated protected publisher.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "0a2112efa6a87cf94bf78dc835f3c8e246bb27b6"),
+    # A10-M00-R5 exact original return readback.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "6fe84c5777ea9ed318e2efb0470d564d49277dad"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -332,6 +334,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "4715b59b06bcc7da85328776e6a027fa1472a37e"),
     # A10-M00-R4 bounded evidence readback with the integrated protected publisher.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "0a2112efa6a87cf94bf78dc835f3c8e246bb27b6"),
+    # A10-M00-R5 exact original return readback.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "6fe84c5777ea9ed318e2efb0470d564d49277dad"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -10983,11 +10987,16 @@ def _reconcile_committed_pulse_reservation(
     return Result("BRAIN_CORRELATED", dec.status, _PULSE_WAIT_BRAIN_EVIDENCE, replayed=True)
 
 
+def _a10_return_observation(phase="NOT_OBSERVED", *, decision_id=None) -> dict:
+    return dict(phase=phase, decision_id=decision_id, packet_id=None, reservation_id=None,
+                diagnostic="NOT_OBSERVED", reason="UNKNOWN")
+
+
 def _observe_a10_research(scope: dict | None, job_id: str) -> dict:
     """Project committed M00 evidence only. Dispatch outcomes require separate consumer proof."""
     missing = dict(job_id=job_id, status="NOT_OBSERVED", request_sha256=None, research_source_sha=None,
                    receipt_id=None, response_bytes_sha256=None, downstream_status="NOT_OBSERVED",
-                   downstream_receipt_id=None)
+                   downstream_receipt_id=None, original_return=_a10_return_observation())
     if type(scope) is not dict:
         return missing
     uncertain = dict(missing, status="UNVERIFIED")
@@ -11020,6 +11029,84 @@ def _observe_a10_research(scope: dict | None, job_id: str) -> dict:
                     response_bytes_sha256=actual)
     except (OrchestrationError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError):
         return uncertain
+
+
+def _observe_a10_return(db, runtime: _RuntimeConfig, research: dict, diagnostic: dict | None, tables: set) -> dict:
+    """Read the original admission and frozen delivery from the caller's journal snapshot."""
+    try:
+        if not {"execution_requests", "execution_source_events", "source_identities", "events",
+                "decision_demands", "project_wakes"} <= tables:
+            return _a10_return_observation("UNVERIFIED")
+        registration = runtime.registration
+        pin = _project_a10_research_scope(registration, runtime.raw[_PRODUCTION_RESEARCH_CONFIG])
+        identity = SourceIdentity(_A10_RESEARCH, REPOSITORY, research["request_sha256"], 1, None)
+        request = _a10_research_request(identity)
+        execution = db.execute("SELECT execution_id FROM execution_requests WHERE request_key=?",
+                               (request.key,)).fetchone()
+        source = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                            (identity.key,)).fetchone()
+        if source is None and execution is None:
+            return _a10_return_observation()
+        _require(source is not None and execution is not None, "DECISION_SOURCE_UNVERIFIED")
+        execution_id, = execution
+        stored, key, record, aliases = Journal._read_execution_source(db, identity, registration, source[0])
+        proof = _decode_unique(source[0])
+        alias = ExecutionAlias("a10_research", (identity.repository, identity.object_id))
+        event = record["event"]
+        indexed = db.execute("SELECT event_id, source_sha, attempt, generation FROM events WHERE event_key=?",
+                             (key,)).fetchone()
+        if (stored != identity or alias not in aliases or proof["scope_sha256"] != pin
+                or proof["job_id"] != research["job_id"] or proof["source_sha"] != research["research_source_sha"]
+                or indexed != (*_event_columns(event, registration), registration.binding.generation)
+                or Journal._read_execution_request(db, execution_id) != request):
+            return _a10_return_observation("CONFLICT")
+        coverage = DecisionCoverage(identity, key, alias, event["payload_sha256"])
+        expected = DecisionDemand(execution_id, request.consumer, _A10_RESEARCH_OBLIGATION,
+                                  f"{pin}:{identity.object_id}", (coverage,), "DECISION_NEEDED")
+        decisions = db.execute("SELECT decision_id FROM decision_demands WHERE obligation_key=? LIMIT 2",
+                               (expected.obligation_key,)).fetchall()
+        if len(decisions) > 1:
+            return _a10_return_observation("CONFLICT")
+        decision_id = expected.decision_id
+        _require(decisions == [(decision_id,)] and Journal._read_decision_demand(db, decision_id) == expected,
+                 "DECISION_SOURCE_UNVERIFIED")
+        row = None
+        if "project_wakes" in tables:
+            row = db.execute("SELECT packet_id, chat_id, record FROM project_wakes WHERE decision_id=?",
+                             (decision_id,)).fetchone()
+        if row is None:
+            return _a10_return_observation("NO_RESERVATION", decision_id=decision_id)
+        packet_id, chat_id, raw = row
+        _require("continuity_packets" in tables, "PROJECT_RESERVATION_INVALID")
+        packet = Journal._read_continuity_packet(db, packet_id)
+        _require(packet is not None and (packet.decision_id, packet.execution_id) == (decision_id, execution_id)
+                 and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(registration))
+                 and _a10_research_packet_matches_current_scope(
+                     db, registration, runtime, packet, _a10_research_preview_from_proof(proof)),
+                 "PROJECT_RESERVATION_INVALID")
+        saved = _ProjectReservation.read(raw, chat_id)
+        _require(saved._withdrawn_scope is None and saved.selection == runtime.project,
+                 "PROJECT_RESERVATION_INVALID")
+        if saved.phase not in ("CREATE_RESERVED", "TARGET_BOUND"):
+            doorbell = _project_request(db, registration, packet, saved)
+            _require(saved.payload_sha256 == bytes_digest(doorbell.canonical_bytes), "PROJECT_RESERVATION_INVALID")
+        reservation_id = saved.id_for(packet, saved.selection)
+        result = dict(_a10_return_observation(saved.phase, decision_id=decision_id),
+                      packet_id=packet_id, reservation_id=reservation_id)
+        if saved.selection.direct_project and diagnostic is not None and all(diagnostic[k] == v for k, v in zip(
+                _PROJECT_DIAGNOSTIC_BINDING, (decision_id, packet_id, reservation_id, saved.payload_sha256))):
+            phases = diagnostic["phases"]
+            # A later generic readback cannot supply the original send's reason.
+            for name in ("NATIVE_SEND", "READBACK"):
+                if name in phases:
+                    result["diagnostic"] = name
+                    status = phases[name]["status"]
+                    if name == "NATIVE_SEND" and status in _A10_RETURN_REASONS:
+                        result["reason"] = status
+                    break
+        return result
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError, sqlite3.DataError):
+        return _a10_return_observation("UNVERIFIED")
 
 
 def _project_a10_research_scope(registration: Registration, scope: dict) -> str:
@@ -12484,6 +12571,9 @@ _PROJECT_NATIVE_READBACK_FAILURES = frozenset({
     "PULSE_RESPONSE_UNPROVEN",
     *_PROJECT_NATIVE_CLICK_FAILURES,
 })
+_A10_RETURN_REASONS = frozenset(
+    code for code in _PROJECT_NATIVE_READBACK_FAILURES if not code.startswith("PULSE_")
+)
 _PROJECT_WAKE_PHASE_OUTCOMES = {
     "PREFLIGHT": ("READY", "HOLD", "EXCEPTION", *sorted(_PROJECT_PREFLIGHT_HOLDS)),
     "STANDBY": ("READY", "HOLD", "EXCEPTION"),
