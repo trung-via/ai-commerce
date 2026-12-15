@@ -113,19 +113,20 @@ def run(
         # The A04 importer performs real decoding/custody; extension alone is not proof.
         imported = media_runner.import_file(
             MediaRequest(mode="import", source_path=path, mime_type=mime))
-        _require(imported.state == "SUCCEEDED", "E01_MEDIA_IMPORT_FAILED")
-        artifact = imported.result["artifact"]
+        imported_record = imported.to_dict()
+        _require(imported_record["state"] == "SUCCEEDED", "E01_MEDIA_IMPORT_FAILED")
+        artifact = imported_record["result"]["artifact"]
         link = CreativeAssetLink.create(
             prompt=prompt, asset_role=f"scene-{index + 1}", artifact=artifact,
             job_id=imported.job_id, attempt=imported.attempt,
-            manifest_record_sha256=imported.to_dict()["record_sha256"],
+            manifest_record_sha256=imported_record["record_sha256"],
             manifest_ref=media_runner.manifest_ref(imported.job_id, imported.attempt),
             provenance_class="LOCAL_IMPORT", realization_claim=False)
         link_ref = links.save(link)
-        references.append(MediaReference.from_manifest(imported))
+        references.append(MediaReference.from_manifest(imported_record))
         asset_index.append({
             "manifest_ref": media_runner.manifest_ref(imported.job_id, imported.attempt),
-            "manifest_sha256": imported.to_dict()["record_sha256"],
+            "manifest_sha256": imported_record["record_sha256"],
             "link_ref": link_ref,
             "link_id": link.link_id,
             "artifact_sha256": artifact["sha256"],
@@ -230,10 +231,14 @@ def inspect(output: str | Path) -> dict:
 def verify(output: str | Path) -> dict:
     """Reopen all evidence from disk; A05 load performs ffprobe and full decode."""
     root = Path(output).absolute()
-    record = inspect(root)
+    manifest_path = root / "e01-manifest.json"
+    _require(manifest_path.exists(), "E01_PACKAGE_INCOMPLETE")
+    manifest_raw = manifest_path.read_bytes()
+    record = _check_payload(strict_json(manifest_raw))
     _require(record.get("state") == "DELIVERED", "E01_PACKAGE_INCOMPLETE")
     registry = ArtifactRegistry(root / "custody")
-    _require(registry.read("e01/manifest.json") == (root / "e01-manifest.json").read_bytes(),
+    # Bind the actual parsed bytes to custody, rather than a different read.
+    _require(registry.read("e01/manifest.json") == manifest_raw,
              "E01_MANIFEST_VIEW_MISMATCH")
     req_raw = registry.read(record["request_ref"])
     _require(sha256_bytes(req_raw) == record["request_sha256"], "E01_REQUEST_TAMPERED")
@@ -267,9 +272,10 @@ def verify(output: str | Path) -> dict:
         job_id = parts[1]
         attempt = int(parts[2].removeprefix("attempt-").removesuffix(".manifest.json"))
         saved = runner.load(job_id, attempt)
-        _require(saved.to_dict()["record_sha256"] == asset["manifest_sha256"],
+        saved_record = saved.to_dict()
+        _require(saved_record["record_sha256"] == asset["manifest_sha256"],
                  "E01_ASSET_MANIFEST_MISMATCH")
-        artifact = saved.result["artifact"]
+        artifact = saved_record["result"]["artifact"]
         link = bridge.load(asset["link_ref"])
         _require(link.link_id == asset["link_id"] and link.job_id == job_id and
                  link.attempt == attempt and link.artifact_sha256 == artifact["sha256"] and
@@ -280,7 +286,7 @@ def verify(output: str | Path) -> dict:
                  not link.realization_claim and asset["artifact_sha256"] == artifact["sha256"],
                  "E01_ASSET_PROVENANCE_MISMATCH")
         verified.append(artifact["sha256"])
-        sources.append(MediaReference.from_manifest(saved))
+        sources.append(MediaReference.from_manifest(saved_record))
     _require(verified == request["asset_sha256s"], "E01_ASSET_SEQUENCE_MISMATCH")
     composition = record["composition"]
     store = CompositionStore(registry.root)
@@ -316,11 +322,14 @@ def verify(output: str | Path) -> dict:
     _require(movie.is_file() and hash_file(movie) == (
         output_artifact["sha256"], output_artifact["size_bytes"]), "E01_VIDEO_BYTES_MISMATCH")
     delivery = strict_json((root / "delivery.json").read_bytes())
+    # Preserve a fresh end-of-verification view read; reject drift from the
+    # exact manifest bytes that were compared with custody and validated.
+    _require(manifest_path.read_bytes() == manifest_raw, "E01_MANIFEST_VIEW_MISMATCH")
     _require(delivery == {
         "schema_version": "E01Delivery.v1",
         "video_ref": "video.mp4", "manifest_ref": "e01-manifest.json",
         "video_sha256": record["output_sha256"],
-        "manifest_sha256": sha256_bytes((root / "e01-manifest.json").read_bytes()),
+        "manifest_sha256": sha256_bytes(manifest_raw),
         "state": "DELIVERED", "publication_status": "NOT_ATTEMPTED",
     }, "E01_DELIVERY_INDEX_MISMATCH")
     return {
