@@ -19137,7 +19137,9 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
         f.add_run(row, page=2)
 
     delivered_runs = []
-    for _ in range(len(eligible_specs)):
+    for index in range(len(eligible_specs)):
+        if index:
+            assert f.tick().code == "WORKFLOW_COMPLETION_BEFORE_CUTOVER"
         assert f.tick().code == "CHROME_NOT_READY"
         demand, packet, result, message = f.deliver_next()
         assert result.status == "UI_TURN_OBSERVED"
@@ -19175,7 +19177,7 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
 
     # Subsequent scans skip all ineligible & duplicate runs and wrap cleanly without creating identities.
     assert [f.tick().code for _ in range(3)] == [
-        "PROJECT_DECISION_WAITING", "WORKFLOW_COMPLETION_BEFORE_CUTOVER", "PROJECT_DECISION_WAITING",
+        "WORKFLOW_COMPLETION_BEFORE_CUTOVER", "PROJECT_DECISION_WAITING", "WORKFLOW_COMPLETION_BEFORE_CUTOVER",
     ]
 
     # Zero candidate/Issue/PR/artifact/job/workflow calls; skipped/ineligible never fetched attempt GET.
@@ -19400,7 +19402,7 @@ def test_generic_workflow_completion_distinct_attempt_proof_failure_yield_and_ba
     source.reader.read_budget.remaining = 3
     cursor = {"scope": pin, "page": 102, "offset": 8}
     assert source.next_workflow_completion(cursor, {(1001, 1), (1003, 1), (1003, 2), (2000, 1)}) is None
-    assert cursor == {"scope": pin, "page": 102, "offset": 8}
+    assert cursor == {"scope": pin, "page": 1, "offset": 0}
     assert source.project_diagnostic == "WORKFLOW_COMPLETION_EXACT_READ_UNAVAILABLE"
     assert [url for url in f.calls if url.startswith(listings)] == [listings + "1", listings + "102"]
     f.calls.clear()
@@ -19409,12 +19411,168 @@ def test_generic_workflow_completion_distinct_attempt_proof_failure_yield_and_ba
     demand3, _, res3, _ = f.deliver_next()
     assert res3.status == "UI_TURN_OBSERVED"
     assert demand3.coverage[0].identity.object_id == 3001
-    assert [url for url in f.calls if url.startswith(listings)] == [listings + "1", listings + "102"]
+    assert [url for url in f.calls if url.startswith(listings)] == [listings + "102"]
     with closing(sqlite3.connect(journal.path)) as db:
-        assert r._read_standing_cursor(db) == {"scope": pin, "page": 102, "offset": 0}
+        assert r._read_standing_cursor(db) == {"scope": pin, "page": 1, "offset": 0}
     assert f.tick().code == "PROJECT_DECISION_WAITING"
     with closing(sqlite3.connect(journal.path)) as db:
         assert r._read_standing_cursor(db) == {"scope": pin, "page": 1, "offset": 0}
+
+
+def test_generic_completion_listing_failure_changes_turn_only(project_workflow_completion_ingress, monkeypatch):
+    f = project_workflow_completion_ingress
+    journal = f.runtime.journal
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    f.add_run(_workflow_completion_run(401, status="in_progress", conclusion=None))
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert r._saved_standing_cursor(db) == {}
+
+    pin = r._project_workflow_completion_scope(f.registration, f.raw["ui_delivery"][r._STANDING_EF02])
+    saved = {"scope": pin, "page": 7, "offset": 0, "clear": {"through": 0, "approval_comment_id": 9}}
+    with journal.locked(f.registration, execution_owner=f.runtime.principal) as (txn, _):
+        txn.write_standing_cursor(saved, clear_approval=9)
+    read = r.GitHubRestArtifactAuthority._read_json
+    failed = []
+
+    def fail_listing(url, token, **kwargs):
+        if "?per_page=10&page=" in url:
+            failed.append(url)
+            raise r.GitHubReadBlocked("GITHUB_READ_RETRY_EXHAUSTED")
+        return read(url, token, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.GitHubRestArtifactAuthority, "_read_json", staticmethod(fail_listing))
+        for offset in (1, 0):
+            assert f.tick().code == "GITHUB_READ_RETRY_EXHAUSTED"
+            with closing(sqlite3.connect(journal.path)) as db:
+                assert r._read_standing_cursor(db) == dict(saved, offset=offset)
+    assert failed == [f"{f.api}/actions/runs?per_page=10&page={page}" for page in (1, 7)]
+    f.pages[1] *= 11
+    assert f.tick().code == "RUN_LIST_INVALID"
+    f.repo["id"] += 1
+    assert f.tick().code == "STANDING_EF02_REPOSITORY_UNPROVEN"
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert r._read_standing_cursor(db) == saved
+
+
+def test_generic_completion_exact_budget_and_failed_proofs_yield(project_workflow_completion_ingress, monkeypatch):
+    f = project_workflow_completion_ingress
+    for page in (1, 2, 3):
+        for index in range(10):
+            f.add_run(_workflow_completion_run(100 * page + index), page=page)
+    compose = r._compose_standing_ef02_source
+
+    def limited(runtime):
+        source = compose(runtime)
+        source.reader.read_budget.remaining = 2
+        return source
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r, "_compose_standing_ef02_source", limited)
+        for expected in ((2, 1), (3, 0)):
+            assert f.tick().code == "WORKFLOW_COMPLETION_EXACT_READ_UNAVAILABLE"
+            with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+                cursor = r._read_standing_cursor(db)
+                assert (cursor["page"], cursor["offset"]) == expected
+    assert not any("/attempts/" in url for url in f.calls)
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.deliver_next()[0].coverage[0].identity.object_id == 100
+    f.attempts[300, 1] = r.GitHubReadBlocked("GITHUB_READ_FAILED")
+    f.attempts[301, 1] = dict(f.attempts[301, 1], conclusion="failure")
+    f.calls.clear()
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert f.deliver_next()[0].coverage[0].identity.object_id == 302
+    assert [url for url in f.calls if "/attempts/" in url] == [
+        f"{f.api}/actions/runs/{i}/attempts/1" for i in (300, 301, 302)]
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        cursor = r._read_standing_cursor(db)
+        assert (cursor["page"], cursor["offset"]) == (4, 0)
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "success"])
+def test_generic_completion_rotates_under_continuous_head_arrivals(project_workflow_completion_ingress, conclusion):
+    f = project_workflow_completion_ingress
+    rows = [_workflow_completion_run(i, status="in_progress", conclusion=None,
+                                     created_at=f"2026-12-09T01:00:{i:02d}Z") for i in range(27, 0, -1)]
+    late, target, sibling = rows[21:24]
+    delivered = []
+
+    def paginate():
+        f.pages.clear()
+        for index, row in enumerate(rows):
+            f.add_run(row, page=index // 10 + 1)
+
+    def take():
+        assert f.tick().code == "CHROME_NOT_READY"
+        demand, _, result, _ = f.deliver_next()
+        assert result.status == "UI_TURN_OBSERVED"
+        identity = demand.coverage[0].identity
+        delivered.append((identity.object_id, identity.attempt))
+        with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+            cursor = r._read_standing_cursor(db)
+            return cursor["page"], cursor["offset"]
+
+    for tick, expected in enumerate([(2, 1), (3, 1), (4, 0), (4, 1), (1, 0),
+                                     (2, 1), (3, 1), (4, 0), (4, 1), (1, 0)], 1):
+        if tick == 3:
+            target.update(status="completed", conclusion=conclusion)
+            sibling.update(status="completed", conclusion="success")
+        if tick == 4:
+            late.update(status="completed", conclusion="failure")
+        rows.insert(0, _workflow_completion_run(27 + tick, created_at=f"2026-12-09T01:00:{27 + tick:02d}Z"))
+        paginate()
+        assert take() == expected
+    assert delivered == [(i, 1) for i in (28, 29, 5, 31, 32, 33, 34, 6, 36, 4)]
+
+    # The delayed run has shifted onto page four. Its next attempt is distinct.
+    rows[rows.index(target)] = _workflow_completion_run(5, attempt=2, created_at=target["created_at"])
+    paginate()
+    for _ in range(4):
+        take()
+    assert delivered[10:] == [(37, 1), (35, 1), (30, 1), (5, 2)]
+    for _ in range(4):
+        assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (14,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (14,)
+        assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (14,)
+
+
+def test_generic_completion_recovers_partial_source_alongside_new_run(project_workflow_completion_ingress, monkeypatch):
+    f = project_workflow_completion_ingress
+    original = f.add_run(_workflow_completion_run(1102))
+
+    def crash(*args, **kwargs):
+        raise SimulatedWakeHubCrash()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r, "_admit_project_workflow_completion", crash)
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        key, proof = db.execute("SELECT source_key, source_event FROM execution_source_events").fetchone()
+    f.pages[1].remove(original)
+    f.add_run(_workflow_completion_run(1103))
+    f.calls.clear()
+    assert f.tick().code == "CHROME_NOT_READY"
+    assert not any("/runs/1102/" in url for url in f.calls)
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?", (key,)).fetchone() == (proof,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+    delivered = []
+    for _ in range(2):
+        demand, _, result, _ = f.deliver_next()
+        assert result.status == "UI_TURN_OBSERVED"
+        delivered.append(demand.coverage[0].identity.object_id)
+    assert sorted(delivered) == [1102, 1103]
+    f.add_run(original)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (2,)
 
 
 def test_generic_workflow_completion_crash_recovery_and_ambiguous_proof_preservation(
