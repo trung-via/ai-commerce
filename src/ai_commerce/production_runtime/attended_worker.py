@@ -415,8 +415,10 @@ def _pins(intent, checked):
 def _read(root, directive, intent, expected_generation=None):
     _need(_runtime_hash() == intent["runtime_sha256"], "SOURCE_TREE_DRIFT")
     _need(_json(root / "intent.json") == intent, "DIRECTIVE_ASSET_OR_SOURCE_DRIFT")
-    journal = Journal.open(str(_local(str(root / "journal.sqlite"))),
-                           journal_id=intent["journal_id"], source_sha=intent["source_sha"])
+    # The identity-only handle carries no verified history. Open it with all
+    # retained checkpoints in _anchor, rather than replaying unanchored first.
+    journal = Journal(str(_local(str(root / "journal.sqlite"))),
+                      intent["journal_id"], intent["source_sha"])
     journal = _anchor(root, journal)
     history = journal.inspect()
     _need({r.journey_id for r in history.records if r.journey_id} == {intent["journey_id"]}, "FOREIGN_JOURNEY")
