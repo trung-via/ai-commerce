@@ -84,9 +84,9 @@ def test_anchor_checks_every_retained_prefix_in_one_verified_read(tmp_path, monk
         return original(self, conn, **kwargs)
 
     monkeypatch.setattr(Journal, "_verify", counted)
-    anchored = worker._anchor(tmp_path, journal)
-    assert anchored.anchor == latest and calls == [latest]
-    assert anchored.inspect().checkpoint == latest and calls == [latest, latest]
+    anchored, history = worker._anchor(tmp_path, journal)
+    assert anchored.anchor == history.checkpoint == latest and calls == [latest]
+    assert anchored.inspect() == history and calls == [latest, latest]
 
     # A valid latest checkpoint must not hide damage to any older prefix.
     for bad in (replace(genesis, generation=1), replace(prior, sha256="0" * 64),
@@ -101,7 +101,8 @@ def test_anchor_checks_every_retained_prefix_in_one_verified_read(tmp_path, monk
     with pytest.raises(JournalHold, match="^ROLLED_BACK_OR_TRUNCATED_JOURNAL$"):
         worker._anchor(tmp_path, journal)
     future.unlink()
-    assert worker._anchor(tmp_path, journal).anchor == latest
+    anchored, history = worker._anchor(tmp_path, journal)
+    assert anchored.anchor == history.checkpoint == latest
 
 
 def test_read_verifies_retained_checkpoints_without_unanchored_replay(case, monkeypatch):
@@ -120,21 +121,23 @@ def test_read_verifies_retained_checkpoints_without_unanchored_replay(case, monk
                            lease=lease, at=11, event_id="event:input-accepted")
     worker._checkpoint(root, journal)
     expected = journal.inspect()
-    calls = []
+    calls, snapshots = [], []
     original = Journal._verify
 
     def counted(self, conn, **kwargs):
         calls.append((self.anchor, kwargs.get("checkpoints", ())))
-        return original(self, conn, **kwargs)
+        verified = original(self, conn, **kwargs)
+        snapshots.append(verified)
+        return verified
 
     monkeypatch.setattr(Journal, "_verify", counted)
     before = Path(journal.path).read_bytes()
     anchored, history, result = worker._read(root, directive, intent)
     assert history == expected and anchored.anchor == expected.checkpoint
     assert result.state == "INPUT_VALIDATED"
-    assert len(calls) == 2
-    assert calls[0][0] == calls[1][0] == expected.checkpoint
-    assert len(calls[0][1]) == 2 and genesis in calls[0][1] and not calls[1][1]
+    assert len(calls) == 1 and calls[0][0] == expected.checkpoint
+    assert len(calls[0][1]) == 2 and genesis in calls[0][1]
+    assert len(snapshots) == 1 and history is snapshots[0]
     assert Path(journal.path).read_bytes() == before
 
     # A correct latest anchor does not excuse a damaged older one.
@@ -145,6 +148,22 @@ def test_read_verifies_retained_checkpoints_without_unanchored_replay(case, monk
         worker._read(root, directive, intent)
     assert len(calls) == 1 and calls[0][0] == expected.checkpoint
     assert Path(journal.path).read_bytes() == before
+
+    # A new independent read must see a valid append after the original
+    # snapshot, even when the retained latest checkpoint has not advanced.
+    (root / "checkpoint-000000.json").write_bytes(canonical_bytes(asdict(genesis)))
+    journal.release(lease, at=12, event_id="lease:released")
+    changed = Path(journal.path).read_bytes()
+    calls.clear()
+    snapshots.clear()
+    next_anchored, next_history, next_result = worker._read(root, directive, intent)
+    assert len(calls) == len(snapshots) == 1 and next_history is snapshots[0]
+    assert next_anchored.anchor == anchored.anchor == expected.checkpoint
+    assert next_history.records[:-1] == history.records
+    assert next_history.checkpoint.position == history.checkpoint.position + 1
+    assert history.lease == lease and next_history.lease is None
+    assert next_result.state == result.state == "INPUT_VALIDATED"
+    assert Path(journal.path).read_bytes() == changed
 
 
 @pytest.mark.parametrize("size", [0, 131072, 131073, 3 * 65536 + 17, 8 * 1024 * 1024])

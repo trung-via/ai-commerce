@@ -350,8 +350,10 @@ def _anchor(root, journal):
         _need(path.name == f"checkpoint-{item.position:06d}.json", "CHECKPOINT_INVALID")
         items.append(item)
     _need(bool(items), "CHECKPOINT_MISSING")
-    return Journal.open(journal.path, journal_id=journal.journal_id, source_sha=journal.source_sha,
-                        checkpoint=items[-1], checkpoints=tuple(items[:-1]))
+    # A single read transaction verifies the entire history against all
+    # retained checkpoints. Return that exact history, not a second snapshot.
+    anchored = Journal(journal.path, journal.journal_id, journal.source_sha, items[-1])
+    return anchored, anchored.inspect(checkpoints=tuple(items[:-1]))
 
 
 def _checkpoint(root, journal):
@@ -419,8 +421,7 @@ def _read(root, directive, intent, expected_generation=None):
     # retained checkpoints in _anchor, rather than replaying unanchored first.
     journal = Journal(str(_local(str(root / "journal.sqlite"))),
                       intent["journal_id"], intent["source_sha"])
-    journal = _anchor(root, journal)
-    history = journal.inspect()
+    journal, history = _anchor(root, journal)
     _need({r.journey_id for r in history.records if r.journey_id} == {intent["journey_id"]}, "FOREIGN_JOURNEY")
     result = replay_verified(journal, history, intent["journey_id"], directive=directive,
                              expected_generation=expected_generation)
