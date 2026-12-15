@@ -365,7 +365,12 @@ def _render_path(root, intent):
     return root / intent["render_ref"].replace("local:", "")
 
 
-def _tree_hash(root):
+def _tree_hash(root, *, preflight=False):
+    """Check the bounded tree; only the final evidence scan reads and hashes bytes.
+
+    Preflight is a path/type/size guard, not an authenticated content snapshot.
+    Every successful verification still hashes the entire tree after A06.
+    """
     _local(str(root), directory=True)
     files, size, pending = {}, 0, [root]
     while pending:
@@ -380,13 +385,15 @@ def _tree_hash(root):
                 _local(str(path), under=root)
                 size += path.stat().st_size
                 _need(size <= MAX_TREE_BYTES, "LOCAL_OUTPUT_LIMIT")
-                files[path.relative_to(root).as_posix()] = sha256(_bytes(path, MAX_TREE_BYTES)).hexdigest()
-    return sha256(canonical_bytes(files)).hexdigest()
+                files[path.relative_to(root).as_posix()] = (
+                    None if preflight else sha256(_bytes(path, MAX_TREE_BYTES)).hexdigest()
+                )
+    return None if preflight else sha256(canonical_bytes(files)).hexdigest()
 
 
 def _verify(root, directive, intent):
     dest = _render_path(root, intent)
-    _tree_hash(dest)  # Deny reparse paths BEFORE A06 follows any owner references.
+    _tree_hash(dest, preflight=True)  # Deny reparse paths BEFORE A06 follows owner references.
     record = service.inspect(dest)
     checked = service.verify(dest)  # ffprobe AND full decode of native render/custody.
     request = _json(dest / "custody" / "e01" / "request.json", canonical=False)
