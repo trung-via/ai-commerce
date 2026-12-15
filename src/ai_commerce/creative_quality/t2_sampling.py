@@ -225,15 +225,16 @@ def _probes(path, private, request, row, tools):
 
 
 def _payload(source, request, status, reasons, *, frames=(), audio=(), audio_status="UNKNOWN", reinspection=None):
-    return {"schema_version": "BQ02bT2SelectiveEvidence.v1", "technical_evidence": source.to_dict(),
-            "technical_evidence_digest": source.digest, "a13_record_sha256": source.to_dict()["a13_record_sha256"],
+    source_record = source.to_dict()
+    return {"schema_version": "BQ02bT2SelectiveEvidence.v1", "technical_evidence": source_record,
+            "technical_evidence_digest": source.digest, "a13_record_sha256": source_record["a13_record_sha256"],
             "request": request.to_dict(), "asset_ref": request.asset_ref, "expected_asset_sha256": request.asset_sha256,
             "observed_asset_sha256": request.asset_sha256 if status == "OBSERVED" else None,
             "status": status, "reason_codes": sorted(set(reasons)), "frames": list(frames), "audio": list(audio),
             "audio_status": audio_status, "snapshot_reinspection": reinspection,
             "snapshot_provenance": "LOCKED_SAME_BYTES_A13_AND_T2" if status == "OBSERVED" else "NOT_ESTABLISHED",
             "sampling_profile": PROFILE, "detector_version": DETECTOR,
-            "coverage": {"T1": source.to_dict()["coverage"]["T1"], "T2": "SELECTIVE_DETERMINISTIC_ONLY" if status == "OBSERVED" else status,
+            "coverage": {"T1": source_record["coverage"]["T1"], "T2": "SELECTIVE_DETERMINISTIC_ONLY" if status == "OBSERVED" else status,
                          "video_streams": "FIRST_VIDEO_ONLY", "audio_streams": "FIRST_AUDIO_MONO_ONLY",
                          "OCR": "NOT_RUN", "ASR": "NOT_RUN", "T3": "NOT_RUN"},
             "limits_of_evidence": LIMITS, "authority": critic.AUTHORITY}
@@ -285,8 +286,9 @@ def _bound(data, source):
         raise critic.Error("observed T2 requires actual locked local sampling")
     result = object.__new__(BQ02bT2SelectiveEvidence)
     object.__setattr__(result, "_source", source)
-    object.__setattr__(result, "_authenticated_json", critic._canonical(data))
-    critic._Record.__init__(result, critic._canonical(data))
+    raw = critic._canonical(data)
+    object.__setattr__(result, "_authenticated_json", raw)
+    critic._Record.__init__(result, raw)
     return result
 
 
@@ -341,8 +343,9 @@ def sample_local_t2(technical_evidence, request, *, root, allow_local_probe=Fals
                         audio_status=audio_status, reinspection=verified)
         result = object.__new__(BQ02bT2SelectiveEvidence)
         object.__setattr__(result, "_source", source)
-        object.__setattr__(result, "_authenticated_json", critic._canonical(data))
-        critic._Record.__init__(result, critic._canonical(data))
+        raw = critic._canonical(data)
+        object.__setattr__(result, "_authenticated_json", raw)
+        critic._Record.__init__(result, raw)
         return result
     except (a13.MediaInspectionError, a13.ToolFailure) as exc:
         reason = exc.code
