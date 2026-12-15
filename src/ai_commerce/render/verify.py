@@ -13,8 +13,13 @@ from .models import RenderError, RenderPlan
 from .process import ToolRunner
 
 
-def verify_mp4(path: Path, plan: RenderPlan, tools: dict, runner: ToolRunner) -> dict:
+def verify_mp4(path: Path, plan: RenderPlan, tools: dict, runner: ToolRunner, *,
+               expected_identity: tuple[str, int] | None = None) -> dict:
     before = hash_file(path)
+    # Reopen callers can bind the initial read to the immutable receipt.
+    # Always retain a fresh hash after both decoders.
+    if expected_identity is not None and before != expected_identity:
+        raise RenderError("OUTPUT_CORRUPT", "Stored output SHA256/size mismatch", "REOPEN")
     raw = runner.run([
         tools["ffprobe"], "-v", "error", "-protocol_whitelist", "file",
         "-enable_drefs", "0", "-count_frames", "-show_streams", "-show_format",
