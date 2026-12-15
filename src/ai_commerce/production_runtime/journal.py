@@ -224,8 +224,11 @@ def _event_payload(event, owner_refs):
             "evidence": [asdict(pin) for pin in event.evidence], "owner_refs": _owners(owner_refs)}
 
 
-def _decode_event(record):
-    data = record.data()
+def _decode_event(record, *, data=None):
+    # Only _verify supplies its already decoded and hash-checked local payload.
+    # Independent recovery callers still decode the immutable Record themselves.
+    if data is None:
+        data = record.data()
     _closed(data, "kind tool evidence owner_refs")
     _need(type(data["evidence"]) is list, "INVALID_EVENT_EVIDENCE")
     pins = []
@@ -386,7 +389,7 @@ class Journal:
                     else:
                         _need(bool(prior), "MISSING_JOURNEY")
                         if r.kind == "TRANSITION":
-                            event = _decode_event(r)
+                            event = _decode_event(r, data=data)
                             _need(not any(v.kind == "EFFECT_RESERVED" for v in prior), "UNKNOWN_EFFECT_BLOCKS_TRANSITION")
                             for pin in event.evidence:
                                 identity = (pin.owner, pin.ref)
@@ -397,12 +400,13 @@ class Journal:
                             _closed(data, "target semantic_sha256 effect_key request_sha256 owner_refs")
                             _closed(data["target"], "action provider_ref account_ref surface content_sha256")
                             target = EffectTarget(**data["target"])
-                            scope = prior[0].data()["scope"]
+                            created = prior[0].data()
+                            scope = created["scope"]
                             _need(scope == {"action_class": target.action, "provider_ref": target.provider_ref,
                                   "account_ref": target.account_ref, "surface": target.surface,
                                   "asset_sha256": target.content_sha256}, "TARGET_DIRECTIVE_MISMATCH")
                             request = _hash({"journey_id": r.journey_id, "source_sha": self.source_sha,
-                                             "directive_sha256": prior[0].data()["directive_sha256"], "target": data["target"]})
+                                             "directive_sha256": created["directive_sha256"], "target": data["target"]})
                             _need(data["semantic_sha256"] == target.semantic_sha256 and data["effect_key"] == target.effect_key
                                   and data["request_sha256"] == request, "EFFECT_IDENTITY_MISMATCH")
                             _need(target.semantic_sha256 not in intents
