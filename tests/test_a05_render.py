@@ -377,6 +377,52 @@ def test_reopen_rejects_hash_corruption(registry, source, monkeypatch, target):
         runner.load(result.job_id)
 
 
+@pytest.mark.parametrize("damage", ["none", "before-probe", "during-probe"])
+def test_reopen_hashes_movie_once_before_and_once_after_decode(registry, source, monkeypatch, damage):
+    from ai_commerce.render import verify as verify_owner
+
+    plan = plan_for(source)
+    sim = Simulator(monkeypatch, plan)
+    runner = FFmpegRenderer(registry)
+    result = runner.render(plan, job_id="reopen-hash")
+    assert result.state == "SUCCEEDED"
+    movie = registry.safe_path(result.output["ref"])
+    before = result.to_dict()
+    calls = []
+
+    def counted(path):
+        if path == movie:
+            calls.append(len(sim.calls))
+        return hash_file(path)
+
+    monkeypatch.setattr(renderer_module, "hash_file", counted)
+    monkeypatch.setattr(verify_owner, "hash_file", counted)
+    sim.calls.clear()
+    if damage == "before-probe":
+        movie.write_bytes(b"Y" * result.output["size_bytes"])
+        with pytest.raises(RenderError) as exc:
+            runner.load("reopen-hash")
+        assert (exc.value.code, exc.value.stage) == ("OUTPUT_CORRUPT", "REOPEN")
+        assert calls == [0] and not sim.calls
+        return
+
+    if damage == "during-probe":
+        def mutate(data):
+            movie.write_bytes(b"Y" * result.output["size_bytes"])
+            return data
+        sim.probe_change = mutate
+        with pytest.raises(RenderError) as exc:
+            runner.load("reopen-hash")
+        assert (exc.value.code, exc.value.stage) == ("OUTPUT_CORRUPT", "VERIFY")
+    else:
+        assert runner.load("reopen-hash").to_dict() == before
+
+    assert calls == [0, 2]
+    assert len(sim.calls) == 2
+    assert "-show_format" in sim.calls[0] and "-progress" in sim.calls[1]
+    assert not sim.encodes
+
+
 def test_rehashed_manifest_cannot_promote_generation(registry, source, monkeypatch):
     plan = plan_for(source)
     Simulator(monkeypatch, plan)
