@@ -144,7 +144,9 @@ def test_deadline_prevents_retry_poll_and_late_response_adoption():
 
 def test_fractional_monotonic_origin_never_enlarges_read_budget():
     clock = Clock()
-    clock.now = 2047.9
+    clock.now = 2042.001
+    # This origin reproduces the observed 6.000000000000227 old timeout.
+    assert (clock.now + 6) - clock.now > 6
     budget = clock.budget(max_seconds=6)
     assert budget.timeout() == 6
     with pytest.raises(GitHubReadBlocked, match="READ_DEADLINE_EXHAUSTED"):
