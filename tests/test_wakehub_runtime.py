@@ -21166,7 +21166,7 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
     assert (cdp_state["click_count"], cdp_state["open_count"], len(cdp_state["closed_targets"])) == counts_f
 
 
-@pytest.mark.parametrize("scenario", ("scope-document-turn", "interrupted-receipt-recovery"))
+@pytest.mark.parametrize("scenario", ("scope-document-turn", "historical-incomplete-correlation", "interrupted-receipt-recovery"))
 def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_path, monkeypatch, scenario):
     import shutil
     from ai_commerce.production_orchestration.contracts import canonical_bytes
@@ -21388,82 +21388,84 @@ def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_pat
             assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_k,)).fetchone() == row_k
         return
 
-    assert scenario == "interrupted-receipt-recovery"
-    # 3) F03 interrupted W3a receipt recovery via Supervisor tick (separate isolated journal + state_dir).
-    f03_state_dir = tmp_path / "r2-f03-prod"
-    f03_journal = cfg_path.with_name("r2-f03-wakehub.sqlite3")
-    f03_cfg = {
-        **raw_cfg,
-        "journal": str(f03_journal),
-        "production_review": {"state_dir": str(f03_state_dir), "authorization_ref": auth_ref},
-    }
-    i["save"](cfg_path, f03_cfg)
-    f03_rt = r._read_runtime_config(cfg_path, i["root"])
-    with f03_rt.journal.locked(registration) as (txn_f03, _):
-        txn_f03.write_chrome(
-            {"scope": digest("r2-custody-scope"), "process": digest("r2-custody-proc"), "launch": None},
-            migrate=True,
+    if scenario == "historical-incomplete-correlation":
+        # 3) F03 interrupted W3a receipt recovery via Supervisor tick (separate isolated journal + state_dir).
+        f03_state_dir = tmp_path / "r2-f03-prod"
+        f03_journal = cfg_path.with_name("r2-f03-wakehub.sqlite3")
+        f03_cfg = {
+            **raw_cfg,
+            "journal": str(f03_journal),
+            "production_review": {"state_dir": str(f03_state_dir), "authorization_ref": auth_ref},
+        }
+        i["save"](cfg_path, f03_cfg)
+        f03_rt = r._read_runtime_config(cfg_path, i["root"])
+        with f03_rt.journal.locked(registration) as (txn_f03, _):
+            txn_f03.write_chrome(
+                {"scope": digest("r2-custody-scope"), "process": digest("r2-custody-proc"), "launch": None},
+                migrate=True,
+            )
+
+        # 3a) Historical incomplete WAKEHUB_CORRELATED_LOCAL row (without local_correlation) stays unproven!
+        j_hist = _r2_build_real_r1_wait_brain(
+            tmp_path, monkeypatch, state_dir=f03_state_dir, journey_tag="histrow", authorization_ref=auth_ref,
         )
+        verdict_plan["by_journey"][j_hist["journey_id"]] = "PENDING"
+        assert r._run_project_wake(make_chrome(), owned_health).code == "PULSE_RESPONSE_PENDING"
+        owner_h, cand_h = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
+            state_dir=f03_state_dir, authorization_ref=auth_ref, pulse_key=j_hist["pulse_key"],
+        )
+        with closing(sqlite3.connect(f03_journal)) as db:
+            pkt_h, chat_h, raw_h = db.execute(
+                "SELECT packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            row_h = db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_h,)).fetchone()
+            packet_h = r.Journal._read_continuity_packet(db, pkt_h)
+            saved_h = r._ProjectReservation.read(raw_h, chat_h)
+            req_h = r._project_request(db, registration, packet_h, saved_h)
+        verdict_plan["by_journey"][j_hist["journey_id"]] = "APPROVE_DIRECTIVE"
+        obs_h = r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv).project_decision_ui(
+            binding=replace(req_h.binding, chat_url=saved_h.selection.project_url),
+            selection=saved_h.selection,
+            message=req_h.canonical_bytes.decode("ascii"),
+            revalidate=lambda: None, observe=True, document=saved_h.document,
+            known_url=saved_h.chat_url, prior_refs=saved_h.prior_refs,
+            reserved_payload_sha256=saved_h.payload_sha256,
+            pulse_return=(cand_h.request_sha256, saved_h.id_for(packet_h, saved_h.selection)),
+        ).assistant_decision
+        _, dec_in_h = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
+            cand_h.request_data, observation=obs_h,
+        )
+        assert owner_h.accept_pulse_brain_decision(
+            j_hist["pulse_key"], decision_input=dec_in_h, evidence_request=cand_h.request_raw,
+        ).decision_committed is True
+        # Strip local_correlation to simulate a historical incomplete row.
+        with closing(sqlite3.connect(f03_state_dir / "production.sqlite")) as db:
+            jrows = db.execute(
+                "SELECT seq, body FROM journal WHERE key=? AND kind IN "
+                "('BrainDecisionIntakeReserved.v1', 'BrainDecisionAccepted.v1') ORDER BY seq",
+                (j_hist["pulse_key"],),
+            ).fetchall()
+            r_seq, r_raw = jrows[0]
+            a_seq, a_raw = jrows[1]
+            rb = json.loads(r_raw)
+            rb.pop("local_correlation")
+            rb.pop("record_sha256")
+            r_sha = digest(rb)
+            rb["record_sha256"] = r_sha
+            ab = json.loads(a_raw)
+            ab.pop("local_correlation")
+            ab.pop("record_sha256")
+            ab["reserved_record_sha256"] = r_sha
+            ab["record_sha256"] = digest(ab)
+            db.execute("UPDATE journal SET body=? WHERE seq=?", (canonical_bytes(rb).decode("utf-8"), r_seq))
+            db.execute("UPDATE journal SET body=? WHERE seq=?", (canonical_bytes(ab).decode("utf-8"), a_seq))
+            db.commit()
+        assert r._run_project_wake(make_chrome(), absent_health).status != "BRAIN_CORRELATED"
+        with closing(sqlite3.connect(f03_journal)) as db:
+            assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_h,)).fetchone() == row_h
+        return
 
-    # 3a) Historical incomplete WAKEHUB_CORRELATED_LOCAL row (without local_correlation) stays unproven!
-    j_hist = _r2_build_real_r1_wait_brain(
-        tmp_path, monkeypatch, state_dir=f03_state_dir, journey_tag="histrow", authorization_ref=auth_ref,
-    )
-    verdict_plan["by_journey"][j_hist["journey_id"]] = "PENDING"
-    assert r._run_project_wake(make_chrome(), owned_health).code == "PULSE_RESPONSE_PENDING"
-    owner_h, cand_h = ProductionPipelineOrchestrator.open_committed_pulse_wait_brain(
-        state_dir=f03_state_dir, authorization_ref=auth_ref, pulse_key=j_hist["pulse_key"],
-    )
-    with closing(sqlite3.connect(f03_journal)) as db:
-        pkt_h, chat_h, raw_h = db.execute(
-            "SELECT packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1"
-        ).fetchone()
-        row_h = db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_h,)).fetchone()
-        packet_h = r.Journal._read_continuity_packet(db, pkt_h)
-        saved_h = r._ProjectReservation.read(raw_h, chat_h)
-        req_h = r._project_request(db, registration, packet_h, saved_h)
-    verdict_plan["by_journey"][j_hist["journey_id"]] = "APPROVE_DIRECTIVE"
-    obs_h = r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv).project_decision_ui(
-        binding=replace(req_h.binding, chat_url=saved_h.selection.project_url),
-        selection=saved_h.selection,
-        message=req_h.canonical_bytes.decode("ascii"),
-        revalidate=lambda: None, observe=True, document=saved_h.document,
-        known_url=saved_h.chat_url, prior_refs=saved_h.prior_refs,
-        reserved_payload_sha256=saved_h.payload_sha256,
-        pulse_return=(cand_h.request_sha256, saved_h.id_for(packet_h, saved_h.selection)),
-    ).assistant_decision
-    _, dec_in_h = ProductionPipelineOrchestrator.build_wakehub_correlated_brain_decision(
-        cand_h.request_data, observation=obs_h,
-    )
-    assert owner_h.accept_pulse_brain_decision(
-        j_hist["pulse_key"], decision_input=dec_in_h, evidence_request=cand_h.request_raw,
-    ).decision_committed is True
-    # Strip local_correlation to simulate a historical incomplete row.
-    with closing(sqlite3.connect(f03_state_dir / "production.sqlite")) as db:
-        jrows = db.execute(
-            "SELECT seq, body FROM journal WHERE key=? AND kind IN "
-            "('BrainDecisionIntakeReserved.v1', 'BrainDecisionAccepted.v1') ORDER BY seq",
-            (j_hist["pulse_key"],),
-        ).fetchall()
-        r_seq, r_raw = jrows[0]
-        a_seq, a_raw = jrows[1]
-        rb = json.loads(r_raw)
-        rb.pop("local_correlation")
-        rb.pop("record_sha256")
-        r_sha = digest(rb)
-        rb["record_sha256"] = r_sha
-        ab = json.loads(a_raw)
-        ab.pop("local_correlation")
-        ab.pop("record_sha256")
-        ab["reserved_record_sha256"] = r_sha
-        ab["record_sha256"] = digest(ab)
-        db.execute("UPDATE journal SET body=? WHERE seq=?", (canonical_bytes(rb).decode("utf-8"), r_seq))
-        db.execute("UPDATE journal SET body=? WHERE seq=?", (canonical_bytes(ab).decode("utf-8"), a_seq))
-        db.commit()
-    assert r._run_project_wake(make_chrome(), absent_health).status != "BRAIN_CORRELATED"
-    with closing(sqlite3.connect(f03_journal)) as db:
-        assert db.execute("SELECT * FROM project_wakes WHERE packet_id=?", (pkt_h,)).fetchone() == row_h
-
+    assert scenario == "interrupted-receipt-recovery"
     # 3b) Fresh isolated journal for F03 crash-after-receipt-write (converges once) and crash-after-reserve (stays HOLD).
     f03b_state_dir = tmp_path / "r2-f03b-prod"
     f03b_journal = cfg_path.with_name("r2-f03b-wakehub.sqlite3")
