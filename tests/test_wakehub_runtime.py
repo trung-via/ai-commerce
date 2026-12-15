@@ -14860,7 +14860,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send
     page, button = FreshPage(), SendButton()
 
     def new_page():
-        assert not context.pages
+        assert context.pages == [survivor]
         context.pages.append(page)
         return page
 
@@ -14871,13 +14871,30 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send
             details["targetId"] = None
         return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
 
-    context = SimpleNamespace(pages=[], new_page=new_page, new_cdp_session=session)
+    survivor = SimpleNamespace(url="about:blank")
+
+    def protocol(method, params=None):
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}
+        if method == "Target.getTargets":
+            return {"targetInfos": [dict(type="page", browserContextId="b" * 32,
+                                         targetId=("a" if p is page else "c") * 32) for p in context.pages]}
+        if method == "Target.createTarget":
+            assert params == {"url": "about:blank", "background": True} and context.pages == [survivor]
+            context.pages.append(page)
+            return {"targetId": "a" * 32}
+        assert method == "Target.closeTarget" and params == {"targetId": "a" * 32}
+        context.pages.remove(page)
+        return {"success": True}
+
+    context = SimpleNamespace(pages=[survivor], new_page=new_page, new_cdp_session=session)
 
     @contextmanager
     def browser_inventory(observed_endpoint):
         assert observed_endpoint == endpoint
         connections.append(endpoint)
-        yield SimpleNamespace(contexts=[context])
+        yield SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: SimpleNamespace(
+            send=protocol, detach=lambda: None))
 
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: adapter_time, sleep=sleep))
@@ -17247,6 +17264,15 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
     demand = _seed_offline_project_demand(runtime, project_wake)
     journal.record_decision_demand(registration, demand, principal=owner)
     attempts = []
+    created = r.cdp_doorbell._FreshProjectTab("a" * 32, "b" * 32)
+    ready = replace(created, document=digest(demand.decision_id), page=object())
+    closed = []
+
+    def cleanup(adapter, *, tab, **kwargs):
+        closed.append(tab)
+        return "CLOSED"
+
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "_cleanup_project_tab", cleanup)
 
     def connect(endpoint):
         attempts.append(endpoint)
@@ -17260,14 +17286,21 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
             if len(attempts) > 1 or fault == "before-open":
                 return failure
             before_open()
+            kwargs["_fresh_tab"](created)
             if fault == "before-capture":
                 return failure
-            capture(r.cdp_doorbell.LocalUISurface(digest(demand.decision_id), 1900, ()))
+            kwargs["_fresh_tab"](ready)
+            capture(r.cdp_doorbell.LocalUISurface(ready.document, 1900, ()))
             return r.cdp_doorbell.LocalUISendResult("READY")
+        tab, record_click = kwargs["_owned_click"]
+        assert tab is ready
         if fault == "before-stage":
             return failure
         before_stage()
         before_send()
+        if fault == "unknown":
+            # Simulate returning after the full observation window elapsed.
+            record_click(r.cdp_doorbell.time.monotonic())
         return r.cdp_doorbell.LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=fault == "unknown")
 
     chrome = r._compose_supervisor_chrome(runtime, lambda: False)
@@ -17324,6 +17357,10 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
         "HOLD", "PROJECT_SURFACE_UNVERIFIED", registration.evidence_type)
     assert r._run_project_wake(chrome, health) == waiting
     assert len(attempts) == 2
+    if fault in ("crash", "before-open"):
+        assert not closed
+    else:
+        assert closed == [created if fault == "before-capture" else ready]
     with journal._registered_snapshot(registration, owner) as (db, _, _, _):
         rows = dict(db.execute("SELECT decision_id, record FROM project_wakes"))
         assert set(rows) == {decision, independent.decision_id} and rows[decision] == raw
@@ -17846,9 +17883,14 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
 
     def browser_session():
         def send(method, params=None):
+            if method == "Target.getBrowserContexts":
+                return {"browserContextIds": []}
+            if method == "Target.createTarget":
+                assert params == {"url": "about:blank", "background": True}
+                return {"targetId": new_page().target_id}
             if method == "Target.getTargets":
                 targets = [{"targetId": "d" * 32, "type": "page", "browserContextId": page.context_id}]
-                if not getattr(browser_session, "closed", False):
+                if page in context.pages:
                     targets.append({"targetId": page.target_id, "type": "page", "browserContextId": page.context_id})
                 return {"targetInfos": targets}
             if method == "Target.closeTarget":
@@ -17860,7 +17902,7 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
 
         return SimpleNamespace(send=send, detach=lambda: None)
 
-    context = SimpleNamespace(pages=[other], new_page=new_page, new_cdp_session=cdp_session)
+    context = SimpleNamespace(pages=[other], new_cdp_session=cdp_session)
     attached = SimpleNamespace(contexts=[context], new_browser_cdp_session=browser_session)
 
     @contextmanager
@@ -17918,6 +17960,12 @@ def test_project_wake_guard_no_duplicate_check_launch_and_effect_fences(project_
      ("T02_CDP_CONNECTED", "T03_OPENING_RESERVED"), ("T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB")),
     ("new-page-throws", "PROJECT_CDP_UNAVAILABLE", "PROJECT_CDP_UNAVAILABLE",
      ("T02_CDP_CONNECTED", "T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK"), ("T03_FRESH_TAB",)),
+    ("after-create", "CHROME_OBSERVATION_CHANGED", "CHROME_OBSERVATION_CHANGED",
+     ("T03_FRESH_TAB",), ("T04_NAVIGATION_BEGIN",)),
+    ("account", "ACCOUNT_UNPROVEN", "ACCOUNT_UNPROVEN", ("T03_FRESH_TAB",), ("T05_COMPOSER_READY",)),
+    ("mapping", "PROJECT_CDP_UNAVAILABLE", "PROJECT_CDP_UNAVAILABLE", ("T03_FRESH_TAB",), ("T04_NAVIGATION_BEGIN",)),
+    ("navigation", "PROJECT_SURFACE_UNVERIFIED", "PROJECT_SURFACE_UNVERIFIED",
+     ("T04_NAVIGATION_BEGIN",), ("T05_COMPOSER_READY",)),
     ("auth-surface", "PROJECT_AUTH_SURFACE", "PROJECT_AUTH_SURFACE",
      ("T03_OPENING_RESERVED", "T03_PRE_OPEN_GUARD_OK", "T03_FRESH_TAB"), ("T05_COMPOSER_READY",)),
     ("draft-present", "DRAFT_PRESENT", "DRAFT_PRESENT",
@@ -17950,12 +17998,18 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
         context_id = "b" * 32
 
         def goto(self, url, **_):
+            if fault == "navigation":
+                raise TimeoutError()
             self.url = url
 
         def evaluate(self, script, _args=None):
             if script == d._DOCUMENT_CLOCK:
                 return self.clock
+            if script == d._PROJECT_RECOVERY_PROBE:
+                return "SURFACE_UNPROVEN"
             if script == d._CHECK:
+                if fault == "account":
+                    return "ACCOUNT_UNPROVEN"
                 return "PROJECT_AUTH_SURFACE" if fault == "auth-surface" else "DRAFT_PRESENT"
             raise AssertionError("unexpected script")
 
@@ -17965,7 +18019,8 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
         opened.append(page)
         if fault == "new-page-throws":
             raise RuntimeError("private crash at C:\\Users\\secret\\profile https://chatgpt.com/private")
-        context.pages.append(page)
+        if fault != "mapping":
+            context.pages.append(page)
         return page
 
     def session(candidate):
@@ -17973,8 +18028,31 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
                 "url": candidate.url}
         return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
 
-    context = SimpleNamespace(pages=[], new_page=new_page, new_cdp_session=session)
-    attached = SimpleNamespace(contexts=[context, SimpleNamespace(pages=[])] if fault == "context-ambiguous" else [context])
+    other = SimpleNamespace(target_id="c" * 32)
+    closes = []
+
+    def protocol(method, params=None):
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}
+        if method == "Target.createTarget":
+            assert params == {"url": "about:blank", "background": True}
+            return {"targetId": new_page().target_id}
+        if method == "Target.getTargets":
+            return {"targetInfos": [dict(type="page", targetId=p.target_id, browserContextId=page.context_id)
+                                    for p in [other, *(opened if not closes else [])]]}
+        assert method == "Target.closeTarget" and params == {"targetId": page.target_id}
+        closes.append(page)
+        if page in context.pages:
+            context.pages.remove(page)
+        return {"success": True}
+
+    def wait(event, timeout):
+        assert event == "page" and 0 < timeout <= 60000
+        raise TimeoutError()
+
+    context = SimpleNamespace(pages=[other], wait_for_event=wait, new_cdp_session=session)
+    attached = SimpleNamespace(contexts=[context, SimpleNamespace(pages=[])] if fault == "context-ambiguous" else [context],
+                               new_browser_cdp_session=lambda: SimpleNamespace(send=protocol, detach=lambda: None))
 
     @contextmanager
     def connect_browser(_endpoint):
@@ -17987,6 +18065,8 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
         guard_calls += 1
         if fault == "context-lost-after-before-open" and guard_calls == 2:
             attached.contexts.append(SimpleNamespace(pages=[]))
+        if fault == "after-create" and guard_calls == 3:
+            raise r.RuntimeHold("CHROME_OBSERVATION_CHANGED")
         if fault == "guard-drift-before-new-page" and guard_calls == 2:
             raise r.RuntimeHold("CHROME_OBSERVATION_CHANGED")
         if fault == "unknown-adapter-code" and guard_calls == 2:
@@ -18002,13 +18082,17 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
             guard_connected=lambda: None, close_guard=lambda: True,
         )
     assert (result.status, result.code) == ("HOLD", expected_result_code)
-    assert len(opened) == int(fault in {"new-page-throws", "auth-surface", "draft-present"})
+    created = fault in {"auth-surface", "draft-present", "after-create", "mapping", "navigation", "account"}
+    assert len(opened) == int(created or fault == "new-page-throws")
+    assert closes == ([page] if created else []) and context.pages == [other]
     assert not f.sent
     saved, = f.rows().values()
     assert saved["phase"] == "PRE_SEND" and not saved["native_staging"]
     now = r.time_ns() // 1_000_000
     evidence = r._read_project_wake_diagnostic(f.journal.path, f.journal.repository_root, f.owner, now)
     assert evidence is not None
+    if created:
+        assert evidence["phases"]["TAB_CLOSE"]["status"] == "CLOSED"
     preflight = evidence["phases"]["PREFLIGHT"]
     assert preflight["status"] == expected_diag_status
     for marker in expected_present:
@@ -18048,6 +18132,7 @@ def test_direct_project_preflight_diagnostic_carries_emitted_holds_and_pre_open_
 @pytest.mark.parametrize("fault", [
     None, "observed", "failed-commit", "click-timeout", "disconnected", "chrome-hold",
     "ambiguous-close", "lost-close-ack", "last-page", "pre-click", "click-only", "draft",
+    "insert-blocked", "ready-timeout",
     "generating", "context-changed", "strict-error", "navigated", "replaced-target",
     "restart", "pause", "upgrade", "stop", "browser", "revoked",
 ])
@@ -18143,7 +18228,8 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
     opened, sent, closed, attaches, close_calls, blanks = [], [], [], [], [], []
     active, reads = [], []
     original_process_date = s.i["process"]["CreationDate"]
-    context = SimpleNamespace(pages=[] if fault == "last-page" else [other])
+    context = SimpleNamespace(pages=[other])
+    pre_click = fault in {"pre-click", "insert-blocked", "ready-timeout"}
     close_records = []
     record_phase = r._ProjectWakeDiagnostic.record_phase
 
@@ -18184,11 +18270,15 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
             assert active
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
+            if script == doorbell._PROJECT_NATIVE_READY_STATUS:
+                return "SEND_BUTTON_DISABLED"
             if script == doorbell._CHECK:
                 return "READY"
             if script == doorbell._PRE_STAGE_REFS:
                 return []
             if script == doorbell._INSERT:
+                if fault == "insert-blocked":
+                    return False
                 self.message = args["text"]
                 return True
             if script == doorbell._EXISTING_USER_TURN:
@@ -18208,6 +18298,8 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
 
         def wait_for_function(self, script, **_):
             assert script == doorbell._READY
+            if fault == "ready-timeout":
+                raise TimeoutError()
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._PROJECT_NATIVE_BUTTON
@@ -18222,6 +18314,8 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
         def send(self, *, timeout):
             assert active and r._SUPERVISOR_TICK_MUTEX in held and not self.submitted
             assert json.loads(rows()[len(historical) + self.index][3])["phase"] == "SEND_RESERVED"
+            if fault == "last-page":
+                context.pages.remove(other)
             self.submitted = True
             self.sent_tick = s.clock.now
             sent.append(self)
@@ -18249,6 +18343,11 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
 
         def close(self):
             assert active and r._SUPERVISOR_TICK_MUTEX in held and len(context.pages) > 1
+            if pre_click:
+                assert not self.submitted
+                closed.append(self)
+                context.pages.remove(self)
+                return
             decision = json.loads(self.message.splitlines()[1])["decision_id"]
             phase = json.loads(rows()[len(historical) + self.index][3])["phase"]
             assert (decision in commits) == (fault in strict_success)
@@ -18276,6 +18375,11 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
 
     def close_target(method, params=None):
         assert active
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}
+        if method == "Target.createTarget":
+            assert params == {"url": "about:blank", "background": True}
+            return {"targetId": new_page().target}
         if method == "Target.getTargets":
             if close_calls and not any(candidate is close_calls[-1] for candidate in reads):
                 reads.append(close_calls[-1])
@@ -18304,7 +18408,7 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
         finally:
             active.pop()
 
-    context.new_page, context.new_cdp_session = new_page, session
+    context.new_cdp_session = session
     monkeypatch.setattr(doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=browser))
 
     def run(ticks):
@@ -18330,8 +18434,8 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
     result = run(ticks)
     final_rows = rows()
     assert final_rows[:len(historical)] == historical and not s.requests
-    if fault == "pre-click":
-        assert len(opened) == 1 and not sent and not close_calls
+    if pre_click:
+        assert len(opened) == 1 and not sent and close_calls == closed == opened
         assert cdp_clock < 45
         assert json.loads(final_rows[-1][3])["phase"] == "PRE_SEND"
         assert len(attaches) == 1
@@ -18367,7 +18471,9 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
                 elif fault != "failed-commit":
                     assert delivery.code == "PROJECT_USER_TURN_UNVERIFIED"
 
-    if fault in {"pre-click", "browser", "revoked", "disconnected", "context-changed", "replaced-target"}:
+    if pre_click:
+        assert context.pages == [other] and len(close_records) == 1
+    elif fault in {"browser", "revoked", "disconnected", "context-changed", "replaced-target"}:
         assert not close_calls and context.pages == [other, *opened]
     else:
         assert close_calls == sent
@@ -18378,7 +18484,7 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
             assert closed == sent and context.pages == (blanks if fault == "last-page" else [other])
             assert len(blanks) == (fault == "last-page")
         if fault in strict_success:
-            assert sent[0].strict_samples == 2 and sleeps[-1] == pytest.approx(43)
+            assert sent[0].strict_samples == 2 and any(delay == pytest.approx(43) for delay in sleeps)
         if fault == "click-only":
             assert sent[0].strict_samples == 1 and sleeps[-1] == 45
         if fault == "draft":
@@ -18390,9 +18496,8 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
     diagnostic = r._read_project_wake_diagnostic(journal.path, journal.repository_root, principal,
                                                  r.time_ns() // 1_000_000)
     manifests = [json.loads(page.message.splitlines()[1]) for page in sent]
-    assert [reservation_id for reservation_id, _ in close_records] == [
-        manifest["reservation_id"] for manifest in manifests
-    ]
+    expected_ids = [manifest["reservation_id"] for manifest in manifests] if sent else [diagnostic["reservation_id"]]
+    assert [reservation_id for reservation_id, _ in close_records] == expected_ids
     if sent:
         assert all(diagnostic[key] == manifests[-1][key] for key in ("decision_id", "packet_id", "reservation_id"))
         assert diagnostic["payload_sha256"] == r.bytes_digest(sent[-1].message.encode("ascii"))
@@ -18411,8 +18516,6 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] == ("CLOSED" if closed else "CLOSE_UNKNOWN")
         if fault is None:
             assert [status for _, status in close_records] == ["CLOSED", "CLOSED"]
-    elif fault == "pre-click":
-        assert "TAB_CLOSE" not in diagnostic["phases"]
     elif fault in {"disconnected", "context-changed", "replaced-target"}:
         assert diagnostic["phases"]["TAB_CLOSE"]["status"] == "WAIT_BROWSER"
     else:
@@ -18428,7 +18531,7 @@ def test_protected_supervisor_closes_only_fresh_project_tab_at_click_deadline(
     before, count = rows(), len(attaches)
     run(3)
     assert rows() == before and len(attaches) == count
-    assert len(close_records) == len(sent)
+    assert len(close_records) == len(opened)
 
 
 @pytest.mark.parametrize("mode", ["click-returned", "click-timeout-after", "click-timeout-before", "detached-no-user"])
@@ -20626,6 +20729,11 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
 
     class _BrowserSession:
         def send(self, method, params=None):
+            if method == "Target.getBrowserContexts":
+                return {"browserContextIds": []}
+            if method == "Target.createTarget":
+                assert params == {"url": "about:blank", "background": True}
+                return {"targetId": ctx.background_page().target_id}
             if method == "Target.getTargets":
                 return {"targetInfos": [
                     {"type": "page", "targetId": p.target_id, "browserContextId": ctx_id, "url": p.url}
@@ -20650,7 +20758,7 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
             survivor.url = "https://chatgpt.com/"
             self.pages = [survivor]
 
-        def new_page(self):
+        def background_page(self):
             state["open_count"] += 1
             n = state["open_count"]
             tid = f"{n:032x}"
@@ -21044,6 +21152,8 @@ def test_r2_pulse_end_to_end_supervisor_four_verdicts_recovery_and_isolation(fla
     cdp_state["click_ready"] = False
     preclick = r._run_project_wake(make_chrome(), owned_health)
     assert (preclick.status, preclick.code) == ("HOLD", "SEND_BLOCKED")
+    assert cdp_state["closed_targets"] == [cdp_state["pages"][-1].target_id]
+    assert not cdp_state["click_count"]
     with closing(sqlite3.connect(journal_path)) as db:
         frozen_preclick = db.execute("SELECT * FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
     assert json.loads(frozen_preclick[3])["phase"] == "PRE_SEND"
@@ -21810,7 +21920,7 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     req1_sha, _ = _register_owner_job("m00-job-1", "cyc-1", "Discover synthetic desk ergonomics")
     idle_no_scope = r._run_project_wake(make_chrome(), owned_health)
     assert idle_no_scope.status == "HOLD" and idle_no_scope.code == "PROJECT_DECISION_WAITING"
-    assert cdp_state["click_count"] == 0
+    assert cdp_state["click_count"] == cdp_state["open_count"] == cdp_state["connect_count"] == 0
 
     # AC1: Provision foreign authorization_ref -> NO Send!
     i["save"](cfg_path, {
@@ -22183,11 +22293,21 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
         assert r._a10_research_downstream_code({"reason": "A03_BRIEF_CREATED"}, SimpleNamespace(status=status)) == expected
 
     # AC5: Wrong reservation in assistant reply is typed error and never closes as success.
+    prior_closes = list(cdp_state["closed_targets"])
     _register_owner_job("m00-badres", "cyc-badres", "Discover synthetic bad reservation")
     plan["by_job"]["m00-badres"] = "WRONG_RESERVATION"
     t_bad = r._run_project_wake(make_chrome(), owned_health)
     assert t_bad.status == "UNKNOWN_EFFECT" and t_bad.code == "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH"
     assert not (a10_state_dir / "m00-badres" / "brief.json").exists()
+    assert cdp_state["closed_targets"] == prior_closes
+
+    _register_owner_job("m00-preclick", "cyc-preclick", "Discover synthetic desk lighting")
+    cdp_state["click_ready"] = False
+    clicks = cdp_state["click_count"]
+    blocked = r._run_project_wake(make_chrome(), owned_health)
+    assert (blocked.status, blocked.code) == ("HOLD", "SEND_BLOCKED")
+    assert cdp_state["click_count"] == clicks
+    assert cdp_state["closed_targets"] == [*prior_closes, cdp_state["pages"][-1].target_id]
 
     response_path.write_bytes(b"tampered")
     assert r._observe_a10_research(scope, "m00-job-1") == r._observe_a10_research(None, "m00-job-1")

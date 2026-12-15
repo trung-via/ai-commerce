@@ -12898,6 +12898,9 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
 
     def capture_fresh_tab(tab: cdp_doorbell._FreshProjectTab) -> None:
         nonlocal fresh_tab
+        if fresh_tab is not None:
+            _require((tab.context_id, tab.target_id) == (fresh_tab.context_id, fresh_tab.target_id)
+                     and fresh_tab.page is None and tab.page is not None, "TARGET_PAGE_CHANGED")
         fresh_tab = tab
 
     def inspect() -> cdp_doorbell.LocalUISurface:
@@ -12947,25 +12950,30 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
             guard()
         update(phase="SEND_RESERVED")
 
+    click_invoked = False
     close_deadline = None
     pulse_close_allowed = False
     a10_close_allowed = False
 
-    def record_deadline(deadline: float) -> None:
-        nonlocal close_deadline
+    def record_click(deadline: float | None) -> None:
+        nonlocal click_invoked, close_deadline
+        click_invoked = True
         close_deadline = deadline
 
     try:
         with ExitStack() as connection:
-            surface = inspect()
-            _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
-
-            ownership = {"_owned_click": (fresh_tab, record_deadline)} if fresh_tab is not None else {}
-            if is_pulse:
-                ownership["pulse_return"] = (pulse_preview["request_sha256"], request.event_key)
-            elif is_a10:
-                ownership["a10_research_return"] = (a10_preview["request_sha256"], request.event_key)
             try:
+                surface = inspect()
+                _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
+
+                if scoped:
+                    _require(fresh_tab is not None and fresh_tab.page is not None
+                             and fresh_tab.document == surface.document, "TARGET_PAGE_CHANGED")
+                ownership = {"_owned_click": (fresh_tab, record_click)} if fresh_tab is not None else {}
+                if is_pulse:
+                    ownership["pulse_return"] = (pulse_preview["request_sha256"], request.event_key)
+                elif is_a10:
+                    ownership["a10_research_return"] = (a10_preview["request_sha256"], request.event_key)
                 with timing("NATIVE_SEND") as (note_step, finish):
                     timed = {"note_step": note_step} if note_step is not None else {}
                     outcome = adapter.project_decision_ui(
@@ -13040,15 +13048,16 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                               outcome.code, evidence, replayed=replayed)
             finally:
                 is_assistant_return = is_pulse or is_a10
-                close_ready = (pulse_close_allowed if is_pulse else (a10_close_allowed if is_a10 else close_deadline is not None))
+                close_ready = (not click_invoked or pulse_close_allowed or a10_close_allowed
+                               or (not is_assistant_return and close_deadline is not None))
                 if fresh_tab is not None and close_ready:
                     # Keep the delivery connection alive and preserve the Send/commit result.
                     with suppress(Exception):
-                        if not is_assistant_return:
+                        if close_deadline is not None:
                             remaining = close_deadline - cdp_doorbell.time.monotonic()
                             if remaining > 0:
                                 cdp_doorbell.time.sleep(remaining)
-                        close_options = {"check_pulse_draft": True} if is_assistant_return else {}
+                        close_options = {"check_pulse_draft": True} if is_assistant_return and click_invoked else {}
                         with timing("TAB_CLOSE") as (note_step, finish):
                             status = adapter._cleanup_project_tab(
                                 binding=request.binding, browser=args["_attached_browser"], tab=fresh_tab,

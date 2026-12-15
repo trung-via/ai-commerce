@@ -1620,8 +1620,8 @@ class LocalUISurface:
 class _FreshProjectTab:
     context_id: str
     target_id: str
-    document: str
-    page: object
+    document: str | None = None
+    page: object | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -1798,7 +1798,7 @@ class LocalChromeDoorbellAdapter:
                             a10_research_return: tuple[str, str] | None = None,
                             _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
                             _attached_browser=None,
-                            _owned_click: tuple[_FreshProjectTab, Callable[[float], None]] | None = None,
+                            _owned_click: tuple[_FreshProjectTab, Callable[[float | None], None]] | None = None,
                             ) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the exact USER turn after Send."""
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
@@ -1889,6 +1889,9 @@ class LocalChromeDoorbellAdapter:
                     (_owned_click[0].context_id, _owned_click[0].target_id)
                     if pinned_page is not None else None
                 )
+
+                if _owned_click is not None and (pinned_page is None or _owned_click[0].document is None):
+                    return LocalUISendResult("TARGET_PAGE_CHANGED")
 
                 def post_send_page(page):
                     if browser.contexts != [context]:
@@ -2353,6 +2356,7 @@ class LocalChromeDoorbellAdapter:
                 # tabs can carry SPA remnants or drafts and remain untouched.
                 recovered = False
                 nav_failure = None
+                navigation_deadline = None
                 if before_open is not None:
                     if direct_fresh_capture:
                         if _attached_browser is None:
@@ -2365,15 +2369,36 @@ class LocalChromeDoorbellAdapter:
                         if browser.contexts != [context]:
                             return LocalUISendResult("TARGET_PAGE_CHANGED")
                         record("T03_PRE_OPEN_GUARD_OK")
-                        page = context.new_page()
-                        record("T03_FRESH_TAB")
+                        if _fresh_tab is not None:
+                            previous = tuple(context.pages)
+                            session = browser.new_browser_cdp_session()
+                            try:
+                                targets = self._project_targets(session)
+                                contexts = {info.get("browserContextId") for info in targets.values()
+                                            if info.get("type") == "page"}
+                                if not previous or len(contexts) != 1 or browser.contexts != [context]:
+                                    return LocalUISendResult("EXACT_CHAT_CONTEXT_AMBIGUOUS")
+                                ctx_id, = contexts
+                                tgt_id = self._background_blank(session, ctx_id, targets)
+                                fresh_target = (ctx_id, tgt_id)
+                                _fresh_tab(_FreshProjectTab(*fresh_target))
+                                record("T03_FRESH_TAB")
+                            finally:
+                                with suppress(Exception):
+                                    session.detach()
+                            navigation_deadline = time.monotonic() + _PROJECT_NAVIGATION_MS / 1000
+                            page = self._project_target_page(context, previous, fresh_target, navigation_deadline)
+                        else:
+                            page = context.new_page()
+                            record("T03_FRESH_TAB")
                         revalidate()
                         if (page.url != "about:blank"
                                 or not any(candidate is page for candidate in context.pages)
                                 or browser.contexts != [context]):
                             return LocalUISendResult("TARGET_PAGE_CHANGED")
                         ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, page)
-                        if tgt_url != "about:blank":
+                        if tgt_url != "about:blank" or (
+                                fresh_target is not None and fresh_target != (ctx_id, tgt_id)):
                             return LocalUISendResult("TARGET_PAGE_CHANGED")
                         fresh_target = (ctx_id, tgt_id)
                     else:
@@ -2397,10 +2422,15 @@ class LocalChromeDoorbellAdapter:
                             if tgt_url != "about:blank":
                                 return LocalUISendResult("TARGET_PAGE_CHANGED")
                             fresh_target = (ctx_id, tgt_id)
+                    navigation_ms = _PROJECT_NAVIGATION_MS
+                    if navigation_deadline is not None:
+                        navigation_ms = int((navigation_deadline - time.monotonic()) * 1000)
+                        if navigation_ms <= 0:
+                            return LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
                     record("T04_NAVIGATION_BEGIN")
                     if selection.direct_project:
                         try:
-                            page.goto(start_url, wait_until="domcontentloaded", timeout=_PROJECT_NAVIGATION_MS)
+                            page.goto(start_url, wait_until="domcontentloaded", timeout=navigation_ms)
                             record("T04_NAVIGATION_RETURNED")
                         except Exception as exc:
                             if not can_recover:
@@ -2659,8 +2689,9 @@ class LocalChromeDoorbellAdapter:
                     click_error = None
                     click_step = None
                     click_deadline = None
-                    if _owned_click is not None and assistant_return is None:
-                        click_deadline = time.monotonic() + _PROJECT_USER_OBSERVE_SECONDS
+                    if _owned_click is not None:
+                        if assistant_return is None:
+                            click_deadline = time.monotonic() + _PROJECT_USER_OBSERVE_SECONDS
                         _owned_click[1](click_deadline)
                     try:
                         button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
@@ -2850,6 +2881,52 @@ class LocalChromeDoorbellAdapter:
             raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
         return commitment
 
+    @staticmethod
+    def _project_targets(session):
+        result = session.send("Target.getTargets")
+        infos = result.get("targetInfos") if type(result) is dict else None
+        if type(infos) is not list or any(type(info) is not dict or
+                type(info.get("targetId")) is not str or not info["targetId"] for info in infos):
+            raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
+        targets = {info["targetId"]: info for info in infos}
+        if len(targets) != len(infos):
+            raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
+        return targets
+
+    @staticmethod
+    def _background_blank(session, context_id, targets):
+        # connect_over_cdp attaches to the default profile. Chrome reports its
+        # ID on page targets, but createTarget selects it by omitting the ID.
+        contexts = session.send("Target.getBrowserContexts")
+        if (type(context_id) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", context_id)
+                or type(contexts) is not dict or contexts.get("browserContextIds") != []
+                or {info.get("browserContextId") for info in targets.values()
+                    if info.get("type") == "page"} != {context_id}):
+            raise ValueError("EXACT_CHAT_CONTEXT_AMBIGUOUS")
+        receipt = session.send("Target.createTarget", {"url": "about:blank", "background": True})
+        if (type(receipt) is not dict or set(receipt) != {"targetId"}
+                or type(receipt["targetId"]) is not str
+                or not re.fullmatch(r"[a-fA-F0-9]{32}", receipt["targetId"])
+                or receipt["targetId"] in targets):
+            raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
+        return receipt["targetId"]
+
+    def _project_target_page(self, context, previous, target, deadline):
+        # CDP calls also pump Playwright events. Rescan before waiting in
+        # case our page arrived while identifying an unrelated new tab.
+        seen = list(previous)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("PROJECT_CDP_UNAVAILABLE")
+            candidate = next((page for page in context.pages if all(page is not old for old in seen)), None)
+            if candidate is None:
+                context.wait_for_event("page", timeout=remaining * 1000)
+                continue
+            seen.append(candidate)
+            if self._cdp_target_info(context, candidate)[:2] == target:
+                return candidate
+
     def _cleanup_project_tab(self, *, binding: ResolvedBinding, browser, tab: _FreshProjectTab,
                              revalidate: Callable[[], bool],
                              note_step: Callable[[str], None] | None = None,
@@ -2864,11 +2941,13 @@ class LocalChromeDoorbellAdapter:
             return "RETIRED"
 
         target = (tab.context_id, tab.target_id)
+        if any(type(ref) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", ref) for ref in target):
+            return "WAIT_BROWSER"
         try:
             if not revalidate():
                 return "RETIRED"
             contexts = [context for context in browser.contexts
-                        if any(page is tab.page for page in context.pages)]
+                        if tab.page is None or any(page is tab.page for page in context.pages)]
             if len(contexts) != 1:
                 return "WAIT_BROWSER"
             context = contexts[0]
@@ -2877,8 +2956,11 @@ class LocalChromeDoorbellAdapter:
                 connected = getattr(browser, "is_connected", None)
                 if callable(connected) and connected() is not True:
                     return False
-                if (not any(candidate is context for candidate in browser.contexts)
-                        or not any(page is tab.page for page in context.pages)):
+                if not any(candidate is context for candidate in browser.contexts):
+                    return False
+                if tab.page is None:
+                    return not check_pulse_draft and tab.document is None and browser.contexts == [context]
+                if not any(page is tab.page for page in context.pages):
                     return False
                 context_id, target_id, _ = self._cdp_target_info(context, tab.page)
                 if (context_id, target_id) != target:
@@ -2898,28 +2980,22 @@ class LocalChromeDoorbellAdapter:
             session = browser.new_browser_cdp_session()
             try:
                 def live_targets():
-                    result = session.send("Target.getTargets")
-                    infos = result.get("targetInfos") if type(result) is dict else None
-                    if type(infos) is not list or any(type(info) is not dict or
-                            type(info.get("targetId")) is not str for info in infos):
-                        raise ValueError("PROJECT_CLEANUP_TARGET_UNPROVEN")
-                    return {info["targetId"] for info in infos}, {
-                        info["targetId"] for info in infos
+                    targets = self._project_targets(session)
+                    return targets, {
+                        key for key, info in targets.items()
                         if info.get("type") == "page" and info.get("browserContextId") == tab.context_id
+                        and re.fullmatch(r"[a-fA-F0-9]{32}", key)
                     }
 
                 # Verify only our target and the existence of a surviving live page.
                 # A stale Playwright pages list must not close the last real tab.
-                _, pages = live_targets()
+                targets, pages = live_targets()
                 if tab.target_id not in pages:
                     return "WAIT_BROWSER"
                 if not pages - {tab.target_id}:
                     try:
-                        blank = context.new_page()
-                        blank_context, blank_target, _ = self._cdp_target_info(context, blank)
+                        blank_target = self._background_blank(session, tab.context_id, targets)
                     except Exception:
-                        return "WAIT_BROWSER"
-                    if blank_context != tab.context_id or blank_target == tab.target_id:
                         return "WAIT_BROWSER"
                     if not owned_target():
                         return "WAIT_BROWSER"
@@ -2929,7 +3005,9 @@ class LocalChromeDoorbellAdapter:
                 # Recheck connected custody and exact target after any survivor creation.
                 if not revalidate():
                     return "RETIRED"
-                if not owned_target():
+                # Guard checks can outlive a survivor. Never close if it vanished.
+                _, pages = live_targets()
+                if tab.target_id not in pages or not pages - {tab.target_id} or not owned_target():
                     return "WAIT_BROWSER"
                 if check_pulse_draft and _project_draft_present(tab.page):
                     return "WAIT_DRAFT"
@@ -2944,11 +3022,21 @@ class LocalChromeDoorbellAdapter:
                 except Exception:
                     record("T14_CLOSE_ACK_UNKNOWN")  # The request may have reached Chrome.
                 try:
-                    targets, remaining = live_targets()
+                    deadline = time.monotonic() + 1.0
+                    while True:
+                        targets, remaining = live_targets()
+                        if getattr(browser, "is_connected", lambda: True)() is not True:
+                            raise ValueError("PROJECT_CDP_UNAVAILABLE")
+                        left = deadline - time.monotonic()
+                        if (tab.target_id not in targets and remaining) or left <= 0:
+                            break
+                        time.sleep(min(_PROJECT_POLL_SECONDS, left))
+                        if time.monotonic() >= deadline:
+                            break
                     record("T15_TARGET_ABSENT" if tab.target_id not in targets else "T15_TARGET_PRESENT")
                     record("T16_SURVIVOR_OBSERVED" if remaining - {tab.target_id}
                            else "T16_SURVIVOR_UNVERIFIED")
-                    if tab.target_id not in targets and remaining:
+                    if tab.target_id not in targets and remaining and left >= 0:
                         return "CLOSED"
                 except Exception:
                     record("T15_CLOSE_READBACK_FAILED")
