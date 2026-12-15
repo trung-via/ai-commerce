@@ -262,6 +262,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
     # A10-M00-R2 protected publisher and native producer.
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "b85f4fa012275f3fc7f169803ca4e28fce14c516"),
+    # WAKE-01 single-read reconciliation composed with A10-M00-R2.
+    ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "4715b59b06bcc7da85328776e6a027fa1472a37e"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -324,6 +326,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
     # A10-M00-R2 protected publisher and native producer.
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "b85f4fa012275f3fc7f169803ca4e28fce14c516"),
+    # WAKE-01 single-read reconciliation composed with A10-M00-R2.
+    ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "4715b59b06bcc7da85328776e6a027fa1472a37e"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

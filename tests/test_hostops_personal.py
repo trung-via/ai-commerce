@@ -513,6 +513,10 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                 reject_snapshot("unknown_top", lambda b: change_row(b, lambda x: x.update(content_utf8="SECRET")))
                 reject_snapshot("oversize", lambda b: b.update(raw=b["raw"] + " " * 8192))
                 if status == "OBSERVED":
+                    self.assertIn("reconciliation", row["wakehub_snapshot"]["journal"]["unresolved"])
+                    reject_snapshot("private_exception", lambda b: change_row(b, lambda x:
+                        x["wakehub_snapshot"]["journal"]["unresolved"]["reconciliation"]["exceptions"][0].update(
+                            chat_url="SECRET")))
                     reject_snapshot("unknown_nested", lambda b: change_row(b, lambda x:
                         x["wakehub_snapshot"]["journal"].update(raw="SECRET")))
                     reject_snapshot("private_reservation", lambda b: change_row(b, lambda x:
@@ -2573,7 +2577,9 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertEqual(journal["status"], "OBSERVED")
         self.assertEqual(journal["recent"][0]["phase"], "UI_TURN_OBSERVED")
         self.assertTrue(journal["recent"][0]["turn_ref_present"])
-        self.assertEqual(journal["unresolved"], {
+        summary = journal["unresolved"].copy()
+        self.assertTrue(summary.pop("reconciliation")["exceptions_truncated"])
+        self.assertEqual(summary, {
             "scanned": 24, "malformed": 0, "truncated": False,
             "counts": {"PRE_SEND": 3, "CREATE_RESERVED": 0, "TARGET_BOUND": 0, "SEND_RESERVED": 20},
         })
@@ -2904,13 +2910,123 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         receipt = self.collect()
         snap = receipt["wakehub_snapshot"]
         self.assertEqual(len(snap["journal"]["recent"]), 4)
-        self.assertEqual(snap["journal"]["unresolved"], {
-            "scanned": 32, "malformed": 1, "truncated": True,
-            "counts": {"PRE_SEND": 31, "CREATE_RESERVED": 0, "TARGET_BOUND": 0, "SEND_RESERVED": 0},
+        summary = snap["journal"]["unresolved"].copy()
+        rec = summary.pop("reconciliation")
+        self.assertEqual(summary, {
+            "scanned": 41, "malformed": 1, "truncated": False,
+            "counts": {"PRE_SEND": 40, "CREATE_RESERVED": 0, "TARGET_BOUND": 0, "SEND_RESERVED": 0},
         })
+        self.assertTrue(rec["exceptions_truncated"])
+        self.assertLessEqual(len(rec["exceptions"]), 16)
+        self.assertEqual(rec["exceptions"][0], dict(rowid=41, phase=None, decision_id="d" * 64, packet_id="e" * 64))
+        self.assertEqual([item["rowid"] for item in rec["exceptions"]], list(range(41, 41-len(rec["exceptions"]), -1)))
         self.assertEqual(snap["supervisor"]["log"], "LOG_UNAVAILABLE")
         self.assertLessEqual(len(hostops._wake_json(receipt).encode("ascii")) + 1, 8192)
         self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+
+    def test_one_read_counts_older_exceptions_and_independent_demand_watermark(self):
+        r = self.runtime
+        self.db.execute(r._DECISION_TABLES["decision_demands"])
+        self.db.execute(r._STANDING_CURSOR_TABLE)
+        cursor = {"scope": "a" * 64, "page": 1, "offset": 0,
+                  "clear": {"through": 306, "approval_comment_id": 17}}
+        self.db.execute("INSERT INTO standing_ef02_cursor VALUES (1, ?)", (json.dumps(cursor),))
+        self.db.execute("INSERT INTO decision_demands VALUES (?, 'eligible', '{}')", ("f" * 64,))
+        self.db.execute("UPDATE decision_demands SET rowid=307")
+        self.selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+        document, payload = "b" * 64, "c" * 64
+        turn = r.cdp_doorbell._local_project_turn_ref(document, None, payload)
+        self.db.execute("BEGIN")
+        for n in range(1, 402):
+            phase = {350: "SEND_RESERVED", 12: "PRE_SEND"}.get(n, "UI_TURN_OBSERVED")
+            self.write_reservation(f"{n:064x}", f"{n+500:064x}", phase, document=document,
+                                   native_staging=True, payload_sha256=payload,
+                                   turn_ref=turn if phase == "UI_TURN_OBSERVED" else None)
+        self.db.execute("UPDATE project_wakes SET record=? WHERE rowid=21", (self.SECRET,))
+        self.db.execute("COMMIT")
+        original = self.path.read_bytes()
+        with patch.object(hostops, "_wake_reservation_links", wraps=hostops._wake_reservation_links) as links:
+            receipt = self.collect()
+        self.assertEqual(links.call_count, 5)
+        journal = receipt["wakehub_snapshot"]["journal"]
+        self.assertTrue(all(row["phase"] == "UI_TURN_OBSERVED" for row in journal["recent"]))
+        self.assertEqual(journal["unresolved"], {
+            "scanned": 401, "malformed": 1, "truncated": False,
+            "counts": dict(PRE_SEND=1, CREATE_RESERVED=0, TARGET_BOUND=0, SEND_RESERVED=1),
+            "reconciliation": dict(watermark_verified=True, clear_through=306, clear_approval_comment_id=17,
+                                   demand_high_watermark=307, unreserved_eligible=True, exceptions_truncated=False,
+                                   exceptions=[dict(rowid=n, phase=phase, decision_id=f"{n:064x}", packet_id=f"{n+500:064x}")
+                                               for n, phase in ((350, "SEND_RESERVED"), (21, None), (12, "PRE_SEND"))]),
+        })
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
+        page = self.collect(reservation_before=351)["wakehub_snapshot"]["journal"]["reservation_inventory"]
+        self.assertEqual((page["rows"][0]["rowid"], page["rows"][0]["phase"]), (350, "SEND_RESERVED"))
+
+    def test_scan_cap_deadline_and_interruption(self):
+        self.db.execute("BEGIN")
+        self.db.executemany("INSERT INTO project_wakes VALUES (?, ?, NULL, ?)",
+                            ((f"{n:064x}", f"{n+5000:064x}", self.SECRET) for n in range(4097)))
+        self.db.execute("COMMIT")
+        with patch.object(hostops.time, "monotonic", return_value=0):
+            summary = self.collect()["wakehub_snapshot"]["journal"]["unresolved"]
+        self.assertEqual((summary["scanned"], summary["malformed"], summary["truncated"]), (4096, 4096, True))
+        self.assertEqual(len(summary["reconciliation"]["exceptions"]), 16)
+        self.assertTrue(summary["reconciliation"]["exceptions_truncated"])
+        with patch.object(hostops.time, "monotonic", side_effect=range(10000)):
+            journal = self.collect()["wakehub_snapshot"]["journal"]
+        self.assertEqual(journal["status"], "TIMEOUT")
+        self.assertTrue(journal["unresolved"]["truncated"])
+        self.write_reservation("a" * 64, "b" * 64, "PRE_SEND", payload_sha256="c" * 64)
+        with patch.object(hostops, "_wake_reservation_links", side_effect=lambda db, *_: db.interrupt()):
+            journal = self.collect()["wakehub_snapshot"]["journal"]
+        self.assertEqual(journal["status"], "TIMEOUT")
+        self.assertTrue(journal["unresolved"]["truncated"])
+        self.assertEqual(journal["unresolved"]["counts"]["PRE_SEND"], 1)
+
+    def test_legacy_and_reconciliation_receipt_boundaries(self):
+        for n in range(2):
+            self.write_reservation(f"{n:064x}", f"{n+8:064x}", "PRE_SEND", payload_sha256="c" * 64)
+        receipt = self.collect()
+        legacy = copy.deepcopy(receipt)
+        summary = legacy["wakehub_snapshot"]["journal"]["unresolved"]
+        del summary["reconciliation"]
+        hostops._validate_wakehub_operational_snapshot(legacy)
+        summary["scanned"] = 33
+        with self.assertRaises(hostops.Denied):
+            hostops._validate_wakehub_operational_snapshot(legacy)
+        for mutate in (
+            lambda j, s, r, items: items[0].update(rowid=True),
+            lambda j, s, r, items: items[0].update(rowid=2**53),
+            lambda j, s, r, items: items[0].update(rowid=1),
+            lambda j, s, r, items: items.reverse(),
+            lambda j, s, r, items: items[0].update(packet_id=None),
+            lambda j, s, r, items: items[0].update(decision_id=self.SECRET),
+            lambda j, s, r, items: items[0].update(chat=self.SECRET),
+            lambda j, s, r, items: items[0].update(phase="UI_TURN_OBSERVED"),
+            lambda j, s, r, items: items[0].update(phase=None),
+            lambda j, s, r, items: items[0].update(phase="SEND_RESERVED"),
+            lambda j, s, r, items: items.pop(),
+            lambda j, s, r, items: r.update(clear_through=306),
+            lambda j, s, r, items: r.update(raw=self.SECRET),
+            lambda j, s, r, items: s.update(scanned=4097),
+            lambda j, s, r, items: s.update(malformed=False),
+            lambda j, s, r, items: j.update(status="TIMEOUT"),
+            lambda j, s, r, items: j.update(reservation_inventory=hostops._wake_empty_inventory(0)),
+        ):
+            forged = copy.deepcopy(receipt)
+            j = forged["wakehub_snapshot"]["journal"]
+            s = j["unresolved"]
+            rec = s["reconciliation"]
+            mutate(j, s, rec, rec["exceptions"])
+            with self.assertRaises(hostops.Denied):
+                hostops._validate_wakehub_operational_snapshot(forged)
+        with patch.object(hostops, "MAX_READ", len(hostops._wake_json(receipt))):
+            hostops._trim_wakehub_operational_snapshot(receipt)
+            hostops._validate_wakehub_operational_snapshot(receipt)
+        rec = receipt["wakehub_snapshot"]["journal"]["unresolved"]["reconciliation"]
+        self.assertTrue(rec["exceptions_truncated"])
+        self.assertEqual([item["rowid"] for item in rec["exceptions"]], [2])
 
     def test_inventory_keyset_pages_include_all_rows_and_never_mutate(self):
         r = self.runtime
@@ -2971,6 +3087,7 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         receipt = self.collect()
         snap = receipt["wakehub_snapshot"]
         self.assertEqual(snap["journal"]["status"], "ABSENT")
+        self.assertTrue(snap["journal"]["unresolved"]["truncated"])
         self.assertEqual(snap["cdp_9444"]["code"], "NO_LISTENER")
         self.assertEqual(snap["supervisor"]["health"], "HEALTH_ABSENT")
         self.assertEqual(snap["ef02"]["ef02_01"]["listener_count"], 1)
@@ -3080,6 +3197,8 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.write_reservation("1" * 64, "2" * 64, "PRE_SEND", payload_sha256="a" * 64)
         snapshot = dict(self.collect(), source_sha=bound.SHA)
         journal = snapshot["wakehub_snapshot"]["journal"]
+        # Exercise the historical event-only trimming boundary without optional details.
+        del journal["unresolved"]["reconciliation"]
         journal["recent"][0].update(correlation="MATCHED", execution_id="a" * 32, checkpoint="b" * 64,
                                     operation_correlation="UNAVAILABLE", event_correlation="MATCHED")
         with bound.dispatch("read", self.OP) as (payload, _, output), \

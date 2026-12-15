@@ -592,6 +592,17 @@ def test_brain_reads_existing_native_receipt_without_claiming_full_inventory():
     assert native["cdp9444"].state == "INFRASTRUCTURE_READY"
     assert "exact chat/Send not inferred" in native["cdp9444"].detail
     assert native["ef02_02"].state == "READY"
+    summary = row["wakehub_snapshot"]["journal"]["unresolved"]
+    summary.update(scanned=401, malformed=1, truncated=False, reconciliation=dict(
+        watermark_verified=False, clear_through=None, clear_approval_comment_id=None,
+        demand_high_watermark=None, unreserved_eligible=None, exceptions_truncated=True,
+        exceptions=[dict(rowid=350, decision_id="a" * 64, packet_id="b" * 64, phase="SEND_RESERVED")]))
+    facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
+    journal = next(f for f in facts if f.ref.endswith(":journal"))
+    assert journal.state == "UNRESOLVED" and "complete phase census" in journal.detail
+    assert "malformed=1" in journal.detail and "exceptions_truncated=True" in journal.detail
+    del summary["reconciliation"]
+    summary.update(scanned=3, malformed=0, truncated=True)
     row["wakehub_snapshot"]["journal"]["status"] = "LOCKED"
     facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
     journal = next(f for f in facts if f.ref.endswith(":journal"))
@@ -599,3 +610,40 @@ def test_brain_reads_existing_native_receipt_without_claiming_full_inventory():
     row["wakehub_snapshot"]["supervisor"]["health"] = "arbitrary private text"
     facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
     assert not any(f.stage == "Native" for f in facts)
+
+
+def test_page_zero_is_unknown_and_partial_census_never_implies_completion():
+    summary = dict(scanned=0, malformed=0, truncated=False, counts=dict.fromkeys(readers.PHASES[:-1], 0))
+    journal = dict(status="OBSERVED", tables={"project_wakes": "OBSERVED"}, unresolved=summary,
+                   reservation_inventory={"status": "OBSERVED"})
+
+    def fact():
+        return next(readers._wake_snapshot_facts({"journal": journal}, "receipt", {}))
+
+    page = fact()
+    assert page.state == "UNKNOWN" and "completeness UNKNOWN" in page.detail
+    assert "bounded scan" not in page.detail and "SEND_RESERVED=0" not in page.detail
+    summary["reconciliation"] = dict(watermark_verified=False, clear_through=None,
+                                     clear_approval_comment_id=None, demand_high_watermark=None,
+                                     unreserved_eligible=None, exceptions=[], exceptions_truncated=False)
+    with pytest.raises(ValueError):
+        fact()
+    del journal["reservation_inventory"]
+    summary.update(scanned=4096, truncated=True)
+    for status in ("OBSERVED", "TIMEOUT"):
+        journal["status"] = status
+        partial = fact()
+        assert partial.state == "UNKNOWN" and "partial phase census" in partial.detail
+        assert "complete phase census" not in partial.detail
+    journal["status"] = "OBSERVED"
+    for invalid in (4097, True, -1):
+        summary["scanned"] = invalid
+        with pytest.raises(ValueError):
+            fact()
+    summary.update(scanned=1, malformed=1)
+    with pytest.raises(ValueError):
+        fact()
+    del summary["reconciliation"]
+    summary.update(scanned=33, malformed=0)
+    with pytest.raises(ValueError):
+        fact()
