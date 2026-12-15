@@ -326,7 +326,9 @@ jobs:
               }
               const reservationPage = snapshot && exactEnrollmentKeys(params, ['reservation_before']) &&
                 Number.isSafeInteger(params.reservation_before) && params.reservation_before >= 0;
-              const paramsValid = read ? (exactEnrollmentKeys(params, []) || reservationPage) :
+              const a10Read = snapshot && exactEnrollmentKeys(params, ['a10_job_id']) &&
+                typeof params.a10_job_id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}(?![\s\S])/.test(params.a10_job_id);
+              const paramsValid = read ? (exactEnrollmentKeys(params, []) || reservationPage || a10Read) :
                 sync ? exactEnrollmentKeys(params, ['expected_local_sha','target_sha']) &&
                   enrollmentHex(params.expected_local_sha, 40) && enrollmentHex(params.target_sha, 40) :
                   exactEnrollmentKeys(params, []) || (exactEnrollmentKeys(params, ['standing_ef02']) &&
@@ -426,21 +428,16 @@ jobs:
                 return;
               }
               if (snapshot && observed) {
-                const inventory = row.wakehub_snapshot?.journal?.reservation_inventory;
-                if (reservationPage ? inventory?.before !== params.reservation_before : inventory !== undefined) {
-                  reject();
-                  return;
-                }
                 // Reuse the source-owned closed nested validator from the pinned checkout.
                 // The outer event/run binding and canonical bytes are independently checked above.
                 // No receipt content becomes a command, argument, path or diagnostic output.
                 const projection = Object.fromEntries(
                   ['status','operation','issue_number','source_sha','approval_channel','remote_shell_enabled','wakehub_snapshot']
                     .map(k => [k,row[k]]));
-                const validator = "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.hostops_v3.personal import _validate_wakehub_operational_snapshot; _validate_wakehub_operational_snapshot(json.load(sys.stdin)); print('SNAPSHOT_VALIDATED')";
+                const validator = "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.hostops_v3.personal import _validate_wakehub_operational_snapshot, _wake_snapshot_matches_params, _wake_snapshot_params_valid; data=json.load(sys.stdin); receipt=_validate_wakehub_operational_snapshot(data['receipt']); (_wake_snapshot_params_valid(data['params']) and _wake_snapshot_matches_params(receipt['wakehub_snapshot'],data['params'])) or sys.exit('INVALID_SNAPSHOT'); print('SNAPSHOT_VALIDATED')";
                 try {
                   const verdict = require('child_process').execFileSync('python', ['-I','-B','-c',validator], {
-                    cwd: process.env.GITHUB_WORKSPACE, input: JSON.stringify(projection), encoding: 'utf8',
+                    cwd: process.env.GITHUB_WORKSPACE, input: JSON.stringify({receipt: projection, params}), encoding: 'utf8',
                     timeout: 10000, maxBuffer: 1024, windowsHide: true, stdio: ['pipe','pipe','pipe'],
                   });
                   if (verdict.trim() !== 'SNAPSHOT_VALIDATED') throw new Error('INVALID_SNAPSHOT');

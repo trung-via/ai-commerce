@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "b23349e0cd1079666ebec9c4a5c48202aa22da93")
+        self.assertEqual(workflow, "0498aec289cc075cc4090223aec1e3fe32f1b1b7")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -563,6 +563,39 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             changed["wakehub_snapshot"]["journal"]["reservation_inventory"]["before"] = 2
             bad["raw"] = encode(changed)
             cases.append(bad)
+
+        # A10-R4: execute the protected publisher itself, not a parallel sanitizer.
+        job = "a10_m00_r2_vn_20261215_01"
+        base = next(c for c in cases if c["name"] == "snapshot_observed")
+        missing = fixture.runtime._observe_a10_research(None, job)
+        registered = dict(missing, status="REGISTERED", request_sha256="1" * 64,
+                          research_source_sha="b" * 40)
+        verified = dict(registered, status="RESULT_VERIFIED",
+                        receipt_id="a10researchreceipt-" + "2" * 64, response_bytes_sha256="3" * 64)
+        for name, params, projection, accept in (
+            ("missing_evidence", {"a10_job_id": job}, missing, True),
+            ("registered", {"a10_job_id": job}, registered, True),
+            ("verified", {"a10_job_id": job}, verified, True),
+            ("wrong_job", {"a10_job_id": "other"}, verified, False),
+            ("unsolicited", {}, verified, False),
+            ("absent_projection", {"a10_job_id": job}, None, False),
+            ("mixed", {"a10_job_id": job, "reservation_before": 0}, verified, False),
+            ("path", {"a10_job_id": "../job"}, missing, False),
+            ("newline", {"a10_job_id": job + "\n"}, missing, False),
+            ("extra_param", {"a10_job_id": job, "path": "PRIVATE"}, verified, False),
+            ("raw_data", {"a10_job_id": job}, dict(verified, raw="PRIVATE"), False),
+            ("unproven_a03", {"a10_job_id": job}, dict(verified, downstream_status="A03_ACCEPTED"), False),
+            ("false_result", {"a10_job_id": job}, dict(registered, status="RESULT_VERIFIED"), False),
+        ):
+            case = copy.deepcopy(base)
+            body = event("read", "wakehub_operational_snapshot", params)["issue"]["body"]
+            case["ctx"]["payload"]["issue"]["body"] = body
+            row = json.loads(case["raw"])
+            row["request_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+            if projection is not None:
+                row["wakehub_snapshot"]["a10_research"] = projection
+            case.update(name="a10_publisher_" + name, accept=accept, raw=encode(row), expected=row)
+            cases.append(case)
 
         harness = r"""
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -2528,6 +2561,49 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
              patch.object(hostops, "_runner_runtime_inventory", return_value={"runners": [ef02] * 3}), \
              patch.object(hostops.time, "time_ns", return_value=1_800_000_000_000_000_000):
             return hostops._collect_wakehub_operational_snapshot(17, self.SHA, **kwargs)
+
+    def test_a10_snapshot_selector_and_closed_projection(self):
+        job = "a10_m00_r2_vn_20261215_01"
+        params = {"a10_job_id": job}
+        for valid in ({}, {"reservation_before": 0}, params):
+            self.assertTrue(hostops._wake_snapshot_params_valid(valid))
+        for invalid in (None, True, 42, "", "../job", "x" * 81, "a cmd", "x:y", "_job"):
+            self.assertFalse(hostops._wake_snapshot_params_valid({"a10_job_id": invalid}))
+        for key in ("reservation_before", "source_sha", "path"):
+            self.assertFalse(hostops._wake_snapshot_params_valid({**params, key: 0}))
+        for legacy in ({}, {"reservation_before": 0}):
+            self.assertNotIn("a10_research", self.collect(**legacy)["wakehub_snapshot"])
+        with patch.object(hostops, "_wake_project_runtime", side_effect=ValueError(self.SECRET)):
+            missing = self.collect(**params)["wakehub_snapshot"]["a10_research"]
+        self.assertEqual(missing, self.runtime._observe_a10_research(None, job))
+        scope = dict(state_dir=str(self.root), a10_state_dir=str(self.local), authorization_ref=self.SECRET)
+        saved = SimpleNamespace(raw={"production_research": scope}, journal=SimpleNamespace(path=self.path))
+        old = "b" * 40 if self.SHA != "b" * 40 else "c" * 40
+        candidate = SimpleNamespace(job_id=job, source_sha=old, request_sha256="1" * 64, accepted_receipt=None)
+        owner = Mock(spec=["inspect_a10_research"])
+        owner.inspect_a10_research.return_value = None
+        pipeline = self.runtime.ProductionPipelineOrchestrator
+        with patch.object(hostops, "_wake_project_runtime", return_value=saved), \
+             patch.object(pipeline, "discover_committed_a10_research", return_value=(candidate,)) as discover, \
+             patch.object(pipeline, "open_committed_a10_research", return_value=(owner, candidate)):
+            result = self.collect(**params)
+            discover.assert_called_once_with(**scope, include_accepted=True)
+        self.assertEqual(result["source_sha"], self.SHA)
+        self.assertEqual(result["wakehub_snapshot"]["a10_research"], dict(
+            missing, status="REGISTERED", request_sha256="1" * 64, research_source_sha=old))
+        self.assertNotIn(self.SECRET, json.dumps(result))
+        for change in (dict(status="RESULT_VERIFIED"), dict(status="NOT_OBSERVED"),
+                       dict(receipt_id="bad"), dict(response_bytes_sha256="2" * 64),
+                       dict(downstream_status="A03_ACCEPTED"), dict(downstream_receipt_id="event"),
+                       dict(raw=self.SECRET), dict(job_id="../job")):
+            bad = copy.deepcopy(result)
+            bad["wakehub_snapshot"]["a10_research"].update(change)
+            with self.assertRaises(hostops.Denied):
+                hostops._validate_wakehub_operational_snapshot(bad)
+        with patch.object(hostops, "MAX_READ", 1), self.assertRaises(hostops.Denied):
+            hostops._trim_wakehub_operational_snapshot(result)
+            hostops._validate_wakehub_operational_snapshot(result)
+        self.assertIn("a10_research", result["wakehub_snapshot"])
 
     def test_live_wal_reads_recent_current_and_retained_without_writing(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
