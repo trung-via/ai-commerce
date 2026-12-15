@@ -309,7 +309,8 @@ jobs:
                 scope.clear_pending === true && scope.title_prefix === '[EF02] ' && scope.batch_prefix === '';
               const issueScopeKind = enrollmentOperation === 'deploy_wakehub_supervisor' &&
                 (exactEnrollmentKeys(params, ['standing_issue']) ? 'standing_issue' :
-                 exactEnrollmentKeys(params, ['owner_decision_ingress']) ? 'owner_decision_ingress' : null);
+                 exactEnrollmentKeys(params, ['owner_decision_ingress']) ? 'owner_decision_ingress' :
+                 exactEnrollmentKeys(params, ['production_research']) ? 'production_research' : null);
               // Reuse the exact source-owned closed parameter contract. No request
               // bytes become a command, path, environment variable or argument.
               let issueScopeValid = false;
@@ -407,13 +408,15 @@ jobs:
               ];
               if (exactEnrollmentKeys(params, ['standing_ef02'])) observedDeploy.push('PROJECT_EF02_SCOPE_CONFIGURED');
               const issueScopeCodes = {standing_issue: 'PROJECT_ISSUE_SCOPE_CONFIGURED',
-                owner_decision_ingress: 'PROJECT_ISSUE_BINDINGS_CONFIGURED'};
+                owner_decision_ingress: 'PROJECT_ISSUE_BINDINGS_CONFIGURED',
+                production_research: 'PROJECT_A10_RESEARCH_REGISTERED'};
               const scopeCodeValid = !Object.values(issueScopeCodes).includes(
                 typeof row?.code === 'string' ? row.code.split('+')[0] : '') ||
                 (observed && issueScopeValid && row.code === issueScopeCodes[issueScopeKind]);
               const observedValid = scopeCodeValid && (!observed || sync || snapshot || (typeof row.code === 'string' &&
                 (read ? ['TASK_READY','TASK_INSTANCE_PRESENT'].includes(row.code.split('+')[0]) :
-                  issueScopeKind ? issueScopeValid && row.code === issueScopeCodes[issueScopeKind] :
+                  issueScopeKind ? issueScopeValid && row.code === issueScopeCodes[issueScopeKind] &&
+                    (issueScopeKind !== 'production_research' || params.production_research.request.source_sha === context.sha) :
                   clearPending ? row.code === 'PROJECT_EF02_SCOPE_CONFIGURED' :
                   observedDeploy.includes(row.code.replace(/\+CHROME_CONTINUITY_SAME$/, '')))));
               if (!exactEnrollmentKeys(row, keys) || raw.trim() !== JSON.stringify(row) ||
