@@ -278,9 +278,9 @@ class FFmpegRenderer:
                 if (sha256_bytes(raw), len(raw)) != (diag["sha256"], diag["size_bytes"]):
                     raise ValueError("Diagnostics checksum mismatch")
                 strict_json(raw)
-            if receipt.state == "SUCCEEDED":
+            if record["state"] == "SUCCEEDED":
                 self._sources(plan)
-                output, thumb = receipt.output, receipt.thumbnail
+                output, thumb = record["output"], record["thumbnail"]
                 if hash_file(self.registry.safe_path(thumb["ref"])) != (thumb["sha256"], thumb["size_bytes"]):
                     raise RenderError("OUTPUT_CORRUPT", "Stored output SHA256/size mismatch", "REOPEN")
                 tools = self._tools()
