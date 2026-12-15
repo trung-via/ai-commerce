@@ -237,6 +237,42 @@ def test_local_compiled_path_predicate_matches_legacy_and_rejects_before_io(sour
                 worker._local(str(root / name))
 
 
+def test_render_tree_preflight_denies_unsafe_or_oversized_paths_without_reading_contents(tmp_path, monkeypatch):
+    root = tmp_path / "e01-test"
+    root.mkdir()
+    child = root / "custody"
+    child.mkdir()
+    movie = root / "video.mp4"
+    movie.write_bytes(b"test video")
+    other = child / "manifest.json"
+    other.write_bytes(b"{}")
+    expected = sha256(canonical_bytes({
+        "video.mp4": sha256(movie.read_bytes()).hexdigest(),
+        "custody/manifest.json": sha256(other.read_bytes()).hexdigest(),
+    })).hexdigest()
+    assert worker._tree_hash(root) == expected
+
+    def no_content(*args, **kwargs):
+        pytest.fail("tree preflight read file contents")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_bytes", no_content)
+        assert worker._tree_hash(root, preflight=True) is None
+        patch.setattr(worker.service, "inspect", lambda *a, **k: pytest.fail("unsafe tree reached A06"))
+        patch.setattr(worker.service, "verify", lambda *a, **k: pytest.fail("unsafe tree reached native decode"))
+        intent = {"render_ref": "local:e01-test"}
+        with monkeypatch.context() as limit:
+            limit.setattr(worker, "MAX_TREE_BYTES", movie.stat().st_size)
+            with pytest.raises(worker.WorkerHold, match="^LOCAL_OUTPUT_LIMIT$"):
+                worker._verify(tmp_path, None, intent)
+        original = Path.is_symlink
+        patch.setattr(Path, "is_symlink", lambda p: p == other or original(p))
+        with pytest.raises(worker.WorkerHold, match="^PATH_LINK_DENIED$"):
+            worker._verify(tmp_path, None, intent)
+
+    assert worker._tree_hash(root) == expected
+
+
 def test_runtime_hash_current_sources_match_legacy_digest(record_property):
     root = Path(worker.__file__).parent.parent
     files = sorted(root.rglob("*.py"))
@@ -1644,14 +1680,45 @@ def test_autonomous_a04_pulse_offline_intake_real_mp4_q4_qa_wait_brain_and_b15_r
     assert PRIVATE_TEXT.encode() not in receipt_path.read_bytes()
     assert PRIVATE_TEXT.encode() not in evidence_path.read_bytes()
 
-    # Exact read-only readback matches without calling A06 again.
-    inspected = worker.inspect_a04_pulse_handoff(
-        private_dir=str(fixture["private_dir"]),
-        export_dir=str(fixture["export_dir"]),
-        **fixture["inputs"],
-    )
+    # Exact read-only readback matches without rendering again. Witness the
+    # actual _bytes calls inside both tree scans, not a substituted digest.
+    original_tree, original_bytes = worker._tree_hash, worker._bytes
+    scans = []
+
+    def observe_tree(root, *, preflight=False):
+        reads = []
+        def counted_bytes(path, *args, **kwargs):
+            raw = original_bytes(path, *args, **kwargs)
+            reads.append((Path(path), len(raw)))
+            return raw
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_bytes", counted_bytes)
+            digest = original_tree(root, preflight=preflight)
+        scans.append((Path(root), preflight, reads, digest))
+        return digest
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_tree_hash", observe_tree)
+        inspected = worker.inspect_a04_pulse_handoff(
+            private_dir=str(fixture["private_dir"]),
+            export_dir=str(fixture["export_dir"]),
+            **fixture["inputs"],
+        )
     assert inspected == received
     assert len(renders) == 1
+    assert len(scans) == 2
+    root, preflight, reads, digest = scans[0]
+    assert preflight is True and not reads and digest is None
+    final_root, preflight, reads, digest = scans[1]
+    assert final_root == root and preflight is False
+    actual = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert dict(reads) == {path: len(raw) for path, raw in actual.items()}
+    assert len(reads) == len(actual)
+    assert digest == sha256(canonical_bytes({
+        path.relative_to(root).as_posix(): sha256(raw).hexdigest()
+        for path, raw in actual.items()
+    })).hexdigest()
+    assert digest == parsed_evidence["local_artifact"]["tree_sha256"]
 
     # B1.5 autonomous WAIT_BRAIN replay verifies live sources and keeps external rights UNPROVEN.
     b15_raw = receipt_owner.inspect_autonomous_wait_brain_handoff(
