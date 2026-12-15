@@ -270,6 +270,10 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "6fe84c5777ea9ed318e2efb0470d564d49277dad"),
     # A10-M00 registration on an already configured scope.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "4be1c243a96794adf7e2bd4080267b851ffffc9d"),
+    # WAKE-01 archive census and bounded delivery reasons.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e9d7a636723ffaf360d17982e36da02ebb091b9e"),
+    # Combined A10 registration and WAKE-01 archive census.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "915894c5b774cb70112958d3aa490079fc410ffa"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -340,6 +344,10 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "6fe84c5777ea9ed318e2efb0470d564d49277dad"),
     # A10-M00 registration on an already configured scope.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "4be1c243a96794adf7e2bd4080267b851ffffc9d"),
+    # WAKE-01 archive census and bounded delivery reasons.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e9d7a636723ffaf360d17982e36da02ebb091b9e"),
+    # Combined A10 registration and WAKE-01 archive census.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "915894c5b774cb70112958d3aa490079fc410ffa"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -448,9 +456,13 @@ def _require(condition: bool, code: str) -> None:
         raise RuntimeHold(code)
 
 
+def _valid_result_code(code: object) -> bool:
+    return type(code) is str and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code) is not None
+
+
 def _safe_code(error: Exception, fallback: str) -> str:
     code = str(error)
-    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code) else fallback
+    return code if _valid_result_code(code) else fallback
 
 
 def _reference(value: object) -> bool:
@@ -9734,6 +9746,7 @@ class _ProjectReservation:
     native_staging: bool = False
     browser: tuple[str, str, int] | None = None  # Owner/logon scope, process commitment, creation ticks.
     _withdrawn_scope: tuple[str, str] | None = None  # Read-only custody for the withdrawn theme variant.
+    delivery_reason: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
         _require(type(self.selection) is ProjectSelection and type(self.opening) is bool
@@ -9746,6 +9759,12 @@ class _ProjectReservation:
                      and type(self.browser[2]) is int and self.browser[2] > 0,
                      "PROJECT_RESERVATION_INVALID")
         final = self.phase == "UI_TURN_OBSERVED"
+        if self.delivery_reason is not None:
+            reason = self.delivery_reason
+            _require(self.phase in ("PRE_SEND", "SEND_RESERVED") and self.payload_sha256 is not None
+                     and self._withdrawn_scope is None and type(reason) is tuple and len(reason) == 2
+                     and reason[0] in ("HOLD", "UNKNOWN_EFFECT") and _valid_result_code(reason[1]),
+                     "PROJECT_RESERVATION_INVALID")
         if self.payload_sha256 is not None:
             _require(_chrome_digest(self.payload_sha256) and self.phase in ("PRE_SEND", "SEND_RESERVED",
                                                                            "UI_TURN_OBSERVED")
@@ -9781,6 +9800,8 @@ class _ProjectReservation:
     def record(self) -> str:
         fields = asdict(self)
         withdrawn = fields.pop("_withdrawn_scope")
+        if self.delivery_reason is None:
+            del fields["delivery_reason"]
         fields["selection"] = self.selection.identity()
         if withdrawn is not None:
             fields["selection"].update(zip(("theme_account_id", "theme_chrome_config_sha256"), withdrawn))
@@ -9807,6 +9828,8 @@ class _ProjectReservation:
                      and _chrome_digest(config_sha), "PROJECT_RESERVATION_INVALID")
             withdrawn = (theme, config_sha)
         fields["selection"] = ProjectSelection(**selection)
+        if "delivery_reason" in fields:
+            fields["delivery_reason"] = tuple(fields["delivery_reason"])
         fields["prior_refs"] = tuple(fields["prior_refs"])
         if "browser" in fields:
             fields["browser"] = tuple(fields["browser"])
@@ -9814,6 +9837,27 @@ class _ProjectReservation:
         _require(saved.selection.chat_id(saved.chat_url) == chat_id and saved.record() == raw,
                  "PROJECT_RESERVATION_INVALID")
         return saved
+
+
+def _frozen_project_notification_kind(demand: DecisionDemand, packet: ContinuityPacket) -> str | None:
+    """Match the admitted contract only. Live source and browser scope remain scheduler checks."""
+    if (demand.classification != "DECISION_NEEDED" or packet.execution_id != demand.execution_id
+            or packet.decision_id != demand.decision_id or len(demand.coverage) != 1):
+        return None
+    context = _decode_unique(packet.context)
+    decision = context["decision"]
+    if (decision["obligation"] != demand.obligation or decision["revision"] != demand.revision
+            or decision["coverage_sha256"] != bytes_digest(_continuity_json(asdict(demand)).encode("ascii"))
+            or context["execution"]["consumer"] != demand.consumer):
+        return None
+    source = demand.coverage[0].identity.kind
+    if demand.obligation == _PULSE_REVIEW_OBLIGATION:
+        return "production" if source == _PULSE_WAIT_BRAIN and _is_pulse_project_packet(packet) else None
+    if demand.obligation == _A10_RESEARCH_OBLIGATION:
+        return "production" if source == _A10_RESEARCH and _is_a10_research_project_packet(packet) else None
+    expected = {_PROJECT_EF02_OBLIGATION: _EF02, _PROJECT_ISSUE_OBLIGATION: _ISSUE,
+                _HOSTOPS_ISSUE_OBLIGATION: _ISSUE, _WORKFLOW_COMPLETED_OBLIGATION: _WORKFLOW_COMPLETED}
+    return "generic" if expected.get(demand.obligation) == source else None
 
 
 def _unfinished_project_wakes(db, *, through: int | None = None):
@@ -12313,6 +12357,9 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 guard()
             outcome = _deliver_project_wake(txn, adapter, selection, packet, saved, guard,
                                             browser, has_wakes, unavailable, runtime=runtime, **options)
+            if (registration.project_only and saved is None and outcome.status in ("HOLD", "UNKNOWN_EFFECT")
+                    and not _is_pulse_project_packet(packet) and not _is_a10_research_project_packet(packet)):
+                _record_project_delivery_reason(txn, packet, selection, outcome)
             if outcome.status != "HOLD":
                 return outcome
             if registration.project_only and _normal_source_wait(outcome, health):
@@ -12330,6 +12377,26 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         if not eligible and pulse_reconcile_outcome is not None:
             return pulse_reconcile_outcome
         return report_unfinished(unfinished, outcome)
+
+
+def _record_project_delivery_reason(txn, packet, selection, outcome):
+    # The owner lock spans admission and this return. A crash leaves no inferred outcome.
+    db = txn.connection
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_wakes'").fetchone():
+        return
+    key = packet.decision_id, packet.packet_id
+    row = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?", key).fetchone()
+    if row is None:
+        return
+    saved = _ProjectReservation.read(row[1], row[0])
+    if (saved.selection != selection or saved._withdrawn_scope is not None or saved.payload_sha256 is None
+            or saved.phase not in ("PRE_SEND", "SEND_RESERVED") or saved.delivery_reason is not None):
+        return
+    code = outcome.code if _valid_result_code(outcome.code) else "PROJECT_SEND_UNVERIFIED"
+    updated = replace(saved, delivery_reason=(outcome.status, code))
+    with txn.execution_write() as db:
+        db.execute("UPDATE project_wakes SET record=? WHERE decision_id=? AND packet_id=? AND record=?",
+                   (updated.record(), *key, row[1]))
 
 
 def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation, *,
