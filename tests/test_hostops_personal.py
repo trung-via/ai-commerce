@@ -2590,7 +2590,22 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             discover.assert_called_once_with(**scope, include_accepted=True)
         self.assertEqual(result["source_sha"], self.SHA)
         self.assertEqual(result["wakehub_snapshot"]["a10_research"], dict(
-            missing, status="REGISTERED", request_sha256="1" * 64, research_source_sha=old))
+            missing, status="REGISTERED", request_sha256="1" * 64, research_source_sha=old,
+            original_return=self.runtime._a10_return_observation("UNVERIFIED")))
+        exact = dict(phase="SEND_RESERVED", decision_id="3" * 64, packet_id="4" * 64,
+                     reservation_id="5" * 64, diagnostic="NOT_OBSERVED", reason="UNKNOWN")
+        correlated = copy.deepcopy(result)
+        correlated["wakehub_snapshot"]["journal"]["tables"] = dict.fromkeys(hostops._WAKE_TABLES, "OBSERVED")
+        correlated["wakehub_snapshot"]["a10_research"]["original_return"] = exact
+        hostops._validate_wakehub_operational_snapshot(correlated)
+        for change in (dict(phase="NOT_OBSERVED"), dict(phase="NO_RESERVATION"), dict(packet_id=None),
+                       dict(decision_id="1" * 65), dict(reservation_id=True), dict(raw=self.SECRET),
+                       dict(reason="PROJECT_POST_SEND_PAGE_MISSING"), dict(diagnostic="TAB_CLOSE"),
+                       dict(diagnostic="NATIVE_SEND", reason="A10_RESEARCH_RESPONSE_INVALID")):
+            bad = copy.deepcopy(correlated)
+            bad["wakehub_snapshot"]["a10_research"]["original_return"].update(change)
+            with self.assertRaises(hostops.Denied):
+                hostops._validate_wakehub_operational_snapshot(bad)
         self.assertNotIn(self.SECRET, json.dumps(result))
         for change in (dict(status="RESULT_VERIFIED"), dict(status="NOT_OBSERVED"),
                        dict(receipt_id="bad"), dict(response_bytes_sha256="2" * 64),
