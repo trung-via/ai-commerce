@@ -1382,13 +1382,32 @@ class GitHubEventSource:
         size = _STANDING_EF02_PAGE_SIZE
         saved_page = cursor["page"]
         budget = self.reader.read_budget
-        pages = (1, saved_page) if saved_page > 1 else (1,)
+        # Generic discovery uses offset as a turn, never as a row index.
+        pages = (1,)
+        if saved_page > 1:
+            pages = (saved_page, 1) if cursor["offset"] == 1 else (1, saved_page)
         for page in pages:
             if budget.remaining < 1:
                 return None
-            listing = self.reader.read_json(f"{root}/actions/runs?per_page={size}&page={page}", token)
+            try:
+                listing = self.reader.read_json(f"{root}/actions/runs?per_page={size}&page={page}", token)
+            except GitHubReadBlocked as exc:
+                if cursor["page"] > 1 and str(exc) in (
+                    "GITHUB_READ_FAILED", "GITHUB_READ_RETRY_EXHAUSTED",
+                    "READ_COUNT_EXHAUSTED", "READ_DEADLINE_EXHAUSTED",
+                ):
+                    cursor["offset"] = int(page == 1)
+                raise
             runs = listing.get("workflow_runs") if type(listing) is dict else None
             _require(type(runs) is list and len(runs) <= size, "RUN_LIST_INVALID")
+            # Schedule before exact reads so selection or budget exhaustion yields
+            # to the other turn. A fallback head keeps the sweep's new position.
+            if page == 1:
+                if saved_page == 1 and len(runs) == size:
+                    cursor["page"] = 2
+                cursor["offset"] = int(cursor["page"] > 1)
+            else:
+                cursor.update(page=page + 1 if len(runs) == size else 1, offset=0)
             for row in runs:
                 if type(row) is not dict:
                     continue
@@ -1433,11 +1452,7 @@ class GitHubEventSource:
                 event = Event("github-workflow-completed-v1:" + identity.key, attempt_proof["head_sha"],
                               attempt_proof["run_attempt"], payload_sha, "GITHUB_AUTHENTICATED")
                 self.verified_event = deepcopy(attempt_proof)
-                cursor.update(offset=0)
                 return SourceEvent(identity, payload_sha, event)
-            if budget.remaining < 1:
-                return None
-        cursor.update(page=page + 1 if len(runs) == size else 1, offset=0)
         return None
 
     def _standing_workflow(self, *, project_ingress: bool) -> tuple[str, str, str, str, dict]:
@@ -10127,8 +10142,10 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                     txn.write(data)
                 _admit_project_workflow_completion(
                     txn, selected, scope, record_only=source.workflow_completion_record_only)
-        elif incomplete_generic:
+        if incomplete_generic:
             for identity in incomplete_generic:
+                if selected is not None and identity == selected.identity:
+                    continue
                 raw_row = txn.connection.execute(
                     "SELECT source_event FROM execution_source_events WHERE source_key=?",
                     (identity.key,)).fetchone()

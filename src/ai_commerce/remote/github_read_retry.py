@@ -27,17 +27,22 @@ class GitHubReadBudget:
         self.max_attempts = max_attempts
         self.base_delay, self.max_delay = base_delay, max_delay
         self.clock, self.wall_clock, self.sleep = clock, wall_clock, sleep
+        self.max_seconds = max_seconds
         self.deadline = clock() + max_seconds
 
-    def timeout(self):
+    def _remaining_seconds(self):
         remaining = self.deadline - self.clock()
         if not math.isfinite(remaining) or remaining <= 0:
             raise GitHubReadBlocked("READ_DEADLINE_EXHAUSTED")
-        return min(15.0, remaining)
+        # Float rounding at a nonzero monotonic origin must not enlarge the budget.
+        return min(self.max_seconds, remaining)
+
+    def timeout(self):
+        return min(15.0, self._remaining_seconds())
 
     def pause(self, seconds):
         if (not math.isfinite(seconds) or seconds < 0 or
-                seconds >= self.deadline - self.clock()):
+                seconds >= self._remaining_seconds()):
             raise GitHubReadBlocked("READ_DEADLINE_EXHAUSTED")
         self.sleep(seconds)
         self.timeout()
