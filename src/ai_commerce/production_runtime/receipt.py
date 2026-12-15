@@ -102,14 +102,15 @@ def evidence_packet(directive, recovery, *, intent, verification, history):
     is projected. A06 LOCAL_IMPORT is origin, not PROVIDER_ATTESTED evidence.
     """
     receipt = seal_wait_receipt(directive, recovery)
-    rows = [r for r in history.records if r.journey_id == receipt.to_dict()["journey_id"]]
+    receipt_record = receipt.to_dict()
+    rows = [r for r in history.records if r.journey_id == receipt_record["journey_id"]]
     if len(rows) != 4 or rows[-1].data().get("kind") != "QA_PASSED":
         raise ReceiptHold("EXACT_OFFLINE_SEQUENCE_REQUIRED")
     last = rows[-1]
     body = {
         "schema_version": "AttendedOfflineEvidence.v1",
         "receipt_file_sha256": sha256(receipt.raw).hexdigest(),
-        "receipt_sha256": receipt.to_dict()["receipt_sha256"],
+        "receipt_sha256": receipt_record["receipt_sha256"],
         "intent_sha256": sha256(canonical_bytes(intent)).hexdigest(),
         "directive_file_sha256": intent["directive_file_sha256"],
         "runtime_sha256": intent["runtime_sha256"],
@@ -429,7 +430,8 @@ def autonomous_evidence_packet(directive, recovery, *, intent, verification, q4_
     fixture = any(p.evidence_type == "SYNTHETIC_FIXTURE" for p in recovery.snapshot.evidence)
     actor_ref = "fixture:a04-pulse-offline" if fixture else "human:a04-pulse-offline"
     receipt = seal_wait_receipt(directive, recovery, actor_ref=actor_ref)
-    rows = [r for r in history.records if r.journey_id == receipt.to_dict()["journey_id"]]
+    receipt_record = receipt.to_dict()
+    rows = [r for r in history.records if r.journey_id == receipt_record["journey_id"]]
     if len(rows) != 4 or rows[-1].data().get("kind") != "QA_PASSED":
         raise ReceiptHold("EXACT_OFFLINE_SEQUENCE_REQUIRED")
     last = rows[-1]
@@ -446,7 +448,7 @@ def autonomous_evidence_packet(directive, recovery, *, intent, verification, q4_
         "authorization_ref": intent["authorization_ref"],
         "authorization_sha256": intent["authorization_sha256"],
         "receipt_file_sha256": sha256(receipt.raw).hexdigest(),
-        "receipt_sha256": receipt.to_dict()["receipt_sha256"],
+        "receipt_sha256": receipt_record["receipt_sha256"],
         "intent_sha256": sha256(canonical_bytes(intent)).hexdigest(),
         "directive_file_sha256": intent["directive_file_sha256"],
         "runtime_sha256": intent["runtime_sha256"],
@@ -636,7 +638,9 @@ def _b15_autonomous_pair_detail(private_dir, receipt_path, evidence_path, inputs
         "product_ref": value["creative"]["product_ref"],
         "human_attended": False,
     }
-    return original, directive, recovery, intent, history, receipt_raw
+    # Return the receipt validated by seal_wait_receipt and matched byte-for-byte
+    # to both retained-file observations above. It is local to this operation.
+    return original, directive, recovery, intent, history, current_receipt
 
 
 def _b15_autonomous_pair(private_dir, receipt_path, evidence_path, inputs):
@@ -705,7 +709,7 @@ def _build_brain_review_evidence_request_bundle(
     from . import attended_worker as worker
 
     try:
-        original, directive, recovery, intent, history, receipt_raw = _b15_autonomous_pair_detail(
+        original, directive, recovery, intent, history, verified_receipt = _b15_autonomous_pair_detail(
             private_dir,
             receipt_path,
             evidence_path,
@@ -718,7 +722,8 @@ def _build_brain_review_evidence_request_bundle(
             and recovery.snapshot.brain_decision is None
             and recovery.effect_status == "NONE"
         )
-        receipt_record = parse_contract("ProductJourneyReceipt", receipt_raw).to_dict()
+        receipt_raw = verified_receipt.raw
+        receipt_record = verified_receipt.to_dict()
         _b15_need(
             sha256(receipt_raw).hexdigest() == original["receipt_file_sha256"]
             and receipt_record["receipt_sha256"] == original["receipt_sha256"]
