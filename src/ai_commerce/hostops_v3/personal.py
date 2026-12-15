@@ -10330,9 +10330,22 @@ def _wake_reservation_links(db, runtime, tables, row, events, deadline):
 
 
 def _wake_snapshot_params_valid(params):
+    if type(params) is dict and params.keys() == {"a10_job_id"}:
+        from ai_commerce.wakehub_runtime.runner import _valid_a10_job_id
+
+        return _valid_a10_job_id(params["a10_job_id"])
     return type(params) is dict and (not params or (
         params.keys() == {"reservation_before"}
         and _wake_count(params["reservation_before"], _WAKE_PUBLIC_INT_MAX)))
+
+
+def _wake_snapshot_matches_params(snapshot, params):
+    inventory = snapshot["journal"].get("reservation_inventory")
+    research = snapshot.get("a10_research")
+    return ((inventory is None) == ("reservation_before" not in params)
+            and (inventory is None or inventory["before"] == params["reservation_before"])
+            and (research is None) == ("a10_job_id" not in params)
+            and (research is None or research["job_id"] == params["a10_job_id"]))
 
 
 def _wake_empty_watermark():
@@ -10752,7 +10765,7 @@ def _wake_ef02_observation(local):
     return result
 
 
-def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservation_before=None):
+def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservation_before=None, a10_job_id=None):
     """Phase A collector. The protected dispatcher must verify custody before calling."""
     from ai_commerce.hostops_v3.contract import Denied as OwnerDenied
     from ai_commerce.hostops_v3.security import windows_identity
@@ -10775,13 +10788,23 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
         },
     }
     snapshot = result["wakehub_snapshot"]
+    if a10_job_id is not None:
+        if reservation_before is not None or not runtime._valid_a10_job_id(a10_job_id):
+            deny("INVALID_PARAMETERS")
+        snapshot["a10_research"] = runtime._observe_a10_research(None, a10_job_id)
     root = ROOTS["workspace"]
     local = None
     try:
         sid, elevated = windows_identity()
         if sid and not elevated:
             local = acquisition._native_local_app_data()
-            path = _wake_project_journal_path(runtime, acquisition, root, local, sid)
+            if a10_job_id is None:
+                path = _wake_project_journal_path(runtime, acquisition, root, local, sid)
+            else:
+                saved = _wake_project_runtime(runtime, acquisition, root, local, sid)
+                path = saved.journal.path
+                snapshot["a10_research"] = runtime._observe_a10_research(
+                    saved.raw.get(runtime._PRODUCTION_RESEARCH_CONFIG), a10_job_id)
             if reservation_before is None:
                 snapshot["journal"] = _wake_observe_journal(
                     runtime, path, root, sid, snapshot["observed_at_ms"], include_reconciliation=True)
@@ -10963,6 +10986,29 @@ def _validate_wakehub_operational_snapshot(receipt):
             and type(receipt["wakehub_snapshot"].get("journal")) is dict
             and "reservation_inventory" in receipt["wakehub_snapshot"]["journal"]):
         receipt_spec["wakehub_snapshot"]["journal"]["reservation_inventory"] = lambda page: _valid_wake_inventory(page, runtime)
+    elif (type(receipt) is dict and type(receipt.get("wakehub_snapshot")) is dict
+          and "a10_research" in receipt["wakehub_snapshot"]):
+        research = receipt["wakehub_snapshot"]["a10_research"]
+        status = research.get("status") if type(research) is dict else None
+        registered = status in ("REGISTERED", "RESULT_VERIFIED")
+        verified = status == "RESULT_VERIFIED"
+
+        def absent(value):
+            return value is None
+
+        def receipt_id(value):
+            prefix = "a10researchreceipt-"
+            return type(value) is str and value.startswith(prefix) and identifier(value[len(prefix):])
+
+        receipt_spec["wakehub_snapshot"]["a10_research"] = {
+            "job_id": runtime._valid_a10_job_id,
+            "status": ("NOT_OBSERVED", "CONFLICT", "UNVERIFIED", "REGISTERED", "RESULT_VERIFIED"),
+            "request_sha256": identifier if registered else absent,
+            "research_source_sha": sha if registered else absent,
+            "receipt_id": receipt_id if verified else absent,
+            "response_bytes_sha256": identifier if verified else absent,
+            "downstream_status": ("NOT_OBSERVED",), "downstream_receipt_id": absent,
+        }
     if not matches(receipt, receipt_spec) or not receipt.keys() <= _WAKEHUB_SNAPSHOT_FIELDS:
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     snapshot = receipt["wakehub_snapshot"]
@@ -11313,9 +11359,7 @@ def _run_personal_operation(args, receipt_files):
                 )
             except Denied:
                 deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
-            inventory = observed["wakehub_snapshot"]["journal"].get("reservation_inventory")
-            if ((inventory is None) != (not request["parameters"]) or
-                    inventory is not None and inventory["before"] != request["parameters"]["reservation_before"]):
+            if not _wake_snapshot_matches_params(observed["wakehub_snapshot"], request["parameters"]):
                 deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
             if any(observed[key] != binding[key] for key in observed.keys() & binding.keys()):
                 deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
