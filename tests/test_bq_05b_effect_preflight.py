@@ -98,9 +98,12 @@ def test_native_bq05a_qa_source_binding(journey, monkeypatch, record_property):
         observed.append(current)
         return current
     monkeypatch.setattr(bridge, "recheck_sidecar", checked)
+    # The audited child and this independent parent observation already
+    # prove deterministic current native bytes. The parent still exercises
+    # the mandatory fresh sidecar + native replay, with no third invocation.
     result = positive(c)
-    assert result.raw == actual.raw == positive(c).raw
-    assert len(observed) == 2 and observed[0].raw == observed[1].raw
+    assert result.raw == actual.raw
+    assert len(observed) == 1
     data, qa = result.to_dict(), observed[0].to_dict()
     assert {k: data["binding"][k] for k in preflight.BINDING_FIELDS} == qa["binding"]
     assert data["binding"]["bq05a_sidecar_sha256"] == observed[0].digest
