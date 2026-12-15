@@ -21839,7 +21839,8 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     pending = r._observe_a10_research(scope, "m00-job-1")
     assert pending == dict(job_id="m00-job-1", status="REGISTERED", request_sha256=req1_sha,
                            research_source_sha=source_sha, receipt_id=None, response_bytes_sha256=None,
-                           downstream_status="NOT_OBSERVED", downstream_receipt_id=None)
+                           downstream_status="NOT_OBSERVED", downstream_receipt_id=None,
+                           original_return=r._a10_return_observation())
     assert r._observe_a10_research(scope, "m00-job")["status"] == "NOT_OBSERVED"
     res1 = r._run_project_wake(make_chrome(), owned_health)
     assert res1.status == "BRAIN_CORRELATED" and res1.code == "A10_RESEARCH_A03_ACCEPTED"
@@ -21897,6 +21898,66 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     t_ind = r._run_project_wake(make_chrome(), owned_health)
     assert t_ind.status == "BRAIN_CORRELATED" and t_ind.code == "A10_RESEARCH_A03_ACCEPTED"
     assert cdp_state["click_count"] == 3  # Only m00-indep sent; m00-slow NOT re-sent!
+
+    # Read the original hash identity after a newer, completed job. The caller's
+    # current source pin is deliberately distinct from the research source.
+    config = make_chrome().runtime
+    slow = r._observe_a10_research(scope, "m00-slow")
+    assert slow["status"] == "REGISTERED" and slow["receipt_id"] is None
+    assert slow["request_sha256"] == req_slow_sha
+    now = 1800000000000
+
+    def observe_return(db, research, diagnostic=None):
+        projection = dict(research)
+        section = personal._wake_journal_section("OBSERVED")
+        before = db.total_changes
+        personal._wake_read_journal(db, r, section, [], personal.time.monotonic() + 5, diagnostic,
+                                    a10_context=(config, projection))
+        assert db.total_changes == before
+        receipt = project_diagnostic_receipt(section, now)
+        receipt["source_sha"] = snapshot["source_sha"]
+        receipt["wakehub_snapshot"]["a10_research"] = projection
+        personal._validate_wakehub_operational_snapshot(receipt)
+        return projection["original_return"]
+
+    with closing(sqlite3.connect(config.journal.path.as_uri() + "?mode=ro", uri=True)) as db, \
+            closing(sqlite3.connect(":memory:")) as scratch:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        exact = observe_return(db, slow)
+        assert exact["phase"] == "SEND_RESERVED" and exact["reason"] == "UNKNOWN"
+        assert r._observe_a10_return(db, config, slow, None, set(personal._WAKE_TABLES) - {"project_wakes"}) == \
+            r._a10_return_observation("UNVERIFIED")
+        assert observe_return(db, verified)["phase"] == "UI_TURN_OBSERVED"
+        assert observe_return(db, dict(slow, research_source_sha=snapshot["source_sha"]))["phase"] == "CONFLICT"
+        assert observe_return(db, dict(slow, request_sha256="0" * 64)) == r._a10_return_observation()
+        chat, raw = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?",
+                               (exact["decision_id"],)).fetchone()
+        saved = r._ProjectReservation.read(raw, chat)
+        packet = r.Journal._read_continuity_packet(db, exact["packet_id"])
+        assert exact["reservation_id"] == saved.id_for(packet, saved.selection)
+        diagnostic = dict(producer=r._PROJECT_DIAGNOSTIC_PRODUCER, agy=None,
+                          decision_id=exact["decision_id"], packet_id=exact["packet_id"],
+                          reservation_id=exact["reservation_id"], payload_sha256=saved.payload_sha256,
+                          phases={"NATIVE_SEND": dict(status="PROJECT_POST_SEND_PAGE_MISSING",
+                                                      observed_at_ms=now, elapsed_ms={})})
+        assert r._valid_project_wake_diagnostic(diagnostic, now)
+        assert observe_return(db, slow, diagnostic)["reason"] == "PROJECT_POST_SEND_PAGE_MISSING"
+        assert observe_return(db, slow, dict(diagnostic, reservation_id="0" * 64)) == exact
+        assert observe_return(db, verified, diagnostic)["diagnostic"] == "NOT_OBSERVED"
+        with monkeypatch.context() as no_recent:
+            no_recent.setattr(personal, "_WAKE_RECENT_LIMIT", 0)
+            assert observe_return(db, slow, diagnostic)["reason"] == "PROJECT_POST_SEND_PAGE_MISSING"
+        db.backup(scratch)
+        scratch.execute("DELETE FROM project_wakes WHERE decision_id=?", (exact["decision_id"],))
+        assert observe_return(scratch, slow) == r._a10_return_observation(
+            "NO_RESERVATION", decision_id=exact["decision_id"])
+        scratch.rollback()
+        scratch.execute("UPDATE project_wakes SET record='{}' WHERE decision_id=?", (exact["decision_id"],))
+        assert observe_return(scratch, slow) == r._a10_return_observation("UNVERIFIED")
+        scratch.execute("INSERT INTO decision_demands SELECT ?, obligation_key, contract FROM decision_demands "
+                        "WHERE decision_id=?", ("f" * 64, exact["decision_id"]))
+        assert observe_return(scratch, slow) == r._a10_return_observation("CONFLICT")
 
     # Now m00-slow finishes -> read-only reconcile commits and completes A03 with ZERO additional send!
     plan["by_job"]["m00-slow"] = "COMPLETE"
@@ -21971,7 +22032,6 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
 
     # AC5: the real CLI catches storage errors and RETURNS WAIT rather than raising.
     # Exercise that path in both the first acceptance and the committed-result tick.
-    import sqlite3
     from ai_commerce.opportunity.bridge import cli as research_cli
     from ai_commerce.opportunity.core.models import OpportunityError
 
