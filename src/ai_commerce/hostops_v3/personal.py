@@ -4020,10 +4020,9 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
     with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
         validate_live(run, raw_run)
         research_mode = runtime._PRODUCTION_RESEARCH_CONFIG in params
-        project, before, after, added = runtime._project_issue_config_delta(
-            config, root, owner, params, approved,
-            expected_source_sha=run["source_sha"] if research_mode else None,
-        )
+        # Deployment checked the approved source. Registration independently
+        # binds the canonical request to the live Run when building the grant.
+        project, before, after, added = runtime._project_issue_config_delta(config, root, owner, params, approved)
         journal = project.journal.path
 
         def read_journal_identity():
@@ -4089,43 +4088,50 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                 expected_issue_config_predecessor=(before, params, approved),
             )
 
-        recheck()
-        raw, snapshot = runtime._read_owned_json_snapshot(config, root)
-        if snapshot != after or runtime._private_identity(config) != owner[2]:
-            deny(failure)
-        if before != after or recovering:
+        def settle_approval():
             pin = runtime.digest([str(config), raw])
             store_run({"sha256": after_sha, "digest": pin, "approval": approval})
             observed = _parse_supervisor_intent(raw_run, require_instance=True)
             if observed is None or runtime._project_issue_run_config_pin(config, root, owner, observed) != pin:
                 deny(failure)
+
+        registration_only = research_mode and before == after and not recovering
+        if registration_only:
+            # The delta already matched this owned snapshot to the pinned Run.
+            raw = project.raw
+        else:
+            recheck()
+            raw, snapshot = runtime._read_owned_json_snapshot(config, root)
+            if snapshot != after or runtime._private_identity(config) != owner[2]:
+                deny(failure)
+            if before != after or recovering:
+                settle_approval()
         if research_mode:
             scope = raw.get(runtime._PRODUCTION_RESEARCH_CONFIG)
             if type(scope) is not dict:
                 deny(failure)
-            can_mutate = fresh or recovering or (update.get("approval") == approval and "sha256" in update)
-            settled_for_approval = before != after or recovering or (
-                update.get("approval") == approval and "sha256" in update
-            )
+            retained = update.get("approval") == approval and "sha256" in update
 
             def prepare_research_registration():
-                if not settled_for_approval:
-                    pin = runtime.digest([str(config), raw])
-                    store_run({"sha256": after_sha, "digest": pin, "approval": approval})
-                    observed = _parse_supervisor_intent(raw_run, require_instance=True)
-                    if observed is None or runtime._project_issue_run_config_pin(config, root, owner, observed) != pin:
-                        deny(failure)
                 recheck()
+                if registration_only:
+                    if (runtime._read_owned_json_snapshot(config, root)[1] != after
+                            or runtime._private_identity(config) != owner[2]):
+                        deny("LOCAL_CONFIG_CHANGED")
+                    if not retained:
+                        settle_approval()
+                        recheck()
 
             runtime._register_project_a10_research_request(
                 scope,
                 params[runtime._PRODUCTION_RESEARCH_CONFIG]["request"],
                 run["source_sha"],
-                can_mutate=can_mutate,
+                can_mutate=fresh or recovering or retained,
                 before_mutate=prepare_research_registration,
             )
             recheck()
-            if runtime._read_owned_json_snapshot(config, root)[1] != after:
+            if (runtime._read_owned_json_snapshot(config, root)[1] != after
+                    or runtime._private_identity(config) != owner[2]):
                 deny("LOCAL_CONFIG_CHANGED")
         # A bound WRITE must be admitted before the caller can approve that
         # distinct Issue. The same tick fence covers publication and admission.
