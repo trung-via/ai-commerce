@@ -130,8 +130,13 @@ def test_verified_replay_canonicalizes_each_record_payload_once(prepared, monkey
     observation(journal, lease, intent)
     before = journal.inspect()
     original = journal_owner.canonical_bytes
+    original_data = journal_owner.Record.data
     payloads = {item.payload for item in before.records}
-    calls = []
+    calls, decoded = [], []
+
+    def counted_data(item):
+        decoded.append(item.position)
+        return original_data(item)
 
     def counted(value):
         raw = original(value)
@@ -141,9 +146,16 @@ def test_verified_replay_canonicalizes_each_record_payload_once(prepared, monkey
 
     with monkeypatch.context() as patch:
         patch.setattr(journal_owner, "canonical_bytes", counted)
+        patch.setattr(journal_owner.Record, "data", counted_data)
         after = journal.inspect()
     assert after == before
     assert sorted(calls) == sorted(item.payload for item in before.records)
+    # Each transition uses its already hash-checked payload. Reservation
+    # reopens JOURNEY_CREATED once for scope and directive; observation
+    # independently reopens EFFECT_RESERVED. No cross-transaction cache.
+    expected_decodes = {item.position: 1 + int(item.kind in {
+        "JOURNEY_CREATED", "EFFECT_RESERVED"}) for item in before.records}
+    assert {position: decoded.count(position) for position in set(decoded)} == expected_decodes
     assert all(sha256(item.payload).hexdigest() == item.payload_sha256 for item in after.records)
 
 
