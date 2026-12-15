@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "34d870f584751574aefa59376ad1880f39c1048a")
+        self.assertEqual(workflow, "b23349e0cd1079666ebec9c4a5c48202aa22da93")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -311,8 +311,15 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                    "continuation_consumer": None, "request_decision": False}
         append = {"owner_decision_ingress": {"schema": "WakeHubOwnerDecisionReceipt.v1",
                   "repository_id": self.REPO_ID, "owner_id": self.OWNER_ID, "bindings": [binding]}}
+        research = {"production_research": {"repository_id": self.REPO_ID, "owner_id": self.OWNER_ID,
+                    "request": {"schema_version": "A10ResearchRequest.v1", "job_id": "a10-bound-001",
+                                "source_sha": self.SHA, "objective": "Discover ergonomic home office demand",
+                                "market": "US", "locale": "en-US", "as_of": "2026-12-14T00:00:00Z",
+                                "lookback_days": 30, "topic": None,
+                                "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"]}}}
         for params, code in ((grant, "PROJECT_ISSUE_SCOPE_CONFIGURED"),
-                             (append, "PROJECT_ISSUE_BINDINGS_CONFIGURED")):
+                             (append, "PROJECT_ISSUE_BINDINGS_CONFIGURED"),
+                             (research, "PROJECT_A10_RESEARCH_REGISTERED")):
             native = hostops._supervisor_receipt(code, 17, self.SHA)
             with self.dispatch("write", "deploy_wakehub_supervisor") as (payload, env, output), \
                  patch.object(hostops, "_deploy_protected_supervisor", return_value=native):
@@ -328,7 +335,9 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                         "raw": raw, "expected": row, "accept": True}
                 cases.append(case)
                 for other in ("SUPERVISOR_STARTED_HEALTH_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
-                              "PROJECT_ISSUE_BINDINGS_CONFIGURED" if params == grant else "PROJECT_ISSUE_SCOPE_CONFIGURED"):
+                              *(scope_code for scope_code in ("PROJECT_ISSUE_SCOPE_CONFIGURED",
+                                  "PROJECT_ISSUE_BINDINGS_CONFIGURED", "PROJECT_A10_RESEARCH_REGISTERED")
+                                if scope_code != code)):
                     bad = copy.deepcopy(case)
                     bad.update(name=code + "_wrong_" + other, accept=False, raw=encode(dict(row, code=other)))
                     cases.append(bad)
@@ -350,6 +359,19 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                 bad["ctx"]["payload"]["issue"]["body"] = body
                 bad["raw"] = encode(dict(row, request_sha256=hashlib.sha256(body.encode()).hexdigest()))
                 cases.append(bad)
+                if params == research:
+                    bad = copy.deepcopy(case)
+                    bad.update(name=code + "_wrong_source", accept=False)
+                    wrong = copy.deepcopy(research)
+                    wrong["production_research"]["request"]["source_sha"] = "f" * 40
+                    body = event("write", "deploy_wakehub_supervisor", wrong)["issue"]["body"]
+                    bad["ctx"]["payload"]["issue"]["body"] = body
+                    bad["raw"] = encode(dict(row, request_sha256=hashlib.sha256(body.encode()).hexdigest()))
+                    cases.append(bad)
+                    held = copy.deepcopy(bad)
+                    held_row = dict(json.loads(held["raw"]), status="HOLD", code="PROJECT_A10_RESEARCH_SOURCE_MISMATCH")
+                    held.update(name=code + "_wrong_source_hold", accept=True, raw=encode(held_row), expected=held_row)
+                    cases.append(held)
 
         # Preserve the complete pre-existing supervisor native outcome matrix.
         # These operations are no longer eligible for the legacy sanitizer.
@@ -8676,6 +8698,434 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_called_once_with(123, 456)
         self.launch.assert_called_once()
         self.publish_delta.assert_called_once()
+
+    def make_a10_research_request(self, job_id="a10-job-001", objective="Discover ergonomic home office demand", *,
+                                  source_sha=None, topic=None, allowed_effects=None):
+        return {
+            "schema_version": "A10ResearchRequest.v1",
+            "job_id": job_id,
+            "source_sha": self.sha if source_sha is None else source_sha,
+            "objective": objective,
+            "market": "US",
+            "locale": "en-US",
+            "as_of": "2026-12-14T00:00:00Z",
+            "lookback_days": 30,
+            "topic": topic,
+            "allowed_effects": (["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"]
+                                if allowed_effects is None else list(allowed_effects)),
+        }
+
+    def select_project_production_research(self, job_id="a10-job-001", objective="Discover ergonomic home office demand",
+                                           *, source_sha=None, topic=None, allowed_effects=None):
+        journal, _ = self.stage_project_ef02_deployment()
+        req = self.make_a10_research_request(
+            job_id=job_id, objective=objective, source_sha=source_sha, topic=topic, allowed_effects=allowed_effects,
+        )
+        self.issue_params = {"production_research": {
+            "repository_id": 1435558901, "owner_id": 301941572, "request": req,
+        }}
+        self.approval["issue"]["body"] = event("write", self.op, self.issue_params)["issue"]["body"]
+        self.publish_delta.side_effect = self.publish_issue_config_fixture
+        return journal, req
+
+    def set_production_research_request(self, req):
+        self.issue_params = {"production_research": {
+            "repository_id": 1435558901, "owner_id": 301941572, "request": req,
+        }}
+        self.approval["issue"]["body"] = event("write", self.op, self.issue_params)["issue"]["body"]
+
+    def test_live_project_production_research_registers_delta_and_real_pending_request_discovered_by_m00(self):
+        from ai_commerce.opportunity.bridge import cli as opp_cli
+        from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+
+        journal, req = self.select_project_production_research()
+        runtime = self.runtime
+        # Preserve BOM, indentation, prior key order and CRLF in config bytes across the hot delta.
+        base_raw = json.loads(self.config.read_bytes())
+        formatted = ("\ufeff" + json.dumps(base_raw, indent=2) + "\r\n").encode("utf-8")
+        self.config.write_bytes(formatted)
+        self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+        self.prior["config_digest"] = self.config_pin
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        original = self.config.read_bytes(), journal.read_bytes(), dict(self.values)
+
+        # Absent scope default remains unchanged: M00 discovery stays waiting with zero WakeHub mutations.
+        with patch.object(runtime, "os", os):
+            chrome_before = object.__new__(runtime._SupervisorChrome)
+            chrome_before.runtime = runtime._read_runtime_config(self.config, self.workspace)
+            chrome_before.stop = lambda: False
+            self.assertEqual(runtime._stage_project_a10_research(chrome_before).code, "PROJECT_DECISION_WAITING")
+        self.assertEqual(journal.read_bytes(), original[1])
+
+        receipt = self.dispatch()
+        self.assertEqual(receipt["status"], "OBSERVED")
+        self.assertEqual(receipt["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        self.assertEqual(receipt["operation"], self.op)
+        self.assertEqual(receipt["source_sha"], self.sha)
+        self.assertFalse(receipt["arbitrary_shell_enabled"])
+        self.assertFalse(receipt["exact_chat_verified"])
+        self.assertFalse(receipt["wake_sent"])
+        self.assertFalse(receipt["remote_shell_enabled"])
+        self.assertTrue(receipt.keys() <= hostops.PERSONAL_PUBLIC_FIELDS)
+        self.assertEqual(journal.read_bytes(), original[1])
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        self.publish_delta.assert_called_once()
+
+        published = self.config.read_bytes()
+        self.assertTrue(published.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(published.endswith(b"\r\n"))
+        parsed_cfg = json.loads(published.decode("utf-8-sig"))
+        expected_state = str((self.owner[0] / "AI-Commerce" / "Production").resolve())
+        expected_a10 = str((self.owner[0] / "AI-Commerce" / "A10").resolve())
+        self.assertEqual(parsed_cfg["production_research"], {
+            "state_dir": expected_state,
+            "a10_state_dir": expected_a10,
+            "authorization_ref": "owner:301941572:a10-research-v1",
+        })
+        self.assertEqual({k: v for k, v in parsed_cfg.items() if k != "production_research"}, base_raw)
+        run = json.loads(self.values["Run"])
+        settled = run.pop("project_issue_config")
+        self.assertEqual(settled["sha256"], runtime.bytes_digest(published))
+        self.assertEqual(settled["digest"], runtime.digest([str(self.config), parsed_cfg]))
+        self.assertEqual(run, json.loads(original[2]["Run"]))
+        self.assertEqual(self.values["Health"], original[2]["Health"])
+
+        # Exact durable request + immutable research_request.json readback.
+        candidates = ProductionPipelineOrchestrator.discover_committed_a10_research(
+            state_dir=expected_state,
+            a10_state_dir=expected_a10,
+            authorization_ref="owner:301941572:a10-research-v1",
+            include_accepted=True,
+        )
+        self.assertEqual(len(candidates), 1)
+        cand = candidates[0]
+        self.assertEqual(cand.job_id, req["job_id"])
+        self.assertEqual(cand.journey_id, f"journey:a10:{req['job_id']}")
+        self.assertEqual(cand.cycle_id, f"cycle:a10:{req['job_id']}")
+        self.assertEqual(cand.source_sha, self.sha)
+        self.assertEqual(cand.authorization_ref, "owner:301941572:a10-research-v1")
+        self.assertIsNone(cand.accepted_receipt)
+        self.assertTrue((Path(expected_a10) / req["job_id"] / "research_request.json").is_file())
+
+        # Duplicate / stale approval for already complete exact job is readback-only (never re-runs run_automation).
+        run_before_replay = self.values["Run"]
+        with patch.object(opp_cli, "run_automation", side_effect=AssertionError("must not re-run complete job")):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+            self.env["GITHUB_RUN_ATTEMPT"] = "2"
+            self.approval["comment"]["id"] += 5
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+            self.assertEqual(self.values["Run"], run_before_replay)
+            self.approval["comment"]["id"] -= 5
+            self.env["GITHUB_RUN_ATTEMPT"] = "1"
+        self.assertEqual(self.config.read_bytes(), published)
+        self.assertEqual(journal.read_bytes(), original[1])
+
+        # Real M00 discovery consumes the newly registered exact request (not seeded demand).
+        def open_fixture_file(name, flags):
+            return os.open(journal.parent / name, flags | getattr(os, "O_BINARY", 0))
+
+        files = SimpleNamespace(open=open_fixture_file, directory_fd=None)
+        lock_file = journal.with_name(journal.name + ".lock")
+        lock_file.touch()
+        try:
+            with (patch.object(runtime, "os", os),
+                  patch.object(runtime, "_private_access", return_value=nullcontext((self.owner[2], files)))):
+                chrome_after = object.__new__(runtime._SupervisorChrome)
+                chrome_after.runtime = runtime._read_runtime_config(self.config, self.workspace)
+                chrome_after.stop = lambda: False
+                self.assertEqual(runtime._stage_project_a10_research(chrome_after).code, "PROJECT_DECISION_WAITING")
+        finally:
+            lock_file.unlink(missing_ok=True)
+        with closing(sqlite3.connect(journal)) as db:
+            rows = db.execute(
+                "SELECT json_extract(contract, '$.obligation'), json_extract(contract, '$.revision') "
+                "FROM decision_demands WHERE json_extract(contract, '$.obligation')=?",
+                (runtime._A10_RESEARCH_OBLIGATION,),
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], runtime._A10_RESEARCH_OBLIGATION)
+        self.assertTrue(rows[0][1].endswith(":" + cand.request_sha256))
+
+        # Existing PULSE production_review scope is preserved; root reused ONLY after explicit M00 approval,
+        # and authorization_ref is NEVER inherited from production_review.
+        custom_prod = (self.owner[0] / "AI-Commerce" / "PulseProd").resolve()
+        pulse_cfg = dict(base_raw, production_review={
+            "state_dir": str(custom_prod),
+            "authorization_ref": "owner:301941572:pulse-review-v1",
+        })
+        self.config.write_text(json.dumps(pulse_cfg), encoding="utf-8")
+        journal.write_bytes(original[1])
+        self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+        self.prior["config_digest"] = self.config_pin
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        req_pulse = self.make_a10_research_request(job_id="a10-job-pulse-sibling")
+        self.set_production_research_request(req_pulse)
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        merged = json.loads(self.config.read_bytes())
+        self.assertEqual(merged["production_review"], pulse_cfg["production_review"])
+        self.assertEqual(merged["production_research"], {
+            "state_dir": str(custom_prod),
+            "a10_state_dir": expected_a10,
+            "authorization_ref": "owner:301941572:a10-research-v1",
+        })
+        self.assertNotEqual(merged["production_research"]["authorization_ref"],
+                            merged["production_review"]["authorization_ref"])
+        self.assertTrue((custom_prod / "production.sqlite").is_file())
+        self.assertEqual(journal.read_bytes(), original[1])
+
+    def test_live_project_production_research_rejects_invalid_inputs_prompts_roots_and_prior_source(self):
+        journal, req = self.select_project_production_research()
+        runtime = self.runtime
+        original = self.config.read_bytes(), journal.read_bytes(), dict(self.values)
+
+        # 1. parse_event rejects wrong owner/repo/shape/effects/options.
+        valid_sel = self.issue_params["production_research"]
+        for bad_params in (
+            {"production_research": dict(valid_sel, repository_id=1)},
+            {"production_research": dict(valid_sel, repository_id=True)},
+            {"production_research": dict(valid_sel, owner_id=1)},
+            {"production_research": dict(valid_sel, owner_id=False)},
+            {"production_research": {k: v for k, v in valid_sel.items() if k != "owner_id"}},
+            {"production_research": dict(valid_sel, state_dir="C:/tmp")},
+            {"production_research": dict(valid_sel, authorization_ref="grant:other")},
+            {"production_research": dict(valid_sel, transport="cdp")},
+            {"production_research": dict(valid_sel, url="https://example.com")},
+            {"production_research": dict(valid_sel, shell="pwsh")},
+            {"production_research": valid_sel, "standing_issue": {"repository_id": 1435558901, "creator_id": 301941572, "title_prefix": "[WAKEHUB REVIEW] "}},
+            {"production_research": dict(valid_sel, request=dict(req, allowed_effects=["IMPORT_SIGNALS", "AI_RESEARCH"]))},
+            {"production_research": dict(valid_sel, request=dict(req, allowed_effects=["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF", "APPEND_HUMAN_AUDIENCE"]))},
+            {"production_research": dict(valid_sel, request=dict(req, allowed_effects=["IMPORT_SIGNALS", "AI_RESEARCH", "OTHER"]))},
+            {"production_research": dict(valid_sel, request=dict(req, source_sha="a" * 64))},
+            {"production_research": dict(valid_sel, request=dict(req, objective="x" * 513))},
+            {"production_research": dict(valid_sel, request=dict(req, extra_field=1))},
+        ):
+            with self.subTest(bad_params=bad_params), self.assertRaisesRegex(hostops.Denied, "INVALID_PARAMETERS"):
+                hostops.parse_event(event("write", self.op, bad_params), "write")
+
+        # 2. Edited approval comment HOLD.
+        self.approval["comment"]["updated_at"] = "2026-12-04T00:00:02Z"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+        self.approval["comment"]["updated_at"] = self.approval["comment"]["created_at"]
+
+        # 3. Wrong request source_sha != verified workflow sha -> HOLD.
+        self.set_production_research_request(dict(req, source_sha="b" * 40))
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_SOURCE_MISMATCH")
+        self.set_production_research_request(req)
+
+        # 4. Unsafe prompt and oversize prompt rejected BEFORE publication (zero writes, no fake proof).
+        self.set_production_research_request(dict(req, objective="Read https://evil.example/data"))
+        self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_PROMPT_UNSAFE")
+        self.set_production_research_request(req)
+        with patch.object(runtime, "_A10_RESEARCH_GUIDANCE", "G" * 8200):
+            self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_PROMPT_TOO_LARGE")
+
+        # 5. Stale approval (attempt 2, no Run custody) -> HOLD.
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+        self.env["GITHUB_RUN_ATTEMPT"] = "1"
+
+        # 6. Prior operational Supervisor source cannot implicitly upgrade/restart for production_research.
+        prior_run = dict(self.prior, source_sha="f" * 40)
+        self.values["Run"] = json.dumps(prior_run)
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
+        self.values["Run"] = original[2]["Run"]
+
+        self.assertEqual((self.config.read_bytes(), journal.read_bytes(), self.values), original)
+        self.assertFalse((self.owner[0] / "AI-Commerce" / "Production").exists())
+        self.assertFalse((self.owner[0] / "AI-Commerce" / "A10").exists())
+
+        # 7. Wrong roots: overlapping production_review.state_dir (A10 / WakeHub / AI-Commerce) or file at A10 -> HOLD.
+        base_cfg = json.loads(original[0])
+        a10_dir_probe = self.owner[0] / "AI-Commerce" / "A10"
+        a10_dir_probe.mkdir()
+        try:
+            for bad_state in (
+                a10_dir_probe,
+                a10_dir_probe / "nested",
+                self.owner[0] / "AI-Commerce" / "WakeHub",
+                self.owner[0] / "AI-Commerce",
+            ):
+                bad_cfg = dict(base_cfg, production_review={
+                    "state_dir": str(bad_state), "authorization_ref": "owner:301941572:pulse-v1",
+                })
+                self.config.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+                self.prior["config_digest"] = self.config_pin
+                self.values["Run"] = json.dumps(self.prior)
+                self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+                with self.subTest(bad_state=str(bad_state)):
+                    res = self.dispatch()
+                    self.assertEqual(res["status"], "HOLD")
+                    self.assertEqual(res["code"], "PRODUCTION_RESEARCH_CONFIG_INVALID")
+        finally:
+            a10_dir_probe.rmdir()
+
+        # Restore clean config, place a regular file at A10 root -> HOLD.
+        self.config.write_bytes(original[0])
+        self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+        self.prior["config_digest"] = self.config_pin
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        before_blocker = self.config.read_bytes(), journal.read_bytes(), dict(self.values)
+        for name in ("A10", "Production"):
+            blocker = self.owner[0] / "AI-Commerce" / name
+            blocker.write_text("not-a-dir", encoding="utf-8")
+            try:
+                with self.subTest(blocked_root=name):
+                    self.assertEqual(self.dispatch()["code"], "PRODUCTION_RESEARCH_CONFIG_INVALID")
+                    self.assertEqual((self.config.read_bytes(), journal.read_bytes(), self.values), before_blocker)
+                    self.assertEqual(blocker.read_text(encoding="utf-8"), "not-a-dir")
+            finally:
+                blocker.unlink()
+
+        # 8. Prior active config with different production_research scope -> HOLD without overwrite.
+        foreign_cfg = dict(base_cfg, production_research={
+            "state_dir": str((self.owner[0] / "AI-Commerce" / "Production").resolve()),
+            "a10_state_dir": str((self.owner[0] / "AI-Commerce" / "A10").resolve()),
+            "authorization_ref": "owner:301941572:other-research-v0",
+        })
+        self.config.write_text(json.dumps(foreign_cfg), encoding="utf-8")
+        foreign_bytes = self.config.read_bytes()
+        self.config_pin = self.read_deployment_config(self.config, self.workspace, self.owner)[0]
+        self.prior["config_digest"] = self.config_pin
+        self.values["Run"] = json.dumps(self.prior)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_SCOPE_CONFLICT")
+        self.assertEqual(self.config.read_bytes(), foreign_bytes)
+        self.publish_delta.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_live_project_production_research_reconciles_lost_config_reply_and_interrupted_registration(self):
+        from ai_commerce.opportunity.bridge import cli as opp_cli
+        from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+
+        journal, req1 = self.select_project_production_research(job_id="a10-job-lost-cfg")
+        original_journal = journal.read_bytes()
+        prod_dir = (self.owner[0] / "AI-Commerce" / "Production").resolve()
+        a10_dir = (self.owner[0] / "AI-Commerce" / "A10").resolve()
+
+        # 1. Lost config reply after file write, before Run settle and before request registration.
+        def lose_config_reply(*args, **kwargs):
+            self.publish_issue_config_fixture(*args, **kwargs)
+            raise OSError("offline lost config reply")
+
+        self.publish_delta.side_effect = lose_config_reply
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED")
+        self.assertIn("before", json.loads(self.values["Run"])["project_issue_config"])
+        self.assertFalse((prod_dir / "production.sqlite").exists())
+
+        # Different approval comment cannot resume interrupted publication.
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED")
+        self.approval["comment"]["id"] -= 1
+
+        # Exact original approval resumes, settles Run, and completes real registration.
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        self.assertTrue((a10_dir / req1["job_id"] / "research_request.json").is_file())
+        self.assertEqual(journal.read_bytes(), original_journal)
+        self.publish_delta.assert_called_once()
+
+        # 2. Interrupted journal registration before research_request.json on already-configured scope (no-change config).
+        self.env["GITHUB_RUN_ATTEMPT"] = "1"
+        self.approval["comment"]["id"] += 10
+        req2 = self.make_a10_research_request(job_id="a10-job-interrupted-art", objective="Discover travel organizer demand")
+        self.set_production_research_request(req2)
+
+        with patch.object(opp_cli, "_write_job_record", side_effect=OSError("disk interrupted before request artifact")):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")
+        self.assertTrue((prod_dir / "production.sqlite").is_file())
+        self.assertFalse((a10_dir / req2["job_id"] / "research_request.json").exists())
+
+        # Stale retry with non-matching approval cannot complete missing artifact.
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.approval["comment"]["id"] += 1
+        self.assertEqual(self.dispatch()["code"], "PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+        self.approval["comment"]["id"] -= 1
+
+        # Conflicting job with same job_id but changed objective -> HOLD even with fresh approval.
+        self.env["GITHUB_RUN_ATTEMPT"] = "1"
+        self.set_production_research_request(dict(req2, objective="Conflicting different objective"))
+        self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_REQUEST_CONFLICT")
+        self.set_production_research_request(req2)
+
+        # Resume exact original identity with matching Run approval custody -> completes artifact & readback!
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        self.assertTrue((a10_dir / req2["job_id"] / "research_request.json").is_file())
+        found = ProductionPipelineOrchestrator.discover_committed_a10_research(
+            state_dir=prod_dir, a10_state_dir=a10_dir,
+            authorization_ref="owner:301941572:a10-research-v1", include_accepted=True,
+        )
+        self.assertEqual({c.job_id for c in found}, {req1["job_id"], req2["job_id"]})
+        self.assertEqual(journal.read_bytes(), original_journal)
+
+    def test_live_project_production_research_accepted_replay_no_downstream_and_corrupt_receipt_holds(self):
+        from ai_commerce.opportunity.bridge import cli as opp_cli
+        from ai_commerce.production_orchestration.contracts import bytes_digest
+        from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+        from ai_commerce.remote import cdp_doorbell
+
+        journal, req = self.select_project_production_research(job_id="a10-job-accepted")
+        prod_dir = (self.owner[0] / "AI-Commerce" / "Production").resolve()
+        a10_dir = (self.owner[0] / "AI-Commerce" / "A10").resolve()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+
+        cand, = ProductionPipelineOrchestrator.discover_committed_a10_research(
+            state_dir=prod_dir, a10_state_dir=a10_dir,
+            authorization_ref="owner:301941572:a10-research-v1", include_accepted=True,
+        )
+        owner = ProductionPipelineOrchestrator(state_dir=prod_dir, source_sha=self.sha, local_authorization=cand.grant)
+        res_id = "1" * 64
+        reply_bytes = json.dumps({
+            "schema_version": "A10ResearchResult.v1",
+            "request_sha256": cand.request_sha256,
+            "reservation_id": res_id,
+            "outcome": "INSUFFICIENT_EVIDENCE",
+            "sources": [],
+            "candidates": [],
+            "selected_candidate_key": None,
+            "limitations": ["Offline test accepted receipt"],
+        }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        obs = cdp_doorbell.ProjectAssistantObservation(
+            request_sha256=cand.request_sha256,
+            reservation_id=res_id,
+            decision=None,
+            rationale=None,
+            assistant_bytes=reply_bytes,
+            assistant_sha256=bytes_digest(reply_bytes),
+            document="2" * 64,
+            chat_url="https://chatgpt.com/c/69000000-0000-8000-8000-000000000001",
+            turn_ref="turn-1",
+            _token=cdp_doorbell._ASSISTANT_OBSERVATION_TOKEN,
+            kind="A10_RESEARCH",
+        )
+        owner.accept_a10_research_result(cand.request_sha256, observation=obs)
+
+        # Accepted replay is readback-only: never re-enters run_automation or downstream A03!
+        with patch.object(opp_cli, "run_automation", side_effect=AssertionError("must not re-run accepted job")), \
+             patch.object(ProductionPipelineOrchestrator, "_invoke_a03", side_effect=AssertionError("must not call A03")):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+            self.approval["comment"]["id"] += 1
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+
+            # Corrupt receipt file -> HOLD, never reprocess.
+            receipt_file = a10_dir / req["job_id"] / "research_receipt.json"
+            good_receipt = receipt_file.read_bytes()
+            receipt_file.write_bytes(b"{corrupt")
+            self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
+            receipt_file.write_bytes(good_receipt)
+
+            # Discover absent (request artifact deleted) while accepted row+receipt exist -> HOLD, never reprocess.
+            req_file = a10_dir / req["job_id"] / "research_request.json"
+            req_file.unlink()
+            self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
+            self.assertFalse(req_file.exists())
 
     def test_project_ef02_resume_rejects_old_byte_drift_and_reconciles_lost_start_reply(self):
         journal, scope = self.stage_project_ef02_deployment()
