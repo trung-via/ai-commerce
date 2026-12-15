@@ -2529,6 +2529,49 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
              patch.object(hostops.time, "time_ns", return_value=1_800_000_000_000_000_000):
             return hostops._collect_wakehub_operational_snapshot(17, self.SHA, **kwargs)
 
+    def test_a10_snapshot_selector_and_closed_projection(self):
+        job = "a10_m00_r2_vn_20261215_01"
+        params = {"a10_job_id": job}
+        for valid in ({}, {"reservation_before": 0}, params):
+            self.assertTrue(hostops._wake_snapshot_params_valid(valid))
+        for invalid in (None, True, 42, "", "../job", "x" * 81, "a cmd", "x:y", "_job"):
+            self.assertFalse(hostops._wake_snapshot_params_valid({"a10_job_id": invalid}))
+        for key in ("reservation_before", "source_sha", "path"):
+            self.assertFalse(hostops._wake_snapshot_params_valid({**params, key: 0}))
+        for legacy in ({}, {"reservation_before": 0}):
+            self.assertNotIn("a10_research", self.collect(**legacy)["wakehub_snapshot"])
+        with patch.object(hostops, "_wake_project_runtime", side_effect=ValueError(self.SECRET)):
+            missing = self.collect(**params)["wakehub_snapshot"]["a10_research"]
+        self.assertEqual(missing, self.runtime._observe_a10_research(None, job))
+        scope = dict(state_dir=str(self.root), a10_state_dir=str(self.local), authorization_ref=self.SECRET)
+        saved = SimpleNamespace(raw={"production_research": scope}, journal=SimpleNamespace(path=self.path))
+        old = "b" * 40 if self.SHA != "b" * 40 else "c" * 40
+        candidate = SimpleNamespace(job_id=job, source_sha=old, request_sha256="1" * 64, accepted_receipt=None)
+        owner = Mock(spec=["inspect_a10_research"])
+        owner.inspect_a10_research.return_value = None
+        pipeline = self.runtime.ProductionPipelineOrchestrator
+        with patch.object(hostops, "_wake_project_runtime", return_value=saved), \
+             patch.object(pipeline, "discover_committed_a10_research", return_value=(candidate,)) as discover, \
+             patch.object(pipeline, "open_committed_a10_research", return_value=(owner, candidate)):
+            result = self.collect(**params)
+            discover.assert_called_once_with(**scope, include_accepted=True)
+        self.assertEqual(result["source_sha"], self.SHA)
+        self.assertEqual(result["wakehub_snapshot"]["a10_research"], dict(
+            missing, status="REGISTERED", request_sha256="1" * 64, research_source_sha=old))
+        self.assertNotIn(self.SECRET, json.dumps(result))
+        for change in (dict(status="RESULT_VERIFIED"), dict(status="NOT_OBSERVED"),
+                       dict(receipt_id="bad"), dict(response_bytes_sha256="2" * 64),
+                       dict(downstream_status="A03_ACCEPTED"), dict(downstream_receipt_id="event"),
+                       dict(raw=self.SECRET), dict(job_id="../job")):
+            bad = copy.deepcopy(result)
+            bad["wakehub_snapshot"]["a10_research"].update(change)
+            with self.assertRaises(hostops.Denied):
+                hostops._validate_wakehub_operational_snapshot(bad)
+        with patch.object(hostops, "MAX_READ", 1), self.assertRaises(hostops.Denied):
+            hostops._trim_wakehub_operational_snapshot(result)
+            hostops._validate_wakehub_operational_snapshot(result)
+        self.assertIn("a10_research", result["wakehub_snapshot"])
+
     def test_live_wal_reads_recent_current_and_retained_without_writing(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
         self.db.execute("PRAGMA wal_autocheckpoint=0")

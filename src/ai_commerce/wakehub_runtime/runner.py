@@ -264,6 +264,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "b85f4fa012275f3fc7f169803ca4e28fce14c516"),
     # WAKE-01 single-read reconciliation composed with A10-M00-R2.
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "4715b59b06bcc7da85328776e6a027fa1472a37e"),
+    # A10-M00-R4 bounded evidence readback with the existing publisher.
+    ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "0a2112efa6a87cf94bf78dc835f3c8e246bb27b6"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -328,6 +330,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "b85f4fa012275f3fc7f169803ca4e28fce14c516"),
     # WAKE-01 single-read reconciliation composed with A10-M00-R2.
     ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "4715b59b06bcc7da85328776e6a027fa1472a37e"),
+    # A10-M00-R4 bounded evidence readback with the existing publisher.
+    ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "0a2112efa6a87cf94bf78dc835f3c8e246bb27b6"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -2153,6 +2157,12 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
     operation, status = expected["operation"], row["status"]
     extra = {"status", "code"}
     if operation == _HOSTOPS_SNAPSHOT:
+        from ai_commerce.hostops_v3.personal import (
+            Denied, _validate_wakehub_operational_snapshot, _wake_snapshot_matches_params,
+            _wake_snapshot_params_valid,
+        )
+
+        _require(_wake_snapshot_params_valid(params), invalid)
         if status == "BLOCKED":
             _require(row.keys() == expected.keys() | extra and row.get("code") in
                      ("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT", "RUN_ERROR_CHECK_STATE_NO_RETRY"), invalid)
@@ -2160,13 +2170,9 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
         fields = ("status", "operation", "issue_number", "source_sha", "approval_channel", "remote_shell_enabled",
                   "wakehub_snapshot")
         _require(status == "OBSERVED" and row.keys() == expected.keys() | {"status", "wakehub_snapshot"}, invalid)
-        from ai_commerce.hostops_v3.personal import Denied, _validate_wakehub_operational_snapshot
-
         try:
             _validate_wakehub_operational_snapshot({key: row[key] for key in fields})
-            inventory = row["wakehub_snapshot"]["journal"].get("reservation_inventory")
-            _require((inventory is None) == (not params) and (
-                inventory is None or inventory["before"] == params["reservation_before"]), invalid)
+            _require(_wake_snapshot_matches_params(row["wakehub_snapshot"], params), invalid)
         except Denied:
             raise RuntimeHold(invalid) from None
         return
@@ -3621,6 +3627,10 @@ def _pulse_review_request(identity: SourceIdentity) -> ExecutionRequest:
     )
 
 
+def _valid_a10_job_id(value: object) -> bool:
+    return type(value) is str and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", value) is not None
+
+
 def _validate_a10_research_proof(proof: object, *, code: str = "EXECUTION_LINEAGE_INVALID") -> None:
     fields = {
         "schema", "repository", "request_sha256", "scope_sha256", "source_sha",
@@ -3637,7 +3647,7 @@ def _validate_a10_research_proof(proof: object, *, code: str = "EXECUTION_LINEAG
         and type(proof["source_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}", proof["source_sha"]) is not None
         and type(proof["journey_id"]) is str and 0 < len(proof["journey_id"].strip()) <= 256
         and type(proof["cycle_id"]) is str and 0 < len(proof["cycle_id"].strip()) <= 256
-        and type(proof["job_id"]) is str and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", proof["job_id"]) is not None
+        and _valid_a10_job_id(proof["job_id"])
         and type(proof["objective"]) is str and 0 < len(proof["objective"].strip()) <= 512
         and type(proof["market"]) is str and 0 < len(proof["market"].strip()) <= 64
         and type(proof["locale"]) is str and 0 < len(proof["locale"].strip()) <= 64
@@ -10971,6 +10981,45 @@ def _reconcile_committed_pulse_reservation(
         replace(saved, phase="UI_TURN_OBSERVED", chat_url=corr["chat_url"], turn_ref=corr["turn_ref"]),
     )
     return Result("BRAIN_CORRELATED", dec.status, _PULSE_WAIT_BRAIN_EVIDENCE, replayed=True)
+
+
+def _observe_a10_research(scope: dict | None, job_id: str) -> dict:
+    """Project committed M00 evidence only. Dispatch outcomes require separate consumer proof."""
+    missing = dict(job_id=job_id, status="NOT_OBSERVED", request_sha256=None, research_source_sha=None,
+                   receipt_id=None, response_bytes_sha256=None, downstream_status="NOT_OBSERVED",
+                   downstream_receipt_id=None)
+    if type(scope) is not dict:
+        return missing
+    uncertain = dict(missing, status="UNVERIFIED")
+    try:
+        candidates = ProductionPipelineOrchestrator.discover_committed_a10_research(
+            **scope, include_accepted=True)
+        matches = [candidate for candidate in candidates if candidate.job_id == job_id]
+        if not matches:
+            return missing
+        if len(matches) != 1:
+            return dict(missing, status="CONFLICT")
+        candidate = matches[0]
+        opened = ProductionPipelineOrchestrator.open_committed_a10_research(
+            **scope, request_sha256=candidate.request_sha256)
+        if opened is None:
+            return missing
+        owner, current = opened
+        if current != candidate:
+            return uncertain
+        inspected = owner.inspect_a10_research(current.request_sha256)
+        registered = dict(missing, status="REGISTERED", request_sha256=current.request_sha256,
+                          research_source_sha=current.source_sha)
+        if inspected is None:
+            return registered if current.accepted_receipt is None else uncertain
+        receipt, raw = inspected
+        actual = bytes_digest(raw)
+        if receipt != current.accepted_receipt or actual != receipt["response_bytes_sha256"]:
+            return uncertain
+        return dict(registered, status="RESULT_VERIFIED", receipt_id=receipt["receipt_id"],
+                    response_bytes_sha256=actual)
+    except (OrchestrationError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError):
+        return uncertain
 
 
 def _project_a10_research_scope(registration: Registration, scope: dict) -> str:

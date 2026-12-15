@@ -14885,6 +14885,35 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send
                            page=page, context=context, browser=browser_inventory)
 
 
+def test_a10_snapshot_binding_and_ambiguous_owner(monkeypatch):
+    from ai_commerce.hostops_v3 import personal
+
+    job = "m00-job-1"
+    params = {"a10_job_id": job}
+    row = project_diagnostic_receipt(personal._wake_journal_section("CONFIG_UNVERIFIED"), 1800000000000)
+    expected = {k: v for k, v in row.items() if k not in ("status", "wakehub_snapshot")}
+    r._validate_bound_hostops_result(row, expected, {})
+    with pytest.raises(r.RuntimeHold, match="HOSTOPS_BOUND_RECEIPT_INVALID"):
+        r._validate_bound_hostops_result(row, expected, params)
+    row["wakehub_snapshot"]["a10_research"] = r._observe_a10_research(None, job)
+    r._validate_bound_hostops_result(row, expected, params)
+    for bad in ({}, {"a10_job_id": "other"}, {"reservation_before": 0}, dict(params, reservation_before=0)):
+        with pytest.raises(r.RuntimeHold, match="HOSTOPS_BOUND_RECEIPT_INVALID"):
+            r._validate_bound_hostops_result(row, expected, bad)
+
+    pipeline = r.ProductionPipelineOrchestrator
+    first = SimpleNamespace(job_id=job, request_sha256="a" * 64)
+    second = SimpleNamespace(job_id=job, request_sha256="b" * 64)
+    candidates = [first, second]
+    monkeypatch.setattr(pipeline, "discover_committed_a10_research", lambda **kw: candidates)
+    monkeypatch.setattr(pipeline, "open_committed_a10_research", lambda **kw: None)
+    assert r._observe_a10_research({}, job)["status"] == "CONFLICT"
+    candidates.pop()
+    assert r._observe_a10_research({}, job)["status"] == "NOT_OBSERVED"
+    monkeypatch.setattr(pipeline, "open_committed_a10_research", lambda **kw: (None, second))
+    assert r._observe_a10_research({}, job)["status"] == "UNVERIFIED"
+
+
 def project_diagnostic_receipt(journal, now):
     return {
         "status": "OBSERVED", "operation": r._HOSTOPS_SNAPSHOT, "issue_number": 2401,
@@ -21806,6 +21835,12 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
             "authorization_ref": auth_ref,
         },
     })
+    scope = make_chrome().runtime.raw["production_research"]
+    pending = r._observe_a10_research(scope, "m00-job-1")
+    assert pending == dict(job_id="m00-job-1", status="REGISTERED", request_sha256=req1_sha,
+                           research_source_sha=source_sha, receipt_id=None, response_bytes_sha256=None,
+                           downstream_status="NOT_OBSERVED", downstream_receipt_id=None)
+    assert r._observe_a10_research(scope, "m00-job")["status"] == "NOT_OBSERVED"
     res1 = r._run_project_wake(make_chrome(), owned_health)
     assert res1.status == "BRAIN_CORRELATED" and res1.code == "A10_RESEARCH_A03_ACCEPTED"
     assert cdp_state["click_count"] == 1
@@ -21813,6 +21848,24 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
 
     # Verify M01/M02/M04/M05/A03 artifacts and real CreativeStore readback.
     job1_dir = a10_state_dir / "m00-job-1"
+    response_path = job1_dir / "research_response.json"
+    receipt = json.loads((job1_dir / "research_receipt.json").read_bytes())
+    with monkeypatch.context() as read_only:
+        def forbidden(*args, **kwargs):
+            pytest.fail("A10 observation attempted a write or continuation")
+
+        for method in ("accept_a10_research_result", "continue_a10_research", "register_a10_research_request"):
+            read_only.setattr(ProductionPipelineOrchestrator, method, forbidden)
+        verified = r._observe_a10_research(scope, "m00-job-1")
+    assert verified == dict(pending, status="RESULT_VERIFIED", receipt_id=receipt["receipt_id"],
+                            response_bytes_sha256=r.bytes_digest(response_path.read_bytes()))
+    from ai_commerce.hostops_v3 import personal
+
+    snapshot = project_diagnostic_receipt(personal._wake_journal_section("CONFIG_UNVERIFIED"), 1800000000000)
+    snapshot["source_sha"] = "f" * 40 if source_sha != "f" * 40 else "e" * 40
+    snapshot["wakehub_snapshot"]["a10_research"] = verified
+    personal._validate_wakehub_operational_snapshot(snapshot)
+    assert cdp_state["click_count"] == 1
     saved_brief = json.loads((job1_dir / "brief.json").read_bytes())
     saved_decision = json.loads((job1_dir / "decision.json").read_bytes())
     assert saved_decision["policy"] == "A10BrainResearchChoice.v1"
@@ -22075,6 +22128,9 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     t_bad = r._run_project_wake(make_chrome(), owned_health)
     assert t_bad.status == "UNKNOWN_EFFECT" and t_bad.code == "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH"
     assert not (a10_state_dir / "m00-badres" / "brief.json").exists()
+
+    response_path.write_bytes(b"tampered")
+    assert r._observe_a10_research(scope, "m00-job-1") == r._observe_a10_research(None, "m00-job-1")
 
 
 @pytest.mark.parametrize("mutation", ["change_auth", "remove_scope", "non_canonical_add"])
