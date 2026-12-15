@@ -22406,7 +22406,7 @@ def test_live_project_production_research_reload_observe_projection_and_monotoni
                 set_run(encoded)
                 return False
             project, old, target, added = r._project_issue_config_delta(
-                f.config, f.root, f.owner, params, approved, expected_source_sha=f.registration.source_sha,
+                f.config, f.root, f.owner, params, approved,
             )
             assert added == ()
             r._install_project_file(
