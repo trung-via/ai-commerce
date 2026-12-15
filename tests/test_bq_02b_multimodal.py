@@ -116,9 +116,44 @@ def test_required_real_black_white_frames_actual_tools(tmp_path):
     receipt("contrast", tmp_path, asset, source, sampled)
 
 
-def test_required_real_no_audio_is_not_applicable(tmp_path):
+def test_required_real_no_audio_is_not_applicable(tmp_path, monkeypatch):
     asset = make_mp4(tmp_path)
-    source, sampled = probe(tmp_path, asset)
+    payloads, reads, encodes = [], [], []
+    original_payload = t2._payload
+    original_read = t1.BQ02aT1TechnicalEvidence.to_dict
+    original_canonical = critic._canonical
+
+    def observe_payload(source, *args, **kwargs):
+        count = []
+        def read_once(evidence):
+            if evidence is source:
+                count.append(True)
+            return original_read(evidence)
+        with monkeypatch.context() as mp:
+            mp.setattr(t1.BQ02aT1TechnicalEvidence, "to_dict", read_once)
+            data = original_payload(source, *args, **kwargs)
+        reads.append(len(count))
+        payloads.append(data)
+        return data
+
+    def observe_canonical(value):
+        for payload in payloads:
+            if value is payload:
+                encodes.append(payload)
+        return original_canonical(value)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(t2, "_payload", observe_payload)
+        mp.setattr(critic, "_canonical", observe_canonical)
+        source, sampled = probe(tmp_path, asset)
+        absent = t2.not_sampled_t2(source, t2.SamplingRequest(asset.asset_ref, asset.expected_sha256))
+        assert reads == [1, 1]
+        assert len(payloads) == len(encodes) == 2
+        assert all(value is payload for value, payload in zip(encodes, payloads))
+        assert sampled.to_dict() == payloads[0] and absent.to_dict() == payloads[1]
+        assert t2.validate_evidence(sampled) is sampled
+        assert t2.validate_evidence(absent) is absent
+        assert absent.to_dict()["status"] == "NOT_RUN"
     data = sampled.to_dict()
     assert data["audio_status"] == "NOT_APPLICABLE" and data["audio"] == []
     assert data["technical_evidence"] == source.to_dict()
