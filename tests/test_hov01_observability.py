@@ -585,7 +585,8 @@ def test_brain_reads_existing_native_receipt_without_claiming_full_inventory():
 
     facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
     native = {f.ref.rsplit(":", 1)[-1]: f for f in facts if f.stage == "Native" and ":" in f.ref}
-    assert native["journal"].state == "UNRESOLVED"
+    assert native["journal"].state == "UNKNOWN"
+    assert "historical" in native["journal"].detail and "active backlog UNKNOWN" in native["journal"].detail
     assert "SEND_RESERVED=1" in native["journal"].detail
     assert "not a complete inventory" in native["journal"].detail
     assert native["supervisor"].state == "HEALTH_MATCH_LIVE"
@@ -599,7 +600,7 @@ def test_brain_reads_existing_native_receipt_without_claiming_full_inventory():
         exceptions=[dict(rowid=350, decision_id="a" * 64, packet_id="b" * 64, phase="SEND_RESERVED")]))
     facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
     journal = next(f for f in facts if f.ref.endswith(":journal"))
-    assert journal.state == "UNRESOLVED" and "complete phase census" in journal.detail
+    assert journal.state == "UNKNOWN" and "complete phase census" in journal.detail
     assert "malformed=1" in journal.detail and "exceptions_truncated=True" in journal.detail
     del summary["reconciliation"]
     summary.update(scanned=3, malformed=0, truncated=True)
@@ -610,6 +611,41 @@ def test_brain_reads_existing_native_receipt_without_claiming_full_inventory():
     row["wakehub_snapshot"]["supervisor"]["health"] = "arbitrary private text"
     facts = acquire({"issues": [req], "issues/88/comments": [comment(188, text())]})[0]
     assert not any(f.stage == "Native" for f in facts)
+
+
+def test_archive_is_distinct_from_possible_production_readback_and_unreserved_work():
+    from ai_commerce.hostops_v3 import personal
+
+    partition = personal._wake_partition()
+    partition["retired_one_shot"]["SEND_RESERVED"] = 1
+    rec = dict(watermark_verified=True, clear_through=306, clear_approval_comment_id=17,
+               demand_high_watermark=632, unreserved_eligible=False, exceptions=[], exceptions_truncated=True,
+               partition=partition, archive_reasons={
+                   phase: dict(unknown=int(phase == "SEND_RESERVED"), codes={}, other=0)
+                   for phase in ("PRE_SEND", "SEND_RESERVED")})
+    summary = dict(scanned=1, malformed=0, truncated=False, reconciliation=rec,
+                   counts=dict.fromkeys(readers.PHASES[:-1], 0))
+    summary["counts"]["SEND_RESERVED"] = 1
+    journal = dict(status="OBSERVED", unresolved=summary, tables=dict.fromkeys(
+        ("project_wakes", "decision_demands", "continuity_packets"), "OBSERVED"))
+
+    def fact():
+        return next(readers._wake_snapshot_facts({"journal": journal}, "receipt", {}))
+
+    assert fact().state == "OBSERVED" and "active backlog none observed" in fact().detail
+    assert "retired_one_shot=1" in fact().detail
+    summary["truncated"] = True
+    assert fact().state == "UNKNOWN" and "unreserved_eligible=UNKNOWN" in fact().detail
+    summary["truncated"] = False
+    rec["unreserved_eligible"] = True
+    assert "unreserved_eligible=True" in fact().detail and "none observed" not in fact().detail
+    rec["unreserved_eligible"] = False
+    partition["production_reconciliation_candidate"]["SEND_RESERVED"] = 1
+    with pytest.raises(ValueError):
+        fact()
+    summary["scanned"] = summary["counts"]["SEND_RESERVED"] = 2
+    assert fact().state == "UNKNOWN" and "production_reconciliation_candidate=1" in fact().detail
+    assert "unreserved_eligible=False" in fact().detail and "production scope UNKNOWN" in fact().detail
 
 
 def test_page_zero_is_unknown_and_partial_census_never_implies_completion():

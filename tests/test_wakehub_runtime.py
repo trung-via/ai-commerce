@@ -15289,7 +15289,13 @@ def test_registered_issue_head_wakes_once_beside_frozen_reservations(
         "SEND_RESERVED" if readback_failure else "UI_TURN_OBSERVED",
         expected_ref, r.bytes_digest(message.encode("ascii")))
     if readback_failure:
-        assert rows[-1:] == reserved
+        assert len(reserved) == 1
+        assert saved["delivery_reason"] == ["UNKNOWN_EFFECT", readback_failure]
+        recorded = r._ProjectReservation.read(rows[-1][3].decode(), rows[-1][2])
+        before_reason = replace(recorded, delivery_reason=None).record().encode()
+        assert (*rows[-1][:3], before_reason, *rows[-1][4:]) == reserved[0]
+    else:
+        assert "delivery_reason" not in saved
     assert rows[-1][-1] == message.encode("ascii") and wake_rows(f.runtime().journal) == rows
     assert diagnostic_path.read_bytes() == historical_diagnostic
     with f.journal._registered_snapshot(f.registration, f.owner) as (db, _, _, _):
@@ -17266,6 +17272,7 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
     attempts = []
     created = r.cdp_doorbell._FreshProjectTab("a" * 32, "b" * 32)
     ready = replace(created, document=digest(demand.decision_id), page=object())
+    independent_tab = replace(ready, document=digest("independent"))
     closed = []
 
     def cleanup(adapter, *, tab, **kwargs):
@@ -17282,8 +17289,21 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
 
     def ui(adapter, *, capture=None, before_open=None, before_stage=None, before_send=None, **kwargs):
         failure = r.cdp_doorbell.LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+        if len(attempts) > 1:
+            if capture is not None:
+                assert independent_tab.document not in kwargs["unavailable_documents"]
+                before_open()
+                kwargs["_fresh_tab"](created)
+                kwargs["_fresh_tab"](independent_tab)
+                capture(r.cdp_doorbell.LocalUISurface(independent_tab.document, 1900, ()))
+                return r.cdp_doorbell.LocalUISendResult("READY")
+            before_stage()
+            before_send()
+            ref = r.cdp_doorbell._local_project_turn_ref(
+                independent_tab.document, None, kwargs["reserved_payload_sha256"])
+            return r.cdp_doorbell.LocalUISendResult(r._UI_TURN_OBSERVED, staged=True, turn_ref=ref)
         if capture is not None:
-            if len(attempts) > 1 or fault == "before-open":
+            if fault == "before-open":
                 return failure
             before_open()
             kwargs["_fresh_tab"](created)
@@ -17335,6 +17355,15 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
         decision, raw = db.execute("SELECT decision_id, record FROM project_wakes").fetchone()
         assert decision == demand.decision_id
         assert json.loads(raw)["phase"] == ("SEND_RESERVED" if fault == "unknown" else "PRE_SEND")
+        saved = r._ProjectReservation.read(raw, None)
+        if fault == "crash":
+            assert "delivery_reason" not in json.loads(raw) and saved.record() == raw
+        else:
+            assert saved.delivery_reason == ("UNKNOWN_EFFECT" if fault == "unknown" else "HOLD", code)
+            with pytest.raises(r.RuntimeHold):
+                replace(saved, delivery_reason=("HOLD", "private turn text"))
+            with pytest.raises(r.RuntimeHold):
+                replace(saved, delivery_reason=("HOLD", "A" * 97))
         assert not list(r._unreserved_project_demands(db, True, project_only=True))
     before = journal.path.read_bytes()
     restarted = r._compose_supervisor_chrome(r._read_runtime_config(f.config, f.root), lambda: False)
@@ -17353,10 +17382,10 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
 
     independent = replace(demand, obligation="independent-review")
     journal.record_decision_demand(registration, independent, principal=owner)
-    assert r._run_project_wake(chrome, health) == r.Result(
-        "HOLD", "PROJECT_SURFACE_UNVERIFIED", registration.evidence_type)
+    assert r._run_project_wake(chrome, health).code == r._UI_TURN_OBSERVED
     assert r._run_project_wake(chrome, health) == waiting
     assert len(attempts) == 2
+    assert closed.pop() == independent_tab
     if fault in ("crash", "before-open"):
         assert not closed
     else:
@@ -17364,6 +17393,8 @@ def test_project_only_reservation_consumes_one_attempt(project_wake, request, mo
     with journal._registered_snapshot(registration, owner) as (db, _, _, _):
         rows = dict(db.execute("SELECT decision_id, record FROM project_wakes"))
         assert set(rows) == {decision, independent.decision_id} and rows[decision] == raw
+        completed = json.loads(rows[independent.decision_id])
+        assert completed["phase"] == "UI_TURN_OBSERVED" and "delivery_reason" not in completed
 
 
 @pytest.mark.parametrize("historical_count", [0, 14, 15])

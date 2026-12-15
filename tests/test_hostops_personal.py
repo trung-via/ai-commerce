@@ -3031,6 +3031,78 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertLessEqual(len(hostops._wake_json(receipt).encode("ascii")) + 1, 8192)
         self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
 
+    def test_archive_census_is_independent_of_exception_and_reason_limits(self):
+        r = self.runtime
+        for ddl in (r._DECISION_TABLES["decision_demands"], r._CONTINUITY_TABLES["continuity_packets"],
+                    r._STANDING_CURSOR_TABLE):
+            self.db.execute(ddl)
+        cursor = {"scope": "a" * 64, "page": 1, "offset": 0,
+                  "clear": {"through": 306, "approval_comment_id": 17}}
+        self.db.execute("INSERT INTO standing_ef02_cursor VALUES (1, ?)", (json.dumps(cursor),))
+        self.selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+        alias = r.ExecutionAlias("ef02_attempt", (r.REPOSITORY, "batch", "action", "attempt"))
+        coverage = r.DecisionCoverage(r.SourceIdentity(r._EF02, r.REPOSITORY, 102, 1), "7" * 64, alias, "8" * 64)
+        document, payload = "b" * 64, "c" * 64
+        self.db.execute("BEGIN")
+        for n in range(1, 222):
+            consumer, obligation = {
+                216: ("ef02", "unknown"),
+                219: (r._PULSE_REVIEW_CONSUMER, r._PULSE_REVIEW_OBLIGATION),
+                220: (r._A10_RESEARCH_CONSUMER, r._A10_RESEARCH_OBLIGATION),
+            }.get(n, ("ef02", r._PROJECT_EF02_OBLIGATION))
+            source = coverage
+            if n in (219, 220):
+                kind, selector = ((r._PULSE_WAIT_BRAIN, "pulse_review") if n == 219
+                                  else (r._A10_RESEARCH, "a10_research"))
+                identity = r.SourceIdentity(kind, r.REPOSITORY, f"{n:064x}", 1)
+                source = r.DecisionCoverage(identity, "7" * 64, r.ExecutionAlias(
+                    selector, (r.REPOSITORY, identity.object_id)), "8" * 64)
+            demand = r.DecisionDemand("a" * 32, consumer, obligation, f"rev-{n}", (source,), "DECISION_NEEDED")
+            context = {"decision": {"obligation": obligation, "revision": demand.revision,
+                                    "coverage_sha256": r.bytes_digest(r._continuity_json(asdict(demand)).encode("ascii"))},
+                       "execution": {"consumer": consumer}}
+            packet = r.ContinuityPacket(demand.execution_id, demand.decision_id, "1" * 64, json.dumps(context))
+            if n != 218:
+                self.db.execute("INSERT INTO decision_demands(rowid,decision_id,obligation_key,contract) VALUES (?,?,?,?)",
+                                (300+n, demand.decision_id, "0"*64 if n == 217 else demand.obligation_key,
+                                 json.dumps(asdict(demand), sort_keys=True)))
+            self.db.execute("INSERT INTO continuity_packets VALUES (?,?,?,?,?)",
+                            (packet.packet_id, packet.execution_id, packet.decision_id, packet.checkpoint, packet.context))
+            phase = "PRE_SEND" if n <= 23 else "SEND_RESERVED" if n <= 220 else "UI_TURN_OBSERVED"
+            self.write_reservation(demand.decision_id, packet.packet_id, phase, document=document,
+                                   native_staging=True, payload_sha256=payload,
+                                   delivery_reason=("HOLD", f"FAIL_{n}") if n <= 6 else None,
+                                   turn_ref=r.cdp_doorbell._local_project_turn_ref(document, None, payload)
+                                   if n == 221 else None)
+        self.db.execute("INSERT INTO project_wakes VALUES (?, ?, NULL, ?)", ("d"*64, "e"*64, self.SECRET))
+        self.db.execute("COMMIT")
+        before = self.path.read_bytes()
+        with patch.object(hostops, "_WAKE_EXCEPTION_LIMIT", 0):
+            receipt = self.collect()
+        summary = receipt["wakehub_snapshot"]["journal"]["unresolved"]
+        self.assertEqual((summary["scanned"], summary["malformed"], summary["truncated"]), (222, 1, False))
+        self.assertEqual(summary["counts"], dict(PRE_SEND=23, CREATE_RESERVED=0, TARGET_BOUND=0, SEND_RESERVED=197))
+        rec = summary["reconciliation"]
+        self.assertEqual(rec["exceptions"], [])
+        self.assertTrue(rec["exceptions_truncated"])
+        self.assertIs(rec["unreserved_eligible"], False)
+        partition = rec["partition"]
+        self.assertEqual(partition["cleared"], dict(PRE_SEND=6, SEND_RESERVED=0))
+        self.assertEqual(partition["retired_one_shot"], dict(PRE_SEND=17, SEND_RESERVED=192))
+        self.assertEqual(partition["production_reconciliation_candidate"], dict(SEND_RESERVED=2))
+        self.assertEqual(partition["unclassified"]["SEND_RESERVED"], 3)
+        self.assertEqual(partition["unclassified"]["MALFORMED"], 1)
+        reasons = rec["archive_reasons"]
+        self.assertEqual(reasons["SEND_RESERVED"]["unknown"], 192)
+        self.assertEqual(reasons["PRE_SEND"]["unknown"], 17)
+        self.assertEqual(reasons["PRE_SEND"]["other"], 2)
+        self.assertEqual(reasons["PRE_SEND"]["codes"]["FAIL_6"], 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        with patch.object(hostops, "MAX_READ", len(hostops._wake_json(receipt))):
+            hostops._trim_wakehub_operational_snapshot(receipt)
+            hostops._validate_wakehub_operational_snapshot(receipt)
+        self.assertEqual(reasons["PRE_SEND"]["other"], 3)
+
     def test_one_read_counts_older_exceptions_and_independent_demand_watermark(self):
         r = self.runtime
         self.db.execute(r._DECISION_TABLES["decision_demands"])
@@ -3057,6 +3129,10 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertEqual(links.call_count, 5)
         journal = receipt["wakehub_snapshot"]["journal"]
         self.assertTrue(all(row["phase"] == "UI_TURN_OBSERVED" for row in journal["recent"]))
+        rec = journal["unresolved"]["reconciliation"]
+        self.assertEqual(sum(rec.pop("partition")["unclassified"].values()), 3)
+        rec.pop("archive_reasons")
+        hostops._validate_wakehub_operational_snapshot(receipt)
         self.assertEqual(journal["unresolved"], {
             "scanned": 401, "malformed": 1, "truncated": False,
             "counts": dict(PRE_SEND=1, CREATE_RESERVED=0, TARGET_BOUND=0, SEND_RESERVED=1),
@@ -3116,6 +3192,10 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             lambda j, s, r, items: items.pop(),
             lambda j, s, r, items: r.update(clear_through=306),
             lambda j, s, r, items: r.update(raw=self.SECRET),
+            lambda j, s, r, items: r["partition"]["unclassified"].update(PRE_SEND=1),
+            lambda j, s, r, items: r["partition"].pop("cleared"),
+            lambda j, s, r, items: r["archive_reasons"]["PRE_SEND"].update(unknown=1),
+            lambda j, s, r, items: r["archive_reasons"]["PRE_SEND"]["codes"].update({self.SECRET: 1}),
             lambda j, s, r, items: s.update(scanned=4097),
             lambda j, s, r, items: s.update(malformed=False),
             lambda j, s, r, items: j.update(status="TIMEOUT"),
