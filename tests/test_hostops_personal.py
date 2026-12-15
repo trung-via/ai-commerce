@@ -9226,6 +9226,75 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_not_called()
         self.launch.assert_not_called()
 
+    def test_live_project_production_research_configured_registration_call_counts(self):
+        from ai_commerce.opportunity.bridge import cli
+        from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator as Owner
+
+        journal, _ = self.select_project_production_research()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        original = journal.read_bytes(), self.config.read_bytes()
+        req = self.make_a10_research_request(job_id="a10-job-second")
+        self.set_production_research_request(req)
+        self.approval["comment"]["id"] += 1
+        self.store.reset_mock()
+        self.publish_delta.reset_mock()
+        with (patch.object(self.runtime, "_preflight_project_a10_research") as preflight,
+              patch.object(cli, "run_automation", side_effect=AssertionError("registration only")),
+              patch.object(Owner, "inspect_a10_research") as inspect,
+              patch.object(Owner, "register_a10_research_request", autospec=True,
+                           side_effect=Owner.register_a10_research_request) as register,
+              patch.object(cli, "_write_job_record", wraps=cli._write_job_record) as write,
+              patch.object(Owner, "_validate_a10_research_journal_rows",
+                           wraps=Owner._validate_a10_research_journal_rows) as scans,
+              patch.object(Owner, "discover_committed_a10_research",
+                           wraps=Owner.discover_committed_a10_research) as discover):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+            register.assert_called_once()
+            artifact = self.owner[0] / "AI-Commerce" / "A10" / req["job_id"] / "research_request.json"
+            write.assert_called_once_with(artifact.resolve(), req)
+            self.store.assert_called_once_with("Run", self.values["Run"])
+            saved_run = self.values["Run"]
+            # One initial snapshot, one in the owner's write transaction, one in final discovery.
+            self.assertEqual(scans.call_count, 3)
+            discover.assert_called_once()
+            self.assertTrue(discover.call_args.kwargs["include_accepted"])
+            self.store.reset_mock()
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+            self.assertEqual(scans.call_count, 4)
+            self.assertEqual(self.values["Run"], saved_run)
+            self.store.assert_not_called()
+            register.assert_called_once()
+            write.assert_called_once()
+            discover.assert_called_once()
+            inspect.assert_not_called()
+            preflight.assert_not_called()
+            self.publish_delta.assert_not_called()
+        self.assertEqual((journal.read_bytes(), self.config.read_bytes()), original)
+
+    def test_live_project_production_research_artifact_only_and_invalid_journal(self):
+        from ai_commerce.production_orchestration.contracts import canonical_bytes
+
+        journal, req = self.select_project_production_research()
+        original = journal.read_bytes(), self.config.read_bytes(), self.values["Run"]
+        root = self.owner[0] / "AI-Commerce"
+        db_file = root / "Production" / "production.sqlite"
+        artifact = root / "A10" / req["job_id"] / "research_request.json"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"{}\n")
+        self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_REQUEST_CONFLICT")
+        self.assertFalse(db_file.exists())
+        correct = canonical_bytes(req) + b"\n"
+        artifact.write_bytes(correct)
+        db_file.parent.mkdir(exist_ok=True)
+        db_file.write_bytes(b"invalid SQLite header" * 20)
+        self.assertEqual(self.dispatch()["code"], "JOURNAL_INVALID")
+        self.assertEqual((journal.read_bytes(), self.config.read_bytes(), self.values["Run"]), original)
+        db_file.unlink()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        self.assertTrue(db_file.is_file())
+        self.assertEqual(artifact.read_bytes(), correct)
+        self.assertEqual(journal.read_bytes(), original[0])
+
     def test_live_project_production_research_reconciles_lost_config_reply_and_interrupted_registration(self):
         from ai_commerce.opportunity.bridge import cli as opp_cli
         from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
@@ -9282,6 +9351,17 @@ $out | ConvertTo-Json -Compress
 
         # Resume exact original identity with matching Run approval custody -> completes artifact & readback!
         self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        write_record = opp_cli._write_job_record
+
+        def competing_write(path, value):
+            write_record(path, {"different": True})
+            return write_record(path, value)
+
+        with patch.object(opp_cli, "_write_job_record", side_effect=competing_write):
+            self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_REQUEST_CONFLICT")
+        artifact = a10_dir / req2["job_id"] / "research_request.json"
+        self.assertEqual(json.loads(artifact.read_bytes()), {"different": True})
+        artifact.unlink()
         self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
         self.assertTrue((a10_dir / req2["job_id"] / "research_request.json").is_file())
         found = ProductionPipelineOrchestrator.discover_committed_a10_research(
@@ -9293,7 +9373,7 @@ $out | ConvertTo-Json -Compress
 
     def test_live_project_production_research_accepted_replay_no_downstream_and_corrupt_receipt_holds(self):
         from ai_commerce.opportunity.bridge import cli as opp_cli
-        from ai_commerce.production_orchestration.contracts import bytes_digest
+        from ai_commerce.production_orchestration.contracts import bytes_digest, canonical_bytes, digest
         from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
         from ai_commerce.remote import cdp_doorbell
 
@@ -9331,10 +9411,27 @@ $out | ConvertTo-Json -Compress
             _token=cdp_doorbell._ASSISTANT_OBSERVATION_TOKEN,
             kind="A10_RESEARCH",
         )
-        owner.accept_a10_research_result(cand.request_sha256, observation=obs)
+        # Acceptance between artifact repair and discovery cannot prove a pending registration.
+        req_file = a10_dir / req["job_id"] / "research_request.json"
+        req_file.unlink()
+        write_record = opp_cli._write_job_record
+
+        def accept_during_repair(path, value):
+            created = write_record(path, value)
+            owner.accept_a10_research_result(cand.request_sha256, observation=obs)
+            return created
+
+        with (patch.object(opp_cli, "_write_job_record", side_effect=accept_during_repair),
+              patch.object(opp_cli, "run_automation", side_effect=AssertionError("must not run downstream"))):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")
 
         # Accepted replay is readback-only: never re-enters run_automation or downstream A03!
+        saved_run, saved_journal = self.values["Run"], journal.read_bytes()
+        self.store.reset_mock()
         with patch.object(opp_cli, "run_automation", side_effect=AssertionError("must not re-run accepted job")), \
+             patch.object(opp_cli, "_write_job_record", side_effect=AssertionError("must not write")), \
+             patch.object(ProductionPipelineOrchestrator, "register_a10_research_request",
+                          side_effect=AssertionError("must not register")), \
              patch.object(ProductionPipelineOrchestrator, "_invoke_a03", side_effect=AssertionError("must not call A03")):
             self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
             self.approval["comment"]["id"] += 1
@@ -9347,11 +9444,27 @@ $out | ConvertTo-Json -Compress
             self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
             receipt_file.write_bytes(good_receipt)
 
-            # Discover absent (request artifact deleted) while accepted row+receipt exist -> HOLD, never reprocess.
-            req_file = a10_dir / req["job_id"] / "research_request.json"
+            # A self-consistent journal digest alone cannot prove local receipt correlation.
+            with closing(sqlite3.connect(prod_dir / "production.sqlite")) as db:
+                seq, body = db.execute(
+                    "SELECT seq, body FROM journal WHERE kind='A10ResearchResultAccepted.v1'"
+                ).fetchone()
+                changed = json.loads(body)
+                changed["local_correlation"]["turn_ref"] = "turn-2"
+                del changed["record_sha256"]
+                changed["record_sha256"] = digest(changed)
+                db.execute("UPDATE journal SET body=? WHERE seq=?", (canonical_bytes(changed).decode(), seq))
+                db.commit()
+                self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
+                db.execute("UPDATE journal SET body=? WHERE seq=?", (body, seq))
+                db.commit()
+
+            # Accepted evidence requires the original request artifact too.
             req_file.unlink()
             self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
             self.assertFalse(req_file.exists())
+            self.store.assert_not_called()
+            self.assertEqual((self.values["Run"], journal.read_bytes()), (saved_run, saved_journal))
 
     def test_project_ef02_resume_rejects_old_byte_drift_and_reconciles_lost_start_reply(self):
         journal, scope = self.stage_project_ef02_deployment()
