@@ -288,7 +288,7 @@ def parse_event(event, mode):
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
         elif operation == _SUPERVISOR_DEPLOY:
-            if params.keys() & {"standing_issue", "owner_decision_ingress"}:
+            if params.keys() & {"standing_issue", "owner_decision_ingress", "production_research"}:
                 from ai_commerce.wakehub_runtime import runner as runtime
 
                 try:
@@ -1152,6 +1152,7 @@ _SUPERVISOR_OBSERVED = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED",
     "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
     "PROJECT_ISSUE_SCOPE_CONFIGURED", "PROJECT_ISSUE_BINDINGS_CONFIGURED",
+    "PROJECT_A10_RESEARCH_REGISTERED",
 })
 _SUPERVISOR_DEMAND_STANDBY = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
@@ -1198,6 +1199,12 @@ _SUPERVISOR_HOLDS = frozenset({
     "HOSTOPS_PREBINDING_UNPROVEN", "HOSTOPS_OPERATION_UNBOUND", "HOSTOPS_OPERATION_SCOPE_DRIFT",
     "GITHUB_CREDENTIAL_INVALID", "STANDING_EF02_REPOSITORY_UNPROVEN", "STANDING_EF02_WORKFLOW_UNPROVEN",
     "PROJECT_CONFIG_CUSTODY_UNVERIFIED",
+    "PROJECT_A10_RESEARCH_SOURCE_MISMATCH", "PROJECT_A10_RESEARCH_SCOPE_CONFLICT",
+    "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED", "PRODUCTION_RESEARCH_CONFIG_INVALID",
+    "A10_RESEARCH_PROMPT_TOO_LARGE", "A10_RESEARCH_PROMPT_UNSAFE",
+    "A10_RESEARCH_REQUEST_CONFLICT", "A10_RESEARCH_RECEIPT_TAMPERED",
+    "A10_RESEARCH_JOURNAL_TAMPERED", "A10_RESEARCH_SCOPE_MISMATCH",
+    "JOURNAL_LOCATION_INVALID",
 }) | _SUPERVISOR_DESKTOP_HOLDS | _SUPERVISOR_CHROME_HOLDS
 _SUPERVISOR_RETIREMENT_HOLDS = frozenset({
     "SUPERVISOR_ENROLLMENT_UNRESOLVED", "SUPERVISOR_DELIVERY_UNRESOLVED",
@@ -4012,7 +4019,11 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
     failure = "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED"
     with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
         validate_live(run, raw_run)
-        project, before, after, added = runtime._project_issue_config_delta(config, root, owner, params, approved)
+        research_mode = runtime._PRODUCTION_RESEARCH_CONFIG in params
+        project, before, after, added = runtime._project_issue_config_delta(
+            config, root, owner, params, approved,
+            expected_source_sha=run["source_sha"] if research_mode else None,
+        )
         journal = project.journal.path
 
         def read_journal_identity():
@@ -4062,6 +4073,11 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
 
             def authorize():
                 runtime._verify_project_issue_bindings(project, added, approved)
+                if research_mode:
+                    target_scope = json.loads(after.decode("utf-8-sig"))[runtime._PRODUCTION_RESEARCH_CONFIG]
+                    runtime._preflight_project_a10_research(
+                        target_scope, params[runtime._PRODUCTION_RESEARCH_CONFIG]["request"], run["source_sha"],
+                    )
                 recheck()
                 if not recovering:
                     store_run({"before": before_sha, "after": after_sha, "approval": approval})
@@ -4083,6 +4099,34 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
             observed = _parse_supervisor_intent(raw_run, require_instance=True)
             if observed is None or runtime._project_issue_run_config_pin(config, root, owner, observed) != pin:
                 deny(failure)
+        if research_mode:
+            scope = raw.get(runtime._PRODUCTION_RESEARCH_CONFIG)
+            if type(scope) is not dict:
+                deny(failure)
+            can_mutate = fresh or recovering or (update.get("approval") == approval and "sha256" in update)
+            settled_for_approval = before != after or recovering or (
+                update.get("approval") == approval and "sha256" in update
+            )
+
+            def prepare_research_registration():
+                if not settled_for_approval:
+                    pin = runtime.digest([str(config), raw])
+                    store_run({"sha256": after_sha, "digest": pin, "approval": approval})
+                    observed = _parse_supervisor_intent(raw_run, require_instance=True)
+                    if observed is None or runtime._project_issue_run_config_pin(config, root, owner, observed) != pin:
+                        deny(failure)
+                recheck()
+
+            runtime._register_project_a10_research_request(
+                scope,
+                params[runtime._PRODUCTION_RESEARCH_CONFIG]["request"],
+                run["source_sha"],
+                can_mutate=can_mutate,
+                before_mutate=prepare_research_registration,
+            )
+            recheck()
+            if runtime._read_owned_json_snapshot(config, root)[1] != after:
+                deny("LOCAL_CONFIG_CHANGED")
         # A bound WRITE must be admitted before the caller can approve that
         # distinct Issue. The same tick fence covers publication and admission.
         # A lost reply reconciles exact existing admissions without replay.
@@ -4112,7 +4156,8 @@ def _deploy_protected_supervisor(event):
                          and _project_ef02_deploy_selection(selection) == _PROJECT_WORKFLOW_COMPLETION_SELECTION)
     clear_observed = False
     clear_failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"
-    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress"})
+    research_change = "production_research" in params
+    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress", "production_research"})
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
     runtime = None
@@ -4366,13 +4411,15 @@ def _deploy_protected_supervisor(event):
                 upgrade["issue"], upgrade["comment"], upgrade.get("target_sha"), upgrade["start_comment"],
                 upgrade.get("mode"), prior["config"],
             ) == (issue_number, approval, sha, approval, runtime._OPERATIONAL_TICK_V1, str(config))
-            issue_upgrade = issue_change and upgrade is not None and (
+            issue_upgrade = issue_change and not research_change and upgrade is not None and (
                 upgrade["issue"], upgrade["comment"], upgrade.get("target_sha"), upgrade["start_comment"],
                 upgrade.get("mode"),
             ) == (issue_number, approval, sha, approval, runtime._OPERATIONAL_TICK_V1)
             if issue_change:
                 failure = "PROJECT_ISSUE_APPROVAL_UNVERIFIED"
                 issue_proof, approved = _project_scope_deploy_approval(runtime, event, request, failure)
+                if research_change and params["production_research"]["request"]["source_sha"] != sha:
+                    deny("PROJECT_A10_RESEARCH_SOURCE_MISMATCH")
                 if not selected_project() or run is None and not issue_upgrade:
                     deny("PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
                 if (pending is not None or upgrade is not None) and not issue_upgrade:

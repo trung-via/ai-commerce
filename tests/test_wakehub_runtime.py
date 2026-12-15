@@ -19743,6 +19743,89 @@ def test_clear_pending_receipt_requires_scope_configured_not_health_only():
                                          expected, params)
 
 
+def test_bound_hostops_production_research_scope_and_receipt_validation():
+    binding = r._OwnerDecisionBinding(
+        r.SourceIdentity(r._ISSUE, r.REPOSITORY, 77, repository_id=r._HOSTOPS_REPOSITORY_ID),
+        19, r._HOSTOPS_OWNER_ID, "a" * 32, "b" * 64, "c" * 64, "a10", "d" * 64,
+    )
+    req = {
+        "schema_version": "A10ResearchRequest.v1",
+        "job_id": "a10-bound-001",
+        "source_sha": "a" * 40,
+        "objective": "Discover ergonomic home office demand",
+        "market": "US",
+        "locale": "en-US",
+        "as_of": "2026-12-14T00:00:00Z",
+        "lookback_days": 30,
+        "topic": None,
+        "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+    }
+    valid_params = {"production_research": {
+        "repository_id": r._HOSTOPS_REPOSITORY_ID,
+        "owner_id": r._HOSTOPS_OWNER_ID,
+        "request": req,
+    }}
+    issue = {"title": "[HOSTOPS WRITE] a10", "body": json.dumps({
+        "schema": "ai-commerce.personal-hostops.v1",
+        "operation": r._HOSTOPS_DEPLOY,
+        "parameters": valid_params,
+    })}
+    assert r._bound_hostops_request(issue, binding) == (r._HOSTOPS_DEPLOY, valid_params)
+
+    for bad_params in (
+        {"production_research": {**valid_params["production_research"], "repository_id": 1}},
+        {"production_research": {**valid_params["production_research"], "owner_id": 1}},
+        {"production_research": {**valid_params["production_research"], "owner_id": True}},
+        {"production_research": {**valid_params["production_research"], "state_dir": "C:/tmp"}},
+        {"production_research": {**valid_params["production_research"], "request": {**req, "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH"]}}},
+        {"production_research": {**valid_params["production_research"], "request": {**req, "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF", "APPEND_HUMAN_AUDIENCE"]}}},
+        {"production_research": {**valid_params["production_research"], "request": {**req, "source_sha": "a" * 64}}},
+        {**valid_params, "extra": True},
+    ):
+        bad_issue = {"title": "[HOSTOPS WRITE] a10", "body": json.dumps({
+            "schema": "ai-commerce.personal-hostops.v1",
+            "operation": r._HOSTOPS_DEPLOY,
+            "parameters": bad_params,
+        })}
+        with pytest.raises(r.RuntimeHold, match="^HOSTOPS_REQUEST_SCOPE_UNPROVEN$"):
+            r._bound_hostops_request(bad_issue, binding)
+
+    expected = {"operation": r._HOSTOPS_DEPLOY, "source_sha": req["source_sha"]}
+    ok_row = dict(expected, status="OBSERVED", code="PROJECT_A10_RESEARCH_REGISTERED",
+                  arbitrary_shell_enabled=False, exact_chat_verified=False, wake_sent=False)
+    r._validate_bound_hostops_result(ok_row, expected, valid_params)
+    wrong_source = {"production_research": {**valid_params["production_research"],
+                    "request": {**req, "source_sha": "f" * 40}}}
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_BOUND_RECEIPT_INVALID$"):
+        r._validate_bound_hostops_result(ok_row, expected, wrong_source)
+    r._validate_bound_hostops_result(dict(ok_row, status="HOLD", code="PROJECT_A10_RESEARCH_SOURCE_MISMATCH"),
+                                     expected, wrong_source)
+    for hold_code in ("PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED", "A10_RESEARCH_PROMPT_UNSAFE", "A10_RESEARCH_REQUEST_CONFLICT"):
+        r._validate_bound_hostops_result(dict(ok_row, status="HOLD", code=hold_code), expected, valid_params)
+
+    for bad_code in (
+        "PROJECT_ISSUE_SCOPE_CONFIGURED",
+        "PROJECT_ISSUE_BINDINGS_CONFIGURED",
+        "PROJECT_EF02_SCOPE_CONFIGURED",
+        "SUPERVISOR_REUSED_HEALTH_OBSERVED",
+        "PROJECT_A10_RESEARCH_REGISTERED+CHROME_CONTINUITY_SAME",
+    ):
+        with pytest.raises(r.RuntimeHold, match="^HOSTOPS_BOUND_RECEIPT_INVALID$"):
+            r._validate_bound_hostops_result(dict(ok_row, code=bad_code), expected, valid_params)
+
+    # PROJECT_A10_RESEARCH_REGISTERED is rejected on plain deploy, other scopes, HOLD status, and task probe.
+    for other_params in ({}, {"standing_ef02": r._PROJECT_WORKFLOW_COMPLETION_SELECTION}):
+        with pytest.raises(r.RuntimeHold, match="^HOSTOPS_BOUND_RECEIPT_INVALID$"):
+            r._validate_bound_hostops_result(ok_row, expected, other_params)
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_BOUND_RECEIPT_INVALID$"):
+        r._validate_bound_hostops_result(dict(ok_row, status="HOLD"), expected, valid_params)
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_BOUND_RECEIPT_INVALID$"):
+        r._validate_bound_hostops_result(
+            {"operation": r._HOSTOPS_PROBE, "status": "OBSERVED", "code": "PROJECT_A10_RESEARCH_REGISTERED"},
+            {"operation": r._HOSTOPS_PROBE}, {},
+        )
+
+
 def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejection(project_issue_ingress):
     repo_root = Path(r.__file__).resolve().parents[3]
 
@@ -19752,7 +19835,7 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
 
     workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
     personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
-    assert workflow_sha == "34d870f584751574aefa59376ad1880f39c1048a"
+    assert workflow_sha == "b23349e0cd1079666ebec9c4a5c48202aa22da93"
     current_pair = (workflow_sha, personal_sha)
     historical_pair = ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
     for allowlist in (
@@ -21834,4 +21917,146 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     t_bad = r._run_project_wake(make_chrome(), owned_health)
     assert t_bad.status == "UNKNOWN_EFFECT" and t_bad.code == "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH"
     assert not (a10_state_dir / "m00-badres" / "brief.json").exists()
+
+
+@pytest.mark.parametrize("mutation", ["change_auth", "remove_scope", "non_canonical_add"])
+def test_live_project_production_research_reload_observe_projection_and_monotonicity(
+    synthetic_project_activation, monkeypatch, mutation,
+):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    launch_pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    launch = dict(
+        source_sha=f.registration.source_sha, source_digest="a" * 64, config_digest=launch_pin,
+        desktop=f.desktop, session=f.owner[1], sid=f.owner[2], config=str(f.config),
+        nonce="b" * 32, comment=23, instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52",
+    )
+    f.deployment["Run"] = json.dumps(launch)
+    current = r._read_runtime_config(f.config, f.root)
+    journal, registration, principal = current.journal, current.registration, current.principal
+    with journal.locked(registration):
+        pass
+
+    _, full_pin_before = r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True,
+                                                project_issue_projection=False)
+    _, proj_pin_before = r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True,
+                                                project_issue_projection=True)
+
+    req = {
+        "schema_version": "A10ResearchRequest.v1",
+        "job_id": "a10-live-reload-001",
+        "source_sha": f.registration.source_sha,
+        "objective": "Discover ergonomic monitor stand demand",
+        "market": "US",
+        "locale": "en-US",
+        "as_of": "2026-12-14T00:00:00Z",
+        "lookback_days": 30,
+        "topic": None,
+        "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
+    }
+    params = {"production_research": {
+        "repository_id": r._HOSTOPS_REPOSITORY_ID,
+        "owner_id": r._HOSTOPS_OWNER_ID,
+        "request": req,
+    }}
+    approved = "2026-12-14T00:00:01Z"
+
+    monkeypatch.setattr(r._SupervisorChrome, "run_once", lambda *_a, **_k: r.Result(
+        "HOLD", "CHROME_ABSENT", "SOURCE_ONLY"))
+    monkeypatch.setattr(r, "_deployment_health", lambda _deployment: (lambda _code: None, lambda *_: None))
+    monkeypatch.setattr(r, "_supervisor_slot", lambda *_: nullcontext())
+
+    observed_scopes = []
+    staged_demands = []
+
+    def observe_tick(chrome, _health):
+        observed_scopes.append(chrome.runtime.raw.get(r._PRODUCTION_RESEARCH_CONFIG))
+        r._stage_project_a10_research(chrome)
+        with journal._registered_snapshot(registration, principal) as (db, _, decisions, _):
+            if decisions:
+                rows = db.execute(
+                    "SELECT json_extract(contract, '$.revision') FROM decision_demands "
+                    "WHERE json_extract(contract, '$.obligation')=?",
+                    (r._A10_RESEARCH_OBLIGATION,),
+                ).fetchall()
+                staged_demands.append(tuple(row[0] for row in rows))
+            else:
+                staged_demands.append(())
+        return r.Result("HOLD", "PROJECT_DECISION_WAITING", "SOURCE_ONLY")
+
+    monkeypatch.setattr(r, "_run_project_wake", observe_tick)
+
+    clock = 0
+    registered_sha = None
+
+    def set_run(raw_bytes):
+        f.deployment["Run"] = json.dumps(dict(launch, project_issue_config={
+            "sha256": r.bytes_digest(raw_bytes),
+            "digest": r.digest([str(f.config), json.loads(raw_bytes)]),
+            "approval": digest([params, approved, clock]),
+        }))
+
+    def wait(_seconds):
+        nonlocal clock, registered_sha
+        clock += 1
+        if clock == 1:
+            if mutation == "non_canonical_add":
+                raw = json.loads(f.config.read_bytes())
+                raw["production_research"] = {
+                    "state_dir": str((f.owner[0] / "AI-Commerce" / "Production").resolve()),
+                    "a10_state_dir": str((f.owner[0] / "AI-Commerce" / "A10").resolve()),
+                    "authorization_ref": "owner:301941572:unauthorized-ref",
+                }
+                encoded = json.dumps(raw).encode("utf-8")
+                f.config.write_bytes(encoded)
+                set_run(encoded)
+                return False
+            project, old, target, added = r._project_issue_config_delta(
+                f.config, f.root, f.owner, params, approved, expected_source_sha=f.registration.source_sha,
+            )
+            assert added == ()
+            r._install_project_file(
+                f.config, f.root, principal, target,
+                lambda: r._verify_project_issue_bindings(project, added, approved),
+                expected_issue_config_predecessor=(old, params, approved),
+            )
+            set_run(target)
+            # Verify _observe_only_config removes production_research ONLY from project_issue_projection.
+            _, full_pin_after = r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True,
+                                                       project_issue_projection=False)
+            _, proj_pin_after = r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True,
+                                                       project_issue_projection=True)
+            assert full_pin_after != full_pin_before
+            assert proj_pin_after == proj_pin_before
+            registered_sha = r._register_project_a10_research_request(
+                json.loads(target)["production_research"], req, f.registration.source_sha, can_mutate=True,
+            )
+        elif clock == 2:
+            raw = json.loads(f.config.read_bytes())
+            if mutation == "change_auth":
+                raw["production_research"]["authorization_ref"] = "owner:301941572:mutated-ref"
+            elif mutation == "remove_scope":
+                raw.pop("production_research")
+            encoded = json.dumps(raw).encode("utf-8")
+            f.config.write_bytes(encoded)
+            set_run(encoded)
+        return False
+
+    monkeypatch.setattr(r, "monotonic", lambda: clock)
+    monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    result = r.run_supervisor(f.config, f.root, _deployment=launch, max_ticks=6, idle_seconds=1)
+    assert result.code == "LOCAL_CONFIG_CHANGED"
+    if mutation == "non_canonical_add":
+        assert observed_scopes == [None]
+        assert staged_demands == [()]
+    else:
+        assert observed_scopes[0] is None
+        assert observed_scopes[1] == {
+            "state_dir": str((f.owner[0] / "AI-Commerce" / "Production").resolve()),
+            "a10_state_dir": str((f.owner[0] / "AI-Commerce" / "A10").resolve()),
+            "authorization_ref": r._PRODUCTION_RESEARCH_AUTH_REF,
+        }
+        assert staged_demands[0] == ()
+        assert len(staged_demands[1]) == 1 and staged_demands[1][0].endswith(":" + registered_sha)
+
 
