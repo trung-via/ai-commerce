@@ -104,6 +104,49 @@ def test_anchor_checks_every_retained_prefix_in_one_verified_read(tmp_path, monk
     assert worker._anchor(tmp_path, journal).anchor == latest
 
 
+def test_read_verifies_retained_checkpoints_without_unanchored_replay(case, monkeypatch):
+    from dataclasses import asdict
+
+    root = case["private"]
+    directive, _, intent = worker._inputs(**case["args"])
+    (root / "intent.json").write_bytes(canonical_bytes(intent))
+    journal = Journal.create(str(root / "journal.sqlite"), journal_id=intent["journal_id"],
+                             source_sha=intent["source_sha"])
+    genesis = journal.inspect().checkpoint
+    worker._checkpoint(root, journal)
+    lease = journal.acquire(owner="writer:read", at=10, ttl=100, event_id="lease:read")
+    worker._checkpoint(root, journal)
+    journal.create_journey(directive, directive_ref="directive:" + intent["directive_sha256"],
+                           lease=lease, at=11, event_id="event:input-accepted")
+    worker._checkpoint(root, journal)
+    expected = journal.inspect()
+    calls = []
+    original = Journal._verify
+
+    def counted(self, conn, **kwargs):
+        calls.append((self.anchor, kwargs.get("checkpoints", ())))
+        return original(self, conn, **kwargs)
+
+    monkeypatch.setattr(Journal, "_verify", counted)
+    before = Path(journal.path).read_bytes()
+    anchored, history, result = worker._read(root, directive, intent)
+    assert history == expected and anchored.anchor == expected.checkpoint
+    assert result.state == "INPUT_VALIDATED"
+    assert len(calls) == 2
+    assert calls[0][0] == calls[1][0] == expected.checkpoint
+    assert len(calls[0][1]) == 2 and genesis in calls[0][1] and not calls[1][1]
+    assert Path(journal.path).read_bytes() == before
+
+    # A correct latest anchor does not excuse a damaged older one.
+    (root / "checkpoint-000000.json").write_bytes(
+        canonical_bytes(asdict(replace(genesis, sha256="0" * 64))))
+    calls.clear()
+    with pytest.raises(JournalHold, match="^CHECKPOINT_MISMATCH$"):
+        worker._read(root, directive, intent)
+    assert len(calls) == 1 and calls[0][0] == expected.checkpoint
+    assert Path(journal.path).read_bytes() == before
+
+
 @pytest.mark.parametrize("size", [0, 131072, 131073, 3 * 65536 + 17, 8 * 1024 * 1024])
 def test_runtime_hash_streams_full_source_with_legacy_delimiter(source_tree, monkeypatch, size):
     root, _ = source_tree
