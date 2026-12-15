@@ -63,12 +63,26 @@ def _reseal(body):
     return canonical_bytes(body)
 
 
-def test_native_current_handoff_binding_real_b04_a06_q4_q5(journey, record_property):
+def test_native_current_handoff_binding_real_b04_a06_q4_q5(journey, record_property, monkeypatch):
     before = snapshot(journey)
     upstream = preflight_positive(journey)
     result = _positive(journey)
-    replay = trial.recheck_broker_trial_handoff(result.raw, str(journey["session"]))
-    assert result.raw == replay.raw == _positive(journey).raw
+    # Public recheck invokes the full preparation path again; witness it
+    # directly instead of performing an identical third preparation.
+    preparations = []
+    original_prepare = trial.prepare_broker_trial_handoff
+
+    def observed_prepare(path, **kwargs):
+        current = original_prepare(path, **kwargs)
+        preparations.append(current)
+        return current
+
+    with monkeypatch.context() as mp:
+        mp.setattr(trial, "prepare_broker_trial_handoff", observed_prepare)
+        replay = trial.recheck_broker_trial_handoff(result.raw, str(journey["session"]))
+    assert len(preparations) == 1 and preparations[0] is replay
+    assert result.raw == replay.raw
+    assert snapshot(journey) == before
     data = result.to_dict()
     binding = data["binding"]
     assert binding["bq05b0_preflight_sha256"] == upstream.digest
