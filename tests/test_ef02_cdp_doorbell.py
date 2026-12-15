@@ -33,7 +33,7 @@ BIND = ResolvedBinding(
     "closed", "draft", "last", "last-at-recheck", "preserve-error", "missing", "wrong-context", "wrong-target",
     "navigated", "revoked", "close-error", "readback-error", "rejected-close", "unconfirmed-close",
     "replaced-page", "no-survivor", "draft-after-blank", "unrelated-cdp-error", "extra-context",
-    "stale-survivor", "preflight-error", "draft-after-target-read",
+    "stale-survivor", "preflight-error", "draft-after-target-read", "delayed-close", "target-only",
 ])
 def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_target(monkeypatch, case):
     selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
@@ -60,8 +60,21 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         samples.append(script)
         raise AssertionError("Cleanup must not inspect the DOM")
 
+    if case == "target-only":
+        tab = doorbell._FreshProjectTab(context_id, target_id)
+    clock = [0.0]
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+
     def close(method, params=None):
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}
+        if method == "Target.createTarget":
+            assert params == {"url": "about:blank", "background": True}
+            return {"targetId": new_page().target}
         if method == "Target.getTargets":
+            if case == "delayed-close" and reads.count("post") == 1:
+                context.pages.remove(page)
             if case == "draft-after-target-read":
                 page.draft = True
             reads.append("post" if closes else "pre")
@@ -73,7 +86,7 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
                                     if not (case == "stale-survivor" and candidate is other)]}
         assert (method, params) == ("Target.closeTarget", {"targetId": page.target})
         closes.append(page)
-        if case not in {"rejected-close", "unconfirmed-close"}:
+        if case not in {"rejected-close", "unconfirmed-close", "delayed-close"}:
             context.pages.remove(page)
         if case in {"close-error", "no-survivor"}:
             if case == "no-survivor":
@@ -100,7 +113,7 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         context.pages.append(blank)
         return blank
 
-    context.new_cdp_session, context.new_page = session, new_page
+    context.new_cdp_session = session
 
     browser = SimpleNamespace(contexts=[context], new_browser_cdp_session=lambda: SimpleNamespace(
         send=close, detach=lambda: None))
@@ -120,7 +133,7 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
     result = adapter._cleanup_project_tab(
         binding=binding, browser=browser, tab=tab, revalidate=revalidate, note_step=signals.append)
     assert not samples
-    if case in {"closed", "navigated", "last", "last-at-recheck", "close-error", "draft",
+    if case in {"closed", "target-only", "delayed-close", "navigated", "last", "last-at-recheck", "close-error", "draft",
                 "draft-after-blank", "draft-after-target-read", "unrelated-cdp-error", "extra-context"}:
         assert result == "CLOSED"
         assert context.pages == (blanks or [other]) and len(context.pages) == 1
@@ -140,13 +153,18 @@ def test_owned_project_tab_cleanup_fences_close_and_attributes_only_absent_targe
         assert result == "WAIT_BROWSER"
     else:
         assert result == "CLOSE_UNKNOWN"
-    attempted = {"closed", "navigated", "last", "last-at-recheck", "close-error", "readback-error",
+    attempted = {"closed", "target-only", "delayed-close", "navigated", "last", "last-at-recheck", "close-error", "readback-error",
                  "rejected-close", "unconfirmed-close", "no-survivor", "unrelated-cdp-error", "extra-context",
                  "stale-survivor", "draft", "draft-after-blank", "draft-after-target-read"}
     assert closes == ([page] if case in attempted else [])
-    assert reads.count("post") == (case in attempted - {"rejected-close"})
+    if case in {"unconfirmed-close", "no-survivor"}:
+        assert reads.count("post") > 1 and clock[0] == pytest.approx(1)
+    elif case == "delayed-close":
+        assert reads.count("post") == 2 and clock[0] == doorbell._PROJECT_POLL_SECONDS
+    else:
+        assert reads.count("post") == (case in attempted - {"rejected-close"})
     if case in attempted:
-        assert reads.count("pre") == (2 if blanks else 1)
+        assert reads.count("pre") == (3 if blanks else 2)
         ack = ("T14_CLOSE_REJECTED" if case == "rejected-close" else
                "T14_CLOSE_ACK_UNKNOWN" if case in {"close-error", "no-survivor"} else "T14_CLOSE_ACK")
         expected = ["T13_CLOSE_CALL", ack]
@@ -731,14 +749,14 @@ def test_project_fresh_capture_adaptive_recovery_adapter_flows(
 
 
 @pytest.mark.parametrize("case", [
-    "other-tab-navigates-in-before-open",
+    "other-tab-navigates-in-before-open", "delayed-page", "unproven-default",
     "other-tab-added-in-revalidate",
     "other-tab-closed-in-revalidate",
     "trailing-slash-and-lagging-cdp-url-pinned-stage",
     "context-changed-before-open",
     "context-changed-before-new-page",
     "revalidate-stopped-before-new-page",
-    "new-page-exception-no-retry",
+    "new-page-exception-no-retry", "missing-receipt", "ambiguous-receipt", "old-target", "mapping-timeout",
     "new-page-not-blank",
     "new-page-cdp-not-blank",
     "post-nav-wrong-query",
@@ -851,7 +869,38 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
         context.pages.append(fresh)
         return fresh
 
+    intruder = UntouchedTab("about:blank", forbid_url=True)
+
+    def protocol(method, params=None):
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": [fresh.context_id] if case == "unproven-default" else []}
+        if method == "Target.getTargets":
+            return {"targetInfos": [dict(type="page", browserContextId=fresh.context_id, targetId="c" * 32)]}
+        assert method == "Target.createTarget" and params == {"url": "about:blank", "background": True}
+        context.pages.append(intruder)
+        new_page()
+        if case == "missing-receipt":
+            return {}
+        if case == "ambiguous-receipt":
+            return {"targetId": fresh.target_id, "targetIds": ["d" * 32]}
+        if case == "old-target":
+            return {"targetId": "c" * 32}
+        if case in {"mapping-timeout", "delayed-page"}:
+            context.pages.remove(fresh)
+        return {"targetId": fresh.target_id}
+
+    def wait(event, timeout):
+        assert event == "page" and timeout == 60_000
+        if case == "delayed-page":
+            assert fresh_tabs == [doorbell._FreshProjectTab(fresh.context_id, fresh.target_id)]
+            context.pages.append(fresh)
+            return fresh
+        raise TimeoutError()
+
     def session(candidate):
+        if candidate is intruder:
+            return SimpleNamespace(send=lambda _: {"targetInfo": dict(
+                type="page", browserContextId=fresh.context_id, targetId="d" * 32)}, detach=lambda: None)
         assert candidate is fresh
         info = {
             "type": "page", "targetId": candidate.target_id, "browserContextId": candidate.context_id,
@@ -859,8 +908,9 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
         }
         return SimpleNamespace(send=lambda method: {"targetInfo": info}, detach=lambda: None)
 
-    context = SimpleNamespace(pages=[other1, other2], new_page=new_page, new_cdp_session=session)
-    attached = SimpleNamespace(contexts=[context], is_connected=lambda: True)
+    context = SimpleNamespace(pages=[other1, other2], wait_for_event=wait, new_cdp_session=session)
+    attached = SimpleNamespace(contexts=[context], is_connected=lambda: True,
+                               new_browser_cdp_session=lambda: SimpleNamespace(send=protocol, detach=lambda: None))
 
     @contextmanager
     def browser(endpoint):
@@ -903,14 +953,15 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
     result = adapter.project_decision_ui(**kwargs)
     assert (other1.draft, other2.draft) == ("unrelated owner tab", "unrelated owner tab")
 
-    if case in ("other-tab-navigates-in-before-open", "other-tab-added-in-revalidate",
+    if case in ("delayed-page", "other-tab-navigates-in-before-open", "other-tab-added-in-revalidate",
                 "other-tab-closed-in-revalidate", "trailing-slash-and-lagging-cdp-url-pinned-stage"):
         assert result.code == "READY" and not result.staged
         assert len(reservations) == 1 and len(opens) == 1 and fresh.gotos == 1 and len(captured) == 1
         assert steps.index("T03_OPENING_RESERVED") < steps.index("T03_PRE_OPEN_GUARD_OK") < steps.index("T03_FRESH_TAB")
         assert trace[:5] == ["connected", "before_open", "full", "new_page", "full"]
         if case == "trailing-slash-and-lagging-cdp-url-pinned-stage":
-            assert len(fresh_tabs) == 1 and fresh_tabs[0].page is fresh
+            assert len(fresh_tabs) == 2 and fresh_tabs[1].page is fresh
+            assert fresh_tabs[0] == doorbell._FreshProjectTab(fresh.context_id, fresh.target_id)
             # A persisted PRE_SEND document without live fresh-tab custody
             # must retain the historical strict DOM guard, even for native direct Project.
             old_url, old_cdp_url, old_pages = fresh.url, fresh.cdp_url, context.pages
@@ -950,7 +1001,7 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
                 before_send=lambda: stage_trace.append("before_send"),
                 document=captured[0].document, reserved_payload_sha256=payload,
                 native_send=True, _attached_browser=attached,
-                _owned_click=(fresh_tabs[0], lambda _deadline: None),
+                _owned_click=(fresh_tabs[1], lambda _deadline: None),
             )
             assert send_result.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED and send_result.staged
             assert stage_trace[0] == "connected" and "full" not in stage_trace[:stage_trace.index("before_stage")]
@@ -966,6 +1017,14 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
     elif case == "revalidate-stopped-before-new-page":
         assert result.code == "SUPERVISOR_STOPPED" and len(reservations) == 1 and not opens
         assert "T03_OPENING_RESERVED" in steps and "T03_PRE_OPEN_GUARD_OK" not in steps
+    elif case == "unproven-default":
+        assert result.code == "EXACT_CHAT_CONTEXT_AMBIGUOUS" and not opens and not fresh_tabs
+    elif case in {"missing-receipt", "ambiguous-receipt", "old-target"}:
+        assert result.code == "EXACT_CHAT_CDP_TARGET_UNPROVEN" and not fresh_tabs
+        assert opens == [fresh] and not fresh.gotos
+    elif case == "mapping-timeout":
+        assert result.code == "PROJECT_CDP_UNAVAILABLE" and not fresh.gotos
+        assert fresh_tabs == [doorbell._FreshProjectTab(fresh.context_id, fresh.target_id)]
     elif case == "new-page-exception-no-retry":
         assert result.code == "PROJECT_CDP_UNAVAILABLE" and len(reservations) == 1 and len(opens) == 1
         assert "T03_PRE_OPEN_GUARD_OK" in steps and "T03_FRESH_TAB" not in steps and fresh.gotos == 0
@@ -5550,7 +5609,7 @@ def test_r2_pulse_return_capture_strict_json_repeat_read_and_negative_gates(monk
         # Matching complete JSON with stable repeat read mints the verified observation.
         ok = adapter.project_decision_ui(**send, _attached_browser=browser)
 
-    assert deadlines == []
+    assert deadlines == [None]
     assert ok.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
     assert ok.chat_url == chat_url
     assert ok.assistant_decision is not None
