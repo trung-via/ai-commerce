@@ -281,15 +281,15 @@ class FFmpegRenderer:
             if receipt.state == "SUCCEEDED":
                 self._sources(plan)
                 output, thumb = receipt.output, receipt.thumbnail
-                for artifact in (output, thumb):
-                    if hash_file(self.registry.safe_path(artifact["ref"])) != (artifact["sha256"], artifact["size_bytes"]):
-                        raise RenderError("OUTPUT_CORRUPT", "Stored output SHA256/size mismatch", "REOPEN")
+                if hash_file(self.registry.safe_path(thumb["ref"])) != (thumb["sha256"], thumb["size_bytes"]):
+                    raise RenderError("OUTPUT_CORRUPT", "Stored output SHA256/size mismatch", "REOPEN")
                 tools = self._tools()
                 if not tools["ffmpeg"] or not tools["ffprobe"]:
                     raise RenderError("ENVIRONMENT_TOOL_UNAVAILABLE", "Reopen verification requires local FFmpeg and ffprobe", "REOPEN")
                 with tempfile.TemporaryDirectory(prefix=".render-reopen-", dir=self.registry.root) as temp:
                     observed = verify_mp4(self.registry.safe_path(output["ref"]), plan, tools,
-                                          ToolRunner(Path(temp), self.timeout, []))
+                                          ToolRunner(Path(temp), self.timeout, []),
+                                          expected_identity=(output["sha256"], output["size_bytes"]))
                 if observed != output:
                     raise RenderError("OUTPUT_CORRUPT", "Reopened stream/duration evidence differs", "REOPEN")
                 validate_media_file(self.registry.safe_path(thumb["ref"]), "image/png")
