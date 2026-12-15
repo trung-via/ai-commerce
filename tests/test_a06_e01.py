@@ -50,9 +50,28 @@ def test_local_two_scene_mp4_and_reopen_with_truthful_provenance(tmp_path, monke
                for row in manifest["assets"])
     assert manifest["render"]["job_id"]
     from ai_commerce.render import RenderManifest
+    from ai_commerce.operations import AssetJobManifest, LocalMediaRunner
 
     original_to_dict = RenderManifest.to_dict
-    snapshots = []
+    original_asset_dict = AssetJobManifest.to_dict
+    original_load = LocalMediaRunner.load
+    original_read = Path.read_bytes
+    snapshots, loaded, asset_reads, view_reads = [], [], [], []
+
+    def observed_load(runner, *args, **kwargs):
+        item = original_load(runner, *args, **kwargs)
+        loaded.append(item)
+        return item
+
+    def observed_asset_dict(item):
+        if any(item is saved for saved in loaded):
+            asset_reads.append(item)
+        return original_asset_dict(item)
+
+    def observed_read(path):
+        if path == out / "e01-manifest.json":
+            view_reads.append(path)
+        return original_read(path)
 
     def counted(receipt):
         snapshots.append(receipt)
@@ -60,7 +79,13 @@ def test_local_two_scene_mp4_and_reopen_with_truthful_provenance(tmp_path, monke
 
     with monkeypatch.context() as patch:
         patch.setattr(RenderManifest, "to_dict", counted)
+        patch.setattr(LocalMediaRunner, "load", observed_load)
+        patch.setattr(AssetJobManifest, "to_dict", observed_asset_dict)
+        patch.setattr(Path, "read_bytes", observed_read)
         assert verify(out) == result
+        assert len(loaded) == len(asset_reads) == 2
+        assert all(item is saved for item, saved in zip(asset_reads, loaded))
+        assert view_reads == [out / "e01-manifest.json"] * 2
         # A05 load and A06 verify each decode one local snapshot of the
         # same validated immutable receipt; full native decode still runs.
         assert len(snapshots) == 2 and snapshots[0] is snapshots[1]
@@ -76,11 +101,29 @@ def test_video_tamper_refused_even_if_custody_is_untouched(tmp_path):
         verify(out)
 
 
-def test_manifest_tamper_not_mistaken_for_success(tmp_path):
+def test_manifest_tamper_not_mistaken_for_success(tmp_path, monkeypatch):
     image = assets(tmp_path)[0]
     out = tmp_path / "e01"
     run("A still", [image], out, frames=2)
-    record = json.loads((out / "e01-manifest.json").read_bytes())
+    view = out / "e01-manifest.json"
+    original_read = Path.read_bytes
+    raw = original_read(view)
+    reads = []
+
+    def changed_first_read(path):
+        data = original_read(path)
+        if path == view:
+            reads.append(path)
+            # Same valid JSON object, different bytes from retained custody.
+            return data + b" " if len(reads) == 1 else data
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", changed_first_read)
+        with pytest.raises(E01Error, match="E01_MANIFEST_VIEW_MISMATCH"):
+            verify(out)
+    assert reads == [view] and original_read(view) == raw
+    record = json.loads(raw)
     record["publication_status"] = "PUBLISHED_CONFIRMED"
     (out / "e01-manifest.json").write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(E01Error):
