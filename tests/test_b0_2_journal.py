@@ -121,6 +121,68 @@ def test_create_reopen_replay_and_initial_null_product(prepared):
     assert first.anti_rollback_proof == "NOT_PROVEN"
 
 
+def test_verified_replay_canonicalizes_each_record_payload_once(prepared, monkeypatch):
+    from ai_commerce.production_runtime import journal as journal_owner
+
+    journal, lease, record = prepared
+    advance(journal, lease, record)
+    intent = reserve(journal, lease, record)
+    observation(journal, lease, intent)
+    before = journal.inspect()
+    original = journal_owner.canonical_bytes
+    payloads = {item.payload for item in before.records}
+    calls = []
+
+    def counted(value):
+        raw = original(value)
+        if raw in payloads:
+            calls.append(raw)
+        return raw
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal_owner, "canonical_bytes", counted)
+        after = journal.inspect()
+    assert after == before
+    assert sorted(calls) == sorted(item.payload for item in before.records)
+    assert all(sha256(item.payload).hexdigest() == item.payload_sha256 for item in after.records)
+
+
+@pytest.mark.parametrize("damage", ["noncanonical", "noncanonical-raw-digest", "wrong-digest"])
+def test_replay_rejects_payload_bytes_or_digest_independently(prepared, damage):
+    from ai_commerce.production_runtime import journal as journal_owner
+
+    journal, _, _ = prepared
+    last = journal.inspect().records[-1]
+    assert last.position == 2 and journal.anchor is None
+    raw = last.payload
+    digest = last.payload_sha256
+    if damage.startswith("noncanonical"):
+        raw += b" "
+        if damage == "noncanonical-raw-digest":
+            digest = sha256(raw).hexdigest()
+    else:
+        digest = "0" * 64
+    # Keep the final record's envelope consistent so a chain mismatch cannot
+    # accidentally satisfy the negative test if either payload check is removed.
+    changed = replace(last, payload=raw, payload_sha256=digest)
+    envelope_digest = journal_owner._hash(
+        journal_owner._envelope(journal.journal_id, journal.source_sha, changed)
+    )
+    with sqlite3.connect(journal.path) as conn:
+        trigger = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='immutable_records_update'"
+        ).fetchone()[0]
+        conn.execute("DROP TRIGGER immutable_records_update")
+        conn.execute("UPDATE records SET payload=?, payload_sha256=?, sha256=? WHERE position=2",
+                     (raw.decode("ascii"), digest, envelope_digest))
+        conn.execute(trigger)
+    before = Path(journal.path).read_bytes()
+    # _verify deliberately redacts its per-record ValueError subclasses.
+    with pytest.raises(JournalHold, match="^INVALID_OR_CORRUPT_RECORD$"):
+        journal.inspect()
+    assert Path(journal.path).read_bytes() == before
+
+
 def test_directive_and_private_text_are_not_persisted(prepared):
     journal, _, record = prepared
     raw = Path(journal.path).read_bytes()

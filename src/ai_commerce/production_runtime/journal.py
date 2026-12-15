@@ -337,7 +337,10 @@ class Journal:
             try:
                 r = Record(*row[:8], row[8].encode("ascii"), *row[9:])
                 data = r.data()
-                _need(canonical_bytes(data) == r.payload and _hash(data) == r.payload_sha256,
+                # Hash the canonical bytes already checked against the stored payload.
+                # No second traversal/serialization of the same decoded JSON is needed.
+                payload = canonical_bytes(data)
+                _need(payload == r.payload and sha256(payload).hexdigest() == r.payload_sha256,
                       "PAYLOAD_HASH_MISMATCH")
                 _need(type(r.position) is int and r.position == len(records) + 1
                       and r.previous_sha256 == previous and _hash(_envelope(self.journal_id, self.source_sha, r)) == r.sha256,

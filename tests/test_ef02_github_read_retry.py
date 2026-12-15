@@ -142,6 +142,41 @@ def test_deadline_prevents_retry_poll_and_late_response_adoption():
         budget.read(late, URL, "t")
 
 
+def test_fractional_monotonic_origin_never_enlarges_read_budget():
+    clock = Clock()
+    clock.now = 2042.001
+    # This origin reproduces the observed 6.000000000000227 old timeout.
+    assert (clock.now + 6) - clock.now > 6
+    budget = clock.budget(max_seconds=6)
+    assert budget.timeout() == 6
+    with pytest.raises(GitHubReadBlocked, match="READ_DEADLINE_EXHAUSTED"):
+        budget.pause(6)
+    assert clock.sleeps == []
+    seen = []
+    def read(url, token):
+        seen.append(budget.timeout())
+        clock.now += 1.25
+        return "ok"
+    assert budget.read(read, URL, "t") == "ok"
+    assert seen == [6]
+    assert budget.timeout() == pytest.approx(4.75)
+    clock.now = budget.deadline
+    with pytest.raises(GitHubReadBlocked, match="READ_DEADLINE_EXHAUSTED"):
+        budget.timeout()
+
+
+def test_transport_cap_and_full_pause_budget_are_distinct():
+    clock = Clock()
+    clock.now = 2047.9
+    budget = clock.budget(max_seconds=60)
+    assert budget.timeout() == 15
+    budget.pause(20)
+    assert clock.sleeps == [20]
+    assert budget.timeout() == 15
+    with pytest.raises(GitHubReadBlocked, match="READ_DEADLINE_EXHAUSTED"):
+        budget.pause(60)
+
+
 @pytest.mark.parametrize("options", [{"max_reads": True}, {"max_reads": 0}, {"max_reads": 5001},
     {"max_seconds": float("nan")}, {"max_seconds": 0}, {"max_seconds": 3601},
     {"max_attempts": 0}, {"max_attempts": 6}, {"max_attempts": True},
