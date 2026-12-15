@@ -404,21 +404,37 @@ def _wake_snapshot_facts(snap, link, kwargs):
             raise ValueError
         detail = "WakeHub journal · " + status + " · inventory completeness UNKNOWN"
         state = "UNKNOWN"
-        if status == "OBSERVED" and journal.get("tables", {}).get("project_wakes") == "OBSERVED":
-            summary = journal["unresolved"]
+        observed = status == "OBSERVED" and journal.get("tables", {}).get("project_wakes") == "OBSERVED"
+        summary = journal.get("unresolved", {})
+        if "reservation_inventory" in journal:
+            if "reconciliation" in summary:
+                raise ValueError
+            detail = "WakeHub journal · reservation page · inventory completeness UNKNOWN"
+        elif observed or "reconciliation" in summary:
+            from ai_commerce.hostops_v3.personal import _valid_wake_summary
+
+            if not _valid_wake_summary(summary):
+                raise ValueError
             counts = summary["counts"]
             scanned, malformed = summary["scanned"], summary["malformed"]
-            if (type(counts) is not dict or set(counts) != set(PHASES[:-1])
-                    or any(type(n) is not int or not 0 <= n <= 32
-                           for n in (scanned, malformed, *counts.values()))
-                    or sum(counts.values()) + malformed > scanned
-                    or type(summary["truncated"]) is not bool):
-                raise ValueError
-            state = "UNRESOLVED" if sum(counts.values()) else "OBSERVED"
+            if observed:
+                state = "UNRESOLVED" if sum(counts.values()) else "OBSERVED"
             detail = ("WakeHub journal · bounded scan " + str(scanned)
                       + " · " + ", ".join(f"{phase}={counts[phase]}" for phase in PHASES[:-1])
-                      + f" · malformed={malformed} · truncated={summary['truncated']}"
-                      + " · not a complete inventory")
+                      + f" · malformed={malformed} · truncated={summary['truncated']}")
+            if "reconciliation" in summary:
+                rec = summary["reconciliation"]
+                if observed and not summary["truncated"]:
+                    detail += " · complete phase census"
+                else:
+                    detail += f" · {status} · partial phase census · completeness UNKNOWN"
+                    if state == "OBSERVED":
+                        state = "UNKNOWN"
+                if malformed and state == "OBSERVED":
+                    state = "UNKNOWN"
+                detail += f" · exceptions_truncated={rec['exceptions_truncated']}"
+            else:
+                detail += " · not a complete inventory"
         yield Fact(link + ":journal", "Native", state, parents=(link,), detail=detail, **kwargs)
     if "supervisor" in snap:
         section = snap["supervisor"]

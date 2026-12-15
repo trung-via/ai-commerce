@@ -10083,7 +10083,9 @@ def _protected_a10_readiness(issue_number):
 _WAKE_PHASES = ("PRE_SEND", "CREATE_RESERVED", "TARGET_BOUND", "SEND_RESERVED", "UI_TURN_OBSERVED")
 _WAKE_EFFECTS = ("UNPROVEN", "CREATE_FENCE", "TARGET_BOUND", "SEND_FENCE", "USER_TURN_OBSERVED")
 _WAKE_RECENT_LIMIT = 5
-_WAKE_SCAN_LIMIT = 32
+_WAKE_LEGACY_SCAN_LIMIT = 32
+_WAKE_SCAN_LIMIT = 4096
+_WAKE_EXCEPTION_LIMIT = 16
 _WAKE_EVENT_LIMIT = 8
 _WAKE_INVENTORY_LIMIT = 5
 _WAKE_INVENTORY_SOURCE_LIMIT = 2
@@ -10333,12 +10335,34 @@ def _wake_snapshot_params_valid(params):
         and _wake_count(params["reservation_before"], _WAKE_PUBLIC_INT_MAX)))
 
 
-def _wake_empty_inventory(before):
+def _wake_empty_watermark():
     return {
-        "status": "UNAVAILABLE", "before": before, "next_before": None,
         "watermark_verified": False, "clear_through": None, "clear_approval_comment_id": None,
-        "demand_high_watermark": None, "unreserved_eligible": None, "rows": [],
+        "demand_high_watermark": None, "unreserved_eligible": None,
     }
+
+
+def _wake_read_watermark(db, runtime, tables, target):
+    # Clear and eligibility refer to demand rowids, never reservation rowids.
+    if "decision_demands" in tables:
+        try:
+            marker = runtime._saved_standing_cursor(db).get("clear")
+            high, = db.execute("SELECT COALESCE(MAX(rowid),0) FROM decision_demands").fetchone()
+            through = marker["through"] if marker else None
+            if (not _wake_count(high, _WAKE_PUBLIC_INT_MAX) or
+                    (through is not None and not _wake_count(through, _WAKE_PUBLIC_INT_MAX))):
+                deny("UNCORRELATED")
+            eligible = runtime._unreserved_project_demands(db, True, through=through, project_only=True)
+            target.update(watermark_verified=True, clear_through=through,
+                          clear_approval_comment_id=marker["approval_comment_id"] if marker else None,
+                          demand_high_watermark=high, unreserved_eligible=eligible.fetchone() is not None)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            pass
+
+
+def _wake_empty_inventory(before):
+    return {"status": "UNAVAILABLE", "before": before, "next_before": None,
+            **_wake_empty_watermark(), "rows": []}
 
 
 def _wake_inventory_page(db, runtime, tables, before, deadline):
@@ -10351,20 +10375,7 @@ def _wake_inventory_page(db, runtime, tables, before, deadline):
     if "project_wakes" not in tables:
         return page
     demand_available = "decision_demands" in tables
-    if demand_available:
-        try:
-            marker = runtime._saved_standing_cursor(db).get("clear")
-            high, = db.execute("SELECT COALESCE(MAX(rowid),0) FROM decision_demands").fetchone()
-            through = marker["through"] if marker else None
-            if (not _wake_count(high, _WAKE_PUBLIC_INT_MAX) or
-                    (through is not None and not _wake_count(through, _WAKE_PUBLIC_INT_MAX))):
-                deny("UNCORRELATED")
-            eligible = runtime._unreserved_project_demands(db, True, through=through, project_only=True)
-            page.update(watermark_verified=True, clear_through=through,
-                        clear_approval_comment_id=marker["approval_comment_id"] if marker else None,
-                        demand_high_watermark=high, unreserved_eligible=eligible.fetchone() is not None)
-        except (ValueError, TypeError, KeyError, RecursionError):
-            pass
+    _wake_read_watermark(db, runtime, tables, page)
     # A cursor of 0 is the first page; subsequent pages are strictly older.
     demand_column = "d.rowid" if demand_available else "NULL"
     join = " LEFT JOIN decision_demands d USING(decision_id)" if demand_available else ""
@@ -10429,16 +10440,14 @@ def _wake_inventory_page(db, runtime, tables, before, deadline):
     return page
 
 
-def _valid_wake_inventory(page, runtime):
-    def public_int(value, *, zero=False):
-        return _wake_count(value, _WAKE_PUBLIC_INT_MAX) and (zero or value > 0)
-    if (type(page) is not dict or page.keys() != _wake_empty_inventory(0).keys()
-            or page["status"] not in ("OBSERVED", "UNAVAILABLE")
-            or not public_int(page["before"], zero=True) or type(page["watermark_verified"]) is not bool
-            or type(page["rows"]) is not list or len(page["rows"]) > _WAKE_INVENTORY_LIMIT):
+def _wake_public_int(value, *, zero=False):
+    return _wake_count(value, _WAKE_PUBLIC_INT_MAX) and (zero or value > 0)
+
+
+def _valid_wake_watermark(page):
+    public_int = _wake_public_int
+    if type(page["watermark_verified"]) is not bool:
         return False
-    if page["status"] == "UNAVAILABLE":
-        return page == _wake_empty_inventory(page["before"])
     if page["watermark_verified"]:
         if (not public_int(page["demand_high_watermark"], zero=True)
                 or type(page["unreserved_eligible"]) is not bool
@@ -10450,6 +10459,18 @@ def _valid_wake_inventory(page, runtime):
     elif any(page[k] is not None for k in ("clear_through", "clear_approval_comment_id",
                                           "demand_high_watermark", "unreserved_eligible")):
         return False
+    return True
+
+
+def _valid_wake_inventory(page, runtime):
+    public_int = _wake_public_int
+    if (type(page) is not dict or page.keys() != _wake_empty_inventory(0).keys()
+            or page["status"] not in ("OBSERVED", "UNAVAILABLE")
+            or not public_int(page["before"], zero=True) or not _valid_wake_watermark(page)
+            or type(page["rows"]) is not list or len(page["rows"]) > _WAKE_INVENTORY_LIMIT):
+        return False
+    if page["status"] == "UNAVAILABLE":
+        return page == _wake_empty_inventory(page["before"])
     last = page["before"] or (_WAKE_PUBLIC_INT_MAX + 1)
     keys = {"rowid", "demand_rowid", "decision_id", "packet_id", "phase", "opening", "native_staging",
             "document_present", "turn_ref_present", "correlation", "coverage_count", "sources"}
@@ -10518,19 +10539,24 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
         section["reservation_inventory"] = _wake_inventory_page(db, runtime, tables, reservation_before, deadline)
         return
     summary = section["unresolved"]
-    recent = db.execute(
-        "SELECT decision_id, packet_id, chat_id, "
+    summary["truncated"] = True  # Only cursor exhaustion establishes a complete phase census.
+    reconciliation = summary["reconciliation"] = {
+        **_wake_empty_watermark(), "exceptions": [], "exceptions_truncated": False,
+    }
+    # An out-of-range demand watermark leaves the independent census usable.
+    with suppress(Denied):
+        _wake_read_watermark(db, runtime, tables, reconciliation)
+    reservations = db.execute(
+        "SELECT rowid, decision_id, packet_id, chat_id, "
         "CASE WHEN length(CAST(record AS BLOB)) <= ? THEN record END "
         "FROM project_wakes ORDER BY rowid DESC LIMIT ?",
         (_WAKE_RECORD_LIMIT, _WAKE_SCAN_LIMIT + 1),
     )
-    for index, (decision_id, packet_id, chat_id, raw) in enumerate(recent):
+    for index, (rowid, decision_id, packet_id, chat_id, raw) in enumerate(reservations):
         if time.monotonic() >= deadline:
             section.update(status="TIMEOUT", events_truncated=True)
-            summary["truncated"] = True
             break
         if index == _WAKE_SCAN_LIMIT:
-            summary["truncated"] = True
             break
         summary["scanned"] += 1
         try:
@@ -10538,11 +10564,23 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
                 raise ValueError
             saved = runtime._ProjectReservation.read(raw, chat_id)
         except (Denied, ValueError, TypeError, KeyError, RecursionError):
+            saved = None
             summary["malformed"] += 1
-            continue
-        if saved.phase != "UI_TURN_OBSERVED":
-            summary["counts"][saved.phase] += 1
-        if index >= _WAKE_RECENT_LIMIT:
+        phase = saved.phase if saved is not None else None
+        if phase != "UI_TURN_OBSERVED":
+            if phase is not None:
+                summary["counts"][phase] += 1
+            details = reconciliation["exceptions"]
+            if (len(details) == _WAKE_EXCEPTION_LIMIT or not rowid
+                    or not _wake_count(rowid, _WAKE_PUBLIC_INT_MAX)):
+                reconciliation["exceptions_truncated"] = True
+            else:
+                details.append({
+                    "rowid": rowid, "phase": phase,
+                    "decision_id": decision_id if _wake_hex(decision_id, 64) else None,
+                    "packet_id": packet_id if _wake_hex(packet_id, 64) else None,
+                })
+        if saved is None or index >= _WAKE_RECENT_LIMIT:
             continue
         row = {
             "decision_id": decision_id, "packet_id": packet_id,
@@ -10568,11 +10606,16 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
                 section["project_agy"] = diagnostic["agy"]["status"]
         if time.monotonic() >= deadline:
             section.update(status="TIMEOUT", events_truncated=True)
-            summary["truncated"] = True
             break
+    else:
+        if time.monotonic() >= deadline:
+            section.update(status="TIMEOUT", events_truncated=True)
+        else:
+            summary["truncated"] = False
 
 
-def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservation_before=None):
+def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservation_before=None,
+                          include_reconciliation=False):
     section = _wake_journal_section("OBSERVED")
     events = []
     diagnostic = runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
@@ -10631,6 +10674,9 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
     events.sort(key=lambda item: (-item[0], item[1]["decision_id"], item[1]["event_key"]))
     section["events_truncated"] |= len(events) > _WAKE_EVENT_LIMIT
     section["events"] = [row for _, row in events[:_WAKE_EVENT_LIMIT]]
+    # Direct runtime diagnostics retain the four-field summary from the same scan.
+    if not include_reconciliation:
+        section["unresolved"].pop("reconciliation", None)
     return section
 
 
@@ -10737,7 +10783,8 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
             local = acquisition._native_local_app_data()
             path = _wake_project_journal_path(runtime, acquisition, root, local, sid)
             if reservation_before is None:
-                snapshot["journal"] = _wake_observe_journal(runtime, path, root, sid, snapshot["observed_at_ms"])
+                snapshot["journal"] = _wake_observe_journal(
+                    runtime, path, root, sid, snapshot["observed_at_ms"], include_reconciliation=True)
             else:
                 snapshot["journal"] = _wake_observe_journal(runtime, path, root, sid, snapshot["observed_at_ms"],
                                                             reservation_before=reservation_before)
@@ -10754,12 +10801,19 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
     snapshot["ef02"] = _wake_ef02_observation(local)
     if reservation_before is not None:
         snapshot["journal"].setdefault("reservation_inventory", _wake_empty_inventory(reservation_before))
+    elif "reconciliation" not in snapshot["journal"]["unresolved"]:
+        snapshot["journal"]["unresolved"]["truncated"] = True
     _trim_wakehub_operational_snapshot(result)
     return _validate_wakehub_operational_snapshot(result)
 
 
 def _trim_wakehub_operational_snapshot(result):
     journal = result["wakehub_snapshot"]["journal"]
+    reconciliation = journal["unresolved"].get("reconciliation")
+    if reconciliation is not None:
+        while reconciliation["exceptions"] and len(_wake_json(result)) + 1 > MAX_READ:
+            reconciliation["exceptions"].pop()
+            reconciliation["exceptions_truncated"] = True
     while journal["events"] and len(_wake_json(result)) + 1 > MAX_READ:
         journal["events"].pop()
         journal["events_truncated"] = True
@@ -10773,6 +10827,47 @@ def _trim_wakehub_operational_snapshot(result):
                 break
         if not phases and diagnostic["agy"] is None:
             journal["project_diagnostic"] = None
+
+
+def _valid_wake_summary(summary):
+    if type(summary) is not dict:
+        return False
+    keys = {"scanned", "malformed", "counts", "truncated"}
+    modern = "reconciliation" in summary
+    limit = _WAKE_SCAN_LIMIT if modern else _WAKE_LEGACY_SCAN_LIMIT
+    if (summary.keys() != (keys | {"reconciliation"} if modern else keys)
+            or type(summary["truncated"]) is not bool or type(summary["counts"]) is not dict
+            or summary["counts"].keys() != set(_WAKE_PHASES[:-1])):
+        return False
+    remaining = {**summary["counts"], None: summary["malformed"]}
+    if (not _wake_count(summary["scanned"], limit)
+            or not all(_wake_count(n, limit) for n in remaining.values())
+            or sum(remaining.values()) > summary["scanned"]):
+        return False
+    if not modern:
+        return True
+    rec = summary["reconciliation"]
+    rec_keys = _wake_empty_watermark().keys() | {"exceptions", "exceptions_truncated"}
+    if (type(rec) is not dict or rec.keys() != rec_keys
+            or not _valid_wake_watermark(rec) or type(rec["exceptions_truncated"]) is not bool
+            or type(rec["exceptions"]) is not list or len(rec["exceptions"]) > _WAKE_EXCEPTION_LIMIT):
+        return False
+    last = _WAKE_PUBLIC_INT_MAX + 1
+    for item in rec["exceptions"]:
+        if (type(item) is not dict or item.keys() != {"rowid", "decision_id", "packet_id", "phase"}
+                or not _wake_public_int(item["rowid"]) or item["rowid"] >= last):
+            return False
+        last = item["rowid"]
+        phase = item["phase"]
+        if phase is not None and (type(phase) is not str or phase not in remaining):
+            return False
+        for key in ("decision_id", "packet_id"):
+            if not _wake_hex(item[key], 64) and not (phase is None and item[key] is None):
+                return False
+        remaining[phase] -= 1
+        if remaining[phase] < 0:
+            return False
+    return rec["exceptions_truncated"] or not any(remaining.values())
 
 
 def _validate_wakehub_operational_snapshot(receipt):
@@ -10840,10 +10935,7 @@ def _validate_wakehub_operational_snapshot(receipt):
             "journal": {
                 "status": _WAKE_JOURNAL_STATES, "recent": [reservation, _WAKE_RECENT_LIMIT],
                 "tables": dict.fromkeys(_WAKE_TABLES, ("OBSERVED", "ABSENT", "UNSUPPORTED", "UNAVAILABLE")),
-                "unresolved": {
-                    "scanned": count(_WAKE_SCAN_LIMIT), "malformed": count(_WAKE_SCAN_LIMIT),
-                    "counts": dict.fromkeys(_WAKE_PHASES[:-1], count(_WAKE_SCAN_LIMIT)), "truncated": bool,
-                },
+                "unresolved": _valid_wake_summary,
                 "events": [event, _WAKE_EVENT_LIMIT], "events_truncated": bool,
                 "project_timing": ("UNAVAILABLE", "OBSERVED", "PARTIAL"),
                 "project_agy": ("NOT_OBSERVED", "CALL_PENDING", "NOT_INVOKED", "HOLD", "INVOKED", "UNKNOWN"),
@@ -10889,10 +10981,23 @@ def _validate_wakehub_operational_snapshot(receipt):
                 for row in journal["recent"]))):
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     summary = journal["unresolved"]
-    if (summary["malformed"] + sum(summary["counts"].values()) > summary["scanned"]
-            or summary["malformed"] + len(journal["recent"]) > summary["scanned"]
+    if (summary["malformed"] + len(journal["recent"]) > summary["scanned"]
             or (journal["recent"] and journal["tables"]["project_wakes"] != "OBSERVED")):
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    if "reconciliation" in summary:
+        rec = summary["reconciliation"]
+        totals = dict(summary["counts"])
+        totals["UI_TURN_OBSERVED"] = summary["scanned"] - summary["malformed"] - sum(totals.values())
+        recent = {row["decision_id"]: (row["packet_id"], row["phase"]) for row in journal["recent"]}
+        if ("reservation_inventory" in journal or journal["tables"]["project_wakes"] != "OBSERVED"
+                or journal["status"] != "OBSERVED" and not summary["truncated"]
+                or rec["watermark_verified"] and journal["tables"]["decision_demands"] != "OBSERVED"
+                or any(item["decision_id"] in recent
+                       and recent[item["decision_id"]] != (item["packet_id"], item["phase"])
+                       for item in rec["exceptions"])
+                or any(sum(row["phase"] == phase for row in journal["recent"]) > total
+                       for phase, total in totals.items())):
+            deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     correlated = set()
     decisions, packets = set(), set()
     operation_available = all(journal["tables"][name] == "OBSERVED"
