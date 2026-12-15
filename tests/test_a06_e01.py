@@ -33,7 +33,7 @@ def assets(root):
     return result
 
 
-def test_local_two_scene_mp4_and_reopen_with_truthful_provenance(tmp_path):
+def test_local_two_scene_mp4_and_reopen_with_truthful_provenance(tmp_path, monkeypatch):
     images = assets(tmp_path)
     out = tmp_path / "e01"
     result = run("A fictional robot cat story; no product, no CTA", images, out,
@@ -49,7 +49,21 @@ def test_local_two_scene_mp4_and_reopen_with_truthful_provenance(tmp_path):
     assert all(row["origin"] == "LOCAL_IMPORT" and row["realization_claim"] is False
                for row in manifest["assets"])
     assert manifest["render"]["job_id"]
-    assert verify(out) == result
+    from ai_commerce.render import RenderManifest
+
+    original_to_dict = RenderManifest.to_dict
+    snapshots = []
+
+    def counted(receipt):
+        snapshots.append(receipt)
+        return original_to_dict(receipt)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RenderManifest, "to_dict", counted)
+        assert verify(out) == result
+        # A05 load and A06 verify each decode one local snapshot of the
+        # same validated immutable receipt; full native decode still runs.
+        assert len(snapshots) == 2 and snapshots[0] is snapshots[1]
 
 
 def test_video_tamper_refused_even_if_custody_is_untouched(tmp_path):

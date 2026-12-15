@@ -342,7 +342,18 @@ def test_simulated_receipt_reopen_preserves_import_lineage_and_immutability(regi
     result = runner.render(plan, job_id="custody")
     assert result.state == "SUCCEEDED"  # Control-flow fixture, NOT playable media.
     original.unlink()
-    assert FFmpegRenderer(ArtifactRegistry(registry.root)).load("custody").to_dict() == result.to_dict()
+    original_to_dict = RenderManifest.to_dict
+    snapshots = []
+
+    def counted(receipt):
+        snapshots.append(receipt)
+        return original_to_dict(receipt)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RenderManifest, "to_dict", counted)
+        reopened = FFmpegRenderer(ArtifactRegistry(registry.root)).load("custody")
+        assert snapshots == [reopened]
+    assert reopened.to_dict() == result.to_dict()
     assert registry.read(source.manifest_ref) == old_bytes
     assert result.plan.items[0].source.artifact == saved.result["artifact"]
     assert result.to_dict()["provenance"]["classification"] == "DERIVED_RENDER"

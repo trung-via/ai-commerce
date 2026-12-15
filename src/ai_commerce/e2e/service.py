@@ -20,7 +20,7 @@ from ai_commerce.media import MediaRequest
 from ai_commerce.media.files import hash_file
 from ai_commerce.operations import ArtifactRegistry, LocalMediaRunner
 from ai_commerce.operations.manifest import strict_json
-from ai_commerce.render import FFmpegRenderer
+from ai_commerce.render import FFmpegRenderer, RenderPlan
 
 MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 VERSION = "E01Manifest.v1"
@@ -151,11 +151,13 @@ def run(
     plan = composition_to_render_plan(
         saved, silence=silence, composition_ref=comp_ref)
     rendered = FFmpegRenderer(registry).render(plan)
-    _require(rendered.state == "SUCCEEDED" and rendered.output is not None,
-             "E01_RENDER_NOT_SUCCEEDED: " + str(rendered.error))
+    render_record = rendered.to_dict()
+    _require(render_record["state"] == "SUCCEEDED" and render_record["output"] is not None,
+             "E01_RENDER_NOT_SUCCEEDED: " + str(render_record["error"]))
     renderer = FFmpegRenderer(registry)
-    rendered = renderer.load(rendered.job_id)  # full ffprobe and decode, not metadata-only
-    output_artifact = rendered.output
+    rendered = renderer.load(render_record["job_id"])  # full ffprobe and decode, not metadata-only
+    render_record = rendered.to_dict()
+    output_artifact = render_record["output"]
     _require(output_artifact is not None, "E01_NO_RENDER_OUTPUT")
     source_video = registry.safe_path(output_artifact["ref"])
     output_sha, size = hash_file(source_video)
@@ -175,9 +177,9 @@ def run(
             "ref": comp_ref,
         },
         "render": {
-            "job_id": rendered.job_id,
-            "manifest_ref": renderer.manifest_ref(rendered.job_id),
-            "manifest_sha256": rendered.to_dict()["record_sha256"],
+            "job_id": render_record["job_id"],
+            "manifest_ref": renderer.manifest_ref(render_record["job_id"]),
+            "manifest_sha256": render_record["record_sha256"],
         },
         "output_sha256": output_sha,
         "publication_status": "NOT_ATTEMPTED",
@@ -299,18 +301,20 @@ def verify(output: str | Path) -> dict:
              "E01_COMPOSITION_SOURCE_MISMATCH")
     renderer = FFmpegRenderer(registry)
     render = renderer.load(record["render"]["job_id"])
-    _require(render.state == "SUCCEEDED" and render.output is not None and
-             render.to_dict()["record_sha256"] == record["render"]["manifest_sha256"] and
-             renderer.manifest_ref(render.job_id) == record["render"]["manifest_ref"] and
-             render.output["sha256"] == record["output_sha256"],
+    render_record = render.to_dict()
+    output_artifact = render_record["output"]
+    _require(render_record["state"] == "SUCCEEDED" and output_artifact is not None and
+             render_record["record_sha256"] == record["render"]["manifest_sha256"] and
+             renderer.manifest_ref(render_record["job_id"]) == record["render"]["manifest_ref"] and
+             output_artifact["sha256"] == record["output_sha256"],
              "E01_RENDER_EVIDENCE_MISMATCH")
     expected_plan = composition_to_render_plan(
         saved_comp, silence=request["silence"], composition_ref=composition["ref"])
-    _require(render.plan.to_dict() == expected_plan.to_dict(),
+    _require(RenderPlan.from_dict(render_record["plan"]).to_dict() == expected_plan.to_dict(),
              "E01_RENDER_COMPOSITION_MISMATCH")
     movie = root / "video.mp4"
     _require(movie.is_file() and hash_file(movie) == (
-        render.output["sha256"], render.output["size_bytes"]), "E01_VIDEO_BYTES_MISMATCH")
+        output_artifact["sha256"], output_artifact["size_bytes"]), "E01_VIDEO_BYTES_MISMATCH")
     delivery = strict_json((root / "delivery.json").read_bytes())
     _require(delivery == {
         "schema_version": "E01Delivery.v1",
