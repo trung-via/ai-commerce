@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "b23349e0cd1079666ebec9c4a5c48202aa22da93")
+        self.assertEqual(workflow, "0498aec289cc075cc4090223aec1e3fe32f1b1b7")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -563,6 +563,39 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             changed["wakehub_snapshot"]["journal"]["reservation_inventory"]["before"] = 2
             bad["raw"] = encode(changed)
             cases.append(bad)
+
+        # A10-R4: execute the protected publisher itself, not a parallel sanitizer.
+        job = "a10_m00_r2_vn_20261215_01"
+        base = next(c for c in cases if c["name"] == "snapshot_observed")
+        missing = fixture.runtime._observe_a10_research(None, job)
+        registered = dict(missing, status="REGISTERED", request_sha256="1" * 64,
+                          research_source_sha="b" * 40)
+        verified = dict(registered, status="RESULT_VERIFIED",
+                        receipt_id="a10researchreceipt-" + "2" * 64, response_bytes_sha256="3" * 64)
+        for name, params, projection, accept in (
+            ("missing_evidence", {"a10_job_id": job}, missing, True),
+            ("registered", {"a10_job_id": job}, registered, True),
+            ("verified", {"a10_job_id": job}, verified, True),
+            ("wrong_job", {"a10_job_id": "other"}, verified, False),
+            ("unsolicited", {}, verified, False),
+            ("absent_projection", {"a10_job_id": job}, None, False),
+            ("mixed", {"a10_job_id": job, "reservation_before": 0}, verified, False),
+            ("path", {"a10_job_id": "../job"}, missing, False),
+            ("newline", {"a10_job_id": job + "\n"}, missing, False),
+            ("extra_param", {"a10_job_id": job, "path": "PRIVATE"}, verified, False),
+            ("raw_data", {"a10_job_id": job}, dict(verified, raw="PRIVATE"), False),
+            ("unproven_a03", {"a10_job_id": job}, dict(verified, downstream_status="A03_ACCEPTED"), False),
+            ("false_result", {"a10_job_id": job}, dict(registered, status="RESULT_VERIFIED"), False),
+        ):
+            case = copy.deepcopy(base)
+            body = event("read", "wakehub_operational_snapshot", params)["issue"]["body"]
+            case["ctx"]["payload"]["issue"]["body"] = body
+            row = json.loads(case["raw"])
+            row["request_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+            if projection is not None:
+                row["wakehub_snapshot"]["a10_research"] = projection
+            case.update(name="a10_publisher_" + name, accept=accept, raw=encode(row), expected=row)
+            cases.append(case)
 
         harness = r"""
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
