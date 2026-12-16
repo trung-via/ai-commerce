@@ -20567,7 +20567,6 @@ def _r2_build_real_r1_wait_brain(tmp_path, monkeypatch, *, state_dir: Path, jour
     import shutil
     from ai_commerce.production_orchestration import LocalAuthorization
     from ai_commerce.production_runtime import attended_worker
-    from ai_commerce.production_runtime.contracts import parse_contract, seal_contract
 
     if os.name != "nt" or shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         pytest.skip("Windows native ffmpeg/ffprobe required for real R1 WAIT_BRAIN fixture")
@@ -20603,15 +20602,11 @@ def _r2_build_real_r1_wait_brain(tmp_path, monkeypatch, *, state_dir: Path, jour
         journey_id=journey_id,
         source_sha=source_sha,
         pulse_grant=pulse_grant,
+        freeform=(
+            freeform if freeform is not None
+            else f"R2 verified offline local visual render {journey_tag}; null product, no CTA."
+        ),
     )
-    directive_path = Path(media["directive_ref"])
-    directive_body = parse_contract("CreativeDirective", directive_path.read_bytes()).to_dict()
-    directive_body.pop("directive_sha256", None)
-    directive_body["creative"]["freeform"] = (
-        freeform if freeform is not None
-        else f"R2 verified offline local visual render {journey_tag}; null product, no CTA."
-    )
-    directive_path.write_bytes(seal_contract("CreativeDirective", directive_body).raw)
 
     kwargs = {**case["kwargs"], **media, "state_dir": state_dir, "correlation_id": f"corr:r2-{journey_tag}"}
     # Preserve the real receiver and its failure semantics. The outbox intentionally

@@ -273,6 +273,64 @@ def test_render_tree_preflight_denies_unsafe_or_oversized_paths_without_reading_
     assert worker._tree_hash(root) == expected
 
 
+def test_runtime_hash_reuses_fresh_nofollow_target_observations(source_tree, monkeypatch):
+    root, module = source_tree
+    expected = legacy_source_digest(root)
+    original_lstat = Path.lstat
+    original_local = worker._local
+    original_symlink = Path.is_symlink
+    original_junction = getattr(Path, "is_junction", lambda self: False)
+    target_stats, source_guards, links, junctions = [], [], [], []
+    in_guard = False
+
+    def observed_lstat(path, *args, **kwargs):
+        # Count direct worker nofollow observations, not pathlib's own
+        # implementation of the separately retained link/junction predicates.
+        caller = sys._getframe(1)
+        if path == module and caller.f_globals.get("__name__") == worker.__name__:
+            target_stats.append((caller.f_code.co_name, in_guard))
+        return original_lstat(path, *args, **kwargs)
+
+    def observed_local(value, **kwargs):
+        nonlocal in_guard
+        in_guard = True
+        try:
+            result = original_local(value, **kwargs)
+        finally:
+            in_guard = False
+        if Path(value) == module:
+            assert kwargs.get("metadata") is True
+            assert result[0] == module and result[1].st_size == module.stat().st_size
+            source_guards.append(result[1])
+        return result
+
+    def observed_symlink(path):
+        if path == module:
+            links.append(path)
+        return original_symlink(path)
+
+    def observed_junction(path):
+        if path == module:
+            junctions.append(path)
+        return original_junction(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", observed_lstat)
+        patch.setattr(Path, "is_symlink", observed_symlink)
+        patch.setattr(Path, "is_junction", observed_junction, raising=False)
+        patch.setattr(worker, "_local", observed_local)
+        assert worker._runtime_hash() == expected
+
+    # Two complete inventories and three independent source custody boundaries.
+    assert target_stats == [
+        ("inventory", False), ("_local", True), ("_local", True),
+        ("_local", True), ("inventory", False),
+    ]
+    assert len(source_guards) == len(links) == len(junctions) == 3
+    assert all(left is not right for i, left in enumerate(source_guards)
+               for right in source_guards[i + 1:])
+
+
 def test_runtime_hash_current_sources_match_legacy_digest(record_property):
     root = Path(worker.__file__).parent.parent
     files = sorted(root.rglob("*.py"))

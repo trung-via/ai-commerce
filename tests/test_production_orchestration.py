@@ -2511,6 +2511,7 @@ def _make_r1_local_media_inputs(
     expires_at: int | None = None,
     directive_journey_id: str | None = None,
     tamper_asset_hash: bool = False,
+    freeform: str | None = None,
 ):
     import time
     from ai_commerce.production_runtime import attended_worker
@@ -2549,7 +2550,10 @@ def _make_r1_local_media_inputs(
         "source_sha": source_sha,
         "directive_version": 1,
         "creative": {
-            "freeform": "Offline local visual render from A10->A03->A04 journey; null product, no CTA.",
+            "freeform": (
+                "Offline local visual render from A10->A03->A04 journey; null product, no CTA."
+                if freeform is None else freeform
+            ),
             "product_ref": None,
         },
         "scope": {

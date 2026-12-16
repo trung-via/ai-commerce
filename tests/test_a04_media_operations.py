@@ -415,8 +415,42 @@ def test_manifest_replay_validates_semantic_links_even_if_checksum_is_recomputed
         runner.load(manifest.job_id)
 
 
-def test_manifest_checksum_and_duplicate_json_keys_are_validated(source, runner):
+def test_manifest_checksum_and_duplicate_json_keys_are_validated(source, runner, monkeypatch):
+    from ai_commerce.operations import manifest as manifest_owner
+
     manifest = runner.run(request(source))
+    original = manifest_owner.validate_record
+    calls = []
+
+    def observed_validate(name, value):
+        calls.append(name)
+        return original(name, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manifest_owner, "validate_record", observed_validate)
+        assert AssetJobManifest.from_dict(manifest.to_dict()).to_dict() == manifest.to_dict()
+        # Nested SourceSnapshot is still validated by JobResult, while the
+        # separate EvidenceRef schema remains necessary.
+        assert calls == ["JobResult", "EvidenceRef"]
+
+    # Recompute the manifest checksum so validation must reach the nested
+    # contract. The malformed timestamp cannot pass through the $ref.
+    for field, invalid in (("captured_at", "2026-02-30T00:00:00Z"),
+                           ("sha256", "not-a-digest"), ("snapshot_id", "")):
+        bad = manifest.to_dict()
+        bad["result"]["source_snapshot"][field] = invalid
+        bad.pop("record_sha256")
+        bad["record_sha256"] = sha256_bytes(canonical_bytes(bad))
+        with pytest.raises(ManifestValidationError, match="INVALID_JobResult at source_snapshot"):
+            AssetJobManifest.from_dict(bad)
+    # JobResult permits null for general callers, but A04 does not.
+    bad = manifest.to_dict()
+    bad["result"]["source_snapshot"] = None
+    bad.pop("record_sha256")
+    bad["record_sha256"] = sha256_bytes(canonical_bytes(bad))
+    with pytest.raises(ManifestValidationError, match="INVALID_SourceSnapshot"):
+        AssetJobManifest.from_dict(bad)
+
     record = manifest.to_dict()
     record["result"]["source_snapshot"]["captured_at"] = "2020-01-01T00:00:00Z"
     with pytest.raises(ManifestValidationError, match="checksum"):
