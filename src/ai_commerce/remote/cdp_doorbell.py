@@ -1799,12 +1799,8 @@ class LocalChromeDoorbellAdapter:
                             _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
                             _attached_browser=None,
                             _owned_click: tuple[_FreshProjectTab, Callable[[float | None], None]] | None = None,
-                            _revalidate_a10_document: bool = False,
                             ) -> LocalUISendResult:
         """Bind New Chat at its Project surface and observe the exact USER turn after Send."""
-        if type(_revalidate_a10_document) is not bool:
-            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
-        revalidate_a10 = _revalidate_a10_document is True
         if (type(binding) is not ResolvedBinding or type(selection) is not ProjectSelection
                 or binding.cdp_endpoint != "http://127.0.0.1:9444" or binding.chat_url != selection.project_url
                 or not _is_windows()):
@@ -1825,7 +1821,7 @@ class LocalChromeDoorbellAdapter:
         if assistant_return is not None:
             if (type(assistant_return) is not tuple or len(assistant_return) != 2
                     or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None for v in assistant_return)
-                    or (capture is not None and not (revalidate_a10 and is_a10_research))):
+                    or capture is not None):
                 return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         if is_a10_research and (binding.route_id != "decision-project"
                                 or type(binding.generation) is not int or binding.generation <= 0):
@@ -1834,18 +1830,6 @@ class LocalChromeDoorbellAdapter:
         if reserved_new_chat and (prior_refs or reserved_payload_sha256 != hashlib.sha256(
                 message.encode("ascii")).hexdigest()):
             return LocalUISendResult("PROJECT_PAYLOAD_CHANGED")
-        if revalidate_a10:
-            if (not is_a10_research or pulse_return is not None or not self.allow_submit
-                    or not selection.direct_project or not native_send or not reserved_new_chat
-                    or capture is None or not callable(capture)
-                    or before_open is not None or before_stage is not None or before_send is not None
-                    or observe or resume_draft or known_url is not None or prior_refs
-                    or type(document) is not str or re.fullmatch(r"[0-9a-f]{64}", document) is None
-                    or document in unavailable_documents
-                    or _attached_browser is None or _fresh_tab is None or not callable(_fresh_tab)
-                    or _owned_click is not None or not callable(revalidate)
-                    or (revalidate_connected is not None and not callable(revalidate_connected))):
-                return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         chat_id_for = selection.reserved_chat_id if reserved_new_chat else selection.chat_id
         if known_url is not None and (not observe or chat_id_for(known_url) is None):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
@@ -1855,12 +1839,11 @@ class LocalChromeDoorbellAdapter:
         direct_fresh_surface = (
             selection.direct_project and native_send and reserved_new_chat
             and not observe and not resume_draft
-            and (direct_fresh_capture or revalidate_a10
-                 or (before_send is not None and before_stage is not None
-                     and document is not None and capture is None
-                     and _attached_browser is not None and _owned_click is not None))
+            and (direct_fresh_capture or (before_send is not None and before_stage is not None
+                                          and document is not None and capture is None
+                                          and _attached_browser is not None and _owned_click is not None))
         )
-        if assistant_return is not None and not observe and (not direct_fresh_surface or direct_fresh_capture):
+        if assistant_return is not None and not observe and not direct_fresh_surface:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         start_url = selection.project_url
         args = {**_ARGS, "url": start_url, "text": message, **selection.page_witness(),
@@ -1884,19 +1867,6 @@ class LocalChromeDoorbellAdapter:
                 note_step(step)
 
         try:
-            if revalidate_a10:
-                return self._revalidate_a10_project_surface(
-                    browser=_attached_browser,
-                    document=document,
-                    unavailable_documents=unavailable_documents,
-                    start_url=start_url,
-                    args=args,
-                    revalidate=revalidate,
-                    revalidate_connected=revalidate_connected,
-                    capture=capture,
-                    fresh_tab=_fresh_tab,
-                    record=record,
-                )
             if _attached_browser is None:
                 revalidate()
                 record("T02_CDP_CONNECT_BEGIN")
@@ -2764,99 +2734,6 @@ class LocalChromeDoorbellAdapter:
             if not isinstance(exc, ValueError) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
                 code = "PROJECT_CDP_UNAVAILABLE"
             return LocalUISendResult(code, staged=possible_send)
-
-    def _revalidate_a10_project_surface(
-        self, *, browser, document: str, unavailable_documents: frozenset[str],
-        start_url: str, args: dict,
-        revalidate: Callable[[], None],
-        revalidate_connected: Callable[[], None] | None,
-        capture: Callable[[LocalUISurface], None],
-        fresh_tab: Callable[[_FreshProjectTab], None],
-        record: Callable[[str], None],
-    ) -> LocalUISendResult:
-        """Read-only revalidation of one already-captured A10 Project document on the attached Chrome session."""
-        def check_authority() -> None:
-            revalidate()
-            if revalidate_connected is not None and revalidate_connected is not revalidate:
-                revalidate_connected()
-            connected = getattr(browser, "is_connected", None)
-            if callable(connected) and connected() is not True:
-                raise ValueError("PROJECT_CDP_UNAVAILABLE")
-
-        def is_project_home_url(url: object) -> bool:
-            return type(url) is str and url in (start_url, start_url + "/")
-
-        def find_unique_live_target(context):
-            if browser.contexts != [context]:
-                raise ValueError("EXACT_CHAT_CONTEXT_AMBIGUOUS")
-            matches = []
-            target_counts: dict[tuple[str, str], int] = {}
-            for candidate in list(context.pages):
-                if not is_project_home_url(getattr(candidate, "url", None)):
-                    continue
-                clock = candidate.evaluate(_DOCUMENT_CLOCK)
-                if type(clock) not in (float, int) or not 0 < clock < 2**53:
-                    raise ValueError("TARGET_PAGE_CHANGED")
-                ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, candidate)
-                if (browser.contexts != [context]
-                        or not any(page is candidate for page in context.pages)
-                        or not is_project_home_url(candidate.url)):
-                    raise ValueError("TARGET_PAGE_CHANGED")
-                key = (ctx_id, tgt_id)
-                target_counts[key] = target_counts.get(key, 0) + 1
-                commitment = hashlib.sha256(
-                    f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")
-                ).hexdigest()
-                if commitment == document:
-                    if not is_project_home_url(tgt_url):
-                        raise ValueError("EXACT_CHAT_CDP_TARGET_UNPROVEN")
-                    if commitment in unavailable_documents:
-                        raise ValueError("TARGET_PAGE_CHANGED")
-                    matches.append((candidate, key, commitment, clock))
-            if not matches:
-                return None, LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
-            if len(matches) > 1 or target_counts.get(matches[0][1]) != 1:
-                return None, LocalUISendResult("PROJECT_SURFACE_AMBIGUOUS")
-            return matches[0], None
-
-        check_authority()
-        if len(browser.contexts) != 1:
-            return LocalUISendResult("EXACT_CHAT_CONTEXT_AMBIGUOUS")
-        context = browser.contexts[0]
-        matched, hold = find_unique_live_target(context)
-        if hold is not None:
-            return hold
-        page, target, identity, clock = matched
-
-        eval_args = {**args, "documentClock": clock}
-        check_authority()
-        verified, hold = find_unique_live_target(context)
-        if hold is not None:
-            return hold
-        if verified != (page, target, identity, clock):
-            return LocalUISendResult("TARGET_PAGE_CHANGED")
-
-        ready = page.evaluate(_CHECK, eval_args)
-        if ready != "READY":
-            return LocalUISendResult(ready if ready in {
-                "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
-                "PROJECT_AUTH_SURFACE", "TARGET_PAGE_CHANGED",
-            } else "PROJECT_SURFACE_UNVERIFIED")
-        if page.evaluate(_PRE_STAGE_REFS, eval_args) != []:
-            return LocalUISendResult("PROJECT_FRESH_SURFACE_UNVERIFIED")
-
-        # Re-verify authority and exact unique live target immediately before accepting custody.
-        check_authority()
-        confirmed, hold = find_unique_live_target(context)
-        if hold is not None:
-            return hold
-        if confirmed != (page, target, identity, clock):
-            return LocalUISendResult("TARGET_PAGE_CHANGED")
-
-        record("T05_COMPOSER_READY")
-        capture(LocalUISurface(identity, clock, ()))
-        fresh_tab(_FreshProjectTab(*target, identity, page))
-        return LocalUISendResult("READY")
 
     def _registered_ui(self, binding, event_id, marker_digest, revalidate, *,
                        before_stage=None, excluded_refs=None, capture=None, document=None,

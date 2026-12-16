@@ -760,7 +760,8 @@ def test_project_fresh_capture_adaptive_recovery_adapter_flows(
     "new-page-not-blank",
     "new-page-cdp-not-blank",
     "post-nav-wrong-query",
-    "post-nav-wrong-origin",
+    "post-nav-wrong-origin", "post-nav-wrong-project",
+    "new-target-draft", "new-target-active-generation", "new-target-account-unproven",
     "legacy-non-direct-still-rejects-tab-churn",
 ])
 def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail_closed_custody(monkeypatch, case):
@@ -816,6 +817,8 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
                 self.url = url + "?extra=1"
             elif case == "post-nav-wrong-origin":
                 self.url = url.replace("chatgpt.com", "evil.example")
+            elif case == "post-nav-wrong-project":
+                self.url = "https://chatgpt.com/g/g-p-other-project/project"
             else:
                 self.url = url
 
@@ -824,7 +827,11 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
                 return self.clock
             if script == doorbell._CHECK:
                 assert args.get("directFreshSurface") is True
-                return "READY"
+                return {
+                    "new-target-draft": "DRAFT_PRESENT",
+                    "new-target-active-generation": "GENERATION_ACTIVE",
+                    "new-target-account-unproven": "ACCOUNT_UNPROVEN",
+                }.get(case, "READY")
             if script == doorbell._PRE_STAGE_REFS:
                 return []
             if script == doorbell._INSERT:
@@ -1030,8 +1037,16 @@ def test_direct_project_fresh_capture_ignores_other_tab_churn_and_preserves_fail
         assert "T03_PRE_OPEN_GUARD_OK" in steps and "T03_FRESH_TAB" not in steps and fresh.gotos == 0
     elif case in ("new-page-not-blank", "new-page-cdp-not-blank"):
         assert result.code == "TARGET_PAGE_CHANGED" and len(reservations) == 1 and len(opens) == 1 and fresh.gotos == 0
-    elif case in ("post-nav-wrong-query", "post-nav-wrong-origin"):
+    elif case in ("post-nav-wrong-query", "post-nav-wrong-origin", "post-nav-wrong-project"):
         assert result.code == "PROJECT_SURFACE_UNVERIFIED" and len(captured) == 0 and fresh.gotos == 1
+    elif case.startswith("new-target-"):
+        assert result.code == {
+            "new-target-draft": "DRAFT_PRESENT",
+            "new-target-active-generation": "GENERATION_ACTIVE",
+            "new-target-account-unproven": "ACCOUNT_UNPROVEN",
+        }[case]
+        assert result.staged is False and not captured and not fresh.staged and not fresh.clicked
+        assert len(opens) == 1 and len(reservations) == 1
     elif case == "legacy-non-direct-still-rejects-tab-churn":
         assert result.code == "TARGET_PAGE_CHANGED" and len(reservations) == 1 and not opens
 
@@ -5846,402 +5861,4 @@ def test_m00_a10_research_return_capture_bounds_mutual_exclusion_and_negative_ga
         )
         assert res.code == expected_code, (label, res)
         assert res.assistant_research is None and res.assistant_decision is None, label
-
-
-def test_m00_a10_captured_document_revalidation_acceptance_and_negative_controls(monkeypatch):
-    import json
-
-    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
-    monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
-    monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
-
-    elapsed = 0.0
-
-    def fake_sleep(seconds):
-        nonlocal elapsed
-        elapsed += max(seconds, 0.001)
-
-    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=fake_sleep))
-
-    selection = doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID)
-    binding = ResolvedBinding(
-        route_id="decision-project",
-        generation=1,
-        chat_url=selection.project_url,
-        cdp_endpoint="http://127.0.0.1:9444",
-    )
-    req_sha = "5" * 64
-    res_id = "6" * 64
-    message = '[AI COMMERCE PROJECT DECISION WAKE]\n{"a10_research":true}\nResearch.'
-    payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
-    chat_url = f"https://chatgpt.com/g/{selection.project_id}/c/33333333-4444-5555-6666-777777777777"
-    ctx_id = "a" * 32
-
-    reply = json.dumps({
-        "schema_version": "A10ResearchResult.v1",
-        "request_sha256": req_sha,
-        "reservation_id": res_id,
-        "outcome": "NO_SUITABLE_OPPORTUNITY",
-        "sources": [],
-        "candidates": [],
-        "selected_candidate_key": None,
-        "limitations": ["No comparable fresh evidence met threshold."],
-    })
-
-    def make_page(target_id: str, clock: float, url: str | None = None):
-        class _Btn:
-            def __init__(self, owner):
-                self._owner = owner
-
-            def evaluate(self, script, args):
-                return self._owner.click_ready
-
-            def click(self, timeout=None):
-                self._owner.clicks += 1
-                self._owner.sent = True
-                self._owner.url = chat_url
-                self._owner.cdp_url = chat_url
-
-        class _Handle:
-            def __init__(self, owner):
-                self._owner = owner
-
-            def as_element(self):
-                return _Btn(self._owner)
-
-        class _Page:
-            def __init__(self):
-                self.target_id = target_id
-                self.context_id = ctx_id
-                self.clock = clock
-                self.url = selection.project_url if url is None else url
-                self.cdp_url = self.url
-                self.check_status = "READY"
-                self.pre_stage_refs = []
-                self.staged = False
-                self.sent = False
-                self.clicks = 0
-                self.inserts = 0
-                self.click_ready = True
-                self.on_pre_stage = None
-
-            def goto(self, *a, **k):
-                raise AssertionError("revalidation must never navigate")
-
-            def reload(self, *a, **k):
-                raise AssertionError("revalidation must never reload")
-
-            def evaluate(self, script, args=None):
-                if script == doorbell._DOCUMENT_CLOCK:
-                    return self.clock
-                if script == doorbell._CHECK:
-                    if self.staged:
-                        return "DRAFT_PRESENT"
-                    return self.check_status
-                if script == doorbell._PRE_STAGE_REFS:
-                    res = self.pre_stage_refs
-                    if self.on_pre_stage is not None:
-                        cb = self.on_pre_stage
-                        self.on_pre_stage = None
-                        cb(self)
-                    return res
-                if script == doorbell._INSERT:
-                    self.inserts += 1
-                    self.staged = True
-                    return True
-                if script == doorbell._READY:
-                    return self.staged
-                if script == doorbell._EXISTING_USER_TURN:
-                    return "user-turn-a10-1" if (self.sent and args["text"] == message) else False
-                if script == doorbell._PROJECT_COMPETING_TURN:
-                    return False
-                if script == doorbell._PROJECT_ASSISTANT_DECISION:
-                    return {"status": "COMPLETE", "text": reply} if self.sent else {"status": "NO_USER_TURN"}
-                raise AssertionError(f"Unexpected evaluate: {script[:60]}")
-
-            def evaluate_handle(self, script, args=None):
-                assert script == doorbell._PROJECT_NATIVE_BUTTON
-                return _Handle(self)
-
-            def wait_for_function(self, script, arg=None, timeout=None, polling=None):
-                assert script == doorbell._READY
-                return True
-
-        p = _Page()
-        doc = hashlib.sha256(f"{ctx_id}:{target_id}:{float(clock).hex()}".encode("ascii")).hexdigest()
-        return p, doc
-
-    def make_browser(pages):
-        class _Session:
-            def __init__(self, target_page):
-                self._page = target_page
-
-            def send(self, method, params=None):
-                assert method == "Target.getTargetInfo"
-                return {"targetInfo": {
-                    "type": "page",
-                    "targetId": self._page.target_id,
-                    "browserContextId": self._page.context_id,
-                    "url": self._page.cdp_url,
-                }}
-
-            def detach(self):
-                pass
-
-        class _Context:
-            def __init__(self, initial):
-                self.pages = list(initial)
-
-            def new_page(self):
-                raise AssertionError("revalidation must never open a new tab")
-
-            def new_cdp_session(self, target_page):
-                return _Session(target_page)
-
-        ctx = _Context(pages)
-        state = {"connected": True}
-        browser = SimpleNamespace(
-            contexts=[ctx],
-            is_connected=lambda: state["connected"],
-            new_browser_cdp_session=lambda: (_ for _ in ()).throw(AssertionError("must not create background target")),
-        )
-        return browser, ctx, state
-
-    class _NoOpenInventory:
-        @contextmanager
-        def _browser(self, endpoint):
-            raise AssertionError("revalidation must reuse the attached browser session")
-            yield  # pragma: no cover
-
-    # 1) Acceptance: exact unique live page revalidates read-only alongside survivor + unrelated Project tab,
-    #    mints adapter-owned _FreshProjectTab, and succeeds cleanly through existing NATIVE_SEND guards.
-    survivor, _ = make_page("0" * 32, 100.0, url="https://chatgpt.com/")
-    other_project, _ = make_page("1" * 32, 200.0)
-    target, doc_id = make_page("b" * 32, 12345.0)
-    browser, ctx, bstate = make_browser([survivor, other_project, target])
-    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=_NoOpenInventory())
-
-    surfaces, tabs, steps, checks = [], [], [], []
-    reval = adapter.project_decision_ui(
-        binding=binding, selection=selection, message=message,
-        revalidate=lambda: checks.append("revalidate"),
-        revalidate_connected=lambda: checks.append("connected"),
-        capture=surfaces.append, document=doc_id,
-        reserved_payload_sha256=payload_sha, native_send=True,
-        a10_research_return=(req_sha, res_id),
-        note_step=steps.append,
-        _attached_browser=browser, _fresh_tab=tabs.append,
-        _revalidate_a10_document=True,
-    )
-    assert reval.code == "READY" and reval.staged is False
-    assert surfaces == [doorbell.LocalUISurface(doc_id, 12345.0, ())]
-    assert len(tabs) == 1 and type(tabs[0]) is doorbell._FreshProjectTab
-    assert (tabs[0].context_id, tabs[0].target_id, tabs[0].document, tabs[0].page) == (ctx_id, "b" * 32, doc_id, target)
-    assert steps == ["T05_COMPOSER_READY"]
-    assert checks.count("revalidate") >= 2 and checks.count("connected") >= 2
-    assert target.inserts == 0 and target.clicks == 0 and not target.staged and not target.sent
-
-    # Use adapter-minted custody tab in NATIVE_SEND -> one send, verified A10 research observation.
-    stage_calls, send_calls, deadlines = [], [], []
-    sent = adapter.project_decision_ui(
-        binding=binding, selection=selection, message=message,
-        revalidate=lambda: None,
-        before_stage=lambda: stage_calls.append(1),
-        before_send=lambda: send_calls.append(1),
-        document=doc_id, reserved_payload_sha256=payload_sha,
-        native_send=True, a10_research_return=(req_sha, res_id),
-        _attached_browser=browser, _owned_click=(tabs[0], deadlines.append),
-    )
-    assert sent.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED and sent.staged is True
-    assert sent.assistant_research is not None and sent.assistant_research.verified_by_doorbell is True
-    assert sent.assistant_research.kind == "A10_RESEARCH"
-    assert sent.assistant_research.research_result["outcome"] == "NO_SUITABLE_OPPORTUNITY"
-    assert stage_calls == [1] and send_calls == [1] and target.inserts == 1 and target.clicks == 1
-    assert deadlines == [None]
-
-    # 2) Existing stage/send guards re-verify custody, route/CDP URL, connection, and authority on revalidated tab.
-    for fault, expected in (
-        ("stage-auth", "CHROME_OBSERVATION_CHANGED"),
-        ("stage-cdp-url", "EXACT_CHAT_CDP_TARGET_UNPROVEN"),
-        ("stage-disconnected", "PROJECT_CDP_UNAVAILABLE"),
-        ("send-auth", "CHROME_OBSERVATION_CHANGED"),
-    ):
-        g_page, g_doc = make_page("c" * 32, 22222.0)
-        g_browser, _, g_state = make_browser([survivor, g_page])
-        g_tabs = []
-        ok_r = adapter.project_decision_ui(
-            binding=binding, selection=selection, message=message,
-            revalidate=lambda: None, capture=lambda _s: None, document=g_doc,
-            reserved_payload_sha256=payload_sha, native_send=True,
-            a10_research_return=(req_sha, res_id),
-            _attached_browser=g_browser, _fresh_tab=g_tabs.append,
-            _revalidate_a10_document=True,
-        )
-        assert ok_r.code == "READY" and len(g_tabs) == 1
-        stage_hit = {"n": 0}
-        send_hit = {"n": 0}
-
-        def _before_stage(f=fault, p=g_page, st=g_state, sh=stage_hit):
-            sh["n"] += 1
-            if f == "stage-cdp-url":
-                p.cdp_url = chat_url
-            elif f == "stage-disconnected":
-                st["connected"] = False
-
-        def _before_send(sh=send_hit):
-            sh["n"] += 1
-
-        def _reval(f=fault, sh=stage_hit, snh=send_hit):
-            if f == "stage-auth" and sh["n"] > 0:
-                raise ValueError("CHROME_OBSERVATION_CHANGED")
-            if f == "send-auth" and snh["n"] > 0:
-                raise ValueError("CHROME_OBSERVATION_CHANGED")
-
-        guarded = adapter.project_decision_ui(
-            binding=binding, selection=selection, message=message,
-            revalidate=_reval, before_stage=_before_stage, before_send=_before_send,
-            document=g_doc, reserved_payload_sha256=payload_sha, native_send=True,
-            a10_research_return=(req_sha, res_id),
-            _attached_browser=g_browser, _owned_click=(g_tabs[0], lambda _d: None),
-        )
-        assert guarded.code == expected and guarded.staged is False, (fault, guarded)
-        assert g_page.clicks == 0, fault
-        if fault.startswith("stage-"):
-            assert g_page.inserts == 0, fault
-
-    # 3) Negative controls on contract, lane isolation, route/generation/selection, and live page custody.
-    n_page, n_doc = make_page("d" * 32, 33333.0)
-    n_browser, n_ctx, n_state = make_browser([survivor, n_page])
-    base = dict(
-        binding=binding, selection=selection, message=message,
-        revalidate=lambda: None, capture=lambda _s: None, document=n_doc,
-        reserved_payload_sha256=payload_sha, native_send=True,
-        a10_research_return=(req_sha, res_id),
-        _attached_browser=n_browser, _fresh_tab=lambda _t: None,
-        _revalidate_a10_document=True,
-    )
-    readonly_adapter = LocalChromeDoorbellAdapter(allow_submit=False, send_only=True, inventory=_NoOpenInventory())
-    assert readonly_adapter.project_decision_ui(**base).code == "PROJECT_DOORBELL_INVALID"
-
-    contract_negatives = [
-        ("pulse-lane", {"a10_research_return": None, "pulse_return": (req_sha, res_id)}, "PROJECT_DOORBELL_INVALID"),
-        ("ordinary-lane", {"a10_research_return": None}, "PROJECT_DOORBELL_INVALID"),
-        ("both-lanes", {"pulse_return": (req_sha, res_id)}, "PROJECT_DOORBELL_INVALID"),
-        ("non-bool-flag", {"_revalidate_a10_document": "true"}, "PROJECT_DOORBELL_INVALID"),
-        ("before-open", {"before_open": lambda: None}, "PROJECT_DOORBELL_INVALID"),
-        ("resume-draft", {"resume_draft": True}, "PROJECT_DOORBELL_INVALID"),
-        ("observe", {"capture": None, "observe": True}, "PROJECT_DOORBELL_INVALID"),
-        ("before-send", {"capture": None, "before_stage": lambda: None, "before_send": lambda: None}, "PROJECT_DOORBELL_INVALID"),
-        ("no-attached-browser", {"_attached_browser": None}, "PROJECT_DOORBELL_INVALID"),
-        ("no-fresh-tab-cb", {"_fresh_tab": None}, "PROJECT_DOORBELL_INVALID"),
-        ("missing-doc", {"document": None}, "PROJECT_DOORBELL_INVALID"),
-        ("bad-doc-hex", {"document": "not-hex"}, "PROJECT_DOORBELL_INVALID"),
-        ("unavailable-doc", {"unavailable_documents": frozenset({n_doc})}, "PROJECT_DOORBELL_INVALID"),
-        ("payload-mismatch", {"reserved_payload_sha256": "0" * 64}, "PROJECT_PAYLOAD_CHANGED"),
-        ("prior-refs", {"prior_refs": ("ref-1",)}, "PROJECT_PAYLOAD_CHANGED"),
-        ("wrong-route", {"binding": replace(binding, route_id="other-route")}, "PROJECT_TARGET_UNVERIFIED"),
-        ("zero-generation", {"binding": replace(binding, generation=0)}, "PROJECT_TARGET_UNVERIFIED"),
-        ("bool-generation", {"binding": replace(binding, generation=True)}, "PROJECT_TARGET_UNVERIFIED"),
-        ("other-project", {
-            "selection": doorbell.ProjectSelection("g-p-other"),
-            "binding": replace(binding, chat_url="https://chatgpt.com/g/g-p-other/project"),
-        }, "PROJECT_DOORBELL_INVALID"),
-        ("account-scoped", {
-            "selection": doorbell.ProjectSelection(doorbell._OWNER_PROJECT_ID, account_id="acct-1"),
-        }, "PROJECT_DOORBELL_INVALID"),
-        ("a10-normal-capture-disallowed", {"_revalidate_a10_document": False}, "PROJECT_DOORBELL_INVALID"),
-    ]
-    for label, overrides, expected in contract_negatives:
-        got_surfaces, got_tabs = [], []
-        call = {**base, "capture": got_surfaces.append, "_fresh_tab": got_tabs.append, **overrides}
-        res = adapter.project_decision_ui(**call)
-        assert res.code == expected and res.staged is False, (label, res)
-        assert not got_surfaces and not got_tabs, label
-
-    # Live target / browser / DOM negative controls.
-    def run_live(pages, *, mutate=None, connected=True, extra_context=False, reval_fn=None):
-        b, c, st = make_browser(pages)
-        st["connected"] = connected
-        if extra_context:
-            b.contexts.append(SimpleNamespace(pages=[]))
-        if mutate is not None:
-            mutate(pages, c, st)
-        got_s, got_t = [], []
-        res = adapter.project_decision_ui(
-            **{
-                **base,
-                "document": n_doc,
-                "capture": got_s.append,
-                "_fresh_tab": got_t.append,
-                "_attached_browser": b,
-                "revalidate": reval_fn or (lambda: None),
-            }
-        )
-        assert not got_s and not got_t, res
-        return res
-
-    # Missing target (tab closed).
-    assert run_live([survivor]).code == "PROJECT_SURFACE_UNVERIFIED"
-    # Wrong target (different target_id / reloaded clock / navigated to chat URL).
-    wrong_id, _ = make_page("e" * 32, 33333.0)
-    assert run_live([survivor, wrong_id]).code == "PROJECT_SURFACE_UNVERIFIED"
-    reloaded, _ = make_page("d" * 32, 44444.0)
-    assert run_live([survivor, reloaded]).code == "PROJECT_SURFACE_UNVERIFIED"
-    navigated, _ = make_page("d" * 32, 33333.0, url=chat_url)
-    assert run_live([survivor, navigated]).code == "PROJECT_SURFACE_UNVERIFIED"
-    # CDP target URL drifted away from Project home.
-    drifted, _ = make_page("d" * 32, 33333.0)
-    drifted.cdp_url = chat_url
-    assert run_live([survivor, drifted]).code == "EXACT_CHAT_CDP_TARGET_UNPROVEN"
-    # Ambiguous targets: two identical commitments, and two pages sharing (ctx_id, target_id).
-    dup1, _ = make_page("d" * 32, 33333.0)
-    dup2, _ = make_page("d" * 32, 33333.0)
-    assert run_live([survivor, dup1, dup2]).code == "PROJECT_SURFACE_AMBIGUOUS"
-    same_tid_other_clock, _ = make_page("d" * 32, 99999.0)
-    assert run_live([survivor, dup1, same_tid_other_clock]).code == "PROJECT_SURFACE_AMBIGUOUS"
-    # Ambiguous contexts and disconnected browser.
-    clean_p, _ = make_page("d" * 32, 33333.0)
-    assert run_live([survivor, clean_p], extra_context=True).code == "EXACT_CHAT_CONTEXT_AMBIGUOUS"
-    assert run_live([survivor, clean_p], connected=False).code == "PROJECT_CDP_UNAVAILABLE"
-    # Draft, prior user turn, auth surface, account unproven, generation active.
-    for check_code, expected in (
-        ("DRAFT_PRESENT", "DRAFT_PRESENT"),
-        ("OUTBOUND_ALREADY_PRESENT", "PROJECT_SURFACE_UNVERIFIED"),
-        ("PROJECT_AUTH_SURFACE", "PROJECT_AUTH_SURFACE"),
-        ("ACCOUNT_UNPROVEN", "ACCOUNT_UNPROVEN"),
-        ("GENERATION_ACTIVE", "GENERATION_ACTIVE"),
-    ):
-        p, _ = make_page("d" * 32, 33333.0)
-        p.check_status = check_code
-        assert run_live([survivor, p]).code == expected, check_code
-    for refs in (False, ["prior-turn-1"]):
-        p, _ = make_page("d" * 32, 33333.0)
-        p.pre_stage_refs = refs
-        assert run_live([survivor, p]).code == "PROJECT_FRESH_SURFACE_UNVERIFIED", refs
-    # Authority / browser-generation check failure before custody.
-    assert run_live(
-        [survivor, clean_p],
-        reval_fn=lambda: (_ for _ in ()).throw(ValueError("CHROME_OBSERVATION_CHANGED")),
-    ).code == "CHROME_OBSERVATION_CHANGED"
-    # TOCTOU: target mutates right before final custody acceptance.
-    toctou, _ = make_page("d" * 32, 33333.0)
-    toctou.on_pre_stage = lambda p: setattr(p, "clock", 88888.0)
-    assert run_live([survivor, toctou]).code == "PROJECT_SURFACE_UNVERIFIED"
-
-    # 4) Existing read-only observe=True reconciliation remains intact for A10.
-    class _ObsInv:
-        @contextmanager
-        def _browser(self, endpoint):
-            yield browser
-
-    obs_adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=_ObsInv())
-    observed = obs_adapter.project_decision_ui(
-        binding=binding, selection=selection, message=message, revalidate=lambda: None,
-        observe=True, document=doc_id, reserved_payload_sha256=payload_sha,
-        a10_research_return=(req_sha, res_id),
-    )
-    assert observed.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED
-    assert observed.assistant_research is not None and observed.assistant_research.verified_by_doorbell is True
-
 
