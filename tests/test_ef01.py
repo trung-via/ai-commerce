@@ -715,15 +715,15 @@ def test_corrupted_policy_state_fails_closed(tmp_path):
     assert resolve_model(repo, override=explicit).selection == explicit
 
 
-def test_project_policy_prefers_astra_63_medium_and_neon_xhigh():
+def test_project_policy_prefers_neon_xhigh_and_codex_62_high():
     policy_path = (Path(__file__).resolve().parents[1]
                    / "config" / "engineering" / "model-defaults.v1.json")
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
     assert policy["hard_default"] is False
     assert policy["preferred"] == {
-        "executor": "codex", "model": "gpt-6.3-astra", "effort": "medium"}
-    assert policy["fallback"] == {
         "executor": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+    assert policy["fallback"] == {
+        "executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
 
 
 def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
@@ -759,6 +759,60 @@ def test_new_preferred_model_ignores_legacy_or_previous_quota(tmp_path):
         "retry_after": (now + timedelta(hours=2)).isoformat()}
     (repo / STATE_PATH).write_text(json.dumps(legacy), encoding="utf-8")
     assert resolve_model(repo, now=now + timedelta(minutes=5)).selection.executor == "codex"
+
+
+def test_neon_xhigh_default_quota_fallback_and_verified_recovery(tmp_path):
+    repo = _soft_default_repo(tmp_path)
+    now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    observe_result(repo, _soft_default_report(now, status="QUOTA_EXHAUSTED"), now=now)
+    policy_path = repo / "config/engineering/model-defaults.v1.json"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["preferred"] = {"executor": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+    policy["fallback"] = {"executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    primary = ExecutorSelection(**policy["preferred"])
+    backup = ExecutorSelection(**policy["fallback"])
+    # Previous Codex quota cannot demote the newly selected Gemini profile.
+    assert resolve_model(repo, now=now).selection == primary
+    override = ExecutorSelection("codex", "human-selected", "medium")
+    assert resolve_model(repo, override=override, now=now).selection == override
+
+    quota = _soft_default_report(now + timedelta(minutes=1), status="QUOTA_EXHAUSTED")
+    quota.update(executor=primary.executor, model=primary.model, reasoning_effort=primary.effort)
+    assert observe_result(repo, quota, now=now + timedelta(minutes=1)) == "QUOTA_FALLBACK_RECORDED"
+    assert resolve_model(repo, now=now + timedelta(minutes=2)).selection == backup
+    assert resolve_model(repo, override=override, now=now + timedelta(minutes=2)).selection == override
+    due = resolve_model(repo, now=now + timedelta(hours=2))
+    assert due.selection == primary and due.source == "PROJECT_ANTIGRAVITY_RECOVERY_CHECK"
+    # The cooldown permits a check; it does not fabricate quota recovery.
+    assert json.loads((repo / STATE_PATH).read_text())["mode"] == "QUOTA_FALLBACK"
+    recovered = _soft_default_report(now + timedelta(hours=2), status="VERIFICATION_FAILED", completed=True)
+    recovered.update(executor=primary.executor, model=primary.model, reasoning_effort=primary.effort)
+    assert observe_result(repo, recovered, now=now + timedelta(hours=2)) == "ANTIGRAVITY_PREFERENCE_RESTORED"
+    assert resolve_model(repo, now=now + timedelta(hours=2)).selection == primary
+    assert json.loads((repo / STATE_PATH).read_text())["evidence"] == "DETERMINATE_ANTIGRAVITY_RETURN"
+
+
+@pytest.mark.parametrize("status", [
+    "EXECUTION_UNKNOWN", "MODEL_AT_CAPACITY", "EXECUTOR_PERMISSION_DENIED",
+    "MODEL_UNSUPPORTED", "EXECUTOR_FAILED",
+])
+def test_neon_xhigh_nonquota_failures_do_not_switch_provider(tmp_path, status):
+    repo = _soft_default_repo(tmp_path)
+    policy_path = repo / "config/engineering/model-defaults.v1.json"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["preferred"] = {"executor": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+    policy["fallback"] = {"executor": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    report = _soft_default_report(now, status=status)
+    report.update(executor="antigravity", model="gemini-4-neon-xhigh", reasoning_effort="xhigh")
+    assert observe_result(repo, report, now=now) == "IGNORED_UNPROVEN"
+    assert resolve_model(repo, now=now).selection == ExecutorSelection(**policy["preferred"])
+    # Quota for the wrong effort also cannot trigger a provider switch.
+    report.update(status="QUOTA_EXHAUSTED", reasoning_effort="high")
+    report["invocations"][0]["status"] = "QUOTA_EXHAUSTED"
+    assert observe_result(repo, report, now=now) == "IGNORED_OTHER_SELECTION"
 
 
 def test_project_default_resolver_cli_does_not_call_executor(tmp_path):
