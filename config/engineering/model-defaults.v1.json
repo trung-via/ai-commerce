@@ -2,14 +2,14 @@
   "version": 1,
   "hard_default": false,
   "preferred": {
-    "executor": "codex",
-    "model": "gpt-6.3-astra",
-    "effort": "medium"
-  },
-  "fallback": {
     "executor": "antigravity",
     "model": "gemini-4-neon-xhigh",
     "effort": "xhigh"
+  },
+  "fallback": {
+    "executor": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high"
   },
   "recovery_probe_cooldown_seconds": 3600
 }
