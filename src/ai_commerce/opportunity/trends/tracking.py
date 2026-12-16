@@ -260,6 +260,32 @@ def _source_zone(name):
     return ZoneInfo(name)
 
 
+DAILY_CALENDAR_COHORT_REASON = "M00_COMPARABLE_DAILY_CALENDAR_WINDOWS"
+
+
+def _is_complete_day(start, end):
+    return (start.time() == datetime.min.time()
+            and timedelta(0) <= start + timedelta(days=1) - end <= timedelta(seconds=1))
+
+
+def _same_daily_calendar_cohort(series):
+    """Combine only otherwise identical cohorts of complete local days.
+
+    Keep the stored series and original interval offsets for exact legacy replay.
+    """
+    keys = [cohort["key"] for cohort in series["cohorts"]]
+    if len({digest({k: v for k, v in key.items() if k != "window_offsets_microseconds"})
+            for key in keys}) != 1:
+        return False
+    zone = _source_zone(keys[0]["timezone"])
+    for point in series["points"]:
+        window = point["signal"].get("observation_window")
+        if point["unknown_reasons"] or not window or not _is_complete_day(
+                *(_instant(bound).astimezone(zone) for bound in window)):
+            return False
+    return True
+
+
 def _research_blocks(points, reasons, counter):
     """Use local calendar dates for daily evidence and actual samples otherwise."""
     zone = _source_zone(points[0]["timezone"])
@@ -271,9 +297,7 @@ def _research_blocks(points, reasons, counter):
                for a, b in zip(starts, starts[1:])]
     if windows[0]:
         ends = [_instant(w[1]).astimezone(zone) for w in windows]
-        daily = all(start.time() == datetime.min.time()
-                    and timedelta(0) <= start + timedelta(days=1) - end <= timedelta(seconds=1)
-                    for start, end in zip(starts, ends))
+        daily = all(_is_complete_day(start, end) for start, end in zip(starts, ends))
     else:
         daily = (len(set(dates)) == len(points) and len({t.time() for t in starts}) == 1
                  and any(b - a == timedelta(days=1) for a, b in zip(dates, dates[1:])))
@@ -319,8 +343,11 @@ def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | Non
                 "INVALID_M00_TREND_SCOPE")
     conditions, reasons, counter, unused = set(), set(), set(), set()
     if series["comparison_status"] == "INCOMPARABLE":
-        conditions.add("INCOMPARABLE")
-        reasons.add("MULTIPLE_NORMALIZATION_COHORTS")
+        if research and _same_daily_calendar_cohort(series):
+            reasons.add(DAILY_CALENDAR_COHORT_REASON)
+        else:
+            conditions.add("INCOMPARABLE")
+            reasons.add("MULTIPLE_NORMALIZATION_COHORTS")
     signals = [p["signal"] for p in series["points"]]
     if "INCOMPARABLE" in conditions:
         counter.update(s["signal_id"] for s in signals)

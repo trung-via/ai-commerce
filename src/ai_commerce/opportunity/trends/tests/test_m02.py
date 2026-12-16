@@ -672,3 +672,38 @@ def test_m00_distinct_normalizations_and_repeats(ledger):
         if status == "STABLE":
             assert result["independent_timestamp_count"] == 14
             assert len(result["unused_signal_ids"]) == 14
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_m00_calendar_days_keep_comparison_across_full_day_endpoint_conventions(ledger, partial):
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+    from ai_commerce.opportunity.proposals.planning import propose_opportunities
+
+    items = rows([10] * 7 + [20] * 7, timezone="UTC+07:00")
+    zone = timezone(timedelta(hours=7))
+    first = datetime(2026, 10, 15, tzinfo=zone)
+    for i, row in enumerate(items):
+        start = first + timedelta(days=i)
+        loss = timedelta(hours=2) if partial and i == 10 else timedelta(seconds=i % 2)
+        end = start + timedelta(days=1) - loss
+        row.update(observed_at=end.isoformat(), observation_window=[start.isoformat(), end.isoformat()])
+
+    imported, _ = add(ledger, items, verification_status=BRAIN_RESEARCH_SOURCE_STATUS)
+    iid = imported["import"]["import_id"]
+    series = build_series(ledger, import_ids=[iid], topic="coffee", comparison_contexts={
+        iid: context(window_kind="INTERVAL", source_status=BRAIN_RESEARCH_SOURCE_STATUS),
+    })
+    assert series["comparison_status"] == "INCOMPARABLE"
+    assert evaluate_trend(series, as_of=AS_OF)["status"] == "INCOMPARABLE"
+
+    rule = TrendRule(version="m00-block-median.v1")
+    status = "INCOMPARABLE" if partial else "GROWING"
+    hypothesis = evaluate_trend(series, as_of=AS_OF, rule=rule)
+    assert hypothesis["status"] == status
+    proposal, = propose_opportunities(trend_series=[series], signal_ledger=ledger, as_of=AS_OF, trend_rule=rule)
+    assert proposal["trend"]["status"] == status
+    assert proposal["trend"]["comparison_status"] == ("INCOMPARABLE" if partial else "COMPARABLE")
+    if not partial:
+        assert hypothesis["comparison"]["baseline_median"] == 10
+        assert hypothesis["comparison"]["latest_value"] == 20
+        assert len(hypothesis["supporting_signal_ids"]) == 14
