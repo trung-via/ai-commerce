@@ -316,6 +316,34 @@ def test_unrelated_dynamic_import_does_not_poison_a12(tmp_path):
     assert a12 in decision.selected_tests
 
 
+def test_import_graph_keeps_calls_before_aliases_and_unresolved_edges(tmp_path):
+    from ai_commerce.engineering.impact_v21 import _reverse_import_graph
+
+    package = "src/ai_commerce/graph_probe/__init__.py"
+    dependency = "src/ai_commerce/graph_probe/dependency.py"
+    consumer = "tests/test_graph_probe.py"
+    unknown = "tests/test_unknown_probe.py"
+    invalid = "tests/test_invalid_probe.py"
+    mk(tmp_path, package, "")
+    mk(tmp_path, dependency, "")
+    mk(tmp_path, consumer,
+       'load("ai_commerce.graph_probe.dependency")\n'
+       'from importlib import import_module as load\n'
+       'from ai_commerce.graph_probe import *\n')
+    mk(tmp_path, unknown,
+       'def run(name):\n    resolve(name)\n'
+       'from builtins import __import__ as resolve\n')
+    mk(tmp_path, invalid, 'def missing_colon()\n')
+    wildcard_packages = set()
+    reverse, uncertain = _reverse_import_graph(
+        tmp_path, (package, dependency, consumer, unknown, invalid),
+        wildcard_packages=wildcard_packages)
+    assert reverse[dependency] == {consumer}
+    assert reverse[package] == {consumer}
+    assert uncertain == {unknown, invalid}
+    assert wildcard_packages == {package}
+
+
 def test_related_dynamic_import_requires_coverage_proof(tmp_path):
     groups, _, _ = fixture(tmp_path)
     mk(tmp_path, "src/ai_commerce/product/identity.py", 'import importlib\nimportlib.import_module(name)\n')
