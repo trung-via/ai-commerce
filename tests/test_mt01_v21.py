@@ -1794,9 +1794,8 @@ def test_v22_baseline_owner_dependency_order_beats_lexicographic_order(tmp_path,
         independent = oracle["trusted_baseline_manifest_groups"](
             repo=tmp_path, base_sha=base, base_groups=old_groups)
     assert calls == [
-        ("git", "-C", str(tmp_path), "ls-tree", "-r", "--name-only", "-z", base),
-        ("git", "-C", str(tmp_path), "show", f"{base}:work_items/mt01-components/aa-dependent.json"),
-        ("git", "-C", str(tmp_path), "show", f"{base}:work_items/mt01-components/fresh.json"),
+        ("git", "-C", str(tmp_path), "ls-tree", "-r", "-l", "-z", base),
+        ("git", "-C", str(tmp_path), "cat-file", "--batch"),
     ]
     assert [item.name for item in independent] == [
         "fresh", "aa-dependent"]
@@ -1819,6 +1818,39 @@ def test_v22_baseline_batch_truncated_output_fails_closed(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="ONBOARD_BASE_TREE_UNAVAILABLE"):
         load_baseline_component_owner_records(
             root=tmp_path, base_sha=base, existing_groups=old_groups)
+
+
+def test_independent_baseline_batch_rejects_incomplete_or_inconsistent_git_bytes(tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+    import pytest
+
+    base, old_groups = _v22_two_baseline_owners_in_git(tmp_path)
+    oracle = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                ".github/scripts/mt01_v21_oracle.py"))
+    actual_run = subprocess.run
+    for fault in ("short", "extra", "reordered", "same-size mutation"):
+        def corrupt_git(argv, *args, **kwargs):
+            if tuple(argv[-2:]) != ("cat-file", "--batch"):
+                return actual_run(argv, *args, **kwargs)
+            if fault == "reordered":
+                oids = kwargs["input"].splitlines()
+                kwargs["input"] = b"\n".join(reversed(oids)) + b"\n"
+            result = actual_run(argv, *args, **kwargs)
+            if fault == "short":
+                result.stdout = result.stdout[:-1]
+            elif fault == "extra":
+                result.stdout += b"\n"
+            elif fault == "same-size mutation":
+                start = result.stdout.index(b"\n") + 1
+                result.stdout = result.stdout[:start] + b"!" + result.stdout[start + 1:]
+            return result
+
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "run", corrupt_git)
+            with pytest.raises(ValueError, match="BASELINE_OWNER_MANIFEST_UNAVAILABLE"):
+                oracle["trusted_baseline_manifest_groups"](
+                    repo=tmp_path, base_sha=base, base_groups=old_groups)
 
 
 def test_v22_baseline_dependency_cycle_stays_denied_by_planner_and_oracle(tmp_path):
