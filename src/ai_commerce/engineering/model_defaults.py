@@ -1,8 +1,8 @@
 """Human-overridable project soft defaults for NEW EF01/EF02 authoring.
 
 This module never edits a claimed EF02 packet or replays an executor. A quota
-signal changes *future* selections only; quota recovery is confirmed by a new,
-ordinary preferred-provider invocation, not assumed from the passage of time.
+signal permits automatic fallback only for standalone EF01. EF02 keeps its
+preferred model unless the Human selects another. Time alone proves no recovery.
 """
 from __future__ import annotations
 
@@ -90,8 +90,10 @@ def _state(repo: Path, *, preferred: ExecutorSelection | None = None) -> dict:
 
 
 def resolve_model(repo: Path, *, override: ExecutorSelection | None = None,
-                  now: datetime | None = None) -> ModelDecision:
-    """Select only for a NEW action. Explicit Human choice always wins."""
+                  now: datetime | None = None, lane: str = "ef01") -> ModelDecision:
+    """Select only for a new action; never auto-switch EF02 after quota."""
+    if lane not in ("ef01", "ef02"):
+        raise SelectionError("MODEL_DEFAULTS_LANE_INVALID")
     if override is not None:
         return ModelDecision(override, "HUMAN_EXPLICIT", "OVERRIDE")
     preferred, fallback, _ = _policy(Path(repo))
@@ -99,6 +101,9 @@ def resolve_model(repo: Path, *, override: ExecutorSelection | None = None,
     if state["mode"] == "QUOTA_FALLBACK":
         retry_after = state["retry_after"]
         if _utc(now) < _parse(retry_after):
+            if lane == "ef02":
+                return ModelDecision(preferred, "PROJECT_SOFT_DEFAULT", "QUOTA_HOLD",
+                                     retry_after)
             return ModelDecision(fallback, "PROJECT_QUOTA_FALLBACK", "QUOTA_FALLBACK",
                                  retry_after)
         return ModelDecision(preferred, f"PROJECT_{preferred.executor.upper()}_RECOVERY_CHECK", "RECOVERY_DUE",
@@ -171,9 +176,11 @@ def observe_result(repo: Path, report: dict, *, now: datetime | None = None) -> 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Resolve a new AI Commerce model selection; no dispatch")
     parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--lane", choices=("ef01", "ef02"), default="ef02",
+                        help="New-action authoring lane (default EF02; no automatic provider switch)")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(resolve_model(args.repo).as_dict(), sort_keys=True))
+        print(json.dumps(resolve_model(args.repo, lane=args.lane).as_dict(), sort_keys=True))
     except (SelectionError, OSError) as exc:
         parser.error(str(exc))
     return 0

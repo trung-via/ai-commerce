@@ -780,9 +780,14 @@ def test_neon_xhigh_default_quota_fallback_and_verified_recovery(tmp_path):
     quota = _soft_default_report(now + timedelta(minutes=1), status="QUOTA_EXHAUSTED")
     quota.update(executor=primary.executor, model=primary.model, reasoning_effort=primary.effort)
     assert observe_result(repo, quota, now=now + timedelta(minutes=1)) == "QUOTA_FALLBACK_RECORDED"
-    assert resolve_model(repo, now=now + timedelta(minutes=2)).selection == backup
-    assert resolve_model(repo, override=override, now=now + timedelta(minutes=2)).selection == override
-    due = resolve_model(repo, now=now + timedelta(hours=2))
+    on_cooldown = now + timedelta(minutes=2)
+    assert resolve_model(repo, now=on_cooldown, lane="ef01").selection == backup
+    ef02 = resolve_model(repo, now=on_cooldown, lane="ef02")
+    assert ef02.selection == primary and ef02.mode == "QUOTA_HOLD" and ef02.retry_after
+    assert resolve_model(repo, override=override, now=on_cooldown).selection == override
+    assert resolve_model(repo, override=override, now=on_cooldown, lane="ef02").selection == override
+    due = resolve_model(repo, now=now + timedelta(hours=2), lane="ef02")
+    assert due.mode == "RECOVERY_DUE"
     assert due.selection == primary and due.source == "PROJECT_ANTIGRAVITY_RECOVERY_CHECK"
     # The cooldown permits a check; it does not fabricate quota recovery.
     assert json.loads((repo / STATE_PATH).read_text())["mode"] == "QUOTA_FALLBACK"
@@ -826,6 +831,19 @@ def test_project_default_resolver_cli_does_not_call_executor(tmp_path):
     assert obj["executor"] == "codex" and obj["effort"] == "max"
 
 
+def test_model_resolver_cli_defaults_to_ef02_with_no_quota_fallback(tmp_path):
+    repo = _soft_default_repo(tmp_path)
+    now = datetime.now(timezone.utc)
+    assert observe_result(repo, _soft_default_report(now, status="QUOTA_EXHAUSTED"),
+                          now=now) == "QUOTA_FALLBACK_RECORDED"
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    argv = [sys.executable, "-m", "ai_commerce.engineering.model_defaults", "--repo", str(repo)]
+    ef02 = json.loads(subprocess.check_output(argv, env=env, text=True))
+    ef01 = json.loads(subprocess.check_output([*argv, "--lane", "ef01"], env=env, text=True))
+    assert (ef02["executor"], ef02["quota_mode"]) == ("codex", "QUOTA_HOLD")
+    assert (ef01["executor"], ef01["quota_mode"]) == ("antigravity", "QUOTA_FALLBACK")
+
+
 def test_ef01_cli_prefers_soft_default_but_human_override_wins(tmp_path, monkeypatch):
     from ai_commerce.engineering import cli as efcli
     repo = _soft_default_repo(tmp_path)
@@ -854,6 +872,16 @@ def test_ef01_cli_prefers_soft_default_but_human_override_wins(tmp_path, monkeyp
     assert captured[-1] == (ExecutorSelection("antigravity", "other", "high"),
                             "HUMAN_EXPLICIT")
     assert efcli.main(args + ["--model", "partial"]) == 2
+
+    now = datetime.now(timezone.utc)
+    observe_result(repo, _soft_default_report(now, status="QUOTA_EXHAUSTED"), now=now)
+    before = list(captured)
+    assert efcli.main(args + ["--registered-only"]) == 2
+    assert captured == before
+    assert efcli.main(args + ["--registered-only", "--executor", "antigravity",
+                              "--model", "other", "--effort", "high"]) == 1
+    assert captured[-1] == (ExecutorSelection("antigravity", "other", "high"),
+                            "HUMAN_EXPLICIT")
 
 
 def test_new_crlf_txt_normalized_before_actual_verify(tmp_path):
