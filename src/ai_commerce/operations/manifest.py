@@ -180,7 +180,12 @@ class AssetJobManifest:
                 or result["publication_status"] != "NOT_ATTEMPTED"
                 or result["cost_status"] != cost.status or result["cost_amount"] != cost.amount):
             raise ValueError("JobResult identity/state/cost mismatch")
-        snapshot = validate_record("SourceSnapshot", result["source_snapshot"])
+        # JobResult already validates this nested object through the exact
+        # SourceSnapshot schema ref and the same format checker. A04 additionally
+        # requires a non-null source and independently checks its provenance.
+        snapshot = result["source_snapshot"]
+        if not isinstance(snapshot, dict):
+            raise ValueError("INVALID_SourceSnapshot: expected JSON object")
         source_hash = source["sha256"] if source else digest
         source_ref = source["source_ref"] if source else "request:" + digest
         if (snapshot["sha256"] != source_hash or snapshot["snapshot_id"] != "snapshot:" + source_hash
