@@ -1802,7 +1802,23 @@ def test_938_exact_witness_is_fingerprinted_contract_not_coverage(tmp_path, monk
     with pytest.raises(RemoteRequestError, match="^ISSUER_NOT_AUTHORIZED_FOR_ACTOR$"):
         validate(packet, issuer="untrusted-executor", owner="owner")
     assert validate(packet, issuer="owner", owner="owner") == packet
-    result = validate_acceptance_scope(packet, repo=tmp_path)
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(packet), encoding="utf-8")
+    observed = []
+
+    def observe_acceptance_scope(batch, *, repo, **kwargs):
+        # Observe the CLI's real call rather than analyzing the same tree twice.
+        assert batch == original and repo == tmp_path.resolve()
+        result = validate_acceptance_scope(batch, repo=repo, **kwargs)
+        assert batch == original
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(cli, "validate_acceptance_scope", observe_acceptance_scope)
+    assert cli.main(["validate", "--request-file", str(request), "--checkout", str(tmp_path),
+                     "--issuer-login", "owner", "--owner-login", "owner"]) == 0
+    (result,) = observed
+    assert json.loads(capsys.readouterr().out)["acceptance_scope"] == result
     assert result["status"] == "PRE_EXECUTOR_COMPATIBLE"  # Existing host dispatch wire contract.
     assert result["coverage_status"] == "PRE_EXECUTOR_CONTRACTED_NOT_PROVEN"
     assert result["actions"][0]["status"] == "PRE_EXECUTOR_CONTRACTED_NOT_PROVEN"
@@ -1811,11 +1827,6 @@ def test_938_exact_witness_is_fingerprinted_contract_not_coverage(tmp_path, monk
         "source_sha": packet["source_sha"], "request_fingerprint": fingerprint(packet),
         "witnesses": WAKEHUB_WITNESSES, "coverage_proven": False}
     assert packet == original
-    request = tmp_path / "request.json"
-    request.write_text(json.dumps(packet), encoding="utf-8")
-    assert cli.main(["validate", "--request-file", str(request), "--checkout", str(tmp_path),
-                     "--issuer-login", "owner", "--owner-login", "owner"]) == 0
-    assert json.loads(capsys.readouterr().out)["acceptance_scope"] == result
     # Neither an executor's invented declaration nor a different pin can reuse
     # the issuer's dispatch fingerprint. No output file is an authority source.
     for field in ("instruction", "allowed_paths", "source_sha"):
