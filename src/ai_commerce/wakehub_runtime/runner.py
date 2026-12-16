@@ -12059,6 +12059,21 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
     pulse_configured = registration.project_only and _PRODUCTION_REVIEW_CONFIG in runtime.raw
     a10_research_configured = registration.project_only and _PRODUCTION_RESEARCH_CONFIG in runtime.raw
+    protected = isinstance(chrome, _SupervisorChrome) and chrome._operational_custody is not None
+    fresh_tab_custody = protected and registration.project_only and selection.direct_project and not chrome.hostops
+
+    def current_chrome_process(db) -> str | None:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chrome_lifecycle'").fetchone() is None:
+            return None
+        row = db.execute("SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()
+        if row is None:
+            return None
+        try:
+            record = _decode_unique(row[0])
+            _validate_chrome(record)
+            return record.get("process")
+        except (RuntimeHold, ValueError, TypeError, KeyError):
+            return None
 
     def pulse_reservations(db, through):
         # Project-only rows are one-shot. Select only frozen PULSE sends eligible for local readback.
@@ -12105,6 +12120,88 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 if _a10_research_packet_matches_current_scope(db, registration, runtime, frozen, preview):
                     yield frozen, saved, preview
 
+    def a10_research_pre_send_reservations(db, through, *, chrome_process: str | None = None):
+        if (not a10_research_configured or not fresh_tab_custody or not selection.direct_project
+                or health.code != "CHROME_OWNED" or not _chrome_digest(chrome_process)):
+            return
+        rows = db.execute(
+            "SELECT w.decision_id, w.packet_id, w.chat_id, w.record "
+            "FROM project_wakes w JOIN decision_demands d USING(decision_id) "
+            "WHERE (? IS NULL OR d.rowid > ?) "
+            "AND CASE WHEN json_valid(d.contract) THEN json_extract(d.contract, '$.obligation') END = ? "
+            "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END = 'PRE_SEND' "
+            "ORDER BY w.rowid",
+            (through, through, _A10_RESEARCH_OBLIGATION),
+        )
+        has_owner_receipts = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_decision_receipts'"
+        ).fetchone() is not None
+        expected_reg_sha = digest(asdict(registration))
+        scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+        scope_pin = _project_a10_research_scope(registration, scope)
+        for decision_id, packet_id, chat_id, raw in rows:
+            saved = _ProjectReservation.read(raw, chat_id)
+            if (saved.phase != "PRE_SEND"
+                    or saved._withdrawn_scope is not None
+                    or saved.selection != selection
+                    or not saved.selection.direct_project
+                    or not saved.opening
+                    or saved.native_staging
+                    or saved.document is None
+                    or saved.payload_sha256 is None
+                    or saved.browser is None
+                    or saved.browser[1] != chrome_process
+                    or saved.chat_url is not None
+                    or saved.turn_ref is not None
+                    or saved.prior_refs
+                    or saved.delivery_reason is not None):
+                continue
+            frozen = Journal._read_continuity_packet(db, packet_id)
+            _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
+            if not _is_a10_research_project_packet(frozen):
+                continue
+            try:
+                if _decode_unique(frozen.context).get("registration_sha256") != expected_reg_sha:
+                    continue
+                demand = Journal._read_decision_demand(db, frozen.decision_id)
+                if (demand is None or demand.classification != "DECISION_NEEDED"
+                        or Journal._current_decision_revision(db, demand.obligation_key) != demand.decision_id):
+                    continue
+                if has_owner_receipts and db.execute(
+                    "SELECT 1 FROM owner_decision_receipts WHERE checkpoint=? AND disposition='RECORD_ONLY'",
+                    (frozen.checkpoint,),
+                ).fetchone() is not None:
+                    continue
+                preview = _project_wake_preview(db, registration, frozen)
+                if not _a10_research_packet_matches_current_scope(db, registration, runtime, frozen, preview):
+                    continue
+                expected_req = _ProjectDoorbell.compact_for_packet(
+                    replace(registration.binding, chat_url=selection.project_url),
+                    selection, saved.id_for(frozen, selection), frozen, continuation=preview,
+                )
+                if saved.payload_sha256 != bytes_digest(expected_req.canonical_bytes):
+                    continue
+                opened = ProductionPipelineOrchestrator.open_committed_a10_research(
+                    state_dir=scope["state_dir"],
+                    a10_state_dir=scope["a10_state_dir"],
+                    authorization_ref=scope["authorization_ref"],
+                    request_sha256=preview["request_sha256"],
+                )
+                if opened is None:
+                    continue
+                _, cand = opened
+                if cand.accepted_receipt is not None:
+                    continue
+                stored = db.execute(
+                    "SELECT source_event FROM execution_source_events WHERE source_key=?",
+                    (demand.coverage[0].identity.key,),
+                ).fetchone()
+                if stored is None or _build_a10_research_proof(cand, scope_sha256=scope_pin) != _decode_unique(stored[0]):
+                    continue
+            except (RuntimeHold, OrchestrationError, ValueError, TypeError, KeyError, OSError, sqlite3.DatabaseError):
+                continue
+            yield frozen, saved, preview
+
     try:
         if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
             waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
@@ -12139,11 +12236,21 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                         ) is not None
                         for frozen, saved, preview in pulse_reservations(db, through)
                     )
-                    has_a10_work = a10_research_configured and has_wakes and any(
-                        health.code == "CHROME_OWNED" or _committed_a10_research_reservation(
-                            db, registration, runtime, frozen, saved, preview,
-                        ) is not None
-                        for frozen, saved, preview in a10_research_reservations(db, through)
+                    has_a10_work = a10_research_configured and has_wakes and (
+                        any(
+                            health.code == "CHROME_OWNED" or _committed_a10_research_reservation(
+                                db, registration, runtime, frozen, saved, preview,
+                            ) is not None
+                            for frozen, saved, preview in a10_research_reservations(db, through)
+                        )
+                        or (
+                            health.code == "CHROME_OWNED"
+                            and any(
+                                True for _ in a10_research_pre_send_reservations(
+                                    db, through, chrome_process=current_chrome_process(db),
+                                )
+                            )
+                        )
                     )
                     if not has_pulse_work and not has_a10_work:
                         return waiting
@@ -12172,8 +12279,6 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         unfinished = []
         unresolved = set()
         eligible = []
-        protected = isinstance(chrome, _SupervisorChrome) and chrome._operational_custody is not None
-        fresh_tab_custody = protected and registration.project_only and selection.direct_project and not chrome.hostops
         launch = registration.project_only and health.code in ("CHROME_ABSENT", "CHROME_ACQUISITION_NOT_READY")
         launch_allowed = True
         cutover = None
@@ -12251,6 +12356,18 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     continue
                 if health.code == "CHROME_OWNED":
                     a10_reconcile.append((frozen, saved))
+            if health.code == "CHROME_OWNED" and fresh_tab_custody:
+                chrome_process = data.get("chrome", {}).get("process")
+                for frozen, saved, _ in a10_research_pre_send_reservations(
+                    db, through, chrome_process=chrome_process,
+                ):
+                    demand = journal._read_decision_demand(db, frozen.decision_id)
+                    if demand is None or demand.obligation_key in unresolved:
+                        continue
+                    if (launch_eligible(demand) and _project_packet(txn, demand) == frozen
+                            and source_eligible(demand, allow_resolve=False)):
+                        unresolved.add(demand.obligation_key)
+                        eligible.append((frozen, saved))
 
         for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
                                                        project_only=registration.project_only):
@@ -12370,7 +12487,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 _record_project_delivery_reason(txn, packet, selection, outcome)
             if outcome.status != "HOLD":
                 return outcome
-            if registration.project_only and _normal_source_wait(outcome, health):
+            if registration.project_only and saved is None and _normal_source_wait(outcome, health):
                 return first_failure or outcome
             if saved is None:
                 return outcome
@@ -12894,7 +13011,59 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                 evidence,
                 replayed=replayed,
             )
-    _require(saved is None or (not project_only and saved.phase == "PRE_SEND"), "PROJECT_RESERVATION_INVALID")
+    a10_revalidating = (
+        saved is not None
+        and project_only
+        and is_a10
+        and selection.direct_project
+        and saved.phase == "PRE_SEND"
+        and saved._withdrawn_scope is None
+        and saved.selection == selection
+        and saved.opening
+        and not saved.native_staging
+        and saved.document is not None
+        and saved.payload_sha256 is not None
+        and saved.browser is not None
+        and saved.chat_url is None
+        and saved.turn_ref is None
+        and not saved.prior_refs
+        and saved.delivery_reason is None
+    )
+    _require(saved is None or (not project_only and saved.phase == "PRE_SEND") or a10_revalidating,
+             "PROJECT_RESERVATION_INVALID")
+    if a10_revalidating:
+        _require(close_guard is not None, "PROJECT_RESERVATION_INVALID")
+        if _decode_unique(packet.context).get("registration_sha256") != digest(asdict(txn.registration)):
+            return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=replayed)
+        through = _saved_standing_cursor(txn.connection).get("clear", {}).get("through")
+        if through is not None:
+            demand_row = txn.connection.execute(
+                "SELECT rowid FROM decision_demands WHERE decision_id=?", (packet.decision_id,),
+            ).fetchone()
+            if demand_row is None or demand_row[0] <= through:
+                return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=replayed)
+        demand = txn.journal._read_decision_demand(txn.connection, packet.decision_id)
+        if (demand is None or _project_packet(txn, demand) != packet
+                or not _current_project_a10_research_demand(txn, runtime, demand)):
+            return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=replayed)
+        scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+        scope_pin = _project_a10_research_scope(txn.registration, scope)
+        try:
+            opened = ProductionPipelineOrchestrator.open_committed_a10_research(
+                state_dir=scope["state_dir"],
+                a10_state_dir=scope["a10_state_dir"],
+                authorization_ref=scope["authorization_ref"],
+                request_sha256=a10_preview["request_sha256"],
+            )
+            stored = txn.connection.execute(
+                "SELECT source_event FROM execution_source_events WHERE source_key=?",
+                (demand.coverage[0].identity.key,),
+            ).fetchone()
+            if (opened is None or opened[1].accepted_receipt is not None or stored is None
+                    or _build_a10_research_proof(opened[1], scope_sha256=scope_pin) != _decode_unique(stored[0])):
+                return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=replayed)
+        except (RuntimeHold, OrchestrationError, ValueError, TypeError, KeyError, OSError, sqlite3.DatabaseError):
+            return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence, replayed=replayed)
     if saved is None:
         formatter = (_ProjectDoorbell.compact_for_packet if project_only and selection.direct_project
                      else _ProjectDoorbell.for_packet)
@@ -12917,7 +13086,18 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
         _write_project_wake(txn, packet, saved, start=True, create_table=not has_wakes)
     else:
         request = _project_request(txn.connection, txn.registration, packet, saved)
+        if a10_revalidating:
+            expected_compact = _ProjectDoorbell.compact_for_packet(
+                replace(txn.registration.binding, chat_url=selection.project_url),
+                selection, saved.id_for(packet, selection), packet, continuation=a10_preview,
+            )
+            _require(request == expected_compact, "PROJECT_PAYLOAD_CHANGED")
     _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
+    if a10_revalidating:
+        if saved.browser != browser:
+            return Result("HOLD", "PROJECT_BROWSER_RECONCILE_REQUIRED", evidence, replayed=replayed)
+        if saved.document in documents:
+            return Result("HOLD", "PROJECT_RESERVATION_INVALID", evidence, replayed=replayed)
     args = dict(binding=request.binding, selection=selection, message=request.canonical_bytes.decode("ascii"),
                 revalidate=guard)
     if guard_connected is not None:
@@ -12929,8 +13109,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
     diagnostic = None
     fresh_tab = None
     # Only the protected direct Project path supplies close_guard.
-    # Resumed reservations have no in-memory fresh-target custody.
-    scoped = close_guard is not None and not replayed
+    # Resumed non-A10 reservations have no in-memory fresh-target custody.
+    scoped = close_guard is not None and (not replayed or a10_revalidating)
     if selection.direct_project:
         args["reserved_payload_sha256"] = saved.payload_sha256
         diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
@@ -12977,6 +13157,7 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
 
     def capture_fresh_tab(tab: cdp_doorbell._FreshProjectTab) -> None:
         nonlocal fresh_tab
+        _require(type(tab) is cdp_doorbell._FreshProjectTab, "TARGET_PAGE_CHANGED")
         if fresh_tab is not None:
             _require((tab.context_id, tab.target_id) == (fresh_tab.context_id, fresh_tab.target_id)
                      and fresh_tab.page is None and tab.page is not None, "TARGET_PAGE_CHANGED")
@@ -12985,6 +13166,28 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
     def inspect() -> cdp_doorbell.LocalUISurface:
         document = saved.document
         unavailable = documents
+        if a10_revalidating:
+            _require(saved.browser == browser, "PROJECT_BROWSER_RECONCILE_REQUIRED")
+            _require(document is not None and document not in unavailable
+                     and saved.opening and not saved.native_staging,
+                     "PROJECT_RESERVATION_INVALID")
+            surfaces = []
+            result = inspect_ui(
+                capture=surfaces.append,
+                document=document,
+                unavailable_documents=unavailable,
+                resume_draft=False,
+                before_open=None,
+                a10_research_return=(a10_preview["request_sha256"], request.event_key),
+                _fresh_tab=capture_fresh_tab,
+                _revalidate_a10_document=True,
+            )
+            if result.code == "PROJECT_SURFACE_UNVERIFIED":
+                raise RuntimeHold("PROJECT_PINNED_DOCUMENT_RECONCILE_REQUIRED")
+            _require(result.code == "READY", result.code)
+            _require(len(surfaces) == 1 and not surfaces[0].prior_refs
+                     and surfaces[0].document == document, "PROJECT_FRESH_SURFACE_UNVERIFIED")
+            return surfaces[0]
         restarted = saved.browser is not None and saved.browser != browser
         if restarted:
             # The same owner and logon must prove a newer Chrome process. PRE_SEND
@@ -13127,8 +13330,11 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                               outcome.code, evidence, replayed=replayed)
             finally:
                 is_assistant_return = is_pulse or is_a10
-                close_ready = (not click_invoked or pulse_close_allowed or a10_close_allowed
-                               or (not is_assistant_return and close_deadline is not None))
+                if a10_revalidating:
+                    close_ready = a10_close_allowed or (not click_invoked and saved.native_staging)
+                else:
+                    close_ready = (not click_invoked or pulse_close_allowed or a10_close_allowed
+                                   or (not is_assistant_return and close_deadline is not None))
                 if fresh_tab is not None and close_ready:
                     # Keep the delivery connection alive and preserve the Send/commit result.
                     with suppress(Exception):

@@ -20664,6 +20664,8 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
         "click_count": 0,
         "connect_count": 0,
         "click_ready": True,
+        "connected": True,
+        "fail_after_capture": False,
     }
 
     class _Button:
@@ -20692,11 +20694,15 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
             self.target_id = target_id
             self.clock = clock
             self.url = "about:blank"
+            self.cdp_url = None
             self.assigned_chat_url = chat_url
             self.staged = False
             self.staged_text = None
             self.sent = False
             self.sent_text = None
+            self.check_override = None
+            self.pre_stage_refs = []
+            self._capture_seen = False
 
         def goto(self, url, **kwargs):
             self.url = url
@@ -20705,9 +20711,17 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
             if script == r.cdp_doorbell._DOCUMENT_CLOCK:
                 return self.clock
             if script == r.cdp_doorbell._CHECK:
+                if state["fail_after_capture"] and self._capture_seen:
+                    state["fail_after_capture"] = False
+                    state["connected"] = False
+                    raise RuntimeError("simulated transport drop after capture before staging")
+                if self.check_override is not None:
+                    return self.check_override
                 return "DRAFT_PRESENT" if self.staged else "READY"
             if script == r.cdp_doorbell._PRE_STAGE_REFS:
-                return []
+                if state["fail_after_capture"] and not self._capture_seen:
+                    self._capture_seen = True
+                return self.pre_stage_refs
             if script == r.cdp_doorbell._INSERT:
                 self.staged = True
                 self.staged_text = args["text"]
@@ -20746,7 +20760,7 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
                     "type": "page",
                     "targetId": self._page.target_id,
                     "browserContextId": ctx_id,
-                    "url": self._page.url,
+                    "url": self._page.url if self._page.cdp_url is None else self._page.cdp_url,
                 }}
             raise AssertionError(method)
 
@@ -20798,9 +20812,11 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
             return _PageSession(page)
 
     ctx = _Context()
+    state["context"] = ctx
+    state["context_id"] = ctx_id
     browser = SimpleNamespace(
         contexts=[ctx],
-        is_connected=lambda: True,
+        is_connected=lambda: state["connected"],
         new_browser_cdp_session=lambda: _BrowserSession(),
     )
 
@@ -21882,6 +21898,21 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
             "limitations": [f"Synthetic {tag} fixture"],
         }, sort_keys=True, separators=(",", ":"))
 
+    def _no_suitable_reply(req_sha: str, res_id: str, *, tag: str):
+        base_obj = json.loads(_synthetic_reply(req_sha, res_id, tag=tag))
+        base_obj["outcome"] = "NO_SUITABLE_OPPORTUNITY"
+        base_obj["sources"] = [base_obj["sources"][0]]
+        cand = base_obj["candidates"][0]
+        cand["observations"] = [
+            {"observed_at": "2026-12-08T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 45, "evidence_excerpt": "d1"},
+            {"observed_at": "2026-12-10T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 25, "evidence_excerpt": "d2"},
+            {"observed_at": "2026-12-12T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 10, "evidence_excerpt": "d3"},
+        ]
+        base_obj["candidates"] = [cand]
+        base_obj["selected_candidate_key"] = None
+        base_obj["limitations"] = [f"Synthetic {tag} no suitable opportunity"]
+        return json.dumps(base_obj, sort_keys=True, separators=(",", ":"))
+
     plan = {"by_job": {}}
 
     def responder(_page, sent_text):
@@ -21914,6 +21945,8 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
             return {"status": "STREAMING"}
         if mode == "WRONG_RESERVATION":
             return {"status": "COMPLETE", "text": _synthetic_reply(cont["request_sha256"], "f" * 64, tag=job_id)}
+        if mode == "NO_SUITABLE_OPPORTUNITY":
+            return {"status": "COMPLETE", "text": _no_suitable_reply(cont["request_sha256"], manifest["reservation_id"], tag=job_id)}
         return {"status": "COMPLETE", "text": _synthetic_reply(cont["request_sha256"], manifest["reservation_id"], tag=job_id)}
 
     inv, cdp_state = _r2_make_cdp_inventory(monkeypatch, selection=selection, decision_responder=responder)
@@ -22334,6 +22367,513 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     assert (blocked.status, blocked.code) == ("HOLD", "SEND_BLOCKED")
     assert cdp_state["click_count"] == clicks
     assert cdp_state["closed_targets"] == [*prior_closes, cdp_state["pages"][-1].target_id]
+
+    # Failure AFTER staging (native_staging=True) stays fenced on next tick; SEND_RESERVED stays readback-only.
+    cdp_state["click_ready"] = True
+    with closing(sqlite3.connect(journal_path)) as db:
+        preclick_row = db.execute("SELECT * FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
+    preclick_saved = r._ProjectReservation.read(preclick_row[3], preclick_row[2])
+    assert preclick_saved.phase == "PRE_SEND" and preclick_saved.native_staging is True
+    opens_preclick = cdp_state["open_count"]
+    fenced_post_stage = r._run_project_wake(make_chrome(), owned_health)
+    assert (fenced_post_stage.status, fenced_post_stage.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
+    assert (cdp_state["click_count"], cdp_state["open_count"]) == (clicks, opens_preclick)
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute("SELECT * FROM project_wakes WHERE decision_id=?", (preclick_row[0],)).fetchone() == preclick_row
+
+    # Captured A10 PRE_SEND (failure after capture, before staging): revalidates exact live custody over
+    # attached Chrome, performs ONE same-reservation first send into M01-M05/A03, and ZERO second call thereafter.
+    _register_owner_job("m00-presend-recover", "cyc-pre-rec", "Discover synthetic cable tray demand")
+    cdp_state["fail_after_capture"] = True
+    opens_r = cdp_state["open_count"]
+    clicks_r = cdp_state["click_count"]
+    closes_r = list(cdp_state["closed_targets"])
+    cap_drop = r._run_project_wake(make_chrome(), owned_health)
+    assert (cap_drop.status, cap_drop.code) == ("HOLD", "PROJECT_CDP_UNAVAILABLE")
+    assert cdp_state["open_count"] == opens_r + 1
+    assert cdp_state["click_count"] == clicks_r
+    assert cdp_state["closed_targets"] == closes_r
+    rec_page = cdp_state["pages"][-1]
+    assert rec_page in cdp_state["context"].pages
+    with closing(sqlite3.connect(journal_path)) as db:
+        rec_row = db.execute("SELECT decision_id, packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
+        rec_total_before = db.execute("SELECT COUNT(*) FROM project_wakes").fetchone()[0]
+    rec_saved = r._ProjectReservation.read(rec_row[3], rec_row[2])
+    assert (rec_saved.phase == "PRE_SEND" and rec_saved.opening is True and rec_saved.document is not None
+            and rec_saved.native_staging is False and rec_saved.payload_sha256 is not None
+            and rec_saved.turn_ref is None and rec_saved.chat_url is None and rec_saved.browser is not None)
+    assert r._observe_a10_research(scope, "m00-presend-recover")["receipt_id"] is None
+
+    cdp_state["connected"] = True
+    # Absent Chrome must NOT launch a replacement browser/tab for an existing PRE_SEND.
+    absent_pre = r._run_project_wake(make_chrome(), absent_health)
+    assert absent_pre.status == "HOLD" and absent_pre.code == "PROJECT_DECISION_WAITING"
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_r + 1, clicks_r)
+
+    first_send = r._run_project_wake(make_chrome(), owned_health)
+    assert (first_send.status, first_send.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+    assert first_send.replayed is True
+    assert cdp_state["open_count"] == opens_r + 1  # Zero replacement tab!
+    assert cdp_state["click_count"] == clicks_r + 1  # Exactly one same-reservation first send!
+    assert cdp_state["closed_targets"] == [*closes_r, rec_page.target_id]
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM project_wakes").fetchone()[0] == rec_total_before
+        rec_after = db.execute(
+            "SELECT decision_id, packet_id, chat_id, record FROM project_wakes WHERE decision_id=?", (rec_row[0],)
+        ).fetchone()
+    assert rec_after[:2] == rec_row[:2]
+    rec_done = r._ProjectReservation.read(rec_after[3], rec_after[2])
+    assert (rec_done.phase == "UI_TURN_OBSERVED" and rec_done.document == rec_saved.document
+            and rec_done.native_staging is True and rec_done.turn_ref is not None and rec_done.chat_url is not None)
+    rec_brief = json.loads((a10_state_dir / "m00-presend-recover" / "brief.json").read_bytes())
+    assert store.load_brief(brief_digest(rec_brief)) == rec_brief
+
+    # Next tick makes NO second send for the completed reservation.
+    after_rec = r._run_project_wake(make_chrome(), owned_health)
+    assert (after_rec.status, after_rec.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_r + 1, clicks_r + 1)
+
+    # Honest NO_SUITABLE_OPPORTUNITY witness through captured PRE_SEND revalidation: no brief or A03 fabricated.
+    _register_owner_job("m00-no-opp", "cyc-no-opp", "Discover synthetic saturated notebook stand")
+    plan["by_job"]["m00-no-opp"] = "NO_SUITABLE_OPPORTUNITY"
+    cdp_state["fail_after_capture"] = True
+    opens_no = cdp_state["open_count"]
+    clicks_no = cdp_state["click_count"]
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_CDP_UNAVAILABLE"
+    cdp_state["connected"] = True
+    no_opp = r._run_project_wake(make_chrome(), owned_health)
+    assert (no_opp.status, no_opp.code) == ("BRAIN_CORRELATED", "NO_SUITABLE_OPPORTUNITY")
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_no + 1, clicks_no + 1)
+    no_opp_dir = a10_state_dir / "m00-no-opp"
+    no_opp_decision = json.loads((no_opp_dir / "decision.json").read_bytes())
+    assert no_opp_decision["outcome"] == "NO_SUITABLE_OPPORTUNITY" and no_opp_decision["selected_proposal_id"] is None
+    assert not (no_opp_dir / "brief.json").exists()
+    assert json.loads((no_opp_dir / "research_receipt.json").read_bytes())["outcome"] == "NO_SUITABLE_OPPORTUNITY"
+    r._run_project_wake(make_chrome(), owned_health)
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_no + 1, clicks_no + 1)
+
+    # Revalidated PRE_SEND entering STREAMING preserves SEND_RESERVED readback-only without any second send.
+    _register_owner_job("m00-presend-slow", "cyc-pre-slow", "Discover synthetic slow desk mat")
+    plan["by_job"]["m00-presend-slow"] = "STREAMING"
+    cdp_state["fail_after_capture"] = True
+    opens_sl = cdp_state["open_count"]
+    clicks_sl = cdp_state["click_count"]
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_CDP_UNAVAILABLE"
+    cdp_state["connected"] = True
+    sl_sent = r._run_project_wake(make_chrome(), owned_health)
+    assert (sl_sent.status, sl_sent.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_PENDING")
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 1, clicks_sl + 1)
+    sl_again = r._run_project_wake(make_chrome(), owned_health)
+    assert sl_again.status == "UNKNOWN_EFFECT"
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 1, clicks_sl + 1)
+    plan["by_job"]["m00-presend-slow"] = "COMPLETE"
+    sl_done = r._run_project_wake(make_chrome(), owned_health)
+    assert (sl_done.status, sl_done.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 1, clicks_sl + 1)
+    sl_brief = json.loads((a10_state_dir / "m00-presend-slow" / "brief.json").read_bytes())
+    assert store.load_brief(brief_digest(sl_brief)) == sl_brief
+
+    # Wrong/missing/ambiguous/tainted custody, draft, prior user turn, auth surface, changed browser ticks,
+    # independent progress while PRE_SEND holds, and failure after staging on revalidated tab.
+    _register_owner_job("m00-presend-neg", "cyc-pre-neg", "Discover synthetic monitor riser")
+    cdp_state["fail_after_capture"] = True
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_CDP_UNAVAILABLE"
+    cdp_state["connected"] = True
+    neg_page = cdp_state["pages"][-1]
+    opens_n = cdp_state["open_count"]
+    clicks_n = cdp_state["click_count"]
+    closes_n = list(cdp_state["closed_targets"])
+    with closing(sqlite3.connect(journal_path)) as db:
+        neg_row = db.execute("SELECT decision_id, packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
+    neg_saved = r._ProjectReservation.read(neg_row[3], neg_row[2])
+
+    def assert_neg_hold(expected_code):
+        res = r._run_project_wake(make_chrome(), owned_health)
+        assert (res.status, res.code) == ("HOLD", expected_code), (expected_code, res)
+        assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_n, clicks_n), expected_code
+        assert cdp_state["closed_targets"] == closes_n, expected_code
+        with closing(sqlite3.connect(journal_path)) as db:
+            assert db.execute(
+                "SELECT decision_id, packet_id, chat_id, record FROM project_wakes WHERE decision_id=?", (neg_row[0],)
+            ).fetchone() == neg_row, expected_code
+
+    neg_page.check_override = "DRAFT_PRESENT"
+    assert_neg_hold("DRAFT_PRESENT")
+    neg_page.check_override = "PROJECT_AUTH_SURFACE"
+    assert_neg_hold("PROJECT_AUTH_SURFACE")
+    neg_page.check_override = None
+
+    neg_page.pre_stage_refs = ["prior-turn-1"]
+    assert_neg_hold("PROJECT_FRESH_SURFACE_UNVERIFIED")
+    neg_page.pre_stage_refs = []
+
+    cdp_state["context"].pages.append(neg_page)
+    assert_neg_hold("PROJECT_SURFACE_AMBIGUOUS")
+    cdp_state["context"].pages.pop()
+
+    orig_clock = neg_page.clock
+    neg_page.clock = orig_clock + 1.0
+    assert_neg_hold("PROJECT_PINNED_DOCUMENT_RECONCILE_REQUIRED")
+    neg_page.clock = orig_clock
+
+    neg_page.cdp_url = neg_page.assigned_chat_url
+    assert_neg_hold("EXACT_CHAT_CDP_TARGET_UNPROVEN")
+    neg_page.cdp_url = None
+
+    # Changed browser creation ticks (same process hash): fenced BEFORE CDP connect (zero connects/opens/clicks).
+    with monkeypatch.context() as mp_tick:
+        mp_tick.setattr(r, "_owned_chrome_process", lambda _p, _d: (digest("m00-proc"), 201))
+        mp_tick.setattr(r, "_check_project_browser_generation", lambda *a, **k: 201)
+        connects_before_br = cdp_state["connect_count"]
+        br_hold = r._run_project_wake(make_chrome(), owned_health)
+        assert (br_hold.status, br_hold.code) == ("HOLD", "PROJECT_BROWSER_RECONCILE_REQUIRED")
+        assert cdp_state["connect_count"] == connects_before_br + 1  # Only m00-badres readback connected; PRE_SEND did not!
+        assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_n, clicks_n)
+
+    # Tainted custody: duplicate document already owned by another reservation stays fenced before CDP connect.
+    with runtime0.journal.locked(registration, execution_owner=runtime0.principal) as (txn, _):
+        neg_pkt = r.Journal._read_continuity_packet(txn.connection, neg_row[1])
+        adapter_taint = r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv)
+        connects_taint = cdp_state["connect_count"]
+        tainted = r._deliver_project_wake(
+            txn, adapter_taint, selection, neg_pkt, neg_saved, lambda: None,
+            neg_saved.browser, True, frozenset({neg_saved.document}),
+            close_guard=lambda: True, runtime=make_chrome().runtime,
+        )
+        assert (tainted.status, tainted.code) == ("HOLD", "PROJECT_RESERVATION_INVALID")
+        assert cdp_state["connect_count"] == connects_taint
+
+    # Missing target + independent progress: independent fresh A10 job succeeds while missing PRE_SEND stays fenced.
+    cdp_state["context"].pages.remove(neg_page)
+    assert_neg_hold("PROJECT_PINNED_DOCUMENT_RECONCILE_REQUIRED")
+    _register_owner_job("m00-indep-missing", "cyc-ind-miss", "Discover synthetic independent wrist rest")
+    indep_ok = r._run_project_wake(make_chrome(), owned_health)
+    assert (indep_ok.status, indep_ok.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+    assert cdp_state["open_count"] == opens_n + 1 and cdp_state["click_count"] == clicks_n + 1
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute(
+            "SELECT decision_id, packet_id, chat_id, record FROM project_wakes WHERE decision_id=?", (neg_row[0],)
+        ).fetchone() == neg_row
+
+    # Restore neg_page, then fail AFTER staging (SEND_BLOCKED): stays permanently fenced with native_staging=True.
+    cdp_state["context"].pages.append(neg_page)
+    cdp_state["click_ready"] = False
+    post_stage_reval = r._run_project_wake(make_chrome(), owned_health)
+    assert (post_stage_reval.status, post_stage_reval.code) == ("HOLD", "SEND_BLOCKED")
+    assert cdp_state["click_count"] == clicks_n + 1
+    assert neg_page.target_id in cdp_state["closed_targets"]
+    cdp_state["click_ready"] = True
+    with closing(sqlite3.connect(journal_path)) as db:
+        neg_fenced = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?", (neg_row[0],)).fetchone()
+    assert r._ProjectReservation.read(neg_fenced[1], neg_fenced[0]).native_staging is True
+
+    # Clean isolated journal: verify idle precheck does NOT acquire write lock for unaffected PULSE/ordinary
+    # one-shot PRE_SEND, no-document PRE_SEND, changed browser process, changed scope/registration,
+    # changed request, or cleared watermark; only exact live A10 PRE_SEND revalidates once.
+    clean_root = tmp_path / "m00-clean-fence"
+    clean_root.mkdir()
+    clean_prod = clean_root / "prod"
+    clean_a10 = clean_root / "a10"
+    clean_cfg_path = i["config_path"].with_name("m00-clean-fence.json")
+    clean_journal_path = clean_cfg_path.with_name("m00-clean-fence.sqlite3")
+    clean_cfg = {
+        "schema": "WakeHubRuntimeR1.v1",
+        "registration": asdict(registration),
+        "journal": str(clean_journal_path),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity()},
+        "production_review": {"state_dir": str(clean_prod), "authorization_ref": auth_ref},
+        "production_research": {
+            "state_dir": str(clean_prod),
+            "a10_state_dir": str(clean_a10),
+            "authorization_ref": auth_ref,
+        },
+    }
+    i["save"](clean_cfg_path, clean_cfg)
+    clean_rt0 = r._read_runtime_config(clean_cfg_path, i["root"])
+    with clean_rt0.journal.locked(registration) as (txn, _):
+        txn.write_chrome({"scope": digest("m00-clean-scope"), "process": digest("m00-proc"), "launch": None}, migrate=True)
+
+    clean_inv, clean_cdp = _r2_make_cdp_inventory(monkeypatch, selection=selection, decision_responder=responder)
+    monkeypatch.setattr(r.cdp_doorbell, "time", SimpleNamespace(monotonic=lambda: cdp_clock, sleep=_adv_sleep))
+    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 45)
+    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_POLL_SECONDS", 1)
+
+    def make_clean_chrome():
+        rt = r._read_runtime_config(clean_cfg_path, i["root"])
+        ch = object.__new__(r._SupervisorChrome)
+        ch.runtime = rt
+        ch.stop = lambda: False
+        ch.hostops = False
+        ch.config = {}
+        ch.sender = SimpleNamespace(adapter=SimpleNamespace(inventory=clean_inv))
+        ch._operational_custody = lambda: None
+        ch._route_snapshot = lambda _txn: (Path("C:/local"), 1, "S-1", None, object(), "desktop")
+        return ch
+
+    clean_browser = (digest([digest("m00-clean-scope"), "desktop"]), digest("m00-proc"), 200)
+
+    def make_live_clean_doc():
+        p = clean_cdp["context"].background_page()
+        p.url = selection.project_url
+        return p, hashlib.sha256(
+            f"{clean_cdp['context_id']}:{p.target_id}:{float(p.clock).hex()}".encode("ascii")
+        ).hexdigest()
+
+    # Admit genuine PULSE PRE_SEND + ordinary one-shot workflow-completed PRE_SEND + no-document A10 PRE_SEND.
+    _, pulse_doc = make_live_clean_doc()
+    _, wf_doc = make_live_clean_doc()
+    pulse_req_sha = digest("clean-pulse-req")
+    pulse_id = r.SourceIdentity(r._PULSE_WAIT_BRAIN, r.REPOSITORY, pulse_req_sha, 1, None)
+    pulse_proof = {
+        "schema": r._PULSE_WAIT_BRAIN_PROOF,
+        "repository": r.REPOSITORY,
+        "pulse_key": digest("clean-pulse-key"),
+        "request_sha256": pulse_req_sha,
+        "source_sha": source_sha,
+        "attempt": 1,
+        "scope_sha256": r._project_pulse_review_scope(registration, clean_cfg["production_review"]),
+        "journey_id": "journey:" + "1" * 32,
+        "logical_identity": "logical:" + "2" * 64,
+        "directive_version": 1,
+        "directive_sha256": digest("clean-dir"),
+        "directive_freeform": "Synthetic PULSE review fixture.",
+        "receipt_ref": "receipt:" + digest("clean-rcpt"),
+        "receipt_sha256": digest("clean-rcpt"),
+        "artifact_sha256": digest("clean-art"),
+        "q4_qa_ref": "q4:" + digest("clean-q4"),
+        "q4_qa_sha256": digest("clean-q4"),
+        "q4_observed": {
+            "status": "TECHNICAL_QA_PASSED", "codec": "h264", "pixel_format": "yuv420p",
+            "width": 720, "height": 1280, "fps": 30, "frame_count": 30, "duration": "1",
+            "audio_mode": "silent", "cta_mode": "none", "ffprobe_full_decode": True,
+            "origin": "LOCAL_IMPORT", "generation_performed": False,
+            "publication_status": "NOT_ATTEMPTED", "semantic_approval": "NOT_ATTEMPTED",
+        },
+        "scope": {"action_class": "EXPORT_DRAFT", "provider_ref": None, "account_ref": None, "surface": None, "asset_sha256": None},
+        "provenance_class": "SYNTHETIC_FIXTURE",
+        "product_ref": None,
+    }
+    pulse_proof_sha = digest(pulse_proof)
+    pulse_ev = r.Event("pulse-wait-brain-v1:" + pulse_id.key, source_sha, 1, pulse_proof_sha, r._PULSE_WAIT_BRAIN_EVIDENCE)
+    pulse_src = r.SourceEvent(pulse_id, pulse_proof_sha, pulse_ev)
+
+    wf_id = r.SourceIdentity(r._WORKFLOW_COMPLETED, r.REPOSITORY, 9001, 1, r._HOSTOPS_REPOSITORY_ID)
+    wf_proof = {
+        "schema": r._WORKFLOW_COMPLETED_PROOF, "repository": r.REPOSITORY,
+        "repository_id": r._HOSTOPS_REPOSITORY_ID, "run_id": 9001, "run_attempt": 1,
+        "workflow_id": r._HOSTOPS_WORKFLOW_ID, "workflow_path": ".github/workflows/ef02-tests.yml",
+        "head_sha": source_sha, "created_at": "2026-12-14T00:00:00Z",
+        "event": "workflow_dispatch", "conclusion": "success",
+    }
+    wf_proof_sha = digest(wf_proof)
+    wf_ev = r.Event("github-workflow-completed-v1:" + wf_id.key, source_sha, 1, wf_proof_sha, "GITHUB_AUTHENTICATED")
+    wf_src = r.SourceEvent(wf_id, wf_proof_sha, wf_ev)
+
+    with clean_rt0.journal.locked(registration, execution_owner=clean_rt0.principal) as (txn, data):
+        for src, proof, code in ((pulse_src, pulse_proof, r._PULSE_WAIT_BRAIN_ACCEPTED),
+                                 (wf_src, wf_proof, r._WORKFLOW_COMPLETED_ACCEPTED)):
+            key = src.payload.key(registration)
+            data["events"][key] = {
+                "event": asdict(src.payload), "status": "PENDING", "code": code,
+                "history": ["PENDING"], "evidence": {},
+            }
+            data["source_identities"][src.identity.key] = (key, asdict(src.identity))
+            txn.stage_execution_source(data, src, proof)
+            txn.write(data)
+        r._admit_project_pulse_review(txn, pulse_src, clean_cfg["production_review"])
+        with txn.execution_write(decisions=True) as db:
+            wf_exec = txn.journal._admit_execution(db, r._workflow_completion_request(wf_id))
+            wf_demand = r.DecisionDemand(
+                wf_exec, r._WORKFLOW_COMPLETED_CONSUMER, r._WORKFLOW_COMPLETED_OBLIGATION,
+                f"{digest('wf-scope')}:{wf_id.key}",
+                (r.DecisionCoverage(wf_id, wf_ev.key(registration),
+                                    r.ExecutionAlias("github_run_attempt", (r.REPOSITORY, 9001, 1)), wf_proof_sha),),
+                "DECISION_NEEDED",
+            )
+            txn.journal._record_decision_demand(db, registration, wf_demand)
+        pulse_dem_id = txn.connection.execute(
+            "SELECT decision_id FROM decision_demands WHERE json_extract(contract, '$.obligation')=?",
+            (r._PULSE_REVIEW_OBLIGATION,),
+        ).fetchone()[0]
+        pulse_pkt = r._project_packet(txn, txn.journal._read_decision_demand(txn.connection, pulse_dem_id))
+        pulse_prev = r._project_wake_preview(txn.connection, registration, pulse_pkt)
+        pulse_dbell = r._ProjectDoorbell.compact_for_packet(
+            replace(registration.binding, chat_url=selection.project_url),
+            selection, r._ProjectReservation.id_for(pulse_pkt, selection), pulse_pkt, continuation=pulse_prev,
+        )
+        pulse_res = r._ProjectReservation(
+            selection, "PRE_SEND", document=pulse_doc, payload_sha256=r.bytes_digest(pulse_dbell.canonical_bytes),
+            opening=True, native_staging=False, browser=clean_browser,
+        )
+        r._write_project_wake(txn, pulse_pkt, pulse_res, start=True, create_table=True)
+
+        wf_pkt = r._project_packet(txn, wf_demand)
+        wf_prev = r._project_wake_preview(txn.connection, registration, wf_pkt)
+        wf_dbell = r._ProjectDoorbell.compact_for_packet(
+            replace(registration.binding, chat_url=selection.project_url),
+            selection, r._ProjectReservation.id_for(wf_pkt, selection), wf_pkt, continuation=wf_prev,
+        )
+        wf_res = r._ProjectReservation(
+            selection, "PRE_SEND", document=wf_doc, payload_sha256=r.bytes_digest(wf_dbell.canonical_bytes),
+            opening=True, native_staging=False, browser=clean_browser,
+        )
+        r._write_project_wake(txn, wf_pkt, wf_res, start=True, create_table=False)
+
+        # Direct _deliver_project_wake rejects PULSE and ordinary one-shot PRE_SEND reservations.
+        clean_adapter = r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=clean_inv)
+        for non_a10_pkt, non_a10_res in ((pulse_pkt, pulse_res), (wf_pkt, wf_res)):
+            with pytest.raises(r.RuntimeHold, match="PROJECT_RESERVATION_INVALID"):
+                r._deliver_project_wake(
+                    txn, clean_adapter, selection, non_a10_pkt, non_a10_res, lambda: None,
+                    clean_browser, True, frozenset(), close_guard=lambda: True, runtime=make_clean_chrome().runtime,
+                )
+
+    # Idle precheck must NOT acquire write lock for PULSE or ordinary one-shot PRE_SEND!
+    def assert_clean_idle_no_lock(*, exact_waiting: bool = True):
+        before = (clean_cdp["connect_count"], clean_cdp["open_count"], clean_cdp["click_count"])
+        with monkeypatch.context() as idle_mp:
+            idle_mp.setattr(r.Journal, "locked", lambda *_a, **_k: pytest.fail("fenced PRE_SEND acquired write lock"))
+            res = r._run_project_wake(make_clean_chrome(), owned_health)
+        if exact_waiting:
+            assert (res.status, res.code) == ("HOLD", "PROJECT_DECISION_WAITING")
+        else:
+            assert res.status == "HOLD"
+        assert (clean_cdp["connect_count"], clean_cdp["open_count"], clean_cdp["click_count"]) == before
+
+    assert_clean_idle_no_lock()
+
+    # Register an A10 job in the clean journal with NO captured document (opening=True, document=None) -> fenced idle!
+    def _register_clean_a10(job_id: str, cycle_id: str, objective: str):
+        grant = LocalAuthorization(
+            journey_id="journey:" + digest(job_id)[:32], cycle_id=cycle_id, job_id=job_id,
+            source_sha=source_sha, authorization_ref=auth_ref, route_id="a10-m05-to-a03", scope="SOURCE_ONLY_LOCAL",
+        )
+        owner = ProductionPipelineOrchestrator(state_dir=clean_prod, source_sha=source_sha, local_authorization=grant)
+        res = run_automation(
+            _make_request(job_id, objective), base_dir=clean_a10, source_sha=source_sha, state_dir=clean_a10,
+            mode="brain-research", permissions=("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"), production=owner,
+        )
+        assert res["status"] == "WAIT" and res["reason"] == "M00_RESEARCH_PENDING"
+        return res["research_request_sha256"]
+
+    _register_clean_a10("m00-clean-nodoc", "cyc-nodoc", "Discover synthetic nodoc cable box")
+    assert r._stage_project_a10_research(make_clean_chrome()).code == "PROJECT_DECISION_WAITING"
+    with clean_rt0.journal.locked(registration, execution_owner=clean_rt0.principal) as (txn, _):
+        nodoc_dem_id = txn.connection.execute(
+            "SELECT decision_id FROM decision_demands WHERE json_extract(contract, '$.obligation')=? ORDER BY rowid DESC LIMIT 1",
+            (r._A10_RESEARCH_OBLIGATION,),
+        ).fetchone()[0]
+        nodoc_pkt = r._project_packet(txn, txn.journal._read_decision_demand(txn.connection, nodoc_dem_id))
+        nodoc_prev = r._project_wake_preview(txn.connection, registration, nodoc_pkt)
+        nodoc_dbell = r._ProjectDoorbell.compact_for_packet(
+            replace(registration.binding, chat_url=selection.project_url),
+            selection, r._ProjectReservation.id_for(nodoc_pkt, selection), nodoc_pkt, continuation=nodoc_prev,
+        )
+        nodoc_res = r._ProjectReservation(
+            selection, "PRE_SEND", document=None, payload_sha256=r.bytes_digest(nodoc_dbell.canonical_bytes),
+            opening=True, native_staging=False, browser=clean_browser,
+        )
+        r._write_project_wake(txn, nodoc_pkt, nodoc_res, start=True, create_table=False)
+    assert_clean_idle_no_lock()
+
+    # Now register a genuine A10 job, capture its live document via fail_after_capture, then verify
+    # changed browser process, changed scope/registration, changed request, and cleared watermark all fence it!
+    _register_clean_a10("m00-clean-live", "cyc-clean-live", "Discover synthetic under-desk drawer")
+    clean_cdp["fail_after_capture"] = True
+    assert r._run_project_wake(make_clean_chrome(), owned_health).code == "PROJECT_CDP_UNAVAILABLE"
+    clean_cdp["connected"] = True
+    with closing(sqlite3.connect(clean_journal_path)) as db:
+        live_dem_rowid, live_dem_id = db.execute(
+            "SELECT rowid, decision_id FROM decision_demands WHERE json_extract(contract, '$.obligation')=? ORDER BY rowid DESC LIMIT 1",
+            (r._A10_RESEARCH_OBLIGATION,),
+        ).fetchone()
+
+    # 1) Changed browser process -> fenced idle without acquiring write lock!
+    with clean_rt0.journal.locked(registration) as (txn, _):
+        txn.write_chrome({"scope": digest("m00-clean-scope"), "process": digest("m00-proc-new"), "launch": None})
+    assert_clean_idle_no_lock()
+    with clean_rt0.journal.locked(registration) as (txn, _):
+        txn.write_chrome({"scope": digest("m00-clean-scope"), "process": digest("m00-proc"), "launch": None})
+
+    # 2) Changed registration/scope (authorization_ref drift and route generation change) -> fenced!
+    i["save"](clean_cfg_path, {
+        **clean_cfg,
+        "production_research": {**clean_cfg["production_research"], "authorization_ref": "grant:drifted-ref"},
+    })
+    assert_clean_idle_no_lock()
+    drifted_reg = replace(registration, binding=replace(registration.binding, generation=2))
+    i["save"](clean_cfg_path, {**clean_cfg, "registration": asdict(drifted_reg)})
+    with pytest.raises(r.RuntimeHold, match="REGISTRATION_DRIFT"):
+        r._run_project_wake(make_clean_chrome(), owned_health)
+    i["save"](clean_cfg_path, clean_cfg)
+
+    # 3) Changed/tampered request on disk and payload commitment drift -> fenced idle without acquiring write lock!
+    req_json_path = clean_a10 / "m00-clean-live" / "research_request.json"
+    orig_req_bytes = req_json_path.read_bytes()
+    req_json_path.write_bytes(orig_req_bytes.replace(b"under-desk drawer", b"tampered-desk drawer"))
+    assert_clean_idle_no_lock()
+    req_json_path.write_bytes(orig_req_bytes)
+    prod_db_path = clean_prod / "production.sqlite"
+    orig_prod_bytes = prod_db_path.read_bytes()
+    prod_db_path.write_bytes(b"corrupted-request-store")
+    assert_clean_idle_no_lock(exact_waiting=False)
+    prod_db_path.write_bytes(orig_prod_bytes)
+    with closing(sqlite3.connect(clean_journal_path)) as db:
+        live_chat_id, live_raw = db.execute(
+            "SELECT chat_id, record FROM project_wakes WHERE decision_id=?", (live_dem_id,)
+        ).fetchone()
+        live_saved = r._ProjectReservation.read(live_raw, live_chat_id)
+        altered_saved = replace(
+            live_saved,
+            payload_sha256=("0" * 64 if live_saved.payload_sha256 != "0" * 64 else "1" * 64),
+        )
+        db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (altered_saved.record(), live_dem_id))
+        db.commit()
+    assert_clean_idle_no_lock()
+    with closing(sqlite3.connect(clean_journal_path)) as db:
+        db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (live_raw, live_dem_id))
+        db.commit()
+
+    # 4) Cleared watermark covering the A10 demand -> fenced idle without acquiring write lock!
+    with clean_rt0.journal.locked(registration, execution_owner=clean_rt0.principal) as (txn, _):
+        txn.write_standing_cursor(
+            {"scope": digest("clear-scope"), "page": 1, "offset": 0},
+            clear_approval=1,
+        )
+        assert r._saved_standing_cursor(txn.connection)["clear"]["through"] == live_dem_rowid
+        live_pkt_id = txn.connection.execute(
+            "SELECT packet_id FROM project_wakes WHERE decision_id=?", (live_dem_id,)
+        ).fetchone()[0]
+        live_pkt = r.Journal._read_continuity_packet(txn.connection, live_pkt_id)
+        cleared_direct = r._deliver_project_wake(
+            txn, r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=clean_inv),
+            selection, live_pkt, live_saved, lambda: None, live_saved.browser, True, frozenset(),
+            close_guard=lambda: True, runtime=make_clean_chrome().runtime,
+        )
+        assert (cleared_direct.status, cleared_direct.code) == ("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED")
+    assert_clean_idle_no_lock()
+    # Lower clear watermark below live_dem_rowid (simulate uncleared A10 demand) -> revalidates & sends ONCE!
+    with closing(sqlite3.connect(clean_journal_path)) as db:
+        db.execute("DROP TABLE standing_ef02_cursor")
+        db.commit()
+    opens_cl = clean_cdp["open_count"]
+    clicks_cl = clean_cdp["click_count"]
+    clean_ok = r._run_project_wake(make_clean_chrome(), owned_health)
+    assert (clean_ok.status, clean_ok.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+    assert clean_cdp["open_count"] == opens_cl and clean_cdp["click_count"] == clicks_cl + 1
+    assert_clean_idle_no_lock()
+    # Confirm PULSE and ordinary one-shot PRE_SEND rows remained completely untouched in PRE_SEND.
+    with closing(sqlite3.connect(clean_journal_path)) as db:
+        phases = {
+            did: r._ProjectReservation.read(raw, chat).phase
+            for did, chat, raw in db.execute("SELECT decision_id, chat_id, record FROM project_wakes")
+        }
+    assert phases[pulse_pkt.decision_id] == "PRE_SEND"
+    assert phases[wf_pkt.decision_id] == "PRE_SEND"
+    assert phases[nodoc_pkt.decision_id] == "PRE_SEND"
+    assert phases[live_dem_id] == "UI_TURN_OBSERVED"
 
     response_path.write_bytes(b"tampered")
     assert r._observe_a10_research(scope, "m00-job-1") == r._observe_a10_research(None, "m00-job-1")
