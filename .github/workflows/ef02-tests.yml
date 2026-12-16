@@ -57,6 +57,7 @@ jobs:
           MT01_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MT01_CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - name: MT-01 baseline closure oracle
+        id: baseline_oracle
         if: steps.ef02_proof.outputs.verified != 'true' && steps.reuse.outputs.skip_pytest != 'true'
         run: python .github/scripts/mt01_v21_oracle.py --base "${{ github.event.pull_request.base.sha }}" --plan .local/mt01-v21/plan.json
       - name: Install FFmpeg on Windows hosted runner
@@ -78,8 +79,9 @@ jobs:
       # sometimes taking 15 minutes before the official run even started.
       - name: MT-01 PR CI selective tests (full fallback)
         if: steps.ef02_proof.outputs.verified != 'true' && steps.reuse.outputs.skip_pytest != 'true'
-        run: python .github/scripts/ef02-pr-ci-tests.py
+        run: python .github/scripts/ef02-pr-ci-tests.py --v21-run-checked-plan
         env:
+          MT01_CI_ORACLE_PLAN_SHA256: ${{ steps.baseline_oracle.outputs.checked_plan_sha256 }}
           MT01_CI_EVENT: ${{ github.event_name }}
           MT01_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MT01_CI_XDIST_WORKERS: '4'

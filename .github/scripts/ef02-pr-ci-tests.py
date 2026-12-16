@@ -465,12 +465,76 @@ def _add_junit_counts(receipt: dict, summaries: dict) -> None:
         receipt[field] += summaries[key]
 
 
-def main() -> int:
-    """MT-01 V2.1 CI entrypoint: affected tests or explicit HOLD, never auto full."""
+def _new_v21_plan(base: str):
     sys.path.insert(0, str(ROOT / "src"))
     from ai_commerce.engineering.impact_v21 import (
         select_impact, candidate_onboarding_groups, load_baseline_component_owner_records)
     from ai_commerce.engineering.minimum_test import approved_groups
+    changed, _ = changed_paths(ROOT, base)
+    base_tests = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-tree", "-r", "--name-only", "-z", base],
+        stderr=subprocess.DEVNULL, timeout=20).decode("utf-8").split("\0")
+    candidate = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], timeout=20).decode().strip()
+    baseline_groups = approved_groups()
+    persisted = load_baseline_component_owner_records(
+        root=ROOT, base_sha=base, existing_groups=baseline_groups)
+    existing_groups = (*baseline_groups, *(x["group"] for x in persisted))
+    manifest_groups = candidate_onboarding_groups(
+        root=ROOT, changed_paths=sorted(changed),
+        base_paths=base_tests, existing_groups=existing_groups,
+        allowed_paths=sorted(changed))
+    return select_impact(
+        root=ROOT, changed_paths=sorted(changed),
+        groups=(*existing_groups, *manifest_groups),
+        base_sha=base, candidate_sha=candidate,
+        previous_tests=[p for p in base_tests if p.startswith("tests/test_") and p.endswith(".py")],
+    )
+
+
+def _read_oracle_checked_plan(base: str) -> tuple[dict, bytes]:
+    """Consume only the exact plan bytes the closure oracle accepted in this job."""
+    checked_sha = os.getenv("MT01_CI_ORACLE_PLAN_SHA256", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", checked_sha):
+        raise ValueError("MT01_ORACLE_DIGEST_REQUIRED")
+    path = ROOT / ".local" / "mt01-v21" / "plan.json"
+    with path.open("rb") as stream:
+        raw = stream.read(8 * 1024 * 1024 + 1)
+    data = raw.removesuffix(b"\n")
+    if len(raw) > 8 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != checked_sha:
+        raise ValueError("MT01_ORACLE_DIGEST_MISMATCH")
+    plan = json.loads(data)
+    if (type(plan) is not dict
+            or raw != json.dumps(plan, sort_keys=True, separators=(",", ":")).encode() + b"\n"):
+        raise ValueError("MT01_ORACLE_PLAN_NOT_CANONICAL")
+    head = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], timeout=20).decode().strip()
+    if plan.get("base_sha") != base or not SHA.fullmatch(head) or plan.get("candidate_sha") != head:
+        raise ValueError("MT01_ORACLE_PLAN_WRONG_TREE")
+    # Setup/installation must not change any tracked input after the oracle.
+    subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--"], check=True, timeout=20)
+    mode, files = plan.get("mode"), plan.get("selected_tests")
+    if (mode not in ("TARGETED", "AFFECTED", "BOUNDED_BROAD", "NO_PYTEST_APPLICABLE")
+            or type(files) is not list
+            or bool(files) != (mode != "NO_PYTEST_APPLICABLE")
+            or any(not isinstance(p, str) or not (
+                p.startswith("tests/") or
+                (p.startswith("src/ai_commerce/") and "/tests/" in p))
+                or not p.endswith(".py") or ":" in p or "\\" in p or "\x00" in p
+                or any(part in ("", ".", "..") for part in p.split("/"))
+                for p in files)
+            or len(files) != len(set(files))):
+        raise ValueError("MT01_ORACLE_PLAN_TARGETS_INVALID")
+    if files:
+        tracked = set(subprocess.check_output(
+            ["git", "-C", str(ROOT), "ls-files", "-z"], timeout=20).decode("utf-8").split("\0"))
+        if not set(files) <= tracked:
+            raise ValueError("MT01_ORACLE_PLAN_TARGET_UNTRACKED")
+    return plan, data
+
+
+def main() -> int:
+    """MT-01 V2.1 CI entrypoint: affected tests or explicit HOLD, never auto full."""
     event = os.getenv("MT01_CI_EVENT", "")
     base = os.getenv("MT01_CI_BASE_SHA", "")
     if event == "push" and not base:
@@ -484,27 +548,23 @@ def main() -> int:
         print("MT01_V21_STATUS=HOLD_PROOF", flush=True)
         print("MT01_V21_REASON=BASE_OR_EVENT_UNVERIFIED", flush=True)
         return 3
+
+    if sys.argv[1:] == ["--v21-run-checked-plan"]:
+        try:
+            plan, data = _read_oracle_checked_plan(base)
+        except (OSError, ValueError, TypeError, subprocess.CalledProcessError,
+                subprocess.TimeoutExpired) as exc:
+            print("MT01_V21_STATUS=HOLD_PROOF", flush=True)
+            print("MT01_V21_REASON=ORACLE_CHECKED_PLAN_" + (
+                str(exc) if isinstance(exc, ValueError) and str(exc).startswith("MT01_")
+                else type(exc).__name__), flush=True)
+            return 3
+        print("MT01_V21_STATUS=" + plan["mode"], flush=True)
+        print("MT01_V21_PLAN_SOURCE=ORACLE_CHECKED", flush=True)
+        return _execute_v21(plan, data)
+
     try:
-        changed, _ = changed_paths(ROOT, base)
-        base_tests = subprocess.check_output(
-            ["git", "-C", str(ROOT), "ls-tree", "-r", "--name-only", "-z", base],
-            stderr=subprocess.DEVNULL, timeout=20).decode("utf-8").split("\0")
-        candidate = subprocess.check_output(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], timeout=20).decode().strip()
-        baseline_groups = approved_groups()
-        persisted = load_baseline_component_owner_records(
-            root=ROOT, base_sha=base, existing_groups=baseline_groups)
-        existing_groups = (*baseline_groups, *(x["group"] for x in persisted))
-        manifest_groups = candidate_onboarding_groups(
-            root=ROOT, changed_paths=sorted(changed),
-            base_paths=base_tests, existing_groups=existing_groups,
-            allowed_paths=sorted(changed))
-        plan = select_impact(
-            root=ROOT, changed_paths=sorted(changed),
-            groups=(*existing_groups, *manifest_groups),
-            base_sha=base, candidate_sha=candidate,
-            previous_tests=[p for p in base_tests if p.startswith("tests/test_") and p.endswith(".py")],
-        )
+        plan = _new_v21_plan(base)
     except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired) as exc:
         print("MT01_V21_STATUS=HOLD_PROOF", flush=True)
@@ -516,17 +576,12 @@ def main() -> int:
     print("MT01_V21_TEST_PATHS=" + json.dumps(plan.selected_tests), flush=True)
     print("MT01_V21_MISSING_MAPPING=" + json.dumps(plan.missing_mapping), flush=True)
     print("MT01_V21_INVENTORY_WARNINGS=" + json.dumps(plan.inventory_warnings), flush=True)
-    print("MT01_V21_PLAN=" + json.dumps(plan.as_dict(), sort_keys=True), flush=True)
-    need_ffmpeg = _needs_ffmpeg_for_plan(plan)
+    plan_data = plan.as_dict()
+    print("MT01_V21_PLAN=" + json.dumps(plan_data, sort_keys=True), flush=True)
+    data = json.dumps(plan_data, sort_keys=True, separators=(",", ":")).encode()
     if sys.argv[1:] == ["--v21-plan-only"]:
-        # A separate baseline comparison step must inspect the exact plan
-        # *before* running the candidate-selected test subset.
-        out = ROOT / ".local" / "mt01-v21"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "plan.json").write_text(
-            json.dumps(plan.as_dict(), sort_keys=True, separators=(",", ":")) + "\n",
-            encoding="utf-8",
-        )
+        _write_v21_plan(data)
+        need_ffmpeg = _needs_ffmpeg_for_plan(plan)
         output = os.getenv("GITHUB_OUTPUT")
         if output:
             with open(output, "a", encoding="utf-8") as f:
@@ -534,23 +589,32 @@ def main() -> int:
                 f.write("scope_mode=" + plan.mode + "\n")
         print("MT01_V21_NEED_FFMPEG=" + str(need_ffmpeg).lower(), flush=True)
         return 0 if plan.runnable else 3
+    if not plan.runnable:
+        return 3
+    _write_v21_plan(data)
+    return _execute_v21(plan_data, data)
+
+
+def _write_v21_plan(data: bytes) -> None:
+    path = ROOT / ".local" / "mt01-v21" / "plan.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data + b"\n")
+
+
+def _execute_v21(plan: dict, plan_bytes: bytes) -> int:
     raw_workers = os.getenv("MT01_CI_XDIST_WORKERS", "0")
     if raw_workers not in {"0", "2", "4"}:
         print("MT01_V21_REASON=UNAPPROVED_HOSTED_XDIST_WORKERS", flush=True)
         return 3
-    if not plan.runnable:
-        return 3
     directory = ROOT / ".local" / "mt01-v21"
     directory.mkdir(parents=True, exist_ok=True)
-    plan_bytes = json.dumps(plan.as_dict(), sort_keys=True, separators=(",", ":")).encode()
-    (directory / "plan.json").write_bytes(plan_bytes + b"\n")
     receipt = {
         "schema": "MT01_VERIFICATION_EVIDENCE_V2",
-        "source_sha": plan.candidate_sha, "base_sha": plan.base_sha,
+        "source_sha": plan["candidate_sha"], "base_sha": plan["base_sha"],
         "pr_head_sha": os.getenv("MT01_CI_PR_HEAD_SHA", ""),
         "platform": os.getenv("RUNNER_OS", ""),
-        "selection_mode": plan.mode,
-        "selected_test_files": list(plan.selected_tests),
+        "selection_mode": plan["mode"],
+        "selected_test_files": list(plan["selected_tests"]),
         "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
         "selector_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "registry_sha256": hashlib.sha256(
@@ -565,10 +629,10 @@ def main() -> int:
         print("MT01_V21_EVIDENCE_SHA256=" + hashlib.sha256(data).hexdigest(), flush=True)
         print("MT01_V21_EXECUTED_COUNT=" + str(receipt["executed_count"]), flush=True)
         print("MT01_V21_COLLECTED_COUNT=" + str(receipt["collected_count"]), flush=True)
-    if plan.mode == "NO_PYTEST_APPLICABLE":
+    if plan["mode"] == "NO_PYTEST_APPLICABLE":
         save_receipt()
         return 0
-    files = list(plan.selected_tests)
+    files = list(plan["selected_tests"])
     if not files:
         return 3
     workers = int(raw_workers)

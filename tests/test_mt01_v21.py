@@ -643,6 +643,45 @@ def test_oracle_base_resolution_restricts_push_to_main(monkeypatch, tmp_path):
 
 
 
+def test_closure_oracle_exports_digest_only_for_the_bytes_it_approved(tmp_path, monkeypatch):
+    import hashlib
+    import importlib.util
+    import json
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / ".github/scripts/mt01_v21_oracle.py"
+    spec = importlib.util.spec_from_file_location("mt01_oracle_plan_handoff", script)
+    oracle = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(oracle)
+    spool = tmp_path / "plan.json"
+    output = tmp_path / "github-output.txt"
+    base, head = "a" * 40, "b" * 40
+    approved = json.dumps({"candidate_sha": head, "base_sha": base, "selected_tests": ["tests/test_ci.py"]}).encode()
+    monkeypatch.setattr(sys, "argv", ["oracle", "--repo", str(tmp_path),
+                                       "--base", base, "--plan", str(spool)])
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(oracle, "_git", lambda repo, *a: head.encode() if a[0] == "rev-parse" else b"")
+    monkeypatch.setattr(oracle, "baseline_groups", lambda _: ())
+    monkeypatch.setattr(oracle, "trusted_baseline_manifest_groups", lambda **_: ())
+    monkeypatch.setattr(oracle, "verify_committed_owner_runtime_canary", lambda **_: None)
+    monkeypatch.setattr(oracle, "independently_reviewed_manifest_groups", lambda **_: ())
+
+    def check(plan, **kwargs):
+        # A later file rewrite must not affect the digest published by the oracle.
+        spool.write_bytes(b"{}\n")
+        good = plan["selected_tests"] == ["tests/test_ci.py"]
+        return good, () if good else ("HOLD",)
+
+    monkeypatch.setattr(oracle, "check_selection", check)
+    spool.write_bytes(approved + b"\n")
+    assert oracle.main() == 0
+    assert output.read_text(encoding="utf-8") == f"checked_plan_sha256={hashlib.sha256(approved).hexdigest()}\n"
+    output.unlink()
+    spool.write_bytes(approved.replace(b"test_ci.py", b"test_other.py") + b"\n")
+    assert oracle.main() == 3
+    assert not output.exists()
+
+
 def test_v21_only_reviewed_node_files_skip_python_with_real_node_step_obligation(tmp_path):
     from ai_commerce.engineering.impact_v21 import select_impact
     for p in (".github/scripts/ef02-watch.cjs", "tests/ef02-watch.test.cjs"):
