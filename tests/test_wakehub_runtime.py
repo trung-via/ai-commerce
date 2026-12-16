@@ -20666,6 +20666,7 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
         "click_ready": True,
         "connected": True,
         "fail_after_capture": False,
+        "disconnect_after_capture": True,
     }
 
     class _Button:
@@ -20713,7 +20714,7 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
             if script == r.cdp_doorbell._CHECK:
                 if state["fail_after_capture"] and self._capture_seen:
                     state["fail_after_capture"] = False
-                    state["connected"] = False
+                    state["connected"] = not state["disconnect_after_capture"]
                     raise RuntimeError("simulated transport drop after capture before staging")
                 if self.check_override is not None:
                     return self.check_override
@@ -21758,7 +21759,8 @@ def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_pat
         ).fetchone()[0] == 0
 
 
-def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkeypatch):
+@pytest.mark.parametrize("capture_disconnect", [True, False], ids=["disconnected", "connected-error"])
+def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkeypatch, capture_disconnect):
     """Composed AC1-AC8: genuine owner request -> WakeHub discovery/admission/reservation -> mock DOM -> M01/M02/M04/M05 -> A03."""
     from ai_commerce.creative.store import CreativeStore
     from ai_commerce.opportunity.bridge.cli import run_automation
@@ -21950,6 +21952,7 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
         return {"status": "COMPLETE", "text": _synthetic_reply(cont["request_sha256"], manifest["reservation_id"], tag=job_id)}
 
     inv, cdp_state = _r2_make_cdp_inventory(monkeypatch, selection=selection, decision_responder=responder)
+    cdp_state["disconnect_after_capture"] = capture_disconnect
     cdp_clock = 0.0
 
     def _adv_sleep(secs):
