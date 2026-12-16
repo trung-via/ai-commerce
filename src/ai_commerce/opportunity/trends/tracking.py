@@ -13,11 +13,12 @@ from decimal import Decimal, localcontext
 from itertools import islice
 from statistics import median
 from typing import Iterable, Mapping
+from zoneinfo import ZoneInfo
 
 from ai_commerce.opportunity.core.models import digest, require, validate_signal
 from ai_commerce.opportunity.signals import SignalLedger
 
-from .schemas import BLOCKERS, MAX_IMPORTS, MAX_POINTS, validate_contract
+from .schemas import BLOCKERS, M00_RULE_VERSION, MAX_IMPORTS, MAX_POINTS, validate_contract
 
 LIMITATIONS = [
     "User-supplied observations and comparison metadata; no live provider verification or rights grant.",
@@ -247,6 +248,61 @@ class TrendRule:
         return value
 
 
+M00_RULE = TrendRule(version=M00_RULE_VERSION)
+
+
+def _source_zone(name):
+    if name == "UTC":
+        return timezone.utc
+    if name.startswith(("UTC+", "UTC-")):
+        offset = timedelta(hours=int(name[4:6]), minutes=int(name[7:]))
+        return timezone(offset if name[3] == "+" else -offset)
+    return ZoneInfo(name)
+
+
+def _research_blocks(points, reasons, counter):
+    """Use local calendar dates for daily evidence and actual samples otherwise."""
+    zone = _source_zone(points[0]["timezone"])
+    windows = [s.get("observation_window") for s in points]
+    starts = [_instant(w[0] if w else s["observed_at"]).astimezone(zone)
+              for s, w in zip(points, windows)]
+    dates = [t.date() for t in starts]
+    spacing = [b.astimezone(timezone.utc) - a.astimezone(timezone.utc)
+               for a, b in zip(starts, starts[1:])]
+    if windows[0]:
+        ends = [_instant(w[1]).astimezone(zone) for w in windows]
+        daily = all(start.time() == datetime.min.time()
+                    and timedelta(0) <= start + timedelta(days=1) - end <= timedelta(seconds=1)
+                    for start, end in zip(starts, ends))
+    else:
+        daily = (len(set(dates)) == len(points) and len({t.time() for t in starts}) == 1
+                 and any(b - a == timedelta(days=1) for a, b in zip(dates, dates[1:])))
+    if daily:
+        days = {(dates[-1] - day).days: point for day, point in zip(dates, points)}
+        baseline = [days[i] for i in range(13, 6, -1) if i in days]
+        recent = [days[i] for i in range(6, -1, -1) if i in days]
+        reasons.add("ADJACENT_SEVEN_DAY_MEDIANS")
+        if len(baseline) + len(recent) < 14:
+            reasons.add("DAILY_COVERAGE_GAPS")
+            counter.update(s["signal_id"] for i, s in days.items() if i < 13 and i + 1 not in days)
+        if min(len(baseline), len(recent)) < 5:
+            reasons.add("INSUFFICIENT_DAILY_COVERAGE")
+            return [], []
+        return baseline, recent
+    # Equal interval offsets are already enforced by the cohort identity.
+    if (not windows[0] or len(points) == 3) and len(set(spacing)) != 1:
+        reasons.add("IRREGULAR_MEASUREMENT_CADENCE")
+        return [], []
+    if len(points) == 3:
+        reasons.add("THREE_POINT_PRIOR_MEDIAN")
+        return points[:2], points[2:]
+    size = len(points) // 2
+    reasons.add("ADJACENT_EQUAL_SAMPLE_MEDIANS")
+    if len(points) % 2:
+        reasons.add("OLDEST_UNPAIRED_OBSERVATION")
+    return points[-2 * size:-size], points[-size:]
+
+
 def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | None = None) -> dict:
     """Evaluate a saved series at a mandatory explicit, timezone-aware clock.
 
@@ -256,6 +312,11 @@ def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | Non
     validate_series(series)
     clock = _instant(as_of)
     policy = (rule or TrendRule()).record()
+    research = policy["version"] == M00_RULE_VERSION
+    if research:
+        from ..core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+        require(policy == M00_RULE.record() and series["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS,
+                "INVALID_M00_TREND_SCOPE")
     conditions, reasons, counter, unused = set(), set(), set(), set()
     if series["comparison_status"] == "INCOMPARABLE":
         conditions.add("INCOMPARABLE")
@@ -313,9 +374,8 @@ def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | Non
         window = signal.get("observation_window")
         return _instant(window[1] if window else signal["observed_at"])
 
-    # Freshness describes the latest available measurement, including overlapping
-    # samples excluded only from the independent history count.
-    available = [s for group in by_time.values() for s in group]
+    # Only the legacy rule allows overlapping samples to establish freshness.
+    available = independent if research else [s for group in by_time.values() for s in group]
     freshest = max(available, key=measurement_time) if available else None
     if freshest and (clock - measurement_time(freshest)).total_seconds() > policy["max_age_seconds"]:
         conditions.add("STALE")
@@ -324,14 +384,24 @@ def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | Non
                        if (clock - measurement_time(s)).total_seconds() > policy["max_age_seconds"])
     comparison = dict.fromkeys(("baseline_median", "latest_value", "delta", "relative_change", "threshold"))
     support, direction = set(), None
-    if len(independent) >= needed:
-        baseline = independent[:-1]
-        if policy["baseline_points"] is not None:
-            baseline = baseline[-policy["baseline_points"]:]
+    baseline, recent = independent[:-1], independent[-1:]
+    if research and len(independent) >= needed:
+        baseline, recent = _research_blocks(independent, reasons, counter)
+        if not baseline:
+            conditions.add("INSUFFICIENT_HISTORY")
+    elif policy["baseline_points"] is not None:
+        baseline = baseline[-policy["baseline_points"]:]
+    if len(independent) >= needed and baseline:
         with localcontext() as arithmetic:
             arithmetic.prec = 400  # deterministic finite arithmetic for accepted JSON numbers
             baseline_value = median([Decimal(str(s["value"])) for s in baseline])
-            latest = Decimal(str(independent[-1]["value"]))
+            latest = median([Decimal(str(s["value"])) for s in recent])
+            if research and series["cohorts"][0]["key"]["metric_kind"] == "RELATIVE_INDEX":
+                if not baseline_value or not latest or any(
+                        sum(s["value"] == 0 for s in block) * 2 > len(block) for block in (baseline, recent)):
+                    conditions.add("INSUFFICIENT_HISTORY")
+                    reasons.add("SPARSE_RELATIVE_INDEX")
+                    counter.update(s["signal_id"] for s in baseline + recent if s["value"] == 0)
             relative, absolute = Decimal(str(policy["relative_delta"])), Decimal(str(policy["absolute_delta"]))
             threshold = max(absolute, abs(baseline_value) * relative)
             delta = latest - baseline_value
@@ -344,10 +414,16 @@ def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | Non
                 if abs(step) > step_threshold:
                     sign = 1 if step > 0 else -1
                     changes.add(sign)
-                    if (direction == "GROWING" and sign < 0) or (direction == "DROPPING" and sign > 0) or direction == "STABLE":
+                    if (research or (direction == "GROWING" and sign < 0)
+                            or (direction == "DROPPING" and sign > 0) or direction == "STABLE"):
                         counter.update((left["signal_id"], right["signal_id"]))
+            if research and changes:
+                reasons.add("MATERIAL_ADJACENT_CHANGES")
             if len(changes) > 1:
-                conditions.add("CONTRADICTORY")
+                if not research:
+                    conditions.add("CONTRADICTORY")
+                elif len(independent) == 3:
+                    conditions.add("INSUFFICIENT_HISTORY")
                 reasons.add("MATERIAL_DIRECTION_REVERSALS")
             numbers = [baseline_value, latest, delta, delta / abs(baseline_value) if baseline_value else None, threshold]
             # An overflowed output is UNKNOWN, never an Infinity/NaN metric.
@@ -360,7 +436,9 @@ def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | Non
                 reasons.add("DERIVED_NUMBER_OUT_OF_RANGE")
             if not baseline_value:
                 reasons.add("ZERO_BASELINE_RELATIVE_CHANGE_UNDEFINED")
-        support.update(s["signal_id"] for s in baseline + independent[-1:])
+        support.update(s["signal_id"] for s in baseline + recent)
+    if research:
+        unused.update(s["signal_id"] for s in signals if s["signal_id"] not in support)
     status = next((c for c in BLOCKERS if c in conditions), direction or "INSUFFICIENT_HISTORY")
     result = {
         "schema_version": "TrendHypothesis.v1", "series_id": series["series_id"],
@@ -372,5 +450,11 @@ def evaluate_trend(series: dict, *, as_of: str | datetime, rule: TrendRule | Non
         "unavailable_signal_ids": sorted(unavailable), "unused_signal_ids": sorted(unused),
         "reason_codes": sorted(reasons), "comparison": comparison, "limitations": list(LIMITATIONS),
     }
+    if research:
+        result["limitations"] = [
+            "Brain-reported captures are unverified. Rights and statistical independence are unknown.",
+            "latest_value is the recent block median (last value for a regular three-point comparison).",
+            "Volatility and gaps limit interpretation. Research eligibility does not predict sales.",
+        ]
     result["hypothesis_id"] = "hyp-" + digest(result)
     return validate_contract("TrendHypothesis", result)

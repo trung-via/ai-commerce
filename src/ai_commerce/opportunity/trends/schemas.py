@@ -84,8 +84,9 @@ TREND_SERIES = obj({
     "limitations": array(text(1024), 30),
 })
 
+M00_RULE_VERSION = "m00-block-median.v1"
 RULE = obj({
-    "version": {"const": "median-baseline-delta.v1"},
+    "version": {"enum": ["median-baseline-delta.v1", M00_RULE_VERSION]},
     "min_observations": {"type": "integer", "minimum": 3, "maximum": MAX_POINTS},
     "baseline_points": {"type": ["integer", "null"], "minimum": 2, "maximum": MAX_POINTS - 1},
     "relative_delta": {"type": "number", "minimum": 0},

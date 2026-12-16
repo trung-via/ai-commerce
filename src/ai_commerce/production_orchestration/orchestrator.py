@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -32,13 +33,15 @@ from ai_commerce.creative.v2 import A03CreativeProductionPackage, A03CreativePro
 from ai_commerce.contracts.schema import validate_record
 from ai_commerce.core.provenance import canonical_bytes as artifact_bytes
 from ai_commerce.media import generation as media_generation
-from ai_commerce.opportunity.bridge.briefs import validate_bridge
+from ai_commerce.opportunity.bridge.briefs import selected_opportunity_to_brief, validate_bridge
 from ai_commerce.opportunity.core.models import (
     RESEARCH_CHOICE_POLICY,
     RESEARCH_REQUIRED_EFFECTS,
     RESEARCH_RESULT_MAX_BYTES,
     OpportunityError,
     make_a10_research_receipt,
+    research_acceptance_time,
+    research_instant,
     validate_a10_research_receipt,
     validate_opportunity_decision,
     validate_research_request,
@@ -417,7 +420,7 @@ class ProductionPipelineOrchestrator:
                     and reg_body["request"] == binding.get("request"), "PRODUCER_BINDING_MISMATCH")
             saved_receipt, _ = self._read_json(job_dir / "research_receipt.json", limit=1024 * 1024)
             saved_response = read_local(job_dir / "research_response.json", limit=RESEARCH_RESULT_MAX_BYTES)
-            require(saved_receipt["receipt_id"] == acc_body["receipt_id"]
+            require(self._matches_research_acceptance(saved_receipt, acc_body)
                     and bytes_digest(artifact_bytes(saved_receipt)) == acc_body["receipt_sha256"]
                     and bytes_digest(saved_response) == acc_body["response_bytes_sha256"]
                     and result.get("research_receipt_id") == saved_receipt["receipt_id"]
@@ -434,10 +437,19 @@ class ProductionPipelineOrchestrator:
                 "manifest": binding["manifest"],
                 "candidate_mappings": prov_receipt["candidate_mappings"],
             }
-            verify_research_job_artifacts(job_dir, research_context)
-            validate_opportunity_decision(decision, proposals=result["proposals"], job_id=grant.job_id,
-                manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
-                research_context=research_context)
+            if "accepted_at" in saved_receipt:
+                from ai_commerce.opportunity.signals import SignalLedger
+                research_context["signal_ledger"] = SignalLedger(job_dir / "signals.sqlite")
+                expected_brief = selected_opportunity_to_brief(
+                    proposals=result["proposals"], decision=decision, job_id=grant.job_id,
+                    manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
+                    research_context=research_context, job_dir=job_dir)
+                require(raw == artifact_bytes(expected_brief) + b"\n", "M05_INPUT_BINDING")
+            else:
+                verify_research_job_artifacts(job_dir, research_context)
+                validate_opportunity_decision(decision, proposals=result["proposals"], job_id=grant.job_id,
+                    manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
+                    research_context=research_context)
         else:
             require(binding["manifest"].get("decision_mode", "autonomous") == "autonomous",
                     "PRODUCER_BINDING_MISMATCH")
@@ -3453,6 +3465,18 @@ class ProductionPipelineOrchestrator:
     # -----------------------------------------------------------------------
 
     @staticmethod
+    def _matches_research_acceptance(receipt: dict, accepted: dict) -> bool:
+        # All shared identity, choice and custody fields must agree, including
+        # presence or absence of the receiver clock on legacy records.
+        return ("accepted_at" in receipt) == ("accepted_at" in accepted) and all(
+            receipt.get(key) == value for key, value in accepted.items()
+            if key not in {"schema_version", "record_sha256", "receipt_sha256"})
+
+    @staticmethod
+    def _research_receiver_now() -> datetime:
+        return datetime.now(timezone.utc)
+
+    @staticmethod
     def _validate_a10_research_journal_rows(db) -> tuple[dict[str, dict], dict[str, dict]]:
         """Validate integrity of A10ResearchRequestRegistered.v1 and A10ResearchResultAccepted.v1 rows."""
         rows = db.execute(
@@ -3495,7 +3519,7 @@ class ProductionPipelineOrchestrator:
                         "A10_RESEARCH_JOURNAL_TAMPERED")
                 registered[row_key] = body
             else:
-                require(set(body) == acc_fields and body["schema_version"] == kind,
+                require(set(body) in (acc_fields, acc_fields | {"accepted_at"}) and body["schema_version"] == kind,
                         "A10_RESEARCH_JOURNAL_TAMPERED")
                 expected_rec = digest({k: v for k, v in body.items() if k != "record_sha256"})
                 require(row_key == body["request_sha256"] and body["record_sha256"] == expected_rec
@@ -3510,6 +3534,12 @@ class ProductionPipelineOrchestrator:
                     and body["authorization_ref"] == reg["authorization_ref"],
                     "A10_RESEARCH_JOURNAL_TAMPERED",
                 )
+                if "accepted_at" in body:
+                    try:
+                        require(research_acceptance_time(body["accepted_at"]) >= research_instant(reg["request"]["as_of"]),
+                                "A10_RESEARCH_JOURNAL_TAMPERED")
+                    except OpportunityError:
+                        raise OrchestrationError("A10_RESEARCH_JOURNAL_TAMPERED") from None
                 accepted[row_key] = body
         return registered, accepted
 
@@ -3630,7 +3660,7 @@ class ProductionPipelineOrchestrator:
                     saved_receipt, _ = cls._read_json(receipt_path, limit=1024 * 1024)
                     saved_resp = read_local(resp_path, limit=RESEARCH_RESULT_MAX_BYTES)
                     if (
-                        saved_receipt["receipt_id"] != acc["receipt_id"]
+                        not cls._matches_research_acceptance(saved_receipt, acc)
                         or bytes_digest(artifact_bytes(saved_receipt)) != acc["receipt_sha256"]
                         or bytes_digest(saved_resp) != acc["response_bytes_sha256"]
                     ):
@@ -3720,10 +3750,9 @@ class ProductionPipelineOrchestrator:
         saved_receipt, _ = self._read_json(receipt_path, limit=1024 * 1024)
         saved_resp = read_local(resp_path, limit=RESEARCH_RESULT_MAX_BYTES)
         require(
-            saved_receipt["receipt_id"] == acc["receipt_id"]
+            self._matches_research_acceptance(saved_receipt, acc)
             and bytes_digest(artifact_bytes(saved_receipt)) == acc["receipt_sha256"]
-            and bytes_digest(saved_resp) == acc["response_bytes_sha256"]
-            and saved_receipt["local_correlation"] == acc["local_correlation"],
+            and bytes_digest(saved_resp) == acc["response_bytes_sha256"],
             "A10_RESEARCH_RECEIPT_TAMPERED",
         )
         try:
@@ -3810,43 +3839,64 @@ class ProductionPipelineOrchestrator:
             "assistant_sha256": observation.assistant_sha256,
             "reservation_id": observation.reservation_id,
         }
-        try:
-            receipt = make_a10_research_receipt(
-                request_sha256=request_sha256,
-                journey_id=grant.journey_id,
-                cycle_id=grant.cycle_id,
-                job_id=grant.job_id,
-                source_sha=grant.source_sha,
-                authorization_ref=grant.authorization_ref,
-                reservation_id=observation.reservation_id,
-                local_correlation=local_correlation,
-                response_bytes=checked_bytes,
-                response_ref=str(resp_path),
-            )
-        except OpportunityError as exc:
-            raise OrchestrationError(exc.code) from None
-        receipt_sha = bytes_digest(artifact_bytes(receipt))
-        acc_body = {
-            "schema_version": "A10ResearchResultAccepted.v1",
-            "request_sha256": request_sha256,
-            "journey_id": grant.journey_id,
-            "cycle_id": grant.cycle_id,
-            "job_id": grant.job_id,
-            "source_sha": grant.source_sha,
-            "authorization_ref": grant.authorization_ref,
-            "reservation_id": observation.reservation_id,
-            "receipt_id": receipt["receipt_id"],
-            "receipt_sha256": receipt_sha,
-            "response_bytes_sha256": checked_sha,
-            "outcome": receipt["outcome"],
-            "selected_candidate_key": receipt["selected_candidate_key"],
-            "local_correlation": local_correlation,
-        }
-        acc_full = {**acc_body, "record_sha256": digest(acc_body)}
-
         with self._database() as db:
             registered, accepted = self._validate_a10_research_journal_rows(db)
-            require(request_sha256 in registered, "A10_RESEARCH_REQUEST_NOT_FOUND")
+            require(registered.get(request_sha256) == reg, "A10_RESEARCH_REQUEST_NOT_FOUND")
+            if request_sha256 in accepted:
+                accepted_at = accepted[request_sha256].get("accepted_at")
+            else:
+                orphan = None
+                if receipt_path.exists():
+                    # Files may have survived a rolled-back acceptance. The immutable
+                    # writer below compares the entire reconstructed receipt.
+                    orphan, _ = self._read_json(receipt_path, limit=1024 * 1024)
+                accepted_at = None
+                if orphan is None or "accepted_at" in orphan:
+                    now = self._research_receiver_now().isoformat().replace("+00:00", "Z")
+                    accepted_at = orphan["accepted_at"] if orphan is not None else now
+                    try:
+                        require(research_instant(reg["request"]["as_of"])
+                                <= research_acceptance_time(accepted_at) <= research_instant(now),
+                                "A10_RESEARCH_ACCEPTANCE_TIME_INVALID")
+                    except OpportunityError:
+                        raise OrchestrationError("A10_RESEARCH_ACCEPTANCE_TIME_INVALID") from None
+            try:
+                receipt = make_a10_research_receipt(
+                    request_sha256=request_sha256,
+                    journey_id=grant.journey_id,
+                    cycle_id=grant.cycle_id,
+                    job_id=grant.job_id,
+                    source_sha=grant.source_sha,
+                    authorization_ref=grant.authorization_ref,
+                    reservation_id=observation.reservation_id,
+                    local_correlation=local_correlation,
+                    response_bytes=checked_bytes,
+                    response_ref=str(resp_path),
+                    accepted_at=accepted_at,
+                )
+            except OpportunityError as exc:
+                raise OrchestrationError(exc.code) from None
+            receipt_sha = bytes_digest(artifact_bytes(receipt))
+            acc_body = {
+                "schema_version": "A10ResearchResultAccepted.v1",
+                "request_sha256": request_sha256,
+                "journey_id": grant.journey_id,
+                "cycle_id": grant.cycle_id,
+                "job_id": grant.job_id,
+                "source_sha": grant.source_sha,
+                "authorization_ref": grant.authorization_ref,
+                "reservation_id": observation.reservation_id,
+                "receipt_id": receipt["receipt_id"],
+                "receipt_sha256": receipt_sha,
+                "response_bytes_sha256": checked_sha,
+                "outcome": receipt["outcome"],
+                "selected_candidate_key": receipt["selected_candidate_key"],
+                "local_correlation": local_correlation,
+            }
+            if accepted_at is not None:
+                acc_body["accepted_at"] = accepted_at
+            acc_full = {**acc_body, "record_sha256": digest(acc_body)}
+
             if request_sha256 in accepted:
                 require(accepted[request_sha256] == acc_full, "A10_RESEARCH_RESULT_CONFLICT")
                 require(

@@ -1511,7 +1511,39 @@ def test_m00_brain_research_multi_candidate_proposals_and_ac3_negative_gates(tmp
         response_ref=str(tmp_path / "research_response.json"),
     )
     assert receipt["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+    assert "accepted_at" not in receipt
     assert receipt["reported_model"] == "UNKNOWN" and receipt["reported_effort"] == "UNKNOWN"
+
+    def timed_manifest(observation, **source_fields):
+        payload = dict(good_payload, sources=[_source("s_good", **source_fields)],
+                       candidates=[_cand("c_good", "coffee", "s_good", [observation])])
+        raw = canonical_bytes(payload)
+        timed = make_a10_research_receipt(
+            **{key: receipt[key] for key in ("request_sha256", "journey_id", "cycle_id", "job_id", "source_sha",
+                                             "authorization_ref", "reservation_id", "response_ref")},
+            local_correlation=dict(receipt["local_correlation"], assistant_sha256=sha256_bytes(raw)),
+            response_bytes=raw, accepted_at="2026-12-14T14:00:00Z")
+        return build_research_input_manifest(req, request_sha256=req_sha, research_receipt=timed, response_bytes=raw)
+
+    start = "2026-11-14T07:00:00+07:00"
+    early = "2026-11-14T06:59:59.999999+07:00"
+    cutoff = req["as_of"]
+    late = "2026-12-14T00:00:00.0000001Z"
+    capture = "2026-12-14T12:00:00Z"
+    valid, rows = timed_manifest(_obs(cutoff, 0, window=[start, cutoff]), retrieved_at=capture, window_kind="INTERVAL")
+    row = json.loads(rows[valid["sources"][0]["file"]])["rows"][0]
+    assert row["observation_window"] == [start, cutoff] and row["collected_at"] == capture
+    assert row["value"] == 0 and valid["as_of"] == cutoff
+    for stamp, window, retrieval, published in [
+        (early, None, capture, None), (late, None, capture, None),
+        (cutoff, [early, cutoff], capture, None), (cutoff, [start, late], capture, None),
+        (cutoff, None, "2026-12-13T23:59:59Z", None),
+        (cutoff, None, "2026-12-14T14:00:01Z", None),
+        (cutoff, None, capture, "2026-12-14T12:00:01Z"),
+    ]:
+        with pytest.raises(OpportunityError, match="M00_DECISION_CONFLICT"):
+            timed_manifest(_obs(stamp, 10, window=window), retrieved_at=retrieval, published_at=published)
+
     assert receipt["cli_execution_receipt"] is None
 
     manifest, files = build_research_input_manifest(
