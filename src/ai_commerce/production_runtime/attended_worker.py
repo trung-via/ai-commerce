@@ -58,7 +58,7 @@ def _need(ok, code):
         raise WorkerHold(code)
 
 
-def _local(value, *, directory=False, missing=False, under=None):
+def _local(value, *, directory=False, missing=False, under=None, metadata=False):
     """Reject traversal, ADS, Win32 device/UNC/reparse aliases before opening."""
     _need(type(value) is str and 0 < len(value) < 4096 and "\x00" not in value, "LOCAL_PATH_REQUIRED")
     normalized = value.replace("\\", "/")
@@ -76,7 +76,10 @@ def _local(value, *, directory=False, missing=False, under=None):
     # Keep explicit link/junction checks and all ancestor checks; do not
     # reuse metadata across calls or source-stream custody boundaries.
     target = None
-    for part in (path, *path.parents):
+    # Source identity callers need the nofollow observation after the ancestor
+    # guards, at this exact boundary. Other callers retain their legacy order.
+    parts = (*path.parents, path) if metadata else (path, *path.parents)
+    for part in parts:
         _need(not part.is_symlink() and not getattr(part, "is_junction", lambda: False)(), "PATH_LINK_DENIED")
         try:
             info = part.lstat()
@@ -92,7 +95,7 @@ def _local(value, *, directory=False, missing=False, under=None):
               "LOCAL_PATH_TYPE_INVALID")
     if under is not None:
         _need(Path(under) in path.parents, "ASSET_PATH_ESCAPE")
-    return path
+    return (path, target) if metadata else path
 
 
 def _private(value):
@@ -145,8 +148,8 @@ def _runtime_hash():
     def inventory():
         files, directories, pending, entries = {}, {}, [root], 0
         while pending:
-            directory = _local(str(pending.pop()), directory=True)
-            before = stamp(directory.lstat(), directory=True)
+            directory, info = _local(str(pending.pop()), directory=True, metadata=True)
+            before = stamp(info, directory=True)
             directories[directory] = before
             with os.scandir(directory) as children:
                 for entry in children:
@@ -165,8 +168,8 @@ def _runtime_hash():
                         files[path] = stamp(info)
                         _need(len(files) <= 1024, "SOURCE_TREE_LIMIT")
                         _need(info.st_size <= maximum, "SOURCE_FILE_TOO_LARGE")
-            _local(str(directory), directory=True)
-            _need(stamp(directory.lstat(), directory=True) == before, "SOURCE_TREE_DRIFT")
+            _, info = _local(str(directory), directory=True, metadata=True)
+            _need(stamp(info, directory=True) == before, "SOURCE_TREE_DRIFT")
         return files, directories
 
     try:
@@ -174,8 +177,8 @@ def _runtime_hash():
         _need(Path(__file__) in files, "SOURCE_TREE_DRIFT")
         digest = sha256()
         for path in sorted(files):
-            _local(str(path), under=root)
-            _need(stamp(path.lstat()) == files[path], "SOURCE_TREE_DRIFT")
+            _, info = _local(str(path), under=root, metadata=True)
+            _need(stamp(info) == files[path], "SOURCE_TREE_DRIFT")
             flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0))
             fd = os.open(path, flags)
@@ -188,8 +191,8 @@ def _runtime_hash():
                 # for paths and handles. Compare creation time across them,
                 # and retain ctime checks within each metadata API separately.
                 _need(opened[:-1] == files[path][:-1], "SOURCE_TREE_DRIFT")
-                _local(str(path), under=root)
-                _need(stamp(path.lstat()) == files[path], "SOURCE_TREE_DRIFT")
+                _, info = _local(str(path), under=root, metadata=True)
+                _need(stamp(info) == files[path], "SOURCE_TREE_DRIFT")
                 source, total = sha256(), 0
                 while True:
                     block = os.read(fd, min(chunk, maximum + 1 - total))
@@ -199,8 +202,8 @@ def _runtime_hash():
                     _need(total <= maximum, "SOURCE_FILE_TOO_LARGE")
                     source.update(block)
                 _need(total == files[path][5] and stamp(os.fstat(fd)) == opened, "SOURCE_TREE_DRIFT")
-                _local(str(path), under=root)
-                _need(stamp(path.lstat()) == files[path], "SOURCE_TREE_DRIFT")
+                _, info = _local(str(path), under=root, metadata=True)
+                _need(stamp(info) == files[path], "SOURCE_TREE_DRIFT")
             finally:
                 os.close(fd)
             name = path.relative_to(root).as_posix().encode("utf-8")
