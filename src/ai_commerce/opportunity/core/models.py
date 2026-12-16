@@ -1002,6 +1002,11 @@ def _bounded_native_codex(argv, *, input, cwd, codex_home, shell, timeout, max_b
             completed.put(("stdin", exc))
 
     deadline = time.monotonic() + timeout
+
+    def remaining_timeout():
+        # Floating-point deadline arithmetic can round up past the original budget.
+        return max(0, min(timeout, deadline - time.monotonic()))
+
     with _launch_native_codex(argv, cwd=cwd, env=env) as process:
         workers = [Thread(target=drain, args=(name, getattr(process, name)), daemon=True)
                    for name in ("stdout", "stderr")]
@@ -1011,13 +1016,13 @@ def _bounded_native_codex(argv, *, input, cwd, codex_home, shell, timeout, max_b
         outputs = {}
         for _ in workers:
             try:
-                name, raw = completed.get(timeout=max(0, deadline - time.monotonic()))
+                name, raw = completed.get(timeout=remaining_timeout())
             except queue.Empty:
                 raise subprocess.TimeoutExpired(argv, timeout) from None
             if isinstance(raw, Exception):
                 raise raw
             outputs[name] = raw
-        returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
+        returncode = process.wait(timeout=remaining_timeout())
     return subprocess.CompletedProcess(argv, returncode, outputs["stdout"], outputs["stderr"])
 
 

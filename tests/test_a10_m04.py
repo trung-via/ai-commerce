@@ -501,10 +501,14 @@ def test_native_codex_requires_reservation_even_with_a_trusted_capability(native
         "UNSUPPORTED", "AI_CONNECTOR_RESERVATION_REQUIRED", "NOT_ATTEMPTED")
 
 
-@pytest.mark.parametrize("fault", [None, "stdout", "stderr", "timeout"])
-def test_native_process_bounds_pipes_and_closes_job(fault, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("fault", "elapsed", "remaining"), [
+    (None, 0, 15), (None, 2, 13), ("stdout", 0, 15), ("stderr", 0, 15), ("timeout", 16, 0),
+])
+def test_native_process_bounds_pipes_and_closes_job(fault, elapsed, remaining, tmp_path, monkeypatch):
     from contextlib import contextmanager
     from io import BytesIO
+    import math
+    import queue
     from types import SimpleNamespace
 
     from ai_commerce.opportunity.core import models
@@ -515,8 +519,29 @@ def test_native_process_bounds_pipes_and_closes_job(fault, tmp_path, monkeypatch
     stdin = BytesIO()
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic value that must stay outside the child")
 
+    # At this representable time, (start + 15) - start rounds above 15.
+    start = math.nextafter(242.0, -math.inf)
+    ticks = iter([start])
+    observed = {"queue": [], "wait": []}
+
+    def monotonic():
+        # Let the actual pipe workers finish before expiring the wait budget.
+        now = start if fault == "timeout" and len(observed["queue"]) < 3 else start + elapsed
+        return next(ticks, now)
+
+    monkeypatch.setattr(models, "time", SimpleNamespace(monotonic=monotonic))
+
+    class TracedQueue(queue.Queue):
+        def get(self, *, timeout):
+            assert 0 <= timeout <= 15
+            observed["queue"].append(timeout)
+            return super().get(timeout=timeout)
+
+    monkeypatch.setattr(models, "queue", SimpleNamespace(Queue=TracedQueue, Empty=queue.Empty))
+
     def wait(*, timeout):
         assert 0 <= timeout <= 15
+        observed["wait"].append(timeout)
         if fault == "timeout":
             raise subprocess.TimeoutExpired(argv, timeout)
         return 0
@@ -545,6 +570,9 @@ def test_native_process_bounds_pipes_and_closes_job(fault, tmp_path, monkeypatch
         result = models._bounded_native_codex(argv, **options)
         assert (result.returncode, result.stdout, result.stderr) == (0, b"x" * 16, b"x" * 16)
         assert stdin.closed
+    if fault in (None, "timeout"):
+        assert observed["queue"] == pytest.approx([15 if fault else remaining] * 3)
+        assert observed["wait"] == pytest.approx([remaining])
     assert stages == ["started", "closed"]
 
 
