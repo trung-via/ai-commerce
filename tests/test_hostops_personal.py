@@ -621,6 +621,17 @@ const run = new AsyncFunction('require', 'context', 'github', 'core', 'process',
   console.log(JSON.stringify(results));
 })().catch(() => { process.exitCode = 1; });
 """
+        # The first scope case starts an isolated Python validator. Load the
+        # same checkout once outside the publisher's 10s timeout so cold
+        # startup under xdist and contract errors are independently visible.
+        subprocess.run(
+            ["python", "-I", "-B", "-c",
+             "import json, sys; from pathlib import Path; "
+             "sys.path.insert(0, str(Path.cwd() / 'src')); "
+             "from ai_commerce.wakehub_runtime.runner import _project_issue_config_selection; "
+             "_project_issue_config_selection(json.load(sys.stdin), 'INVALID_PARAMETERS')"],
+            cwd=MODULE.parents[3], input=encode(grant), encoding="utf-8", timeout=60, check=True,
+        )
         results = []
         chunk_size = 4
         for start in range(0, len(cases), chunk_size):
@@ -3031,6 +3042,78 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertLessEqual(len(hostops._wake_json(receipt).encode("ascii")) + 1, 8192)
         self.assertNotIn(self.SECRET, hostops._wake_json(receipt))
 
+    def test_archive_census_is_independent_of_exception_and_reason_limits(self):
+        r = self.runtime
+        for ddl in (r._DECISION_TABLES["decision_demands"], r._CONTINUITY_TABLES["continuity_packets"],
+                    r._STANDING_CURSOR_TABLE):
+            self.db.execute(ddl)
+        cursor = {"scope": "a" * 64, "page": 1, "offset": 0,
+                  "clear": {"through": 306, "approval_comment_id": 17}}
+        self.db.execute("INSERT INTO standing_ef02_cursor VALUES (1, ?)", (json.dumps(cursor),))
+        self.selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+        alias = r.ExecutionAlias("ef02_attempt", (r.REPOSITORY, "batch", "action", "attempt"))
+        coverage = r.DecisionCoverage(r.SourceIdentity(r._EF02, r.REPOSITORY, 102, 1), "7" * 64, alias, "8" * 64)
+        document, payload = "b" * 64, "c" * 64
+        self.db.execute("BEGIN")
+        for n in range(1, 222):
+            consumer, obligation = {
+                216: ("ef02", "unknown"),
+                219: (r._PULSE_REVIEW_CONSUMER, r._PULSE_REVIEW_OBLIGATION),
+                220: (r._A10_RESEARCH_CONSUMER, r._A10_RESEARCH_OBLIGATION),
+            }.get(n, ("ef02", r._PROJECT_EF02_OBLIGATION))
+            source = coverage
+            if n in (219, 220):
+                kind, selector = ((r._PULSE_WAIT_BRAIN, "pulse_review") if n == 219
+                                  else (r._A10_RESEARCH, "a10_research"))
+                identity = r.SourceIdentity(kind, r.REPOSITORY, f"{n:064x}", 1)
+                source = r.DecisionCoverage(identity, "7" * 64, r.ExecutionAlias(
+                    selector, (r.REPOSITORY, identity.object_id)), "8" * 64)
+            demand = r.DecisionDemand("a" * 32, consumer, obligation, f"rev-{n}", (source,), "DECISION_NEEDED")
+            context = {"decision": {"obligation": obligation, "revision": demand.revision,
+                                    "coverage_sha256": r.bytes_digest(r._continuity_json(asdict(demand)).encode("ascii"))},
+                       "execution": {"consumer": consumer}}
+            packet = r.ContinuityPacket(demand.execution_id, demand.decision_id, "1" * 64, json.dumps(context))
+            if n != 218:
+                self.db.execute("INSERT INTO decision_demands(rowid,decision_id,obligation_key,contract) VALUES (?,?,?,?)",
+                                (300+n, demand.decision_id, "0"*64 if n == 217 else demand.obligation_key,
+                                 json.dumps(asdict(demand), sort_keys=True)))
+            self.db.execute("INSERT INTO continuity_packets VALUES (?,?,?,?,?)",
+                            (packet.packet_id, packet.execution_id, packet.decision_id, packet.checkpoint, packet.context))
+            phase = "PRE_SEND" if n <= 23 else "SEND_RESERVED" if n <= 220 else "UI_TURN_OBSERVED"
+            self.write_reservation(demand.decision_id, packet.packet_id, phase, document=document,
+                                   native_staging=True, payload_sha256=payload,
+                                   delivery_reason=("HOLD", f"FAIL_{n}") if n <= 6 else None,
+                                   turn_ref=r.cdp_doorbell._local_project_turn_ref(document, None, payload)
+                                   if n == 221 else None)
+        self.db.execute("INSERT INTO project_wakes VALUES (?, ?, NULL, ?)", ("d"*64, "e"*64, self.SECRET))
+        self.db.execute("COMMIT")
+        before = self.path.read_bytes()
+        with patch.object(hostops, "_WAKE_EXCEPTION_LIMIT", 0):
+            receipt = self.collect()
+        summary = receipt["wakehub_snapshot"]["journal"]["unresolved"]
+        self.assertEqual((summary["scanned"], summary["malformed"], summary["truncated"]), (222, 1, False))
+        self.assertEqual(summary["counts"], dict(PRE_SEND=23, CREATE_RESERVED=0, TARGET_BOUND=0, SEND_RESERVED=197))
+        rec = summary["reconciliation"]
+        self.assertEqual(rec["exceptions"], [])
+        self.assertTrue(rec["exceptions_truncated"])
+        self.assertIs(rec["unreserved_eligible"], False)
+        partition = rec["partition"]
+        self.assertEqual(partition["cleared"], dict(PRE_SEND=6, SEND_RESERVED=0))
+        self.assertEqual(partition["retired_one_shot"], dict(PRE_SEND=17, SEND_RESERVED=192))
+        self.assertEqual(partition["production_reconciliation_candidate"], dict(SEND_RESERVED=2))
+        self.assertEqual(partition["unclassified"]["SEND_RESERVED"], 3)
+        self.assertEqual(partition["unclassified"]["MALFORMED"], 1)
+        reasons = rec["archive_reasons"]
+        self.assertEqual(reasons["SEND_RESERVED"]["unknown"], 192)
+        self.assertEqual(reasons["PRE_SEND"]["unknown"], 17)
+        self.assertEqual(reasons["PRE_SEND"]["other"], 2)
+        self.assertEqual(reasons["PRE_SEND"]["codes"]["FAIL_6"], 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        with patch.object(hostops, "MAX_READ", len(hostops._wake_json(receipt))):
+            hostops._trim_wakehub_operational_snapshot(receipt)
+            hostops._validate_wakehub_operational_snapshot(receipt)
+        self.assertEqual(reasons["PRE_SEND"]["other"], 3)
+
     def test_one_read_counts_older_exceptions_and_independent_demand_watermark(self):
         r = self.runtime
         self.db.execute(r._DECISION_TABLES["decision_demands"])
@@ -3057,6 +3140,10 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         self.assertEqual(links.call_count, 5)
         journal = receipt["wakehub_snapshot"]["journal"]
         self.assertTrue(all(row["phase"] == "UI_TURN_OBSERVED" for row in journal["recent"]))
+        rec = journal["unresolved"]["reconciliation"]
+        self.assertEqual(sum(rec.pop("partition")["unclassified"].values()), 3)
+        rec.pop("archive_reasons")
+        hostops._validate_wakehub_operational_snapshot(receipt)
         self.assertEqual(journal["unresolved"], {
             "scanned": 401, "malformed": 1, "truncated": False,
             "counts": dict(PRE_SEND=1, CREATE_RESERVED=0, TARGET_BOUND=0, SEND_RESERVED=1),
@@ -3116,6 +3203,10 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             lambda j, s, r, items: items.pop(),
             lambda j, s, r, items: r.update(clear_through=306),
             lambda j, s, r, items: r.update(raw=self.SECRET),
+            lambda j, s, r, items: r["partition"]["unclassified"].update(PRE_SEND=1),
+            lambda j, s, r, items: r["partition"].pop("cleared"),
+            lambda j, s, r, items: r["archive_reasons"]["PRE_SEND"].update(unknown=1),
+            lambda j, s, r, items: r["archive_reasons"]["PRE_SEND"]["codes"].update({self.SECRET: 1}),
             lambda j, s, r, items: s.update(scanned=4097),
             lambda j, s, r, items: s.update(malformed=False),
             lambda j, s, r, items: j.update(status="TIMEOUT"),
@@ -9226,6 +9317,175 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_not_called()
         self.launch.assert_not_called()
 
+    def dispatch_research_with_tick_contention(self, fault):
+        runtime = self.runtime
+        acquire = runtime._supervisor_slot.side_effect
+        waits = []
+        attempts = []
+
+        @contextmanager
+        def slot(name):
+            if name == runtime._SUPERVISOR_TICK_MUTEX:
+                attempts.append(sum(waits))
+                if fault == "unavailable":
+                    raise runtime.RuntimeHold("SUPERVISOR_SLOT_UNAVAILABLE")
+                if fault == "busy" or not waits:
+                    raise runtime.RuntimeHold("SUPERVISOR_ACTIVE")
+            with acquire(name):
+                yield
+
+        def wait(seconds):
+            if len(waits) >= 480:
+                raise AssertionError("tick wait exceeded 120 seconds")
+            waits.append(seconds)
+            if fault == "drift":
+                self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
+
+        clock = SimpleNamespace(monotonic=lambda: sum(waits), sleep=wait)
+        with (patch.object(runtime, "_supervisor_slot", side_effect=slot),
+              patch.object(hostops, "time", clock)):
+            receipt = self.dispatch()
+        count = {"busy": 480, "unavailable": 0}.get(fault, 1)
+        self.assertEqual(waits, [0.25] * count)
+        self.assertEqual(attempts, [i * 0.25 for i in range(min(count + 1, 480))])
+        self.assertFalse(self.held)
+        self.stop.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        return receipt
+
+    def test_live_project_production_research_waits_for_tick_before_registration(self):
+        from ai_commerce.opportunity.bridge import cli
+        from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator as Owner
+
+        journal, _ = self.select_project_production_research()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        original = journal.read_bytes(), self.config.read_bytes()
+        req = self.make_a10_research_request(job_id="a10-job-second")
+        self.set_production_research_request(req)
+        self.approval["comment"]["id"] += 1
+        self.store.reset_mock()
+        self.publish_delta.reset_mock()
+
+        def while_held(operation):
+            def checked(*args, **kwargs):
+                self.assertIn(self.runtime._SUPERVISOR_TICK_MUTEX, self.held)
+                return operation(*args, **kwargs)
+            return checked
+
+        with (patch.object(hostops, "_publish_project_issue_config",
+                           wraps=hostops._publish_project_issue_config) as publish,
+              patch.object(Owner, "register_a10_research_request", autospec=True,
+                           side_effect=while_held(Owner.register_a10_research_request)) as register,
+              patch.object(cli, "_write_job_record", side_effect=while_held(cli._write_job_record)) as write,
+              patch.object(cli, "run_automation") as automation):
+            receipt = self.dispatch_research_with_tick_contention("transient")
+            self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_A10_RESEARCH_REGISTERED"))
+            publish.assert_called_once()
+            register.assert_called_once()
+            artifact = self.owner[0] / "AI-Commerce" / "A10" / req["job_id"] / "research_request.json"
+            write.assert_called_once_with(artifact.resolve(), req)
+            automation.assert_not_called()
+        self.store.assert_called_once_with("Run", self.values["Run"])
+        self.publish_delta.assert_not_called()
+        self.assertEqual((journal.read_bytes(), self.config.read_bytes()), original)
+
+    def test_live_project_production_research_tick_holds_before_mutation(self):
+        from ai_commerce.opportunity.bridge import cli
+
+        journal, req = self.select_project_production_research()
+        original = dict(self.values), self.config.read_bytes(), journal.read_bytes()
+        root = self.owner[0] / "AI-Commerce"
+        for fault, code in (
+            ("busy", "SUPERVISOR_OPERATIONAL_TICK_ACTIVE"),
+            ("unavailable", "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED"),
+            ("drift", "SUPERVISOR_ACTIVE_UNVERIFIED"),
+        ):
+            with (self.subTest(fault=fault),
+                  patch.object(self.runtime, "_project_issue_config_delta") as delta,
+                  patch.object(self.runtime, "_register_project_a10_research_request") as register,
+                  patch.object(cli, "run_automation") as automation):
+                receipt = self.dispatch_research_with_tick_contention(fault)
+                self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", code))
+                delta.assert_not_called()
+                register.assert_not_called()
+                automation.assert_not_called()
+                self.provider.assert_not_called()
+                self.store.assert_not_called()
+                self.publish_delta.assert_not_called()
+                self.assertEqual((self.values, self.config.read_bytes(), journal.read_bytes()), original)
+                self.assertFalse((root / "Production" / "production.sqlite").exists())
+                self.assertFalse((root / "A10" / req["job_id"]).exists())
+
+    def test_live_project_production_research_configured_registration_call_counts(self):
+        from ai_commerce.opportunity.bridge import cli
+        from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator as Owner
+
+        journal, _ = self.select_project_production_research()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        original = journal.read_bytes(), self.config.read_bytes()
+        req = self.make_a10_research_request(job_id="a10-job-second")
+        self.set_production_research_request(req)
+        self.approval["comment"]["id"] += 1
+        self.store.reset_mock()
+        self.publish_delta.reset_mock()
+        with (patch.object(self.runtime, "_preflight_project_a10_research") as preflight,
+              patch.object(cli, "run_automation", side_effect=AssertionError("registration only")),
+              patch.object(Owner, "inspect_a10_research") as inspect,
+              patch.object(Owner, "register_a10_research_request", autospec=True,
+                           side_effect=Owner.register_a10_research_request) as register,
+              patch.object(cli, "_write_job_record", wraps=cli._write_job_record) as write,
+              patch.object(Owner, "_validate_a10_research_journal_rows",
+                           wraps=Owner._validate_a10_research_journal_rows) as scans,
+              patch.object(Owner, "discover_committed_a10_research",
+                           wraps=Owner.discover_committed_a10_research) as discover):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+            register.assert_called_once()
+            artifact = self.owner[0] / "AI-Commerce" / "A10" / req["job_id"] / "research_request.json"
+            write.assert_called_once_with(artifact.resolve(), req)
+            self.store.assert_called_once_with("Run", self.values["Run"])
+            saved_run = self.values["Run"]
+            # One initial snapshot, one in the owner's write transaction, one in final discovery.
+            self.assertEqual(scans.call_count, 3)
+            discover.assert_called_once()
+            self.assertTrue(discover.call_args.kwargs["include_accepted"])
+            self.store.reset_mock()
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+            self.assertEqual(scans.call_count, 4)
+            self.assertEqual(self.values["Run"], saved_run)
+            self.store.assert_not_called()
+            register.assert_called_once()
+            write.assert_called_once()
+            discover.assert_called_once()
+            inspect.assert_not_called()
+            preflight.assert_not_called()
+            self.publish_delta.assert_not_called()
+        self.assertEqual((journal.read_bytes(), self.config.read_bytes()), original)
+
+    def test_live_project_production_research_artifact_only_and_invalid_journal(self):
+        from ai_commerce.production_orchestration.contracts import canonical_bytes
+
+        journal, req = self.select_project_production_research()
+        original = journal.read_bytes(), self.config.read_bytes(), self.values["Run"]
+        root = self.owner[0] / "AI-Commerce"
+        db_file = root / "Production" / "production.sqlite"
+        artifact = root / "A10" / req["job_id"] / "research_request.json"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"{}\n")
+        self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_REQUEST_CONFLICT")
+        self.assertFalse(db_file.exists())
+        correct = canonical_bytes(req) + b"\n"
+        artifact.write_bytes(correct)
+        db_file.parent.mkdir(exist_ok=True)
+        db_file.write_bytes(b"invalid SQLite header" * 20)
+        self.assertEqual(self.dispatch()["code"], "JOURNAL_INVALID")
+        self.assertEqual((journal.read_bytes(), self.config.read_bytes(), self.values["Run"]), original)
+        db_file.unlink()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        self.assertTrue(db_file.is_file())
+        self.assertEqual(artifact.read_bytes(), correct)
+        self.assertEqual(journal.read_bytes(), original[0])
+
     def test_live_project_production_research_reconciles_lost_config_reply_and_interrupted_registration(self):
         from ai_commerce.opportunity.bridge import cli as opp_cli
         from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
@@ -9282,6 +9542,17 @@ $out | ConvertTo-Json -Compress
 
         # Resume exact original identity with matching Run approval custody -> completes artifact & readback!
         self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        write_record = opp_cli._write_job_record
+
+        def competing_write(path, value):
+            write_record(path, {"different": True})
+            return write_record(path, value)
+
+        with patch.object(opp_cli, "_write_job_record", side_effect=competing_write):
+            self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_REQUEST_CONFLICT")
+        artifact = a10_dir / req2["job_id"] / "research_request.json"
+        self.assertEqual(json.loads(artifact.read_bytes()), {"different": True})
+        artifact.unlink()
         self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
         self.assertTrue((a10_dir / req2["job_id"] / "research_request.json").is_file())
         found = ProductionPipelineOrchestrator.discover_committed_a10_research(
@@ -9293,7 +9564,7 @@ $out | ConvertTo-Json -Compress
 
     def test_live_project_production_research_accepted_replay_no_downstream_and_corrupt_receipt_holds(self):
         from ai_commerce.opportunity.bridge import cli as opp_cli
-        from ai_commerce.production_orchestration.contracts import bytes_digest
+        from ai_commerce.production_orchestration.contracts import bytes_digest, canonical_bytes, digest
         from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
         from ai_commerce.remote import cdp_doorbell
 
@@ -9331,10 +9602,27 @@ $out | ConvertTo-Json -Compress
             _token=cdp_doorbell._ASSISTANT_OBSERVATION_TOKEN,
             kind="A10_RESEARCH",
         )
-        owner.accept_a10_research_result(cand.request_sha256, observation=obs)
+        # Acceptance between artifact repair and discovery cannot prove a pending registration.
+        req_file = a10_dir / req["job_id"] / "research_request.json"
+        req_file.unlink()
+        write_record = opp_cli._write_job_record
+
+        def accept_during_repair(path, value):
+            created = write_record(path, value)
+            owner.accept_a10_research_result(cand.request_sha256, observation=obs)
+            return created
+
+        with (patch.object(opp_cli, "_write_job_record", side_effect=accept_during_repair),
+              patch.object(opp_cli, "run_automation", side_effect=AssertionError("must not run downstream"))):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED")
 
         # Accepted replay is readback-only: never re-enters run_automation or downstream A03!
+        saved_run, saved_journal = self.values["Run"], journal.read_bytes()
+        self.store.reset_mock()
         with patch.object(opp_cli, "run_automation", side_effect=AssertionError("must not re-run accepted job")), \
+             patch.object(opp_cli, "_write_job_record", side_effect=AssertionError("must not write")), \
+             patch.object(ProductionPipelineOrchestrator, "register_a10_research_request",
+                          side_effect=AssertionError("must not register")), \
              patch.object(ProductionPipelineOrchestrator, "_invoke_a03", side_effect=AssertionError("must not call A03")):
             self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
             self.approval["comment"]["id"] += 1
@@ -9347,11 +9635,27 @@ $out | ConvertTo-Json -Compress
             self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
             receipt_file.write_bytes(good_receipt)
 
-            # Discover absent (request artifact deleted) while accepted row+receipt exist -> HOLD, never reprocess.
-            req_file = a10_dir / req["job_id"] / "research_request.json"
+            # A self-consistent journal digest alone cannot prove local receipt correlation.
+            with closing(sqlite3.connect(prod_dir / "production.sqlite")) as db:
+                seq, body = db.execute(
+                    "SELECT seq, body FROM journal WHERE kind='A10ResearchResultAccepted.v1'"
+                ).fetchone()
+                changed = json.loads(body)
+                changed["local_correlation"]["turn_ref"] = "turn-2"
+                del changed["record_sha256"]
+                changed["record_sha256"] = digest(changed)
+                db.execute("UPDATE journal SET body=? WHERE seq=?", (canonical_bytes(changed).decode(), seq))
+                db.commit()
+                self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
+                db.execute("UPDATE journal SET body=? WHERE seq=?", (body, seq))
+                db.commit()
+
+            # Accepted evidence requires the original request artifact too.
             req_file.unlink()
             self.assertEqual(self.dispatch()["code"], "A10_RESEARCH_RECEIPT_TAMPERED")
             self.assertFalse(req_file.exists())
+            self.store.assert_not_called()
+            self.assertEqual((self.values["Run"], journal.read_bytes()), (saved_run, saved_journal))
 
     def test_project_ef02_resume_rejects_old_byte_drift_and_reconciles_lost_start_reply(self):
         journal, scope = self.stage_project_ef02_deployment()

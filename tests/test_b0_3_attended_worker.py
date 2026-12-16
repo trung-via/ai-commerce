@@ -1905,16 +1905,35 @@ def test_w3a_brain_evidence_request_deterministic_bounded_sanitized_and_rechecke
     before_private = b15_snapshot(fixture["private_dir"])
     before_export = b15_snapshot(fixture["export_dir"])
 
-    req_raw = worker.build_a04_pulse_brain_evidence_request(
-        private_dir=str(fixture["private_dir"]),
-        export_dir=str(fixture["export_dir"]),
-        **fixture["inputs"],
-    )
-    req_raw_again = worker.build_a04_pulse_brain_evidence_request(
-        private_dir=str(fixture["private_dir"]),
-        export_dir=str(fixture["export_dir"]),
-        **fixture["inputs"],
-    )
+    original_parse = receipt_owner.parse_contract
+    parsed_receipts = []
+
+    def observed_parse(name, raw):
+        verified = original_parse(name, raw)
+        if name == "ProductJourneyReceipt":
+            parsed_receipts.append(verified)
+        return verified
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receipt_owner, "parse_contract", observed_parse)
+        req_raw = worker.build_a04_pulse_brain_evidence_request(
+            private_dir=str(fixture["private_dir"]),
+            export_dir=str(fixture["export_dir"]),
+            **fixture["inputs"],
+        )
+        retained = (fixture["export_dir"] / "ProductJourneyReceipt.v1.json").read_bytes()
+        assert len(parsed_receipts) == 1 and parsed_receipts[0].raw == retained
+
+        req_raw_again = worker.build_a04_pulse_brain_evidence_request(
+            private_dir=str(fixture["private_dir"]),
+            export_dir=str(fixture["export_dir"]),
+            **fixture["inputs"],
+        )
+        # Each independent request rebuilds and verifies its own receipt.
+        # Only the redundant second parse within each request is eliminated.
+        assert len(parsed_receipts) == 2
+        assert parsed_receipts[0] is not parsed_receipts[1]
+        assert parsed_receipts[1].raw == retained
     assert req_raw == req_raw_again
     assert len(req_raw) <= receipt_owner.BRAIN_REVIEW_REQUEST_MAX_BYTES
     assert b15_snapshot(fixture["private_dir"]) == before_private

@@ -411,30 +411,39 @@ def _wake_snapshot_facts(snap, link, kwargs):
                 raise ValueError
             detail = "WakeHub journal · reservation page · inventory completeness UNKNOWN"
         elif observed or "reconciliation" in summary:
-            from ai_commerce.hostops_v3.personal import _valid_wake_summary
+            from ai_commerce.hostops_v3.personal import _valid_wake_census_context, _valid_wake_summary
 
             if not _valid_wake_summary(summary):
                 raise ValueError
             counts = summary["counts"]
             scanned, malformed = summary["scanned"], summary["malformed"]
-            if observed:
-                state = "UNRESOLVED" if sum(counts.values()) else "OBSERVED"
-            detail = ("WakeHub journal · bounded scan " + str(scanned)
+            active = "UNKNOWN"
+            detail = ("WakeHub journal · historical bounded scan " + str(scanned)
                       + " · " + ", ".join(f"{phase}={counts[phase]}" for phase in PHASES[:-1])
                       + f" · malformed={malformed} · truncated={summary['truncated']}")
             if "reconciliation" in summary:
                 rec = summary["reconciliation"]
-                if observed and not summary["truncated"]:
+                complete = observed and not summary["truncated"]
+                if complete:
                     detail += " · complete phase census"
                 else:
                     detail += f" · {status} · partial phase census · completeness UNKNOWN"
-                    if state == "OBSERVED":
-                        state = "UNKNOWN"
-                if malformed and state == "OBSERVED":
-                    state = "UNKNOWN"
+                if "partition" in rec:
+                    if not _valid_wake_census_context(journal):
+                        raise ValueError
+                    totals = {k: sum(v.values()) for k, v in rec["partition"].items()}
+                    detail += " · " + ", ".join(f"{k}={n}" for k, n in totals.items())
+                    eligible = rec["unreserved_eligible"] if complete else None
+                    detail += f" · unreserved_eligible={eligible if eligible is not None else 'UNKNOWN'}"
+                    if totals["production_reconciliation_candidate"]:
+                        detail += " · production scope UNKNOWN"
+                    elif eligible is False and not totals["unclassified"]:
+                        active = "none observed"
+                        state = "OBSERVED"
                 detail += f" · exceptions_truncated={rec['exceptions_truncated']}"
             else:
                 detail += " · not a complete inventory"
+            detail += " · active backlog " + active
         yield Fact(link + ":journal", "Native", state, parents=(link,), detail=detail, **kwargs)
     if "supervisor" in snap:
         section = snap["supervisor"]
