@@ -4012,12 +4012,34 @@ def _project_ef02_deploy_scope(runtime, event, request):
     return dict(selection, not_before=approved)
 
 
+@contextmanager
+def _acquire_supervisor_tick_slot(runtime):
+    with ExitStack() as tick_slot:
+        # The slot is an existence marker. A busy entry closes its
+        # own handle before we wait for the old tick to release it.
+        tick_deadline = time.monotonic() + 120
+        while time.monotonic() < tick_deadline:
+            try:
+                tick_slot.enter_context(runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX))
+            except runtime.RuntimeHold as exc:
+                if str(exc) != "SUPERVISOR_ACTIVE":
+                    raise
+                remaining = tick_deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.25, remaining))
+            else:
+                break
+        if time.monotonic() >= tick_deadline:
+            deny("SUPERVISOR_OPERATIONAL_TICK_ACTIVE")
+        yield
+
+
 def _publish_project_issue_config(runtime, root, owner, config, params, proof, approved, *, fresh,
                                   run, raw_run, validate_live):
     """Publish and reconcile one exact config delta without changing launch identity."""
     read, store = runtime._supervisor_deployment_value, runtime._store_supervisor_deployment_value
     failure = "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED"
-    with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+    with _acquire_supervisor_tick_slot(runtime):
         validate_live(run, raw_run)
         research_mode = runtime._PRODUCTION_RESEARCH_CONFIG in params
         # Deployment checked the approved source. Registration independently
@@ -4572,23 +4594,7 @@ def _deploy_protected_supervisor(event):
 
             if _SUPERVISOR_INSTANCE.fullmatch(state):
                 failure = "SUPERVISOR_OPERATIONAL_TICK_ACTIVE"
-                with ExitStack() as tick_slot:
-                    # The slot is an existence marker. A busy entry closes its
-                    # own handle before we wait for the old tick to release it.
-                    tick_deadline = time.monotonic() + 120
-                    while time.monotonic() < tick_deadline:
-                        try:
-                            tick_slot.enter_context(runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX))
-                        except runtime.RuntimeHold as exc:
-                            if str(exc) != "SUPERVISOR_ACTIVE":
-                                raise
-                            remaining = tick_deadline - time.monotonic()
-                            if remaining > 0:
-                                time.sleep(min(0.25, remaining))
-                        else:
-                            break
-                    if time.monotonic() >= tick_deadline:
-                        deny(failure)
+                with _acquire_supervisor_tick_slot(runtime):
                     failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
                     if state != run["instance"] or not runtime._supervisor_active():
                         deny(failure)
