@@ -348,14 +348,19 @@ def _reverse_import_graph(root: Path, paths: Iterable[str],
         module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
         package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
         aliases = {"__import__"}
-        aliases.update(
-            a.asname or a.name
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.module in ("importlib", "builtins")
-            for a in node.names if a.name in ("import_module", "__import__")
-        )
-        deps = set()
+        import_nodes = []
+        # Discover aliases across the entire module before resolving calls,
+        # including aliases declared later or inside nested scopes.
         for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                import_nodes.append(node)
+                if node.module in ("importlib", "builtins"):
+                    aliases.update(a.asname or a.name for a in node.names
+                                   if a.name in ("import_module", "__import__"))
+            elif isinstance(node, (ast.Import, ast.Call)):
+                import_nodes.append(node)
+        deps = set()
+        for node in import_nodes:
             names: list[str] = []
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
