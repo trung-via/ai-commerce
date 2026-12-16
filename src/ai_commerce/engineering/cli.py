@@ -66,7 +66,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise SelectionError("HUMAN_MODEL_OVERRIDE_REQUIRES_EXECUTOR_MODEL_EFFORT")
             decision = resolve_model(args.repo, override=ExecutorSelection(*parts))
         else:
-            decision = resolve_model(args.repo)
+            decision = resolve_model(args.repo, lane="ef02" if args.registered_only else "ef01")
+            if decision.mode == "QUOTA_HOLD":
+                raise SelectionError("EF02_PREFERRED_MODEL_QUOTA_HOLD")
         selection = decision.selection
         prompt = args.instruction_file.read_text(encoding="utf-8-sig")
         verify = json.loads(args.verify_json.read_text(encoding="utf-8-sig"))
