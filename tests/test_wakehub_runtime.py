@@ -20774,7 +20774,13 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
                 return {"browserContextIds": []}
             if method == "Target.createTarget":
                 assert params == {"url": "about:blank", "background": True}
-                return {"targetId": ctx.background_page().target_id}
+                failure = state.pop("fail_target_open", None)
+                if failure == "before":
+                    raise RuntimeError("simulated failure before opening target")
+                fresh = ctx.background_page()
+                if failure == "after":
+                    raise RuntimeError("simulated failure after opening target before receipt")
+                return {"targetId": fresh.target_id}
             if method == "Target.getTargets":
                 return {"targetInfos": [
                     {"type": "page", "targetId": p.target_id, "browserContextId": ctx_id, "url": p.url}
@@ -22371,21 +22377,24 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     assert cdp_state["click_count"] == clicks
     assert cdp_state["closed_targets"] == [*prior_closes, cdp_state["pages"][-1].target_id]
 
-    # Failure AFTER staging (native_staging=True) stays fenced on next tick; SEND_RESERVED stays readback-only.
+    # A staged draft with a proven no-click PRE_SEND can use a new chat.
     cdp_state["click_ready"] = True
     with closing(sqlite3.connect(journal_path)) as db:
         preclick_row = db.execute("SELECT * FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
     preclick_saved = r._ProjectReservation.read(preclick_row[3], preclick_row[2])
     assert preclick_saved.phase == "PRE_SEND" and preclick_saved.native_staging is True
     opens_preclick = cdp_state["open_count"]
-    fenced_post_stage = r._run_project_wake(make_chrome(), owned_health)
-    assert (fenced_post_stage.status, fenced_post_stage.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
-    assert (cdp_state["click_count"], cdp_state["open_count"]) == (clicks, opens_preclick)
+    recovered_preclick = r._run_project_wake(make_chrome(), owned_health)
+    assert (recovered_preclick.status, recovered_preclick.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+    assert (cdp_state["click_count"], cdp_state["open_count"]) == (clicks + 1, opens_preclick + 1)
     with closing(sqlite3.connect(journal_path)) as db:
-        assert db.execute("SELECT * FROM project_wakes WHERE decision_id=?", (preclick_row[0],)).fetchone() == preclick_row
+        after_preclick_row = db.execute("SELECT * FROM project_wakes WHERE decision_id=?", (preclick_row[0],)).fetchone()
+    after_preclick = r._ProjectReservation.read(after_preclick_row[3], after_preclick_row[2])
+    assert after_preclick_row[:2] == preclick_row[:2]
+    assert after_preclick.payload_sha256 == preclick_saved.payload_sha256
+    assert after_preclick.phase == "UI_TURN_OBSERVED" and after_preclick.document != preclick_saved.document
 
-    # Captured A10 PRE_SEND (failure after capture, before staging): revalidates exact live custody over
-    # attached Chrome, performs ONE same-reservation first send into M01-M05/A03, and ZERO second call thereafter.
+    # Captured A10 PRE_SEND uses one NEW chat, preserving the same A10 request/reservation.
     _register_owner_job("m00-presend-recover", "cyc-pre-rec", "Discover synthetic cable tray demand")
     cdp_state["fail_after_capture"] = True
     opens_r = cdp_state["open_count"]
@@ -22395,9 +22404,9 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     assert (cap_drop.status, cap_drop.code) == ("HOLD", "PROJECT_CDP_UNAVAILABLE")
     assert cdp_state["open_count"] == opens_r + 1
     assert cdp_state["click_count"] == clicks_r
-    assert cdp_state["closed_targets"] == closes_r
     rec_page = cdp_state["pages"][-1]
-    assert rec_page in cdp_state["context"].pages
+    assert cdp_state["closed_targets"] == (closes_r if capture_disconnect else [*closes_r, rec_page.target_id])
+    assert (rec_page in cdp_state["context"].pages) == capture_disconnect
     with closing(sqlite3.connect(journal_path)) as db:
         rec_row = db.execute("SELECT decision_id, packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
         rec_total_before = db.execute("SELECT COUNT(*) FROM project_wakes").fetchone()[0]
@@ -22413,12 +22422,28 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     assert absent_pre.status == "HOLD" and absent_pre.code == "PROJECT_DECISION_WAITING"
     assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_r + 1, clicks_r)
 
-    first_send = r._run_project_wake(make_chrome(), owned_health)
+    # An old draft and drift in historical document/process have no authority over a fresh chat.
+    rec_page.clock += 1.0
+    rec_page.staged = True
+    rec_page.staged_text = "unrelated historical draft"
+    rec_page.cdp_url = rec_page.assigned_chat_url
+    closes_before_resume = list(cdp_state["closed_targets"])
+    with monkeypatch.context() as changed_process:
+        changed_process.setattr(r, "_owned_chrome_process", lambda _p, _d: (digest("m00-proc"), 201))
+        changed_process.setattr(r, "_check_project_browser_generation", lambda *a, **k: 201)
+        first_send = r._run_project_wake(make_chrome(), owned_health)
     assert (first_send.status, first_send.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
     assert first_send.replayed is True
-    assert cdp_state["open_count"] == opens_r + 1  # Zero replacement tab!
+    assert cdp_state["open_count"] == opens_r + 2  # Exactly one new tab!
     assert cdp_state["click_count"] == clicks_r + 1  # Exactly one same-reservation first send!
-    assert cdp_state["closed_targets"] == [*closes_r, rec_page.target_id]
+    fresh_rec_page = cdp_state["pages"][-1]
+    assert fresh_rec_page is not rec_page
+    assert cdp_state["closed_targets"] == [*closes_before_resume, fresh_rec_page.target_id]
+    assert rec_page.staged_text == "unrelated historical draft" and not rec_page.sent
+    assert (rec_page in cdp_state["context"].pages) == capture_disconnect
+    rec_sent = json.loads(fresh_rec_page.sent_text.split("\n", 2)[1])
+    assert rec_sent["decision_id"] == rec_row[0] and rec_sent["packet_id"] == rec_row[1]
+    assert hashlib.sha256(fresh_rec_page.sent_text.encode("ascii")).hexdigest() == rec_saved.payload_sha256
     with closing(sqlite3.connect(journal_path)) as db:
         assert db.execute("SELECT COUNT(*) FROM project_wakes").fetchone()[0] == rec_total_before
         rec_after = db.execute(
@@ -22426,17 +22451,21 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
         ).fetchone()
     assert rec_after[:2] == rec_row[:2]
     rec_done = r._ProjectReservation.read(rec_after[3], rec_after[2])
-    assert (rec_done.phase == "UI_TURN_OBSERVED" and rec_done.document == rec_saved.document
+    assert (rec_done.phase == "UI_TURN_OBSERVED" and rec_done.document != rec_saved.document
             and rec_done.native_staging is True and rec_done.turn_ref is not None and rec_done.chat_url is not None)
+    with closing(sqlite3.connect(journal_path)) as db:
+        rec_packet = r.Journal._read_continuity_packet(db, rec_row[1])
+    assert rec_sent["reservation_id"] == rec_done.id_for(rec_packet, selection) == rec_saved.id_for(rec_packet, selection)
+    assert rec_done.payload_sha256 == rec_saved.payload_sha256
     rec_brief = json.loads((a10_state_dir / "m00-presend-recover" / "brief.json").read_bytes())
     assert store.load_brief(brief_digest(rec_brief)) == rec_brief
 
     # Next tick makes NO second send for the completed reservation.
     after_rec = r._run_project_wake(make_chrome(), owned_health)
     assert (after_rec.status, after_rec.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
-    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_r + 1, clicks_r + 1)
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_r + 2, clicks_r + 1)
 
-    # Honest NO_SUITABLE_OPPORTUNITY witness through captured PRE_SEND revalidation: no brief or A03 fabricated.
+    # Honest NO_SUITABLE_OPPORTUNITY witness through new-chat PRE_SEND continuation: no brief or A03 fabricated.
     _register_owner_job("m00-no-opp", "cyc-no-opp", "Discover synthetic saturated notebook stand")
     plan["by_job"]["m00-no-opp"] = "NO_SUITABLE_OPPORTUNITY"
     cdp_state["fail_after_capture"] = True
@@ -22446,16 +22475,16 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     cdp_state["connected"] = True
     no_opp = r._run_project_wake(make_chrome(), owned_health)
     assert (no_opp.status, no_opp.code) == ("BRAIN_CORRELATED", "NO_SUITABLE_OPPORTUNITY")
-    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_no + 1, clicks_no + 1)
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_no + 2, clicks_no + 1)
     no_opp_dir = a10_state_dir / "m00-no-opp"
     no_opp_decision = json.loads((no_opp_dir / "decision.json").read_bytes())
     assert no_opp_decision["outcome"] == "NO_SUITABLE_OPPORTUNITY" and no_opp_decision["selected_proposal_id"] is None
     assert not (no_opp_dir / "brief.json").exists()
     assert json.loads((no_opp_dir / "research_receipt.json").read_bytes())["outcome"] == "NO_SUITABLE_OPPORTUNITY"
     r._run_project_wake(make_chrome(), owned_health)
-    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_no + 1, clicks_no + 1)
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_no + 2, clicks_no + 1)
 
-    # Revalidated PRE_SEND entering STREAMING preserves SEND_RESERVED readback-only without any second send.
+    # New-chat PRE_SEND entering STREAMING preserves SEND_RESERVED readback-only without any second send.
     _register_owner_job("m00-presend-slow", "cyc-pre-slow", "Discover synthetic slow desk mat")
     plan["by_job"]["m00-presend-slow"] = "STREAMING"
     cdp_state["fail_after_capture"] = True
@@ -22465,114 +22494,54 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     cdp_state["connected"] = True
     sl_sent = r._run_project_wake(make_chrome(), owned_health)
     assert (sl_sent.status, sl_sent.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_PENDING")
-    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 1, clicks_sl + 1)
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 2, clicks_sl + 1)
     sl_again = r._run_project_wake(make_chrome(), owned_health)
     assert sl_again.status == "UNKNOWN_EFFECT"
-    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 1, clicks_sl + 1)
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 2, clicks_sl + 1)
     plan["by_job"]["m00-presend-slow"] = "COMPLETE"
     sl_done = r._run_project_wake(make_chrome(), owned_health)
     assert (sl_done.status, sl_done.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
-    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 1, clicks_sl + 1)
+    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_sl + 2, clicks_sl + 1)
     sl_brief = json.loads((a10_state_dir / "m00-presend-slow" / "brief.json").read_bytes())
     assert store.load_brief(brief_digest(sl_brief)) == sl_brief
 
-    # Wrong/missing/ambiguous/tainted custody, draft, prior user turn, auth surface, changed browser ticks,
-    # independent progress while PRE_SEND holds, and failure after staging on revalidated tab.
-    _register_owner_job("m00-presend-neg", "cyc-pre-neg", "Discover synthetic monitor riser")
-    cdp_state["fail_after_capture"] = True
-    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_CDP_UNAVAILABLE"
-    cdp_state["connected"] = True
-    neg_page = cdp_state["pages"][-1]
-    opens_n = cdp_state["open_count"]
-    clicks_n = cdp_state["click_count"]
-    closes_n = list(cdp_state["closed_targets"])
-    with closing(sqlite3.connect(journal_path)) as db:
-        neg_row = db.execute("SELECT decision_id, packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
-    neg_saved = r._ProjectReservation.read(neg_row[3], neg_row[2])
-
-    def assert_neg_hold(expected_code):
-        res = r._run_project_wake(make_chrome(), owned_health)
-        assert (res.status, res.code) == ("HOLD", expected_code), (expected_code, res)
-        assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_n, clicks_n), expected_code
-        assert cdp_state["closed_targets"] == closes_n, expected_code
-        with closing(sqlite3.connect(journal_path)) as db:
-            assert db.execute(
-                "SELECT decision_id, packet_id, chat_id, record FROM project_wakes WHERE decision_id=?", (neg_row[0],)
-            ).fetchone() == neg_row, expected_code
-
-    neg_page.check_override = "DRAFT_PRESENT"
-    assert_neg_hold("DRAFT_PRESENT")
-    neg_page.check_override = "PROJECT_AUTH_SURFACE"
-    assert_neg_hold("PROJECT_AUTH_SURFACE")
-    neg_page.check_override = None
-
-    neg_page.pre_stage_refs = ["prior-turn-1"]
-    assert_neg_hold("PROJECT_FRESH_SURFACE_UNVERIFIED")
-    neg_page.pre_stage_refs = []
-
-    cdp_state["context"].pages.append(neg_page)
-    assert_neg_hold("PROJECT_SURFACE_AMBIGUOUS")
-    cdp_state["context"].pages.pop()
-
-    orig_clock = neg_page.clock
-    neg_page.clock = orig_clock + 1.0
-    assert_neg_hold("PROJECT_PINNED_DOCUMENT_RECONCILE_REQUIRED")
-    neg_page.clock = orig_clock
-
-    neg_page.cdp_url = neg_page.assigned_chat_url
-    assert_neg_hold("EXACT_CHAT_CDP_TARGET_UNPROVEN")
-    neg_page.cdp_url = None
-
-    # Changed browser creation ticks (same process hash): fenced BEFORE CDP connect (zero connects/opens/clicks).
-    with monkeypatch.context() as mp_tick:
-        mp_tick.setattr(r, "_owned_chrome_process", lambda _p, _d: (digest("m00-proc"), 201))
-        mp_tick.setattr(r, "_check_project_browser_generation", lambda *a, **k: 201)
-        connects_before_br = cdp_state["connect_count"]
-        br_hold = r._run_project_wake(make_chrome(), owned_health)
-        assert (br_hold.status, br_hold.code) == ("HOLD", "PROJECT_BROWSER_RECONCILE_REQUIRED")
-        assert cdp_state["connect_count"] == connects_before_br + 1  # Only m00-badres readback connected; PRE_SEND did not!
-        assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_n, clicks_n)
-
-    # Tainted custody: duplicate document already owned by another reservation stays fenced before CDP connect.
-    with runtime0.journal.locked(registration, execution_owner=runtime0.principal) as (txn, _):
-        neg_pkt = r.Journal._read_continuity_packet(txn.connection, neg_row[1])
-        adapter_taint = r.LocalChromeDoorbellAdapter(allow_submit=True, send_only=True, inventory=inv)
-        connects_taint = cdp_state["connect_count"]
-        tainted = r._deliver_project_wake(
-            txn, adapter_taint, selection, neg_pkt, neg_saved, lambda: None,
-            neg_saved.browser, True, frozenset({neg_saved.document}),
-            close_guard=lambda: True, runtime=make_chrome().runtime,
-        )
-        assert (tainted.status, tainted.code) == ("HOLD", "PROJECT_RESERVATION_INVALID")
-        assert cdp_state["connect_count"] == connects_taint
-
-    # Missing target + independent progress: independent fresh A10 job succeeds while missing PRE_SEND stays fenced.
-    cdp_state["context"].pages.remove(neg_page)
-    assert_neg_hold("PROJECT_PINNED_DOCUMENT_RECONCILE_REQUIRED")
-    _register_owner_job("m00-indep-missing", "cyc-ind-miss", "Discover synthetic independent wrist rest")
-    indep_ok = r._run_project_wake(make_chrome(), owned_health)
-    assert (indep_ok.status, indep_ok.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
-    assert cdp_state["open_count"] == opens_n + 1 and cdp_state["click_count"] == clicks_n + 1
-    with closing(sqlite3.connect(journal_path)) as db:
-        assert db.execute(
-            "SELECT decision_id, packet_id, chat_id, record FROM project_wakes WHERE decision_id=?", (neg_row[0],)
-        ).fetchone() == neg_row
-
-    # Restore neg_page, then fail AFTER staging (SEND_BLOCKED): stays permanently fenced with native_staging=True.
-    cdp_state["context"].pages.append(neg_page)
-    cdp_state["click_ready"] = False
-    post_stage_reval = r._run_project_wake(make_chrome(), owned_health)
-    assert (post_stage_reval.status, post_stage_reval.code) == ("HOLD", "SEND_BLOCKED")
-    assert cdp_state["click_count"] == clicks_n + 1
-    assert neg_page.target_id in cdp_state["closed_targets"]
-    cdp_state["click_ready"] = True
-    with closing(sqlite3.connect(journal_path)) as db:
-        neg_fenced = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=?", (neg_row[0],)).fetchone()
-    assert r._ProjectReservation.read(neg_fenced[1], neg_fenced[0]).native_staging is True
+    # A failure either side of Target.createTarget leaves no captured document
+    # and zero sends. A lost receipt cannot authorize closing the old target.
+    if capture_disconnect:
+        for opening_failure in ("before", "after"):
+            job_id = "m00-open-" + opening_failure
+            _register_owner_job(job_id, "cyc-open-" + opening_failure, "Synthetic target-open interruption")
+            cdp_state["fail_target_open"] = opening_failure
+            opens, clicks = cdp_state["open_count"], cdp_state["click_count"]
+            failed_open = r._run_project_wake(make_chrome(), owned_health)
+            assert (failed_open.status, failed_open.code) == ("HOLD", "PROJECT_CDP_UNAVAILABLE")
+            previous_opens = opens + int(opening_failure == "after")
+            assert (cdp_state["open_count"], cdp_state["click_count"]) == (previous_opens, clicks)
+            old = cdp_state["pages"][-1] if opening_failure == "after" else None
+            if old is not None:
+                assert old in cdp_state["context"].pages and not old.sent
+            with closing(sqlite3.connect(journal_path)) as db:
+                did, packet_id, chat_id, raw = db.execute(
+                    "SELECT decision_id, packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+                interrupted = r._ProjectReservation.read(raw, chat_id)
+                packet = r.Journal._read_continuity_packet(db, packet_id)
+            assert interrupted.phase == "PRE_SEND" and interrupted.opening and interrupted.document is None
+            first = r._run_project_wake(make_chrome(), owned_health)
+            assert (first.status, first.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+            assert (cdp_state["open_count"], cdp_state["click_count"]) == (previous_opens + 1, clicks + 1)
+            wire = cdp_state["sent_messages"][-1]
+            manifest = json.loads(wire.split("\n", 2)[1])
+            assert (manifest["decision_id"], manifest["packet_id"]) == (did, packet_id)
+            assert manifest["reservation_id"] == interrupted.id_for(packet, selection)
+            assert hashlib.sha256(wire.encode("ascii")).hexdigest() == interrupted.payload_sha256
+            assert (a10_state_dir / job_id / "brief.json").is_file()
+            if old is not None:
+                assert old in cdp_state["context"].pages and not old.sent
 
     # Clean isolated journal: verify idle precheck does NOT acquire write lock for unaffected PULSE/ordinary
-    # one-shot PRE_SEND, no-document PRE_SEND, changed browser process, changed scope/registration,
-    # changed request, or cleared watermark; only exact live A10 PRE_SEND revalidates once.
+    # one-shot PRE_SEND, changed scope/registration, changed request or cleared watermark;
+    # even no-document A10 stays the same reservation when opening a new chat.
     clean_root = tmp_path / "m00-clean-fence"
     clean_root.mkdir()
     clean_prod = clean_root / "prod"
@@ -22747,7 +22716,7 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
 
     assert_clean_idle_no_lock()
 
-    # Register an A10 job in the clean journal with NO captured document (opening=True, document=None) -> fenced idle!
+    # Register an A10 job in the clean journal with NO captured document (opening=True, document=None) -> fresh chat!
     def _register_clean_a10(job_id: str, cycle_id: str, objective: str):
         grant = LocalAuthorization(
             journey_id="journey:" + digest(job_id)[:32], cycle_id=cycle_id, job_id=job_id,
@@ -22779,10 +22748,13 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
             opening=True, native_staging=False, browser=clean_browser,
         )
         r._write_project_wake(txn, nodoc_pkt, nodoc_res, start=True, create_table=False)
+    nodoc_result = r._run_project_wake(make_clean_chrome(), owned_health)
+    assert (nodoc_result.status, nodoc_result.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
+    assert (clean_cdp["open_count"], clean_cdp["click_count"]) == (3, 1)
     assert_clean_idle_no_lock()
 
-    # Now register a genuine A10 job, capture its live document via fail_after_capture, then verify
-    # changed browser process, changed scope/registration, changed request, and cleared watermark all fence it!
+    # Now capture another genuine A10 job, then verify changed scope/registration,
+    # changed request, and a cleared watermark still fence it.
     _register_clean_a10("m00-clean-live", "cyc-clean-live", "Discover synthetic under-desk drawer")
     clean_cdp["fail_after_capture"] = True
     assert r._run_project_wake(make_clean_chrome(), owned_health).code == "PROJECT_CDP_UNAVAILABLE"
@@ -22792,13 +22764,6 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
             "SELECT rowid, decision_id FROM decision_demands WHERE json_extract(contract, '$.obligation')=? ORDER BY rowid DESC LIMIT 1",
             (r._A10_RESEARCH_OBLIGATION,),
         ).fetchone()
-
-    # 1) Changed browser process -> fenced idle without acquiring write lock!
-    with clean_rt0.journal.locked(registration) as (txn, _):
-        txn.write_chrome({"scope": digest("m00-clean-scope"), "process": digest("m00-proc-new"), "launch": None})
-    assert_clean_idle_no_lock()
-    with clean_rt0.journal.locked(registration) as (txn, _):
-        txn.write_chrome({"scope": digest("m00-clean-scope"), "process": digest("m00-proc"), "launch": None})
 
     # 2) Changed registration/scope (authorization_ref drift and route generation change) -> fenced!
     i["save"](clean_cfg_path, {
@@ -22865,7 +22830,7 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     clicks_cl = clean_cdp["click_count"]
     clean_ok = r._run_project_wake(make_clean_chrome(), owned_health)
     assert (clean_ok.status, clean_ok.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
-    assert clean_cdp["open_count"] == opens_cl and clean_cdp["click_count"] == clicks_cl + 1
+    assert clean_cdp["open_count"] == opens_cl + 1 and clean_cdp["click_count"] == clicks_cl + 1
     assert_clean_idle_no_lock()
     # Confirm PULSE and ordinary one-shot PRE_SEND rows remained completely untouched in PRE_SEND.
     with closing(sqlite3.connect(clean_journal_path)) as db:
@@ -22875,7 +22840,7 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
         }
     assert phases[pulse_pkt.decision_id] == "PRE_SEND"
     assert phases[wf_pkt.decision_id] == "PRE_SEND"
-    assert phases[nodoc_pkt.decision_id] == "PRE_SEND"
+    assert phases[nodoc_pkt.decision_id] == "UI_TURN_OBSERVED"
     assert phases[live_dem_id] == "UI_TURN_OBSERVED"
 
     response_path.write_bytes(b"tampered")
