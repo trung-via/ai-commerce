@@ -7,6 +7,7 @@ fully independent trust boundary against malicious workflow self-edit.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import json
 from pathlib import Path
@@ -176,30 +177,69 @@ def independently_reviewed_manifest_groups(
     return tuple(reviewed)
 
 
-def _git(root: Path, *args: str) -> bytes:
+def _git(root: Path, *args: str, stdin: bytes | None = None) -> bytes:
     return subprocess.run(
-        ["git", "-C", str(root), *args], check=True,
+        ["git", "-C", str(root), *args], check=True, input=stdin,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
     ).stdout
 
 
+def _pinned_baseline_owner_tree(repo: Path, base_sha: str) -> tuple[set[str], dict[str, bytes]]:
+    """Read the immutable base inventory and bounded blobs in two Git calls."""
+    base_paths: set[str] = set()
+    blobs: dict[str, tuple[bytes, int]] = {}
+    tree = _git(repo, "ls-tree", "-r", "-l", "-z", base_sha)
+    for entry in tree.split(b"\0"):
+        if not entry:
+            continue
+        metadata, _, name = entry.partition(b"\t")
+        mode, kind, oid, size = metadata.split()
+        path = name.decode("utf-8")
+        base_paths.add(path)
+        if not path.startswith("work_items/mt01-components/"):
+            continue
+        if len(blobs) >= 256:
+            raise ValueError("BASELINE_OWNER_LIMIT")
+        if not re.fullmatch(r"work_items/mt01-components/[a-z][a-z0-9_-]{1,63}\.json", path):
+            raise ValueError("BASELINE_OWNER_BAD_MANIFEST_PATH")
+        if (mode not in (b"100644", b"100755") or kind != b"blob"
+                or not re.fullmatch(rb"[0-9a-f]{40}", oid)
+                or not size.isdigit() or int(size) > 32768 or path in blobs):
+            raise ValueError("BASELINE_OWNER_MANIFEST_UNAVAILABLE")
+        blobs[path] = oid, int(size)
+    if not blobs:
+        return base_paths, {}
+    paths = sorted(blobs)
+    payload = _git(repo, "cat-file", "--batch", stdin=b"".join(blobs[p][0] + b"\n" for p in paths))
+    by_path = {}
+    cursor = 0
+    for path in paths:
+        oid, size = blobs[path]
+        size_bytes = str(size).encode("ascii")
+        header = oid + b" blob " + size_bytes + b"\n"
+        start = cursor + len(header)
+        end = start + size
+        raw = payload[start:end]
+        if (not payload.startswith(header, cursor) or payload[end:end + 1] != b"\n"
+                or hashlib.sha1(b"blob " + size_bytes + b"\0" + raw, usedforsecurity=False
+                                ).hexdigest().encode("ascii") != oid):
+            raise ValueError("BASELINE_OWNER_MANIFEST_UNAVAILABLE")
+        by_path[path] = raw
+        cursor = end + 1
+    if cursor != len(payload):
+        raise ValueError("BASELINE_OWNER_MANIFEST_UNAVAILABLE")
+    return base_paths, by_path
 
-def _independent_baseline_manifest_dependency_order(paths, repo, base_sha):
+
+def _independent_baseline_manifest_dependency_order(raw_by_path):
     """Independently check Git-owned component edges before owner admission.
 
     No candidate planner import or candidate-owned dependency hints.
     Cycles, duplicate source ownership, malformed data fail closed.
     """
     docs = {}
-    raw_by_path = {}
     owners = {}
-    for path in paths:
-        raw = _git(repo, "show", f"{base_sha}:{path}")
-        if len(raw) > 32768:
-            raise ValueError("BASELINE_OWNER_MANIFEST_UNAVAILABLE")
-        # The exact Git base is immutable. Retain these bounded bytes only
-        # for this invocation; admission still compares the live worktree.
-        raw_by_path[path] = raw
+    for path, raw in raw_by_path.items():
         try:
             item = json.loads(raw.decode("utf-8-sig"))
         except (ValueError, UnicodeError) as exc:
@@ -214,7 +254,7 @@ def _independent_baseline_manifest_dependency_order(paths, repo, base_sha):
             if source in owners:
                 raise ValueError("BASELINE_OWNER_DUPLICATE_SOURCE")
             owners[source] = path
-    pending = set(paths)
+    pending = set(raw_by_path)
     resolved = []
     while pending:
         ready = sorted(
@@ -229,7 +269,7 @@ def _independent_baseline_manifest_dependency_order(paths, repo, base_sha):
         next_path = ready[0]
         pending.remove(next_path)
         resolved.append(next_path)
-    return tuple(resolved), raw_by_path
+    return tuple(resolved)
 
 
 def trusted_baseline_manifest_groups(*, repo: Path, base_sha: str,
@@ -242,23 +282,15 @@ def trusted_baseline_manifest_groups(*, repo: Path, base_sha: str,
     """
     if not SHA.fullmatch(base_sha):
         raise ValueError("BASELINE_OWNER_BAD_SHA")
-    base_paths = {
-        p.decode("utf-8") for p in
-        _git(repo, "ls-tree", "-r", "--name-only", "-z", base_sha).split(bytes([0])) if p
-    }
-    paths = sorted(p for p in base_paths if p.startswith("work_items/mt01-components/"))
-    if len(paths) > 256:
-        raise ValueError("BASELINE_OWNER_LIMIT")
-    paths, raw_by_path = _independent_baseline_manifest_dependency_order(paths, repo, base_sha)
+    base_paths, raw_by_path = _pinned_baseline_owner_tree(repo, base_sha)
+    paths = _independent_baseline_manifest_dependency_order(raw_by_path)
     accepted = []
     names = {g.name for g in base_groups}
     owned = {p for g in base_groups for p in _owned(g)}
     for path in paths:
-        if not re.fullmatch(r"work_items/mt01-components/[a-z][a-z0-9_-]{1,63}\.json", path):
-            raise ValueError("BASELINE_OWNER_BAD_MANIFEST_PATH")
         raw = raw_by_path[path]
         target = repo / path
-        if (len(raw) > 32768 or not target.is_file() or target.is_symlink()):
+        if not target.is_file() or target.is_symlink():
             raise ValueError("BASELINE_OWNER_MANIFEST_UNAVAILABLE")
         actual = target.read_bytes()
         if actual != raw and actual.replace(bytes([13, 10]), bytes([10])) != raw:
