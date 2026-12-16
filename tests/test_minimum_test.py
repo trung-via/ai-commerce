@@ -3312,6 +3312,98 @@ def pr_ci_module():
     return module
 
 
+@pytest.fixture
+def checked_ci_fixture(tmp_path, monkeypatch, pr_ci_module):
+    import hashlib
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args]).decode().strip()
+
+    git("init", "-q")
+    git("config", "user.name", "MT01 Test")
+    git("config", "user.email", "mt01@example.invalid")
+    (tmp_path / "tests").mkdir()
+    selected = "tests/test_ci_target.py"
+    (tmp_path / selected).write_text("def test_only_selected(): assert True\n", encoding="utf-8")
+    (tmp_path / "tests/test_never_selected.py").write_text(
+        "def test_not_selected(): assert False\n", encoding="utf-8")
+    registry = tmp_path / ".github/ef02/verify-profiles.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text("{}", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (tmp_path / selected).write_text("def test_only_selected(): assert 2 + 2 == 4\n", encoding="utf-8")
+    git("add", selected)
+    git("commit", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    monkeypatch.setattr(pr_ci_module, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ef02-pr-ci-tests.py", "--v21-run-checked-plan"])
+    monkeypatch.setenv("MT01_CI_EVENT", "pull_request")
+    monkeypatch.setenv("MT01_CI_BASE_SHA", base)
+    monkeypatch.setenv("MT01_CI_PR_HEAD_SHA", head)
+    monkeypatch.setenv("MT01_CI_XDIST_WORKERS", "0")
+
+    def forbid_planning(*args, **kwargs):
+        pytest.fail("oracle-checked execution must never rebuild the plan")
+
+    monkeypatch.setattr(pr_ci_module, "_new_v21_plan", forbid_planning)
+    plan = {"base_sha": base, "candidate_sha": head, "mode": "TARGETED",
+            "selected_tests": [selected]}
+
+    def stamp(value):
+        data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        pr_ci_module._write_v21_plan(data)
+        monkeypatch.setenv("MT01_CI_ORACLE_PLAN_SHA256", hashlib.sha256(data).hexdigest())
+        return data + b"\n"
+    return SimpleNamespace(plan=plan, selected=selected, stamp=stamp, git=git,
+                           file=tmp_path / ".local/mt01-v21/plan.json")
+
+
+def test_pr_ci_runs_only_checked_plan_and_preserves_receipt(pr_ci_module, checked_ci_fixture):
+    c = checked_ci_fixture
+    raw = c.stamp(c.plan)
+    assert pr_ci_module.main() == 0
+    assert c.file.read_bytes() == raw
+    evidence = json.loads(c.file.with_name("evidence.json").read_bytes())
+    assert evidence["plan_sha256"] == os.environ["MT01_CI_ORACLE_PLAN_SHA256"]
+    assert evidence["selected_test_files"] == [c.selected]
+    assert evidence["executed_count"] == evidence["passed_count"] == 1
+    assert evidence["chunks"][0]["observed_cases"] == ["tests.test_ci_target::test_only_selected"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "edited", "wrong-base", "wrong-head", "dirty", "staged",
+                                    "untracked", "invalid-mode"])
+def test_pr_ci_held_plan_never_replans_or_executes(tmp_path, monkeypatch, pr_ci_module,
+                                                  checked_ci_fixture, fault):
+    c = checked_ci_fixture
+    value = dict(c.plan)
+    if fault == "wrong-base":
+        value["base_sha"] = "a" * 40
+    elif fault == "wrong-head":
+        value["candidate_sha"] = "b" * 40
+    elif fault == "untracked":
+        (tmp_path / "tests/test_untracked.py").touch()
+        value["selected_tests"] = ["tests/test_untracked.py"]
+    elif fault == "invalid-mode":
+        value["mode"] = "NO_PYTEST_APPLICABLE"
+    raw = c.stamp(value)
+    if fault == "missing":
+        monkeypatch.delenv("MT01_CI_ORACLE_PLAN_SHA256")
+    elif fault == "edited":
+        c.file.write_bytes(raw.replace(b"test_ci_target", b"test_never_selected"))
+    elif fault in ("dirty", "staged"):
+        (tmp_path / c.selected).write_text("def test_changed(): assert False\n", encoding="utf-8")
+        if fault == "staged":
+            c.git("add", c.selected)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unverified plan cannot execute")
+
+    monkeypatch.setattr(pr_ci_module, "_execute_v21", forbidden)
+    assert pr_ci_module.main() == 3
+
+
 def _pr_ci_plan(tests=("tests/test_ef02_d3_github_artifact_authority.py",),
                 *, fallback=False, reasons=(), executable=True):
     return {

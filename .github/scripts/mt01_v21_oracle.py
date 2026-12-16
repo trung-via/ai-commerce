@@ -452,7 +452,8 @@ def main() -> int:
         sys.path.insert(0, str(repo / "src"))
         from ai_commerce.engineering.minimum_test import approved_groups
         groups_candidate = approved_groups()
-        plan = json.loads(opts.plan.read_text(encoding="utf-8"))
+        raw_plan = opts.plan.read_bytes()
+        plan = json.loads(raw_plan)
         head = _git(repo, "rev-parse", "HEAD").decode().strip()
         if head != plan.get("candidate_sha") or plan.get("base_sha") != base:
             print("MT01_ORACLE_STATUS=HOLD_PROOF_SHA_MISMATCH", flush=True)
@@ -502,6 +503,12 @@ def main() -> int:
         print("MT01_ORACLE_STATUS=" + ("PASS_BASELINE_CLOSURE" if good else "HOLD_COVERAGE"), flush=True)
         for reason in reasons:
             print("MT01_ORACLE_REASON=" + reason, flush=True)
+        output = os.getenv("GITHUB_OUTPUT")
+        if good and output:
+            # Emit the digest of the bytes just checked, not a second file read.
+            with open(output, "a", encoding="utf-8") as stream:
+                stream.write("checked_plan_sha256=" + hashlib.sha256(
+                    raw_plan.removesuffix(b"\n")).hexdigest() + "\n")
         return 0 if good else 3
     except (OSError, ValueError, TypeError, UnicodeError, KeyError,
             subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
