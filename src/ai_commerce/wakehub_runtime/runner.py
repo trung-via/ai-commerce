@@ -13330,7 +13330,11 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                               outcome.code, evidence, replayed=replayed)
             finally:
                 is_assistant_return = is_pulse or is_a10
-                if a10_revalidating:
+                if a10_revalidating or (is_a10 and saved.phase == "PRE_SEND"
+                                       and saved.document is not None and not saved.native_staging):
+                    # A captured, unstaged A10 document is the only permitted
+                    # first-send continuation target. Keep it on the initial
+                    # failure too, even when Chrome is still connected.
                     close_ready = a10_close_allowed or (not click_invoked and saved.native_staging)
                 else:
                     close_ready = (not click_invoked or pulse_close_allowed or a10_close_allowed
