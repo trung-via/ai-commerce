@@ -274,6 +274,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e9d7a636723ffaf360d17982e36da02ebb091b9e"),
     # Combined A10 registration and WAKE-01 archive census.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "915894c5b774cb70112958d3aa490079fc410ffa"),
+    # A10-M00 bounded tick acquisition before live publication.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "9c24b7a7153976ea4394d52b0f4bc524444c1fe4"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -348,6 +350,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e9d7a636723ffaf360d17982e36da02ebb091b9e"),
     # Combined A10 registration and WAKE-01 archive census.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "915894c5b774cb70112958d3aa490079fc410ffa"),
+    # A10-M00 bounded tick acquisition before live publication.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "9c24b7a7153976ea4394d52b0f4bc524444c1fe4"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

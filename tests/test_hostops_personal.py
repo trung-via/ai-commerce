@@ -9317,6 +9317,106 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_not_called()
         self.launch.assert_not_called()
 
+    def dispatch_research_with_tick_contention(self, fault):
+        runtime = self.runtime
+        acquire = runtime._supervisor_slot.side_effect
+        waits = []
+        attempts = []
+
+        @contextmanager
+        def slot(name):
+            if name == runtime._SUPERVISOR_TICK_MUTEX:
+                attempts.append(sum(waits))
+                if fault == "unavailable":
+                    raise runtime.RuntimeHold("SUPERVISOR_SLOT_UNAVAILABLE")
+                if fault == "busy" or not waits:
+                    raise runtime.RuntimeHold("SUPERVISOR_ACTIVE")
+            with acquire(name):
+                yield
+
+        def wait(seconds):
+            if len(waits) >= 480:
+                raise AssertionError("tick wait exceeded 120 seconds")
+            waits.append(seconds)
+            if fault == "drift":
+                self.state = "baada257-28df-48ab-8af9-c61e1d86d41a"
+
+        clock = SimpleNamespace(monotonic=lambda: sum(waits), sleep=wait)
+        with (patch.object(runtime, "_supervisor_slot", side_effect=slot),
+              patch.object(hostops, "time", clock)):
+            receipt = self.dispatch()
+        count = {"busy": 480, "unavailable": 0}.get(fault, 1)
+        self.assertEqual(waits, [0.25] * count)
+        self.assertEqual(attempts, [i * 0.25 for i in range(min(count + 1, 480))])
+        self.assertFalse(self.held)
+        self.stop.assert_not_called()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        return receipt
+
+    def test_live_project_production_research_waits_for_tick_before_registration(self):
+        from ai_commerce.opportunity.bridge import cli
+        from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator as Owner
+
+        journal, _ = self.select_project_production_research()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        original = journal.read_bytes(), self.config.read_bytes()
+        req = self.make_a10_research_request(job_id="a10-job-second")
+        self.set_production_research_request(req)
+        self.approval["comment"]["id"] += 1
+        self.store.reset_mock()
+        self.publish_delta.reset_mock()
+
+        def while_held(operation):
+            def checked(*args, **kwargs):
+                self.assertIn(self.runtime._SUPERVISOR_TICK_MUTEX, self.held)
+                return operation(*args, **kwargs)
+            return checked
+
+        with (patch.object(hostops, "_publish_project_issue_config",
+                           wraps=hostops._publish_project_issue_config) as publish,
+              patch.object(Owner, "register_a10_research_request", autospec=True,
+                           side_effect=while_held(Owner.register_a10_research_request)) as register,
+              patch.object(cli, "_write_job_record", side_effect=while_held(cli._write_job_record)) as write,
+              patch.object(cli, "run_automation") as automation):
+            receipt = self.dispatch_research_with_tick_contention("transient")
+            self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_A10_RESEARCH_REGISTERED"))
+            publish.assert_called_once()
+            register.assert_called_once()
+            artifact = self.owner[0] / "AI-Commerce" / "A10" / req["job_id"] / "research_request.json"
+            write.assert_called_once_with(artifact.resolve(), req)
+            automation.assert_not_called()
+        self.store.assert_called_once_with("Run", self.values["Run"])
+        self.publish_delta.assert_not_called()
+        self.assertEqual((journal.read_bytes(), self.config.read_bytes()), original)
+
+    def test_live_project_production_research_tick_holds_before_mutation(self):
+        from ai_commerce.opportunity.bridge import cli
+
+        journal, req = self.select_project_production_research()
+        original = dict(self.values), self.config.read_bytes(), journal.read_bytes()
+        root = self.owner[0] / "AI-Commerce"
+        for fault, code in (
+            ("busy", "SUPERVISOR_OPERATIONAL_TICK_ACTIVE"),
+            ("unavailable", "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED"),
+            ("drift", "SUPERVISOR_ACTIVE_UNVERIFIED"),
+        ):
+            with (self.subTest(fault=fault),
+                  patch.object(self.runtime, "_project_issue_config_delta") as delta,
+                  patch.object(self.runtime, "_register_project_a10_research_request") as register,
+                  patch.object(cli, "run_automation") as automation):
+                receipt = self.dispatch_research_with_tick_contention(fault)
+                self.assertEqual((receipt["status"], receipt["code"]), ("HOLD", code))
+                delta.assert_not_called()
+                register.assert_not_called()
+                automation.assert_not_called()
+                self.provider.assert_not_called()
+                self.store.assert_not_called()
+                self.publish_delta.assert_not_called()
+                self.assertEqual((self.values, self.config.read_bytes(), journal.read_bytes()), original)
+                self.assertFalse((root / "Production" / "production.sqlite").exists())
+                self.assertFalse((root / "A10" / req["job_id"]).exists())
+
     def test_live_project_production_research_configured_registration_call_counts(self):
         from ai_commerce.opportunity.bridge import cli
         from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator as Owner
