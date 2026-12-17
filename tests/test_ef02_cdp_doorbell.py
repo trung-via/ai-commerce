@@ -6433,7 +6433,7 @@ document.execCommand = (cmd, _ui, text) => {
   dom.sendBtn.disabled = false;
   return true;
 };
-assertEq(insert(args), true, 'insert succeeds on empty-history dot composer');
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'insert succeeds on empty-history dot composer');
 dom.editor.appendChild(txt('unexpected trailing content'));
 assertEq(ready(args), false, 'unexpected inline content after native line blocks cannot send');
 dom.editor.removeChild(dom.editor.childNodes[dom.editor.childNodes.length - 1]);
@@ -6487,7 +6487,7 @@ for (const badArgs of [
 ]) {
   assertEq(check(badArgs), 'SURFACE_UNPROVEN', 'dot check rejects forbidden authority');
   assertEq(refsFn(badArgs), false, 'dot refs rejects forbidden authority');
-  assertEq(insert(badArgs), false, 'dot insert rejects forbidden authority');
+  assertEq(insert(badArgs), 'DOT_INSERT_PRECHECK_BLOCKED', 'dot insert rejects forbidden authority');
   assertEq(ready(badArgs), false, 'dot ready rejects forbidden authority');
   assertEq(nativeStatus(badArgs), 'SURFACE_UNPROVEN', 'dot nativeStatus rejects forbidden authority');
   assertEq(nativeButton(badArgs), null, 'dot nativeButton rejects forbidden authority');
@@ -6508,7 +6508,7 @@ Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.docum
 document.readyState = 'interactive';
 assertEq(check(args), 'SURFACE_UNPROVEN', 'unready document rejected by check');
 assertEq(refsFn(args), false, 'unready document rejected by refs');
-assertEq(insert(args), false, 'unready document rejected by insert');
+assertEq(insert(args), 'DOT_INSERT_PRECHECK_BLOCKED', 'unready document rejected by insert');
 document.readyState = 'complete';
 
 // 4. Nested main topology & ambiguity guards (never globally relax main count).
@@ -6667,7 +6667,7 @@ assertEq(check(args), 'OUTBOUND_ALREADY_PRESENT', 'preexisting matching owner ro
 dom.messageList.removeChild(dupPriorRow.row);
 
 // 8. Stage text, verify ready/button, post-stage negative checks, and history drift before click.
-assertEq(insert(args), true, 'insert succeeds on clean non-empty dot thread');
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'insert succeeds on clean non-empty dot thread');
 assertEq(ready(args), true, 'ready succeeds when prior refs match standbyRefs');
 assertEq(nativeStatus(args), 'READY', 'native status ready');
 assertEq(nativeButton(args) === dom.sendBtn, true, 'native button selected');
@@ -6984,9 +6984,13 @@ location.href = prevUrl;
 
 
 @pytest.mark.parametrize("case", [
-    "ok", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
+    "ok", "ok-refocused", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
     "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
-    "drifted-prior-refs", "insert-blocked", "missing-send", "send-blocked",
+    "drifted-prior-refs",
+    "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
+    "insert-rejected", "insert-unknown", "insert-readback",
+    "insert-raw-boolean", "insert-exception", "insert-disconnected",
+    "missing-send", "send-blocked",
     "multi-context", "unavailable-document", "click-timeout",
 ])
 def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservation(monkeypatch, case):
@@ -7015,9 +7019,20 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     )
     events = []
     clicks = []
+    send_steps = []
+    connected = [True]
     prior_history = [f"Sentinel_{'01' * 16}", f"Sentinel_{'02' * 16}"]
     fresh_ref = f"Sentinel_{'aa' * 16}"
     fresh_ref_2 = f"Sentinel_{'bb' * 16}"
+    insert_failure_map = {
+        "insert-precheck": "DOT_INSERT_PRECHECK_BLOCKED",
+        "insert-draft": "DOT_INSERT_UNEXPECTED_DRAFT",
+        "insert-focus": "DOT_INSERT_FOCUS_IDENTITY_BLOCKED",
+        "insert-selection": "DOT_INSERT_SELECTION_BLOCKED",
+        "insert-rejected": "DOT_INSERT_COMMAND_REJECTED",
+        "insert-unknown": "DOT_INSERT_COMMAND_UNKNOWN",
+        "insert-readback": "DOT_INSERT_READBACK_UNPROVEN",
+    }
 
     class OwnedDotPage:
         url = "about:blank"
@@ -7052,11 +7067,18 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                 return list(prior_history)
             if script == doorbell._DOT_INSERT:
                 assert args["standbyRefs"] == sorted(prior_history)
-                if case == "insert-blocked":
+                if case in insert_failure_map:
+                    return insert_failure_map[case]
+                if case == "insert-raw-boolean":
                     return False
+                if case == "insert-exception":
+                    raise RuntimeError("SECRET_RAW_JS_EXCEPTION")
+                if case == "insert-disconnected":
+                    connected[0] = False
+                    raise ConnectionError("synthetic disconnect")
                 self.staged_text = args["text"]
                 events.append("insert")
-                return True
+                return "DOT_INSERT_STAGED_EXACT_REFOCUSED" if case == "ok-refocused" else "DOT_INSERT_STAGED_EXACT"
             if script == doorbell._DOT_READY:
                 return case != "missing-send" and self.staged_text == args["text"]
             if script == doorbell._DOT_NATIVE_READY_STATUS:
@@ -7133,7 +7155,8 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
 
     contexts_list = [context, SimpleNamespace(pages=[])] if case == "multi-context" else [context]
     browser = SimpleNamespace(
-        contexts=contexts_list, new_browser_cdp_session=new_browser_cdp_session, is_connected=lambda: True,
+        contexts=contexts_list, new_browser_cdp_session=new_browser_cdp_session,
+        is_connected=lambda: connected[0],
     )
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
     binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
@@ -7159,11 +7182,16 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         }[case]
         assert capture_res == doorbell.LocalUISendResult(expected)
         assert not clicks and not surfaces
+        if case == "redirect":
+            assert [t.expected_url for t in fresh_tabs] == [None, "about:blank"]
+        elif case in ("login", "draft", "duplicate-prior-refs"):
+            assert [t.expected_url for t in fresh_tabs] == [None, "about:blank", fake_dot_url]
         return
 
     assert capture_res.code == "READY"
     assert capture_res.dot_target_sha256 == fake_digest
     assert len(surfaces) == 1 and surfaces[0].prior_refs == tuple(sorted(prior_history))
+    assert [t.expected_url for t in fresh_tabs] == [None, "about:blank", fake_dot_url]
     assert fresh_tabs[-1].page is owned_page and fresh_tabs[-1].target_id == owned_target
 
     unavailable = frozenset({surfaces[0].document}) if case == "unavailable-document" else frozenset()
@@ -7174,24 +7202,36 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         document=surfaces[0].document, prior_refs=surfaces[0].prior_refs,
         unavailable_documents=unavailable,
         reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
+        note_step=send_steps.append,
         _attached_browser=browser, _owned_click=(fresh_tabs[-1], click_deadlines.append),
     )
     if case == "unavailable-document":
         assert send_res == doorbell.LocalUISendResult("TARGET_PAGE_CHANGED", staged=False)
-        assert not clicks and "before_stage" not in events
+        assert not clicks and "before_stage" not in events and send_steps == []
     elif case == "drifted-prior-refs":
         assert send_res == doorbell.LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN", staged=False)
-        assert not clicks and "before_stage" not in events
-    elif case == "insert-blocked":
-        assert send_res == doorbell.LocalUISendResult("INSERT_BLOCKED", staged=False)
+        assert not clicks and "before_stage" not in events and send_steps == []
+    elif case in insert_failure_map:
+        expected_code = insert_failure_map[case]
+        assert send_res == doorbell.LocalUISendResult(expected_code, staged=False)
+        assert send_steps == ["T06_INSERT_CALL", doorbell._DOT_INSERT_FAILURE_STEPS[expected_code]]
+        assert not clicks and "before_send" not in events and "T06_INSERTED" not in send_steps
+        assert "T08_CLICK_CALL" not in send_steps
+    elif case in ("insert-raw-boolean", "insert-exception"):
+        assert send_res == doorbell.LocalUISendResult("DOT_INSERT_COMMAND_UNKNOWN", staged=False)
+        assert send_steps == ["T06_INSERT_CALL", "T06_INSERT_COMMAND_UNKNOWN"]
+        assert not clicks and "before_send" not in events and "SECRET_RAW_JS_EXCEPTION" not in send_res.code
+    elif case == "insert-disconnected":
+        assert send_res == doorbell.LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=False)
+        assert send_steps == ["T06_INSERT_CALL", "T06_INSERT_COMMAND_UNKNOWN"]
         assert not clicks and "before_send" not in events
     elif case == "missing-send":
         assert send_res == doorbell.LocalUISendResult("SEND_BUTTON_ABSENT", staged=False)
-        assert not clicks
+        assert not clicks and send_steps[:2] == ["T06_INSERT_CALL", "T06_INSERTED"]
     elif case == "send-blocked":
         assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
-        assert not clicks and "before_send" in events
-    elif case in ("ok", "non-contiguous-polls"):
+        assert not clicks and "before_send" in events and "T08_CLICK_CALL" not in send_steps
+    elif case in ("ok", "ok-refocused", "non-contiguous-polls"):
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
         assert send_res.staged is True and send_res.chat_url is None
         assert send_res.turn_ref == fresh_ref
@@ -7199,6 +7239,10 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert len(clicks) == 1 and len(click_deadlines) == 1
         assert owned_page.prove_calls == (4 if case == "non-contiguous-polls" else 2)
         assert events.index("before_stage") < events.index("insert") < events.index("before_send")
+        expected_prefix = (["T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED"]
+                           if case == "ok-refocused" else ["T06_INSERT_CALL", "T06_INSERTED"])
+        assert send_steps[:len(expected_prefix)] == expected_prefix
+        assert "T08_CLICK_CALL" in send_steps and "T10_EXACT_USER" in send_steps
     elif case in ("ambiguous-turn", "ref-drift-between-polls"):
         assert send_res == doorbell.LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=True)
         assert len(clicks) == 1
@@ -7209,5 +7253,619 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert send_res == doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=True)
         assert len(clicks) == 1
     assert manual_tab in pages and manual_tab.url == fake_dot_url
+
+
+def test_dot_staging_dom_semantics_focus_recovery_classification_and_cleanup_probes():
+    fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    program = r"""
+const assertEq = (actual, expected, label) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected))
+    throw Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+};
+const check = eval(input.check);
+const insert = eval(input.insert);
+const ready = eval(input.ready);
+const nativeButton = eval(input.nativeButton);
+const nativeStatus = eval(input.nativeStatus);
+const dotDraftPresent = eval(input.dotDraftPresent);
+const dotBlankSafe = eval(input.dotBlankSafe);
+
+// Wire real DOM-shaped focus/beforeinput/input/selection/detachment semantics onto ElementNode.
+ElementNode.prototype.addEventListener = function(type, fn) {
+  if (!this._listeners) this._listeners = new Map();
+  if (!this._listeners.has(type)) this._listeners.set(type, []);
+  this._listeners.get(type).push(fn);
+};
+ElementNode.prototype.dispatchEvent = function(event) {
+  event.target = this;
+  const list = (this._listeners && this._listeners.get(event.type)) || [];
+  for (const fn of [...list]) fn(event);
+  return !event.defaultPrevented;
+};
+const origRemoveChild = ElementNode.prototype.removeChild;
+ElementNode.prototype.removeChild = function(child) {
+  const res = origRemoveChild.call(this, child);
+  if (document.activeElement && (document.activeElement === child ||
+      (typeof child.contains === 'function' && child.contains(document.activeElement)))) {
+    document.activeElement = body;
+  }
+  return res;
+};
+ElementNode.prototype.focus = function() {
+  if (!html.contains(this)) return;
+  if (document.activeElement === this) return;
+  document.activeElement = this;
+  this.dispatchEvent({type: 'focus', cancelable: false, defaultPrevented: false});
+};
+
+const makeFullId = (suffixHex) =>
+  `${'1'.repeat(32)}~${'2'.repeat(32)}~CalpicoMessage~Sentinel_${suffixHex}`;
+const makeRow = (hex, text, isSelf = false) => {
+  const fullId = makeFullId(hex);
+  const msgText = el('div', {class: 'message-text', 'data-dot-selectable-message': 'true'}, [txt(text)]);
+  const msgBody = el('div', {class: 'message-body', 'data-message-id': fullId}, [msgText]);
+  const attrs = {class: isSelf ? 'message-row self' : 'message-row', 'data-message-id': fullId};
+  if (!isSelf) attrs['data-dot-message'] = '';
+  return el('article', attrs, [msgBody]);
+};
+
+let onSelectionChange = null;
+let currentSelection = null;
+const installRealSelection = () => {
+  currentSelection = {
+    _ranges: [],
+    get rangeCount() { return this._ranges.length; },
+    get anchorNode() { return this._ranges.length ? this._ranges[0].startContainer : null; },
+    get focusNode() { return this._ranges.length ? this._ranges[0].endContainer : null; },
+    getRangeAt(idx) { return this._ranges[idx]; },
+    removeAllRanges() { this._ranges = []; },
+    addRange(r) {
+      this._ranges = [r];
+      if (onSelectionChange) onSelectionChange(this);
+    },
+  };
+  globalThis.window = {
+    opener: null,
+    getSelection: () => currentSelection,
+  };
+  globalThis.history = {length: 1};
+  document.createRange = () => ({
+    startContainer: null,
+    endContainer: null,
+    collapsed: false,
+    selectNodeContents(node) {
+      this.startContainer = node;
+      this.endContainer = node;
+      this.collapsed = false;
+    },
+    collapse(_toStart) {
+      this.endContainer = this.startContainer;
+      this.collapsed = true;
+    },
+  });
+};
+
+let commandCount = 0;
+let rendererMode = 'chromium-lines'; // chromium-lines | truncated | empty-uncommitted | hidden-span | ref-drift | clock-drift | throw | non-bool
+
+const buildTree = () => {
+  body.replaceChildren();
+  hitOverride.clear();
+  onSelectionChange = null;
+  document.activeElement = body;
+  document.readyState = 'complete';
+  location.href = input.args.url;
+  Object.defineProperty(globalThis, 'performance', {
+    value: {timeOrigin: input.args.documentClock},
+    configurable: true,
+  });
+  installRealSelection();
+
+  const outerMain = el('main', {class: 'shell-main'});
+  const threadMain = el('main', {class: 'thread-pane', 'data-codex-composer-reference-drop-target': ''});
+  const messageList = el('div', {class: 'message-list'}, [makeRow('01'.repeat(16), 'prior assistant')]);
+  const composerWrap = el('div', {class: 'composer-wrap'});
+  const roleHost = el('div', {'data-role': 'composer-host'});
+  const fileInput = el('input', {type: 'file'}, [], {display: 'none'});
+  fileInput.files = [];
+  const markedRoot = el('div', {'data-codex-composer-root': '', 'data-dot-composer': ''});
+  const footer = el('div', {'data-composer-footer-responsive': '', 'data-composer-rows': '1'});
+  const markdown = el('div', {'data-composer-markdown': ''});
+  const makeEditor = () => {
+    const ed = el('div', {contenteditable: 'true', role: 'textbox', 'aria-multiline': 'true'});
+    ed.rect = {left: 0, top: 200, width: 300, height: 40};
+    return ed;
+  };
+  const editor = makeEditor();
+  const sendBtn = el('button', {type: 'button', 'data-testid': 'send-button'});
+  sendBtn.disabled = true;
+  sendBtn.rect = {left: 320, top: 200, width: 36, height: 36};
+
+  markdown.appendChild(editor);
+  footer.appendChild(markdown);
+  footer.appendChild(sendBtn);
+  markedRoot.appendChild(footer);
+  roleHost.appendChild(fileInput);
+  roleHost.appendChild(markedRoot);
+  composerWrap.appendChild(roleHost);
+  threadMain.appendChild(messageList);
+  threadMain.appendChild(composerWrap);
+  outerMain.appendChild(threadMain);
+  body.appendChild(outerMain);
+
+  commandCount = 0;
+  rendererMode = 'chromium-lines';
+  document.execCommand = (cmd, _ui, text) => {
+    commandCount++;
+    if (cmd !== 'insertText') return false;
+    const active = document.activeElement;
+    if (!active || !html.contains(active) || !active.isContentEditable) return false;
+    if (rendererMode === 'throw') throw Error('SECRET_LEAK_TOKEN_DO_NOT_EXPOSE');
+    if (rendererMode === 'non-bool') return undefined;
+    const beforeEv = {
+      type: 'beforeinput',
+      inputType: 'insertText',
+      data: text,
+      cancelable: true,
+      defaultPrevented: false,
+      preventDefault() { if (this.cancelable) this.defaultPrevented = true; },
+    };
+    active.dispatchEvent(beforeEv);
+    if (beforeEv.defaultPrevented) return false;
+    if (rendererMode === 'chromium-lines') {
+      const [first, ...rest] = text.split('\n');
+      active.replaceChildren(txt(first), ...rest.map(line => line === '' ? el('div', {}, [el('br')]) : el('div', {}, [txt(line)])));
+      sendBtn.disabled = false;
+    } else if (rendererMode === 'truncated') {
+      active.replaceChildren(txt(text.slice(0, -3)));
+      sendBtn.disabled = false;
+    } else if (rendererMode === 'empty-uncommitted') {
+      active.replaceChildren();
+    } else if (rendererMode === 'hidden-span') {
+      active.replaceChildren(txt(text), el('span', {}, [txt('x')], {opacity: '0'}));
+      sendBtn.disabled = false;
+    } else if (rendererMode === 'ref-drift') {
+      active.replaceChildren(txt(text));
+      sendBtn.disabled = false;
+      messageList.appendChild(makeRow('99'.repeat(16), 'concurrent row'));
+    } else if (rendererMode === 'clock-drift') {
+      active.replaceChildren(txt(text));
+      sendBtn.disabled = false;
+      Object.defineProperty(globalThis, 'performance', {
+        value: {timeOrigin: input.args.documentClock + 1},
+        configurable: true,
+      });
+    }
+    active.dispatchEvent({type: 'input', inputType: 'insertText', data: text, cancelable: false, defaultPrevented: false});
+    return true;
+  };
+  return {outerMain, threadMain, messageList, composerWrap, roleHost, fileInput, markedRoot, footer, markdown, editor, sendBtn, makeEditor};
+};
+
+args.standbyRefs = [`Sentinel_${'01'.repeat(16)}`];
+args.priorRefs = [`Sentinel_${'01'.repeat(16)}`];
+
+// 1. Reproduce stale focus replacement READY -> legacy INSERT_BLOCKED (0 draft, 0 cmd), then prove 1 guarded recovery + 1 command.
+let dom = buildTree();
+let replacement = dom.makeEditor();
+dom.editor.addEventListener('focus', () => {
+  dom.markdown.replaceChildren(replacement);
+});
+assertEq(check(args), 'READY', 'stale focus fixture starts READY');
+// Legacy unguarded focus behavior: detaching focused editor resets activeElement to body -> immediate false (INSERT_BLOCKED).
+dom.editor.focus();
+assertEq(document.activeElement !== dom.editor, true, 'legacy focus-replacement drops stale activeElement');
+assertEq(commandCount, 0, 'legacy failure executes zero commands');
+assertEq(replacement.textContent, '', 'legacy failure leaves zero draft');
+
+// Now run hardened _DOT_INSERT on a fresh focus-replacement fixture: 1 guarded recovery, then exactly 1 command!
+dom = buildTree();
+replacement = dom.makeEditor();
+dom.editor.addEventListener('focus', () => {
+  dom.markdown.replaceChildren(replacement);
+});
+assertEq(check(args), 'READY', 'hardened focus-replacement starts READY');
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT_REFOCUSED', 'single focus replacement recovers once and stages exact text');
+assertEq(commandCount, 1, 'exactly one execCommand issued after single guarded recovery');
+assertEq(document.activeElement === replacement, true, 'replacement editor holds focus');
+assertEq(ready(args), true, 'Send predicate becomes ready after guarded recovery');
+assertEq(nativeStatus(args), 'READY', 'native Send status ready');
+assertEq(nativeButton(args) === dom.sendBtn, true, 'same native Send button selected');
+
+// Variant where framework autofocuses the replacement editor inside focus listener.
+dom = buildTree();
+replacement = dom.makeEditor();
+dom.editor.addEventListener('focus', () => {
+  dom.markdown.replaceChildren(replacement);
+  replacement.focus();
+});
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT_REFOCUSED', 'autofocused single replacement recovers once');
+assertEq(commandCount, 1, 'autofocused replacement issues exactly one command');
+
+// 2. Two replacements (persistent replacement) rejected BEFORE write (0 commands).
+dom = buildTree();
+const rep1 = dom.makeEditor();
+const rep2 = dom.makeEditor();
+dom.editor.addEventListener('focus', () => { dom.markdown.replaceChildren(rep1); });
+rep1.addEventListener('focus', () => { dom.markdown.replaceChildren(rep2); });
+assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'persistent two-step replacement blocked before write');
+assertEq(commandCount, 0, 'persistent replacement executes zero commands');
+assertEq(rep2.textContent, '', 'persistent replacement leaves zero draft');
+
+// 3. Focus refused without replacement & focus exception -> DOT_INSERT_FOCUS_IDENTITY_BLOCKED (0 commands).
+dom = buildTree();
+dom.editor.addEventListener('focus', () => { document.activeElement = body; });
+assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'refused focus without replacement blocked');
+assertEq(commandCount, 0, 'refused focus executes zero commands');
+
+dom = buildTree();
+dom.editor.focus = () => { throw Error('SECRET_FOCUS_EXCEPTION'); };
+assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'focus exception classified without leaking');
+assertEq(commandCount, 0, 'focus exception executes zero commands');
+
+// 4. Composer owner swap during focus -> DOT_INSERT_FOCUS_IDENTITY_BLOCKED (0 commands).
+dom = buildTree();
+const newMarkdown = el('div', {'data-composer-markdown': ''}, [dom.makeEditor()]);
+dom.editor.addEventListener('focus', () => {
+  dom.footer.replaceChildren(newMarkdown, dom.sendBtn);
+});
+assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'different markdown owner rejected');
+assertEq(commandCount, 0, 'different owner executes zero commands');
+
+// 5. Focus-time doc/url/ref/generation/occlusion/auth/draft/attachment drift all rejected BEFORE write (0 commands).
+for (const [label, expectedCode, mutateOnFocus] of [
+  ['doc-clock-drift', 'DOT_INSERT_PRECHECK_BLOCKED', () => {
+    Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock + 1}, configurable: true});
+  }],
+  ['url-drift', 'DOT_INSERT_PRECHECK_BLOCKED', () => { location.href = args.url + '/'; }],
+  ['ref-drift', 'DOT_INSERT_PRECHECK_BLOCKED', () => { dom.messageList.appendChild(makeRow('02'.repeat(16), 'new row')); }],
+  ['generation-active', 'DOT_INSERT_PRECHECK_BLOCKED', () => { dom.footer.appendChild(el('button', {'data-testid': 'stop-button'})); }],
+  ['auth-surface', 'DOT_INSERT_PRECHECK_BLOCKED', () => { body.appendChild(el('button', {'data-testid': 'login-button'})); }],
+  ['occluded-replacement', 'DOT_INSERT_PRECHECK_BLOCKED', () => {
+    const rep = dom.makeEditor();
+    dom.markdown.replaceChildren(rep);
+    hitOverride.set(rep, el('div'));
+  }],
+  ['two-editors-ambiguous', 'DOT_INSERT_PRECHECK_BLOCKED', () => {
+    dom.markdown.appendChild(dom.makeEditor());
+  }],
+  ['foreign-draft-on-replacement', 'DOT_INSERT_UNEXPECTED_DRAFT', () => {
+    const rep = dom.makeEditor();
+    rep.textContent = 'unrelated user draft';
+    dom.markdown.replaceChildren(rep);
+  }],
+  ['attachment-file-on-focus', 'DOT_INSERT_UNEXPECTED_DRAFT', () => {
+    dom.fileInput.files = [{name: 'photo.png'}];
+  }],
+  ['attachment-chip-on-focus', 'DOT_INSERT_UNEXPECTED_DRAFT', () => {
+    dom.roleHost.appendChild(el('div', {'data-testid': 'attachment-chip'}, [txt('file.pdf')]));
+  }],
+]) {
+  dom = buildTree();
+  dom.editor.addEventListener('focus', mutateOnFocus);
+  assertEq(insert(args), expectedCode, `focus drift ${label} rejected`);
+  assertEq(commandCount, 0, `focus drift ${label} executes zero commands`);
+}
+
+// Pre-insert unexpected draft before focus.
+dom = buildTree();
+dom.editor.textContent = 'preexisting draft';
+assertEq(insert(args), 'DOT_INSERT_UNEXPECTED_DRAFT', 'preexisting draft before focus classified');
+assertEq(commandCount, 0, 'preexisting draft executes zero commands');
+
+// 6. Selection failures and selectionchange pre-insert guards (0 commands).
+dom = buildTree();
+globalThis.window.getSelection = () => null;
+assertEq(insert(args), 'DOT_INSERT_SELECTION_BLOCKED', 'missing selection blocked');
+assertEq(commandCount, 0, 'missing selection executes zero commands');
+
+dom = buildTree();
+onSelectionChange = sel => { sel.removeAllRanges(); };
+assertEq(insert(args), 'DOT_INSERT_SELECTION_BLOCKED', 'cleared selection blocked');
+assertEq(commandCount, 0, 'cleared selection executes zero commands');
+
+dom = buildTree();
+onSelectionChange = sel => {
+  sel._ranges = [{startContainer: body, endContainer: body, collapsed: true}];
+};
+assertEq(insert(args), 'DOT_INSERT_SELECTION_BLOCKED', 'out-of-editor selection blocked');
+assertEq(commandCount, 0, 'out-of-editor selection executes zero commands');
+
+dom = buildTree();
+onSelectionChange = () => {
+  const swapped = dom.makeEditor();
+  dom.markdown.replaceChildren(swapped);
+  swapped.focus();
+};
+assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'post-selection replacement blocked before write');
+assertEq(commandCount, 0, 'post-selection replacement executes zero commands');
+
+dom = buildTree();
+onSelectionChange = () => { dom.messageList.appendChild(makeRow('03'.repeat(16), 'late row')); };
+assertEq(insert(args), 'DOT_INSERT_PRECHECK_BLOCKED', 'post-selection ref drift blocked before write');
+assertEq(commandCount, 0, 'post-selection ref drift executes zero commands');
+
+dom = buildTree();
+onSelectionChange = () => { dom.editor.textContent = 'user typed'; };
+assertEq(insert(args), 'DOT_INSERT_UNEXPECTED_DRAFT', 'post-selection draft blocked before write');
+assertEq(commandCount, 0, 'post-selection draft executes zero commands');
+
+// 7. Command rejected vs known exact write vs post-call mismatch / effect ambiguity (1 command, NO duplicate).
+// 7a. Clean beforeinput preventDefault -> DOT_INSERT_COMMAND_REJECTED.
+dom = buildTree();
+dom.editor.addEventListener('beforeinput', ev => { ev.preventDefault(); });
+assertEq(insert(args), 'DOT_INSERT_COMMAND_REJECTED', 'clean beforeinput cancel -> command rejected');
+assertEq(commandCount, 1, 'rejected command is never retried');
+assertEq(dom.editor.textContent, '', 'clean rejection leaves empty editor');
+
+// 7b. beforeinput preventDefault + DOM write (effect ambiguity!) -> DOT_INSERT_COMMAND_UNKNOWN.
+dom = buildTree();
+dom.editor.addEventListener('beforeinput', ev => {
+  ev.preventDefault();
+  dom.editor.textContent = args.text;
+});
+assertEq(insert(args), 'DOT_INSERT_COMMAND_UNKNOWN', 'false command with DOM mutation -> command outcome unknown');
+assertEq(commandCount, 1, 'ambiguous false command is never retried');
+
+// 7c. execCommand throws / returns non-boolean -> DOT_INSERT_COMMAND_UNKNOWN (no exception leak).
+for (const badMode of ['throw', 'non-bool']) {
+  dom = buildTree();
+  rendererMode = badMode;
+  assertEq(insert(args), 'DOT_INSERT_COMMAND_UNKNOWN', `execCommand ${badMode} -> command outcome unknown`);
+  assertEq(commandCount, 1, `${badMode} command is never retried`);
+}
+
+// 7d. execCommand returns true with exact write -> DOT_INSERT_STAGED_EXACT.
+dom = buildTree();
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'exact write without focus replacement');
+assertEq(commandCount, 1, 'exact write issues one command');
+assertEq(ready(args), true, 'exact write satisfies native Send predicate');
+
+// 7e. execCommand returns true YET post-call readback fails -> DOT_INSERT_READBACK_UNPROVEN (no duplicate).
+for (const badMode of ['truncated', 'empty-uncommitted', 'hidden-span', 'ref-drift', 'clock-drift']) {
+  dom = buildTree();
+  rendererMode = badMode;
+  assertEq(insert(args), 'DOT_INSERT_READBACK_UNPROVEN', `post-call ${badMode} -> readback unproven`);
+  assertEq(commandCount, 1, `post-call ${badMode} never retries insert`);
+}
+
+// 8. Cleanup DOM probes: _DOT_DRAFT_PRESENT & _DOT_CLEANUP_BLANK_SAFE.
+dom = buildTree();
+assertEq(dotDraftPresent(args), false, 'clean empty dot composer has no draft');
+// Existing chat history image does not falsely report a composer draft.
+dom.messageList.appendChild(el('img', {src: 'https://example.org/hist.png'}));
+assertEq(dotDraftPresent(args), false, 'chat history img is not a draft');
+// Auth surface on dot_url with empty composer still has no draft.
+const loginBtn = el('button', {'data-testid': 'login-button'});
+body.appendChild(loginBtn);
+assertEq(dotDraftPresent(args), false, 'auth surface with empty composer has no draft');
+body.removeChild(loginBtn);
+// Unrelated text draft in editor, file input, and attachment chip all detected.
+dom.editor.textContent = 'user typing';
+assertEq(dotDraftPresent(args), true, 'editor text detected as draft');
+dom.editor.replaceChildren();
+dom.fileInput.files = [{name: 'doc.pdf'}];
+assertEq(dotDraftPresent(args), true, 'hidden file input attachment detected as draft');
+dom.fileInput.files = [];
+const chip = el('div', {'data-testid': 'file-preview'}, [txt('img')]);
+dom.roleHost.appendChild(chip);
+assertEq(dotDraftPresent(args), true, 'attachment preview chip detected as draft');
+dom.roleHost.removeChild(chip);
+// Document clock or URL drift returns TARGET_PAGE_CHANGED.
+location.href = 'https://chatgpt.com/c/00000000-0000-0000-0000-000000000001';
+assertEq(dotDraftPresent(args), 'TARGET_PAGE_CHANGED', 'navigated foreign URL fails closed in draft probe');
+location.href = args.url;
+Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock + 1}, configurable: true});
+assertEq(dotDraftPresent(args), 'TARGET_PAGE_CHANGED', 'reloaded document clock fails closed in draft probe');
+
+// Pristine about:blank witness probe.
+const head = el('head');
+html.replaceChildren(head, body);
+body.replaceChildren();
+document.head = head;
+document.readyState = 'complete';
+location.href = 'about:blank';
+Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: 777}, configurable: true});
+globalThis.history = {length: 1};
+globalThis.window.opener = null;
+assertEq(dotBlankSafe({documentClock: 777}), true, 'pristine blank matches safe witness');
+assertEq(dotBlankSafe({documentClock: 778}), false, 'reloaded blank fails witness');
+body.appendChild(el('div', {}, [txt('mutated')]));
+assertEq(dotBlankSafe({documentClock: 777}), false, 'mutated blank fails witness');
+body.replaceChildren();
+globalThis.history = {length: 2};
+assertEq(dotBlankSafe({documentClock: 777}), false, 'navigated history blank fails witness');
+globalThis.history = {length: 1};
+location.href = args.url;
+assertEq(dotBlankSafe({documentClock: 777}), false, 'non-blank URL fails blank witness');
+"""
+    _run_dot_real_dom(
+        program,
+        check=doorbell._DOT_CHECK,
+        insert=doorbell._DOT_INSERT,
+        ready=doorbell._DOT_READY,
+        nativeButton=doorbell._DOT_NATIVE_BUTTON,
+        nativeStatus=doorbell._DOT_NATIVE_READY_STATUS,
+        dotDraftPresent=doorbell._DOT_DRAFT_PRESENT,
+        dotBlankSafe=doorbell._DOT_CLEANUP_BLANK_SAFE,
+        args={
+            **doorbell._ARGS,
+            "url": fake_dot_url,
+            "documentClock": 500,
+            "project": False,
+            "dotTarget": True,
+            "nativeProjectSend": True,
+            "standbyRefs": [],
+            "priorRefs": [],
+            "text": "[AI COMMERCE PROJECT DECISION WAKE]\nLine 1\n\nLine 2",
+        },
+    )
+
+
+@pytest.mark.parametrize("case", [
+    "closed-post-click",
+    "closed-pre-send-empty",
+    "closed-pre-send-blank",
+    "closed-last-page-survivor",
+    "navigated-before-cleanup",
+    "reloaded-same-url-before-cleanup",
+    "navigated-during-survivor",
+    "reloaded-before-close-recheck",
+    "cdp-url-mismatch",
+    "targets-list-url-mismatch",
+    "draft-present",
+    "draft-appeared-before-close",
+    "blank-mutated",
+    "blank-redirected",
+    "blank-forbidden-post-click",
+    "pre-document-no-witness",
+    "extra-context",
+    "revoked",
+])
+def test_dot_tab_cleanup_pins_owned_document_url_and_preserves_foreign_or_draft_tabs(monkeypatch, case):
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    fake_dot_url = f"https://chatgpt.com/dots/{'5' * 64}~{'6' * 32}"
+    fake_digest = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", fake_digest)
+    binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
+
+    context_id = "a" * 32
+    owned_target = "b" * 32
+    manual_target = "c" * 32
+    blank_target = "f" * 32
+    initial_clock = 4200.0
+    pinned_doc = hashlib.sha256(
+        f"{context_id}:{owned_target}:{float(initial_clock).hex()}".encode("ascii")
+    ).hexdigest()
+
+    is_blank_case = case in ("closed-pre-send-blank", "blank-mutated", "blank-redirected", "blank-forbidden-post-click")
+    expected_tab_url = "about:blank" if is_blank_case else fake_dot_url
+    allow_dot_blank = case != "blank-forbidden-post-click" and case != "closed-post-click"
+
+    def forbidden_manual(*_a, **_k):
+        raise AssertionError("unrelated manual tab must never be evaluated or closed")
+
+    manual = SimpleNamespace(url=fake_dot_url, target_id=manual_target, evaluate=forbidden_manual)
+    closes, blanks, steps = [], [], []
+    eval_counts = {"draft": 0, "clock": 0}
+
+    class OwnedPage:
+        def __init__(self):
+            self.target_id = owned_target
+            self.url = expected_tab_url
+            self.cdp_url = expected_tab_url
+            self.clock = initial_clock
+            self.draft = case == "draft-present"
+            self.blank_safe = case != "blank-mutated"
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                eval_counts["clock"] += 1
+                if case == "reloaded-before-close-recheck" and eval_counts["clock"] >= 3:
+                    self.clock = initial_clock + 99.0
+                return self.clock
+            if script == doorbell._DOT_DRAFT_PRESENT:
+                eval_counts["draft"] += 1
+                assert args["url"] == fake_dot_url and args["documentClock"] == self.clock
+                if case == "draft-appeared-before-close" and eval_counts["draft"] >= 2:
+                    self.draft = True
+                return self.draft
+            if script == doorbell._DOT_CLEANUP_BLANK_SAFE:
+                assert args == {"documentClock": self.clock}
+                return self.blank_safe
+            raise AssertionError(f"unexpected script: {script[:40]}")
+
+    owned = OwnedPage()
+    if case == "navigated-before-cleanup":
+        owned.url = OTHER
+        owned.cdp_url = OTHER
+    elif case == "reloaded-same-url-before-cleanup":
+        owned.clock = initial_clock + 1.0
+    elif case == "cdp-url-mismatch":
+        owned.cdp_url = OTHER
+    elif case == "blank-redirected":
+        owned.url = "https://chatgpt.com/auth/login"
+        owned.cdp_url = "https://chatgpt.com/auth/login"
+
+    if case == "pre-document-no-witness":
+        tab = doorbell._FreshProjectTab(context_id, owned_target)
+    else:
+        tab = doorbell._FreshProjectTab(context_id, owned_target, pinned_doc, owned, expected_tab_url)
+
+    pages = [owned] if case in ("closed-last-page-survivor", "navigated-during-survivor") else [manual, owned]
+
+    def new_cdp_session(page):
+        assert page is owned
+        info = {"type": "page", "targetId": page.target_id, "browserContextId": context_id, "url": page.cdp_url}
+        return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=pages, new_cdp_session=new_cdp_session)
+
+    def send_browser(method, params=None):
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}
+        if method == "Target.createTarget":
+            assert params == {"url": "about:blank", "background": True}
+            survivor = SimpleNamespace(url="about:blank", target_id=blank_target)
+            blanks.append(survivor)
+            pages.append(survivor)
+            if case == "navigated-during-survivor":
+                owned.url = OTHER
+                owned.cdp_url = OTHER
+            return {"targetId": blank_target}
+        if method == "Target.getTargets":
+            infos = []
+            for p in pages:
+                entry = {"targetId": p.target_id, "type": "page", "browserContextId": context_id}
+                if p is owned and case == "targets-list-url-mismatch":
+                    entry["url"] = OTHER
+                elif hasattr(p, "url"):
+                    entry["url"] = p.url
+                infos.append(entry)
+            return {"targetInfos": infos}
+        if method == "Target.closeTarget":
+            assert params == {"targetId": owned_target}
+            closes.append(owned_target)
+            pages[:] = [p for p in pages if p.target_id != owned_target]
+            return {"success": True}
+        raise AssertionError(method)
+
+    contexts = [context, SimpleNamespace(pages=[])] if case == "extra-context" else [context]
+    browser = SimpleNamespace(
+        contexts=contexts,
+        is_connected=lambda: True,
+        new_browser_cdp_session=lambda: SimpleNamespace(send=send_browser, detach=lambda: None),
+    )
+
+    reval_calls = []
+
+    def revalidate():
+        reval_calls.append(True)
+        return not (case == "revoked" and len(reval_calls) >= 2)
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
+    result = adapter._cleanup_project_tab(
+        binding=binding, browser=browser, tab=tab, revalidate=revalidate,
+        note_step=steps.append, dot_expected_url=fake_dot_url, dot_expected_sha256=fake_digest,
+        check_dot_draft=True, allow_dot_blank=allow_dot_blank,
+    )
+    if case in ("closed-post-click", "closed-pre-send-empty", "closed-pre-send-blank", "closed-last-page-survivor"):
+        assert result == "CLOSED"
+        assert closes == [owned_target]
+        assert steps == ["T13_CLOSE_CALL", "T14_CLOSE_ACK", "T15_TARGET_ABSENT", "T16_SURVIVOR_OBSERVED"]
+        assert len(blanks) == (case == "closed-last-page-survivor")
+        assert owned not in pages
+    elif case in ("draft-present", "draft-appeared-before-close"):
+        assert result == "WAIT_DRAFT"
+        assert closes == [] and steps == [] and owned in pages
+    elif case == "revoked":
+        assert result == "RETIRED"
+        assert closes == [] and steps == [] and owned in pages
+    else:
+        assert result == "WAIT_BROWSER"
+        assert closes == [] and steps == [] and owned in pages
+    if manual_target not in ("", ) and case not in ("closed-last-page-survivor", "navigated-during-survivor"):
+        assert manual in pages
+
 
 

@@ -49,6 +49,20 @@ _PROJECT_SEND_READINESS_FAILURES = frozenset({
     "SEND_BUTTON_AMBIGUOUS", "SEND_BUTTON_UNPROVEN", "TARGET_PAGE_CHANGED",
     "PROJECT_SEND_READY_TIMEOUT", "PROJECT_CDP_UNAVAILABLE",
 })
+_DOT_INSERT_SUCCESS_CODES = frozenset({
+    "DOT_INSERT_STAGED_EXACT",
+    "DOT_INSERT_STAGED_EXACT_REFOCUSED",
+})
+_DOT_INSERT_FAILURE_STEPS = {
+    "DOT_INSERT_PRECHECK_BLOCKED": "T06_INSERT_PRECHECK_BLOCKED",
+    "DOT_INSERT_UNEXPECTED_DRAFT": "T06_INSERT_UNEXPECTED_DRAFT",
+    "DOT_INSERT_FOCUS_IDENTITY_BLOCKED": "T06_INSERT_FOCUS_IDENTITY_BLOCKED",
+    "DOT_INSERT_SELECTION_BLOCKED": "T06_INSERT_SELECTION_BLOCKED",
+    "DOT_INSERT_COMMAND_REJECTED": "T06_INSERT_COMMAND_REJECTED",
+    "DOT_INSERT_COMMAND_UNKNOWN": "T06_INSERT_COMMAND_UNKNOWN",
+    "DOT_INSERT_READBACK_UNPROVEN": "T06_INSERT_READBACK_UNPROVEN",
+}
+_DOT_INSERT_FAILURE_CODES = frozenset(_DOT_INSERT_FAILURE_STEPS)
 _PROJECT_NATIVE_SETTLE_SECONDS = 1.5
 _PROJECT_NATIVE_CLICK_MS = 10_000
 _PROJECT_USER_OBSERVE_SECONDS = 45
@@ -554,7 +568,7 @@ const inspect = (expectText = false) => {
     if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return 'SURFACE_UNPROVEN';
     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') return 'DRAFT_PRESENT';
   }
-  return {box, buttons};
+  return {box, buttons, thread, wrap, root, footer, markdown};
 };
 const readyProjectSend = () => {
   const result = inspect(true);
@@ -895,7 +909,136 @@ _CHECK = "(args) => { " + _GUARD + _CHECK_BODY + "}"
 _DOT_CHECK = "(args) => { " + _DOT_GUARD + _CHECK_BODY + "}"
 
 
+def _dot_insert_body() -> str:
+    return """
+ const sameComposerOwner = (a, b) =>
+   !!a && !!b && a.thread === b.thread && a.wrap === b.wrap &&
+   a.root === b.root && a.footer === b.footer && a.markdown === b.markdown;
+ const classifyPrecheck = res =>
+   res === 'DRAFT_PRESENT' ? 'DOT_INSERT_UNEXPECTED_DRAFT' : 'DOT_INSERT_PRECHECK_BLOCKED';
+ const first = inspect();
+ if (typeof first === 'string') return classifyPrecheck(first);
+ if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+ let box = first.box;
+ if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
+ let recovered = false;
+ try {
+   box.focus();
+ } catch (_err) {
+   return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
+ }
+ const afterFocus = inspect();
+ if (typeof afterFocus === 'string') return classifyPrecheck(afterFocus);
+ if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+ if (!sameComposerOwner(first, afterFocus)) return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
+ if (afterFocus.box !== box) {
+   // At most one guarded re-resolve/refocus strictly before any browser mutation.
+   recovered = true;
+   box = afterFocus.box;
+   if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
+   if (document.activeElement !== box) {
+     try {
+       box.focus();
+     } catch (_err) {
+       return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
+     }
+   }
+   const afterRecovery = inspect();
+   if (typeof afterRecovery === 'string') return classifyPrecheck(afterRecovery);
+   if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+   if (!sameComposerOwner(first, afterRecovery) || afterRecovery.box !== box ||
+       document.activeElement !== box) {
+     return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
+   }
+   if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
+ } else {
+   if (document.activeElement !== box) return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
+   if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
+ }
+ try {
+   const select = window.getSelection();
+   if (!select || typeof select.removeAllRanges !== 'function' ||
+       typeof select.addRange !== 'function' || typeof document.createRange !== 'function') {
+     return 'DOT_INSERT_SELECTION_BLOCKED';
+   }
+   const range = document.createRange();
+   range.selectNodeContents(box);
+   range.collapse(true);
+   select.removeAllRanges();
+   select.addRange(range);
+   if (typeof select.rangeCount === 'number') {
+     if (select.rangeCount !== 1) return 'DOT_INSERT_SELECTION_BLOCKED';
+     if (typeof select.getRangeAt === 'function') {
+       const active = select.getRangeAt(0);
+       if (!active || (typeof active.collapsed === 'boolean' && !active.collapsed)) {
+         return 'DOT_INSERT_SELECTION_BLOCKED';
+       }
+       if ('startContainer' in active &&
+           active.startContainer !== box && (!active.startContainer || !box.contains(active.startContainer))) {
+         return 'DOT_INSERT_SELECTION_BLOCKED';
+       }
+       if ('endContainer' in active &&
+           active.endContainer !== box && (!active.endContainer || !box.contains(active.endContainer))) {
+         return 'DOT_INSERT_SELECTION_BLOCKED';
+       }
+     }
+   }
+   if ('anchorNode' in select &&
+       select.anchorNode !== box && (!select.anchorNode || !box.contains(select.anchorNode))) {
+     return 'DOT_INSERT_SELECTION_BLOCKED';
+   }
+   if ('focusNode' in select &&
+       select.focusNode !== box && (!select.focusNode || !box.contains(select.focusNode))) {
+     return 'DOT_INSERT_SELECTION_BLOCKED';
+   }
+ } catch (_err) {
+   return 'DOT_INSERT_SELECTION_BLOCKED';
+ }
+ const preInsert = inspect();
+ if (typeof preInsert === 'string') return classifyPrecheck(preInsert);
+ if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+ if (!sameComposerOwner(first, preInsert) || preInsert.box !== box ||
+     document.activeElement !== box) {
+   return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
+ }
+ if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
+ if (typeof document.execCommand !== 'function') return 'DOT_INSERT_COMMAND_REJECTED';
+ let cmdOk;
+ try {
+   cmdOk = document.execCommand('insertText', false, args.text);
+ } catch (_err) {
+   return 'DOT_INSERT_COMMAND_UNKNOWN';
+ }
+ if (cmdOk === false) {
+   try {
+     const postReject = inspect();
+     if (typeof postReject === 'string' || matches().length || !refsOk() ||
+         !sameComposerOwner(first, postReject) || postReject.box !== box ||
+         (box.textContent || '') !== '') {
+       return 'DOT_INSERT_COMMAND_UNKNOWN';
+     }
+   } catch (_err) {
+     return 'DOT_INSERT_COMMAND_UNKNOWN';
+   }
+   return 'DOT_INSERT_COMMAND_REJECTED';
+ }
+ if (cmdOk !== true) return 'DOT_INSERT_COMMAND_UNKNOWN';
+ try {
+   const postInsert = inspect(true);
+   if (typeof postInsert === 'string' || matches().length || !refsOk() ||
+       !sameComposerOwner(first, postInsert) || !equivalent(postInsert.box, true)) {
+     return 'DOT_INSERT_READBACK_UNPROVEN';
+   }
+ } catch (_err) {
+   return 'DOT_INSERT_READBACK_UNPROVEN';
+ }
+ return recovered ? 'DOT_INSERT_STAGED_EXACT_REFOCUSED' : 'DOT_INSERT_STAGED_EXACT';
+"""
+
+
 def _insert_body(*, dot: bool = False) -> str:
+    if dot:
+        return _dot_insert_body()
     refs_guard = "!refsOk()" if dot else "(args.project && !turnRefs())"
     return """
  const result = inspect();
@@ -921,6 +1064,54 @@ def _insert_body(*, dot: bool = False) -> str:
 _INSERT_BODY = _insert_body()
 _INSERT = "(args) => { " + _GUARD + _INSERT_BODY + "}"
 _DOT_INSERT = "(args) => { " + _DOT_GUARD + _insert_body(dot=True) + "}"
+_DOT_DRAFT_PRESENT = "(args) => { " + _DOT_GUARD + """
+ if (!sameDocument() || !sameRoute()) return 'TARGET_PAGE_CHANGED';
+ const hasText = el => visibleRendered(el) && (
+   (typeof el.value === 'string' && el.value !== '') ||
+   (el.textContent || '') !== ''
+ );
+ const hasAttachments = root =>
+   [...root.querySelectorAll('input[type="file"]')].some(input => input.files && input.files.length) ||
+   [...root.querySelectorAll(
+     'img, video, audio, object, embed, canvas, ' +
+     '[data-testid*="attachment-chip" i], [data-testid*="file-preview" i], [data-testid*="file-chip" i]'
+   )].some(visibleRendered);
+ const scopes = [...new Set([
+   ...document.querySelectorAll(DOT_WRAP_SEL),
+   ...document.querySelectorAll(DOT_ROOT_SEL),
+   ...document.querySelectorAll(DOT_FOOTER_SEL),
+   ...document.querySelectorAll(DOT_MARKDOWN_SEL),
+ ])];
+ for (const scope of scopes) {
+   if ([...scope.querySelectorAll(
+         'textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
+       )].some(hasText) || hasAttachments(scope)) {
+     return true;
+   }
+ }
+ if ([...document.querySelectorAll(
+       'main textarea, main [contenteditable]:not([contenteditable="false"]), main [role="textbox"]'
+     )].some(hasText)) {
+   return true;
+ }
+ if ([...document.querySelectorAll('main input[type="file"]')].some(
+       input => input.files && input.files.length)) {
+   return true;
+ }
+ return false;
+}"""
+_DOT_CLEANUP_BLANK_SAFE = """(args) => {
+ if (!args || typeof args.documentClock !== 'number' || !Number.isFinite(args.documentClock) ||
+     args.documentClock <= 0) return false;
+ return location.href === 'about:blank' &&
+   performance.timeOrigin === args.documentClock &&
+   history.length === 1 &&
+   !window.opener &&
+   document.readyState === 'complete' &&
+   !!document.head && !document.head.childNodes.length &&
+   !!document.body && !document.body.childNodes.length &&
+   (document.body.textContent || '') === '';
+}"""
 _READY_BODY = """
  if (nativeProjectDraft) return typeof readyProjectSend() !== 'string';
  const result=inspect(true);
@@ -2188,6 +2379,7 @@ class _FreshProjectTab:
     target_id: str
     document: str | None = None
     page: object | None = None
+    expected_url: str | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -3474,7 +3666,8 @@ class LocalChromeDoorbellAdapter:
                     (_owned_click[0].context_id, _owned_click[0].target_id)
                     if pinned_page is not None else None
                 )
-                if send_mode and (pinned_page is None or _owned_click[0].document != document):
+                if send_mode and (pinned_page is None or _owned_click[0].document != document
+                                  or _owned_click[0].expected_url != dot_url):
                     return LocalUISendResult("TARGET_PAGE_CHANGED")
 
                 def dot_witness(page, *, post_send: bool = False):
@@ -3576,6 +3769,21 @@ class LocalChromeDoorbellAdapter:
                             fresh_target is not None and fresh_target != (ctx_id, tgt_id)):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     fresh_target = (ctx_id, tgt_id)
+                    if _fresh_tab is not None:
+                        blank_clock = page.evaluate(_DOCUMENT_CLOCK)
+                        if type(blank_clock) not in (float, int) or not 0 < blank_clock < 2**53:
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        if (page.url != "about:blank"
+                                or not any(candidate is page for candidate in context.pages)
+                                or browser.contexts != [context]):
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        blank_ctx, blank_tgt, blank_cdp_url = self._cdp_target_info(context, page)
+                        if (blank_ctx, blank_tgt) != fresh_target or blank_cdp_url != "about:blank":
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        blank_document = hashlib.sha256(
+                            f"{blank_ctx}:{blank_tgt}:{float(blank_clock).hex()}".encode("ascii")
+                        ).hexdigest()
+                        _fresh_tab(_FreshProjectTab(blank_ctx, blank_tgt, blank_document, page, "about:blank"))
                     navigation_ms = _PROJECT_NAVIGATION_MS
                     if navigation_deadline is not None:
                         navigation_ms = int((navigation_deadline - time.monotonic()) * 1000)
@@ -3587,12 +3795,23 @@ class LocalChromeDoorbellAdapter:
                         record("T04_NAVIGATION_RETURNED")
                     except Exception as exc:
                         if self._classify_navigation_failure(exc, browser) is not None:
+                            if _fresh_tab is not None:
+                                with suppress(Exception):
+                                    if (browser.contexts == [context]
+                                            and any(candidate is page for candidate in context.pages)
+                                            and page.url == dot_url):
+                                        fresh_page = page
+                                        nav_identity, _ = dot_witness(page)
+                                        if nav_identity not in unavailable_documents:
+                                            _fresh_tab(_FreshProjectTab(*fresh_target, nav_identity, page, dot_url))
                             return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
                         raise
                     fresh_page = page
                     identity, clock = dot_witness(page)
                     if identity in unavailable_documents:
                         return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                    if _fresh_tab is not None:
+                        _fresh_tab(_FreshProjectTab(*fresh_target, identity, page, dot_url))
                     args["documentClock"] = clock
                     check_connected()
                     if dot_witness(page) != (identity, clock):
@@ -3620,8 +3839,6 @@ class LocalChromeDoorbellAdapter:
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
                     record("T05_COMPOSER_READY")
                     capture(LocalUISurface(identity, clock, prior))
-                    if _fresh_tab is not None:
-                        _fresh_tab(_FreshProjectTab(*fresh_target, identity, page))
                     return LocalUISendResult("READY", dot_target_sha256=dot_sha256, document=identity)
 
                 # Send mode on the exact newly owned Dot tab.
@@ -3649,9 +3866,30 @@ class LocalChromeDoorbellAdapter:
                     return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
                 before_stage()
                 guard(effect=True)
-                if page.evaluate(_DOT_INSERT, args) is not True:
-                    return LocalUISendResult("INSERT_BLOCKED")
-                record("T06_INSERTED")
+                record("T06_INSERT_CALL")
+                try:
+                    insert_outcome = page.evaluate(_DOT_INSERT, args)
+                except Exception:
+                    record("T06_INSERT_COMMAND_UNKNOWN")
+                    is_connected = getattr(browser, "is_connected", None)
+                    if callable(is_connected):
+                        try:
+                            if is_connected() is False:
+                                return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=False)
+                        except Exception:
+                            pass
+                    return LocalUISendResult("DOT_INSERT_COMMAND_UNKNOWN", staged=False)
+                if insert_outcome == "DOT_INSERT_STAGED_EXACT":
+                    record("T06_INSERTED")
+                elif insert_outcome == "DOT_INSERT_STAGED_EXACT_REFOCUSED":
+                    record("T06_INSERT_REFOCUSED")
+                    record("T06_INSERTED")
+                elif type(insert_outcome) is str and insert_outcome in _DOT_INSERT_FAILURE_CODES:
+                    record(_DOT_INSERT_FAILURE_STEPS[insert_outcome])
+                    return LocalUISendResult(insert_outcome, staged=False)
+                else:
+                    record("T06_INSERT_COMMAND_UNKNOWN")
+                    return LocalUISendResult("DOT_INSERT_COMMAND_UNKNOWN", staged=False)
                 record("FIXED_SETTLE_BEGIN")
                 time.sleep(_PROJECT_NATIVE_SETTLE_SECONDS)
                 record("FIXED_SETTLE_RETURNED")
@@ -3948,7 +4186,11 @@ class LocalChromeDoorbellAdapter:
     def _cleanup_project_tab(self, *, binding: ResolvedBinding, browser, tab: _FreshProjectTab,
                              revalidate: Callable[[], bool],
                              note_step: Callable[[str], None] | None = None,
-                             check_pulse_draft: bool = False) -> str:
+                             check_pulse_draft: bool = False,
+                             dot_expected_url: str | None = None,
+                             dot_expected_sha256: str | None = None,
+                             check_dot_draft: bool = False,
+                             allow_dot_blank: bool = False) -> str:
         """Close the exact owned target using the delivery connection."""
 
         def record(step: str) -> None:
@@ -3958,6 +4200,23 @@ class LocalChromeDoorbellAdapter:
         if (not self.allow_submit or not _is_windows() or binding.cdp_endpoint != "http://127.0.0.1:9444"):
             return "RETIRED"
 
+        dot_cleanup = (dot_expected_url is not None or dot_expected_sha256 is not None
+                       or check_dot_draft or allow_dot_blank)
+        if dot_cleanup:
+            try:
+                dot_sha256 = _validate_dot_target_url(dot_expected_url, expected_sha256=dot_expected_sha256)
+            except ValueError:
+                return "WAIT_BROWSER"
+            allowed_dot_urls = ("about:blank", dot_expected_url) if allow_dot_blank else (dot_expected_url,)
+            if (tab.page is None
+                    or type(tab.document) is not str or not re.fullmatch(r"[0-9a-f]{64}", tab.document)
+                    or type(tab.expected_url) is not str or tab.expected_url not in allowed_dot_urls):
+                return "WAIT_BROWSER"
+            expected_url = tab.expected_url
+        else:
+            dot_sha256 = None
+            expected_url = None
+
         target = (tab.context_id, tab.target_id)
         if any(type(ref) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", ref) for ref in target):
             return "WAIT_BROWSER"
@@ -3966,7 +4225,7 @@ class LocalChromeDoorbellAdapter:
                 return "RETIRED"
             contexts = [context for context in browser.contexts
                         if tab.page is None or any(page is tab.page for page in context.pages)]
-            if len(contexts) != 1:
+            if len(contexts) != 1 or (dot_cleanup and len(browser.contexts) != 1):
                 return "WAIT_BROWSER"
             context = contexts[0]
 
@@ -3976,13 +4235,56 @@ class LocalChromeDoorbellAdapter:
                     return False
                 if not any(candidate is context for candidate in browser.contexts):
                     return False
+                if dot_cleanup and browser.contexts != [context]:
+                    return False
                 if tab.page is None:
-                    return not check_pulse_draft and tab.document is None and browser.contexts == [context]
+                    return not check_pulse_draft and not dot_cleanup and tab.document is None and browser.contexts == [context]
                 if not any(page is tab.page for page in context.pages):
                     return False
-                context_id, target_id, _ = self._cdp_target_info(context, tab.page)
+                context_id, target_id, cdp_url = self._cdp_target_info(context, tab.page)
                 if (context_id, target_id) != target:
                     return False
+                if dot_cleanup:
+                    if tab.page.url != expected_url or cdp_url != expected_url:
+                        return False
+                    if expected_url != "about:blank" and (
+                        hashlib.sha256(cdp_url.encode("utf-8")).hexdigest() != dot_sha256
+                        or hashlib.sha256(tab.page.url.encode("utf-8")).hexdigest() != dot_sha256
+                    ):
+                        return False
+                    clock = tab.page.evaluate(_DOCUMENT_CLOCK)
+                    if type(clock) not in (int, float) or not 0 < clock < 2**53:
+                        return False
+                    if hashlib.sha256(
+                        f"{context_id}:{target_id}:{float(clock).hex()}".encode("ascii")
+                    ).hexdigest() != tab.document:
+                        return False
+                    if expected_url == "about:blank":
+                        if tab.page.evaluate(_DOT_CLEANUP_BLANK_SAFE, {"documentClock": clock}) is not True:
+                            return False
+                    elif check_dot_draft:
+                        draft = tab.page.evaluate(_DOT_DRAFT_PRESENT, {
+                            **_ARGS,
+                            "url": expected_url,
+                            "documentClock": clock,
+                            "project": False,
+                            "dotTarget": True,
+                            "nativeProjectSend": True,
+                        })
+                        if draft == "TARGET_PAGE_CHANGED":
+                            return False
+                        if draft is True:
+                            return "WAIT_DRAFT"
+                        if draft is not False:
+                            raise ValueError("DOT_DRAFT_CHECK_UNPROVEN")
+                    recheck_ctx, recheck_tgt, recheck_url = self._cdp_target_info(context, tab.page)
+                    if (browser.contexts != [context]
+                            or not any(page is tab.page for page in context.pages)
+                            or tab.page.url != expected_url
+                            or (recheck_ctx, recheck_tgt, recheck_url) != (tab.context_id, tab.target_id, expected_url)
+                            or tab.page.evaluate(_DOCUMENT_CLOCK) != clock):
+                        return False
+                    return True
                 if check_pulse_draft:
                     clock = tab.page.evaluate(_DOCUMENT_CLOCK)
                     return (type(clock) in (int, float) and 0 < clock < 2**53
@@ -3990,8 +4292,9 @@ class LocalChromeDoorbellAdapter:
                             .hexdigest() == tab.document)
                 return True
 
-            if not owned_target():
-                return "WAIT_BROWSER"
+            owned = owned_target()
+            if owned is not True:
+                return owned if owned == "WAIT_DRAFT" else "WAIT_BROWSER"
             if check_pulse_draft and _project_draft_present(tab.page):
                 return "WAIT_DRAFT"
 
@@ -4005,28 +4308,41 @@ class LocalChromeDoorbellAdapter:
                         and re.fullmatch(r"[a-fA-F0-9]{32}", key)
                     }
 
+                def dot_target_url_ok(targets) -> bool:
+                    if not dot_cleanup:
+                        return True
+                    info = targets.get(tab.target_id)
+                    if type(info) is not dict:
+                        return False
+                    listed_url = info.get("url")
+                    return listed_url is None or listed_url == expected_url
+
                 # Verify only our target and the existence of a surviving live page.
                 # A stale Playwright pages list must not close the last real tab.
                 targets, pages = live_targets()
-                if tab.target_id not in pages:
+                if tab.target_id not in pages or not dot_target_url_ok(targets):
                     return "WAIT_BROWSER"
                 if not pages - {tab.target_id}:
                     try:
                         blank_target = self._background_blank(session, tab.context_id, targets)
                     except Exception:
                         return "WAIT_BROWSER"
-                    if not owned_target():
-                        return "WAIT_BROWSER"
-                    _, pages = live_targets()
-                    if tab.target_id not in pages or blank_target not in pages:
+                    owned = owned_target()
+                    if owned is not True:
+                        return owned if owned == "WAIT_DRAFT" else "WAIT_BROWSER"
+                    targets, pages = live_targets()
+                    if tab.target_id not in pages or blank_target not in pages or not dot_target_url_ok(targets):
                         return "WAIT_BROWSER"
                 # Recheck connected custody and exact target after any survivor creation.
                 if not revalidate():
                     return "RETIRED"
                 # Guard checks can outlive a survivor. Never close if it vanished.
-                _, pages = live_targets()
-                if tab.target_id not in pages or not pages - {tab.target_id} or not owned_target():
+                targets, pages = live_targets()
+                if tab.target_id not in pages or not pages - {tab.target_id} or not dot_target_url_ok(targets):
                     return "WAIT_BROWSER"
+                owned = owned_target()
+                if owned is not True:
+                    return owned if owned == "WAIT_DRAFT" else "WAIT_BROWSER"
                 if check_pulse_draft and _project_draft_present(tab.page):
                     return "WAIT_DRAFT"
                 record("T13_CLOSE_CALL")

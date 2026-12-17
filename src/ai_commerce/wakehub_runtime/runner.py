@@ -12895,12 +12895,26 @@ _PROJECT_TAB_CLOSE_STEPS = (
     "T15_TARGET_ABSENT", "T15_TARGET_PRESENT", "T15_CLOSE_READBACK_FAILED",
     "T16_SURVIVOR_OBSERVED", "T16_SURVIVOR_UNVERIFIED",
 )
+_PROJECT_DOT_INSERT_FAILURE_STEPS = frozenset(cdp_doorbell._DOT_INSERT_FAILURE_STEPS.values())
+_PROJECT_DOT_INSERT_OUTCOME_STEPS = frozenset({"T06_INSERTED"}) | _PROJECT_DOT_INSERT_FAILURE_STEPS
+_PROJECT_DOT_INSERT_STEPS = (
+    "T06_INSERT_CALL",
+    "T06_INSERT_REFOCUSED",
+    *cdp_doorbell._DOT_INSERT_FAILURE_STEPS.values(),
+)
+_PROJECT_DOT_INSERT_STEP_STATUSES = {
+    step: (frozenset({code, "PROJECT_CDP_UNAVAILABLE"}) if code == "DOT_INSERT_COMMAND_UNKNOWN"
+           else frozenset({code}))
+    for code, step in cdp_doorbell._DOT_INSERT_FAILURE_STEPS.items()
+}
 _PROJECT_WAKE_STEPS = (
     "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED",
     *_PROJECT_PRE_OPEN_STEPS,
     "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
-    "T05_COMPOSER_READY", "T06_INSERTED", "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
+    "T05_COMPOSER_READY", "T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED",
+    *cdp_doorbell._DOT_INSERT_FAILURE_STEPS.values(),
+    "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
     "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
     "T08_SEND_DISPATCH_WITNESSED", "T08_ROUTE_REJECT_RAW_URL", "T08_ROUTE_REJECT_PATH", "T08_ROUTE_REJECT_PROJECT",
     "T08_ROUTE_REJECT_GENERIC", "T08_ROUTE_REJECT_AUTH",
@@ -12947,7 +12961,9 @@ _PROJECT_WAKE_PHASE_OUTCOMES = {
     "PREFLIGHT": ("READY", "HOLD", "EXCEPTION", *sorted(_PROJECT_PREFLIGHT_HOLDS)),
     "STANDBY": ("READY", "HOLD", "EXCEPTION"),
     "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION",
-                    *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES | _PROJECT_NATIVE_READBACK_FAILURES)),
+                    *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES
+                            | cdp_doorbell._DOT_INSERT_FAILURE_CODES
+                            | _PROJECT_NATIVE_READBACK_FAILURES)),
     "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
     "TAB_CLOSE": ("WAIT_USER_RECEIPT", "WAIT_DRAFT", "WAIT_BROWSER", "PROBE_ERROR",
                   "TARGET_GONE", "RETIRED", "CLOSED", "CLOSE_UNKNOWN"),
@@ -12999,7 +13015,28 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or len(_PROJECT_CLICK_OUTCOME_STEPS.intersection(steps)) > 1
                 or ("T08_CLICK_RETURNED" in steps and entry["status"] in _PROJECT_NATIVE_CLICK_FAILURES)
                 or ("T08_CLICK_DISCONNECTED" in steps and entry["status"] == "UI_TURN_OBSERVED")
-                or ("T12_UI_FINISHED" in steps) != (entry["status"] == "UI_TURN_OBSERVED")):
+                or ("T12_UI_FINISHED" in steps) != (entry["status"] == "UI_TURN_OBSERVED")
+                or len(_PROJECT_DOT_INSERT_OUTCOME_STEPS.intersection(steps)) > 1):
+            return False
+        if "T06_INSERT_CALL" in steps and "T06_INSERTED" in steps and steps["T06_INSERTED"] < steps["T06_INSERT_CALL"]:
+            return False
+        if "T06_INSERT_REFOCUSED" in steps and (
+            "T06_INSERT_CALL" not in steps
+            or "T06_INSERTED" not in steps
+            or not (steps["T06_INSERT_CALL"] <= steps["T06_INSERT_REFOCUSED"] <= steps["T06_INSERTED"])
+        ):
+            return False
+        if ("T06_INSERT_CALL" in steps and "T06_INSERTED" not in steps
+                and any(step.startswith(("T07", "T08", "T09", "T10", "T12", "FIXED_SETTLE_")) for step in steps)):
+            return False
+        dot_insert_failures = steps.keys() & _PROJECT_DOT_INSERT_FAILURE_STEPS
+        if dot_insert_failures:
+            failure_step, = dot_insert_failures
+            if ("T06_INSERT_CALL" not in steps
+                    or steps[failure_step] < steps["T06_INSERT_CALL"]
+                    or entry["status"] not in _PROJECT_DOT_INSERT_STEP_STATUSES[failure_step]):
+                return False
+        elif entry["status"] in cdp_doorbell._DOT_INSERT_FAILURE_CODES:
             return False
         details = steps.keys() & _PROJECT_WAKE_PATH_DETAILS.keys()
         if details:
@@ -13135,7 +13172,8 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
                          if ms is not None or (not step.startswith(("T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
                                                and step not in _PROJECT_CLICK_FAILURE_STEPS
                                                and step not in _PROJECT_PRE_OPEN_STEPS
-                                               and step not in _PROJECT_TAB_CLOSE_STEPS))
+                                               and step not in _PROJECT_TAB_CLOSE_STEPS
+                                               and step not in _PROJECT_DOT_INSERT_STEPS))
         try:
             print(f"PROJECT_WAKE {event_key} {phase} elapsed_ms {steps}", file=sys.stderr)
         except Exception:
@@ -13297,9 +13335,19 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
     def capture_fresh_tab(tab: cdp_doorbell._FreshProjectTab) -> None:
         nonlocal fresh_tab
         _require(type(tab) is cdp_doorbell._FreshProjectTab, "TARGET_PAGE_CHANGED")
-        if fresh_tab is not None:
-            _require((tab.context_id, tab.target_id) == (fresh_tab.context_id, fresh_tab.target_id)
-                     and fresh_tab.page is None and tab.page is not None, "TARGET_PAGE_CHANGED")
+        if fresh_tab is None:
+            _require(tab.page is None and tab.document is None and tab.expected_url is None,
+                     "TARGET_PAGE_CHANGED")
+        else:
+            _require((tab.context_id, tab.target_id) == (fresh_tab.context_id, fresh_tab.target_id),
+                     "TARGET_PAGE_CHANGED")
+            if fresh_tab.page is None:
+                _require(tab.page is not None and _chrome_digest(tab.document)
+                         and tab.expected_url == "about:blank", "TARGET_PAGE_CHANGED")
+            else:
+                _require(tab.page is fresh_tab.page and _chrome_digest(tab.document)
+                         and fresh_tab.expected_url == "about:blank"
+                         and tab.expected_url == dot_url, "TARGET_PAGE_CHANGED")
         fresh_tab = tab
 
     def inspect() -> cdp_doorbell.LocalUISurface:
@@ -13528,9 +13576,19 @@ def _deliver_dot_wake(
     def capture_fresh_tab(tab: cdp_doorbell._FreshProjectTab) -> None:
         nonlocal fresh_tab
         _require(type(tab) is cdp_doorbell._FreshProjectTab, "TARGET_PAGE_CHANGED")
-        if fresh_tab is not None:
-            _require((tab.context_id, tab.target_id) == (fresh_tab.context_id, fresh_tab.target_id)
-                     and fresh_tab.page is None and tab.page is not None, "TARGET_PAGE_CHANGED")
+        if fresh_tab is None:
+            _require(tab.page is None and tab.document is None and tab.expected_url is None,
+                     "TARGET_PAGE_CHANGED")
+        else:
+            _require((tab.context_id, tab.target_id) == (fresh_tab.context_id, fresh_tab.target_id),
+                     "TARGET_PAGE_CHANGED")
+            if fresh_tab.page is None:
+                _require(tab.page is not None and _chrome_digest(tab.document)
+                         and tab.expected_url == "about:blank", "TARGET_PAGE_CHANGED")
+            else:
+                _require(tab.page is fresh_tab.page and _chrome_digest(tab.document)
+                         and fresh_tab.expected_url == "about:blank"
+                         and tab.expected_url == dot_url, "TARGET_PAGE_CHANGED")
         fresh_tab = tab
 
     def before_open() -> None:
@@ -13648,7 +13706,9 @@ def _deliver_dot_wake(
                 update(document=surface.document, browser=browser, prior_refs=surface.prior_refs)
                 _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
                 _require(
-                    fresh_tab is not None and fresh_tab.page is not None and fresh_tab.document == surface.document,
+                    fresh_tab is not None and fresh_tab.page is not None
+                    and fresh_tab.document == surface.document
+                    and fresh_tab.expected_url == dot_url,
                     "TARGET_PAGE_CHANGED",
                 )
 
@@ -13682,7 +13742,10 @@ def _deliver_dot_wake(
                         if outcome.staged and saved.phase == "SEND_RESERVED":
                             if outcome.code in _PROJECT_NATIVE_READBACK_FAILURES:
                                 status = outcome.code
-                        elif not outcome.staged and outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES:
+                        elif not outcome.staged and (
+                            outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES
+                            or outcome.code in cdp_doorbell._DOT_INSERT_FAILURE_CODES
+                        ):
                             status = outcome.code
                     finish(status)
                 if saved.phase == "SEND_RESERVED" and not outcome.staged:
@@ -13701,6 +13764,8 @@ def _deliver_dot_wake(
                             status = adapter._cleanup_project_tab(
                                 binding=request.binding, browser=attached_browser, tab=fresh_tab,
                                 revalidate=close_guard, note_step=note_step,
+                                dot_expected_url=dot_url, dot_expected_sha256=dot_sha256,
+                                check_dot_draft=True, allow_dot_blank=not click_invoked,
                             )
                             finish(status)
     except Exception as exc:
