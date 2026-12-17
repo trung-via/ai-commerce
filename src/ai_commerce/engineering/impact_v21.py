@@ -313,20 +313,24 @@ def _reverse_import_graph(root: Path, paths: Iterable[str],
     reverse: dict[str, set[str]] = {}
     uncertain: set[str] = set()
     changed_symbols = changed_symbols or {}
-    parsed: dict[str, ast.Module] = {}
-    for path in paths:
+    def parse(path: str) -> ast.Module | None:
         try:
-            contents = (root / path).read_text(encoding="utf-8-sig")
-            parsed[path] = ast.parse(contents)
+            return ast.parse((root / path).read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeError, SyntaxError):
             uncertain.add(path)
+            return None
+
+    # Discover package re-exports before resolving consumers, but keep only
+    # package ASTs between passes. Ordinary files are parsed once on demand
+    # and do not keep a repository's worth of syntax trees live.
+    packages = {path: parse(path) for path in paths if path.endswith("/__init__.py")}
     # Map a package's explicit re-exported names back to their real owners.
     # Importing CreativeStore must not imply dependence on every unrelated
     # class later added to the creative/__init__.py facade.
     reexports: dict[str, dict[str, str]] = {}
     facades: set[str] = set()
-    for path, tree in parsed.items():
-        if not path.endswith("/__init__.py") or _package_facade(tree) is None:
+    for path, tree in packages.items():
+        if tree is None or _package_facade(tree) is None:
             continue
         facades.add(path)
         package = path.removeprefix("src/").removesuffix("/__init__.py").replace("/", ".")
@@ -344,7 +348,10 @@ def _reverse_import_graph(root: Path, paths: Iterable[str],
             if target:
                 symbols.update({n.asname or n.name: target for n in node.names})
         reexports[path] = symbols
-    for path, tree in parsed.items():
+    for path in paths:
+        tree = packages[path] if path in packages else parse(path)
+        if tree is None:
+            continue
         module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
         package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
         aliases = {"__import__"}

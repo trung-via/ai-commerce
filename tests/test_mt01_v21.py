@@ -344,6 +344,41 @@ def test_import_graph_keeps_calls_before_aliases_and_unresolved_edges(tmp_path):
     assert wildcard_packages == {package}
 
 
+def test_import_graph_prepares_package_reexports_once_before_streaming_consumers(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from ai_commerce.engineering.impact_v21 import _reverse_import_graph
+
+    package = "src/ai_commerce/graph_probe/__init__.py"
+    origin = "src/ai_commerce/graph_probe/origin.py"
+    broken_package = "src/ai_commerce/broken_probe/__init__.py"
+    explicit = "tests/test_explicit_probe.py"
+    unrelated_export = "tests/test_unrelated_export_probe.py"
+    paths = (explicit, unrelated_export, origin, broken_package, package)
+    mk(tmp_path, package, "from .origin import Bound, Other\n")
+    mk(tmp_path, origin, "class Bound: pass\nclass Other: pass\n")
+    mk(tmp_path, explicit, "from ai_commerce.graph_probe import Bound\n")
+    mk(tmp_path, unrelated_export, "from ai_commerce.graph_probe import Other\n")
+    mk(tmp_path, broken_package, "def missing_colon()\n")
+
+    reads = Counter()
+    original = Path.read_text
+
+    def record_read(path, *args, **kwargs):
+        if path.is_relative_to(tmp_path):
+            reads[path.relative_to(tmp_path).as_posix()] += 1
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as local:
+        local.setattr(Path, "read_text", record_read)
+        reverse, uncertain = _reverse_import_graph(
+            tmp_path, paths, changed_symbols={origin: {"Bound"}})
+    assert reads == Counter(paths)
+    assert reverse[origin] == {explicit}
+    assert reverse[package] == {package, explicit, unrelated_export}
+    assert uncertain == {broken_package}
+
+
 def test_related_dynamic_import_requires_coverage_proof(tmp_path):
     groups, _, _ = fixture(tmp_path)
     mk(tmp_path, "src/ai_commerce/product/identity.py", 'import importlib\nimportlib.import_module(name)\n')
