@@ -38,6 +38,8 @@ _LOCAL_UI_EVENT = re.compile(r"(?:ef02-completion|github-issue-created)-v1:[0-9a
 _UI_TURN_REF = re.compile(r"[0-9a-zA-Z._-]{1,64}\Z")
 _DOCUMENT_CLOCK = "() => performance.timeOrigin"
 _OWNER_PROJECT_ID = "g-p-6ae033d2225881919f3ef290406403b1"
+_DOT_URL = re.compile(r"https://chatgpt\.com/dots/[0-9a-f]{64}~[0-9a-f]{32}\Z")
+_OWNER_DOT_URL_SHA256 = "e71dadc1a4ec2ebae7d7e58a77dfb1a13cb9e76b17f34636463af8dcd249febe"
 _PROJECT_NAVIGATION_MS = 60_000
 _PROJECT_SETTLE_SECONDS = 5
 _PROJECT_READY_SECONDS = 60
@@ -82,12 +84,51 @@ const exactLinkHref = node => {
   return node.href === expected ? expected : '';
 };
 """
-_GUARD = _PROJECT_LINK_NORMALIZATION + """
+def _guard_script(*, dot: bool = False) -> str:
+    native_draft = (
+        "!args.project && args.dotTarget === true && args.nativeProjectSend === true"
+        if dot else "args.project && args.directProject && args.nativeProjectSend"
+    )
+    fresh_surface = (
+        "false"
+        if dot else "nativeProjectDraft && args.reservedNewChat === true && args.directFreshSurface === true"
+    )
+    project_matches = (
+        "const projectMatches = () => args.project === false && args.dotTarget === true &&\n"
+        " typeof args.documentClock === 'number' && args.documentClock > 0;"
+        if dot else """const projectMatches = () => {
+ if (!args.project) return true;
+ if (!args.projectHome) return !!args.account_id;
+ if (args.directProject && args.url === args.projectHome) return true;
+ if (args.reservedNewChat) return args.directProject && directProjectChat();
+ return projectSelection(args.projectHome);
+};"""
+    )
+    refs_helper = (
+        """const sameRefs = (refs, expected) => {
+ if (!Array.isArray(refs) || !Array.isArray(expected) || refs.length !== expected.length) return false;
+ const actual = [...refs].sort(), wanted = [...expected].sort();
+ return actual.every((ref, index) => ref === wanted[index]);
+};
+const refsOk = () => {
+ const refs = turnRefs();
+ return !!refs && projectMatches() && sameRefs(refs, args.standbyRefs);
+};
+"""
+        if dot else ""
+    )
+    auth_scope = "args.dotTarget === true" if dot else "args.directProject"
+    complete_scope = "args.dotTarget === true" if dot else "args.project"
+    ready_refs = (
+        "if (matches().length || !refsOk()) return 'SURFACE_UNPROVEN';"
+        if dot else "const refs = turnRefs();\n if (matches().length || !refs || refs.length) return 'SURFACE_UNPROVEN';"
+    )
+    return _PROJECT_LINK_NORMALIZATION + """
 const visible = sel => [...document.querySelectorAll(sel)].filter(
  e => e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible');
 const composerSel = args.composer, sendSel = args.send;
-const nativeProjectDraft = args.project && args.directProject && args.nativeProjectSend;
-const directFreshSurface = nativeProjectDraft && args.reservedNewChat === true && args.directFreshSurface === true;
+const nativeProjectDraft = """ + native_draft + """;
+const directFreshSurface = """ + fresh_surface + """;
 const directProjectHome = href => typeof href === 'string' &&
   (href === args.projectHome || href === args.projectHome + '/');
 const visibleTextNode = node => node.getClientRects().length &&
@@ -170,13 +211,7 @@ const directProjectChat = () => {
  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) &&
    (args.url === canonical || args.url === base + '-ai-commerce/c/' + id);
 };
-const projectMatches = () => {
- if (!args.project) return true;
- if (!args.projectHome) return !!args.account_id;
- if (args.directProject && args.url === args.projectHome) return true;
- if (args.reservedNewChat) return args.directProject && directProjectChat();
- return projectSelection(args.projectHome);
-};
+""" + project_matches + """
 const accountMatches = () => {
  if (!args.account_id) return true;
  const accounts = document.querySelectorAll('[data-account-id]');
@@ -233,18 +268,18 @@ const turnRefs = () => {
  }
  return [...refs];
 };
-const inspect = (expectText = false) => {
+""" + refs_helper + """const inspect = (expectText = false) => {
  if (!sameDocument() || !sameRoute()) return 'TARGET_PAGE_CHANGED';
  if (!projectMatches()) return 'SURFACE_UNPROVEN';
  if (!accountMatches()) return 'ACCOUNT_UNPROVEN';
- if (args.directProject && authBlocked()) return 'PROJECT_AUTH_SURFACE';
+ if (""" + auth_scope + """ && authBlocked()) return 'PROJECT_AUTH_SURFACE';
  if (directFreshSurface) {
    if (document.readyState !== 'interactive' && document.readyState !== 'complete') return 'SURFACE_UNPROVEN';
    if (visible('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]').some(el => {
      const rect = el.getBoundingClientRect();
      return rect.width > 1 && rect.height > 1 && opaqueEnough(el);
    })) return 'SURFACE_UNPROVEN';
- } else if (surfaceBlocked() || (args.project && document.readyState !== 'complete')) {
+ } else if (surfaceBlocked() || (""" + complete_scope + """ && document.readyState !== 'complete')) {
    return 'SURFACE_UNPROVEN';
  }
  const boxes = visible(composerSel);
@@ -296,13 +331,16 @@ const inspect = (expectText = false) => {
 const readyProjectSend = () => {
  const result = inspect(true);
  if (typeof result === 'string') return result;
- const refs = turnRefs();
- if (matches().length || !refs || refs.length) return 'SURFACE_UNPROVEN';
+ """ + ready_refs + """
  if (!result.buttons.length) return 'SEND_BUTTON_ABSENT';
  const button = result.buttons[0];
  return sendBlock(button) || button;
 };
 """
+
+
+_GUARD = _guard_script()
+_DOT_GUARD = _guard_script(dot=True)
 _ARGS = {
     "composer": _COMPOSER, "send": _SEND, "stop": _STOP,
     "login": _LOGIN, "work": _WORK,
@@ -342,19 +380,25 @@ const competingText = el => {
 };
 """
 
-_CHECK = "(args) => { " + _GUARD + """
+_CHECK_BODY = """
  const result = inspect();
  if (typeof result === 'string') return result;
  if (matches().length) return 'OUTBOUND_ALREADY_PRESENT';
  return 'READY';
-}"""
-_INSERT_BODY = """
+"""
+_CHECK = "(args) => { " + _GUARD + _CHECK_BODY + "}"
+_DOT_CHECK = "(args) => { " + _DOT_GUARD + _CHECK_BODY + "}"
+
+
+def _insert_body(*, dot: bool = False) -> str:
+    refs_guard = "!refsOk()" if dot else "(args.project && !turnRefs())"
+    return """
  const result = inspect();
- if (typeof result === 'string' || matches().length || (args.project && !turnRefs())) return false;
+ if (typeof result === 'string' || matches().length || """ + refs_guard + """) return false;
  const box=result.box;
  box.focus();
  if (document.activeElement !== box || box.textContent !== '') return false;
- if (args.documentClock && (inspect().box !== box || matches().length || (args.project && !turnRefs()))) return false;
+ if (args.documentClock && (inspect().box !== box || matches().length || """ + refs_guard + """)) return false;
  const select=window.getSelection(), range=document.createRange();
  if(!select) return false;
  range.selectNodeContents(box); range.collapse(true);
@@ -367,17 +411,25 @@ _INSERT_BODY = """
  }));
  return equivalent(box, true);
 """
+
+
+_INSERT_BODY = _insert_body()
 _INSERT = "(args) => { " + _GUARD + _INSERT_BODY + "}"
-_READY = "(args) => { " + _GUARD + """
+_DOT_INSERT = "(args) => { " + _DOT_GUARD + _insert_body(dot=True) + "}"
+_READY_BODY = """
  if (nativeProjectDraft) return typeof readyProjectSend() !== 'string';
  const result=inspect(true);
  if(typeof result === 'string' || matches().length) return false;
  return result.buttons.length === 1 && sendEnabled(result.buttons[0]);
-}"""
-_PROJECT_NATIVE_READY_STATUS = "(args) => { " + _GUARD + """
+"""
+_READY = "(args) => { " + _GUARD + _READY_BODY + "}"
+_DOT_READY = "(args) => { " + _DOT_GUARD + _READY_BODY + "}"
+_PROJECT_NATIVE_READY_STATUS_BODY = """
  const result = readyProjectSend();
  return typeof result === 'string' ? result : 'READY';
-}"""
+"""
+_PROJECT_NATIVE_READY_STATUS = "(args) => { " + _GUARD + _PROJECT_NATIVE_READY_STATUS_BODY + "}"
+_DOT_NATIVE_READY_STATUS = "(args) => { " + _DOT_GUARD + _PROJECT_NATIVE_READY_STATUS_BODY + "}"
 _CLICK_BODY = """
  const result=inspect(true);
  if(typeof result === 'string' || matches().length ||
@@ -403,6 +455,10 @@ _PROJECT_NATIVE_BUTTON_BODY = """
 """
 _PROJECT_NATIVE_BUTTON = "(args) => { " + _GUARD + _PROJECT_NATIVE_BUTTON_BODY + "return validatedSend(); }"
 _PROJECT_NATIVE_BUTTON_CURRENT = "(button, args) => { " + _GUARD + _PROJECT_NATIVE_BUTTON_BODY + """
+ return validatedSend() === button;
+}"""
+_DOT_NATIVE_BUTTON = "(args) => { " + _DOT_GUARD + _PROJECT_NATIVE_BUTTON_BODY + "return validatedSend(); }"
+_DOT_NATIVE_BUTTON_CURRENT = "(button, args) => { " + _DOT_GUARD + _PROJECT_NATIVE_BUTTON_BODY + """
  return validatedSend() === button;
 }"""
 _PROJECT_AGY_ACTION = "(args) => { " + _GUARD + """
@@ -433,10 +489,35 @@ _PROVE = "(args) => { " + _GUARD + """
  }
  return found.length===1 && found[0].getClientRects().length > 0;
 }"""
-
-_PRE_STAGE_REFS = "(args) => { " + _GUARD + """
- return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
+_DOT_PROVE = "(args) => { " + _DOT_GUARD + """
+ if (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() || surfaceBlocked(true)) return false;
+ const found = matches();
+ if (found.length > 1) return 'AMBIGUOUS DOT TURN';
+ if (found.length !== 1 || !visible('main [data-message-author-role="user"]').includes(found[0]))
+   return false;
+ const turn = found[0];
+ if (!opaqueEnough(turn) || !equivalent(turn) ||
+     turn.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"],[inert],[hidden],[aria-hidden="true"],[data-message-author-role="assistant"]'))
+   return false;
+ const node = turn.closest('[data-message-id], [data-turn-id]');
+ if (!node || !node.closest('main') ||
+     [...node.querySelectorAll('[data-message-author-role]')].some(el => el !== turn))
+   return false;
+ const ids = ['data-message-id', 'data-turn-id'];
+ const refs = ids.map(attr => node.getAttribute(attr)).filter(ref => ref !== null);
+ if (!refs.length || !Array.isArray(args.priorRefs) || refs.some(ref => !/^[0-9a-zA-Z._-]{1,64}$/.test(ref) ||
+     args.priorRefs.includes(ref) || /^localui-[0-9a-f]{56}$/.test(ref))) return false;
+ const allOwners = turnNodes();
+ if (allOwners.length > 4096 || [...allOwners].some(el => el !== node &&
+     ids.some(attr => refs.includes(el.getAttribute(attr))))) return 'AMBIGUOUS DOT TURN';
+ return refs[0];
 }"""
+
+_PRE_STAGE_REFS_BODY = """
+ return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
+"""
+_PRE_STAGE_REFS = "(args) => { " + _GUARD + _PRE_STAGE_REFS_BODY + "}"
+_DOT_PRE_STAGE_REFS = "(args) => { " + _DOT_GUARD + _PRE_STAGE_REFS_BODY + "}"
 _PROJECT_RECOVERY_PROBE = "(args) => { " + _GUARD + """
  if (args.recoveryMode === 'blank') {
    if (!sameDocument() || location.href !== 'about:blank') return 'TARGET_PAGE_CHANGED';
@@ -1607,6 +1688,8 @@ class LocalUISendResult:
     chat_url: str | None = None
     assistant_decision: ProjectAssistantObservation | None = None
     assistant_research: ProjectAssistantObservation | None = None
+    dot_target_sha256: str | None = None
+    document: str | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -1695,6 +1778,19 @@ def _local_project_turn_ref(document: str, canonical_chat: str | None, payload_s
               else ("ai-commerce:project-local-ui-turn:v1", document, canonical_chat, payload_sha256))
     evidence = "\0".join(fields)
     return _LOCAL_UI_REF_PREFIX + hashlib.sha256(evidence.encode("ascii")).hexdigest()[:56]
+
+
+def _validate_dot_target_url(url: object, *, expected_sha256: str | None = None) -> str:
+    """Validate an exact bounded Dot URL against the pinned UTF-8 SHA-256."""
+    expected = _OWNER_DOT_URL_SHA256 if expected_sha256 is None else expected_sha256
+    if type(expected) is not str or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise ValueError("DOT_TARGET_INVALID")
+    if type(url) is not str or not url.isascii() or _DOT_URL.fullmatch(url) is None:
+        raise ValueError("DOT_TARGET_INVALID")
+    actual = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    if actual != expected:
+        raise ValueError("DOT_TARGET_DIGEST_MISMATCH")
+    return actual
 
 
 class LocalChromeDoorbellAdapter:
@@ -2729,6 +2825,427 @@ class LocalChromeDoorbellAdapter:
                     return LocalUISendResult("PROJECT_SEND_UNVERIFIED", staged=True)
                 record("T08_SEND_DISPATCH_WITNESSED")
                 return observe_turn(LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED, wait=True)
+        except Exception as exc:
+            code = str(exc)
+            if not isinstance(exc, ValueError) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
+                code = "PROJECT_CDP_UNAVAILABLE"
+            return LocalUISendResult(code, staged=possible_send)
+
+    def resolve_open_dot_target_url(
+        self,
+        *,
+        binding: ResolvedBinding,
+        revalidate: Callable[[], None],
+        browser=None,
+        expected_sha256: str | None = None,
+    ) -> tuple[str | None, str]:
+        """Derive the exact approved Dot URL from an already-open verified Chrome 9444 tab.
+
+        Read-only inventory only: never navigates, focuses, evaluates scripts on,
+        or closes any manual tab, and never logs or leaks any private URL.
+        """
+        if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
+                or not _is_windows() or not callable(revalidate)):
+            return None, "PROJECT_TARGET_UNVERIFIED"
+        expected = _OWNER_DOT_URL_SHA256 if expected_sha256 is None else expected_sha256
+        if type(expected) is not str or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+            return None, "DOT_TARGET_INVALID"
+        try:
+            revalidate()
+            connection = (nullcontext(browser) if browser is not None
+                          else self.inventory._browser(binding.cdp_endpoint))
+            with connection as attached:
+                contexts = list(attached.contexts)
+                if len(contexts) != 1:
+                    return None, "EXACT_CHAT_CONTEXT_AMBIGUOUS"
+                context = contexts[0]
+                pages = list(context.pages)
+                if len(pages) > 64:
+                    return None, "DOT_TARGET_AMBIGUOUS"
+                matches = []
+                for page in pages:
+                    url = getattr(page, "url", None)
+                    if (type(url) is str and url.isascii() and _DOT_URL.fullmatch(url) is not None
+                            and hashlib.sha256(url.encode("utf-8")).hexdigest() == expected):
+                        ctx_id, tgt_id, cdp_url = self._cdp_target_info(context, page)
+                        if cdp_url != url:
+                            return None, "DOT_TARGET_UNVERIFIED"
+                        matches.append((page, url, (ctx_id, tgt_id)))
+                if not matches:
+                    return None, "DOT_TARGET_NOT_FOUND"
+                if len(matches) != 1:
+                    return None, "DOT_TARGET_AMBIGUOUS"
+                matched_page, matched_url, matched_target = matches[0]
+                revalidate()
+                if (list(attached.contexts) != contexts
+                        or not any(candidate is matched_page for candidate in context.pages)
+                        or matched_page.url != matched_url):
+                    return None, "TARGET_PAGE_CHANGED"
+                ctx_id, tgt_id, cdp_url = self._cdp_target_info(context, matched_page)
+                if (ctx_id, tgt_id) != matched_target or cdp_url != matched_url:
+                    return None, "TARGET_PAGE_CHANGED"
+                return matched_url, "READY"
+        except Exception as exc:
+            code = str(exc)
+            if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
+                return None, code
+            return None, "PROJECT_CDP_UNAVAILABLE"
+
+    def dot_decision_ui(
+        self,
+        *,
+        binding: ResolvedBinding,
+        dot_url: str,
+        message: str,
+        revalidate: Callable[[], None],
+        capture: Callable[[LocalUISurface], None] | None = None,
+        before_open: Callable[[], None] | None = None,
+        before_stage: Callable[[], None] | None = None,
+        before_send: Callable[[], None] | None = None,
+        document: str | None = None,
+        prior_refs: tuple[str, ...] = (),
+        unavailable_documents: frozenset[str] = frozenset(),
+        reserved_payload_sha256: str | None = None,
+        note_step: Callable[[str], None] | None = None,
+        revalidate_connected: Callable[[], None] | None = None,
+        expected_dot_sha256: str | None = None,
+        _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
+        _attached_browser=None,
+        _owned_click: tuple[_FreshProjectTab, Callable[[float | None], None]] | None = None,
+    ) -> LocalUISendResult:
+        """Deliver one compact generic wake into one newly owned tab at the exact approved Dot URL."""
+        if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
+                or not _is_windows() or not self.allow_submit or not callable(revalidate)):
+            return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
+        try:
+            dot_sha256 = _validate_dot_target_url(dot_url, expected_sha256=expected_dot_sha256)
+        except ValueError as exc:
+            return LocalUISendResult(str(exc))
+        if (type(message) is not str or not message.isascii() or len(message) > 8192
+                or not message.startswith("[AI COMMERCE PROJECT DECISION WAKE]\n")):
+            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+        if (type(reserved_payload_sha256) is not str
+                or reserved_payload_sha256 != hashlib.sha256(message.encode("ascii")).hexdigest()):
+            return LocalUISendResult("PROJECT_PAYLOAD_CHANGED")
+        capture_mode = (
+            capture is not None and before_open is not None
+            and before_stage is None and before_send is None
+            and document is None and not prior_refs and _owned_click is None
+        )
+        send_mode = (
+            capture is None and before_open is None
+            and before_stage is not None and before_send is not None
+            and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
+            and type(prior_refs) is tuple and len(prior_refs) <= 8192
+            and all(type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None for ref in prior_refs)
+            and len(set(prior_refs)) == len(prior_refs)
+            and _attached_browser is not None and _owned_click is not None
+        )
+        if capture_mode == send_mode:
+            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+
+        args = {
+            **_ARGS,
+            "url": dot_url,
+            "text": message,
+            "project": False,
+            "dotTarget": True,
+            "nativeProjectSend": True,
+            "standbyRefs": list(prior_refs),
+            "priorRefs": list(prior_refs),
+        }
+        possible_send = False
+        check_connected = revalidate_connected or revalidate
+
+        def record(step: str) -> None:
+            if note_step is not None:
+                note_step(step)
+
+        try:
+            if _attached_browser is None:
+                revalidate()
+                record("T02_CDP_CONNECT_BEGIN")
+            else:
+                check_connected()
+            connection = (nullcontext(_attached_browser) if _attached_browser is not None
+                          else self.inventory._browser(binding.cdp_endpoint))
+            with connection as browser:
+                if _attached_browser is None:
+                    record("T02_CDP_CONNECTED")
+                if len(browser.contexts) != 1:
+                    return LocalUISendResult("EXACT_CHAT_CONTEXT_AMBIGUOUS")
+                context = browser.contexts[0]
+                fresh_page = None
+                fresh_target = None
+                pinned_page = (
+                    _owned_click[0].page
+                    if (_owned_click is not None and _attached_browser is browser and send_mode)
+                    else None
+                )
+                pinned_target = (
+                    (_owned_click[0].context_id, _owned_click[0].target_id)
+                    if pinned_page is not None else None
+                )
+                if send_mode and (pinned_page is None or _owned_click[0].document != document):
+                    return LocalUISendResult("TARGET_PAGE_CHANGED")
+
+                def dot_witness(page, *, post_send: bool = False):
+                    if browser.contexts != [context]:
+                        raise ValueError("PROJECT_POST_SEND_CONTEXT_CHANGED" if post_send else "TARGET_PAGE_CHANGED")
+                    if not any(candidate is page for candidate in context.pages):
+                        raise ValueError("PROJECT_POST_SEND_PAGE_MISSING" if post_send else "TARGET_PAGE_CHANGED")
+                    try:
+                        clock = page.evaluate(_DOCUMENT_CLOCK)
+                    except Exception as exc:
+                        if post_send:
+                            if browser.contexts != [context]:
+                                raise ValueError("PROJECT_POST_SEND_CONTEXT_CHANGED") from exc
+                            if not any(candidate is page for candidate in context.pages):
+                                raise ValueError("PROJECT_POST_SEND_PAGE_MISSING") from exc
+                            raise ValueError("PROJECT_CDP_UNAVAILABLE") from exc
+                        raise
+                    if type(clock) not in (float, int) or not 0 < clock < 2**53:
+                        raise ValueError("PROJECT_POST_SEND_CLOCK_UNPROVEN" if post_send else "TARGET_PAGE_CHANGED")
+                    try:
+                        ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, page, post_send=post_send)
+                    except ValueError:
+                        if post_send:
+                            if browser.contexts != [context]:
+                                raise ValueError("PROJECT_POST_SEND_CONTEXT_CHANGED") from None
+                            if not any(candidate is page for candidate in context.pages):
+                                raise ValueError("PROJECT_POST_SEND_PAGE_MISSING") from None
+                        raise
+                    expected_target = (fresh_target if fresh_page is page else
+                                       pinned_target if pinned_page is page else None)
+                    if expected_target is None or (ctx_id, tgt_id) != expected_target:
+                        raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED" if post_send else "TARGET_PAGE_CHANGED")
+                    current_url = page.url
+                    if (type(tgt_url) is not str or type(current_url) is not str
+                            or tgt_url != dot_url or current_url != dot_url
+                            or hashlib.sha256(tgt_url.encode("utf-8")).hexdigest() != dot_sha256
+                            or hashlib.sha256(current_url.encode("utf-8")).hexdigest() != dot_sha256):
+                        raise ValueError("PROJECT_POST_SEND_ROUTE_UNPROVEN" if post_send else "TARGET_PAGE_CHANGED")
+                    if browser.contexts != [context]:
+                        raise ValueError("PROJECT_POST_SEND_CONTEXT_CHANGED" if post_send else "TARGET_PAGE_CHANGED")
+                    if not any(candidate is page for candidate in context.pages):
+                        raise ValueError("PROJECT_POST_SEND_PAGE_MISSING" if post_send else "TARGET_PAGE_CHANGED")
+                    commitment = hashlib.sha256(
+                        f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")
+                    ).hexdigest()
+                    return commitment, clock
+
+                def map_check_hold(code: object) -> LocalUISendResult:
+                    if code in {
+                        "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
+                        "PROJECT_AUTH_SURFACE", "TARGET_PAGE_CHANGED", "OUTBOUND_ALREADY_PRESENT",
+                    }:
+                        return LocalUISendResult(code)
+                    return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+
+                if capture_mode:
+                    if _attached_browser is None:
+                        check_connected()
+                    if browser.contexts != [context]:
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    before_open()
+                    record("T03_OPENING_RESERVED")
+                    revalidate()
+                    if browser.contexts != [context]:
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    record("T03_PRE_OPEN_GUARD_OK")
+                    navigation_deadline = None
+                    if _fresh_tab is not None:
+                        previous_pages = tuple(context.pages)
+                        session = browser.new_browser_cdp_session()
+                        try:
+                            targets = self._project_targets(session)
+                            contexts_seen = {
+                                info.get("browserContextId") for info in targets.values()
+                                if info.get("type") == "page"
+                            }
+                            if not previous_pages or len(contexts_seen) != 1 or browser.contexts != [context]:
+                                return LocalUISendResult("EXACT_CHAT_CONTEXT_AMBIGUOUS")
+                            ctx_id, = contexts_seen
+                            tgt_id = self._background_blank(session, ctx_id, targets)
+                            fresh_target = (ctx_id, tgt_id)
+                            _fresh_tab(_FreshProjectTab(*fresh_target))
+                            record("T03_FRESH_TAB")
+                        finally:
+                            with suppress(Exception):
+                                session.detach()
+                        navigation_deadline = time.monotonic() + _PROJECT_NAVIGATION_MS / 1000
+                        page = self._project_target_page(context, previous_pages, fresh_target, navigation_deadline)
+                    else:
+                        page = context.new_page()
+                        record("T03_FRESH_TAB")
+                    revalidate()
+                    if (page.url != "about:blank"
+                            or not any(candidate is page for candidate in context.pages)
+                            or browser.contexts != [context]):
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    ctx_id, tgt_id, tgt_url = self._cdp_target_info(context, page)
+                    if tgt_url != "about:blank" or (
+                            fresh_target is not None and fresh_target != (ctx_id, tgt_id)):
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    fresh_target = (ctx_id, tgt_id)
+                    navigation_ms = _PROJECT_NAVIGATION_MS
+                    if navigation_deadline is not None:
+                        navigation_ms = int((navigation_deadline - time.monotonic()) * 1000)
+                        if navigation_ms <= 0:
+                            return LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
+                    record("T04_NAVIGATION_BEGIN")
+                    try:
+                        page.goto(dot_url, wait_until="domcontentloaded", timeout=navigation_ms)
+                        record("T04_NAVIGATION_RETURNED")
+                    except Exception as exc:
+                        if self._classify_navigation_failure(exc, browser) is not None:
+                            return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                        raise
+                    fresh_page = page
+                    identity, clock = dot_witness(page)
+                    if identity in unavailable_documents:
+                        return LocalUISendResult("PROJECT_SURFACE_UNVERIFIED")
+                    args["documentClock"] = clock
+                    check_connected()
+                    if dot_witness(page) != (identity, clock):
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    ready = page.evaluate(_DOT_CHECK, args)
+                    if ready == "SURFACE_UNPROVEN":
+                        deadline = time.monotonic() + _PROJECT_READY_SECONDS
+                        while ready == "SURFACE_UNPROVEN" and time.monotonic() < deadline:
+                            time.sleep(_PROJECT_POLL_SECONDS)
+                            check_connected()
+                            if dot_witness(page) != (identity, clock):
+                                return LocalUISendResult("TARGET_PAGE_CHANGED")
+                            ready = page.evaluate(_DOT_CHECK, args)
+                    if ready != "READY":
+                        return map_check_hold(ready)
+                    refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
+                    if (type(refs) is not list or len(refs) > 8192
+                            or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None for ref in refs)):
+                        return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
+                    prior = tuple(sorted(set(refs)))
+                    check_connected()
+                    if dot_witness(page) != (identity, clock):
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    record("T05_COMPOSER_READY")
+                    capture(LocalUISurface(identity, clock, prior))
+                    if _fresh_tab is not None:
+                        _fresh_tab(_FreshProjectTab(*fresh_target, identity, page))
+                    return LocalUISendResult("READY", dot_target_sha256=dot_sha256, document=identity)
+
+                # Send mode on the exact newly owned Dot tab.
+                page = pinned_page
+                identity, clock = dot_witness(page)
+                if identity != document or identity in unavailable_documents:
+                    return LocalUISendResult("TARGET_PAGE_CHANGED")
+                args["documentClock"] = clock
+
+                def guard(*, effect: bool = False) -> None:
+                    (revalidate if effect else check_connected)()
+                    if dot_witness(page) != (identity, clock):
+                        raise ValueError("TARGET_PAGE_CHANGED")
+
+                guard()
+                ready = page.evaluate(_DOT_CHECK, args)
+                if ready != "READY":
+                    return map_check_hold(ready)
+                current_refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
+                if (type(current_refs) is not list or len(current_refs) > 8192
+                        or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None for ref in current_refs)
+                        or tuple(sorted(set(current_refs))) != prior_refs):
+                    return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
+                before_stage()
+                guard(effect=True)
+                if page.evaluate(_DOT_INSERT, args) is not True:
+                    return LocalUISendResult("INSERT_BLOCKED")
+                record("T06_INSERTED")
+                record("FIXED_SETTLE_BEGIN")
+                time.sleep(_PROJECT_NATIVE_SETTLE_SECONDS)
+                record("FIXED_SETTLE_RETURNED")
+                try:
+                    page.wait_for_function(_DOT_READY, arg=args, timeout=_PROJECT_SEND_READY_MS, polling=100)
+                except Exception as exc:
+                    if not self._is_playwright_timeout(exc):
+                        raise
+                    try:
+                        if dot_witness(page) != (identity, clock):
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        status = page.evaluate(_DOT_NATIVE_READY_STATUS, args)
+                    except ValueError as err:
+                        code = str(err)
+                        return LocalUISendResult(code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code)
+                                                 else "PROJECT_CDP_UNAVAILABLE")
+                    except Exception:
+                        return LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
+                    return LocalUISendResult(status if type(status) is str and status in
+                                             _PROJECT_SEND_READINESS_FAILURES else "PROJECT_SEND_READY_TIMEOUT")
+                record("T07_SEND_ENABLED")
+                guard()
+                button = page.evaluate_handle(_DOT_NATIVE_BUTTON, args).as_element()
+                if button is None:
+                    return LocalUISendResult("SEND_BLOCKED")
+                before_send()
+                guard(effect=True)
+                if button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
+                    return LocalUISendResult("SEND_BLOCKED")
+                record("T08_CLICK_CALL")
+                possible_send = True
+                click_error = None
+                click_step = None
+                click_deadline = time.monotonic() + _PROJECT_USER_OBSERVE_SECONDS
+                _owned_click[1](click_deadline)
+                try:
+                    button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
+                except Exception as exc:
+                    click_error, click_step = self._native_click_failure(exc, browser)
+                if click_error is None:
+                    record("T08_CLICK_RETURNED")
+                else:
+                    record(click_step)
+                    if click_step == "T08_CLICK_DISCONNECTED":
+                        return LocalUISendResult("PROJECT_CDP_UNAVAILABLE", staged=True)
+
+                observed = None
+                previous = None
+                while time.monotonic() < click_deadline:
+                    revalidate()
+                    obs_identity, obs_clock = dot_witness(page, post_send=True)
+                    if (obs_identity, obs_clock) != (identity, clock):
+                        raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    proof = page.evaluate(_DOT_PROVE, args)
+                    if proof == "AMBIGUOUS DOT TURN":
+                        raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                    valid = (
+                        type(proof) is str
+                        and _UI_TURN_REF.fullmatch(proof) is not None
+                        and _LOCAL_UI_TURN_REF.fullmatch(proof) is None
+                        and proof not in prior_refs
+                    )
+                    if valid:
+                        revalidate()
+                        if dot_witness(page, post_send=True) != (identity, clock):
+                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                        if observed is not None and observed != proof:
+                            raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                        observed = proof
+                        if proof == previous and time.monotonic() < click_deadline:
+                            record("T10_EXACT_USER")
+                            return LocalUISendResult(
+                                LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,
+                                staged=True,
+                                turn_ref=proof,
+                                chat_url=None,
+                                dot_target_sha256=dot_sha256,
+                                document=identity,
+                            )
+                    previous = proof if valid else None
+                    remaining = click_deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(_PROJECT_POLL_SECONDS, remaining))
+                if click_error is not None:
+                    return LocalUISendResult(click_error, staged=True)
+                return LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=True)
         except Exception as exc:
             code = str(exc)
             if not isinstance(exc, ValueError) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):

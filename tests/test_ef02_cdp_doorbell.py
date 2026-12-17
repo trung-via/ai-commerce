@@ -5862,3 +5862,506 @@ def test_m00_a10_research_return_capture_bounds_mutual_exclusion_and_negative_ga
         assert res.code == expected_code, (label, res)
         assert res.assistant_research is None and res.assistant_decision is None, label
 
+
+def test_dot_target_url_validation_and_open_tab_resolution(monkeypatch):
+    from ai_commerce.remote.conversation_binding import _CHAT
+
+    assert doorbell._OWNER_DOT_URL_SHA256 == "e71dadc1a4ec2ebae7d7e58a77dfb1a13cb9e76b17f34636463af8dcd249febe"
+    fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    fake_digest = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    other_dot_url = f"https://chatgpt.com/dots/{'c' * 64}~{'d' * 32}"
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", fake_digest)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+
+    # _CHAT must stay strict and never accept Dot routes globally.
+    assert _CHAT.fullmatch(fake_dot_url) is None
+    assert doorbell._validate_dot_target_url(fake_dot_url) == fake_digest
+
+    with pytest.raises(ValueError, match="^DOT_TARGET_DIGEST_MISMATCH$") as exc_info:
+        doorbell._validate_dot_target_url(other_dot_url)
+    assert other_dot_url not in str(exc_info.value)
+
+    for bad_url in (
+        "",
+        " ",
+        fake_dot_url + "/",
+        fake_dot_url + "?ref=1",
+        fake_dot_url + "#top",
+        fake_dot_url.upper(),
+        " " + fake_dot_url,
+        f"https://chatgpt.com/dots/{'a' * 63}~{'b' * 32}",
+        f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 31}",
+        "https://chatgpt.com/c/00000000-0000-0000-0000-000000000001",
+        "https://chatgpt.com/g/g-p-6ae033d2225881919f3ef290406403b1/project",
+        fake_dot_url + "\u00e9",
+        None,
+    ):
+        with pytest.raises(ValueError, match="^DOT_TARGET_INVALID$") as bad_info:
+            doorbell._validate_dot_target_url(bad_url)
+        if isinstance(bad_url, str) and bad_url:
+            assert bad_url not in str(bad_info.value)
+
+    def make_tab(url: str, target_id: str, *, cdp_url: str | None = None):
+        def forbidden(*_a, **_k):
+            raise AssertionError("open-tab Dot resolution must be read-only and never mutate or evaluate manual tabs")
+
+        return SimpleNamespace(
+            url=url,
+            target_id=target_id,
+            cdp_url=url if cdp_url is None else cdp_url,
+            evaluate=forbidden,
+            goto=forbidden,
+            close=forbidden,
+        )
+
+    def make_browser(*page_lists):
+        contexts = []
+        for idx, pages in enumerate(page_lists, 1):
+            ctx_id = f"{idx:032x}"
+
+            def make_session(cid):
+                def new_cdp_session(page):
+                    info = {"type": "page", "targetId": page.target_id, "browserContextId": cid, "url": page.cdp_url}
+                    return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+                return new_cdp_session
+
+            contexts.append(SimpleNamespace(pages=list(pages), new_cdp_session=make_session(ctx_id)))
+        return SimpleNamespace(contexts=contexts)
+
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
+    binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
+
+    # Unique matching manual Dot tab alongside unrelated tabs resolves read-only.
+    manual = make_tab(fake_dot_url, "1" * 32)
+    unrelated = make_tab("https://chatgpt.com/c/00000000-0000-0000-0000-000000000001", "2" * 32)
+    other_dot = make_tab(other_dot_url, "3" * 32)
+    query_dot = make_tab(fake_dot_url + "?x=1", "4" * 32)
+    resolved, code = adapter.resolve_open_dot_target_url(
+        binding=binding, revalidate=lambda: None,
+        browser=make_browser([unrelated, other_dot, query_dot, manual]),
+    )
+    assert (resolved, code) == (fake_dot_url, "READY")
+
+    # Missing, wrong-digest, or query-only Dot tabs -> DOT_TARGET_NOT_FOUND.
+    assert adapter.resolve_open_dot_target_url(
+        binding=binding, revalidate=lambda: None,
+        browser=make_browser([unrelated, other_dot, query_dot]),
+    ) == (None, "DOT_TARGET_NOT_FOUND")
+
+    # Multiple matching Dot tabs -> DOT_TARGET_AMBIGUOUS.
+    assert adapter.resolve_open_dot_target_url(
+        binding=binding, revalidate=lambda: None,
+        browser=make_browser([manual, make_tab(fake_dot_url, "5" * 32)]),
+    ) == (None, "DOT_TARGET_AMBIGUOUS")
+
+    # Multiple browser contexts -> EXACT_CHAT_CONTEXT_AMBIGUOUS.
+    assert adapter.resolve_open_dot_target_url(
+        binding=binding, revalidate=lambda: None,
+        browser=make_browser([manual], [unrelated]),
+    ) == (None, "EXACT_CHAT_CONTEXT_AMBIGUOUS")
+
+    # CDP target URL disagreeing with page.url -> DOT_TARGET_UNVERIFIED.
+    spoofed = make_tab(fake_dot_url, "6" * 32, cdp_url=other_dot_url)
+    assert adapter.resolve_open_dot_target_url(
+        binding=binding, revalidate=lambda: None,
+        browser=make_browser([spoofed]),
+    ) == (None, "DOT_TARGET_UNVERIFIED")
+
+
+def test_dot_dom_guards_nonempty_history_and_strict_new_turn_proof():
+    fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    project_home = f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project"
+    for shared_script in (
+        doorbell._GUARD,
+        doorbell._INSERT_BODY,
+        doorbell._PROJECT_AGY_ACTION,
+        doorbell._CHECK,
+        doorbell._INSERT,
+        doorbell._READY,
+        doorbell._PROJECT_NATIVE_READY_STATUS,
+        doorbell._PROJECT_NATIVE_BUTTON,
+        doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
+        doorbell._PROVE,
+        doorbell._PRE_STAGE_REFS,
+    ):
+        for dot_token in ("sameRefs", "refsOk", "dotTarget", "AMBIGUOUS DOT TURN"):
+            assert dot_token not in shared_script
+
+    program = r"""
+const assertEq = (actual, expected, label) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected))
+    throw Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+};
+const check = eval(input.check);
+const refsFn = eval(input.refs);
+const insert = eval(input.insert);
+const ready = eval(input.ready);
+const nativeButton = eval(input.nativeButton);
+const nativeStatus = eval(input.nativeStatus);
+const prove = eval(input.prove);
+const projCheck = eval(input.projCheck);
+const projInsert = eval(input.projInsert);
+const projReady = eval(input.projReady);
+const projNativeStatus = eval(input.projNativeStatus);
+const projProve = eval(input.projProve);
+const projAgy = eval(input.projAgy);
+
+buttons = [button];
+editor.focus = () => { document.activeElement = editor; };
+document.createRange = () => ({selectNodeContents() {}, collapse() {}});
+globalThis.window = {getSelection: () => ({removeAllRanges() {}, addRange() {}})};
+document.execCommand = (cmd, _ui, text) => {
+  if (cmd !== 'insertText') return false;
+  editor.textContent = editor.innerText = text;
+  editor.childNodes = [{nodeType: 3, textContent: text}];
+  button.disabled = false;
+  return true;
+};
+
+// Empty prior history on Dot works cleanly and still requires fresh non-synthetic DOM ref.
+ids = [];
+roles = [];
+assertEq(check(args), 'READY', 'dot surface ready with empty prior history');
+assertEq(refsFn(args), [], 'empty dot prior inventory');
+assertEq(insert(args), true, 'insert succeeds on empty-history dot composer');
+assertEq(ready(args), true, 'ready succeeds on empty-history dot composer');
+assertEq(nativeStatus(args), 'READY', 'native status ready on empty-history dot');
+assertEq(nativeButton(args) === button, true, 'send button selected on empty-history dot');
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+button.disabled = true;
+const emptyFresh = candidate('dot-empty-fresh-1', null);
+roles = [emptyFresh];
+ids = [emptyFresh];
+assertEq(prove(args), 'dot-empty-fresh-1', 'fresh turn accepted on empty-history dot');
+
+// Existing fixed Dot thread has non-empty prior history.
+const prior1 = node('earlier message 1', {'data-message-id': 'dot-prior-1'});
+const prior2 = node('earlier message 2', {'data-turn-id': 'dot-prior-2'});
+ids = [prior1, prior2];
+roles = [prior1];
+
+assertEq(check(args), 'READY', 'dot surface ready with non-empty prior history');
+const snap = refsFn(args).sort();
+assertEq(snap, ['dot-prior-1', 'dot-prior-2'], 'prior inventory captured');
+args.standbyRefs = snap;
+args.priorRefs = snap;
+
+// Dot scripts fail closed when invoked with Project flags, missing dotTarget, or missing documentClock.
+for (const badArgs of [
+  {...args, project: true},
+  {...args, dotTarget: false},
+  {...args, documentClock: 0},
+]) {
+  assertEq(check(badArgs), 'SURFACE_UNPROVEN', 'dot check rejects forbidden authority');
+  assertEq(refsFn(badArgs), false, 'dot refs rejects forbidden authority');
+  assertEq(insert(badArgs), false, 'dot insert rejects forbidden authority');
+  assertEq(ready(badArgs), false, 'dot ready rejects forbidden authority');
+  assertEq(nativeStatus(badArgs), 'SURFACE_UNPROVEN', 'dot nativeStatus rejects forbidden authority');
+  assertEq(nativeButton(badArgs), null, 'dot nativeButton rejects forbidden authority');
+  assertEq(prove(badArgs), false, 'dot prove rejects forbidden authority');
+}
+
+// Auth, draft, active generation, redirect, and already-present payload are rejected.
+login = [prompt];
+assertEq(check(args), 'PROJECT_AUTH_SURFACE', 'login surface rejected');
+assertEq(projCheck(args), 'SURFACE_UNPROVEN', 'non-Dot check grants no Dot auth-surface authority');
+login = [];
+busy = [prompt];
+assertEq(check(args), 'GENERATION_ACTIVE', 'active generation rejected');
+busy = [];
+editor.textContent = 'existing draft';
+assertEq(check(args), 'DRAFT_PRESENT', 'existing draft rejected');
+editor.textContent = '';
+location.href = args.url + '/';
+assertEq(check(args), 'TARGET_PAGE_CHANGED', 'trailing slash rejected');
+location.href = args.url;
+
+// Insert and Send button readiness with matching prior history.
+assertEq(insert(args), true, 'insert succeeds on clean dot composer');
+assertEq(ready(args), true, 'ready succeeds when prior refs match standbyRefs');
+assertEq(nativeStatus(args), 'READY', 'native status ready');
+assertEq(nativeButton(args) === button, true, 'exact Send button selected');
+
+// Unexpected turn appearing before click invalidates readiness.
+ids.push(node('concurrent', {'data-message-id': 'dot-concurrent'}));
+assertEq(ready(args), false, 'drifted history blocks ready');
+assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'drifted history fails closed');
+ids.pop();
+assertEq(ready(args), true, 'restored standbyRefs ready again');
+
+// Project empty-history and AGY controls remain strict and reject generic/Dot authority.
+assertEq(projAgy({...args, action: 'stage', expires_ms: Date.now() + 60000}), false,
+         'project AGY action rejects Dot/non-project args');
+const prevUrl = location.href;
+location.href = input.projectHome;
+const projectSpoof = {
+  ...args,
+  url: input.projectHome,
+  projectHome: input.projectHome,
+  project: true,
+  directProject: true,
+  dotTarget: true,
+  action: 'stage',
+  expires_ms: Date.now() + 60000,
+};
+assertEq(projReady(projectSpoof), false, 'project ready rejects non-empty history even with dotTarget');
+assertEq(projNativeStatus(projectSpoof), 'SURFACE_UNPROVEN', 'project native status rejects non-empty history');
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+button.disabled = true;
+assertEq(projInsert(projectSpoof), false, 'project insert rejects non-empty history even with dotTarget');
+assertEq(projAgy(projectSpoof), false, 'project AGY stage rejects non-empty history even with dotTarget');
+location.href = prevUrl;
+
+// Clear composer after simulated send and test strict _DOT_PROVE negative/positive branches.
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+
+// 1. Old prior ref with matching text cannot close.
+const reusedPrior = candidate('dot-prior-1', null);
+roles = [prior1, reusedPrior];
+ids = [prior1, prior2, reusedPrior];
+assertEq(prove(args), false, 'prior ref excluded');
+
+// 2. Synthetic localui ref cannot close Dot.
+const synthetic = candidate('localui-' + 'a'.repeat(56), null);
+roles = [prior1, synthetic];
+ids = [prior1, prior2, synthetic];
+assertEq(prove(args), false, 'synthetic localui ref rejected');
+
+// 3. Text-only bubble without data-message-id / data-turn-id cannot close.
+const noRef = candidate(null, null);
+roles = [prior1, noRef];
+ids = [prior1, prior2];
+assertEq(prove(args), false, 'missing ref rejected');
+
+// 4. Duplicate matching turns report ambiguity on Dot, never on legacy _PROVE.
+const dup1 = candidate('dot-fresh-1', null);
+const dup2 = candidate('dot-fresh-2', null);
+roles = [prior1, dup1, dup2];
+ids = [prior1, prior2, dup1, dup2];
+assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'duplicate matching turns ambiguous');
+assertEq(projProve(args), false, 'non-Dot prove stays strict boolean false on duplicates');
+
+// 5. Fresh real DOM user turn ref succeeds on Dot even while main is busy streaming assistant reply,
+// while non-Dot _PROVE still blocks on main[aria-busy="true"].
+const good = candidate('dot-fresh-1', null);
+roles = [prior1, good];
+ids = [prior1, prior2, good];
+surfaceNodes.set('main[aria-busy="true"]', [main]);
+assertEq(prove(args), 'dot-fresh-1', 'exact fresh user turn ref accepted');
+assertEq(projProve(args), false, 'non-Dot prove ignores dotTarget readback bypass');
+surfaceNodes.delete('main[aria-busy="true"]');
+"""
+    _run_doorbell_dom(
+        program,
+        check=doorbell._DOT_CHECK,
+        refs=doorbell._DOT_PRE_STAGE_REFS,
+        insert=doorbell._DOT_INSERT,
+        ready=doorbell._DOT_READY,
+        nativeButton=doorbell._DOT_NATIVE_BUTTON,
+        nativeStatus=doorbell._DOT_NATIVE_READY_STATUS,
+        prove=doorbell._DOT_PROVE,
+        projCheck=doorbell._CHECK,
+        projInsert=doorbell._INSERT,
+        projReady=doorbell._READY,
+        projNativeStatus=doorbell._PROJECT_NATIVE_READY_STATUS,
+        projProve=doorbell._PROVE,
+        projAgy=doorbell._PROJECT_AGY_ACTION,
+        projectHome=project_home,
+        args={
+            **doorbell._ARGS,
+            "url": fake_dot_url,
+            "documentClock": 100,
+            "project": False,
+            "dotTarget": True,
+            "nativeProjectSend": True,
+            "standbyRefs": [],
+            "priorRefs": [],
+            "text": "[AI COMMERCE PROJECT DECISION WAKE]\nDot DOM fixture",
+        },
+    )
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "prior-ref-only", "synthetic-ref", "redirect", "login", "draft", "missing-send", "click-timeout",
+])
+def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservation(monkeypatch, case):
+    _, FakePlaywrightTimeoutError = _install_fake_playwright(monkeypatch)
+    fake_dot_url = f"https://chatgpt.com/dots/{'1' * 64}~{'2' * 32}"
+    fake_digest = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", fake_digest)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+
+    now = [0.0]
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(
+        monotonic=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    ))
+
+    context_id = "a" * 32
+    manual_target = "9" * 32
+    owned_target = "b" * 32
+
+    def forbidden_manual(*_a, **_k):
+        raise AssertionError("manual Dot tab must never be evaluated, navigated, or closed")
+
+    manual_tab = SimpleNamespace(
+        url=fake_dot_url, target_id=manual_target,
+        evaluate=forbidden_manual, goto=forbidden_manual, close=forbidden_manual,
+    )
+    events = []
+    clicks = []
+    prior_history = ["dot-old-1", "dot-old-2"]
+
+    class OwnedDotPage:
+        url = "about:blank"
+        target_id = owned_target
+        clock = 3100.0
+        staged_text = None
+        clicked = False
+
+        def goto(self, url, *, wait_until, timeout):
+            assert url == fake_dot_url and wait_until == "domcontentloaded"
+            events.append("goto")
+            self.url = "https://chatgpt.com/auth/login" if case == "redirect" else url
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._DOT_CHECK:
+                if case == "login":
+                    return "PROJECT_AUTH_SURFACE"
+                if case == "draft":
+                    return "DRAFT_PRESENT"
+                return "READY"
+            if script == doorbell._DOT_PRE_STAGE_REFS:
+                assert args["dotTarget"] is True and args["project"] is False
+                return list(prior_history)
+            if script == doorbell._DOT_INSERT:
+                assert args["standbyRefs"] == sorted(prior_history)
+                self.staged_text = args["text"]
+                events.append("insert")
+                return True
+            if script == doorbell._DOT_READY:
+                return case != "missing-send" and self.staged_text == args["text"]
+            if script == doorbell._DOT_NATIVE_READY_STATUS:
+                return "SEND_BUTTON_ABSENT"
+            if script == doorbell._DOT_PROVE:
+                assert args["dotTarget"] is True and args["priorRefs"] == sorted(prior_history)
+                if not self.clicked:
+                    return False
+                if case == "prior-ref-only":
+                    return "dot-old-1"
+                if case == "synthetic-ref":
+                    return doorbell._LOCAL_UI_REF_PREFIX + "f" * 56
+                if case == "click-timeout":
+                    return False
+                return "dot-turn-fresh-1"
+            raise AssertionError("unexpected script in OwnedDotPage")
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            if case == "missing-send":
+                raise FakePlaywrightTimeoutError("send button absent")
+            assert self.evaluate(script, arg) is True
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._DOT_NATIVE_BUTTON
+
+            class SendButton:
+                def evaluate(self, s, a):
+                    assert s == doorbell._DOT_NATIVE_BUTTON_CURRENT
+                    return owned_page.staged_text == a["text"]
+
+                def click(self, *, timeout):
+                    assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS
+                    clicks.append("click")
+                    owned_page.clicked = True
+                    if case == "click-timeout":
+                        raise FakePlaywrightTimeoutError("click timeout")
+
+            return SimpleNamespace(as_element=lambda: SendButton())
+
+    owned_page = OwnedDotPage()
+    pages = [manual_tab]
+
+    def new_cdp_session(page):
+        info = {"type": "page", "targetId": page.target_id, "browserContextId": context_id, "url": page.url}
+        return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=pages, new_cdp_session=new_cdp_session)
+
+    def new_browser_cdp_session():
+        def send(method, params=None):
+            if method == "Target.getBrowserContexts":
+                return {"browserContextIds": []}
+            if method == "Target.getTargets":
+                return {"targetInfos": [
+                    {"targetId": p.target_id, "type": "page", "browserContextId": context_id}
+                    for p in pages
+                ]}
+            if method == "Target.createTarget":
+                assert params == {"url": "about:blank", "background": True}
+                pages.append(owned_page)
+                return {"targetId": owned_target}
+            raise AssertionError(method)
+
+        return SimpleNamespace(send=send, detach=lambda: None)
+
+    browser = SimpleNamespace(
+        contexts=[context], new_browser_cdp_session=new_browser_cdp_session, is_connected=lambda: True,
+    )
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
+    binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
+    message = "[AI COMMERCE PROJECT DECISION WAKE]\n{\"decision_id\":\"1\"}\nNotify Dot"
+    payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
+    surfaces = []
+    fresh_tabs = []
+    click_deadlines = []
+
+    capture_res = adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=message, revalidate=lambda: None,
+        capture=surfaces.append, before_open=lambda: events.append("before_open"),
+        reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
+        _fresh_tab=fresh_tabs.append, _attached_browser=browser,
+    )
+    if case in ("redirect", "login", "draft"):
+        expected = {"redirect": "TARGET_PAGE_CHANGED", "login": "PROJECT_AUTH_SURFACE", "draft": "DRAFT_PRESENT"}[case]
+        assert capture_res == doorbell.LocalUISendResult(expected)
+        assert not clicks and not surfaces
+        return
+
+    assert capture_res.code == "READY"
+    assert capture_res.dot_target_sha256 == fake_digest
+    assert len(surfaces) == 1 and surfaces[0].prior_refs == tuple(sorted(prior_history))
+    assert fresh_tabs[-1].page is owned_page and fresh_tabs[-1].target_id == owned_target
+
+    send_res = adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=message, revalidate=lambda: None,
+        before_stage=lambda: events.append("before_stage"),
+        before_send=lambda: events.append("before_send"),
+        document=surfaces[0].document, prior_refs=surfaces[0].prior_refs,
+        reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
+        _attached_browser=browser, _owned_click=(fresh_tabs[-1], click_deadlines.append),
+    )
+    if case == "missing-send":
+        assert send_res == doorbell.LocalUISendResult("SEND_BUTTON_ABSENT", staged=False)
+        assert not clicks
+    elif case == "ok":
+        assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
+        assert send_res.staged is True and send_res.chat_url is None
+        assert send_res.turn_ref == "dot-turn-fresh-1"
+        assert send_res.dot_target_sha256 == fake_digest and send_res.document == surfaces[0].document
+        assert len(clicks) == 1 and len(click_deadlines) == 1
+        assert events.index("before_stage") < events.index("insert") < events.index("before_send")
+    elif case == "click-timeout":
+        assert send_res == doorbell.LocalUISendResult("PROJECT_NATIVE_CLICK_TIMEOUT", staged=True)
+        assert len(clicks) == 1
+    else:
+        assert send_res == doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=True)
+        assert len(clicks) == 1
+    assert manual_tab in pages and manual_tab.url == fake_dot_url
+
+
