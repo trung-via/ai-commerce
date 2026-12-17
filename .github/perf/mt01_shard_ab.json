@@ -1,0 +1,73 @@
+{
+  "source_sha": "a9a324e2955862683b052665dce7560699356501",
+  "plan_sha256": "4a42d59794b54c7af396b30220aeafc5ae72daa42deeb72d9f7dbbb6cff391fc",
+  "windows_run": 49938711216,
+  "chunks": [
+    {
+      "files": [
+        "src/ai_commerce/opportunity/trends/tests/test_m02.py",
+        "tests/test_a03_a04_integration.py",
+        "tests/test_a03_creative.py",
+        "tests/test_a03_upgrade_v11.py",
+        "tests/test_a04_media_operations.py",
+        "tests/test_a04_pulse_handoff.py",
+        "tests/test_a04_upgrade_v11.py",
+        "tests/test_a10_m01.py",
+        "tests/test_a10_m03.py",
+        "tests/test_a10_m04.py",
+        "tests/test_a10_m05.py",
+        "tests/test_a18_portfolio.py",
+        "tests/test_a18_portfolio_integration.py",
+        "tests/test_b0_3_attended_worker.py",
+        "tests/test_b0_4_operator.py",
+        "tests/test_b0_production_contracts.py",
+        "tests/test_b0_s3_custody_boundary.py",
+        "tests/test_b0_s3b_broker_readiness.py",
+        "tests/test_b0_s_trust_boundary.py",
+        "tests/test_b3_3_portfolio_review.py",
+        "tests/test_b3_4_operational_dashboard.py",
+        "tests/test_bq_01a_brief_causality.py",
+        "tests/test_bq_05a_pulse_studio_offline_bridge.py",
+        "tests/test_bq_05b1_broker_handoff.py",
+        "tests/test_bq_05b_effect_preflight.py",
+        "tests/test_bq_06a_behavioral_learning.py",
+        "tests/test_ef02_cdp_doorbell.py",
+        "tests/test_ef02_d3_github_artifact_authority.py",
+        "tests/test_ef02_d3_signed_origin_consent.py",
+        "tests/test_ef02_d3_two_grant_delivery.py",
+        "tests/test_ef02_d5_chrome_acquisition.py",
+        "tests/test_ef02_d5_local_handoff.py",
+        "tests/test_ef02_d5_local_wake_entry.py",
+        "tests/test_ef02_d5_local_wake_trigger.py",
+        "tests/test_ef02_d5_run_registration.py",
+        "tests/test_ef02_d5_wake_readiness_bootstrap.py",
+        "tests/test_ef02_d5_wake_readiness_cache.py",
+        "tests/test_ef02_d5_wake_readiness_flow.py",
+        "tests/test_ef02_plugin_selection_probe.py",
+        "tests/test_ef02_plugin_turn_cli.py"
+      ],
+      "count": 4795,
+      "ids_sha256": "b1c53df4b4ab8a536842547f313aeec4219a216d869aec000c0edebced618f4c"
+    },
+    {
+      "files": [
+        "tests/test_ef02_plugin_turn_evidence.py",
+        "tests/test_ef02_plugin_turn_handoff.py",
+        "tests/test_ef02_plugin_turn_send_once.py",
+        "tests/test_ef02_plugin_turn_stage_only.py",
+        "tests/test_ef02_plugin_turn_store.py",
+        "tests/test_ef02_wake_d1.py",
+        "tests/test_ef02_wake_d2.py",
+        "tests/test_hostops_d5_control.py",
+        "tests/test_hostops_ef02_attempt_reconcile_readonly.py",
+        "tests/test_hostops_personal.py",
+        "tests/test_hov01_observability.py",
+        "tests/test_production_orchestration.py",
+        "tests/test_wakehub_cdp_authenticated_turn.py",
+        "tests/test_wakehub_runtime.py"
+      ],
+      "count": 2812,
+      "ids_sha256": "7d3e95145546b6d4837ad6676dd7fbccb8fd888dadd718cddb7d3b4ba5416e21"
+    }
+  ]
+}
