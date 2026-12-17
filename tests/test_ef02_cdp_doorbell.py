@@ -6490,7 +6490,7 @@ for (const badArgs of [
 ]) {
   assertEq(check(badArgs), 'SURFACE_UNPROVEN', 'dot check rejects forbidden authority');
   assertEq(refsFn(badArgs), false, 'dot refs rejects forbidden authority');
-  assertEq(insert(badArgs), 'DOT_INSERT_PRECHECK_BLOCKED', 'dot insert rejects forbidden authority');
+  assertEq(insert(badArgs), 'DOT_INSERT_INITIAL_AUTHORITY', 'dot insert rejects forbidden authority');
   assertEq(ready(badArgs), false, 'dot ready rejects forbidden authority');
   assertEq(nativeStatus(badArgs), 'SURFACE_UNPROVEN', 'dot nativeStatus rejects forbidden authority');
   assertEq(nativeButton(badArgs), null, 'dot nativeButton rejects forbidden authority');
@@ -6511,7 +6511,7 @@ Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.docum
 document.readyState = 'interactive';
 assertEq(check(args), 'SURFACE_UNPROVEN', 'unready document rejected by check');
 assertEq(refsFn(args), false, 'unready document rejected by refs');
-assertEq(insert(args), 'DOT_INSERT_PRECHECK_BLOCKED', 'unready document rejected by insert');
+assertEq(insert(args), 'DOT_INSERT_INITIAL_NOT_READY', 'unready document rejected by insert');
 document.readyState = 'complete';
 
 // 4. Nested main topology & ambiguity guards (never globally relax main count).
@@ -6667,6 +6667,7 @@ const dupPriorHex = '09'.repeat(16);
 const dupPriorRow = makeRow({fullId: makeFullId(dupPriorHex), isSelf: true, textNodes: [txt(args.text)]});
 dom.messageList.appendChild(dupPriorRow.row);
 assertEq(check(args), 'OUTBOUND_ALREADY_PRESENT', 'preexisting matching owner row blocks preflight');
+assertEq(insert(args), 'DOT_INSERT_INITIAL_DUPLICATE', 'duplicate wins over changed inventory');
 dom.messageList.removeChild(dupPriorRow.row);
 
 // 8. Stage text, verify ready/button, post-stage negative checks, and history drift before click.
@@ -7028,7 +7029,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     fresh_ref = f"Sentinel_{'aa' * 16}"
     fresh_ref_2 = f"Sentinel_{'bb' * 16}"
     insert_failure_map = {
-        "insert-precheck": "DOT_INSERT_PRECHECK_BLOCKED",
+        "insert-precheck": "DOT_INSERT_INITIAL_INVENTORY_CHANGED",
         "insert-draft": "DOT_INSERT_UNEXPECTED_DRAFT",
         "insert-focus": "DOT_INSERT_FOCUS_IDENTITY_BLOCKED",
         "insert-selection": "DOT_INSERT_SELECTION_BLOCKED",
@@ -7492,6 +7493,17 @@ assertEq(ready(args), true, 'Send predicate becomes ready after guarded recovery
 assertEq(nativeStatus(args), 'READY', 'native Send status ready');
 assertEq(nativeButton(args) === dom.sendBtn, true, 'same native Send button selected');
 
+// A replacement is safe to refocus once; changes during that second focus still block.
+dom = buildTree();
+replacement = dom.makeEditor();
+dom.editor.addEventListener('focus', () => { dom.markdown.replaceChildren(replacement); });
+replacement.addEventListener('focus', () => {
+  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row during second focus'));
+});
+assertEq(insert(args), 'DOT_INSERT_AFTER_REFOCUS_INVENTORY_CHANGED', 'second focus inventory drift diagnosed');
+assertEq(commandCount, 0, 'second focus drift executes no insertion');
+assertEq(replacement.textContent, '', 'second focus drift leaves no draft');
+
 // Variant where framework autofocuses the replacement editor inside focus listener.
 dom = buildTree();
 replacement = dom.makeEditor();
@@ -7534,19 +7546,19 @@ assertEq(commandCount, 0, 'different owner executes zero commands');
 
 // 5. Focus-time doc/url/ref/generation/occlusion/auth/draft/attachment drift all rejected BEFORE write (0 commands).
 for (const [label, expectedCode, mutateOnFocus] of [
-  ['doc-clock-drift', 'DOT_INSERT_PRECHECK_BLOCKED', () => {
+  ['doc-clock-drift', 'DOT_INSERT_AFTER_FOCUS_DOCUMENT', () => {
     Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock + 1}, configurable: true});
   }],
-  ['url-drift', 'DOT_INSERT_PRECHECK_BLOCKED', () => { location.href = args.url + '/'; }],
-  ['ref-drift', 'DOT_INSERT_PRECHECK_BLOCKED', () => { dom.messageList.appendChild(makeRow('02'.repeat(16), 'new row')); }],
-  ['generation-active', 'DOT_INSERT_PRECHECK_BLOCKED', () => { dom.footer.appendChild(el('button', {'data-testid': 'stop-button'})); }],
-  ['auth-surface', 'DOT_INSERT_PRECHECK_BLOCKED', () => { body.appendChild(el('button', {'data-testid': 'login-button'})); }],
-  ['occluded-replacement', 'DOT_INSERT_PRECHECK_BLOCKED', () => {
+  ['url-drift', 'DOT_INSERT_AFTER_FOCUS_ROUTE', () => { location.href = args.url + '/'; }],
+  ['ref-drift', 'DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED', () => { dom.messageList.appendChild(makeRow('02'.repeat(16), 'new row')); }],
+  ['generation-active', 'DOT_INSERT_AFTER_FOCUS_GENERATION', () => { dom.footer.appendChild(el('button', {'data-testid': 'stop-button'})); }],
+  ['auth-surface', 'DOT_INSERT_AFTER_FOCUS_AUTH', () => { body.appendChild(el('button', {'data-testid': 'login-button'})); }],
+  ['occluded-replacement', 'DOT_INSERT_AFTER_FOCUS_EDITOR_BLOCKED', () => {
     const rep = dom.makeEditor();
     dom.markdown.replaceChildren(rep);
     hitOverride.set(rep, el('div'));
   }],
-  ['two-editors-ambiguous', 'DOT_INSERT_PRECHECK_BLOCKED', () => {
+  ['two-editors-ambiguous', 'DOT_INSERT_AFTER_FOCUS_EDITOR_COUNT', () => {
     dom.markdown.appendChild(dom.makeEditor());
   }],
   ['foreign-draft-on-replacement', 'DOT_INSERT_UNEXPECTED_DRAFT', () => {
@@ -7602,7 +7614,7 @@ assertEq(commandCount, 0, 'post-selection replacement executes zero commands');
 
 dom = buildTree();
 onSelectionChange = () => { dom.messageList.appendChild(makeRow('03'.repeat(16), 'late row')); };
-assertEq(insert(args), 'DOT_INSERT_PRECHECK_BLOCKED', 'post-selection ref drift blocked before write');
+assertEq(insert(args), 'DOT_INSERT_BEFORE_WRITE_INVENTORY_CHANGED', 'post-selection ref drift blocked before write');
 assertEq(commandCount, 0, 'post-selection ref drift executes zero commands');
 
 dom = buildTree();
