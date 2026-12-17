@@ -6344,8 +6344,11 @@ def test_dot_dom_guards_nonempty_history_and_strict_new_turn_proof():
     project_home = f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project"
 
     program = r"""
+const canon = v => (v && typeof v === 'object' && !Array.isArray(v))
+  ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])]))
+  : Array.isArray(v) ? v.map(canon) : v;
 const assertEq = (actual, expected, label) => {
-  if (JSON.stringify(actual) !== JSON.stringify(expected))
+  if (JSON.stringify(canon(actual)) !== JSON.stringify(canon(expected)))
     throw Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
 };
 const check = eval(input.check);
@@ -7258,8 +7261,11 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
 def test_dot_staging_dom_semantics_focus_recovery_classification_and_cleanup_probes():
     fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
     program = r"""
+const canon = v => (v && typeof v === 'object' && !Array.isArray(v))
+  ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])]))
+  : Array.isArray(v) ? v.map(canon) : v;
 const assertEq = (actual, expected, label) => {
-  if (JSON.stringify(actual) !== JSON.stringify(expected))
+  if (JSON.stringify(canon(actual)) !== JSON.stringify(canon(expected)))
     throw Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
 };
 const check = eval(input.check);
@@ -7866,3 +7872,652 @@ def test_dot_tab_cleanup_pins_owned_document_url_and_preserves_foreign_or_draft_
         assert closes == [] and steps == [] and owned in pages
     if manual_target not in ("", ) and case not in ("closed-last-page-survivor", "navigated-during-survivor"):
         assert manual in pages
+
+
+def _make_valid_a10_research_json(request_sha256: str, reservation_id: str, *, outcome: str = "NO_SUITABLE_OPPORTUNITY") -> str:
+    import json
+
+    payload = {
+        "schema_version": "A10ResearchResult.v1",
+        "request_sha256": request_sha256,
+        "reservation_id": reservation_id,
+        "outcome": outcome,
+        "sources": [
+            {
+                "source_key": "src1",
+                "url": "https://example.com/market-report",
+                "publisher": "Example Research",
+                "retrieved_at": "2026-12-15T10:00:00Z",
+                "published_at": "2026-12-10T00:00:00Z",
+                "excerpt": "Observed category volume flat across 30 days.",
+                "metric": "search_interest",
+                "metric_kind": "RELATIVE_INDEX",
+                "unit": "index_0_100",
+                "denominator": None,
+                "query_context": "desk organizer US 30d",
+                "geo": "US",
+                "locale": "en-US",
+                "timezone": "UTC",
+                "baseline_id": None,
+                "normalization_id": None,
+                "query_batch": None,
+                "relative_scale": [0, 100],
+                "window_kind": "INTERVAL",
+            }
+        ],
+        "candidates": [],
+        "selected_candidate_key": None,
+        "limitations": ["No candidate met comparable evidence threshold."],
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def test_dot_assistant_research_dom_observer_positive_and_negative_matrix():
+    fake_dot_url = f"https://chatgpt.com/dots/{'7' * 64}~{'8' * 32}"
+    req_sha = "c" * 64
+    res_id = "d" * 64
+    valid_json = _make_valid_a10_research_json(req_sha, res_id)
+    parsed_py, raw_py, sha_py = doorbell.parse_a10_research_assistant_response(
+        valid_json, expected_request_sha256=req_sha, expected_reservation_id=res_id,
+    )
+    assert parsed_py["outcome"] == "NO_SUITABLE_OPPORTUNITY"
+    assert len(sha_py) == 64 and raw_py.startswith(b"{")
+
+    program = r"""
+const canon = v => (v && typeof v === 'object' && !Array.isArray(v))
+  ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])]))
+  : Array.isArray(v) ? v.map(canon) : v;
+const assertEq = (actual, expected, label) => {
+  if (JSON.stringify(canon(actual)) !== JSON.stringify(canon(expected)))
+    throw Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+};
+const observe = eval(input.observe);
+const validJson = input.validJson;
+const makeFullId = (suffixHex, prefixA = '1'.repeat(32), prefixB = '2'.repeat(32)) =>
+  `${prefixA}~${prefixB}~CalpicoMessage~Sentinel_${suffixHex}`;
+
+const makeRow = ({
+  fullId, isSelf = true, dotMessage = false, textNodes = null,
+  extraRowAttrs = {}, extraBodyAttrs = {}, selectable = true,
+}) => {
+  const rowAttrs = {class: isSelf ? 'message-row self' : 'message-row', ...extraRowAttrs};
+  if (fullId !== null) rowAttrs['data-message-id'] = fullId;
+  if (dotMessage) rowAttrs['data-dot-message'] = '';
+  const bodyAttrs = {class: 'message-body', ...extraBodyAttrs};
+  if (fullId !== null) bodyAttrs['data-message-id'] = fullId;
+  const textAttrs = selectable ? {class: 'message-text', 'data-dot-selectable-message': 'true'} : {class: 'message-text'};
+  const msgText = el('div', textAttrs, textNodes ?? [txt('earlier')]);
+  const msgBody = el('div', bodyAttrs, [msgText]);
+  const row = el('article', rowAttrs, [msgBody]);
+  return {row, body: msgBody, textEl: msgText};
+};
+
+const makeFencedNodes = (jsonText, {lang = 'language-json', header = true, proseBefore = null, proseAfter = null, extraPre = false} = {}) => {
+  const nodes = [];
+  if (proseBefore) nodes.push(el('p', {}, [txt(proseBefore)]));
+  if (header) {
+    nodes.push(el('div', {class: 'code-block-header'}, [
+      el('span', {}, [txt('json')]),
+      el('button', {type: 'button'}, [txt('Copy code')]),
+    ]));
+  }
+  const codeAttrs = lang ? {class: lang} : {};
+  nodes.push(el('pre', {}, [el('code', codeAttrs, [txt(jsonText)])]));
+  if (extraPre) nodes.push(el('pre', {}, [el('code', {class: 'language-json'}, [txt('{}')])]));
+  if (proseAfter) nodes.push(el('p', {}, [txt(proseAfter)]));
+  return nodes;
+};
+
+const buildDotTree = ({accountId = 'acct-owner-1'} = {}) => {
+  body.replaceChildren();
+  hitOverride.clear();
+  if (accountId !== null) {
+    body.appendChild(el('div', {'data-account-id': accountId}));
+  }
+  const outerMain = el('main', {class: 'shell-main'});
+  const threadMain = el('main', {class: 'thread-pane', 'data-codex-composer-reference-drop-target': ''});
+  const messageList = el('div', {class: 'message-list'});
+  const composerWrap = el('div', {class: 'composer-wrap'});
+  const roleHost = el('div', {'data-role': 'composer-host'});
+  const markedRoot = el('div', {'data-codex-composer-root': '', 'data-dot-composer': ''});
+  const footer = el('div', {'data-composer-footer-responsive': '', 'data-composer-rows': '1'});
+  const markdown = el('div', {'data-composer-markdown': ''});
+  const editor = el('div', {contenteditable: 'true', role: 'textbox', 'aria-multiline': 'true'});
+  const sendBtn = el('button', {type: 'button', 'data-testid': 'send-button'});
+  sendBtn.disabled = true;
+  markdown.appendChild(editor);
+  footer.appendChild(markdown);
+  footer.appendChild(sendBtn);
+  markedRoot.appendChild(footer);
+  roleHost.appendChild(markedRoot);
+  composerWrap.appendChild(roleHost);
+  threadMain.appendChild(messageList);
+  threadMain.appendChild(composerWrap);
+  outerMain.appendChild(threadMain);
+  body.appendChild(outerMain);
+  return {outerMain, threadMain, messageList, footer, editor, sendBtn};
+};
+
+const priorSelfHex = '01'.repeat(16);
+const priorAsstHex = '02'.repeat(16);
+const userHex = '11'.repeat(16);
+const asstHex = '22'.repeat(16);
+const userFullId = makeFullId(userHex);
+const userRef = `Sentinel_${userHex}`;
+const asstRef = `Sentinel_${asstHex}`;
+
+const baseSetup = ({accountId = 'acct-owner-1'} = {}) => {
+  const dom = buildDotTree({accountId});
+  const p1 = makeRow({fullId: makeFullId(priorSelfHex), isSelf: true, textNodes: [txt('old user')]});
+  const p2 = makeRow({fullId: makeFullId(priorAsstHex), isSelf: false, dotMessage: true, textNodes: [txt(validJson)]});
+  const u1 = makeRow({fullId: userFullId, isSelf: true, textNodes: [txt(args.text)]});
+  dom.messageList.appendChild(p1.row);
+  dom.messageList.appendChild(p2.row);
+  dom.messageList.appendChild(u1.row);
+  return {dom, p1, p2, u1};
+};
+
+// 1. Stale/preexisting assistant message before userRow is NEVER accepted.
+let s = baseSetup();
+assertEq(observe(args), {status: 'NO_ASSISTANT_TURN', userRef}, 'preexisting json before user turn ignored');
+
+// 2. Positive: single fenced JSON code block with header + Copy button, no prose.
+const aFenced = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(aFenced.row);
+assertEq(observe(args), {
+  status: 'COMPLETE', text: validJson, userRef, assistantRef: asstRef,
+  directReply: false, replyToRef: null, authorEvidence: 'DOT_MESSAGE_MARKED',
+}, 'fenced json code block accepted');
+
+// 2b. Pinned expectedUserRef + explicit account_id match.
+assertEq(observe({...args, expectedUserRef: userRef, account_id: 'acct-owner-1'}), {
+  status: 'COMPLETE', text: validJson, userRef, assistantRef: asstRef,
+  directReply: false, replyToRef: null, authorEvidence: 'DOT_MESSAGE_MARKED',
+}, 'expectedUserRef + matching account_id accepted');
+
+// 3. Positive: direct reply (full CalpicoMessage ID) works EVEN across an intervening USER turn and unrelated directToOther reply!
+s = baseSetup();
+const intervening = makeRow({fullId: makeFullId('33'.repeat(16)), isSelf: true, textNodes: [txt('unrelated manual follow-up')]});
+const unrelatedOther = makeRow({
+  fullId: makeFullId('34'.repeat(16)), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-reply-to-message-id': makeFullId(priorSelfHex)},
+  textNodes: [txt('reply to older question')],
+});
+const aDirectFull = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-reply-to-message-id': userFullId},
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(intervening.row);
+s.dom.messageList.appendChild(unrelatedOther.row);
+s.dom.messageList.appendChild(aDirectFull.row);
+assertEq(observe({...args, expectedUserRef: userRef}), {
+  status: 'COMPLETE', text: validJson, userRef, assistantRef: asstRef,
+  directReply: true, replyToRef: userRef, authorEvidence: 'DOT_MESSAGE_MARKED',
+}, 'direct reply full ID survives intervening USER turn and unrelated directToOther');
+
+// 3b. Positive: direct reply with projected Sentinel_<32hex> attribute.
+aDirectFull.row.removeAttribute('data-reply-to-message-id');
+aDirectFull.row.setAttribute('data-in-reply-to', userRef);
+assertEq(observe({...args, expectedUserRef: userRef}).directReply, true, 'direct reply projected ref accepted');
+
+// 4. Positive: plain JSON object (including faithful auto-linked URL), literal unrendered fence, and inline <code>.
+s = baseSetup();
+const urlPart = 'https://example.com/market-report';
+const [beforeUrl, afterUrl] = validJson.split(urlPart);
+const aPlainLinked = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  textNodes: [
+    txt(beforeUrl),
+    el('a', {href: urlPart}, [txt(urlPart)], {display: 'inline'}),
+    txt(afterUrl),
+  ],
+});
+s.dom.messageList.appendChild(aPlainLinked.row);
+assertEq(observe(args).status, 'COMPLETE', 'plain json with faithful auto-linked url accepted');
+
+aPlainLinked.textEl.replaceChildren(txt('```json\n' + validJson + '\n```'));
+assertEq(observe(args).text, validJson, 'literal unrendered json fence accepted');
+
+aPlainLinked.textEl.replaceChildren(el('code', {class: 'language-json'}, [txt(validJson)]));
+assertEq(observe(args).text, validJson, 'single inline code json accepted');
+
+// 5. Negative: account mismatch / empty / conflicting [data-account-id].
+assertEq(observe({...args, account_id: 'acct-other'}), {status: 'ACCOUNT_UNPROVEN'}, 'wrong account_id rejected');
+const conflictAcct = el('div', {'data-account-id': 'acct-owner-2'});
+body.appendChild(conflictAcct);
+assertEq(observe(args), {status: 'ACCOUNT_UNPROVEN'}, 'conflicting data-account-id rejected even when account_id omitted');
+body.removeChild(conflictAcct);
+s = baseSetup({accountId: ''});
+assertEq(observe(args), {status: 'ACCOUNT_UNPROVEN'}, 'empty data-account-id rejected');
+
+// 6. Negative: auth surface, URL drift, clock drift.
+s = baseSetup();
+const loginBtn = el('button', {'data-testid': 'login-button'});
+body.appendChild(loginBtn);
+assertEq(observe(args), {status: 'PROJECT_AUTH_SURFACE'}, 'login surface rejected');
+body.removeChild(loginBtn);
+
+location.href = args.url + '/other';
+assertEq(observe(args), {status: 'TARGET_PAGE_CHANGED'}, 'route drift rejected');
+location.href = args.url;
+
+Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock + 1}, configurable: true});
+assertEq(observe(args), {status: 'TARGET_PAGE_CHANGED'}, 'clock drift rejected');
+Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock}, configurable: true});
+
+// 7. Negative: reordered history (priorRef appearing after userRow).
+s = baseSetup();
+s.dom.messageList.removeChild(s.p2.row);
+s.dom.messageList.appendChild(s.p2.row);
+assertEq(observe(args), {status: 'HISTORY_REORDERED', userRef}, 'prior ref reordered after user turn rejected');
+
+// 8. Negative: owner .self lookalike containing exact JSON/IDs is NEVER accepted as Mark D.
+s = baseSetup();
+const ownerLookalike = makeRow({
+  fullId: makeFullId('44'.repeat(16)), isSelf: true,
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(ownerLookalike.row);
+assertEq(observe({...args, expectedUserRef: userRef}), {status: 'NO_ASSISTANT_TURN', userRef}, 'owner lookalike ignored when pinned');
+assertEq(observe(args), {status: 'AMBIGUOUS_USER_TURN'}, 'extra fresh owner lookalike ambiguous when unpinned');
+
+// 9. Negative: non-self row missing [data-dot-message] OR contradictory author attr -> AUTHOR_UNVERIFIED.
+s = baseSetup();
+const noDotMarker = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: false,
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(noDotMarker.row);
+assertEq(observe(args), {status: 'AUTHOR_UNVERIFIED', userRef}, 'missing [data-dot-message] rejected');
+
+s = baseSetup();
+const contraAuthor = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-message-author-role': 'user'},
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(contraAuthor.row);
+assertEq(observe(args), {status: 'SURFACE_UNPROVEN'}, 'contradictory [data-dot-message] + user role rejected at inventory');
+
+s = baseSetup();
+const contraSender = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-sender-role': 'tool'},
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(contraSender.row);
+assertEq(observe(args), {status: 'AUTHOR_UNVERIFIED', userRef}, 'contradictory sender role rejected as AUTHOR_UNVERIFIED');
+
+// 10. Negative: malformed reply attr OR reply targeting wrong message with expected IDs -> REPLY_UNBOUND.
+s = baseSetup();
+const badReply = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-reply-to-message-id': 'not-a-valid-ref'},
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(badReply.row);
+assertEq(observe(args), {status: 'REPLY_UNBOUND', userRef}, 'malformed reply attr rejected');
+
+s = baseSetup();
+const wrongTargetReply = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-reply-to-message-id': makeFullId(priorSelfHex)},
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(wrongTargetReply.row);
+assertEq(observe(args), {status: 'REPLY_UNBOUND', userRef}, 'reply to wrong message mentioning expected IDs rejected');
+
+// 11. Negative: intervening USER turn before an unlinked Mark D reply -> INTERVENING_USER_TURN.
+s = baseSetup();
+const intervening2 = makeRow({fullId: makeFullId('55'.repeat(16)), isSelf: true, textNodes: [txt('manual question')]});
+const unlinkedAfter = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(intervening2.row);
+s.dom.messageList.appendChild(unlinkedAfter.row);
+assertEq(observe({...args, expectedUserRef: userRef}), {status: 'INTERVENING_USER_TURN', userRef}, 'unlinked reply after intervening USER turn rejected');
+
+// 12. Negative: duplicate direct replies and multiple unlinked Mark D replies -> AMBIGUOUS_ASSISTANT_TURN.
+s = baseSetup();
+const dup1 = makeRow({
+  fullId: makeFullId('61'.repeat(16)), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-reply-to-message-id': userFullId},
+  textNodes: makeFencedNodes(validJson),
+});
+const dup2 = makeRow({
+  fullId: makeFullId('62'.repeat(16)), isSelf: false, dotMessage: true,
+  extraRowAttrs: {'data-reply-to-message-id': userFullId},
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(dup1.row);
+s.dom.messageList.appendChild(dup2.row);
+assertEq(observe(args), {status: 'AMBIGUOUS_ASSISTANT_TURN', userRef}, 'duplicate direct replies rejected');
+
+s = baseSetup();
+const multi1 = makeRow({fullId: makeFullId('63'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt('Working on it...')]});
+const multi2 = makeRow({fullId: makeFullId('64'.repeat(16)), isSelf: false, dotMessage: true, textNodes: makeFencedNodes(validJson)});
+s.dom.messageList.appendChild(multi1.row);
+s.dom.messageList.appendChild(multi2.row);
+assertEq(observe(args), {status: 'AMBIGUOUS_ASSISTANT_TURN', userRef}, 'multiple unlinked assistant messages rejected');
+
+// 13. Negative: streaming, progressbar, stop button, uncertain finality, errors.
+s = baseSetup();
+const aOk = makeRow({fullId: makeFullId(asstHex), isSelf: false, dotMessage: true, textNodes: makeFencedNodes(validJson)});
+s.dom.messageList.appendChild(aOk.row);
+
+const stopBtn = el('button', {'data-testid': 'stop-button'});
+s.dom.footer.appendChild(stopBtn);
+assertEq(observe(args), {status: 'STREAMING', userRef}, 'active stop button -> STREAMING');
+s.dom.footer.removeChild(stopBtn);
+
+const prog = el('div', {role: 'progressbar'}, [txt('typing')]);
+s.dom.messageList.appendChild(prog);
+assertEq(observe(args), {status: 'STREAMING', userRef}, 'thread progressbar -> STREAMING');
+s.dom.messageList.removeChild(prog);
+
+aOk.row.setAttribute('data-is-streaming', 'true');
+assertEq(observe(args), {status: 'STREAMING', userRef}, 'row data-is-streaming -> STREAMING');
+aOk.row.removeAttribute('data-is-streaming');
+
+aOk.row.setAttribute('data-message-status', 'partial');
+assertEq(observe(args), {status: 'FINALITY_UNVERIFIED', userRef}, 'partial message status -> FINALITY_UNVERIFIED');
+aOk.row.removeAttribute('data-message-status');
+
+aOk.row.setAttribute('data-message-status', 'complete');
+assertEq(observe(args).status, 'COMPLETE', 'explicit complete status accepted');
+aOk.row.removeAttribute('data-message-status');
+
+aOk.row.setAttribute('data-message-status', 'error');
+assertEq(observe(args), {status: 'RESPONSE_ERROR', userRef}, 'row error status -> RESPONSE_ERROR');
+aOk.row.removeAttribute('data-message-status');
+
+const sendErr = el('div', {'data-testid': 'send-error'}, [txt('failed')]);
+s.dom.footer.appendChild(sendErr);
+assertEq(observe(args), {status: 'RESPONSE_ERROR', userRef}, 'thread send error -> RESPONSE_ERROR');
+s.dom.footer.removeChild(sendErr);
+
+// 14. Negative: prose + JSON, multiple <pre>, wrong language, hidden text, oversize.
+for (const [label, nodes, expectedStatus] of [
+  ['prose-before', makeFencedNodes(validJson, {proseBefore: 'Here is the JSON:'}), 'RESPONSE_INVALID'],
+  ['prose-after', makeFencedNodes(validJson, {proseAfter: 'Let me know!'}), 'RESPONSE_INVALID'],
+  ['two-pre-blocks', makeFencedNodes(validJson, {extraPre: true}), 'RESPONSE_INVALID'],
+  ['wrong-lang', makeFencedNodes(validJson, {lang: 'language-python'}), 'RESPONSE_INVALID'],
+  ['hidden-text', [
+    ...makeFencedNodes(validJson),
+    el('span', {}, [txt('secret')], {opacity: '0'}),
+  ], 'RESPONSE_INVALID'],
+]) {
+  aOk.textEl.replaceChildren(...nodes);
+  assertEq(observe(args), {status: expectedStatus, userRef}, `payload rejection ${label}`);
+}
+
+aOk.textEl.replaceChildren(...makeFencedNodes(validJson));
+assertEq(observe({...args, assistantMaxChars: 50}), {status: 'RESPONSE_TOO_LARGE', userRef}, 'oversize json rejected');
+"""
+    _run_dot_real_dom(
+        program,
+        observe=doorbell._DOT_ASSISTANT_RESEARCH,
+        validJson=valid_json,
+        args={
+            **doorbell._ARGS,
+            "url": fake_dot_url,
+            "documentClock": 900,
+            "project": False,
+            "dotTarget": True,
+            "nativeProjectSend": True,
+            "standbyRefs": [f"Sentinel_{'01' * 16}", f"Sentinel_{'02' * 16}"],
+            "priorRefs": [f"Sentinel_{'01' * 16}", f"Sentinel_{'02' * 16}"],
+            "expectedRequestSha256": req_sha,
+            "expectedReservationId": res_id,
+            "assistantMaxChars": 32768,
+            "text": "[AI COMMERCE PROJECT DECISION WAKE]\n{\"reservation_id\":\"" + res_id + "\"}\nA10 test",
+        },
+    )
+
+
+def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatch):
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0.0)
+    monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.2)
+
+    fake_dot_url = f"https://chatgpt.com/dots/{'9' * 64}~{'a' * 32}"
+    fake_digest = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", fake_digest)
+    binding = replace(BIND, route_id="decision-project", generation=1,
+                      chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
+
+    req_sha = "e" * 64
+    res_id = "f" * 64
+    msg = "[AI COMMERCE PROJECT DECISION WAKE]\n{\"request_sha256\":\"" + req_sha + "\"}\nDot A10 test"
+    msg_sha = hashlib.sha256(msg.encode("ascii")).hexdigest()
+    valid_json = _make_valid_a10_research_json(req_sha, res_id)
+    prior_ref = f"Sentinel_{'01' * 16}"
+    user_ref = f"Sentinel_{'22' * 16}"
+    asst_ref = f"Sentinel_{'33' * 16}"
+
+    ctx_id = "c" * 32
+    owned_tid = "1" * 32
+    manual_tid = "2" * 32
+    owned_clock = 1000.0
+    manual_clock = 2000.0
+    owned_doc = hashlib.sha256(f"{ctx_id}:{owned_tid}:{float(owned_clock).hex()}".encode("ascii")).hexdigest()
+    manual_doc = hashlib.sha256(f"{ctx_id}:{manual_tid}:{float(manual_clock).hex()}".encode("ascii")).hexdigest()
+
+    class FakeBtn:
+        def __init__(self, on_click):
+            self.on_click = on_click
+
+        def as_element(self):
+            return self
+
+        def evaluate(self, script, _args=None):
+            assert script == doorbell._DOT_NATIVE_BUTTON_CURRENT
+            return True
+
+        def click(self, timeout=None):
+            self.on_click()
+
+    class FakeDotPage:
+        def __init__(self, tid, url, clock, responses=None, *, forbidden=False):
+            self.target_id = tid
+            self.url = url
+            self.cdp_url = url
+            self.clock = clock
+            self.responses = list(responses or [])
+            self.forbidden = forbidden
+            self.clicked = 0
+            self.proves = 0
+            self.assistant_calls = 0
+
+        def evaluate(self, script, args=None):
+            if self.forbidden and script != doorbell._DOCUMENT_CLOCK:
+                raise AssertionError("manual tab must not be evaluated when owned tab exists")
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._DOT_CHECK:
+                return "READY"
+            if script == doorbell._DOT_PRE_STAGE_REFS:
+                return [prior_ref]
+            if script == doorbell._DOT_INSERT:
+                return "DOT_INSERT_STAGED_EXACT"
+            if script == doorbell._DOT_PROVE:
+                self.proves += 1
+                return user_ref
+            if script == doorbell._DOT_ASSISTANT_RESEARCH:
+                self.assistant_calls += 1
+                idx = min(self.assistant_calls - 1, len(self.responses) - 1)
+                return self.responses[idx]
+            raise AssertionError(f"unexpected script: {script[:40]}")
+
+        def wait_for_function(self, script, arg=None, timeout=None, polling=None):
+            assert script == doorbell._DOT_READY
+            return True
+
+        def evaluate_handle(self, script, args=None):
+            assert script == doorbell._DOT_NATIVE_BUTTON
+            return FakeBtn(lambda: setattr(self, "clicked", self.clicked + 1))
+
+    def make_browser(pages):
+        def new_cdp_session(page):
+            info = {"type": "page", "targetId": page.target_id, "browserContextId": ctx_id, "url": page.cdp_url}
+            return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+        context = SimpleNamespace(pages=pages, new_cdp_session=new_cdp_session)
+        return SimpleNamespace(contexts=[context], is_connected=lambda: True)
+
+    # 1. Send mode (A10): passes None click_deadline (no 45s timer!), persists witness BEFORE readback, returns PENDING.
+    events = []
+    deadlines = []
+    owned_pending = FakeDotPage(owned_tid, fake_dot_url, owned_clock, responses=[{"status": "NO_ASSISTANT_TURN", "userRef": user_ref}])
+    manual_tab = FakeDotPage(manual_tid, fake_dot_url, manual_clock, forbidden=True)
+    browser = make_browser([manual_tab, owned_pending])
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
+    tab = doorbell._FreshProjectTab(ctx_id, owned_tid, owned_doc, owned_pending, fake_dot_url)
+
+    def on_witness(ref):
+        events.append(("witness", ref, owned_pending.assistant_calls))
+
+    res_pending = adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        before_stage=lambda: events.append(("stage",)),
+        before_send=lambda: events.append(("send",)),
+        document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
+        on_user_turn_witnessed=on_witness, _attached_browser=browser,
+        _owned_click=(tab, deadlines.append),
+    )
+    assert res_pending.code == "A10_RESEARCH_RESPONSE_PENDING" and res_pending.staged is True
+    assert res_pending.turn_ref == user_ref and res_pending.assistant_research is None
+    assert deadlines == [None]  # NO 45s teardown timer for Dot A10!
+    assert events == [("stage",), ("send",), ("witness", user_ref, 0)]  # Witness persisted BEFORE assistant read!
+    assert owned_pending.clicked == 1
+
+    # 1b. Contrast: generic Dot (a10_research_return=None) STILL passes a 45s float deadline!
+    gen_deadlines = []
+    owned_generic = FakeDotPage(owned_tid, fake_dot_url, owned_clock)
+    gen_browser = make_browser([manual_tab, owned_generic])
+    gen_tab = doorbell._FreshProjectTab(ctx_id, owned_tid, owned_doc, owned_generic, fake_dot_url)
+    res_gen = adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        before_stage=lambda: None, before_send=lambda: None,
+        document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, _attached_browser=gen_browser,
+        _owned_click=(gen_tab, gen_deadlines.append),
+    )
+    assert res_gen.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED and res_gen.assistant_research is None
+    assert len(gen_deadlines) == 1 and isinstance(gen_deadlines[0], float)
+
+    # 2. Send mode complete -> DotAssistantObservation + unstable sample check.
+    complete_payload = {
+        "status": "COMPLETE", "text": valid_json, "userRef": user_ref,
+        "assistantRef": asst_ref, "directReply": True, "replyToRef": user_ref,
+        "authorEvidence": "DOT_MESSAGE_MARKED",
+    }
+    owned_ok = FakeDotPage(owned_tid, fake_dot_url, owned_clock, responses=[complete_payload, complete_payload])
+    ok_browser = make_browser([manual_tab, owned_ok])
+    ok_tab = doorbell._FreshProjectTab(ctx_id, owned_tid, owned_doc, owned_ok, fake_dot_url)
+    res_ok = adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        before_stage=lambda: None, before_send=lambda: None,
+        document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
+        _attached_browser=ok_browser, _owned_click=(ok_tab, lambda _d: None),
+    )
+    assert res_ok.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
+    obs = res_ok.assistant_research
+    assert type(obs) is doorbell.DotAssistantObservation
+    assert obs.verified_by_doorbell is True and obs.kind == "A10_RESEARCH"
+    assert obs.dot_target_sha256 == fake_digest and obs.document == owned_doc and obs.observed_document == owned_doc
+    assert obs.turn_ref == user_ref and obs.assistant_turn_ref == asst_ref
+    assert obs.direct_reply is True and obs.reply_to_turn_ref == user_ref
+    assert obs.author_evidence == "DOT_MESSAGE_MARKED" and obs.recovered_by_turn_ref is False
+
+    # Unstable repeat read rejected.
+    owned_unstable = FakeDotPage(
+        owned_tid, fake_dot_url, owned_clock,
+        responses=[complete_payload, {"status": "STREAMING", "userRef": user_ref}],
+    )
+    unstable_browser = make_browser([owned_unstable])
+    unstable_tab = doorbell._FreshProjectTab(ctx_id, owned_tid, owned_doc, owned_unstable, fake_dot_url)
+    res_unstable = adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        before_stage=lambda: None, before_send=lambda: None,
+        document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
+        _attached_browser=unstable_browser, _owned_click=(unstable_tab, lambda _d: None),
+    )
+    assert res_unstable.code == "A10_RESEARCH_RESPONSE_UNSTABLE" and res_unstable.assistant_research is None
+
+    # 3. Observe mode (strictly read-only, works with allow_submit=False):
+    ro_adapter = LocalChromeDoorbellAdapter(allow_submit=False, send_only=True)
+    # 3a. Owned tab coexists with manual tab -> captures owned tab, discovers & persists witness when expected_user_turn_ref is None.
+    captured_owned = []
+    persisted_refs = []
+    owned_rec = FakeDotPage(owned_tid, fake_dot_url, owned_clock, responses=[complete_payload, complete_payload])
+    rec_browser = make_browser([manual_tab, owned_rec])
+    resolved_url, resolved_code = ro_adapter.resolve_dot_reconcile_url(
+        binding=binding, revalidate=lambda: None, browser=rec_browser,
+        expected_sha256=fake_digest, document=owned_doc,
+    )
+    assert (resolved_url, resolved_code) == (fake_dot_url, "READY")
+    res_rec_owned = ro_adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        observe=True, document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
+        expected_user_turn_ref=None, on_user_turn_witnessed=persisted_refs.append,
+        _observed_owned_tab=captured_owned.append, _attached_browser=rec_browser,
+    )
+    assert res_rec_owned.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED
+    assert persisted_refs == [user_ref]
+    assert len(captured_owned) == 1 and captured_owned[0].document == owned_doc
+    assert res_rec_owned.assistant_research.recovered_by_turn_ref is False
+
+    # 3b. Owned tab disappeared/restarted WITHOUT persisted user_turn_ref -> FAILS CLOSED (never adopt by URL/payload alone!).
+    manual_only = FakeDotPage(manual_tid, fake_dot_url, manual_clock, responses=[complete_payload, complete_payload])
+    manual_only_browser = make_browser([manual_only])
+    res_missing = ro_adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        observe=True, document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
+        expected_user_turn_ref=None, _attached_browser=manual_only_browser,
+    )
+    assert res_missing.code == "PROJECT_POST_SEND_PAGE_MISSING" and res_missing.assistant_research is None
+    assert manual_only.assistant_calls == 0
+
+    # 3c. Owned tab disappeared/restarted WITH persisted user_turn_ref -> read-only recovery on exact frozen Dot route!
+    captured_manual = []
+    res_rec_ref = ro_adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        observe=True, document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
+        expected_user_turn_ref=user_ref, _observed_owned_tab=captured_manual.append,
+        _attached_browser=manual_only_browser,
+    )
+    assert res_rec_ref.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED
+    assert captured_manual == []  # Manual tab NEVER marked as owned tab for closing!
+    obs_rec = res_rec_ref.assistant_research
+    assert type(obs_rec) is doorbell.DotAssistantObservation
+    assert obs_rec.recovered_by_turn_ref is True
+    assert obs_rec.document == owned_doc and obs_rec.observed_document == manual_doc
+    assert obs_rec.turn_ref == user_ref
+
+    # 3d. Ambiguous multiple Dot tabs without owned doc match -> DOT_TARGET_AMBIGUOUS in both resolve & observe.
+    manual2 = FakeDotPage("3" * 32, fake_dot_url, 3000.0, responses=[complete_payload])
+    ambig_browser = make_browser([manual_only, manual2])
+    assert ro_adapter.resolve_dot_reconcile_url(
+        binding=binding, revalidate=lambda: None, browser=ambig_browser,
+        expected_sha256=fake_digest, document=owned_doc,
+    ) == (None, "DOT_TARGET_AMBIGUOUS")
+    res_ambig = ro_adapter.dot_decision_ui(
+        binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
+        observe=True, document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
+        expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
+        expected_user_turn_ref=user_ref, _attached_browser=ambig_browser,
+    )
+    assert res_ambig.code == "DOT_TARGET_AMBIGUOUS"
