@@ -59,6 +59,13 @@ _DOT_INSERT_FAILURE_STEPS = {
     "DOT_INSERT_READBACK_UNPROVEN": "T06_INSERT_READBACK_UNPROVEN",
 }
 _DOT_INSERT_FAILURE_CODES = frozenset(_DOT_INSERT_FAILURE_STEPS)
+_DOT_PREFLIGHT_INVENTORY_INVALID = "DOT_INVENTORY_PREFLIGHT_INVALID"
+_DOT_RECHECK_INVENTORY_HOLDS = frozenset({
+    "DOT_INVENTORY_RECHECK_INVALID",
+    "DOT_INVENTORY_RECHECK_GREW",
+    "DOT_INVENTORY_RECHECK_SHRANK",
+    "DOT_INVENTORY_RECHECK_REPLACED",
+})
 _PROJECT_NATIVE_SETTLE_SECONDS = 1.5
 _PROJECT_NATIVE_CLICK_MS = 10_000
 _PROJECT_USER_OBSERVE_SECONDS = 45
@@ -4657,7 +4664,7 @@ class LocalChromeDoorbellAdapter:
                             or len(set(refs)) != len(refs)
                             or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
                                    or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in refs)):
-                        return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
+                        return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_INVALID)
                     prior = tuple(sorted(refs))
                     check_connected()
                     if dot_witness(page) != (identity, clock):
@@ -4686,9 +4693,18 @@ class LocalChromeDoorbellAdapter:
                 if (type(current_refs) is not list or len(current_refs) > 8192
                         or len(set(current_refs)) != len(current_refs)
                         or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
-                               or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in current_refs)
-                        or tuple(sorted(current_refs)) != prior_refs):
-                    return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
+                               or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in current_refs)):
+                    return LocalUISendResult("DOT_INVENTORY_RECHECK_INVALID")
+                if tuple(sorted(current_refs)) != prior_refs:
+                    # Preserve the exact equality gate. Distinguish changes to a
+                    # proven inventory without retaining any turn IDs or content.
+                    current_set, prior_set = set(current_refs), set(prior_refs)
+                    reason = (
+                        "DOT_INVENTORY_RECHECK_GREW" if current_set > prior_set
+                        else "DOT_INVENTORY_RECHECK_SHRANK" if current_set < prior_set
+                        else "DOT_INVENTORY_RECHECK_REPLACED"
+                    )
+                    return LocalUISendResult(reason)
                 before_stage()
                 guard(effect=True)
                 record("T06_INSERT_CALL")

@@ -6989,7 +6989,7 @@ location.href = prevUrl;
 @pytest.mark.parametrize("case", [
     "ok", "ok-refocused", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
     "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
-    "drifted-prior-refs",
+    "drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs",
     "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
     "insert-rejected", "insert-unknown", "insert-readback",
     "insert-raw-boolean", "insert-exception", "insert-disconnected",
@@ -7065,8 +7065,16 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                 self.refs_calls += 1
                 if case == "duplicate-prior-refs":
                     return [prior_history[0], prior_history[0]]
-                if case == "drifted-prior-refs" and self.refs_calls > 1:
-                    return [*prior_history, f"Sentinel_{'cc' * 16}"]
+                if self.refs_calls > 1:
+                    new_ref = f"Sentinel_{'cc' * 16}"
+                    if case == "drifted-prior-refs":
+                        return [*prior_history, new_ref]
+                    if case == "shrunk-prior-refs":
+                        return prior_history[:1]
+                    if case == "replaced-prior-refs":
+                        return [prior_history[0], new_ref]
+                    if case == "invalid-recheck-refs":
+                        return False
                 return list(prior_history)
             if script == doorbell._DOT_INSERT:
                 assert args["standbyRefs"] == sorted(prior_history)
@@ -7180,7 +7188,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             "redirect": "TARGET_PAGE_CHANGED",
             "login": "PROJECT_AUTH_SURFACE",
             "draft": "DRAFT_PRESENT",
-            "duplicate-prior-refs": "EXACT_CHAT_TURN_INVENTORY_UNPROVEN",
+            "duplicate-prior-refs": "DOT_INVENTORY_PREFLIGHT_INVALID",
             "multi-context": "EXACT_CHAT_CONTEXT_AMBIGUOUS",
         }[case]
         assert capture_res == doorbell.LocalUISendResult(expected)
@@ -7211,9 +7219,15 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     if case == "unavailable-document":
         assert send_res == doorbell.LocalUISendResult("TARGET_PAGE_CHANGED", staged=False)
         assert not clicks and "before_stage" not in events and send_steps == []
-    elif case == "drifted-prior-refs":
-        assert send_res == doorbell.LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN", staged=False)
-        assert not clicks and "before_stage" not in events and send_steps == []
+    elif case in {"drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs"}:
+        expected_code = {
+            "drifted-prior-refs": "DOT_INVENTORY_RECHECK_GREW",
+            "shrunk-prior-refs": "DOT_INVENTORY_RECHECK_SHRANK",
+            "replaced-prior-refs": "DOT_INVENTORY_RECHECK_REPLACED",
+            "invalid-recheck-refs": "DOT_INVENTORY_RECHECK_INVALID",
+        }[case]
+        assert send_res == doorbell.LocalUISendResult(expected_code, staged=False)
+        assert not clicks and "before_stage" not in events and "before_send" not in events and send_steps == []
     elif case in insert_failure_map:
         expected_code = insert_failure_map[case]
         assert send_res == doorbell.LocalUISendResult(expected_code, staged=False)

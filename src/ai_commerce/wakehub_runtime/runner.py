@@ -13204,7 +13204,8 @@ _PROJECT_PREFLIGHT_HOLDS = frozenset({
     "PROJECT_PAYLOAD_CHANGED", "PROJECT_SURFACE_UNVERIFIED", "PROJECT_SURFACE_AMBIGUOUS",
     "PROJECT_FRESH_SURFACE_UNVERIFIED", "PROJECT_DRAFT_RECONCILE_REQUIRED",
     "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
-    "EXACT_CHAT_TURN_INVENTORY_UNPROVEN", "OUTBOUND_ALREADY_PRESENT",
+    "EXACT_CHAT_TURN_INVENTORY_UNPROVEN", cdp_doorbell._DOT_PREFLIGHT_INVENTORY_INVALID,
+    "OUTBOUND_ALREADY_PRESENT",
     *_DOT_PRE_ADMISSION_HOLDS, "PROJECT_AUTH_SURFACE",
     "SUPERVISOR_STOPPED", _LAUNCH_UNKNOWN, "CHROME_OBSERVATION_CHANGED",
     "CHROME_NOT_RUNNING_NATIVE_LAUNCH_CAPABILITY_REQUIRED", "CHROME_OWNER_UNPROVEN",
@@ -13239,6 +13240,7 @@ _PROJECT_WAKE_PHASE_OUTCOMES = {
     "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION",
                     *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES
                             | cdp_doorbell._DOT_INSERT_FAILURE_CODES
+                            | cdp_doorbell._DOT_RECHECK_INVENTORY_HOLDS
                             | _PROJECT_NATIVE_READBACK_FAILURES)),
     "READBACK": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION"),
     "TAB_CLOSE": ("WAIT_USER_RECEIPT", "WAIT_DRAFT", "WAIT_BROWSER", "PROBE_ERROR",
@@ -13283,6 +13285,10 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or not all(duration(ms) for ms in entry["elapsed_ms"].values())):
             return False
         steps = entry["elapsed_ms"]
+        # The Dot inventory recheck occurs before staging; its diagnostic
+        # cannot coexist with insert, click, or USER witness timing.
+        if entry["status"] in cdp_doorbell._DOT_RECHECK_INVENTORY_HOLDS and steps:
+            return False
         if ((phase == "TAB_CLOSE" and not steps.keys() <= set(_PROJECT_TAB_CLOSE_STEPS))
                 or (phase != "TAB_CLOSE" and steps.keys() & set(_PROJECT_TAB_CLOSE_STEPS))
                 or (phase != "PREFLIGHT" and steps.keys() & set(_PROJECT_PRE_OPEN_STEPS))
@@ -14000,6 +14006,7 @@ def _deliver_dot_wake(
                         elif not outcome.staged and (
                             outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES
                             or outcome.code in cdp_doorbell._DOT_INSERT_FAILURE_CODES
+                            or outcome.code in cdp_doorbell._DOT_RECHECK_INVENTORY_HOLDS
                         ):
                             status = outcome.code
                     finish(status)
@@ -14306,6 +14313,7 @@ def _deliver_dot_a10_research_wake(
                         elif not outcome.staged and (
                             outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES
                             or outcome.code in cdp_doorbell._DOT_INSERT_FAILURE_CODES
+                            or outcome.code in cdp_doorbell._DOT_RECHECK_INVENTORY_HOLDS
                         ):
                             status = outcome.code
                     finish(status)
