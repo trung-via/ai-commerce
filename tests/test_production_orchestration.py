@@ -4230,7 +4230,7 @@ def _m00_synthetic_research_payload(*, outcome="SELECT", selected="c_beta", stal
             "source_key": key,
             "url": f"https://example.org/synthetic/{key}",
             "publisher": "Synthetic Market Index",
-            "retrieved_at": "2026-12-13T12:00:00Z",
+            "retrieved_at": "2026-12-14T12:00:00Z",
             "published_at": "2026-12-13T00:00:00Z",
             "excerpt": f"Synthetic captured excerpt for {key}.",
             "metric": "search_interest",
@@ -4284,9 +4284,10 @@ def _m00_synthetic_research_payload(*, outcome="SELECT", selected="c_beta", stal
             "limitations": ["No suitable candidate found"],
         }
     beta_obs = (
-        [_obs("2026-11-01T00:00:00Z", 10), _obs("2026-11-10T00:00:00Z", 20), _obs("2026-11-20T00:00:00Z", 80)]
+        [_obs(f"2026-11-{day}T00:00:00Z", day) for day in (20, 22, 24)]
         if stale_selected
-        else [_obs("2026-12-08T00:00:00Z", 15), _obs("2026-12-10T00:00:00Z", 25), _obs("2026-12-12T00:00:00Z", 85)]
+        else [_obs(f"2026-12-{day:02}T00:00:00Z", value)
+              for day, value in enumerate([15, 20, 12, 19, 15, 13, 25, 30, 25, 45, 33, 27, 38, 31], 1)]
     )
     return {
         "outcome": "SELECT",
@@ -4326,6 +4327,12 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
     from ai_commerce.creative.store import CreativeStore
     from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
     from ai_commerce.production_runtime import attended_worker
+
+    from datetime import datetime as ReceiverTime
+    from ai_commerce.creative.intent import capture_intent
+
+    frozen = ReceiverTime.fromisoformat("2026-12-14T14:00:00+00:00")
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "_research_receiver_now", staticmethod(lambda: frozen))
 
     # 1) Read-only discovery on absent DB is idle and does not create DB.
     absent_prod = tmp_path / "absent-prod"
@@ -4379,7 +4386,30 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
     obs = _m00_mint_verified_research_observation(
         monkeypatch, request_sha256=req_sha, payload=_m00_synthetic_research_payload(selected="c_beta"),
     )
+    job = case["a10_state_dir"] / req["job_id"]
+    with monkeypatch.context() as early:
+        early.setattr(owner, "_research_receiver_now",
+                      lambda: ReceiverTime.fromisoformat("2026-12-13T23:59:59+00:00"))
+        with pytest.raises(OrchestrationError, match="A10_RESEARCH_ACCEPTANCE_TIME_INVALID"):
+            owner.accept_a10_research_result(req_sha, observation=obs)
+    assert not (job / "research_receipt.json").exists()
+    with monkeypatch.context() as crash:
+        def interrupt(*args):
+            raise RuntimeError("after files")
+        crash.setattr(owner, "_journal", interrupt)
+        with pytest.raises(RuntimeError, match="after files"):
+            owner.accept_a10_research_result(req_sha, observation=obs)
+    orphan = (job / "research_receipt.json").read_bytes()
+    frozen = ReceiverTime.fromisoformat("2026-12-14T13:59:59+00:00")
+    with pytest.raises(OrchestrationError, match="A10_RESEARCH_ACCEPTANCE_TIME_INVALID"):
+        owner.accept_a10_research_result(req_sha, observation=obs)
+    assert owner.inspect_a10_research(req_sha) is None
+    frozen = ReceiverTime.fromisoformat("2026-12-15T14:00:00+00:00")
     receipt, dup1 = owner.accept_a10_research_result(req_sha, observation=obs)
+    assert receipt["accepted_at"] == "2026-12-14T14:00:00Z"
+    assert (job / "research_receipt.json").read_bytes() == orphan
+    assert owner.inspect_a10_research(req_sha) == (receipt, obs.assistant_bytes)
+    frozen = ReceiverTime.fromisoformat("2027-01-15T00:00:00+00:00")
     assert dup1 is False and receipt["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
     # Idempotent replay on identical bytes succeeds; conflicting bytes are rejected!
     receipt2, dup2 = owner.accept_a10_research_result(req_sha, observation=obs)
@@ -4399,17 +4429,76 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
     assert prod_res["brief"]["opportunity_bridge"]["proposal"]["topic"] == "synthetic ceramic pour over dripper"
     assert dispatch_res is not None and dispatch_res.status == "SUCCESS"
     store = CreativeStore(case["state_dir"] / "creative")
-    assert store.load_brief(prod_res["brief_sha256"]) == prod_res["brief"]
+    saved = store.load_brief(prod_res["brief_sha256"])
+    assert saved == prod_res["brief"]
+    selected = saved["opportunity_bridge"]["proposal"]
+    assert selected["as_of"] == receipt["accepted_at"]
+    assert selected["trend"]["status"] == "GROWING"
+    assert {s["freshness"] for s in selected["signal_evidence"]} == {"FRESH", "STALE"}
+    assert not selected["audience_insights"] and saved["product_ref"] is saved["cta"] is None
+    assert saved["research_context"]["candidate_key"] == "c_beta"
+    assert saved["research_context"]["sources"] == json.loads(obs.assistant_bytes)["sources"]
+    intent = capture_intent(saved)
+    assert "Synthetic home coffee ritual interest" in intent.raw_text
+    assert "Seasonal holiday spike possible" in intent.raw_text
+    assert "Synthetic desk organization interest" not in intent.raw_text
+    assert "https://example.org/synthetic/s_beta" in intent.raw_text
+    assert json.loads((job / "research_manifest.json").read_bytes())["as_of"] == req["as_of"]
 
     # Later caller reentry reuses exact accepted A10 + A03 receipt (no second research dispatch) and proceeds to A03/A04.
     reentry = attended_worker.run_local_production_journey(**journey_kwargs)
     assert reentry["stage"] == "A04_PREPARED" and reentry["status"] == "SOURCE_HANDOFF_VERIFIED"
     assert reentry["a03_brief_digest"] == prod_res["brief_sha256"]
 
+    from ai_commerce.core.provenance import canonical_bytes as encode
+    from ai_commerce.opportunity.core.models import OpportunityError, make_opportunity_decision
+    from ai_commerce.opportunity.signals import SignalLedger
+    mappings = prod_res["decision"]["provenance"]["research_receipt"]["candidate_mappings"]
+    swapped = {key: dict(entry) for key, entry in mappings.items()}
+    for key in ("import_id", "series_id", "proposal_id", "proposal_sha256"):
+        swapped["c_beta"][key], swapped["c_alpha"][key] = swapped["c_alpha"][key], swapped["c_beta"][key]
+    context = dict(request=req, request_sha256=req_sha, research_receipt=receipt, response_bytes=obs.assistant_bytes,
+                   manifest=json.loads((job / "research_manifest.json").read_bytes()), candidate_mappings=swapped,
+                   signal_ledger=SignalLedger(job / "signals.sqlite"))
+    with pytest.raises(OpportunityError, match="M00_DECISION_CONFLICT"):
+        make_opportunity_decision(actor="BRAIN", proposals=prod_res["proposals"], job_id=req["job_id"],
+                                  manifest_sha256=prod_res["manifest_sha256"], source_sha=req["source_sha"],
+                                  research_context=context)
+    (job / "research_response.json").write_bytes(diff_obs.assistant_bytes)
+    with pytest.raises(OrchestrationError, match="A10_RESEARCH_RECEIPT_TAMPERED"):
+        owner.inspect_a10_research(req_sha)
+    (job / "research_response.json").write_bytes(obs.assistant_bytes)
+    for field in ("prompt", "research_context"):
+        forged = json.loads(encode(prod_res))
+        brief = forged["brief"]
+        if field == "prompt":
+            brief[field] = "Rewritten prompt"
+        else:
+            brief[field]["candidate_key"] = "c_alpha"
+        brief["brief_id"] = "brief:a10:" + bytes_digest(encode(brief))
+        raw = encode(brief) + b"\n"
+        forged.update(brief_sha256=bytes_digest(encode(brief)), brief_bytes_sha256=bytes_digest(raw))
+        forged["event_id"] = "a10event-" + bytes_digest(encode({k: v for k, v in forged.items() if k != "event_id"}))
+        path = job / (forged["event_id"] + ".json")
+        path.write_bytes(encode(forged) + b"\n")
+        (job / "brief.json").write_bytes(raw)
+        with pytest.raises(OrchestrationError, match="M05_INPUT_BINDING"):
+            owner._producer(forged, path, job / "brief.json")
+        (job / "brief.json").write_bytes(encode(saved) + b"\n")
+
+    frozen = ReceiverTime.fromisoformat("2026-12-14T14:00:00+00:00")
+    invalid_timeline = _m00_synthetic_research_payload()
+    invalid_timeline["sources"][0]["retrieved_at"] = "2026-12-14T15:00:00Z"
+    legacy = _m00_synthetic_research_payload(selected="c_alpha")
+    for source in legacy["sources"]:
+        source["retrieved_at"] = "2026-12-13T12:00:00Z"
     # 3) AC4: Ineligible selected candidate -> WAIT / M00_DECISION_CONFLICT, NO A03.
     #    NO_SUITABLE_OPPORTUNITY -> terminal COMPLETE, NO A03.
     #    INSUFFICIENT_EVIDENCE -> distinct WAIT / M00_INSUFFICIENT_EVIDENCE, NO A03.
     for label, payload, exp_status, exp_reason in (
+        ("legacy", legacy, "COMPLETE", "A03_BRIEF_CREATED"),
+        ("future-source", invalid_timeline, "WAIT", "M00_DECISION_CONFLICT"),
+        ("delayed", _m00_synthetic_research_payload(), "WAIT", "M00_DECISION_CONFLICT"),
         ("stale-selected", _m00_synthetic_research_payload(stale_selected=True), "WAIT", "M00_DECISION_CONFLICT"),
         ("no-suitable", _m00_synthetic_research_payload(outcome="NO_SUITABLE_OPPORTUNITY"), "COMPLETE", "NO_SUITABLE_OPPORTUNITY"),
         ("insufficient", _m00_synthetic_research_payload(outcome="INSUFFICIENT_EVIDENCE"), "WAIT", "M00_INSUFFICIENT_EVIDENCE"),
@@ -4430,10 +4519,35 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
         assert w["status"] == "WAIT" and w["reason"] == "M00_RESEARCH_PENDING"
         rsha = w["research_request_sha256"]
         obs_sub = _m00_mint_verified_research_observation(monkeypatch, request_sha256=rsha, payload=payload)
-        sub_owner.accept_a10_research_result(rsha, observation=obs_sub)
+        if label == "legacy":
+            from ai_commerce.opportunity.core.models import make_a10_research_receipt
+            folder = sub_a10 / grant.job_id
+            response_path = folder / "research_response.json"
+            old = make_a10_research_receipt(
+                request_sha256=rsha, journey_id=grant.journey_id, cycle_id=grant.cycle_id,
+                job_id=grant.job_id, source_sha=grant.source_sha, authorization_ref=grant.authorization_ref,
+                reservation_id=obs_sub.reservation_id, response_bytes=obs_sub.assistant_bytes,
+                response_ref=str(response_path), local_correlation={k: getattr(obs_sub, k) for k in
+                    ("document", "turn_ref", "chat_url", "assistant_sha256", "reservation_id")})
+            response_path.write_bytes(obs_sub.assistant_bytes)
+            (folder / "research_receipt.json").write_bytes(encode(old) + b"\n")
+        with monkeypatch.context() as delayed:
+            if label == "delayed":
+                delayed.setattr(sub_owner, "_research_receiver_now",
+                                lambda: ReceiverTime.fromisoformat("2026-12-22T14:00:00+00:00"))
+            accepted, duplicate = sub_owner.accept_a10_research_result(rsha, observation=obs_sub)
+        assert not duplicate and sub_owner.inspect_a10_research(rsha) == (accepted, obs_sub.assistant_bytes)
         p_out, d_out = sub_owner.continue_a10_research(rsha)
         assert (p_out["status"], p_out["reason"]) == (exp_status, exp_reason), (label, p_out)
-        assert d_out is None and not (sub_state / "creative").exists(), label
+        if label == "legacy":
+            assert accepted == old and "accepted_at" not in old
+            assert sub_owner.accept_a10_research_result(rsha, observation=obs_sub) == (old, True)
+            assert "research_context" not in p_out["brief"]
+            assert p_out["brief"]["prompt"] == p_out["brief"]["objective"]
+            assert all(h["rule"]["version"] == "median-baseline-delta.v1" for h in p_out["hypotheses"])
+            assert sub_owner.continue_a10_research(rsha)[0] == p_out
+        else:
+            assert d_out is None and not (sub_state / "creative").exists(), label
 
     # 4) AC8: Downstream A03 UNKNOWN preserves committed A10 producer success; resume_local reconciles without new attempt.
     ac8_state = tmp_path / "ac8-prod"

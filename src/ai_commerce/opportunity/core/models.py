@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from threading import Thread
@@ -1001,6 +1002,11 @@ def _bounded_native_codex(argv, *, input, cwd, codex_home, shell, timeout, max_b
             completed.put(("stdin", exc))
 
     deadline = time.monotonic() + timeout
+
+    def remaining_timeout():
+        # Floating-point deadline arithmetic can round up past the original budget.
+        return max(0, min(timeout, deadline - time.monotonic()))
+
     with _launch_native_codex(argv, cwd=cwd, env=env) as process:
         workers = [Thread(target=drain, args=(name, getattr(process, name)), daemon=True)
                    for name in ("stdout", "stderr")]
@@ -1010,13 +1016,13 @@ def _bounded_native_codex(argv, *, input, cwd, codex_home, shell, timeout, max_b
         outputs = {}
         for _ in workers:
             try:
-                name, raw = completed.get(timeout=max(0, deadline - time.monotonic()))
+                name, raw = completed.get(timeout=remaining_timeout())
             except queue.Empty:
                 raise subprocess.TimeoutExpired(argv, timeout) from None
             if isinstance(raw, Exception):
                 raise raw
             outputs[name] = raw
-        returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
+        returncode = process.wait(timeout=remaining_timeout())
     return subprocess.CompletedProcess(argv, returncode, outputs["stdout"], outputs["stderr"])
 
 
@@ -1480,14 +1486,19 @@ class A10OpportunityDecision(TypedDict):
 
 
 def opportunity_policy_scores(proposals: list[dict]) -> list[dict]:
+    return _policy_scores(proposals, verified_research=False)
+
+
+def _policy_scores(proposals: list[dict], *, verified_research: bool) -> list[dict]:
     """A10EligibleFallback.v1: fresh, comparable GROWING/STABLE trend only.
 
-    All M02 conditions, unavailable/stale/future observations, manual inputs and
-    creative overrides disqualify automatic selection. Rights remain unknown;
+    Only receipt-verified M00 comparisons may use historical baseline data.
+    Manual inputs and creative overrides disqualify automatic selection. Rights remain unknown;
     this policy authorizes a local creative brief only. Score is a policy rank,
     never probability of demand or business value. Ties use immutable proposal ID.
     """
     from ..proposals.planning import validate_proposal
+    from ..trends.schemas import M00_RULE_VERSION
 
     require(isinstance(proposals, list) and len(proposals) <= 32, "DECISION_PROPOSALS_INVALID")
     scores, seen = [], set()
@@ -1497,9 +1508,18 @@ def opportunity_policy_scores(proposals: list[dict]) -> list[dict]:
         require(pid not in seen, "DECISION_DUPLICATE_PROPOSAL")
         seen.add(pid)
         trend, signals = proposal["trend"], proposal["signal_evidence"]
+        fresh = all(s["freshness"] == "FRESH" and s["signal_status"] == "AVAILABLE" for s in signals)
+        if trend and trend["rule"]["version"] == M00_RULE_VERSION:
+            used = [s for s in signals if s["signal_id"] in trend["supporting_signal_ids"]]
+            fresh = (verified_research and proposal["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
+                     and bool(used) and all(s["signal_status"] == "AVAILABLE" for s in used)
+                     and all(s["freshness"] in ("FRESH", "STALE") for s in signals)
+                     and max(used, key=lambda s: research_instant(
+                         s["observation_window"][1] if s["observation_window"] else s["observed_at"]
+                     ))["freshness"] == "FRESH")
         eligible = bool(trend and trend["comparison_status"] == "COMPARABLE" and not trend["conditions"]
                         and trend["status"] in ("GROWING", "STABLE") and signals
-                        and all(s["freshness"] == "FRESH" and s["signal_status"] == "AVAILABLE" for s in signals)
+                        and fresh
                         and proposal["manual_input"] is None and not proposal["creative_overrides"])
         raw = sorted({s["raw_sha256"] for s in signals})
         refs = [{"ref": pid, "sha256": digest(proposal)}]
@@ -1585,6 +1605,9 @@ def make_opportunity_decision(*, proposals: list[dict], job_id: str, manifest_sh
     require(isinstance(manifest_sha256, str) and re.fullmatch(r"[a-f0-9]{64}", manifest_sha256)
             and isinstance(source_sha, str) and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", source_sha), "DECISION_SOURCE_INVALID")
     scores = opportunity_policy_scores(proposals)
+    from ..trends.schemas import M00_RULE_VERSION
+    if any(p["trend"] and p["trend"]["rule"]["version"] == M00_RULE_VERSION for p in proposals):
+        require(actor == "BRAIN" and research_context is not None, "M00_DECISION_CONFLICT")
     require(actor in ("SYSTEM", "BRAIN", "HUMAN"), "DECISION_ACTOR_INVALID")
     choice, applied, identity, research_provenance = _ranked_choice(scores), None, None, None
     research_receipt_id, research_receipt_sha256 = None, None
@@ -1915,6 +1938,22 @@ def validate_research_result_bytes(
     return parsed, raw_bytes, sha256_bytes(raw_bytes)
 
 
+def research_instant(value: str) -> Fraction:
+    """Exact UTC seconds, including RFC3339 fractions beyond datetime precision."""
+    _research_datetime(value, "M00_DECISION_CONFLICT")
+    parsed = datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+    seconds = (parsed.toordinal() * 86400 + parsed.hour * 3600 + parsed.minute * 60
+               + parsed.second - int(parsed.utcoffset().total_seconds()))
+    fraction = re.search(r"\.([0-9]+)", value)
+    return Fraction(seconds) + (Fraction("0." + fraction[1]) if fraction else 0)
+
+
+def research_acceptance_time(value: str) -> Fraction:
+    instant = _parse_iso_timestamp(value, "RESEARCH_ACCEPTANCE_TIME_INVALID")
+    require(instant.utcoffset() == timedelta(0), "RESEARCH_ACCEPTANCE_TIME_INVALID")
+    return research_instant(value)
+
+
 def make_a10_research_receipt(
     *,
     request_sha256: str,
@@ -1927,6 +1966,7 @@ def make_a10_research_receipt(
     local_correlation: dict,
     response_bytes: bytes,
     response_ref: str,
+    accepted_at: str | None = None,
 ) -> dict:
     """Build immutable A10ResearchReceipt.v1 from exact correlated Brain response bytes."""
     parsed, checked_bytes, response_sha = validate_research_result_bytes(
@@ -1979,6 +2019,8 @@ def make_a10_research_receipt(
         "candidate_inferences": inferences,
         "limitations": limitations,
     }
+    if accepted_at is not None:
+        body["accepted_at"] = accepted_at
     receipt = {"receipt_id": "a10researchreceipt-" + digest(body), **body}
     return validate_a10_research_receipt(
         receipt, request_sha256=request_sha256, job_id=job_id, source_sha=source_sha,
@@ -2001,7 +2043,10 @@ def validate_a10_research_receipt(
         "source_status", "factual_status", "rights_status", "capture_provenance",
         "reported_model", "reported_effort", "cli_execution_receipt",
         "candidate_inferences", "limitations",
-    }, "RESEARCH_RECEIPT_INVALID")
+    } | ({"accepted_at"} if isinstance(receipt, dict) and "accepted_at" in receipt else set()),
+        "RESEARCH_RECEIPT_INVALID")
+    if "accepted_at" in receipt:
+        research_acceptance_time(receipt["accepted_at"])
     require(receipt["schema_version"] == RESEARCH_RECEIPT_SCHEMA, "RESEARCH_RECEIPT_INVALID")
     for sha_key in ("request_sha256", "reservation_id", "response_bytes_sha256"):
         require(isinstance(receipt[sha_key], str) and re.fullmatch(r"[a-f0-9]{64}", receipt[sha_key]) is not None,
@@ -2085,6 +2130,28 @@ def build_research_input_manifest(
         expected_reservation_id=research_receipt["reservation_id"],
     )
     sources_by_key = {src["source_key"]: src for src in parsed["sources"]}
+    if "accepted_at" in research_receipt:
+        accepted = research_acceptance_time(research_receipt["accepted_at"])
+        cutoff = research_instant(request["as_of"])
+        require(cutoff <= accepted, "M00_DECISION_CONFLICT")
+        for source in parsed["sources"]:
+            retrieved = research_instant(source["retrieved_at"])
+            require(retrieved <= accepted and (source["published_at"] is None
+                    or research_instant(source["published_at"]) <= retrieved), "M00_DECISION_CONFLICT")
+        for candidate in parsed["candidates"]:
+            retrieved = research_instant(sources_by_key[candidate["primary_source_key"]]["retrieved_at"])
+            for observation in candidate["observations"]:
+                for stamp in [observation["observed_at"], *(observation["observation_window"] or [])]:
+                    instant = research_instant(stamp)
+                    require(instant <= min(cutoff, retrieved)
+                            and cutoff - instant <= request["lookback_days"] * 86400,
+                            "M00_DECISION_CONFLICT")
+        rebuilt = make_a10_research_receipt(
+            **{key: research_receipt[key] for key in (
+                "request_sha256", "journey_id", "cycle_id", "job_id", "source_sha", "authorization_ref",
+                "reservation_id", "local_correlation", "response_ref", "accepted_at")},
+            response_bytes=response_bytes)
+        require(rebuilt == research_receipt, "RESEARCH_RECEIPT_BINDING_MISMATCH")
     manifest_sources: list[dict] = []
     files: dict[str, bytes] = {}
     for cand in sorted(parsed["candidates"], key=lambda item: item["candidate_key"]):
@@ -2222,10 +2289,13 @@ def _bound_brain_research_choice(
     source_sha: str,
 ) -> tuple[dict, str, str, dict]:
     """Validate A10BrainResearchChoice.v1 against accepted M00 receipt and replayed M04."""
+    from ..trends.schemas import M00_RULE_VERSION
+    timed = (isinstance(research_context, dict) and isinstance(research_context.get("research_receipt"), dict)
+             and "accepted_at" in research_context["research_receipt"])
     _ai_object(research_context, {
         "request", "request_sha256", "research_receipt", "response_bytes",
         "manifest", "candidate_mappings",
-    }, "RESEARCH_CONTEXT_INVALID")
+    } | ({"signal_ledger"} if timed else set()), "RESEARCH_CONTEXT_INVALID")
     request = validate_research_request(research_context["request"])
     require(request["job_id"] == job_id and request["source_sha"] == source_sha,
             "RESEARCH_REQUEST_BINDING_MISMATCH")
@@ -2251,7 +2321,7 @@ def _bound_brain_research_choice(
             and parsed["selected_candidate_key"] == receipt["selected_candidate_key"],
             "RESEARCH_RECEIPT_BINDING_MISMATCH")
     require(parsed["outcome"] in ("SELECT", "NO_SUITABLE_OPPORTUNITY"), "M00_INSUFFICIENT_EVIDENCE")
-    expected_manifest, _ = build_research_input_manifest(
+    expected_manifest, captures = build_research_input_manifest(
         request,
         request_sha256=req_sha,
         research_receipt=receipt,
@@ -2265,6 +2335,32 @@ def _bound_brain_research_choice(
     proposals_by_id = {p["proposal_id"]: p for p in proposals}
     mappings = research_context["candidate_mappings"]
     require(isinstance(mappings, dict), "M00_DECISION_CONFLICT")
+    if timed:
+        from ..signals import SignalLedger
+        from ..signals.importer import prepare_pinned_source
+        from ..trends.tracking import M00_RULE, build_series
+        from ..proposals.planning import propose_opportunities
+
+        # Reconstruct the exact candidate imports from the response. M01 retains
+        # recorded_at, so use its verified replay for the original series identity.
+        ledger = research_context["signal_ledger"]
+        require(set(mappings) == {src["candidate_key"] for src in manifest["sources"]}
+                and (not mappings or isinstance(ledger, SignalLedger)), "M00_DECISION_CONFLICT")
+        series = []
+        for src in manifest["sources"]:
+            item = prepare_pinned_source(captures[src["file"]], expected_sha256=src["sha256"],
+                                         source_snapshot=src["snapshot"], file_format="json")
+            iid = item.record["import_id"]
+            entry = mappings[src["candidate_key"]]
+            require(isinstance(entry, dict) and entry.get("import_id") == iid, "M00_DECISION_CONFLICT")
+            rebuilt = build_series(ledger, import_ids=[iid], topic=src["topic"],
+                                   comparison_contexts={iid: src["comparison_context"]})
+            require(entry.get("series_id") == rebuilt["series_id"], "M00_DECISION_CONFLICT")
+            series.append(rebuilt)
+        expected = propose_opportunities(trend_series=series, signal_ledger=ledger,
+                                         as_of=receipt["accepted_at"], trend_rule=M00_RULE)
+        require(canonical_bytes(expected) == canonical_bytes(proposals), "M00_DECISION_CONFLICT")
+        scores = _policy_scores(proposals, verified_research=True)
     mapped_proposal_ids: set[str] = set()
     for ckey, entry in mappings.items():
         require(ckey in candidates_by_key, "M00_DECISION_CONFLICT")
@@ -2284,6 +2380,7 @@ def _bound_brain_research_choice(
         require(entry["proposal_sha256"] == digest(prop)
                 and prop["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
                 and prop["trend"] is not None
+                and (prop["trend"]["rule"]["version"] == M00_RULE_VERSION) == timed
                 and prop["trend"]["series_id"] == entry["series_id"]
                 and {s["import_id"] for s in prop["signal_evidence"]} == {entry["import_id"]},
                 "M00_DECISION_CONFLICT")

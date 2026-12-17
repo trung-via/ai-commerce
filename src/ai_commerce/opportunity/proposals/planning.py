@@ -25,6 +25,7 @@ from ..core.models import OpportunityError, digest
 from ..core.schemas import SOURCE_STATUS
 from ..signals import SignalLedger
 from ..trends import TrendRule, build_series, evaluate_trend, validate_series
+from ..trends.tracking import DAILY_CALENDAR_COHORT_REASON
 from .schemas import (
     MAX_INSIGHTS, MAX_RECORD_BYTES, MAX_SERIES, MAX_SIGNALS, OVERRIDES, schema,
 )
@@ -252,7 +253,9 @@ def _build(*, series: dict | None, insights: list[dict], manual: str | None, ove
                   "counterevidence_signal_ids", "unavailable_signal_ids", "unused_signal_ids", "reason_codes", "comparison")
         trend = {**{k: deepcopy(hypothesis[k]) for k in fields},
                  "series_sha256": digest(series), "hypothesis_sha256": digest(hypothesis),
-                 "category": series["category"], "comparison_status": series["comparison_status"]}
+                 "category": series["category"],
+                 "comparison_status": ("COMPARABLE" if DAILY_CALENDAR_COHORT_REASON in hypothesis["reason_codes"]
+                                       else series["comparison_status"])}
         source_refs.update((series["series_id"], hypothesis["hypothesis_id"]))
         status = hypothesis["status"]
         polarity = "SUPPORT" if status == "GROWING" else "COUNTEREVIDENCE" if status == "DROPPING" else "CONTEXT"

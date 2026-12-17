@@ -86,6 +86,7 @@ from ..signals import SignalLedger, load_mapping, load_source_snapshot, read_loc
 from ..signals.files import local_path
 from ..signals.importer import prepare_pinned_source
 from ..trends import TrendRule, build_series, evaluate_trend
+from ..trends.tracking import M00_RULE
 from .briefs import CreativeBridgeError, freeform_brief, opportunity_to_brief, selected_opportunity_to_brief
 from .schemas import MAX_RECORD_BYTES, MAX_TEXT_BYTES
 
@@ -645,6 +646,8 @@ def _run_brain_research_automation(
         if parsed_result["outcome"] == "INSUFFICIENT_EVIDENCE":
             return finish("WAIT", "M00_INSUFFICIENT_EVIDENCE", "NEW_AUTHORIZED_RESEARCH_CYCLE")
 
+        evaluation_clock = research_receipt.get("accepted_at", request["as_of"])
+        rule = M00_RULE if "accepted_at" in research_receipt else TrendRule()
         candidate_series: list[tuple[str, dict, str, dict]] = []
         signals = None
         if research_manifest["sources"]:
@@ -670,7 +673,7 @@ def _run_brain_research_automation(
                     topic=src["topic"],
                     comparison_contexts={item.record["import_id"]: src["comparison_context"]},
                 )
-                hypothesis = evaluate_trend(series, as_of=request["as_of"])
+                hypothesis = evaluate_trend(series, as_of=evaluation_clock, rule=rule)
                 result["series"].append(series)
                 result["hypotheses"].append(hypothesis)
                 candidate_series.append((src["candidate_key"], src, item.record["import_id"], series))
@@ -681,7 +684,7 @@ def _run_brain_research_automation(
                 audience_insight_ids=(),
                 signal_ledger=signals,
                 audience_ledger=None,
-                as_of=request["as_of"],
+                as_of=evaluation_clock, trend_rule=rule,
             )
         except OpportunityError:
             return finish("WAIT", "M00_DECISION_CONFLICT", "REVIEW_RESEARCH_RECEIPT")
@@ -719,6 +722,7 @@ def _run_brain_research_automation(
             "response_bytes": resp_bytes,
             "manifest": research_manifest,
             "candidate_mappings": candidate_mappings,
+            **({"signal_ledger": signals} if "accepted_at" in research_receipt else {}),
         }
         decision_kwargs = {
             "proposals": proposals,

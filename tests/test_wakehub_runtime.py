@@ -21778,6 +21778,12 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
     registration = replace(i["registration"], binding=binding)
     source_sha = registration.source_sha
+    from datetime import datetime as ReceiverTime
+    from ai_commerce.creative.intent import capture_intent
+
+    frozen = ReceiverTime.fromisoformat("2026-12-14T14:00:00+00:00")
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "_research_receiver_now", staticmethod(lambda: frozen))
+
     auth_ref = "grant:m00-wakehub-e2e-v1"
     prod_state_dir = tmp_path / "m00-prod"
     a10_state_dir = tmp_path / "m00-a10"
@@ -21849,7 +21855,7 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
                 "source_key": key,
                 "url": f"https://example.org/synthetic/{tag}/{key}",
                 "publisher": f"Synthetic Publisher {tag}",
-                "retrieved_at": "2026-12-13T12:00:00Z",
+                "retrieved_at": "2026-12-14T12:00:00Z",
                 "published_at": "2026-12-13T00:00:00Z",
                 "excerpt": f"Synthetic excerpt for {tag}/{key}.",
                 "metric": "search_interest",
@@ -21892,9 +21898,9 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
                     "topic": f"synthetic {tag} ergonomic footrest",
                     "primary_source_key": "s_two",
                     "observations": [
-                        {"observed_at": "2026-12-08T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 15, "evidence_excerpt": "p1"},
-                        {"observed_at": "2026-12-10T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 25, "evidence_excerpt": "p2"},
-                        {"observed_at": "2026-12-12T00:00:00Z", "observation_window": None, "status": "AVAILABLE", "value": 85, "evidence_excerpt": "p3"},
+                        {"observed_at": f"2026-12-{day:02}T00:00:00Z", "observation_window": None,
+                         "status": "AVAILABLE", "value": value, "evidence_excerpt": f"p{day}"}
+                        for day, value in enumerate([20, 13, 15, 17, 15, 27, 13, 35, 22, 32, 25, 41, 30, 40], 1)
                     ],
                     "evidence_source_keys": ["s_two", "s_one"],
                     "audience_findings": {"text": "Synthetic inference two", "source_keys": ["s_two"]},
@@ -22054,7 +22060,26 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     assert saved_brief["opportunity_bridge"]["proposal"]["topic"] == "synthetic m00-job-1 ergonomic footrest"
     from ai_commerce.creative.briefs import brief_digest
     store = CreativeStore(prod_state_dir / "creative")
-    assert store.load_brief(brief_digest(saved_brief)) == saved_brief
+    stored = store.load_brief(brief_digest(saved_brief))
+    assert stored == saved_brief
+    chosen = stored["opportunity_bridge"]["proposal"]
+    assert chosen["as_of"] == receipt["accepted_at"] == "2026-12-14T14:00:00Z"
+    import sqlite3 as research_sqlite
+    from contextlib import closing
+    with closing(research_sqlite.connect(prod_state_dir / "production.sqlite")) as db:
+        accepted_rows = db.execute(
+            "SELECT body FROM journal WHERE kind='A10ResearchResultAccepted.v1' AND key=?", (req1_sha,)
+        ).fetchall()
+    assert len(accepted_rows) == 1
+    assert json.loads(accepted_rows[0][0])["accepted_at"] == receipt["accepted_at"]
+    assert chosen["trend"]["status"] == "GROWING"
+    assert {s["freshness"] for s in chosen["signal_evidence"]} == {"FRESH", "STALE"}
+    assert stored["research_context"]["candidate_key"] == "c_two"
+    assert stored["research_context"]["receipt_id"] == receipt["receipt_id"]
+    raw_intent = capture_intent(stored).raw_text
+    assert "Synthetic inference two" in raw_intent and "Synthetic rationale two" in raw_intent
+    assert "Synthetic counter two" in raw_intent and "Synthetic inference one" not in raw_intent
+    assert stored["product_ref"] is stored["cta"] is None
 
     # Subsequent tick is idle (no replay / no second send).
     idle_after = r._run_project_wake(make_chrome(), owned_health)
