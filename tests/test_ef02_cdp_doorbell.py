@@ -5971,6 +5971,23 @@ def test_dot_target_url_validation_and_open_tab_resolution(monkeypatch):
 
 def test_dot_dom_guards_nonempty_history_and_strict_new_turn_proof():
     fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    project_home = f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project"
+    for shared_script in (
+        doorbell._GUARD,
+        doorbell._INSERT_BODY,
+        doorbell._PROJECT_AGY_ACTION,
+        doorbell._CHECK,
+        doorbell._INSERT,
+        doorbell._READY,
+        doorbell._PROJECT_NATIVE_READY_STATUS,
+        doorbell._PROJECT_NATIVE_BUTTON,
+        doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
+        doorbell._PROVE,
+        doorbell._PRE_STAGE_REFS,
+    ):
+        for dot_token in ("sameRefs", "refsOk", "dotTarget", "AMBIGUOUS DOT TURN"):
+            assert dot_token not in shared_script
+
     program = r"""
 const assertEq = (actual, expected, label) => {
   if (JSON.stringify(actual) !== JSON.stringify(expected))
@@ -5983,12 +6000,13 @@ const ready = eval(input.ready);
 const nativeButton = eval(input.nativeButton);
 const nativeStatus = eval(input.nativeStatus);
 const prove = eval(input.prove);
+const projCheck = eval(input.projCheck);
+const projInsert = eval(input.projInsert);
+const projReady = eval(input.projReady);
+const projNativeStatus = eval(input.projNativeStatus);
+const projProve = eval(input.projProve);
+const projAgy = eval(input.projAgy);
 
-// Existing fixed Dot thread has non-empty prior history.
-const prior1 = node('earlier message 1', {'data-message-id': 'dot-prior-1'});
-const prior2 = node('earlier message 2', {'data-turn-id': 'dot-prior-2'});
-ids = [prior1, prior2];
-roles = [prior1];
 buttons = [button];
 editor.focus = () => { document.activeElement = editor; };
 document.createRange = () => ({selectNodeContents() {}, collapse() {}});
@@ -6001,15 +6019,54 @@ document.execCommand = (cmd, _ui, text) => {
   return true;
 };
 
+// Empty prior history on Dot works cleanly and still requires fresh non-synthetic DOM ref.
+ids = [];
+roles = [];
+assertEq(check(args), 'READY', 'dot surface ready with empty prior history');
+assertEq(refsFn(args), [], 'empty dot prior inventory');
+assertEq(insert(args), true, 'insert succeeds on empty-history dot composer');
+assertEq(ready(args), true, 'ready succeeds on empty-history dot composer');
+assertEq(nativeStatus(args), 'READY', 'native status ready on empty-history dot');
+assertEq(nativeButton(args) === button, true, 'send button selected on empty-history dot');
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+button.disabled = true;
+const emptyFresh = candidate('dot-empty-fresh-1', null);
+roles = [emptyFresh];
+ids = [emptyFresh];
+assertEq(prove(args), 'dot-empty-fresh-1', 'fresh turn accepted on empty-history dot');
+
+// Existing fixed Dot thread has non-empty prior history.
+const prior1 = node('earlier message 1', {'data-message-id': 'dot-prior-1'});
+const prior2 = node('earlier message 2', {'data-turn-id': 'dot-prior-2'});
+ids = [prior1, prior2];
+roles = [prior1];
+
 assertEq(check(args), 'READY', 'dot surface ready with non-empty prior history');
 const snap = refsFn(args).sort();
 assertEq(snap, ['dot-prior-1', 'dot-prior-2'], 'prior inventory captured');
 args.standbyRefs = snap;
 args.priorRefs = snap;
 
+// Dot scripts fail closed when invoked with Project flags, missing dotTarget, or missing documentClock.
+for (const badArgs of [
+  {...args, project: true},
+  {...args, dotTarget: false},
+  {...args, documentClock: 0},
+]) {
+  assertEq(check(badArgs), 'SURFACE_UNPROVEN', 'dot check rejects forbidden authority');
+  assertEq(refsFn(badArgs), false, 'dot refs rejects forbidden authority');
+  assertEq(insert(badArgs), false, 'dot insert rejects forbidden authority');
+  assertEq(ready(badArgs), false, 'dot ready rejects forbidden authority');
+  assertEq(nativeStatus(badArgs), 'SURFACE_UNPROVEN', 'dot nativeStatus rejects forbidden authority');
+  assertEq(nativeButton(badArgs), null, 'dot nativeButton rejects forbidden authority');
+  assertEq(prove(badArgs), false, 'dot prove rejects forbidden authority');
+}
+
 // Auth, draft, active generation, redirect, and already-present payload are rejected.
 login = [prompt];
 assertEq(check(args), 'PROJECT_AUTH_SURFACE', 'login surface rejected');
+assertEq(projCheck(args), 'SURFACE_UNPROVEN', 'non-Dot check grants no Dot auth-surface authority');
 login = [];
 busy = [prompt];
 assertEq(check(args), 'GENERATION_ACTIVE', 'active generation rejected');
@@ -6034,7 +6091,31 @@ assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'drifted history fails closed')
 ids.pop();
 assertEq(ready(args), true, 'restored standbyRefs ready again');
 
-// Clear composer after simulated send and test strict _PROVE negative/positive branches.
+// Project empty-history and AGY controls remain strict and reject generic/Dot authority.
+assertEq(projAgy({...args, action: 'stage', expires_ms: Date.now() + 60000}), false,
+         'project AGY action rejects Dot/non-project args');
+const prevUrl = location.href;
+location.href = input.projectHome;
+const projectSpoof = {
+  ...args,
+  url: input.projectHome,
+  projectHome: input.projectHome,
+  project: true,
+  directProject: true,
+  dotTarget: true,
+  action: 'stage',
+  expires_ms: Date.now() + 60000,
+};
+assertEq(projReady(projectSpoof), false, 'project ready rejects non-empty history even with dotTarget');
+assertEq(projNativeStatus(projectSpoof), 'SURFACE_UNPROVEN', 'project native status rejects non-empty history');
+editor.textContent = editor.innerText = '';
+editor.childNodes = [];
+button.disabled = true;
+assertEq(projInsert(projectSpoof), false, 'project insert rejects non-empty history even with dotTarget');
+assertEq(projAgy(projectSpoof), false, 'project AGY stage rejects non-empty history even with dotTarget');
+location.href = prevUrl;
+
+// Clear composer after simulated send and test strict _DOT_PROVE negative/positive branches.
 editor.textContent = editor.innerText = '';
 editor.childNodes = [];
 
@@ -6056,30 +6137,40 @@ roles = [prior1, noRef];
 ids = [prior1, prior2];
 assertEq(prove(args), false, 'missing ref rejected');
 
-// 4. Duplicate matching turns report ambiguity.
+// 4. Duplicate matching turns report ambiguity on Dot, never on legacy _PROVE.
 const dup1 = candidate('dot-fresh-1', null);
 const dup2 = candidate('dot-fresh-2', null);
 roles = [prior1, dup1, dup2];
 ids = [prior1, prior2, dup1, dup2];
 assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'duplicate matching turns ambiguous');
+assertEq(projProve(args), false, 'non-Dot prove stays strict boolean false on duplicates');
 
-// 5. Fresh real DOM user turn ref succeeds even while main is busy streaming assistant reply.
+// 5. Fresh real DOM user turn ref succeeds on Dot even while main is busy streaming assistant reply,
+// while non-Dot _PROVE still blocks on main[aria-busy="true"].
 const good = candidate('dot-fresh-1', null);
 roles = [prior1, good];
 ids = [prior1, prior2, good];
 surfaceNodes.set('main[aria-busy="true"]', [main]);
 assertEq(prove(args), 'dot-fresh-1', 'exact fresh user turn ref accepted');
+assertEq(projProve(args), false, 'non-Dot prove ignores dotTarget readback bypass');
 surfaceNodes.delete('main[aria-busy="true"]');
 """
     _run_doorbell_dom(
         program,
-        check=doorbell._CHECK,
-        refs=doorbell._PRE_STAGE_REFS,
-        insert=doorbell._INSERT,
-        ready=doorbell._READY,
-        nativeButton=doorbell._PROJECT_NATIVE_BUTTON,
-        nativeStatus=doorbell._PROJECT_NATIVE_READY_STATUS,
-        prove=doorbell._PROVE,
+        check=doorbell._DOT_CHECK,
+        refs=doorbell._DOT_PRE_STAGE_REFS,
+        insert=doorbell._DOT_INSERT,
+        ready=doorbell._DOT_READY,
+        nativeButton=doorbell._DOT_NATIVE_BUTTON,
+        nativeStatus=doorbell._DOT_NATIVE_READY_STATUS,
+        prove=doorbell._DOT_PROVE,
+        projCheck=doorbell._CHECK,
+        projInsert=doorbell._INSERT,
+        projReady=doorbell._READY,
+        projNativeStatus=doorbell._PROJECT_NATIVE_READY_STATUS,
+        projProve=doorbell._PROVE,
+        projAgy=doorbell._PROJECT_AGY_ACTION,
+        projectHome=project_home,
         args={
             **doorbell._ARGS,
             "url": fake_dot_url,
@@ -6140,25 +6231,25 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            if script == doorbell._CHECK:
+            if script == doorbell._DOT_CHECK:
                 if case == "login":
                     return "PROJECT_AUTH_SURFACE"
                 if case == "draft":
                     return "DRAFT_PRESENT"
                 return "READY"
-            if script == doorbell._PRE_STAGE_REFS:
+            if script == doorbell._DOT_PRE_STAGE_REFS:
                 assert args["dotTarget"] is True and args["project"] is False
                 return list(prior_history)
-            if script == doorbell._INSERT:
+            if script == doorbell._DOT_INSERT:
                 assert args["standbyRefs"] == sorted(prior_history)
                 self.staged_text = args["text"]
                 events.append("insert")
                 return True
-            if script == doorbell._READY:
+            if script == doorbell._DOT_READY:
                 return case != "missing-send" and self.staged_text == args["text"]
-            if script == doorbell._PROJECT_NATIVE_READY_STATUS:
+            if script == doorbell._DOT_NATIVE_READY_STATUS:
                 return "SEND_BUTTON_ABSENT"
-            if script == doorbell._PROVE:
+            if script == doorbell._DOT_PROVE:
                 assert args["dotTarget"] is True and args["priorRefs"] == sorted(prior_history)
                 if not self.clicked:
                     return False
@@ -6177,11 +6268,11 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             assert self.evaluate(script, arg) is True
 
         def evaluate_handle(self, script, args):
-            assert script == doorbell._PROJECT_NATIVE_BUTTON
+            assert script == doorbell._DOT_NATIVE_BUTTON
 
             class SendButton:
                 def evaluate(self, s, a):
-                    assert s == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                    assert s == doorbell._DOT_NATIVE_BUTTON_CURRENT
                     return owned_page.staged_text == a["text"]
 
                 def click(self, *, timeout):

@@ -84,14 +84,51 @@ const exactLinkHref = node => {
   return node.href === expected ? expected : '';
 };
 """
-_GUARD = _PROJECT_LINK_NORMALIZATION + """
+def _guard_script(*, dot: bool = False) -> str:
+    native_draft = (
+        "!args.project && args.dotTarget === true && args.nativeProjectSend === true"
+        if dot else "args.project && args.directProject && args.nativeProjectSend"
+    )
+    fresh_surface = (
+        "false"
+        if dot else "nativeProjectDraft && args.reservedNewChat === true && args.directFreshSurface === true"
+    )
+    project_matches = (
+        "const projectMatches = () => args.project === false && args.dotTarget === true &&\n"
+        " typeof args.documentClock === 'number' && args.documentClock > 0;"
+        if dot else """const projectMatches = () => {
+ if (!args.project) return true;
+ if (!args.projectHome) return !!args.account_id;
+ if (args.directProject && args.url === args.projectHome) return true;
+ if (args.reservedNewChat) return args.directProject && directProjectChat();
+ return projectSelection(args.projectHome);
+};"""
+    )
+    refs_helper = (
+        """const sameRefs = (refs, expected) => {
+ if (!Array.isArray(refs) || !Array.isArray(expected) || refs.length !== expected.length) return false;
+ const actual = [...refs].sort(), wanted = [...expected].sort();
+ return actual.every((ref, index) => ref === wanted[index]);
+};
+const refsOk = () => {
+ const refs = turnRefs();
+ return !!refs && projectMatches() && sameRefs(refs, args.standbyRefs);
+};
+"""
+        if dot else ""
+    )
+    auth_scope = "args.dotTarget === true" if dot else "args.directProject"
+    complete_scope = "args.dotTarget === true" if dot else "args.project"
+    ready_refs = (
+        "if (matches().length || !refsOk()) return 'SURFACE_UNPROVEN';"
+        if dot else "const refs = turnRefs();\n if (matches().length || !refs || refs.length) return 'SURFACE_UNPROVEN';"
+    )
+    return _PROJECT_LINK_NORMALIZATION + """
 const visible = sel => [...document.querySelectorAll(sel)].filter(
  e => e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible');
 const composerSel = args.composer, sendSel = args.send;
-const nativeProjectDraft = (args.project && args.directProject && args.nativeProjectSend)
-  || (args.dotTarget === true && args.nativeProjectSend === true);
-const directFreshSurface = args.project && args.directProject && args.nativeProjectSend
-  && args.reservedNewChat === true && args.directFreshSurface === true;
+const nativeProjectDraft = """ + native_draft + """;
+const directFreshSurface = """ + fresh_surface + """;
 const directProjectHome = href => typeof href === 'string' &&
   (href === args.projectHome || href === args.projectHome + '/');
 const visibleTextNode = node => node.getClientRects().length &&
@@ -174,13 +211,7 @@ const directProjectChat = () => {
  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) &&
    (args.url === canonical || args.url === base + '-ai-commerce/c/' + id);
 };
-const projectMatches = () => {
- if (!args.project) return true;
- if (!args.projectHome) return !!args.account_id;
- if (args.directProject && args.url === args.projectHome) return true;
- if (args.reservedNewChat) return args.directProject && directProjectChat();
- return projectSelection(args.projectHome);
-};
+""" + project_matches + """
 const accountMatches = () => {
  if (!args.account_id) return true;
  const accounts = document.querySelectorAll('[data-account-id]');
@@ -237,30 +268,18 @@ const turnRefs = () => {
  }
  return [...refs];
 };
-const sameRefs = (refs, expected) => {
- if (!Array.isArray(refs) || !Array.isArray(expected) || refs.length !== expected.length) return false;
- const actual = [...refs].sort(), wanted = [...expected].sort();
- return actual.every((ref, index) => ref === wanted[index]);
-};
-const refsOk = () => {
- const refs = turnRefs();
- if (!refs) return false;
- if (args.project) return refs.length === 0;
- if (args.dotTarget === true) return sameRefs(refs, args.standbyRefs);
- return true;
-};
-const inspect = (expectText = false) => {
+""" + refs_helper + """const inspect = (expectText = false) => {
  if (!sameDocument() || !sameRoute()) return 'TARGET_PAGE_CHANGED';
  if (!projectMatches()) return 'SURFACE_UNPROVEN';
  if (!accountMatches()) return 'ACCOUNT_UNPROVEN';
- if ((args.directProject || args.dotTarget === true) && authBlocked()) return 'PROJECT_AUTH_SURFACE';
+ if (""" + auth_scope + """ && authBlocked()) return 'PROJECT_AUTH_SURFACE';
  if (directFreshSurface) {
    if (document.readyState !== 'interactive' && document.readyState !== 'complete') return 'SURFACE_UNPROVEN';
    if (visible('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]').some(el => {
      const rect = el.getBoundingClientRect();
      return rect.width > 1 && rect.height > 1 && opaqueEnough(el);
    })) return 'SURFACE_UNPROVEN';
- } else if (surfaceBlocked() || ((args.project || args.dotTarget === true) && document.readyState !== 'complete')) {
+ } else if (surfaceBlocked() || (""" + complete_scope + """ && document.readyState !== 'complete')) {
    return 'SURFACE_UNPROVEN';
  }
  const boxes = visible(composerSel);
@@ -312,12 +331,16 @@ const inspect = (expectText = false) => {
 const readyProjectSend = () => {
  const result = inspect(true);
  if (typeof result === 'string') return result;
- if (matches().length || !refsOk()) return 'SURFACE_UNPROVEN';
+ """ + ready_refs + """
  if (!result.buttons.length) return 'SEND_BUTTON_ABSENT';
  const button = result.buttons[0];
  return sendBlock(button) || button;
 };
 """
+
+
+_GUARD = _guard_script()
+_DOT_GUARD = _guard_script(dot=True)
 _ARGS = {
     "composer": _COMPOSER, "send": _SEND, "stop": _STOP,
     "login": _LOGIN, "work": _WORK,
@@ -357,19 +380,25 @@ const competingText = el => {
 };
 """
 
-_CHECK = "(args) => { " + _GUARD + """
+_CHECK_BODY = """
  const result = inspect();
  if (typeof result === 'string') return result;
  if (matches().length) return 'OUTBOUND_ALREADY_PRESENT';
  return 'READY';
-}"""
-_INSERT_BODY = """
+"""
+_CHECK = "(args) => { " + _GUARD + _CHECK_BODY + "}"
+_DOT_CHECK = "(args) => { " + _DOT_GUARD + _CHECK_BODY + "}"
+
+
+def _insert_body(*, dot: bool = False) -> str:
+    refs_guard = "!refsOk()" if dot else "(args.project && !turnRefs())"
+    return """
  const result = inspect();
- if (typeof result === 'string' || matches().length || ((args.project || args.dotTarget === true) && !refsOk())) return false;
+ if (typeof result === 'string' || matches().length || """ + refs_guard + """) return false;
  const box=result.box;
  box.focus();
  if (document.activeElement !== box || box.textContent !== '') return false;
- if (args.documentClock && (inspect().box !== box || matches().length || ((args.project || args.dotTarget === true) && !refsOk()))) return false;
+ if (args.documentClock && (inspect().box !== box || matches().length || """ + refs_guard + """)) return false;
  const select=window.getSelection(), range=document.createRange();
  if(!select) return false;
  range.selectNodeContents(box); range.collapse(true);
@@ -382,17 +411,25 @@ _INSERT_BODY = """
  }));
  return equivalent(box, true);
 """
+
+
+_INSERT_BODY = _insert_body()
 _INSERT = "(args) => { " + _GUARD + _INSERT_BODY + "}"
-_READY = "(args) => { " + _GUARD + """
+_DOT_INSERT = "(args) => { " + _DOT_GUARD + _insert_body(dot=True) + "}"
+_READY_BODY = """
  if (nativeProjectDraft) return typeof readyProjectSend() !== 'string';
  const result=inspect(true);
  if(typeof result === 'string' || matches().length) return false;
  return result.buttons.length === 1 && sendEnabled(result.buttons[0]);
-}"""
-_PROJECT_NATIVE_READY_STATUS = "(args) => { " + _GUARD + """
+"""
+_READY = "(args) => { " + _GUARD + _READY_BODY + "}"
+_DOT_READY = "(args) => { " + _DOT_GUARD + _READY_BODY + "}"
+_PROJECT_NATIVE_READY_STATUS_BODY = """
  const result = readyProjectSend();
  return typeof result === 'string' ? result : 'READY';
-}"""
+"""
+_PROJECT_NATIVE_READY_STATUS = "(args) => { " + _GUARD + _PROJECT_NATIVE_READY_STATUS_BODY + "}"
+_DOT_NATIVE_READY_STATUS = "(args) => { " + _DOT_GUARD + _PROJECT_NATIVE_READY_STATUS_BODY + "}"
 _CLICK_BODY = """
  const result=inspect(true);
  if(typeof result === 'string' || matches().length ||
@@ -420,6 +457,10 @@ _PROJECT_NATIVE_BUTTON = "(args) => { " + _GUARD + _PROJECT_NATIVE_BUTTON_BODY +
 _PROJECT_NATIVE_BUTTON_CURRENT = "(button, args) => { " + _GUARD + _PROJECT_NATIVE_BUTTON_BODY + """
  return validatedSend() === button;
 }"""
+_DOT_NATIVE_BUTTON = "(args) => { " + _DOT_GUARD + _PROJECT_NATIVE_BUTTON_BODY + "return validatedSend(); }"
+_DOT_NATIVE_BUTTON_CURRENT = "(button, args) => { " + _DOT_GUARD + _PROJECT_NATIVE_BUTTON_BODY + """
+ return validatedSend() === button;
+}"""
 _PROJECT_AGY_ACTION = "(args) => { " + _GUARD + """
  if (!Number.isSafeInteger(args.expires_ms) || Date.now() >= args.expires_ms ||
      !args.project || !args.documentClock) return false;
@@ -432,32 +473,13 @@ _PROJECT_AGY_ACTION = "(args) => { " + _GUARD + """
  return false;
 }"""
 _PROVE = "(args) => { " + _GUARD + """
- if (!sameDocument() || !sameRoute() || !accountMatches() || surfaceBlocked(args.dotTarget === true)) return false;
+ if (!sameDocument() || !sameRoute() || !accountMatches() || surfaceBlocked()) return false;
  const found=matches();
  if (args.documentClock) {
-   if (args.dotTarget === true && found.length > 1) return 'AMBIGUOUS DOT TURN';
    if (found.length !== 1 || !visible('main [data-message-author-role="user"]').includes(found[0]))
      return false;
-   const turn = found[0];
-   if (args.dotTarget === true) {
-     if (!opaqueEnough(turn) || !equivalent(turn) ||
-         turn.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"],[inert],[hidden],[aria-hidden="true"],[data-message-author-role="assistant"]'))
-       return false;
-     const node = turn.closest('[data-message-id], [data-turn-id]');
-     if (!node || !node.closest('main') ||
-         [...node.querySelectorAll('[data-message-author-role]')].some(el => el !== turn))
-       return false;
-     const ids = ['data-message-id', 'data-turn-id'];
-     const refs = ids.map(attr => node.getAttribute(attr)).filter(ref => ref !== null);
-     if (!refs.length || refs.some(ref => !/^[0-9a-zA-Z._-]{1,64}$/.test(ref) ||
-         args.priorRefs.includes(ref) || /^localui-[0-9a-f]{56}$/.test(ref))) return false;
-     const allOwners = turnNodes();
-     if (allOwners.length > 4096 || [...allOwners].some(el => el !== node &&
-         ids.some(attr => refs.includes(el.getAttribute(attr))))) return 'AMBIGUOUS DOT TURN';
-     return refs[0];
-   }
-   const node = turn.closest('[data-message-id], [data-turn-id]');
-   if (!node || turn.closest('form,[contenteditable="true"],[data-message-author-role="assistant"]'))
+   const node = found[0].closest('[data-message-id], [data-turn-id]');
+   if (!node || found[0].closest('form,[contenteditable="true"],[data-message-author-role="assistant"]'))
      return false;
    const ref = node.getAttribute('data-message-id') || node.getAttribute('data-turn-id');
    if (!ref || !/^[0-9a-zA-Z._-]{1,64}$/.test(ref) || args.priorRefs.includes(ref)) return false;
@@ -467,10 +489,35 @@ _PROVE = "(args) => { " + _GUARD + """
  }
  return found.length===1 && found[0].getClientRects().length > 0;
 }"""
-
-_PRE_STAGE_REFS = "(args) => { " + _GUARD + """
- return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
+_DOT_PROVE = "(args) => { " + _DOT_GUARD + """
+ if (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() || surfaceBlocked(true)) return false;
+ const found = matches();
+ if (found.length > 1) return 'AMBIGUOUS DOT TURN';
+ if (found.length !== 1 || !visible('main [data-message-author-role="user"]').includes(found[0]))
+   return false;
+ const turn = found[0];
+ if (!opaqueEnough(turn) || !equivalent(turn) ||
+     turn.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"],[inert],[hidden],[aria-hidden="true"],[data-message-author-role="assistant"]'))
+   return false;
+ const node = turn.closest('[data-message-id], [data-turn-id]');
+ if (!node || !node.closest('main') ||
+     [...node.querySelectorAll('[data-message-author-role]')].some(el => el !== turn))
+   return false;
+ const ids = ['data-message-id', 'data-turn-id'];
+ const refs = ids.map(attr => node.getAttribute(attr)).filter(ref => ref !== null);
+ if (!refs.length || !Array.isArray(args.priorRefs) || refs.some(ref => !/^[0-9a-zA-Z._-]{1,64}$/.test(ref) ||
+     args.priorRefs.includes(ref) || /^localui-[0-9a-f]{56}$/.test(ref))) return false;
+ const allOwners = turnNodes();
+ if (allOwners.length > 4096 || [...allOwners].some(el => el !== node &&
+     ids.some(attr => refs.includes(el.getAttribute(attr))))) return 'AMBIGUOUS DOT TURN';
+ return refs[0];
 }"""
+
+_PRE_STAGE_REFS_BODY = """
+ return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
+"""
+_PRE_STAGE_REFS = "(args) => { " + _GUARD + _PRE_STAGE_REFS_BODY + "}"
+_DOT_PRE_STAGE_REFS = "(args) => { " + _DOT_GUARD + _PRE_STAGE_REFS_BODY + "}"
 _PROJECT_RECOVERY_PROBE = "(args) => { " + _GUARD + """
  if (args.recoveryMode === 'blank') {
    if (!sameDocument() || location.href !== 'about:blank') return 'TARGET_PAGE_CHANGED';
@@ -3062,7 +3109,7 @@ class LocalChromeDoorbellAdapter:
                     check_connected()
                     if dot_witness(page) != (identity, clock):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
-                    ready = page.evaluate(_CHECK, args)
+                    ready = page.evaluate(_DOT_CHECK, args)
                     if ready == "SURFACE_UNPROVEN":
                         deadline = time.monotonic() + _PROJECT_READY_SECONDS
                         while ready == "SURFACE_UNPROVEN" and time.monotonic() < deadline:
@@ -3070,10 +3117,10 @@ class LocalChromeDoorbellAdapter:
                             check_connected()
                             if dot_witness(page) != (identity, clock):
                                 return LocalUISendResult("TARGET_PAGE_CHANGED")
-                            ready = page.evaluate(_CHECK, args)
+                            ready = page.evaluate(_DOT_CHECK, args)
                     if ready != "READY":
                         return map_check_hold(ready)
-                    refs = page.evaluate(_PRE_STAGE_REFS, args)
+                    refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
                     if (type(refs) is not list or len(refs) > 8192
                             or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None for ref in refs)):
                         return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
@@ -3100,31 +3147,31 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
                 guard()
-                ready = page.evaluate(_CHECK, args)
+                ready = page.evaluate(_DOT_CHECK, args)
                 if ready != "READY":
                     return map_check_hold(ready)
-                current_refs = page.evaluate(_PRE_STAGE_REFS, args)
+                current_refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
                 if (type(current_refs) is not list or len(current_refs) > 8192
                         or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None for ref in current_refs)
                         or tuple(sorted(set(current_refs))) != prior_refs):
                     return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
                 before_stage()
                 guard(effect=True)
-                if page.evaluate(_INSERT, args) is not True:
+                if page.evaluate(_DOT_INSERT, args) is not True:
                     return LocalUISendResult("INSERT_BLOCKED")
                 record("T06_INSERTED")
                 record("FIXED_SETTLE_BEGIN")
                 time.sleep(_PROJECT_NATIVE_SETTLE_SECONDS)
                 record("FIXED_SETTLE_RETURNED")
                 try:
-                    page.wait_for_function(_READY, arg=args, timeout=_PROJECT_SEND_READY_MS, polling=100)
+                    page.wait_for_function(_DOT_READY, arg=args, timeout=_PROJECT_SEND_READY_MS, polling=100)
                 except Exception as exc:
                     if not self._is_playwright_timeout(exc):
                         raise
                     try:
                         if dot_witness(page) != (identity, clock):
                             return LocalUISendResult("TARGET_PAGE_CHANGED")
-                        status = page.evaluate(_PROJECT_NATIVE_READY_STATUS, args)
+                        status = page.evaluate(_DOT_NATIVE_READY_STATUS, args)
                     except ValueError as err:
                         code = str(err)
                         return LocalUISendResult(code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code)
@@ -3135,12 +3182,12 @@ class LocalChromeDoorbellAdapter:
                                              _PROJECT_SEND_READINESS_FAILURES else "PROJECT_SEND_READY_TIMEOUT")
                 record("T07_SEND_ENABLED")
                 guard()
-                button = page.evaluate_handle(_PROJECT_NATIVE_BUTTON, args).as_element()
+                button = page.evaluate_handle(_DOT_NATIVE_BUTTON, args).as_element()
                 if button is None:
                     return LocalUISendResult("SEND_BLOCKED")
                 before_send()
                 guard(effect=True)
-                if button.evaluate(_PROJECT_NATIVE_BUTTON_CURRENT, args) is not True:
+                if button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
                     return LocalUISendResult("SEND_BLOCKED")
                 record("T08_CLICK_CALL")
                 possible_send = True
@@ -3166,7 +3213,7 @@ class LocalChromeDoorbellAdapter:
                     obs_identity, obs_clock = dot_witness(page, post_send=True)
                     if (obs_identity, obs_clock) != (identity, clock):
                         raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                    proof = page.evaluate(_PROVE, args)
+                    proof = page.evaluate(_DOT_PROVE, args)
                     if proof == "AMBIGUOUS DOT TURN":
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
                     valid = (

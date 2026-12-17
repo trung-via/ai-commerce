@@ -11313,8 +11313,10 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
     monkeypatch.setattr(r, "_selected_enrollment_chat", forbidden)
     monkeypatch.setattr(r, "_compose_target", forbidden)
     launch_agy = r._launch_agy
+    dot_ui = r.LocalChromeDoorbellAdapter.dot_decision_ui
     monkeypatch.setattr(r, "_launch_agy", forbidden)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", forbidden)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "dot_decision_ui", forbidden)
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "send_wake", forbidden)
     workspace = local / "agy-workspace"
     skill = workspace / ".agents/skills/wakehub-project-executor/SKILL.md"
@@ -11333,6 +11335,8 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
         executable.chmod(0o600)
     monkeypatch.delenv(r._PROJECT_AGY_ENV, raising=False)
     monkeypatch.setattr(r, "_project_agy_user_env", lambda: None)
+    monkeypatch.delenv(r._DOT_URL_ENV, raising=False)
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: None)
     enrollment = base / r._ENROLLMENT_CONFIG_LOCATION
     setup = {
         "schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration),
@@ -11366,7 +11370,7 @@ def synthetic_project_activation(supervisor, monkeypatch, request):
                            skill=skill, registration=registration, supervisor=supervisor, enrollment=enrollment,
                            workspace=workspace, deployment=deployment, visits=visits, link=link, slugged=slugged,
                            alias_selection=alias_selection, add_page=add_page,
-                           setup=setup, env=env, owner=owner, desktop=desktop, launch_agy=launch_agy)
+                           setup=setup, env=env, owner=owner, desktop=desktop, launch_agy=launch_agy, dot_ui=dot_ui)
 
 
 def test_synthetic_activation_stops_when_verified_9444_profile_drifts(synthetic_project_activation):
@@ -14902,6 +14906,102 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send
                            page=page, context=context, browser=browser_inventory)
 
 
+def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *,
+                                 prior_refs=("dot-prior-1",), fresh_ref="dot-issue-turn-1"):
+    sent, effects, connections, reads = [], [], [], []
+    doorbell = r.cdp_doorbell
+    adapter_time = 0.0
+    expected_prior = sorted(prior_refs)
+
+    def sleep(seconds):
+        nonlocal adapter_time
+        adapter_time += seconds
+
+    class FreshPage:
+        url = "about:blank"
+        clock = 1900
+        text = None
+
+        def goto(self, url, *, wait_until, timeout):
+            assert (url, wait_until, timeout) == (dot_url, "domcontentloaded", 60_000)
+            self.url = url
+            effects.append("load")
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            assert args["url"] == dot_url and args["documentClock"] == self.clock
+            assert args["project"] is False and args["dotTarget"] is True and args["nativeProjectSend"] is True
+            if script == doorbell._DOT_CHECK:
+                return "READY"
+            if script == doorbell._DOT_PRE_STAGE_REFS:
+                return list(prior_refs)
+            if script == doorbell._DOT_INSERT:
+                assert self.text is None and args["standbyRefs"] == expected_prior
+                self.text = args["text"]
+                effects.append("stage")
+                return True
+            assert script == doorbell._DOT_PROVE and self.text == args["text"]
+            assert args["priorRefs"] == expected_prior
+            reads.append(self.url)
+            return fresh_ref if sent == [args["text"]] else False
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert (script, arg["text"], timeout, polling) == (doorbell._DOT_READY, self.text, 20_000, 100)
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._DOT_NATIVE_BUTTON and args["text"] == self.text
+            return SimpleNamespace(as_element=lambda: button)
+
+    class SendButton:
+        def evaluate(self, script, args):
+            assert script == doorbell._DOT_NATIVE_BUTTON_CURRENT and args["text"] == page.text
+            return True
+
+        def click(self, *, timeout):
+            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
+            before_click(page.text)
+            sent.append(page.text)
+            effects.append("click")
+
+    page, button = FreshPage(), SendButton()
+
+    def session(candidate):
+        assert candidate is page
+        details = dict(type="page", targetId="a" * 32, browserContextId="b" * 32, url=page.url)
+        return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
+
+    survivor = SimpleNamespace(url="about:blank")
+
+    def protocol(method, params=None):
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}
+        if method == "Target.getTargets":
+            return {"targetInfos": [dict(type="page", browserContextId="b" * 32,
+                                         targetId=("a" if p is page else "c") * 32) for p in context.pages]}
+        if method == "Target.createTarget":
+            assert params == {"url": "about:blank", "background": True} and context.pages == [survivor]
+            context.pages.append(page)
+            return {"targetId": "a" * 32}
+        assert method == "Target.closeTarget" and params == {"targetId": "a" * 32}
+        context.pages.remove(page)
+        return {"success": True}
+
+    context = SimpleNamespace(pages=[survivor], new_cdp_session=session)
+
+    @contextmanager
+    def browser_inventory(observed_endpoint):
+        assert observed_endpoint == endpoint
+        connections.append(endpoint)
+        yield SimpleNamespace(contexts=[context], is_connected=lambda: True,
+                              new_browser_cdp_session=lambda: SimpleNamespace(send=protocol, detach=lambda: None))
+
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: adapter_time, sleep=sleep))
+    return SimpleNamespace(sent=sent, effects=effects, connections=connections, reads=reads,
+                           page=page, survivor=survivor, context=context, browser=browser_inventory)
+
+
 def test_a10_snapshot_binding_and_ambiguous_owner(monkeypatch):
     from ai_commerce.hostops_v3 import personal
 
@@ -16239,6 +16339,10 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
     s, acq = f.supervisor, r.chrome_acquisition
     cold = fault == "cold-native"
     assert f.activate() == r._PROJECT_ACTIVATED
+    fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    fake_dot_sha256 = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(r.cdp_doorbell, "_OWNER_DOT_URL_SHA256", fake_dot_sha256)
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: fake_dot_url)
     monkeypatch.setattr(r, "_owned_chrome_process", work.owned_chrome_process)
     now = int(r._timestamp("2026-12-07T07:00:00Z")) * 1_000_000_000
     monkeypatch.setattr(r, "time_ns", lambda: now)
@@ -16446,10 +16550,9 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
             assert records[:-1] == original_rows and json.loads(records[-1][3])["phase"] == "SEND_RESERVED"
             assert records[-1][-1] == message.encode("ascii") and records[-1][0] == decision_id
 
-        native_browser = synthetic_native_project_browser(
-            monkeypatch, selection, f.env.endpoint, "https://chatgpt.com/loading/status?next=%2F#latest", before_click)
+        native_browser = synthetic_native_dot_browser(monkeypatch, fake_dot_url, f.env.endpoint, before_click)
         monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=native_browser.browser))
-        monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", work.project_ui)
+        monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "dot_decision_ui", f.dot_ui)
         clears = []
 
         def clear_pending(name, value):
@@ -16481,13 +16584,17 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
         assert json.dumps(final["retired"][0]["core"], sort_keys=True).encode("ascii") == requested_raw
         assert clears == ["LaunchPending"] and len(launches) == len(s.requests) == 1 and len(histories) == 3
         assert native_browser.effects == ["load", "stage", "click"]
-        assert native_browser.reads == ["https://chatgpt.com/loading/status?next=%2F#latest"] * 2
+        assert native_browser.reads == [fake_dot_url] * 2
+        assert native_browser.context.pages == [native_browser.survivor]
         new_rows = read_rows()
         assert new_rows[:-1] == original_rows and new_rows[-1][0] == decision_id
         saved = r._ProjectReservation.read(new_rows[-1][3], new_rows[-1][2])
         assert saved.chat_url is None and new_rows[-1][2] is None
-        assert saved.turn_ref == r.cdp_doorbell._local_project_turn_ref(saved.document, None, saved.payload_sha256)
-        latest = json.loads(diagnostic.read_bytes())
+        assert saved.dot_target_sha256 == fake_dot_sha256 and saved.prior_refs == ("dot-prior-1",)
+        assert saved.turn_ref == "dot-issue-turn-1"
+        latest_bytes = diagnostic.read_bytes()
+        assert fake_dot_url.encode("utf-8") not in latest_bytes
+        latest = json.loads(latest_bytes)
         assert latest["decision_id"] == decision_id
         assert "T10_EXACT_USER" in latest["phases"]["NATIVE_SEND"]["elapsed_ms"]
         run(3)
@@ -16575,10 +16682,9 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
         assert json.loads(message.splitlines()[1])["decision_id"] == a["decision_id"]
         assert json.loads(read_rows()[-1][3])["phase"] == "SEND_RESERVED"
 
-    post_send_url = "https://chatgpt.com/loading%41ef02"
-    native_browser = synthetic_native_project_browser(monkeypatch, selection, f.env.endpoint, post_send_url, before_click)
+    native_browser = synthetic_native_dot_browser(monkeypatch, fake_dot_url, f.env.endpoint, before_click)
     monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=native_browser.browser))
-    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "project_decision_ui", work.project_ui)
+    monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "dot_decision_ui", f.dot_ui)
     assert run().code == r._UI_TURN_OBSERVED
     final = json.loads(read_chrome())
     assert final["launch"] is None and final["retired"][:2] == launches[1]["retired"]
@@ -16588,7 +16694,10 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
     assert rows_after_send[:-1] == original_rows
     fresh = r._ProjectReservation.read(rows_after_send[-1][3], rows_after_send[-1][2])
     assert fresh.phase == "UI_TURN_OBSERVED" and fresh.chat_url is None
-    assert native_browser.effects == ["load", "stage", "click"] and native_browser.reads == [post_send_url] * 2
+    assert fresh.dot_target_sha256 == fake_dot_sha256 and fresh.prior_refs == ("dot-prior-1",)
+    assert fresh.turn_ref == "dot-issue-turn-1"
+    assert native_browser.effects == ["load", "stage", "click"] and native_browser.reads == [fake_dot_url] * 2
+    assert native_browser.context.pages == [native_browser.survivor]
     assert journal._chrome_launch_observation(registration, sid) == "JL_CLEAR"
     duplicate = dict(final, retired=final["retired"] + final["retired"][-1:])
     bad_digest = dict(final, retired=[*final["retired"][:2], dict(final["retired"][2], sha256="f" * 64)])
@@ -23109,6 +23218,31 @@ def test_dot_user_env_and_reservation_invariants(project_user_registry, monkeypa
     assert r._reconcile_committed_pulse_reservation(None, SimpleNamespace(raw={"production_review": {}}), dummy_packet, dot_send) is None
     assert r._reconcile_committed_a10_research_reservation(None, SimpleNamespace(raw={"production_research": {}}), dummy_packet, dot_send) is None
 
+    # 3. Project AGY action keeps original prompt (<=24000) and Windows UTF-16 command (<=32767) budgets without Dot bloat.
+    for dot_token in ("sameRefs", "refsOk", "dotTarget"):
+        assert dot_token not in r.cdp_doorbell._PROJECT_AGY_ACTION
+    agy_binding = r.ResolvedBinding(r.REPOSITORY, r._PROJECT_ROUTE, "http://127.0.0.1:9444", selection.project_url)
+    prefix = b"[AI COMMERCE PROJECT DECISION WAKE]\n"
+    max_payload = prefix + b"x" * (8192 - len(prefix))
+    agy_req = r._ProjectDoorbell(agy_binding, selection, "d" * 64, max_payload)
+    agy_surface = r.cdp_doorbell.LocalUISurface("e" * 64, 1800, ())
+    for project_only_flag, acct in ((True, None), (False, "acct-1")):
+        prompt = r._agy_prompt(agy_req, None, agy_surface, 2**48, acct, project_only=project_only_flag)
+        assert len(prompt) <= 24_000
+        cmd = [
+            r"C:\Users\Owner\AppData\Local\Programs\Antigravity\agy.exe",
+            "--print", prompt,
+            "--model", "gemini-4-hydrogen-low",
+            "--effort", "low",
+            "--output-format", "json",
+            "--sandbox",
+        ]
+        utf16_units = len(r.subprocess.list2cmdline(cmd).encode("utf-16-le", errors="surrogatepass")) // 2 + 1
+        assert utf16_units <= 32_767
+        env_json = json.loads(prompt.splitlines()[-1])
+        assert env_json["action_script"] == r.cdp_doorbell._PROJECT_AGY_ACTION
+        assert "dotTarget" not in env_json["action_args"]
+
 
 def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_ownership(
     flat05, tmp_path, monkeypatch,
@@ -23274,17 +23408,17 @@ def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            if script == doorbell._CHECK:
+            if script == doorbell._DOT_CHECK:
                 return "READY"
-            if script == doorbell._PRE_STAGE_REFS:
+            if script == doorbell._DOT_PRE_STAGE_REFS:
                 assert args["dotTarget"] is True and args["project"] is False
                 return list(thread_history)
-            if script == doorbell._INSERT:
+            if script == doorbell._DOT_INSERT:
                 self.staged = args["text"]
                 return True
-            if script == doorbell._READY:
+            if script == doorbell._DOT_READY:
                 return self.staged == args["text"]
-            if script == doorbell._PROVE:
+            if script == doorbell._DOT_PROVE:
                 assert args["dotTarget"] is True and args["url"] == fake_dot_url
                 if not self.clicked or not self.prove_seq:
                     return False
@@ -23295,11 +23429,11 @@ def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_
             assert self.evaluate(script, arg) is True
 
         def evaluate_handle(self, script, args):
-            assert script == doorbell._PROJECT_NATIVE_BUTTON
+            assert script == doorbell._DOT_NATIVE_BUTTON
 
             class SendBtn:
                 def evaluate(self, s, a):
-                    assert s == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                    assert s == doorbell._DOT_NATIVE_BUTTON_CURRENT
                     return self_page.staged == a["text"]
 
                 def click(self, *, timeout):
@@ -23529,24 +23663,25 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
         def evaluate(self, script, args=None):
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            if script == doorbell._CHECK:
+            is_dot = self.url == fake_dot_url
+            if script == (doorbell._DOT_CHECK if is_dot else doorbell._CHECK):
                 return "PROJECT_AUTH_SURFACE" if mode[0] == "auth" else "READY"
-            if script == doorbell._PRE_STAGE_REFS:
-                return ["prior-1"] if args.get("dotTarget") else []
-            if script == doorbell._INSERT:
+            if script == (doorbell._DOT_PRE_STAGE_REFS if is_dot else doorbell._PRE_STAGE_REFS):
+                return ["prior-1"] if is_dot else []
+            if script == (doorbell._DOT_INSERT if is_dot else doorbell._INSERT):
                 self.staged = args["text"]
                 return True
-            if script == doorbell._READY:
+            if script == (doorbell._DOT_READY if is_dot else doorbell._READY):
                 return self.staged == args["text"]
-            if script == doorbell._PROVE:
+            if is_dot and script == doorbell._DOT_PROVE:
                 if mode[0] == "ok" and self.clicked:
                     return f"dot-ref-{self.idx}"
                 return False
-            if script == doorbell._EXISTING_USER_TURN:
+            if not is_dot and script == doorbell._EXISTING_USER_TURN:
                 return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.clicked else False
-            if script == doorbell._PROJECT_DRAFT_PRESENT:
+            if not is_dot and script == doorbell._PROJECT_DRAFT_PRESENT:
                 return False
-            if script == doorbell._PROJECT_ASSISTANT_DECISION:
+            if not is_dot and script == doorbell._PROJECT_ASSISTANT_DECISION:
                 manifest = json.loads(self.staged.split("\n", 2)[1])
                 cont = manifest["continuation"]
                 return {"status": "COMPLETE", "text": json.dumps({
@@ -23563,11 +23698,12 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             assert self.evaluate(script, arg) is True
 
         def evaluate_handle(self, script, args):
-            assert script == doorbell._PROJECT_NATIVE_BUTTON
+            is_dot = self.url == fake_dot_url
+            assert script == (doorbell._DOT_NATIVE_BUTTON if is_dot else doorbell._PROJECT_NATIVE_BUTTON)
 
             class Btn:
                 def evaluate(self, s, a):
-                    assert s == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                    assert s == (doorbell._DOT_NATIVE_BUTTON_CURRENT if is_dot else doorbell._PROJECT_NATIVE_BUTTON_CURRENT)
                     return self_page.staged == a["text"]
 
                 def click(self, *, timeout):
@@ -23656,18 +23792,23 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
         route_id="a10-m05-to-a03", scope="SOURCE_ONLY_LOCAL",
     )
     owner_po = ProductionPipelineOrchestrator(state_dir=prod_dir, source_sha=registration.source_sha, local_authorization=grant)
-    run_automation(
+    reg = run_automation(
         {
             "schema_version": "A10ResearchRequest.v1", "job_id": "dot-a10-job", "source_sha": registration.source_sha,
             "objective": "Independent A10 alongside missing Dot target", "market": "US", "locale": "en-US",
             "as_of": "2026-12-14T00:00:00Z", "lookback_days": 30, "topic": None,
+            "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"],
         },
         base_dir=a10_dir, source_sha=registration.source_sha, state_dir=a10_dir,
         mode="brain-research", permissions=("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"), production=owner_po,
     )
+    assert reg["status"] == "WAIT" and reg["reason"] == "M00_RESEARCH_PENDING"
     a10_res = r._run_project_wake(make_chrome(), owned_health)
-    assert a10_res.status == "BRAIN_CORRELATED"
+    assert a10_res == r.Result("BRAIN_CORRELATED", "M00_INSUFFICIENT_EVIDENCE", r._A10_RESEARCH_EVIDENCE)
     assert project_visits == [selection.project_url] and not dot_visits  # A10 used Project route, generic Dot stayed unreserved!
+    with closing(sqlite3.connect(journal_path)) as db:
+        reserved_ids = [row[0] for row in db.execute("SELECT decision_id FROM project_wakes").fetchall()]
+    assert len(reserved_ids) == 1 and d1.decision_id not in reserved_ids
 
     # 3. Post-admission auth hold freezes d1 in PRE_SEND with delivery_reason, no click, no fallback, owned tab closed.
     monkeypatch.setattr(r, "_dot_target_user_env", lambda: fake_dot_url)
