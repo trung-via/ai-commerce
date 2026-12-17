@@ -216,6 +216,27 @@ def test_local_existing_path_uses_nofollow_metadata_without_redundant_probes(sou
             worker._local(str(module), under=root / "other")
 
 
+@pytest.mark.parametrize("metadata", [False, True])
+def test_local_builds_lexical_ancestors_once_without_caching_metadata(source_tree, monkeypatch, metadata):
+    root, module = source_tree
+    original = Path.parents
+    lookups = []
+    def observe(path):
+        if path == module:
+            lookups.append(path)
+        return original.__get__(path, type(path))
+
+    monkeypatch.setattr(Path, "parents", property(observe))
+    checks = [worker._local(str(module), under=root, metadata=metadata) for _ in range(2)]
+    if metadata:
+        (first, one), (second, two) = checks
+        assert first == second == module and one is not two
+        assert one.st_ino == two.st_ino and one.st_size == two.st_size
+    else:
+        assert checks == [module, module]
+    assert lookups == [module, module]
+
+
 def test_local_compiled_path_predicate_matches_legacy_and_rejects_before_io(source_tree, monkeypatch):
     root, module = source_tree
     for value in ("", *map(chr, range(256)), "\u0100", "\u1ebf", "\U0001f600", "normal.txt"):
