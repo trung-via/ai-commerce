@@ -575,3 +575,135 @@ def test_m00_brain_research_source_status_derived_from_contributing_evidence_and
             },
         )
 
+
+
+def _brain_series(ledger, values, *, interval=False, hours=24, width=None, conflict=False,
+                  relative=False, skip=()):
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+
+    items = rows(values, unit="index" if relative else "count")
+    last = datetime(2026, 10, 29, tzinfo=timezone.utc)
+    for i, row in enumerate(items):
+        instant = last - timedelta(hours=hours * (len(items) - i - 1))
+        row["observed_at"] = instant.isoformat()
+        if interval:
+            row["observation_window"] = [(instant - timedelta(hours=width or hours)).isoformat(), instant.isoformat()]
+    if conflict:
+        items.append(dict(items[-1], value=99))
+    imported, _ = add(ledger, [s for i, s in enumerate(items) if i not in skip],
+                      verification_status=BRAIN_RESEARCH_SOURCE_STATUS)
+    iid = imported["import"]["import_id"]
+    ctx = relative_context if relative else context
+    return build_series(ledger, import_ids=[iid], topic="coffee", comparison_contexts={
+        iid: ctx(window_kind="INTERVAL" if interval else "POINT", source_status=BRAIN_RESEARCH_SOURCE_STATUS),
+    })
+
+
+@pytest.mark.parametrize("interval", [True, False])
+def test_m00_daily_blocks_and_legacy_reversals(ledger, interval):
+    values = [80, 10, 12, 8, 10, 9, 15, 10, 15, 20, 11, 18, 14, 17, 90]
+    series = _brain_series(ledger, values, interval=interval)
+    legacy = evaluate_trend(series, as_of=AS_OF)
+    assert legacy["status"] == "CONTRADICTORY"
+    assert canonical_bytes(legacy) == canonical_bytes(evaluate_trend(series, as_of=AS_OF, rule=TrendRule()))
+    rule = TrendRule(version="m00-block-median.v1")
+    result = evaluate_trend(series, as_of=AS_OF, rule=rule)
+    assert result["status"] == "GROWING"
+    assert result["comparison"]["baseline_median"] == 10
+    assert result["comparison"]["latest_value"] == 17
+    assert len(result["supporting_signal_ids"]) == 14 and len(result["unused_signal_ids"]) == 1
+    assert result["counterevidence_signal_ids"] and "MATERIAL_DIRECTION_REVERSALS" in result["reason_codes"]
+    for missing, expected in [((2, 3, 10), "GROWING"), ((2, 3, 4), "INSUFFICIENT_HISTORY")]:
+        series = _brain_series(ledger, values, interval=interval, skip=missing)
+        result = evaluate_trend(series, as_of=AS_OF, rule=rule)
+        assert result["status"] == expected and "DAILY_COVERAGE_GAPS" in result["reason_codes"]
+
+
+@pytest.mark.parametrize("values,options,status", [
+    ([1, 2, 3, 4], {}, "INSUFFICIENT_HISTORY"),
+    ([2] * 13 + [100], {}, "STABLE"),
+    ([0] * 7 + [10] * 7, {"relative": True}, "INSUFFICIENT_HISTORY"),
+    ([10] * 7 + [0] * 7, {"relative": True}, "INSUFFICIENT_HISTORY"),
+    ([10] * 14, {"conflict": True}, "CONTRADICTORY"),
+    ([100], {"interval": True, "hours": 720}, "INSUFFICIENT_HISTORY"),
+    ([0, 0, 10, 20], {"hours": 48, "relative": True}, "INSUFFICIENT_HISTORY"),
+    ([10, 20, 10], {"hours": 48}, "INSUFFICIENT_HISTORY"),
+    ([10, 12, 14], {"hours": 48}, "GROWING"),
+    ([90, 10, 10, 11, 13], {"hours": 48, "interval": True}, "STABLE"),
+    ([10, 10, 12, 15, 20], {"hours": 48, "skip": (1,)}, "INSUFFICIENT_HISTORY"),
+])
+def test_m00_native_cadence_and_sparse_controls(ledger, values, options, status):
+    series = _brain_series(ledger, values, **options)
+    result = evaluate_trend(series, as_of=AS_OF, rule=TrendRule(version="m00-block-median.v1"))
+    assert result["status"] == status
+    assert not result["unavailable_signal_ids"]
+    if options.get("relative"):
+        assert "SPARSE_RELATIVE_INDEX" in result["reason_codes"]
+    if len(values) == 5 and options.get("interval"):
+        assert result["comparison"]["latest_value"] == 12
+        assert len(result["unused_signal_ids"]) == 1
+
+
+def test_m00_overlapping_latest_cannot_refresh_support(ledger):
+    series = _brain_series(ledger, [10] * 11, interval=True, width=72)
+    result = evaluate_trend(series, as_of="2026-11-04T12:00:00Z", rule=TrendRule(version="m00-block-median.v1"))
+    assert "OVERLAPPING_OR_REPLAYED_OBSERVATION" in result["reason_codes"]
+    assert "STALE" in result["conditions"] and result["independent_timestamp_count"] == 4
+
+
+def test_m00_distinct_normalizations_and_repeats(ledger):
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+
+    first = _brain_series(ledger, [10] * 14, relative=True)
+    original = first["imports"][0]["import_id"]
+    repeated = [p["signal"] for p in first["points"]]
+    items = rows([10] * 14, unit="index")
+    for item, signal in zip(items, repeated):
+        item["observed_at"] = signal["observed_at"]
+    other, _ = add(ledger, items, bom=True, verification_status=BRAIN_RESEARCH_SOURCE_STATUS)
+    duplicate = other["import"]["import_id"]
+    ctx = relative_context(source_status=BRAIN_RESEARCH_SOURCE_STATUS)
+    rule = TrendRule(version="m00-block-median.v1")
+    for batch, status in [(ctx["query_batch"], "STABLE"), ("other", "INCOMPARABLE")]:
+        series = build_series(ledger, import_ids=[original, duplicate], topic="coffee",
+                              comparison_contexts={original: ctx, duplicate: dict(ctx, query_batch=batch)})
+        result = evaluate_trend(series, as_of=AS_OF, rule=rule)
+        assert result["status"] == status
+        if status == "STABLE":
+            assert result["independent_timestamp_count"] == 14
+            assert len(result["unused_signal_ids"]) == 14
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_m00_calendar_days_keep_comparison_across_full_day_endpoint_conventions(ledger, partial):
+    from ai_commerce.opportunity.core.schemas import BRAIN_RESEARCH_SOURCE_STATUS
+    from ai_commerce.opportunity.proposals.planning import propose_opportunities
+
+    items = rows([10] * 7 + [20] * 7, timezone="UTC+07:00")
+    zone = timezone(timedelta(hours=7))
+    first = datetime(2026, 10, 15, tzinfo=zone)
+    for i, row in enumerate(items):
+        start = first + timedelta(days=i)
+        loss = timedelta(hours=2) if partial and i == 10 else timedelta(seconds=i % 2)
+        end = start + timedelta(days=1) - loss
+        row.update(observed_at=end.isoformat(), observation_window=[start.isoformat(), end.isoformat()])
+
+    imported, _ = add(ledger, items, verification_status=BRAIN_RESEARCH_SOURCE_STATUS)
+    iid = imported["import"]["import_id"]
+    series = build_series(ledger, import_ids=[iid], topic="coffee", comparison_contexts={
+        iid: context(window_kind="INTERVAL", source_status=BRAIN_RESEARCH_SOURCE_STATUS),
+    })
+    assert series["comparison_status"] == "INCOMPARABLE"
+    assert evaluate_trend(series, as_of=AS_OF)["status"] == "INCOMPARABLE"
+
+    rule = TrendRule(version="m00-block-median.v1")
+    status = "INCOMPARABLE" if partial else "GROWING"
+    hypothesis = evaluate_trend(series, as_of=AS_OF, rule=rule)
+    assert hypothesis["status"] == status
+    proposal, = propose_opportunities(trend_series=[series], signal_ledger=ledger, as_of=AS_OF, trend_rule=rule)
+    assert proposal["trend"]["status"] == status
+    assert proposal["trend"]["comparison_status"] == ("INCOMPARABLE" if partial else "COMPARABLE")
+    if not partial:
+        assert hypothesis["comparison"]["baseline_median"] == 10
+        assert hypothesis["comparison"]["latest_value"] == 20
+        assert len(hypothesis["supporting_signal_ids"]) == 14

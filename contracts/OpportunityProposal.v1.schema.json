@@ -253,7 +253,10 @@
               "additionalProperties": false,
               "properties": {
                 "version": {
-                  "const": "median-baseline-delta.v1"
+                  "enum": [
+                    "median-baseline-delta.v1",
+                    "m00-block-median.v1"
+                  ]
                 },
                 "min_observations": {
                   "type": "integer",
@@ -1118,7 +1121,10 @@
                 "additionalProperties": false,
                 "properties": {
                   "version": {
-                    "const": "median-baseline-delta.v1"
+                    "enum": [
+                      "median-baseline-delta.v1",
+                      "m00-block-median.v1"
+                    ]
                   },
                   "min_observations": {
                     "type": "integer",
