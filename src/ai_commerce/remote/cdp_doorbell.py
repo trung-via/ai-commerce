@@ -217,9 +217,24 @@ const draftContainerText = (container, depth = 0) => {
   if (depth > 8) return null;
   const nodes = [...container.childNodes];
   if (!nodes.length) return null;
-  if (nodes.every(n => n.nodeType === 1 && ['P', 'DIV'].includes(n.tagName))) {
+  // Chromium can keep the first line inline when insertText starts in an
+  // empty editor, then put subsequent lines in sibling DIVs.
+  const isLineBlock = n => n.nodeType === 1 && ['P', 'DIV'].includes(n.tagName);
+  const firstBlock = nodes.findIndex(isLineBlock);
+  if (firstBlock >= 0) {
+    if (!nodes.slice(firstBlock).every(isLineBlock)) return null;
     const lines = [];
-    for (const p of nodes) {
+    if (firstBlock > 0) {
+      let firstLine = '';
+      for (const node of nodes.slice(0, firstBlock)) {
+        const text = plainDraft(node, false, depth + 1);
+        if (text === null) return null;
+        firstLine += text;
+      }
+      if (firstLine === '') return null;
+      lines.push(firstLine);
+    }
+    for (const p of nodes.slice(firstBlock)) {
       if (!visibleRendered(p)) return null;
       const children = [...p.childNodes];
       if (children.length === 1 && children[0].nodeType === 1 &&

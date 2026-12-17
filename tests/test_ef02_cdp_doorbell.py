@@ -6424,7 +6424,19 @@ const buildDotTree = ({vietnameseSend = false} = {}) => {
 let dom = buildDotTree();
 assertEq(check(args), 'READY', 'empty dot thread preflight ready with disabled send');
 assertEq(refsFn(args), [], 'empty dot prior inventory');
+// Native Chromium on a truly empty editor keeps the first line as a text
+// node, then wraps later lines in DIV siblings.
+document.execCommand = (cmd, _ui, text) => {
+  if (cmd !== 'insertText') return false;
+  const [first, ...rest] = text.split('\n');
+  dom.editor.replaceChildren(txt(first), ...rest.map(line => el('div', {}, [txt(line)])));
+  dom.sendBtn.disabled = false;
+  return true;
+};
 assertEq(insert(args), true, 'insert succeeds on empty-history dot composer');
+dom.editor.appendChild(txt('unexpected trailing content'));
+assertEq(ready(args), false, 'unexpected inline content after native line blocks cannot send');
+dom.editor.removeChild(dom.editor.childNodes[dom.editor.childNodes.length - 1]);
 assertEq(ready(args), true, 'ready succeeds on empty-history dot composer');
 assertEq(nativeStatus(args), 'READY', 'native status ready on empty-history dot');
 assertEq(nativeButton(args) === dom.sendBtn, true, 'exact send button handle selected');
