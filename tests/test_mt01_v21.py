@@ -2700,15 +2700,35 @@ def test_protected_runtime_owner_canary_survives_companion_test_restore(monkeypa
 
     kw = dict(repo=root, base_sha=base, manifest_groups=trusted,
               candidate_groups=static)
-    # Current runtime must pass the independent normal-action canary.
-    oracle.verify_committed_owner_runtime_canary(**kw)
+    from copy import deepcopy
 
     original = impact_v21.registered_action_plan
+    hostops = ["src/ai_commerce/hostops_v3/personal.py"]
+    observed = []
 
-    # Both candidate source AND its companion tests could be restored; this
-    # protected oracle must still reject missing committed owner mappings.
-    def restored_without_committed_owner(*args, **kwargs):
-        result = original(*args, **kwargs)
+    def record_hostops_plan(**inputs):
+        result = original(**inputs)
+        if inputs["changed_paths"] == hostops:
+            observed.append((deepcopy(inputs), deepcopy(result)))
+        return result
+
+    # The positive canary still runs the real planner and binding verifier for
+    # all three owners. Keep one real HostOps plan for the two negative controls.
+    with monkeypatch.context() as positive:
+        positive.setattr(impact_v21, "registered_action_plan", record_hostops_plan)
+        oracle.verify_committed_owner_runtime_canary(**kw)
+    (recorded_inputs, recorded_plan), = observed
+
+    def hostops_plan(**inputs):
+        # Negative controls must exercise the identical request and must not
+        # mutate the positive result or leak changes into the other control.
+        assert inputs == recorded_inputs
+        return deepcopy(recorded_plan)
+
+    # Candidate source and its companion tests could be restored together.
+    # Only the runtime owner mapping is removed; the protected oracle still runs.
+    def restored_without_committed_owner(**inputs):
+        result = hostops_plan(**inputs)
         result["selected_groups"] = [
             n for n in result["selected_groups"] if n != "hostops-personal"]
         result["groups"] = [
@@ -2720,9 +2740,9 @@ def test_protected_runtime_owner_canary_survives_companion_test_restore(monkeypa
     with pytest.raises(ValueError, match="BASELINE_RUNTIME_OWNER_GRAPH_MISSING"):
         oracle.verify_committed_owner_runtime_canary(**kw)
 
-    # Restore the genuine planner and falsify only the runtime binding.
-    def restored_invalid_owner_binding(*args, **kwargs):
-        result = original(*args, **kwargs)
+    # Falsify only the runtime binding; retain the independent real verifier.
+    def restored_invalid_owner_binding(**inputs):
+        result = hostops_plan(**inputs)
         for entry in result["groups"]:
             if entry.get("group") == "hostops-personal":
                 entry["binding"]["onboarding_manifest_sha256"] = "0" * 64
