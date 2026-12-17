@@ -147,8 +147,12 @@ const projectMatches = () => args.project === false && args.dotTarget === true &
   args.nativeProjectSend === true &&
   typeof args.documentClock === 'number' && Number.isFinite(args.documentClock) && args.documentClock > 0;
 const accountMatches = () => {
-  if (!args.account_id) return true;
-  const accounts = document.querySelectorAll('[data-account-id]');
+  const accounts = [...document.querySelectorAll('[data-account-id]')];
+  if (!args.account_id) {
+    if (!accounts.length) return true;
+    const vals = accounts.map(a => a.getAttribute('data-account-id'));
+    return vals.every(v => typeof v === 'string' && v.length > 0 && v === vals[0]);
+  }
   return accounts.length === 1 && accounts[0].getAttribute('data-account-id') === args.account_id;
 };
 const verificationSelector = 'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"]';
@@ -1182,6 +1186,408 @@ _PROVE = "(args) => { " + _GUARD + """
  return found.length===1 && found[0].getClientRects().length > 0;
 }"""
 _DOT_PROVE = "(args) => { " + _DOT_GUARD + " return dotProve(); }"
+
+_DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
+ const DOT_SEND_ERROR_SEL = '[data-testid*="send-error" i], [data-testid="retry-send-button"]';
+ const DOT_ERROR_SEL = DOT_SEND_ERROR_SEL + ', [data-testid*="stream-error" i], ' +
+   '[data-testid*="response-error" i], [data-testid="conversation-turn-error"], [data-testid="retry-button"], ' +
+   '[data-testid="retry-response-button"], [data-state="error"], [data-state="cancelled"], ' +
+   '[data-status="error"], [data-status="failed"], [data-status="cancelled"], ' +
+   '[data-message-status="error"], [data-dot-message-status="error"], ' +
+   '[data-dot-message-status="failed"], [data-dot-message-status="cancelled"], [data-error="true"]';
+ const DOT_STREAM_SEL = '[aria-busy="true"], [role="progressbar"], [data-is-thinking="true"], ' +
+   '[data-is-streaming="true"], [data-streaming="true"], [data-state="thinking"], [data-state="running"], ' +
+   '[data-state="streaming"], [data-state="pending"], [data-state="in_progress"], ' +
+   '[data-status="pending"], [data-status="streaming"], [data-status="sending"], ' +
+   '[data-message-status="streaming"], [data-message-status="in_progress"], [data-message-status="pending"], ' +
+   '[data-dot-message-status="streaming"], [data-dot-message-status="in_progress"], ' +
+   '[data-dot-message-status="pending"], [data-final="false"], [data-complete="false"], ' +
+   '.result-streaming, [data-testid*="thinking" i], [data-testid*="tool-call" i], ' +
+   '[data-testid*="streaming" i], [data-testid*="typing" i]';
+ const DOT_REPLY_ATTRS = [
+   'data-reply-to-message-id', 'data-reply-to-id', 'data-parent-message-id',
+   'data-in-reply-to', 'data-reply-target-id', 'data-quoted-message-id',
+ ];
+ const DOT_AUTHOR_ATTRS = ['data-message-author-role', 'data-turn', 'data-author-role', 'data-author', 'data-sender-role'];
+ const DOT_STATUS_ATTRS = ['data-state', 'data-status', 'data-message-status', 'data-dot-message-status'];
+ const DOT_FINAL_OK_STATES = new Set([
+   'complete', 'completed', 'finished', 'final', 'done', 'sent', 'delivered', 'finished_successfully',
+ ]);
+ const DOT_EXCLUDED_ANCESTORS = 'form, textarea, input, [contenteditable], [role="textbox"], nav, header, button, [role="toolbar"]';
+
+ if (!sameDocument() || !sameRoute()) return {status: 'TARGET_PAGE_CHANGED'};
+ if (!projectMatches()) return {status: 'SURFACE_UNPROVEN'};
+ if (!accountMatches()) return {status: 'ACCOUNT_UNPROVEN'};
+ if (authBlocked()) return {status: 'PROJECT_AUTH_SURFACE'};
+ if (dotSurfaceBlocked(true)) return {status: 'SURFACE_UNPROVEN'};
+ if (document.querySelectorAll('*').length > 20000) return {status: 'SURFACE_UNPROVEN'};
+ if (!Array.isArray(args.priorRefs) || args.priorRefs.length > DOT_MAX_ROWS ||
+     new Set(args.priorRefs).size !== args.priorRefs.length ||
+     args.priorRefs.some(ref => typeof ref !== 'string' || !DOT_PROJ_REF.test(ref))) {
+   return {status: 'SURFACE_UNPROVEN'};
+ }
+ if (typeof args.expectedRequestSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(args.expectedRequestSha256) ||
+     typeof args.expectedReservationId !== 'string' || !/^[0-9a-f]{64}$/.test(args.expectedReservationId)) {
+   return {status: 'SURFACE_UNPROVEN'};
+ }
+
+ const thread = dotThread();
+ if (!thread) return {status: 'SURFACE_UNPROVEN'};
+ const inv = dotInventory(thread);
+ if (!inv.ok) return {status: inv.ambiguous ? 'AMBIGUOUS_USER_TURN' : 'SURFACE_UNPROVEN'};
+
+ let userRow = null;
+ const expectedUserRef = typeof args.expectedUserRef === 'string' && args.expectedUserRef.length ? args.expectedUserRef : null;
+ if (expectedUserRef !== null) {
+   if (!DOT_PROJ_REF.test(expectedUserRef) || args.priorRefs.includes(expectedUserRef)) {
+     return {status: 'SURFACE_UNPROVEN'};
+   }
+   const byRef = inv.rows.filter(r => r.ref === expectedUserRef);
+   if (byRef.length !== 1) return {status: 'NO_USER_TURN'};
+   if (!byRef[0].isOwner || !dotMessageMatches(byRef[0].textEl)) return {status: 'NO_USER_TURN'};
+   const matchedOwners = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
+   if (matchedOwners.length !== 1 || matchedOwners[0] !== byRef[0]) return {status: 'AMBIGUOUS_USER_TURN'};
+   userRow = byRef[0];
+ } else {
+   const matched = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
+   const freshOwners = inv.rows.filter(r => r.isOwner && !args.priorRefs.includes(r.ref));
+   if (matched.length > 1 || freshOwners.length > 1) return {status: 'AMBIGUOUS_USER_TURN'};
+   if (matched.length !== 1 || freshOwners.length !== 1 || matched[0] !== freshOwners[0]) {
+     return {status: 'NO_USER_TURN'};
+   }
+   userRow = matched[0];
+   if (!DOT_PROJ_REF.test(userRow.ref) || /^localui-[0-9a-f]{56}$/.test(userRow.ref) ||
+       args.priorRefs.includes(userRow.ref)) {
+     return {status: 'NO_USER_TURN'};
+   }
+ }
+ const userIdx = inv.rows.indexOf(userRow);
+ if (userIdx < 0) return {status: 'NO_USER_TURN'};
+
+ const afterRows = inv.rows.slice(userIdx + 1);
+ if (afterRows.some(r => args.priorRefs.includes(r.ref))) {
+   return {status: 'HISTORY_REORDERED', userRef: userRow.ref};
+ }
+
+ const shows = (root, selector) =>
+   (root.matches(selector) && visibleRendered(root)) ||
+   [...root.querySelectorAll(selector)].some(visibleRendered);
+
+ const sendFailed = [...thread.querySelectorAll(DOT_SEND_ERROR_SEL)].some(el =>
+   visibleRendered(el) && !el.closest('nav, header, aside'));
+ if (sendFailed) return {status: 'RESPONSE_ERROR', userRef: userRow.ref};
+
+ const activeStop = [...thread.querySelectorAll(args.stop + ', ' + DOT_EXTRA_STOP_SEL)].some(el =>
+   visibleRendered(el) && !el.closest('nav, header, aside') &&
+   !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+ if (activeStop) return {status: 'STREAMING', userRef: userRow.ref};
+
+ const threadStreaming = [...inv.list.querySelectorAll(DOT_STREAM_SEL)].some(el =>
+   visibleRendered(el) && !el.closest('article.message-row'));
+ if (threadStreaming) return {status: 'STREAMING', userRef: userRow.ref};
+
+ const hasContradictoryAuthor = row => {
+   const checkNode = node => {
+     for (const attr of DOT_AUTHOR_ATTRS) {
+       const val = node.getAttribute(attr);
+       if (val !== null && val.trim().toLowerCase() !== 'assistant') return true;
+     }
+     const role = node.getAttribute('data-role');
+     if (role !== null && ['user', 'system', 'tool'].includes(role.trim().toLowerCase())) return true;
+     return false;
+   };
+   if (checkNode(row)) return true;
+   for (let p = row.parentElement; p && p !== inv.list && inv.list.contains(p); p = p.parentElement) {
+     if (checkNode(p)) return true;
+   }
+   for (const child of row.querySelectorAll('*')) {
+     if (checkNode(child)) return true;
+   }
+   return false;
+ };
+
+ const extractReplyAssociation = row => {
+   const nodes = [row, ...row.querySelectorAll('*')];
+   let found = false;
+   let targetRef = null;
+   let targetFullId = null;
+   for (const node of nodes) {
+     for (const attr of DOT_REPLY_ATTRS) {
+       const val = node.getAttribute(attr);
+       if (val === null) continue;
+       found = true;
+       const trimmed = val.trim();
+       const m = DOT_FULL_ID.exec(trimmed);
+       let ref = null;
+       let fullId = null;
+       if (m) {
+         ref = m[1];
+         fullId = trimmed;
+       } else if (DOT_PROJ_REF.test(trimmed)) {
+         ref = trimmed;
+       } else {
+         return {present: true, valid: false, matchesUser: false, ref: null};
+       }
+       if (targetRef !== null && targetRef !== ref) {
+         return {present: true, valid: false, matchesUser: false, ref: null};
+       }
+       if (targetFullId !== null && fullId !== null && targetFullId !== fullId) {
+         return {present: true, valid: false, matchesUser: false, ref: null};
+       }
+       targetRef = ref;
+       if (fullId !== null) targetFullId = fullId;
+     }
+   }
+   if (!found) return {present: false, valid: true, matchesUser: false, ref: null};
+   const matchesUser = targetRef === userRow.ref && (targetFullId === null || targetFullId === userRow.fullId);
+   return {present: true, valid: true, matchesUser, ref: targetRef};
+ };
+
+ const mentionsExpectedIds = rowObj => {
+   const raw = rowObj.body.textContent || '';
+   return raw.includes(args.expectedReservationId) || raw.includes(args.expectedRequestSha256);
+ };
+
+ const hasUncertainStatus = row => {
+   const nodes = [row, ...row.querySelectorAll('*')];
+   for (const node of nodes) {
+     if (node !== row && !visibleRendered(node)) continue;
+     for (const flag of ['data-final', 'data-complete']) {
+       const val = node.getAttribute(flag);
+       if (val !== null && val.trim().toLowerCase() !== 'true') return true;
+     }
+     for (const attr of DOT_STATUS_ATTRS) {
+       const val = node.getAttribute(attr);
+       if (val !== null && !DOT_FINAL_OK_STATES.has(val.trim().toLowerCase())) return true;
+     }
+   }
+   return false;
+ };
+
+ const codeTextStrict = (node, depth = 0) => {
+   if (depth > 16) return null;
+   if (node.nodeType === 3) return node.textContent;
+   if (node.nodeType !== 1) return null;
+   if (node.tagName === 'BR') return node.childNodes.length === 0 && renderedEl(node) ? '\n' : null;
+   if (!visibleRendered(node)) return null;
+   if (node.tagName === 'BUTTON' || node.closest('button')) return null;
+   let out = '';
+   for (const child of node.childNodes) {
+     const part = codeTextStrict(child, depth + 1);
+     if (part === null) return null;
+     out += part;
+   }
+   return out;
+ };
+
+ const nonPreTextAllowed = (root, pre) => {
+   const walk = (node, depth = 0) => {
+     if (depth > 16) return false;
+     if (node === pre) return true;
+     if (node.nodeType === 3) {
+       const trimmed = (node.textContent || '').trim();
+       if (!trimmed) return true;
+       const parent = node.parentElement;
+       if (!parent || !visibleRendered(parent)) return false;
+       if (parent.closest('button')) return true;
+       const header = parent.closest('[data-code-header], [data-code-language], [role="toolbar"], .code-header, .code-block-header');
+       if (header && root.contains(header) && /^(?:json|copy(?:\s+code)?|copied)$/i.test(trimmed)) return true;
+       return false;
+     }
+     if (node.nodeType !== 1) return false;
+     if (!visibleRendered(node)) {
+       return (node.textContent || '').trim() === '';
+     }
+     for (const child of node.childNodes) {
+       if (!walk(child, depth + 1)) return false;
+     }
+     return true;
+   };
+   return walk(root, 0);
+ };
+
+ const codeLangOk = el => {
+   const dataLang = el.getAttribute('data-language');
+   if (dataLang !== null && dataLang.trim() !== '' && dataLang.trim().toLowerCase() !== 'json') return false;
+   const cls = el.getAttribute('class') || '';
+   for (const token of cls.split(/\s+/)) {
+     const m = /^(?:language|lang)-([A-Za-z0-9_+-]+)$/i.exec(token);
+     if (m && m[1].toLowerCase() !== 'json') return false;
+   }
+   return true;
+ };
+
+ const maxChars = Number.isSafeInteger(args.assistantMaxChars) && args.assistantMaxChars > 0
+   ? args.assistantMaxChars : 32768;
+
+ const extractAssistantPayload = rowObj => {
+   if (!visibleRendered(rowObj.row) || !visibleRendered(rowObj.body)) return {kind: 'INVALID'};
+   const selBody = [...rowObj.body.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
+   const selRow = [...rowObj.row.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
+   if (selBody.length > 1 || selRow.length !== selBody.length) return {kind: 'INVALID'};
+   let textEl = null;
+   if (selBody.length === 1) {
+     textEl = selBody[0];
+   } else {
+     const plainBody = [...rowObj.body.querySelectorAll('.message-text')];
+     const plainRow = [...rowObj.row.querySelectorAll('.message-text')];
+     if (plainBody.length !== 1 || plainRow.length !== 1 || plainBody[0] !== plainRow[0]) {
+       return {kind: 'INVALID'};
+     }
+     textEl = plainBody[0];
+   }
+   if (!visibleRendered(textEl) || rowObj.row.closest(DOT_EXCLUDED_ANCESTORS) ||
+       textEl.closest(DOT_EXCLUDED_ANCESTORS)) {
+     return {kind: 'INVALID'};
+   }
+   if ([...textEl.querySelectorAll('*')].some(el => (el.textContent || '').trim() !== '' && !visibleRendered(el))) {
+     return {kind: 'INVALID'};
+   }
+   const pres = [...textEl.querySelectorAll('pre')];
+   if (pres.length > 1) return {kind: 'INVALID'};
+   let extracted = null;
+   if (pres.length === 1) {
+     const pre = pres[0];
+     if (!visibleRendered(pre) || !codeLangOk(pre)) return {kind: 'INVALID'};
+     const preCodes = [...pre.querySelectorAll('code')];
+     const allCodes = [...textEl.querySelectorAll('code')];
+     if (preCodes.length > 1 || allCodes.length !== preCodes.length) return {kind: 'INVALID'};
+     const codeRoot = preCodes.length === 1 ? preCodes[0] : pre;
+     if (!visibleRendered(codeRoot) || !codeLangOk(codeRoot)) return {kind: 'INVALID'};
+     if (!nonPreTextAllowed(textEl, pre)) return {kind: 'INVALID'};
+     const rawCode = codeTextStrict(codeRoot);
+     if (typeof rawCode !== 'string') return {kind: 'INVALID'};
+     extracted = rawCode.replace(/\r\n/g, '\n').trim();
+   } else {
+     const codes = [...textEl.querySelectorAll('code')];
+     if (codes.length > 1) return {kind: 'INVALID'};
+     if (codes.length === 1) {
+       const codeEl = codes[0];
+       if (!visibleRendered(codeEl) || !codeLangOk(codeEl) || !nonPreTextAllowed(textEl, codeEl)) {
+         return {kind: 'INVALID'};
+       }
+       const rawCode = codeTextStrict(codeEl);
+       if (typeof rawCode !== 'string') return {kind: 'INVALID'};
+       extracted = rawCode.replace(/\r\n/g, '\n').trim();
+     } else {
+       const rawPlain = dotContainerText(textEl);
+       if (typeof rawPlain !== 'string') return {kind: 'INVALID'};
+       let candidateText = rawPlain.replace(/\r\n/g, '\n').trim();
+       const fenced = /^```(?:json)?\n([\s\S]+?)\n```$/.exec(candidateText);
+       if (fenced) {
+         if (fenced[1].includes('```')) return {kind: 'INVALID'};
+         candidateText = fenced[1].trim();
+       }
+       extracted = candidateText;
+     }
+   }
+   if (!extracted) return {kind: 'EMPTY'};
+   if (extracted.length > maxChars) return {kind: 'TOO_LARGE'};
+   if (!extracted.startsWith('{') || !extracted.endsWith('}')) return {kind: 'INVALID'};
+   return {kind: 'OK', text: extracted};
+ };
+
+ let firstInterveningUserPos = afterRows.length;
+ const directToUser = [];
+ const directToOther = [];
+ const unlinked = [];
+ const unverifiedNonSelf = [];
+
+ for (let pos = 0; pos < afterRows.length; pos++) {
+   const entry = afterRows[pos];
+   if (entry.isOwner) {
+     if (pos < firstInterveningUserPos) firstInterveningUserPos = pos;
+     continue;
+   }
+   const replyInfo = extractReplyAssociation(entry.row);
+   const isMarkD = hasDotMessage(entry.row, inv.list) &&
+     !hasAncestorInside(entry.row, inv.list, '.self') &&
+     !hasContradictoryAuthor(entry.row);
+   if (!isMarkD) {
+     unverifiedNonSelf.push({entry, pos, replyInfo});
+     continue;
+   }
+   if (replyInfo.present && !replyInfo.valid) {
+     return {status: 'REPLY_UNBOUND', userRef: userRow.ref};
+   }
+   if (replyInfo.present && replyInfo.matchesUser) {
+     directToUser.push({entry, pos, replyInfo});
+   } else if (replyInfo.present) {
+     directToOther.push({entry, pos, replyInfo});
+   } else {
+     unlinked.push({entry, pos, replyInfo});
+   }
+ }
+
+ for (const item of unverifiedNonSelf) {
+   if ((item.replyInfo.present && item.replyInfo.matchesUser) || mentionsExpectedIds(item.entry)) {
+     return {status: 'AUTHOR_UNVERIFIED', userRef: userRow.ref};
+   }
+ }
+
+ let selected = null;
+ let isDirectReply = false;
+ if (directToUser.length > 1) {
+   return {status: 'AMBIGUOUS_ASSISTANT_TURN', userRef: userRow.ref};
+ }
+ if (directToUser.length === 1) {
+   if (directToOther.some(item => mentionsExpectedIds(item.entry)) ||
+       unlinked.some(item => mentionsExpectedIds(item.entry))) {
+     return {status: 'AMBIGUOUS_ASSISTANT_TURN', userRef: userRow.ref};
+   }
+   selected = directToUser[0].entry;
+   isDirectReply = true;
+ } else {
+   if (directToOther.some(item => mentionsExpectedIds(item.entry))) {
+     return {status: 'REPLY_UNBOUND', userRef: userRow.ref};
+   }
+   const unlinkedBeforeUser = unlinked.filter(item => item.pos < firstInterveningUserPos);
+   const unlinkedAfterUser = unlinked.filter(item => item.pos > firstInterveningUserPos);
+   if (unlinkedAfterUser.some(item => mentionsExpectedIds(item.entry))) {
+     return {
+       status: unlinkedBeforeUser.length === 0 ? 'INTERVENING_USER_TURN' : 'AMBIGUOUS_ASSISTANT_TURN',
+       userRef: userRow.ref,
+     };
+   }
+   if (unlinkedBeforeUser.length === 0) {
+     if (unverifiedNonSelf.some(item => item.pos < firstInterveningUserPos)) {
+       return {status: 'AUTHOR_UNVERIFIED', userRef: userRow.ref};
+     }
+     return {status: 'NO_ASSISTANT_TURN', userRef: userRow.ref};
+   }
+   if (unlinkedBeforeUser.length > 1) {
+     return {status: 'AMBIGUOUS_ASSISTANT_TURN', userRef: userRow.ref};
+   }
+   selected = unlinkedBeforeUser[0].entry;
+   isDirectReply = false;
+ }
+
+ if (!visibleRendered(selected.row) || !visibleRendered(selected.body)) {
+   return {status: 'RESPONSE_INVALID', userRef: userRow.ref};
+ }
+ if (shows(selected.row, DOT_ERROR_SEL)) {
+   return {status: 'RESPONSE_ERROR', userRef: userRow.ref};
+ }
+ if (shows(selected.row, DOT_STREAM_SEL)) {
+   return {status: 'STREAMING', userRef: userRow.ref};
+ }
+ if (hasUncertainStatus(selected.row)) {
+   return {status: 'FINALITY_UNVERIFIED', userRef: userRow.ref};
+ }
+ const payload = extractAssistantPayload(selected);
+ if (payload.kind === 'TOO_LARGE') return {status: 'RESPONSE_TOO_LARGE', userRef: userRow.ref};
+ if (payload.kind === 'EMPTY') return {status: 'NO_ASSISTANT_TURN', userRef: userRow.ref};
+ if (payload.kind !== 'OK') return {status: 'RESPONSE_INVALID', userRef: userRow.ref};
+ return {
+   status: 'COMPLETE',
+   userRef: userRow.ref,
+   assistantRef: selected.ref,
+   directReply: isDirectReply,
+   replyToRef: isDirectReply ? userRow.ref : null,
+   authorEvidence: 'DOT_MESSAGE_MARKED',
+   text: payload.text,
+ };
+}"""
 
 _PRE_STAGE_REFS_BODY = """
  return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
@@ -2348,6 +2754,24 @@ class ProjectAssistantObservation:
     @property
     def verified_by_doorbell(self) -> bool:
         return self._token is _ASSISTANT_OBSERVATION_TOKEN
+
+
+@dataclass(frozen=True, repr=False)
+class DotAssistantObservation(ProjectAssistantObservation):
+    """Owner-local bounded observation of a single correlated Mark D Dot A10 JSON reply.
+
+    Separately typed from ProjectAssistantObservation so Project validators
+    never accept Dot evidence and Dot validators never accept Project
+    evidence. Never claims live private server authentication or proves
+    unverified deployed Dot markup outside observed DOM attributes.
+    """
+    dot_target_sha256: str = ""
+    observed_document: str = ""
+    assistant_turn_ref: str = ""
+    direct_reply: bool = False
+    reply_to_turn_ref: str | None = None
+    author_evidence: str = ""
+    recovered_by_turn_ref: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -3562,6 +3986,100 @@ class LocalChromeDoorbellAdapter:
                 return None, code
             return None, "PROJECT_CDP_UNAVAILABLE"
 
+    def resolve_dot_reconcile_url(
+        self,
+        *,
+        binding: ResolvedBinding,
+        revalidate: Callable[[], None],
+        browser=None,
+        expected_sha256: str | None = None,
+        document: str | None = None,
+    ) -> tuple[str | None, str]:
+        """Resolve the exact frozen Dot URL for read-only A10 reconciliation.
+
+        Allows coexistence of a manual Dot tab and the reservation's own still-open
+        owned tab (matching ``document``). Never mutates, navigates, or closes tabs.
+        """
+        if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
+                or not _is_windows() or not callable(revalidate)):
+            return None, "PROJECT_TARGET_UNVERIFIED"
+        expected = _OWNER_DOT_URL_SHA256 if expected_sha256 is None else expected_sha256
+        if type(expected) is not str or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+            return None, "DOT_TARGET_INVALID"
+        if document is not None and (type(document) is not str or re.fullmatch(r"[0-9a-f]{64}", document) is None):
+            return None, "PROJECT_DOORBELL_INVALID"
+        try:
+            revalidate()
+            connection = (nullcontext(browser) if browser is not None
+                          else self.inventory._browser(binding.cdp_endpoint))
+            with connection as attached:
+                contexts = list(attached.contexts)
+                if len(contexts) != 1:
+                    return None, "EXACT_CHAT_CONTEXT_AMBIGUOUS"
+                context = contexts[0]
+                pages = list(context.pages)
+                if len(pages) > 64:
+                    return None, "DOT_TARGET_AMBIGUOUS"
+                matches = []
+                for page in pages:
+                    url = getattr(page, "url", None)
+                    if (type(url) is str and url.isascii() and _DOT_URL.fullmatch(url) is not None
+                            and hashlib.sha256(url.encode("utf-8")).hexdigest() == expected):
+                        ctx_id, tgt_id, cdp_url = self._cdp_target_info(context, page)
+                        if cdp_url != url:
+                            return None, "DOT_TARGET_UNVERIFIED"
+                        matches.append((page, url, (ctx_id, tgt_id)))
+                if not matches:
+                    return None, "DOT_TARGET_NOT_FOUND"
+                urls = {m_url for _, m_url, _ in matches}
+                if len(urls) != 1:
+                    return None, "DOT_TARGET_AMBIGUOUS"
+                matched_url = next(iter(urls))
+                if len(matches) == 1:
+                    matched_page, _, matched_target = matches[0]
+                    revalidate()
+                    if (list(attached.contexts) != contexts
+                            or not any(candidate is matched_page for candidate in context.pages)
+                            or matched_page.url != matched_url):
+                        return None, "TARGET_PAGE_CHANGED"
+                    ctx_id, tgt_id, cdp_url = self._cdp_target_info(context, matched_page)
+                    if (ctx_id, tgt_id) != matched_target or cdp_url != matched_url:
+                        return None, "TARGET_PAGE_CHANGED"
+                    return matched_url, "READY"
+                if document is None:
+                    return None, "DOT_TARGET_AMBIGUOUS"
+                owned = []
+                for page, url, (ctx_id, tgt_id) in matches:
+                    try:
+                        clock = page.evaluate(_DOCUMENT_CLOCK)
+                    except Exception:
+                        continue
+                    if type(clock) not in (int, float) or not 0 < clock < 2**53:
+                        continue
+                    commitment = hashlib.sha256(
+                        f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")
+                    ).hexdigest()
+                    if commitment == document:
+                        owned.append((page, (ctx_id, tgt_id), clock))
+                if len(owned) != 1:
+                    return None, "DOT_TARGET_AMBIGUOUS"
+                matched_page, matched_target, matched_clock = owned[0]
+                revalidate()
+                if (list(attached.contexts) != contexts
+                        or not any(candidate is matched_page for candidate in context.pages)
+                        or matched_page.url != matched_url
+                        or matched_page.evaluate(_DOCUMENT_CLOCK) != matched_clock):
+                    return None, "TARGET_PAGE_CHANGED"
+                ctx_id, tgt_id, cdp_url = self._cdp_target_info(context, matched_page)
+                if (ctx_id, tgt_id) != matched_target or cdp_url != matched_url:
+                    return None, "TARGET_PAGE_CHANGED"
+                return matched_url, "READY"
+        except Exception as exc:
+            code = str(exc)
+            if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
+                return None, code
+            return None, "PROJECT_CDP_UNAVAILABLE"
+
     def dot_decision_ui(
         self,
         *,
@@ -3574,19 +4092,27 @@ class LocalChromeDoorbellAdapter:
         before_stage: Callable[[], None] | None = None,
         before_send: Callable[[], None] | None = None,
         document: str | None = None,
+        observe: bool = False,
         prior_refs: tuple[str, ...] = (),
         unavailable_documents: frozenset[str] = frozenset(),
         reserved_payload_sha256: str | None = None,
         note_step: Callable[[str], None] | None = None,
         revalidate_connected: Callable[[], None] | None = None,
         expected_dot_sha256: str | None = None,
+        a10_research_return: tuple[str, str] | None = None,
+        expected_user_turn_ref: str | None = None,
+        on_user_turn_witnessed: Callable[[str], None] | None = None,
+        account_id: str | None = None,
         _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
+        _observed_owned_tab: Callable[[_FreshProjectTab], None] | None = None,
         _attached_browser=None,
         _owned_click: tuple[_FreshProjectTab, Callable[[float | None], None]] | None = None,
     ) -> LocalUISendResult:
-        """Deliver one compact generic wake into one newly owned tab at the exact approved Dot URL."""
+        """Deliver or observe a wake/A10 research return on the exact owner-enrolled Dot URL."""
         if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
-                or not _is_windows() or not self.allow_submit or not callable(revalidate)):
+                or not _is_windows() or not callable(revalidate) or type(observe) is not bool):
+            return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
+        if not observe and not self.allow_submit:
             return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
         try:
             dot_sha256 = _validate_dot_target_url(dot_url, expected_sha256=expected_dot_sha256)
@@ -3598,16 +4124,22 @@ class LocalChromeDoorbellAdapter:
         if (type(reserved_payload_sha256) is not str
                 or reserved_payload_sha256 != hashlib.sha256(message.encode("ascii")).hexdigest()):
             return LocalUISendResult("PROJECT_PAYLOAD_CHANGED")
-        capture_mode = (
-            capture is not None and before_open is not None
-            and before_stage is None and before_send is None
-            and document is None and not prior_refs and _owned_click is None
-        )
-        send_mode = (
-            capture is None and before_open is None
-            and before_stage is not None and before_send is not None
-            and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
-            and type(prior_refs) is tuple and len(prior_refs) <= 8192
+        if account_id is not None and (
+            type(account_id) is not str or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", account_id)
+        ):
+            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+        is_a10_research = a10_research_return is not None
+        if is_a10_research:
+            if (type(a10_research_return) is not tuple or len(a10_research_return) != 2
+                    or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+                               for v in a10_research_return)):
+                return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+            if binding.route_id != "decision-project" or type(binding.generation) is not int or binding.generation <= 0:
+                return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
+        if on_user_turn_witnessed is not None and not callable(on_user_turn_witnessed):
+            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+        valid_prior_refs = (
+            type(prior_refs) is tuple and len(prior_refs) <= 8192
             and all(
                 type(ref) is str
                 and _UI_TURN_REF.fullmatch(ref) is not None
@@ -3615,9 +4147,39 @@ class LocalChromeDoorbellAdapter:
                 for ref in prior_refs
             )
             and len(set(prior_refs)) == len(prior_refs)
+        )
+        capture_mode = (
+            not observe and capture is not None and before_open is not None
+            and before_stage is None and before_send is None
+            and document is None and not prior_refs and _owned_click is None
+            and not is_a10_research and expected_user_turn_ref is None
+            and on_user_turn_witnessed is None and _observed_owned_tab is None
+        )
+        send_mode = (
+            not observe and capture is None and before_open is None
+            and before_stage is not None and before_send is not None
+            and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
+            and valid_prior_refs
+            and expected_user_turn_ref is None
+            and _observed_owned_tab is None
+            and (on_user_turn_witnessed is None or is_a10_research)
             and _attached_browser is not None and _owned_click is not None
         )
-        if capture_mode == send_mode:
+        observe_mode = (
+            observe and capture is None and before_open is None
+            and before_stage is None and before_send is None
+            and _owned_click is None and _fresh_tab is None
+            and is_a10_research
+            and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
+            and valid_prior_refs
+            and (expected_user_turn_ref is None or (
+                type(expected_user_turn_ref) is str
+                and _UI_TURN_REF.fullmatch(expected_user_turn_ref) is not None
+                and _LOCAL_UI_TURN_REF.fullmatch(expected_user_turn_ref) is None
+                and expected_user_turn_ref not in prior_refs
+            ))
+        )
+        if sum((capture_mode, send_mode, observe_mode)) != 1:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
 
         args = {
@@ -3630,6 +4192,8 @@ class LocalChromeDoorbellAdapter:
             "standbyRefs": list(prior_refs),
             "priorRefs": list(prior_refs),
         }
+        if account_id is not None:
+            args["account_id"] = account_id
         possible_send = False
         check_connected = revalidate_connected or revalidate
 
@@ -3666,7 +4230,7 @@ class LocalChromeDoorbellAdapter:
                                   or _owned_click[0].expected_url != dot_url):
                     return LocalUISendResult("TARGET_PAGE_CHANGED")
 
-                def dot_witness(page, *, post_send: bool = False):
+                def dot_witness(page, *, post_send: bool = False, expected_target=None):
                     if browser.contexts != [context]:
                         raise ValueError("PROJECT_POST_SEND_CONTEXT_CHANGED" if post_send else "TARGET_PAGE_CHANGED")
                     if not any(candidate is page for candidate in context.pages):
@@ -3692,9 +4256,11 @@ class LocalChromeDoorbellAdapter:
                             if not any(candidate is page for candidate in context.pages):
                                 raise ValueError("PROJECT_POST_SEND_PAGE_MISSING") from None
                         raise
-                    expected_target = (fresh_target if fresh_page is page else
-                                       pinned_target if pinned_page is page else None)
-                    if expected_target is None or (ctx_id, tgt_id) != expected_target:
+                    target_pin = expected_target if expected_target is not None else (
+                        fresh_target if fresh_page is page else
+                        pinned_target if pinned_page is page else None
+                    )
+                    if target_pin is None or (ctx_id, tgt_id) != target_pin:
                         raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED" if post_send else "TARGET_PAGE_CHANGED")
                     current_url = page.url
                     if (type(tgt_url) is not str or type(current_url) is not str
@@ -3710,6 +4276,269 @@ class LocalChromeDoorbellAdapter:
                         f"{ctx_id}:{tgt_id}:{float(clock).hex()}".encode("ascii")
                     ).hexdigest()
                     return commitment, clock
+
+                def valid_dot_ref(ref: object) -> bool:
+                    return (
+                        type(ref) is str
+                        and _UI_TURN_REF.fullmatch(ref) is not None
+                        and _LOCAL_UI_TURN_REF.fullmatch(ref) is None
+                        and ref not in prior_refs
+                    )
+
+                def sample_dot_a10_research(
+                    obs_page,
+                    *,
+                    obs_target: tuple[str, str],
+                    obs_doc: str,
+                    obs_clock: float,
+                    user_ref_pin: str | None,
+                    post_send: bool,
+                ):
+                    expected_req_sha, expected_res_id = a10_research_return
+                    revalidate()
+                    wit_doc, wit_clock = dot_witness(obs_page, post_send=post_send, expected_target=obs_target)
+                    if (wit_doc, wit_clock) != (obs_doc, obs_clock):
+                        raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    read_args = {
+                        **args,
+                        "documentClock": obs_clock,
+                        "expectedRequestSha256": expected_req_sha,
+                        "expectedReservationId": expected_res_id,
+                        "assistantMaxChars": _A10_RESEARCH_RESPONSE_MAX_CHARS,
+                    }
+                    if user_ref_pin is not None:
+                        read_args["expectedUserRef"] = user_ref_pin
+                    raw = obs_page.evaluate(_DOT_ASSISTANT_RESEARCH, read_args)
+                    if type(raw) is not dict or type(raw.get("status")) is not str:
+                        return "PENDING", "A10_RESEARCH_RESPONSE_PENDING", None
+                    status = raw["status"]
+                    raw_user_ref = raw.get("userRef")
+                    seen_user_ref = (
+                        raw_user_ref
+                        if valid_dot_ref(raw_user_ref) and (user_ref_pin is None or raw_user_ref == user_ref_pin)
+                        else None
+                    )
+                    if status in ("STREAMING", "NO_ASSISTANT_TURN"):
+                        return "PENDING", "A10_RESEARCH_RESPONSE_PENDING", seen_user_ref
+                    if status == "NO_USER_TURN":
+                        return "TERMINAL", "PROJECT_USER_TURN_UNVERIFIED", None
+                    if status == "AMBIGUOUS_USER_TURN":
+                        return "TERMINAL", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", None
+                    if status == "HISTORY_REORDERED":
+                        return "TERMINAL", "A10_RESEARCH_HISTORY_REORDERED", seen_user_ref
+                    if status == "RESPONSE_ERROR":
+                        return "TERMINAL", "A10_RESEARCH_RESPONSE_ERROR", seen_user_ref
+                    if status == "AMBIGUOUS_ASSISTANT_TURN":
+                        return "TERMINAL", "A10_RESEARCH_RESPONSE_CONFLICT", seen_user_ref
+                    if status == "RESPONSE_TOO_LARGE":
+                        return "TERMINAL", "A10_RESEARCH_RESPONSE_TOO_LARGE", seen_user_ref
+                    if status == "RESPONSE_INVALID":
+                        return "TERMINAL", "A10_RESEARCH_RESPONSE_INVALID", seen_user_ref
+                    if status == "AUTHOR_UNVERIFIED":
+                        return "TERMINAL", "A10_RESEARCH_AUTHOR_UNVERIFIED", seen_user_ref
+                    if status == "REPLY_UNBOUND":
+                        return "TERMINAL", "A10_RESEARCH_REPLY_UNBOUND", seen_user_ref
+                    if status == "FINALITY_UNVERIFIED":
+                        return "TERMINAL", "A10_RESEARCH_FINALITY_UNVERIFIED", seen_user_ref
+                    if status == "INTERVENING_USER_TURN":
+                        return "TERMINAL", "A10_RESEARCH_INTERVENING_USER_TURN", seen_user_ref
+                    if status in ("TARGET_PAGE_CHANGED", "ACCOUNT_UNPROVEN", "PROJECT_AUTH_SURFACE"):
+                        return "TERMINAL", status, seen_user_ref
+                    if status != "COMPLETE":
+                        return "TERMINAL", "PROJECT_SURFACE_UNVERIFIED", seen_user_ref
+                    asst_ref = raw.get("assistantRef")
+                    direct_reply = raw.get("directReply")
+                    reply_to_ref = raw.get("replyToRef")
+                    author_ev = raw.get("authorEvidence")
+                    if (seen_user_ref is None
+                            or not valid_dot_ref(asst_ref)
+                            or asst_ref == seen_user_ref
+                            or type(direct_reply) is not bool
+                            or (reply_to_ref != seen_user_ref if direct_reply else reply_to_ref is not None)
+                            or author_ev != "DOT_MESSAGE_MARKED"):
+                        return "TERMINAL", "A10_RESEARCH_RESPONSE_UNPROVEN", seen_user_ref
+                    try:
+                        parsed_result, raw_bytes, raw_sha = parse_a10_research_assistant_response(
+                            raw.get("text"),
+                            expected_request_sha256=expected_req_sha,
+                            expected_reservation_id=expected_res_id,
+                        )
+                    except ValueError as exc:
+                        return "TERMINAL", str(exc), seen_user_ref
+                    revalidate()
+                    if dot_witness(obs_page, post_send=post_send, expected_target=obs_target) != (obs_doc, obs_clock):
+                        raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    return "COMPLETE", (
+                        seen_user_ref, asst_ref, direct_reply, reply_to_ref, author_ev,
+                        parsed_result, raw_bytes, raw_sha,
+                    ), seen_user_ref
+
+                def read_stable_dot_a10_research(
+                    obs_page,
+                    *,
+                    obs_target: tuple[str, str],
+                    obs_doc: str,
+                    obs_clock: float,
+                    user_ref_pin: str | None,
+                    recovered_by_turn_ref: bool,
+                    success_code: str,
+                    post_send: bool,
+                ) -> LocalUISendResult:
+                    expected_req_sha, expected_res_id = a10_research_return
+                    kind1, detail1, seen_ref1 = sample_dot_a10_research(
+                        obs_page,
+                        obs_target=obs_target,
+                        obs_doc=obs_doc,
+                        obs_clock=obs_clock,
+                        user_ref_pin=user_ref_pin,
+                        post_send=post_send,
+                    )
+                    persisted_user_ref = user_ref_pin
+                    if persisted_user_ref is None and seen_ref1 is not None and kind1 != "COMPLETE":
+                        # Confirm newly discovered USER turn stably before persisting witness.
+                        _, _, seen_ref_u2 = sample_dot_a10_research(
+                            obs_page,
+                            obs_target=obs_target,
+                            obs_doc=obs_doc,
+                            obs_clock=obs_clock,
+                            user_ref_pin=seen_ref1,
+                            post_send=post_send,
+                        )
+                        if seen_ref_u2 == seen_ref1:
+                            persisted_user_ref = seen_ref1
+                            if on_user_turn_witnessed is not None:
+                                on_user_turn_witnessed(persisted_user_ref)
+                    if kind1 != "COMPLETE":
+                        return LocalUISendResult(
+                            detail1,
+                            staged=possible_send,
+                            turn_ref=persisted_user_ref,
+                            chat_url=None,
+                            dot_target_sha256=dot_sha256 if persisted_user_ref is not None else None,
+                            document=document if persisted_user_ref is not None else None,
+                        )
+                    u_ref1, a_ref1, direct1, reply_to1, author1, parsed1, raw_bytes1, raw_sha1 = detail1
+                    kind2, detail2, seen_ref2 = sample_dot_a10_research(
+                        obs_page,
+                        obs_target=obs_target,
+                        obs_doc=obs_doc,
+                        obs_clock=obs_clock,
+                        user_ref_pin=u_ref1,
+                        post_send=post_send,
+                    )
+                    if kind2 == "TERMINAL":
+                        if persisted_user_ref is None and seen_ref2 == u_ref1 and on_user_turn_witnessed is not None:
+                            persisted_user_ref = u_ref1
+                            on_user_turn_witnessed(persisted_user_ref)
+                        return LocalUISendResult(
+                            detail2,
+                            staged=possible_send,
+                            turn_ref=persisted_user_ref,
+                            chat_url=None,
+                            dot_target_sha256=dot_sha256 if persisted_user_ref is not None else None,
+                            document=document if persisted_user_ref is not None else None,
+                        )
+                    if kind2 != "COMPLETE" or detail2 != detail1:
+                        if persisted_user_ref is None and seen_ref2 == u_ref1 and on_user_turn_witnessed is not None:
+                            persisted_user_ref = u_ref1
+                            on_user_turn_witnessed(persisted_user_ref)
+                        return LocalUISendResult(
+                            "A10_RESEARCH_RESPONSE_UNSTABLE",
+                            staged=possible_send,
+                            turn_ref=persisted_user_ref,
+                            chat_url=None,
+                            dot_target_sha256=dot_sha256 if persisted_user_ref is not None else None,
+                            document=document if persisted_user_ref is not None else None,
+                        )
+                    if persisted_user_ref is None:
+                        persisted_user_ref = u_ref1
+                        if on_user_turn_witnessed is not None:
+                            on_user_turn_witnessed(persisted_user_ref)
+                    obs = DotAssistantObservation(
+                        request_sha256=expected_req_sha,
+                        reservation_id=expected_res_id,
+                        decision=None,
+                        rationale=None,
+                        assistant_bytes=raw_bytes1,
+                        assistant_sha256=raw_sha1,
+                        document=document,
+                        chat_url=None,
+                        turn_ref=u_ref1,
+                        _token=_ASSISTANT_OBSERVATION_TOKEN,
+                        kind="A10_RESEARCH",
+                        research_result=parsed1,
+                        dot_target_sha256=dot_sha256,
+                        observed_document=obs_doc,
+                        assistant_turn_ref=a_ref1,
+                        direct_reply=direct1,
+                        reply_to_turn_ref=reply_to1,
+                        author_evidence=author1,
+                        recovered_by_turn_ref=recovered_by_turn_ref,
+                    )
+                    record("T10_EXACT_USER")
+                    return LocalUISendResult(
+                        success_code,
+                        staged=possible_send,
+                        turn_ref=u_ref1,
+                        chat_url=None,
+                        assistant_research=obs,
+                        dot_target_sha256=dot_sha256,
+                        document=document,
+                    )
+
+                if observe_mode:
+                    pages = list(context.pages)
+                    if len(pages) > 64:
+                        return LocalUISendResult("DOT_TARGET_AMBIGUOUS")
+                    dot_tabs = []
+                    for candidate in pages:
+                        c_url = getattr(candidate, "url", None)
+                        if (type(c_url) is not str or c_url != dot_url
+                                or hashlib.sha256(c_url.encode("utf-8")).hexdigest() != dot_sha256):
+                            continue
+                        ctx_id, tgt_id, cdp_url = self._cdp_target_info(context, candidate, post_send=True)
+                        if (type(cdp_url) is not str or cdp_url != dot_url
+                                or hashlib.sha256(cdp_url.encode("utf-8")).hexdigest() != dot_sha256):
+                            return LocalUISendResult("DOT_TARGET_UNVERIFIED")
+                        try:
+                            c_clock = candidate.evaluate(_DOCUMENT_CLOCK)
+                        except Exception:
+                            continue
+                        if type(c_clock) not in (int, float) or not 0 < c_clock < 2**53:
+                            continue
+                        c_doc = hashlib.sha256(
+                            f"{ctx_id}:{tgt_id}:{float(c_clock).hex()}".encode("ascii")
+                        ).hexdigest()
+                        dot_tabs.append((candidate, (ctx_id, tgt_id), c_doc, c_clock))
+                    owned_matches = [entry for entry in dot_tabs if entry[2] == document]
+                    if len(owned_matches) > 1:
+                        return LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                    if len(owned_matches) == 1:
+                        obs_page, obs_target, obs_doc, obs_clock = owned_matches[0]
+                        recovered_by_turn_ref = False
+                        if _observed_owned_tab is not None:
+                            _observed_owned_tab(_FreshProjectTab(obs_target[0], obs_target[1], obs_doc, obs_page, dot_url))
+                    else:
+                        # Owned tab disappeared/restarted: inspect the exact frozen Dot route
+                        # read-only ONLY if old stable verified USER turn ref was persisted.
+                        if expected_user_turn_ref is None:
+                            return LocalUISendResult("PROJECT_POST_SEND_PAGE_MISSING")
+                        if not dot_tabs:
+                            return LocalUISendResult("PROJECT_POST_SEND_PAGE_MISSING")
+                        if len(dot_tabs) != 1:
+                            return LocalUISendResult("DOT_TARGET_AMBIGUOUS")
+                        obs_page, obs_target, obs_doc, obs_clock = dot_tabs[0]
+                        recovered_by_turn_ref = True
+                    return read_stable_dot_a10_research(
+                        obs_page,
+                        obs_target=obs_target,
+                        obs_doc=obs_doc,
+                        obs_clock=obs_clock,
+                        user_ref_pin=expected_user_turn_ref,
+                        recovered_by_turn_ref=recovered_by_turn_ref,
+                        success_code=LOCAL_UI_EXISTING_TURN_RECONCILED,
+                        post_send=True,
+                    )
 
                 def map_check_hold(code: object) -> LocalUISendResult:
                     if code in {
@@ -3920,7 +4749,7 @@ class LocalChromeDoorbellAdapter:
                 click_error = None
                 click_step = None
                 click_deadline = time.monotonic() + _PROJECT_USER_OBSERVE_SECONDS
-                _owned_click[1](click_deadline)
+                _owned_click[1](None if is_a10_research else click_deadline)
                 try:
                     button.click(timeout=_PROJECT_NATIVE_CLICK_MS)
                 except Exception as exc:
@@ -3942,12 +4771,7 @@ class LocalChromeDoorbellAdapter:
                     proof = page.evaluate(_DOT_PROVE, args)
                     if proof == "AMBIGUOUS DOT TURN":
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
-                    valid = (
-                        type(proof) is str
-                        and _UI_TURN_REF.fullmatch(proof) is not None
-                        and _LOCAL_UI_TURN_REF.fullmatch(proof) is None
-                        and proof not in prior_refs
-                    )
+                    valid = valid_dot_ref(proof)
                     if valid:
                         revalidate()
                         if dot_witness(page, post_send=True) != (identity, clock):
@@ -3957,6 +4781,20 @@ class LocalChromeDoorbellAdapter:
                         observed = proof
                         if proof == previous and time.monotonic() < click_deadline:
                             record("T10_EXACT_USER")
+                            if is_a10_research:
+                                # Persist verified exact self USER turn witness BEFORE bounded result read.
+                                if on_user_turn_witnessed is not None:
+                                    on_user_turn_witnessed(proof)
+                                return read_stable_dot_a10_research(
+                                    page,
+                                    obs_target=pinned_target,
+                                    obs_doc=identity,
+                                    obs_clock=clock,
+                                    user_ref_pin=proof,
+                                    recovered_by_turn_ref=False,
+                                    success_code=LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,
+                                    post_send=True,
+                                )
                             return LocalUISendResult(
                                 LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,
                                 staged=True,
