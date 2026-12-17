@@ -1,0 +1,38 @@
+name: PERF MT-01 HostOps timeout diagnostic
+on:
+  push:
+    branches: [perf/mt01-hostops-timeout-20261217]
+    paths: ['.github/workflows/perf-mt01-hostops-timeout.yml']
+permissions:
+  contents: read
+jobs:
+  windows-probe:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a9a324e2955862683b052665dce7560699356501
+          path: tested
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned checkout
+        working-directory: tested
+        run: python -m pip install -e ".[dev]" Pillow
+      - name: Measure original HostOps case and trace Node
+        working-directory: tested
+        run: python ../control/.github/perf/mt01_hostops_timeout.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mt01-hostops-timeout
+          path: result/
+          if-no-files-found: error
+          retention-days: 7
