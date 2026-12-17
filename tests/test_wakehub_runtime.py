@@ -14940,7 +14940,9 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
                 assert self.text is None and args["standbyRefs"] == expected_prior
                 self.text = args["text"]
                 effects.append("stage")
-                return True
+                return "DOT_INSERT_STAGED_EXACT"
+            if script == doorbell._DOT_DRAFT_PRESENT:
+                return self.text is not None and not sent
             assert script == doorbell._DOT_PROVE and self.text == args["text"]
             assert args["priorRefs"] == expected_prior
             reads.append(self.url)
@@ -23415,9 +23417,14 @@ def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_
                 return list(thread_history)
             if script == doorbell._DOT_INSERT:
                 self.staged = args["text"]
-                return True
+                return "DOT_INSERT_STAGED_EXACT_REFOCUSED" if self.idx == 1 else "DOT_INSERT_STAGED_EXACT"
             if script == doorbell._DOT_READY:
                 return self.staged == args["text"]
+            if script == doorbell._DOT_DRAFT_PRESENT:
+                assert args["url"] == fake_dot_url and args["documentClock"] == self.clock
+                return False
+            if script == doorbell._DOT_CLEANUP_BLANK_SAFE:
+                return True
             if script == doorbell._DOT_PROVE:
                 assert args["dotTarget"] is True and args["url"] == fake_dot_url
                 if not self.clicked or not self.prove_seq:
@@ -23504,6 +23511,15 @@ def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_
     assert len(created_targets) == 1 and closed_targets == created_targets
     assert close_times[0] - click_times[0] >= doorbell._PROJECT_USER_OBSERVE_SECONDS
     assert manual_tab in pages and len(pages) == 1
+    diag1 = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, r.time_ns() // 1_000_000)
+    assert diag1 is not None
+    assert diag1["phases"]["PREFLIGHT"]["status"] == "READY"
+    assert diag1["phases"]["NATIVE_SEND"]["status"] == "UI_TURN_OBSERVED"
+    assert {"T06_INSERT_CALL", "T06_INSERTED", "T08_CLICK_CALL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= set(
+        diag1["phases"]["NATIVE_SEND"]["elapsed_ms"]
+    )
+    assert "T06_INSERT_REFOCUSED" not in diag1["phases"]["NATIVE_SEND"]["elapsed_ms"]
+    assert diag1["phases"]["TAB_CLOSE"]["status"] == "CLOSED"
 
     # Event 2: Env absent -> derived from already-open manual Dot tab, opens its own newly owned tab, closes separately!
     d2 = admit_wf_run(6002, "2026-12-09T02:05:00Z")
@@ -23513,6 +23529,18 @@ def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_
     assert len(created_targets) == 2 and closed_targets == created_targets
     assert close_times[1] - click_times[1] >= doorbell._PROJECT_USER_OBSERVE_SECONDS
     assert manual_tab in pages and len(pages) == 1
+    now_ms = r.time_ns() // 1_000_000
+    diag2 = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_ms)
+    assert diag2 is not None
+    assert diag2["phases"]["NATIVE_SEND"]["status"] == "UI_TURN_OBSERVED"
+    assert {"T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED", "T08_CLICK_CALL", "T10_EXACT_USER", "T12_UI_FINISHED"} <= set(
+        diag2["phases"]["NATIVE_SEND"]["elapsed_ms"]
+    )
+    assert diag2["phases"]["TAB_CLOSE"]["status"] == "CLOSED"
+    observed_journal = personal._wake_observe_journal(r, journal_path, i["root"], rt0.principal, now_ms)
+    assert observed_journal["project_diagnostic"] == diag2
+    personal._validate_wakehub_operational_snapshot(project_diagnostic_receipt(observed_journal, now_ms))
+    assert r._A10_RETURN_REASONS.isdisjoint(doorbell._DOT_INSERT_FAILURE_CODES)
 
     # Verify both Dot rows closed separately with NULL chat_id/chat_url, exact prior_refs, and NO raw URL leakage.
     assert fake_dot_url.encode("utf-8") not in journal_path.read_bytes()
@@ -23554,6 +23582,7 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     flat05, tmp_path, monkeypatch,
 ):
     from datetime import datetime as ReceiverTime
+    from ai_commerce.hostops_v3 import personal
     from ai_commerce.opportunity.bridge.cli import run_automation
     from ai_commerce.production_orchestration import LocalAuthorization, ProductionPipelineOrchestrator
 
@@ -23631,14 +23660,21 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
 
     d1 = admit_wf_run(7001)
     cdp_clock = [0.0]
+    on_sleep = [None]
+
+    def fake_sleep(s):
+        cdp_clock[0] += s
+        if on_sleep[0] is not None:
+            on_sleep[0](s)
+
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(
         monotonic=lambda: cdp_clock[0],
-        sleep=lambda s: cdp_clock.__setitem__(0, cdp_clock[0] + s),
+        sleep=fake_sleep,
     ))
     context_id = "d" * 32
     other_tab = SimpleNamespace(url="about:blank", target_id="8" * 32)
     pages = [other_tab]
-    mode = ["empty"]  # empty | ambiguous | auth | click-timeout | ok
+    mode = ["empty"]  # empty | ambiguous | auth | insert-rejected | insert-readback-draft | click-timeout | nav-before-close | ok
     project_visits = []
     dot_visits = []
     closed_targets = []
@@ -23652,6 +23688,7 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             self.clock = 6000.0 + idx
             self.staged = None
             self.clicked = False
+            self.has_draft = False
 
         def goto(self, url, *, wait_until, timeout):
             if url == selection.project_url:
@@ -23669,12 +23706,25 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             if script == (doorbell._DOT_PRE_STAGE_REFS if is_dot else doorbell._PRE_STAGE_REFS):
                 return ["prior-1"] if is_dot else []
             if script == (doorbell._DOT_INSERT if is_dot else doorbell._INSERT):
+                if is_dot:
+                    if mode[0] == "insert-rejected":
+                        return "DOT_INSERT_COMMAND_REJECTED"
+                    if mode[0] == "insert-readback-draft":
+                        self.has_draft = True
+                        return "DOT_INSERT_READBACK_UNPROVEN"
+                    self.staged = args["text"]
+                    return "DOT_INSERT_STAGED_EXACT"
                 self.staged = args["text"]
                 return True
             if script == (doorbell._DOT_READY if is_dot else doorbell._READY):
                 return self.staged == args["text"]
+            if is_dot and script == doorbell._DOT_DRAFT_PRESENT:
+                assert args["url"] == fake_dot_url and args["documentClock"] == self.clock
+                return self.has_draft
+            if is_dot and script == doorbell._DOT_CLEANUP_BLANK_SAFE:
+                return True
             if is_dot and script == doorbell._DOT_PROVE:
-                if mode[0] == "ok" and self.clicked:
+                if mode[0] in ("ok", "nav-before-close") and self.clicked:
                     return f"dot-ref-{self.idx}"
                 return False
             if not is_dot and script == doorbell._EXISTING_USER_TURN:
@@ -23810,40 +23860,151 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
         reserved_ids = [row[0] for row in db.execute("SELECT decision_id FROM project_wakes").fetchall()]
     assert len(reserved_ids) == 1 and d1.decision_id not in reserved_ids
 
-    # 3. Post-admission auth hold freezes d1 in PRE_SEND with delivery_reason, no click, no fallback, owned tab closed.
+    # 3. Post-admission auth hold freezes d1 in PRE_SEND with delivery_reason, no click, no fallback, early owned close (<45s).
     monkeypatch.setattr(r, "_dot_target_user_env", lambda: fake_dot_url)
     mode[0] = "auth"
+    t_before_auth = cdp_clock[0]
     auth_res = r._run_project_wake(make_chrome(), owned_health)
     assert auth_res == r.Result("HOLD", "PROJECT_AUTH_SURFACE", "GITHUB_AUTHENTICATED")
+    assert cdp_clock[0] - t_before_auth < doorbell._PROJECT_USER_OBSERVE_SECONDS
     assert dot_visits == [fake_dot_url] and project_visits == [selection.project_url]
     with closing(sqlite3.connect(journal_path)) as db:
         raw_d1, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d1.decision_id,)).fetchone()
     saved_d1 = r._ProjectReservation.read(raw_d1, None)
     assert saved_d1.phase == "PRE_SEND" and saved_d1.delivery_reason == ("HOLD", "PROJECT_AUTH_SURFACE")
+    assert created[-1].target_id in closed_targets
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"  # Frozen, no replay!
 
-    # 4. Ambiguous click timeout freezes d2 in SEND_RESERVED (UNKNOWN_EFFECT), no retry/old route, independent d3 still progresses!
+    # 3b. Pre-Send Dot command rejection persists classified NATIVE_SEND diagnostic (no T08), freezes PRE_SEND, closes early without 45s.
+    d1b = admit_wf_run(7011)
+    mode[0] = "insert-rejected"
+    t_before_rej = cdp_clock[0]
+    rej_res = r._run_project_wake(make_chrome(), owned_health)
+    assert rej_res == r.Result("HOLD", "DOT_INSERT_COMMAND_REJECTED", "GITHUB_AUTHENTICATED")
+    assert cdp_clock[0] - t_before_rej < doorbell._PROJECT_USER_OBSERVE_SECONDS
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw_d1b, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d1b.decision_id,)).fetchone()
+    saved_d1b = r._ProjectReservation.read(raw_d1b, None)
+    assert saved_d1b.phase == "PRE_SEND" and saved_d1b.native_staging is True
+    assert saved_d1b.delivery_reason == ("HOLD", "DOT_INSERT_COMMAND_REJECTED")
+    assert created[-1].target_id in closed_targets
+    now_rej = r.time_ns() // 1_000_000
+    diag_rej = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_rej)
+    assert diag_rej is not None
+    assert diag_rej["phases"]["PREFLIGHT"]["status"] == "READY"
+    assert diag_rej["phases"]["NATIVE_SEND"]["status"] == "DOT_INSERT_COMMAND_REJECTED"
+    assert set(diag_rej["phases"]["NATIVE_SEND"]["elapsed_ms"]) == {"T06_INSERT_CALL", "T06_INSERT_COMMAND_REJECTED"}
+    assert "T08_CLICK_CALL" not in diag_rej["phases"]["NATIVE_SEND"]["elapsed_ms"]
+    assert diag_rej["phases"]["TAB_CLOSE"]["status"] == "CLOSED"
+    j_rej = personal._wake_observe_journal(r, journal_path, i["root"], rt0.principal, now_rej)
+    assert j_rej["project_diagnostic"] == diag_rej
+    personal._validate_wakehub_operational_snapshot(project_diagnostic_receipt(j_rej, now_rej))
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
+    # 3c. Pre-Send Dot readback unproven with unsafe partial draft freezes PRE_SEND, holds cleanup (WAIT_DRAFT), never closes draft tab!
+    d1c = admit_wf_run(7012)
+    mode[0] = "insert-readback-draft"
+    rb_res = r._run_project_wake(make_chrome(), owned_health)
+    assert rb_res == r.Result("HOLD", "DOT_INSERT_READBACK_UNPROVEN", "GITHUB_AUTHENTICATED")
+    draft_tab = created[-1]
+    assert draft_tab.target_id not in closed_targets and draft_tab in pages
+    now_rb = r.time_ns() // 1_000_000
+    diag_rb = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_rb)
+    assert diag_rb is not None
+    assert diag_rb["phases"]["NATIVE_SEND"]["status"] == "DOT_INSERT_READBACK_UNPROVEN"
+    assert set(diag_rb["phases"]["NATIVE_SEND"]["elapsed_ms"]) == {"T06_INSERT_CALL", "T06_INSERT_READBACK_UNPROVEN"}
+    assert diag_rb["phases"]["TAB_CLOSE"] == {"observed_at_ms": diag_rb["phases"]["TAB_CLOSE"]["observed_at_ms"],
+                                              "status": "WAIT_DRAFT", "elapsed_ms": {}}
+    j_rb = personal._wake_observe_journal(r, journal_path, i["root"], rt0.principal, now_rb)
+    personal._validate_wakehub_operational_snapshot(project_diagnostic_receipt(j_rb, now_rb))
+    pages.remove(draft_tab)  # Clear held draft fixture tab before subsequent scenarios.
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
+    # 4. Ambiguous click timeout freezes d2 in SEND_RESERVED (UNKNOWN_EFFECT), no retry/old route, 45s after click, owned tab closed!
     d2 = admit_wf_run(7002)
     mode[0] = "click-timeout"
+    t_before_unk = cdp_clock[0]
     unk_res = r._run_project_wake(make_chrome(), owned_health)
     assert unk_res == r.Result("UNKNOWN_EFFECT", "PROJECT_NATIVE_CLICK_TIMEOUT", "GITHUB_AUTHENTICATED")
+    assert cdp_clock[0] - t_before_unk >= doorbell._PROJECT_USER_OBSERVE_SECONDS
     with closing(sqlite3.connect(journal_path)) as db:
         raw_d2, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d2.decision_id,)).fetchone()
     saved_d2 = r._ProjectReservation.read(raw_d2, None)
     assert saved_d2.phase == "SEND_RESERVED" and saved_d2.delivery_reason == ("UNKNOWN_EFFECT", "PROJECT_NATIVE_CLICK_TIMEOUT")
+    assert created[-1].target_id in closed_targets
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"  # Frozen, no retry!
 
+    # 4b. Same-ID navigation to a foreign document before cleanup must NOT close the foreign document!
+    d2_nav = admit_wf_run(7013)
+    mode[0] = "nav-before-close"
+
+    def navigate_owned_during_post_click_wait(seconds):
+        if seconds >= 10 and created and created[-1].clicked:
+            created[-1].url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000099"
+
+    on_sleep[0] = navigate_owned_during_post_click_wait
+    try:
+        nav_res = r._run_project_wake(make_chrome(), owned_health)
+    finally:
+        on_sleep[0] = None
+    assert (nav_res.status, nav_res.code) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED)
+    foreign_tab = created[-1]
+    assert foreign_tab.target_id not in closed_targets and foreign_tab in pages
+    now_nav = r.time_ns() // 1_000_000
+    diag_nav = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_nav)
+    assert diag_nav is not None and diag_nav["phases"]["TAB_CLOSE"]["status"] == "WAIT_BROWSER"
+    assert diag_nav["phases"]["TAB_CLOSE"]["elapsed_ms"] == {}
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
+    # 5. Fresh unrelated event d3 delivers cleanly without replaying old finalized/failed/unknown rows.
     d3 = admit_wf_run(7003)
     mode[0] = "ok"
+    t_before_ok = cdp_clock[0]
     ok_res = r._run_project_wake(make_chrome(), owned_health)
     assert (ok_res.status, ok_res.code) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED)
+    assert cdp_clock[0] - t_before_ok >= doorbell._PROJECT_USER_OBSERVE_SECONDS
+    assert created[-1].target_id in closed_targets
+    assert foreign_tab in pages  # Unrelated navigated foreign document still untouched!
     with closing(sqlite3.connect(journal_path)) as db:
+        raw_d1b_after, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d1b.decision_id,)).fetchone()
         raw_d2_after, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d2.decision_id,)).fetchone()
         raw_d3, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d3.decision_id,)).fetchone()
-    assert raw_d2_after == raw_d2  # Frozen row byte-identical!
+    assert raw_d1b_after == raw_d1b
+    assert raw_d2_after == raw_d2  # Frozen rows byte-identical!
     assert r._ProjectReservation.read(raw_d3, None).phase == "UI_TURN_OBSERVED"
-    assert len(closed_targets) == len(created)
+    assert len(closed_targets) == len(created) - 2  # All owned clean tabs closed; draft_tab & foreign_tab preserved!
     r._verify_project_journal(r._read_runtime_config(cfg_path, i["root"]), frozen_send_custody=lambda: True)
 
-
-
+    # 6. Typed diagnostic mutual-exclusion & phase allowlist negative checks (runner + HostOps snapshot validator).
+    now_val = r.time_ns() // 1_000_000
+    base_diag = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_val)
+    base_journal = personal._wake_observe_journal(r, journal_path, i["root"], rt0.principal, now_val)
+    assert base_diag is not None and base_journal["project_diagnostic"] == base_diag
+    for bad_phase, bad_status, bad_steps in (
+        ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
+         {"T06_INSERT_CALL": 5, "T06_INSERTED": 10, "T06_INSERT_COMMAND_REJECTED": 12}),
+        ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
+         {"T06_INSERT_CALL": 5, "T06_INSERT_SELECTION_BLOCKED": 10, "T06_INSERT_COMMAND_REJECTED": 12}),
+        ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
+         {"T06_INSERT_COMMAND_REJECTED": 10}),
+        ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
+         {"T06_INSERT_CALL": 5, "T06_INSERT_COMMAND_REJECTED": 10, "T08_CLICK_CALL": 20}),
+        ("NATIVE_SEND", "RETURNED",
+         {"T06_INSERT_CALL": 5, "T06_INSERT_REFOCUSED": 8}),
+        ("NATIVE_SEND", "DOT_INSERT_SELECTION_BLOCKED",
+         {"T06_INSERT_CALL": 5, "T06_INSERT_COMMAND_REJECTED": 10}),
+        ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
+         {"T06_INSERT_CALL": 5, "T06_INSERTED": 10}),
+        ("PREFLIGHT", "READY",
+         {"T02_CDP_CONNECTED": 10, "T06_INSERT_CALL": 15}),
+        ("TAB_CLOSE", "CLOSED",
+         {"T06_INSERT_COMMAND_REJECTED": 10}),
+        ("READBACK", "DOT_INSERT_COMMAND_REJECTED",
+         {}),
+    ):
+        bad_diag = copy.deepcopy(base_diag)
+        bad_diag["phases"][bad_phase] = {"observed_at_ms": now_val, "status": bad_status, "elapsed_ms": bad_steps}
+        assert not r._valid_project_wake_diagnostic(bad_diag, now_val)
+        bad_receipt = project_diagnostic_receipt(dict(base_journal, project_diagnostic=bad_diag), now_val)
+        with pytest.raises(personal.Denied, match="INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+            personal._validate_wakehub_operational_snapshot(bad_receipt)
