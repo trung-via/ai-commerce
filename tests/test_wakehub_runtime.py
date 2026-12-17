@@ -23855,9 +23855,11 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             if script == (doorbell._DOT_CHECK if is_dot else doorbell._CHECK):
                 return "PROJECT_AUTH_SURFACE" if mode[0] == "auth" else "READY"
             if script == (doorbell._DOT_PRE_STAGE_REFS if is_dot else doorbell._PRE_STAGE_REFS):
-                if is_dot and mode[0] == "inventory-grew":
+                if is_dot and mode[0] in {"inventory-grew", "inventory-never-stable"}:
                     self.inventory_reads = getattr(self, "inventory_reads", 0) + 1
-                    if self.inventory_reads > 1:
+                    if mode[0] == "inventory-never-stable":
+                        return [f"prior-{k}" for k in range(self.inventory_reads)]
+                    if self.inventory_reads > 2:
                         return ["prior-1", "prior-2"]
                 return ["prior-1"] if is_dot else []
             if script == (doorbell._DOT_INSERT if is_dot else doorbell._INSERT):
@@ -24168,6 +24170,22 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     phase = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, observed)["phases"]["NATIVE_SEND"]
     assert phase["status"] == precheck
     assert phase["elapsed_ms"].keys() == {"T06_INSERT_CALL", "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"}
+    mode[0] = "ok"
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
+    never_demand = admit_wf_run(7016)
+    mode[0] = "inventory-never-stable"
+    blocked = r._run_project_wake(make_chrome(), owned_health)
+    assert (blocked.status, blocked.code) == ("HOLD", "DOT_INVENTORY_PREFLIGHT_UNSTABLE")
+    assert created[-1].staged is None and not created[-1].clicked
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (never_demand.decision_id,)).fetchone()
+    saved = r._ProjectReservation.read(raw, None)
+    assert saved.phase == "PRE_SEND" and not saved.native_staging and not saved.prior_refs
+    assert saved.delivery_reason == ("HOLD", "DOT_INVENTORY_PREFLIGHT_UNSTABLE")
+    observed = r.time_ns() // 1_000_000
+    phases = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, observed)["phases"]
+    assert phases["PREFLIGHT"]["status"] == "DOT_INVENTORY_PREFLIGHT_UNSTABLE" and "NATIVE_SEND" not in phases
     mode[0] = "ok"
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 

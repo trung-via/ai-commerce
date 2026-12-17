@@ -6991,6 +6991,8 @@ location.href = prevUrl;
     "ok", "ok-refocused", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
     "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
     "drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs",
+    "preflight-grows-then-stable", "preflight-keeps-growing", "preflight-shrinks", "preflight-replaces",
+    "preflight-account-drift", "preflight-duplicate-appears", "preflight-clock-drift", "preflight-invalid-shape",
     "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
     "insert-rejected", "insert-unknown", "insert-readback",
     "insert-raw-boolean", "insert-exception", "insert-disconnected",
@@ -7060,13 +7062,31 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                     return "PROJECT_AUTH_SURFACE"
                 if case == "draft":
                     return "DRAFT_PRESENT"
+                if self.refs_calls and case == "preflight-account-drift":
+                    return "ACCOUNT_UNPROVEN"
+                if self.refs_calls and case == "preflight-duplicate-appears":
+                    return "OUTBOUND_ALREADY_PRESENT"
                 return "READY"
             if script == doorbell._DOT_PRE_STAGE_REFS:
                 assert args["dotTarget"] is True and args["project"] is False
                 self.refs_calls += 1
                 if case == "duplicate-prior-refs":
                     return [prior_history[0], prior_history[0]]
+                if case == "preflight-clock-drift":
+                    self.clock += 1
                 if self.refs_calls > 1:
+                    new_ref = f"Sentinel_{'cc' * 16}"
+                    if case == "preflight-grows-then-stable":
+                        return [*prior_history, new_ref]
+                    if case == "preflight-keeps-growing":
+                        return [*prior_history, *(f"prior-grow-{k}" for k in range(self.refs_calls))]
+                    if case == "preflight-shrinks":
+                        return prior_history[:1]
+                    if case == "preflight-replaces":
+                        return [prior_history[0], new_ref]
+                    if case == "preflight-invalid-shape":
+                        return [prior_history[0], {}]
+                if self.refs_calls > 2:
                     new_ref = f"Sentinel_{'cc' * 16}"
                     if case == "drifted-prior-refs":
                         return [*prior_history, new_ref]
@@ -7078,7 +7098,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                         return False
                 return list(prior_history)
             if script == doorbell._DOT_INSERT:
-                assert args["standbyRefs"] == sorted(prior_history)
+                assert args["standbyRefs"] == sorted(post_settle_history)
                 if case in insert_failure_map:
                     return insert_failure_map[case]
                 if case == "insert-raw-boolean":
@@ -7096,7 +7116,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             if script == doorbell._DOT_NATIVE_READY_STATUS:
                 return "SEND_BUTTON_ABSENT"
             if script == doorbell._DOT_PROVE:
-                assert args["dotTarget"] is True and args["priorRefs"] == sorted(prior_history)
+                assert args["dotTarget"] is True and args["priorRefs"] == sorted(post_settle_history)
                 if not self.clicked:
                     return False
                 self.prove_calls += 1
@@ -7184,15 +7204,25 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
         _fresh_tab=fresh_tabs.append, _attached_browser=browser,
     )
-    if case in ("redirect", "login", "draft", "duplicate-prior-refs", "multi-context"):
-        expected = {
+    capture_failures = {
             "redirect": "TARGET_PAGE_CHANGED",
             "login": "PROJECT_AUTH_SURFACE",
             "draft": "DRAFT_PRESENT",
             "duplicate-prior-refs": "DOT_INVENTORY_PREFLIGHT_INVALID",
             "multi-context": "EXACT_CHAT_CONTEXT_AMBIGUOUS",
-        }[case]
-        assert capture_res == doorbell.LocalUISendResult(expected)
+            "preflight-keeps-growing": "DOT_INVENTORY_PREFLIGHT_UNSTABLE",
+            "preflight-shrinks": "DOT_INVENTORY_PREFLIGHT_UNSTABLE",
+            "preflight-replaces": "DOT_INVENTORY_PREFLIGHT_UNSTABLE",
+            "preflight-account-drift": "ACCOUNT_UNPROVEN",
+            "preflight-duplicate-appears": "OUTBOUND_ALREADY_PRESENT",
+            "preflight-clock-drift": "TARGET_PAGE_CHANGED",
+            "preflight-invalid-shape": "DOT_INVENTORY_PREFLIGHT_INVALID",
+    }
+    if case in capture_failures:
+        assert capture_res == doorbell.LocalUISendResult(capture_failures[case])
+        assert "before_stage" not in events and "before_send" not in events
+        if case == "preflight-keeps-growing":
+            assert owned_page.refs_calls == 1 + doorbell._DOT_INVENTORY_STABILITY_SAMPLES
         assert not clicks and not surfaces
         if case == "redirect":
             assert [t.expected_url for t in fresh_tabs] == [None, "about:blank"]
@@ -7202,7 +7232,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
 
     assert capture_res.code == "READY"
     assert capture_res.dot_target_sha256 == fake_digest
-    assert len(surfaces) == 1 and surfaces[0].prior_refs == tuple(sorted(prior_history))
+    post_settle_history = [*prior_history, f"Sentinel_{'cc' * 16}"] if case == "preflight-grows-then-stable" else prior_history
+    assert len(surfaces) == 1 and surfaces[0].prior_refs == tuple(sorted(post_settle_history))
+    assert owned_page.refs_calls == (3 if case == "preflight-grows-then-stable" else 2)
     assert [t.expected_url for t in fresh_tabs] == [None, "about:blank", fake_dot_url]
     assert fresh_tabs[-1].page is owned_page and fresh_tabs[-1].target_id == owned_target
 
@@ -7249,7 +7281,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     elif case == "send-blocked":
         assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
         assert not clicks and "before_send" in events and "T08_CLICK_CALL" not in send_steps
-    elif case in ("ok", "ok-refocused", "non-contiguous-polls"):
+    elif case in ("ok", "ok-refocused", "non-contiguous-polls", "preflight-grows-then-stable"):
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
         assert send_res.staged is True and send_res.chat_url is None
         assert send_res.turn_ref == fresh_ref
