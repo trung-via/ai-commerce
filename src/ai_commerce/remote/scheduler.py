@@ -48,7 +48,7 @@ def run_schedule(batch: dict, work, *, max_workers: int | None = None) -> dict:
     if reasoning_batch and any(a.get("depends_on") for a in batch["actions"]):
         raise ValueError("REASONING_DEPENDENCIES_FORBIDDEN")
     actions = {a["action_id"]: a for a in batch["actions"]}
-    budget = max_workers or batch.get("max_parallel", 2)
+    budget = max_workers or batch.get("max_parallel", 3)
     if budget < 1:
         raise ValueError("INVALID_PARALLEL_LIMIT")
     pending = set(actions)

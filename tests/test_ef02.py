@@ -374,17 +374,21 @@ def test_source_duplicate_paths_preflight_keeps_redacted_error_code(monkeypatch)
     assert "SECRET_REQUEST_INSTRUCTION" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("slots", [2, 3])
-def test_two_real_child_processes_overlap_in_one_batch(slots):
+@pytest.mark.parametrize("requested", [1, 2, 3, None])
+def test_two_real_child_processes_overlap_in_one_batch(requested):
+    slots = requested if requested is not None else 3
     running = batch([action(name) for name in ("a", "b", "c")[:slots]])
-    running["max_parallel"] = slots
+    if requested is None:
+        running.pop("max_parallel")
+    else:
+        running["max_parallel"] = requested
     def work(a):
         start = time.monotonic()
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.8)"])
         child.wait(timeout=20)
         return {"status": "CANDIDATE_READY", "process_id": child.pid,
                 "child_started": start, "child_ended": time.monotonic()}
-    result = run_schedule(running, work, max_workers=slots)
+    result = run_schedule(running, work)
     assert result["status"] == "COMPLETE"
     assert result["scheduler_max_active"] == slots
     assert len({a["process_id"] for a in result["actions"]}) == slots
@@ -532,7 +536,7 @@ def test_scheduler_passes_pinned_predecessor_results_to_worker():
 def test_remote_schema_limits_parallel_request_not_fixed_slot_count():
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     assert schema["properties"]["max_parallel"]["maximum"] == 128
-    assert schema["properties"]["max_parallel"]["default"] == 2
+    assert schema["properties"]["max_parallel"]["default"] == 3
 
 def test_ef02_mxc_only_for_windows_codex_service():
     from ai_commerce.remote.worker import _remote_codex_sandbox_args
@@ -3225,6 +3229,7 @@ def test_legacy_source_cli_preserves_d1_completion_event_and_local_hint(tmp_path
 
     _copy_remote_contracts(tmp_path)
     src = batch([action("a")])
+    src.pop("max_parallel")
     req = tmp_path / "source_request.json"
     req.write_text(json.dumps(src), encoding="utf-8")
 
@@ -3240,6 +3245,7 @@ def test_legacy_source_cli_preserves_d1_completion_event_and_local_hint(tmp_path
     monkeypatch.setattr(cli, "start_worker_signal", lambda **kw: hint_calls.append(kw["event"]["event_id"]))
     monkeypatch.setattr(cli, "GitHubTransport", lambda *a: SimpleNamespace(comment=lambda n, b: comments.append((n, b))))
     monkeypatch.setenv("GITHUB_RUN_ID", "777001")
+    monkeypatch.delenv("EF02_HOST_SLOTS", raising=False)
 
     batch_root = tmp_path / ".local" / "ef02" / src["batch_id"]
     batch_root.mkdir(parents=True, exist_ok=True)
@@ -3260,4 +3266,7 @@ def test_legacy_source_cli_preserves_d1_completion_event_and_local_hint(tmp_path
     out = json.loads(capsys.readouterr().out)
     assert out["wake_event_status"] == "RECORDED_UNBOUND"
     assert "wake_event_reason" not in out
+    assert out["host_parallel_slots"] == 3
+    assert out["scheduler_max_active"] == 1
     assert len(comments) == 1 and "refs/heads/ef02/candidate/a" in comments[0][1]
+    assert "host_slots=3, max_active=1, requested=3, effective_limit=3" in comments[0][1]

@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         host_slots = int(os.environ.get("EF02_HOST_SLOTS", "3"))
         if host_slots < 1 or host_slots > 128:
             raise ValueError("EF02_HOST_SLOTS must be in 1..128")
-        requested = args.max_parallel or batch.get("max_parallel", 2)
+        requested = args.max_parallel or batch.get("max_parallel", 3)
         if requested < 1:
             raise ValueError("INVALID_MAX_PARALLEL")
         report = run_schedule(batch, worker.execute_action,
@@ -177,6 +177,10 @@ def main(argv: list[str] | None = None) -> int:
         report["github_issue_number"] = args.issue_number or None
         report["feedback_status"] = "NOT_ATTEMPTED"
         result_path = worker.root / "batch_result.json"
+        parallelism = ("Parallelism: host_slots=" + str(host_slots)
+                       + ", max_active=" + str(report["scheduler_max_active"])
+                       + ", requested=" + str(requested)
+                       + ", effective_limit=" + str(min(host_slots, requested)))
         # This deliberately reports delivery uncertainty without rerunning model calls.
         if args.issue_number:
             if reasoning:
@@ -184,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                     "EF02 reasoning batch " + batch["batch_id"] + ": " + report["status"],
                     "GitHub workflow run: " + str(report["github_workflow_run_id"] or "UNKNOWN"),
                     "Results: " + str(report["succeeded"]) + "/" + str(report["total"]),
-                    "Parallelism: host_slots=" + str(host_slots) + ", max_active=" + str(report["scheduler_max_active"]),
+                    parallelism,
                 ]
                 for item in report["actions"]:
                     ref = item.get("reasoning_result_ref")
@@ -197,7 +201,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 summary = ["EF02 batch " + batch["batch_id"] + ": " + report["status"],
                            "GitHub workflow run: " + str(report["github_workflow_run_id"] or "UNKNOWN"),
-                           "Results: " + str(report["succeeded"]) + "/" + str(report["total"])]
+                           "Results: " + str(report["succeeded"]) + "/" + str(report["total"]),
+                           parallelism]
                 for item in report["actions"]:
                     summary.append("- " + item["action_id"] + ": " + item["status"] +
                                    (" (" + item.get("candidate_ref", "") + ")" if item.get("candidate_ref") else ""))
@@ -252,9 +257,8 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         print(json.dumps({"batch_id": report["batch_id"], "status": report["status"],
                           "succeeded": report["succeeded"], "total": report["total"],
-                          **({"host_parallel_slots": report["host_parallel_slots"],
-                              "scheduler_max_active": report["scheduler_max_active"]}
-                             if reasoning else {}),
+                          "host_parallel_slots": report["host_parallel_slots"],
+                          "scheduler_max_active": report["scheduler_max_active"],
                           "feedback_status": report["feedback_status"],
                           "wake_event_status": report["wake_event_status"],
                           **({"wake_event_reason": report["wake_event_reason"]}
