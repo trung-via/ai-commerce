@@ -49,7 +49,32 @@ _PROJECT_SEND_READINESS_FAILURES = frozenset({
     "SEND_BUTTON_AMBIGUOUS", "SEND_BUTTON_UNPROVEN", "TARGET_PAGE_CHANGED",
     "PROJECT_SEND_READY_TIMEOUT", "PROJECT_CDP_UNAVAILABLE",
 })
+_DOT_INSERT_PRECHECK_PHASES = ("INITIAL", "AFTER_FOCUS", "AFTER_REFOCUS", "BEFORE_WRITE")
+_DOT_INSERT_PRECHECK_REASONS = (
+    "DOCUMENT",
+    "NOT_READY",
+    "ROUTE",
+    "AUTHORITY",
+    "ACCOUNT",
+    "AUTH",
+    "OVERLAY",
+    "GENERATION",
+    "BUSY",
+    "THREAD",
+    "INVENTORY_INVALID",
+    "INVENTORY_CHANGED",
+    "COMPOSER",
+    "EDITOR_COUNT",
+    "EDITOR_BLOCKED",
+    "SEND_CONTROL",
+    "DUPLICATE",
+)
+_DOT_INSERT_PRECHECK_CODES = {
+    f"DOT_INSERT_{phase}_{reason}": f"T06_INSERT_{phase}_{reason}"
+    for phase in _DOT_INSERT_PRECHECK_PHASES for reason in _DOT_INSERT_PRECHECK_REASONS
+}
 _DOT_INSERT_FAILURE_STEPS = {
+    **_DOT_INSERT_PRECHECK_CODES,
     "DOT_INSERT_PRECHECK_BLOCKED": "T06_INSERT_PRECHECK_BLOCKED",
     "DOT_INSERT_UNEXPECTED_DRAFT": "T06_INSERT_UNEXPECTED_DRAFT",
     "DOT_INSERT_FOCUS_IDENTITY_BLOCKED": "T06_INSERT_FOCUS_IDENTITY_BLOCKED",
@@ -178,23 +203,24 @@ const dotThread = () => {
   }
   return thread;
 };
-const dotSurfaceBlocked = (readbackOnly = false) => {
-  if (document.readyState !== 'complete') return true;
-  if (authBlocked()) return true;
+const dotSurfaceFailure = (readbackOnly = false) => {
+  if (document.readyState !== 'complete') return 'NOT_READY';
+  if (authBlocked()) return 'AUTH';
   const thread = dotThread();
-  if (!thread) return true;
+  if (!thread) return 'THREAD';
   if (!readbackOnly && (
       visible('main[aria-busy="true"], main [role="progressbar"]').length ||
-      !!thread.closest('[aria-busy="true"]'))) return true;
+      !!thread.closest('[aria-busy="true"]'))) return 'BUSY';
   if (visible(
       'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="alert"], iframe'
     ).some(el => {
       const rect = el.getBoundingClientRect();
       return rect.width > 1 && rect.height > 1 && opaqueEnough(el) &&
         !el.closest('[hidden], [aria-hidden="true"], [inert]');
-    })) return true;
-  return false;
+    })) return 'OVERLAY';
+  return null;
 };
+const dotSurfaceBlocked = (readbackOnly = false) => dotSurfaceFailure(readbackOnly) !== null;
 const unobstructed = (el, requireHit = true) => {
   if (el.matches(':disabled') || el.closest(
       '[inert], [hidden], [aria-hidden="true"], [aria-disabled="true"], [aria-busy="true"]')) return false;
@@ -488,62 +514,70 @@ const sameRefs = (refs, expected) => {
   const actual = [...refs].sort(), wanted = [...expected].sort();
   return actual.every((ref, index) => ref === wanted[index]);
 };
-const refsOk = () => {
+const refsFailure = () => {
   const refs = turnRefs();
-  return !!refs && projectMatches() && sameRefs(refs, args.standbyRefs);
+  if (!refs) return 'INVENTORY_INVALID';
+  if (!projectMatches()) return 'AUTHORITY';
+  return sameRefs(refs, args.standbyRefs) ? null : 'INVENTORY_CHANGED';
 };
-const inspect = (expectText = false) => {
-  if (!sameDocument() || !sameRoute()) return 'TARGET_PAGE_CHANGED';
-  if (!projectMatches()) return 'SURFACE_UNPROVEN';
-  if (!accountMatches()) return 'ACCOUNT_UNPROVEN';
-  if (authBlocked()) return 'PROJECT_AUTH_SURFACE';
-  if (dotSurfaceBlocked(true)) return 'SURFACE_UNPROVEN';
-  if (visible(args.stop).length || visible(DOT_EXTRA_STOP_SEL).length) return 'GENERATION_ACTIVE';
-  if (dotSurfaceBlocked(false)) return 'SURFACE_UNPROVEN';
+const refsOk = () => refsFailure() === null;
+const inspect = (expectText = false, detail = false) => {
+  const surface = reason => detail ? reason : 'SURFACE_UNPROVEN';
+  if (!sameDocument()) return detail ? 'DOCUMENT' : 'TARGET_PAGE_CHANGED';
+  if (!sameRoute()) return detail ? 'ROUTE' : 'TARGET_PAGE_CHANGED';
+  if (!projectMatches()) return surface('AUTHORITY');
+  if (!accountMatches()) return detail ? 'ACCOUNT' : 'ACCOUNT_UNPROVEN';
+  if (authBlocked()) return detail ? 'AUTH' : 'PROJECT_AUTH_SURFACE';
+  const initialSurface = dotSurfaceFailure(true);
+  if (initialSurface !== null) return surface(initialSurface);
+  if (visible(args.stop).length || visible(DOT_EXTRA_STOP_SEL).length)
+    return detail ? 'GENERATION' : 'GENERATION_ACTIVE';
+  const activeSurface = dotSurfaceFailure(false);
+  if (activeSurface !== null) return surface(activeSurface);
   const thread = dotThread();
-  if (!thread) return 'SURFACE_UNPROVEN';
+  if (!thread) return surface('THREAD');
   const inv = dotInventory(thread);
-  if (!inv.ok) return 'SURFACE_UNPROVEN';
+  if (!inv.ok) return surface('INVENTORY_INVALID');
   const wraps = visible(DOT_WRAP_SEL);
-  if (wraps.length !== 1) return 'SURFACE_UNPROVEN';
+  if (wraps.length !== 1) return surface('COMPOSER');
   const wrap = wraps[0];
   if (!thread.contains(wrap) || wrap === thread || !visibleRendered(wrap) ||
-      wrap.querySelector(DOT_WRAP_SEL)) return 'SURFACE_UNPROVEN';
+      wrap.querySelector(DOT_WRAP_SEL)) return surface('COMPOSER');
   const roots = visible(DOT_ROOT_SEL);
   const allCodexRoots = visible('[data-codex-composer-root]');
   const allDotComposers = visible('[data-dot-composer]');
   if (roots.length !== 1 || allCodexRoots.length !== 1 || allDotComposers.length !== 1 ||
-      allCodexRoots[0] !== roots[0] || allDotComposers[0] !== roots[0]) return 'SURFACE_UNPROVEN';
+      allCodexRoots[0] !== roots[0] || allDotComposers[0] !== roots[0]) return surface('COMPOSER');
   const root = roots[0];
-  if (!wrap.contains(root) || root === wrap || !visibleRendered(root)) return 'SURFACE_UNPROVEN';
+  if (!wrap.contains(root) || root === wrap || !visibleRendered(root)) return surface('COMPOSER');
   let hasRoleBetween = false;
   for (let p = root.parentElement; p && p !== wrap; p = p.parentElement) {
     if (p.matches('[data-role]')) { hasRoleBetween = true; break; }
   }
-  if (!hasRoleBetween) return 'SURFACE_UNPROVEN';
+  if (!hasRoleBetween) return surface('COMPOSER');
   const footers = visible(DOT_FOOTER_SEL);
   const allRespFooters = visible('[data-composer-footer-responsive]');
   if (footers.length !== 1 || allRespFooters.length !== 1 || allRespFooters[0] !== footers[0]) {
-    return 'SURFACE_UNPROVEN';
+    return surface('COMPOSER');
   }
   const footer = footers[0];
-  if (!root.contains(footer) || footer === root || !visibleRendered(footer)) return 'SURFACE_UNPROVEN';
+  if (!root.contains(footer) || footer === root || !visibleRendered(footer)) return surface('COMPOSER');
   const markdowns = visible(DOT_MARKDOWN_SEL);
-  if (markdowns.length !== 1) return 'SURFACE_UNPROVEN';
+  if (markdowns.length !== 1) return surface('COMPOSER');
   const markdown = markdowns[0];
-  if (!footer.contains(markdown) || markdown === footer || !visibleRendered(markdown)) return 'SURFACE_UNPROVEN';
+  if (!footer.contains(markdown) || markdown === footer || !visibleRendered(markdown)) return surface('COMPOSER');
   const editors = visible(DOT_EDITOR_SEL);
-  if (editors.length !== 1) return 'SURFACE_UNPROVEN';
+  if (editors.length !== 1) return surface('EDITOR_COUNT');
   const box = editors[0];
   if (box.tagName !== 'DIV' || box.id === 'prompt-textarea' ||
       !markdown.contains(box) || !footer.contains(box) ||
-      box.closest('form') || wrap.closest('form')) return 'SURFACE_UNPROVEN';
-  if (visible('#prompt-textarea').length) return 'SURFACE_UNPROVEN';
+      box.closest('form') || wrap.closest('form')) return surface('COMPOSER');
+  if (visible('#prompt-textarea').length) return surface('COMPOSER');
   const otherEditables = visible('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], textarea')
     .filter(el => el !== box && (wrap.contains(el) || thread.contains(el)));
-  if (otherEditables.length) return 'SURFACE_UNPROVEN';
-  if (box.getAttribute('aria-disabled') === 'true') return 'SURFACE_UNPROVEN';
-  if (!editableComposer(box, !(expectText && nativeProjectDraft))) return 'SURFACE_UNPROVEN';
+  if (otherEditables.length) return surface('COMPOSER');
+  if (box.getAttribute('aria-disabled') === 'true') return surface('COMPOSER');
+  if (!editableComposer(box, !(expectText && nativeProjectDraft))) return surface('EDITOR_BLOCKED');
   const original = box.textContent || '';
   if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
   const extraWrapDrafts = [...wrap.querySelectorAll('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')]
@@ -562,17 +596,17 @@ const inspect = (expectText = false) => {
     return 'DRAFT_PRESENT';
   }
   const allVisibleSends = visible(sendSel);
-  if (allVisibleSends.some(b => !footer.contains(b))) return 'SURFACE_UNPROVEN';
+  if (allVisibleSends.some(b => !footer.contains(b))) return surface('SEND_CONTROL');
   const buttons = [...footer.querySelectorAll(sendSel)].filter(b => {
     if (!b.getClientRects().length || b.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
     const s = getComputedStyle(b);
     return !!s && s.visibility === 'visible' && s.display !== 'none';
   });
-  if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : 'SURFACE_UNPROVEN';
+  if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : surface('SEND_CONTROL');
   if (!expectText) {
-    if (buttons.length !== 1) return 'SURFACE_UNPROVEN';
+    if (buttons.length !== 1) return surface('SEND_CONTROL');
     const button = buttons[0];
-    if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return 'SURFACE_UNPROVEN';
+    if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return surface('SEND_CONTROL');
     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') return 'DRAFT_PRESENT';
   }
   return {box, buttons, thread, wrap, root, footer, markdown};
@@ -921,11 +955,16 @@ def _dot_insert_body() -> str:
  const sameComposerOwner = (a, b) =>
    !!a && !!b && a.thread === b.thread && a.wrap === b.wrap &&
    a.root === b.root && a.footer === b.footer && a.markdown === b.markdown;
- const classifyPrecheck = res =>
-   res === 'DRAFT_PRESENT' ? 'DOT_INSERT_UNEXPECTED_DRAFT' : 'DOT_INSERT_PRECHECK_BLOCKED';
- const first = inspect();
- if (typeof first === 'string') return classifyPrecheck(first);
- if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+ // Only these fixed probe outcomes leave the browser; no DOM text, IDs or URLs.
+ const stopped = (phase, observed) => {
+   if (observed === 'DRAFT_PRESENT') return 'DOT_INSERT_UNEXPECTED_DRAFT';
+   const reason = typeof observed === 'string' ? observed :
+     (matches().length ? 'DUPLICATE' : refsFailure());
+   return reason === null ? null : 'DOT_INSERT_' + phase + '_' + reason;
+ };
+ const first = inspect(false, true);
+ const firstStop = stopped('INITIAL', first);
+ if (firstStop !== null) return firstStop;
  let box = first.box;
  if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
  let recovered = false;
@@ -934,9 +973,9 @@ def _dot_insert_body() -> str:
  } catch (_err) {
    return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
  }
- const afterFocus = inspect();
- if (typeof afterFocus === 'string') return classifyPrecheck(afterFocus);
- if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+ const afterFocus = inspect(false, true);
+ const afterFocusStop = stopped('AFTER_FOCUS', afterFocus);
+ if (afterFocusStop !== null) return afterFocusStop;
  if (!sameComposerOwner(first, afterFocus)) return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
  if (afterFocus.box !== box) {
    // At most one guarded re-resolve/refocus strictly before any browser mutation.
@@ -950,9 +989,9 @@ def _dot_insert_body() -> str:
        return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
      }
    }
-   const afterRecovery = inspect();
-   if (typeof afterRecovery === 'string') return classifyPrecheck(afterRecovery);
-   if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+   const afterRecovery = inspect(false, true);
+   const afterRecoveryStop = stopped('AFTER_REFOCUS', afterRecovery);
+   if (afterRecoveryStop !== null) return afterRecoveryStop;
    if (!sameComposerOwner(first, afterRecovery) || afterRecovery.box !== box ||
        document.activeElement !== box) {
      return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
@@ -1001,9 +1040,9 @@ def _dot_insert_body() -> str:
  } catch (_err) {
    return 'DOT_INSERT_SELECTION_BLOCKED';
  }
- const preInsert = inspect();
- if (typeof preInsert === 'string') return classifyPrecheck(preInsert);
- if (matches().length || !refsOk()) return 'DOT_INSERT_PRECHECK_BLOCKED';
+ const preInsert = inspect(false, true);
+ const preInsertStop = stopped('BEFORE_WRITE', preInsert);
+ if (preInsertStop !== null) return preInsertStop;
  if (!sameComposerOwner(first, preInsert) || preInsert.box !== box ||
      document.activeElement !== box) {
    return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';

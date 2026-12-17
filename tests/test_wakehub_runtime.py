@@ -23864,6 +23864,8 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
                 if is_dot:
                     if mode[0] == "insert-rejected":
                         return "DOT_INSERT_COMMAND_REJECTED"
+                    if mode[0] == "insert-precheck-drift":
+                        return "DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"
                     if mode[0] == "insert-readback-draft":
                         self.has_draft = True
                         return "DOT_INSERT_READBACK_UNPROVEN"
@@ -24149,6 +24151,26 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     mode[0] = "ok"
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 
+    # The Dot JavaScript guard ran, but write/click did not. Preserve its precise
+    # reason without reclassifying the reservation or publishing a Send witness.
+    precheck_demand = admit_wf_run(7015)
+    mode[0] = "insert-precheck-drift"
+    precheck = "DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"
+    blocked = r._run_project_wake(make_chrome(), owned_health)
+    assert (blocked.status, blocked.code) == ("HOLD", precheck)
+    assert created[-1].staged is None and not created[-1].clicked
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (precheck_demand.decision_id,)).fetchone()
+    saved = r._ProjectReservation.read(raw, None)
+    assert saved.phase == "PRE_SEND" and saved.native_staging
+    assert saved.delivery_reason == ("HOLD", precheck)
+    observed = r.time_ns() // 1_000_000
+    phase = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, observed)["phases"]["NATIVE_SEND"]
+    assert phase["status"] == precheck
+    assert phase["elapsed_ms"].keys() == {"T06_INSERT_CALL", "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"}
+    mode[0] = "ok"
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
     # 6. Typed diagnostic mutual-exclusion & phase allowlist negative checks (runner + HostOps snapshot validator).
     now_val = r.time_ns() // 1_000_000
     base_diag = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_val)
@@ -24161,6 +24183,12 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
          {"T06_INSERT_CALL": 5, "T06_INSERT_SELECTION_BLOCKED": 10, "T06_INSERT_COMMAND_REJECTED": 12}),
         ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
          {"T06_INSERT_COMMAND_REJECTED": 10}),
+        ("NATIVE_SEND", precheck,
+         {"T06_INSERT_CALL": 5, "T06_INSERT_BEFORE_WRITE_INVENTORY_CHANGED": 10}),
+        ("NATIVE_SEND", precheck,
+         {"T06_INSERT_CALL": 5, "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED": 10, "T08_CLICK_CALL": 12}),
+        ("NATIVE_SEND", "DOT_INSERT_AFTER_FOCUS_private_url",
+         {"T06_INSERT_CALL": 5, "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED": 10}),
         ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
          {"T06_INSERT_CALL": 5, "T06_INSERT_COMMAND_REJECTED": 10, "T08_CLICK_CALL": 20}),
         ("NATIVE_SEND", "RETURNED",
