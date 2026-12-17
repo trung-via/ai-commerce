@@ -5969,24 +5969,379 @@ def test_dot_target_url_validation_and_open_tab_resolution(monkeypatch):
     ) == (None, "DOT_TARGET_UNVERIFIED")
 
 
+def _run_dot_real_dom(program, **fixture):
+    """Execute production Dot JS scripts against a real tree-structured DOM harness in Node."""
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js not installed in this Python environment")
+    harness = r"""
+const args = input.args;
+globalThis.location = {href: args.url};
+Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock}, configurable: true});
+
+const splitSelector = (sel, sep) => {
+  const parts = [];
+  let depth = 0, quote = null, cur = '';
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (quote) {
+      cur += ch;
+      if (ch === quote && sel[i - 1] !== '\\') quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(' || ch === '[') { depth++; cur += ch; continue; }
+    if (ch === ')' || ch === ']') { depth--; cur += ch; continue; }
+    if (depth === 0 && ((sep === ',' && ch === ',') || (sep === ' ' && /\s/.test(ch)))) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+};
+
+const matchCompound = (el, compound) => {
+  if (!el || el.nodeType !== 1) return false;
+  let i = 0;
+  const n = compound.length;
+  while (i < n) {
+    const ch = compound[i];
+    if (ch === '*') { i++; continue; }
+    if (ch === '.') {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_-]/.test(compound[j])) j++;
+      const cls = compound.slice(i + 1, j);
+      if (!el._classes.has(cls)) return false;
+      i = j;
+      continue;
+    }
+    if (ch === '#') {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_-]/.test(compound[j])) j++;
+      if (el.id !== compound.slice(i + 1, j)) return false;
+      i = j;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1, quote = null;
+      while (j < n) {
+        if (quote) { if (compound[j] === quote && compound[j - 1] !== '\\') quote = null; }
+        else if (compound[j] === '"' || compound[j] === "'") quote = compound[j];
+        else if (compound[j] === ']') break;
+        j++;
+      }
+      const expr = compound.slice(i + 1, j).trim();
+      const m = /^([A-Za-z0-9_-]+)(?:\s*(\^=|\*=|=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))(?:\s+([iI]))?)?$/.exec(expr);
+      if (!m) throw Error('unsupported attr selector: ' + expr);
+      const attrVal = el.getAttribute(m[1]);
+      if (attrVal === null) return false;
+      if (m[2]) {
+        let want = m[3] ?? m[4] ?? m[5] ?? '';
+        let actual = attrVal;
+        if (m[6]) { want = want.toLowerCase(); actual = actual.toLowerCase(); }
+        if (m[2] === '=' && actual !== want) return false;
+        if (m[2] === '^=' && !actual.startsWith(want)) return false;
+        if (m[2] === '*=' && !actual.includes(want)) return false;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === ':') {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_-]/.test(compound[j])) j++;
+      const pseudo = compound.slice(i + 1, j);
+      if (compound[j] === '(') {
+        let k = j + 1, depth = 1, quote = null;
+        while (k < n && depth > 0) {
+          if (quote) { if (compound[k] === quote && compound[k - 1] !== '\\') quote = null; }
+          else if (compound[k] === '"' || compound[k] === "'") quote = compound[k];
+          else if (compound[k] === '(') depth++;
+          else if (compound[k] === ')') depth--;
+          k++;
+        }
+        const inner = compound.slice(j + 1, k - 1).trim();
+        if (pseudo === 'not') {
+          if (matchSelector(el, inner)) return false;
+        } else if (pseudo === 'has') {
+          if (!el.querySelector(inner)) return false;
+        } else if (pseudo === 'is') {
+          if (!matchSelector(el, inner)) return false;
+        } else {
+          throw Error('unsupported pseudo: :' + pseudo);
+        }
+        i = k;
+        continue;
+      }
+      if (pseudo === 'disabled') {
+        if (!el.disabled) return false;
+      } else {
+        throw Error('unsupported pseudo: :' + pseudo);
+      }
+      i = j;
+      continue;
+    }
+    let j = i;
+    while (j < n && /[A-Za-z0-9_-]/.test(compound[j])) j++;
+    if (j === i) throw Error('unsupported selector token at ' + compound.slice(i));
+    const tag = compound.slice(i, j).toUpperCase();
+    if (el.tagName !== tag) return false;
+    i = j;
+  }
+  return true;
+};
+
+const matchComplex = (el, complex) => {
+  const parts = splitSelector(complex, ' ');
+  if (!parts.length || !matchCompound(el, parts[parts.length - 1])) return false;
+  let cur = el.parentElement;
+  for (let idx = parts.length - 2; idx >= 0; idx--) {
+    while (cur && !matchCompound(cur, parts[idx])) cur = cur.parentElement;
+    if (!cur) return false;
+    cur = cur.parentElement;
+  }
+  return true;
+};
+
+const matchSelector = (el, sel) => splitSelector(sel, ',').some(part => matchComplex(el, part));
+
+class TextNode {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = text;
+    this.parentElement = null;
+  }
+}
+
+class ElementNode {
+  constructor(tag, attrs = {}, style = {}) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this._attrs = {};
+    this._classes = new Set();
+    this.childNodes = [];
+    this.parentElement = null;
+    this.style = {visibility: 'visible', display: 'block', opacity: '1', pointerEvents: 'auto', contentVisibility: 'visible', ...style};
+    this.disabled = false;
+    this.files = [];
+    this.value = undefined;
+    this.rect = {left: 0, top: 0, width: 100, height: 24};
+    this._hrefProp = undefined;
+    for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
+  }
+  get id() { return this._attrs.id ?? ''; }
+  set id(v) { this.setAttribute('id', v); }
+  get isContentEditable() {
+    if (this._isContentEditable !== undefined) return this._isContentEditable;
+    return this.getAttribute('contenteditable') === 'true';
+  }
+  set isContentEditable(v) { this._isContentEditable = v; }
+  get href() {
+    if (this._hrefProp !== undefined) return this._hrefProp;
+    const raw = this.getAttribute('href');
+    if (raw === null) return '';
+    if (raw.startsWith('/') && !raw.startsWith('//')) return 'https://chatgpt.com' + raw;
+    if (/^https?:\/\/[^/\s]+$/.test(raw)) return raw + '/';
+    return raw;
+  }
+  set href(v) { this._hrefProp = v; }
+  setAttribute(name, val) {
+    const s = String(val);
+    this._attrs[name] = s;
+    if (name === 'class') {
+      this._classes = new Set(s.split(/\s+/).filter(Boolean));
+    } else if (name === 'disabled') {
+      this.disabled = true;
+    }
+  }
+  removeAttribute(name) {
+    delete this._attrs[name];
+    if (name === 'class') this._classes.clear();
+    if (name === 'disabled') this.disabled = false;
+  }
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
+  }
+  appendChild(child) {
+    if (child.parentElement) child.parentElement.removeChild(child);
+    child.parentElement = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      child.parentElement = null;
+    }
+    return child;
+  }
+  replaceChildren(...nodes) {
+    for (const old of [...this.childNodes]) this.removeChild(old);
+    for (const node of nodes) this.appendChild(node);
+  }
+  get textContent() {
+    return this.childNodes.map(c => c.textContent).join('');
+  }
+  set textContent(val) {
+    this.replaceChildren(...(val === '' ? [] : [new TextNode(String(val))]));
+  }
+  get innerText() {
+    return this.textContent;
+  }
+  contains(other) {
+    for (let cur = other; cur; cur = cur.parentElement) {
+      if (cur === this) return true;
+    }
+    return false;
+  }
+  matches(sel) {
+    return matchSelector(this, sel);
+  }
+  closest(sel) {
+    for (let cur = this; cur; cur = cur.parentElement) {
+      if (matchSelector(cur, sel)) return cur;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = node => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 1) {
+          if (matchSelector(child, sel)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] ?? null;
+  }
+  getClientRects() {
+    for (let cur = this; cur; cur = cur.parentElement) {
+      if (cur.style.display === 'none' || cur.getAttribute('hidden') !== null) return [];
+    }
+    return this.rect.width > 0 || this.rect.height > 0 ? [this.rect] : [];
+  }
+  getBoundingClientRect() {
+    return this.rect;
+  }
+  focus() {
+    document.activeElement = this;
+  }
+}
+
+const el = (tag, attrs = {}, children = [], style = {}) => {
+  const node = new ElementNode(tag, attrs, style);
+  for (const child of children) {
+    node.appendChild(typeof child === 'string' ? new TextNode(child) : child);
+  }
+  return node;
+};
+const txt = s => new TextNode(s);
+
+const html = el('html');
+const body = el('body');
+html.appendChild(body);
+let hitOverride = new Map();
+globalThis.getComputedStyle = node => node.style;
+globalThis.document = {
+  readyState: 'complete',
+  activeElement: null,
+  documentElement: html,
+  body,
+  querySelectorAll: sel => html.querySelectorAll(sel),
+  querySelector: sel => html.querySelector(sel),
+  elementFromPoint(x, y) {
+    for (const [target, hit] of hitOverride.entries()) {
+      const r = target.getBoundingClientRect();
+      if (x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height) return hit;
+    }
+    const all = html.querySelectorAll('*');
+    for (let i = all.length - 1; i >= 0; i--) {
+      const cur = all[i];
+      if (!cur.getClientRects().length) continue;
+      const r = cur.getBoundingClientRect();
+      if (x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height) return cur;
+    }
+    return body;
+  },
+  createRange: () => ({selectNodeContents() {}, collapse() {}}),
+  execCommand: () => false,
+};
+globalThis.window = {getSelection: () => ({removeAllRanges() {}, addRange() {}})};
+"""
+    result = subprocess.run(
+        [node, "-e", "const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8')); eval(input.program)"],
+        input=json.dumps({"program": harness + program, **fixture}),
+        text=True, capture_output=True, timeout=45,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr[:1500])
+    return result.stdout
+
+
+def test_non_dot_scripts_remain_byte_identical_to_base_golden_hashes():
+    expected_sha256 = {
+        "_PROJECT_LINK_NORMALIZATION": "0d0d66639ea31560675e9ab6d31a7ea7f3d6797b32e866b627cb1ae731fc6645",
+        "_GUARD": "bf3584ebb99826035a658356372bde9c6f0e64d39a757624350e91110df46a79",
+        "_PROJECT_LINK_EVIDENCE": "95978586fc1f540b1f0b4b11c89e2ac0ddce5a4668ee254e8e7ac1179208a7eb",
+        "_PROJECT_ALIAS_ASSOCIATION": "4d00789933b7092056ac37b7e39d3ab1b0c46fae1e196f345c5268782f3bd15b",
+        "_PROJECT_BUBBLE_CANDIDATES": "93670d3c8859c9b4730431848b35a3764625ee2c38bdd0378e01e92da9f3677e",
+        "_CHECK_BODY": "1d2227a8ee0b01a08df7c5b2aae82d327c8d3b813e05d0c59e85de28a9ed3462",
+        "_CHECK": "79c53a3a3a7ad9786fe87ead861427c10e1165a305a6cb95720006c8e98df082",
+        "_INSERT_BODY": "09bcd658bcd2a5990629bbf34eb8ca461e74a9f49beffa6429ed1330dae2d2e0",
+        "_INSERT": "8339049d032837eb8f5ea9ea0ed8eb8a7ab727918957e77e208e31128a851d1b",
+        "_READY_BODY": "075ce3a8bb5e6947f9b418a22634170dbac2c0faa2177fc875856735ef6da2a6",
+        "_READY": "5fea210824e53bd870ff0e6c70269a1d4fa64a668cad439eb93ed1e3c4fcbd90",
+        "_PROJECT_NATIVE_READY_STATUS_BODY": "0d8494618199d938c9781ea18bbe54c205e9b7cb8d811b5e1107b58e3d2c941a",
+        "_PROJECT_NATIVE_READY_STATUS": "809e593cb5e1710bc014ca65fdab63b80d561796347003b3b4d49f59ed0d4757",
+        "_CLICK_BODY": "8138416e7916d2cec442f2d1b301f70c9430b9e6c72ac0646436e80cf32e3507",
+        "_CLICK": "a0d3944534a61c39714f4be4511b10345ff40f08b1ff95b0453aacfea5c8289f",
+        "_PROJECT_NATIVE_BUTTON_BODY": "875566583ccdd94daa8867222d6d1b727d2fea622246133afaa15f37caf61016",
+        "_PROJECT_NATIVE_BUTTON": "ce71fc78861f764143bbabaf1ae3dd08c626db5d09b4f0169a84c54dc2bc099a",
+        "_PROJECT_NATIVE_BUTTON_CURRENT": "c9697b6ad4d4daf6480a1cee717e79fdc65a1d15a8243e1f803519de37db885d",
+        "_PROJECT_AGY_ACTION": "bab1b05dd1568395917c84f7057491bd73d8f9d401ac8bbd6129e23ed9a36ee3",
+        "_PROVE": "b5945a74c60de45cc7e77e282d03b8f624f4c6a61e962e79794e1faa00518de1",
+        "_PRE_STAGE_REFS_BODY": "5c8039edee917487721d92de126533e4c4ad6b5066ea01c5f48975c1b6d53a85",
+        "_PRE_STAGE_REFS": "93e555524dd8b7c2b504d405c9e1cbf210c8297606c474b902bf7b83f8c7662f",
+        "_PROJECT_RECOVERY_PROBE": "c8248ba856a8a5971c0987312c152579f19f55ae4937bcdb36e552d356bb6f16",
+        "_AGY_SURFACE_READY": "2d5ae080989b0f3fd99c95d8ea3b69a0700391a24319bfa153934c2ab2188ea3",
+        "_EXISTING_USER_TURN": "35ec5e406dfa1125e26708e7ba1127d2fa3f31f5e928fa94a591e8fbe6328144",
+        "_PROJECT_COMPETING_TURN": "28deebea235428ce6d80ff73d4a605067e07e29e08c35a05a71de7d75c0bed03",
+        "_PROJECT_DRAFT_DOM": "d16610fea207d796870197e2fa9073fe6acb40e4c0b9c862c2b8dfa8de24cc3a",
+        "_PROJECT_HAS_DRAFT": "5e85aa07a421adc76a9f792b1e064253abf373d8bf96306b484aadb7479cea48",
+        "_PROJECT_DRAFT_PRESENT": "9df0ab6a09534e8c9fa486d6456b6cc5574f920539bf835942c26fe2bc210cc2",
+        "_PROJECT_ASSISTANT_DECISION": "f7fadea3d1970ef784278a5f27c682904156670f0918161c39db458c94980355",
+        "_OBSERVER_CHECK": "0d12095f5e4ea0a356e828169b383c0eb08efc1304acbc5aa5848fc6f7e9942d",
+        "_SEARCH_MARKER": "a46db790415f7f21ceb0c875a68fac996a3b2f39971d1bd03d62fe91a25f874c",
+        "_CHAT_A_READ_ONLY_SURFACE": "fc6bb86a77bb544fd5acd17558da77dbc3af652bb0d52dd8d95f604352971bbe",
+        "_WH03_TEST_SIGNAL_DOM": "ff8905620082095777c96c469850c60b76781ad0d7606bdaab4997384757b467",
+        "_WH03_COMMITTED_SIGNAL_DOM": "aa6b47102a152346372f49ec34926703ce25cbb39a6789e2785966f0f21f0cb9",
+    }
+    for name, digest in expected_sha256.items():
+        script = getattr(doorbell, name)
+        assert hashlib.sha256(script.encode("utf-8")).hexdigest() == digest, name
+        for dot_token in (
+            "sameRefs", "refsOk", "dotTarget", "AMBIGUOUS DOT TURN",
+            "CalpicoMessage", "thread-pane", "data-dot-composer", "dotInventory",
+        ):
+            assert dot_token not in script, (name, dot_token)
+    assert doorbell._guard_script(dot=False) == doorbell._GUARD
+    assert doorbell._guard_script(dot=True) == doorbell._DOT_GUARD
+
+
 def test_dot_dom_guards_nonempty_history_and_strict_new_turn_proof():
     fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
     project_home = f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project"
-    for shared_script in (
-        doorbell._GUARD,
-        doorbell._INSERT_BODY,
-        doorbell._PROJECT_AGY_ACTION,
-        doorbell._CHECK,
-        doorbell._INSERT,
-        doorbell._READY,
-        doorbell._PROJECT_NATIVE_READY_STATUS,
-        doorbell._PROJECT_NATIVE_BUTTON,
-        doorbell._PROJECT_NATIVE_BUTTON_CURRENT,
-        doorbell._PROVE,
-        doorbell._PRE_STAGE_REFS,
-    ):
-        for dot_token in ("sameRefs", "refsOk", "dotTarget", "AMBIGUOUS DOT TURN"):
-            assert dot_token not in shared_script
 
     program = r"""
 const assertEq = (actual, expected, label) => {
@@ -5998,6 +6353,7 @@ const refsFn = eval(input.refs);
 const insert = eval(input.insert);
 const ready = eval(input.ready);
 const nativeButton = eval(input.nativeButton);
+const nativeButtonCurrent = eval(input.nativeButtonCurrent);
 const nativeStatus = eval(input.nativeStatus);
 const prove = eval(input.prove);
 const projCheck = eval(input.projCheck);
@@ -6007,51 +6363,114 @@ const projNativeStatus = eval(input.projNativeStatus);
 const projProve = eval(input.projProve);
 const projAgy = eval(input.projAgy);
 
-buttons = [button];
-editor.focus = () => { document.activeElement = editor; };
-document.createRange = () => ({selectNodeContents() {}, collapse() {}});
-globalThis.window = {getSelection: () => ({removeAllRanges() {}, addRange() {}})};
-document.execCommand = (cmd, _ui, text) => {
-  if (cmd !== 'insertText') return false;
-  editor.textContent = editor.innerText = text;
-  editor.childNodes = [{nodeType: 3, textContent: text}];
-  button.disabled = false;
-  return true;
+const makeFullId = (suffixHex, prefixA = '1'.repeat(32), prefixB = '2'.repeat(32)) =>
+  `${prefixA}~${prefixB}~CalpicoMessage~Sentinel_${suffixHex}`;
+const makeRow = ({fullId, isSelf = true, dotMessage = false, textNodes = null, bodyId = undefined, extraRowAttrs = {}, extraBodyAttrs = {}}) => {
+  const actualBodyId = bodyId === undefined ? fullId : bodyId;
+  const rowAttrs = {class: isSelf ? 'message-row self' : 'message-row', ...extraRowAttrs};
+  if (fullId !== null) rowAttrs['data-message-id'] = fullId;
+  if (dotMessage) rowAttrs['data-dot-message'] = '';
+  const bodyAttrs = {class: 'message-body', ...extraBodyAttrs};
+  if (actualBodyId !== null) bodyAttrs['data-message-id'] = actualBodyId;
+  const msgText = el('div', {class: 'message-text', 'data-dot-selectable-message': 'true'}, textNodes ?? [txt('earlier message')]);
+  const msgBody = el('div', bodyAttrs, [msgText]);
+  const row = el('article', rowAttrs, [msgBody]);
+  return {row, body: msgBody, textEl: msgText};
 };
 
-// Empty prior history on Dot works cleanly and still requires fresh non-synthetic DOM ref.
-ids = [];
-roles = [];
-assertEq(check(args), 'READY', 'dot surface ready with empty prior history');
+const buildDotTree = ({vietnameseSend = false} = {}) => {
+  body.replaceChildren();
+  hitOverride.clear();
+  const outerMain = el('main', {class: 'shell-main'});
+  const threadMain = el('main', {class: 'thread-pane', 'data-codex-composer-reference-drop-target': ''});
+  const messageList = el('div', {class: 'message-list'});
+  const composerWrap = el('div', {class: 'composer-wrap'});
+  const roleHost = el('div', {'data-role': 'composer-host'});
+  const fileInput = el('input', {type: 'file'}, [], {display: 'none'});
+  fileInput.files = [];
+  const markedRoot = el('div', {'data-codex-composer-root': '', 'data-dot-composer': ''});
+  const footer = el('div', {'data-composer-footer-responsive': '', 'data-composer-rows': '1'});
+  const markdown = el('div', {'data-composer-markdown': ''});
+  const editor = el('div', {contenteditable: 'true', role: 'textbox', 'aria-multiline': 'true'});
+  editor.rect = {left: 0, top: 200, width: 300, height: 40};
+  const sendBtn = vietnameseSend
+    ? el('button', {type: 'button', 'aria-label': 'G\u1eedi tin nh\u1eafn'}, [el('svg', {class: 'icon-primary-action'})])
+    : el('button', {type: 'button', 'data-testid': 'send-button'});
+  sendBtn.disabled = true;
+  sendBtn.rect = {left: 320, top: 200, width: 36, height: 36};
+
+  markdown.appendChild(editor);
+  footer.appendChild(markdown);
+  footer.appendChild(sendBtn);
+  markedRoot.appendChild(footer);
+  roleHost.appendChild(fileInput);
+  roleHost.appendChild(markedRoot);
+  composerWrap.appendChild(roleHost);
+  threadMain.appendChild(messageList);
+  threadMain.appendChild(composerWrap);
+  outerMain.appendChild(threadMain);
+  body.appendChild(outerMain);
+
+  document.execCommand = (cmd, _ui, text) => {
+    if (cmd !== 'insertText') return false;
+    editor.replaceChildren(...text.split('\n').map(line => el('p', {}, [txt(line)])));
+    sendBtn.disabled = false;
+    return true;
+  };
+  return {outerMain, threadMain, messageList, composerWrap, roleHost, fileInput, markedRoot, footer, markdown, editor, sendBtn};
+};
+
+// 1. Empty-history Dot thread with realistic 2 nested mains + non-form composer + disabled Send.
+let dom = buildDotTree();
+assertEq(check(args), 'READY', 'empty dot thread preflight ready with disabled send');
 assertEq(refsFn(args), [], 'empty dot prior inventory');
 assertEq(insert(args), true, 'insert succeeds on empty-history dot composer');
 assertEq(ready(args), true, 'ready succeeds on empty-history dot composer');
 assertEq(nativeStatus(args), 'READY', 'native status ready on empty-history dot');
-assertEq(nativeButton(args) === button, true, 'send button selected on empty-history dot');
-editor.textContent = editor.innerText = '';
-editor.childNodes = [];
-button.disabled = true;
-const emptyFresh = candidate('dot-empty-fresh-1', null);
-roles = [emptyFresh];
-ids = [emptyFresh];
-assertEq(prove(args), 'dot-empty-fresh-1', 'fresh turn accepted on empty-history dot');
+assertEq(nativeButton(args) === dom.sendBtn, true, 'exact send button handle selected');
+assertEq(nativeButtonCurrent(dom.sendBtn, args), true, 'current send button validated');
+assertEq(nativeButtonCurrent(el('button', {'data-testid': 'send-button'}), args), false, 'foreign button rejected');
+// Clear composer after simulated native click and mount fresh matching owner row.
+dom.editor.replaceChildren();
+dom.sendBtn.disabled = true;
+const freshHex0 = 'a0'.repeat(16);
+const freshFull0 = makeFullId(freshHex0);
+const freshRow0 = makeRow({fullId: freshFull0, isSelf: true, textNodes: [txt(args.text)]});
+dom.messageList.appendChild(freshRow0.row);
+assertEq(prove(args), `Sentinel_${freshHex0}`, 'fresh turn projected to Sentinel_<32hex> on empty-history dot');
+assertEq(prove(args).includes('CalpicoMessage'), false, 'raw full id never exposed');
 
-// Existing fixed Dot thread has non-empty prior history.
-const prior1 = node('earlier message 1', {'data-message-id': 'dot-prior-1'});
-const prior2 = node('earlier message 2', {'data-turn-id': 'dot-prior-2'});
-ids = [prior1, prior2];
-roles = [prior1];
+// 2. Non-empty baseline with grouped self + assistant rows (legitimate duplicate article+body IDs) and Vietnamese Send.
+dom = buildDotTree({vietnameseSend: true});
+const selfHex1 = '01'.repeat(16);
+const selfHex2 = '02'.repeat(16);
+const asstHex1 = '03'.repeat(16);
+const asstHex2 = '04'.repeat(16);
+const groupSelf = el('div', {class: 'message-group self'}, [
+  makeRow({fullId: makeFullId(selfHex1), isSelf: true, textNodes: [txt('owner baseline 1')]}).row,
+  makeRow({fullId: makeFullId(selfHex2), isSelf: true, textNodes: [txt('owner baseline 2')]}).row,
+]);
+const groupAsst = el('div', {class: 'message-group assistant'}, [
+  makeRow({fullId: makeFullId(asstHex1), isSelf: false, dotMessage: true, textNodes: [txt('assistant reply 1')]}).row,
+  makeRow({fullId: makeFullId(asstHex2), isSelf: false, dotMessage: true, textNodes: [txt('assistant reply 2')]}).row,
+]);
+dom.messageList.appendChild(groupSelf);
+dom.messageList.appendChild(groupAsst);
 
-assertEq(check(args), 'READY', 'dot surface ready with non-empty prior history');
+assertEq(check(args), 'READY', 'non-empty grouped dot thread preflight ready');
 const snap = refsFn(args).sort();
-assertEq(snap, ['dot-prior-1', 'dot-prior-2'], 'prior inventory captured');
+assertEq(snap, [
+  `Sentinel_${selfHex1}`, `Sentinel_${selfHex2}`,
+  `Sentinel_${asstHex1}`, `Sentinel_${asstHex2}`,
+].sort(), 'projected prior inventory captures unique logical rows without exposing full IDs');
 args.standbyRefs = snap;
 args.priorRefs = snap;
 
-// Dot scripts fail closed when invoked with Project flags, missing dotTarget, or missing documentClock.
+// 3. Forbidden authority / route / clock / document readiness checks across ALL 8 Dot scripts.
 for (const badArgs of [
   {...args, project: true},
   {...args, dotTarget: false},
+  {...args, nativeProjectSend: false},
   {...args, documentClock: 0},
 ]) {
   assertEq(check(badArgs), 'SURFACE_UNPROVEN', 'dot check rejects forbidden authority');
@@ -6060,40 +6479,449 @@ for (const badArgs of [
   assertEq(ready(badArgs), false, 'dot ready rejects forbidden authority');
   assertEq(nativeStatus(badArgs), 'SURFACE_UNPROVEN', 'dot nativeStatus rejects forbidden authority');
   assertEq(nativeButton(badArgs), null, 'dot nativeButton rejects forbidden authority');
+  assertEq(nativeButtonCurrent(dom.sendBtn, badArgs), false, 'dot nativeButtonCurrent rejects forbidden authority');
   assertEq(prove(badArgs), false, 'dot prove rejects forbidden authority');
 }
-
-// Auth, draft, active generation, redirect, and already-present payload are rejected.
-login = [prompt];
-assertEq(check(args), 'PROJECT_AUTH_SURFACE', 'login surface rejected');
-assertEq(projCheck(args), 'SURFACE_UNPROVEN', 'non-Dot check grants no Dot auth-surface authority');
-login = [];
-busy = [prompt];
-assertEq(check(args), 'GENERATION_ACTIVE', 'active generation rejected');
-busy = [];
-editor.textContent = 'existing draft';
-assertEq(check(args), 'DRAFT_PRESENT', 'existing draft rejected');
-editor.textContent = '';
 location.href = args.url + '/';
 assertEq(check(args), 'TARGET_PAGE_CHANGED', 'trailing slash rejected');
+assertEq(refsFn(args), false, 'trailing slash blocks refs');
+assertEq(prove(args), false, 'trailing slash blocks prove');
 location.href = args.url;
 
-// Insert and Send button readiness with matching prior history.
-assertEq(insert(args), true, 'insert succeeds on clean dot composer');
+Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock + 1}, configurable: true});
+assertEq(check(args), 'TARGET_PAGE_CHANGED', 'stale document clock rejected');
+assertEq(refsFn(args), false, 'stale document clock blocks refs');
+Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock}, configurable: true});
+
+document.readyState = 'interactive';
+assertEq(check(args), 'SURFACE_UNPROVEN', 'unready document rejected by check');
+assertEq(refsFn(args), false, 'unready document rejected by refs');
+assertEq(insert(args), false, 'unready document rejected by insert');
+document.readyState = 'complete';
+
+// 4. Nested main topology & ambiguity guards (never globally relax main count).
+const siblingMain = el('main', {class: 'foreign-sibling'});
+body.appendChild(siblingMain);
+assertEq(check(args), 'SURFACE_UNPROVEN', '3 visible mains rejected');
+body.removeChild(siblingMain);
+
+body.removeChild(dom.outerMain);
+body.appendChild(dom.threadMain);
+body.appendChild(siblingMain);
+assertEq(check(args), 'SURFACE_UNPROVEN', '2 sibling non-nested mains rejected');
+body.removeChild(siblingMain);
+assertEq(check(args), 'READY', '1 visible unique thread main accepted');
+const nestedChildMain = el('main', {class: 'unexpected-inner'});
+dom.threadMain.appendChild(nestedChildMain);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'inverted nested main inside thread rejected');
+dom.threadMain.removeChild(nestedChildMain);
+dom.outerMain.replaceChildren(dom.threadMain);
+body.replaceChildren(dom.outerMain);
+
+const dupThread = el('main', {class: 'thread-pane', 'data-codex-composer-reference-drop-target': ''});
+dom.outerMain.appendChild(dupThread);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous inner thread-pane main rejected');
+dom.outerMain.removeChild(dupThread);
+
+dom.threadMain.removeAttribute('data-codex-composer-reference-drop-target');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'foreign main without dot drop-target rejected');
+dom.threadMain.setAttribute('data-codex-composer-reference-drop-target', '');
+
+// 5. Out-of-container controls, missing [data-role], form/prompt-textarea, ambiguous composer containers.
+const foreignSend = el('button', {'data-testid': 'send-button'});
+foreignSend.disabled = true;
+dom.markedRoot.appendChild(foreignSend);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'send button outside footer rejected');
+dom.markedRoot.removeChild(foreignSend);
+
+dom.footer.removeChild(dom.sendBtn);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'missing send button on preflight rejected');
+dom.footer.appendChild(dom.sendBtn);
+
+const divSend = el('div', {'data-testid': 'send-button'});
+dom.footer.replaceChildren(dom.markdown, divSend);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'non-button send control rejected');
+dom.footer.replaceChildren(dom.markdown, dom.sendBtn);
+
+dom.roleHost.removeAttribute('data-role');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'missing [data-role] between wrap and root rejected');
+dom.roleHost.setAttribute('data-role', 'composer-host');
+
+const dupWrap = el('div', {class: 'composer-wrap'});
+dom.threadMain.appendChild(dupWrap);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous .composer-wrap rejected');
+dom.threadMain.removeChild(dupWrap);
+
+const dupRoot = el('div', {'data-codex-composer-root': '', 'data-dot-composer': ''});
+dom.roleHost.appendChild(dupRoot);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous marked composer root rejected');
+dom.roleHost.removeChild(dupRoot);
+
+const dupFooter = el('div', {'data-composer-footer-responsive': '', 'data-composer-rows': '1'});
+dom.markedRoot.appendChild(dupFooter);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous composer footer rejected');
+dom.markedRoot.removeChild(dupFooter);
+
+dom.footer.appendChild(dom.editor);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'editor outside [data-composer-markdown] rejected');
+dom.markdown.appendChild(dom.editor);
+
+const badForm = el('form');
+dom.threadMain.replaceChildren(dom.messageList, badForm);
+badForm.appendChild(dom.composerWrap);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'form-wrapped dot composer rejected');
+dom.threadMain.replaceChildren(dom.messageList, dom.composerWrap);
+
+dom.editor.id = 'prompt-textarea';
+assertEq(check(args), 'SURFACE_UNPROVEN', 'prompt-textarea rejected on dot');
+dom.editor.removeAttribute('id');
+
+// 6. Overlays, auth, active generation, readonly, occluded, enabled send before stage, draft & attachments OUTSIDE footer.
+const loginBtn = el('button', {'data-testid': 'login-button'});
+body.appendChild(loginBtn);
+assertEq(check(args), 'PROJECT_AUTH_SURFACE', 'auth login surface rejected');
+body.removeChild(loginBtn);
+
+const modal = el('dialog', {open: ''});
+modal.rect = {left: 0, top: 0, width: 400, height: 300};
+body.appendChild(modal);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'mounted visible dialog overlay rejected');
+body.removeChild(modal);
+
+const stopBtn = el('button', {'data-testid': 'stop-button'});
+dom.footer.appendChild(stopBtn);
+dom.threadMain.setAttribute('aria-busy', 'true');
+assertEq(check(args), 'GENERATION_ACTIVE', 'stop button blocks generation even while main is aria-busy');
+dom.threadMain.removeAttribute('aria-busy');
+dom.footer.removeChild(stopBtn);
+
+const ariaStopBtn = el('button', {'aria-label': 'Stop generating'});
+dom.footer.appendChild(ariaStopBtn);
+assertEq(check(args), 'GENERATION_ACTIVE', 'stop generating aria-label blocks generation');
+dom.footer.removeChild(ariaStopBtn);
+
+// Missing, ambiguous, and out-of-thread .message-list fail closed.
+dom.threadMain.removeChild(dom.messageList);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'missing .message-list rejected');
+assertEq(refsFn(args), false, 'missing .message-list blocks refs');
+dom.outerMain.appendChild(dom.messageList);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'out-of-thread .message-list rejected');
+assertEq(refsFn(args), false, 'out-of-thread .message-list blocks refs');
+dom.outerMain.removeChild(dom.messageList);
+dom.threadMain.replaceChildren(dom.messageList, dom.composerWrap);
+const dupList = el('div', {class: 'message-list'});
+dom.threadMain.appendChild(dupList);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'duplicate .message-list rejected');
+assertEq(refsFn(args), false, 'duplicate .message-list blocks refs');
+dom.threadMain.removeChild(dupList);
+
+dom.editor.setAttribute('aria-readonly', 'true');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'aria-readonly editor rejected');
+dom.editor.removeAttribute('aria-readonly');
+
+dom.editor.setAttribute('readonly', '');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'readonly editor rejected');
+dom.editor.removeAttribute('readonly');
+
+const blocker = el('div');
+hitOverride.set(dom.editor, blocker);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'occluded editor rejected');
+hitOverride.clear();
+
+dom.sendBtn.disabled = false;
+assertEq(check(args), 'DRAFT_PRESENT', 'enabled send before staging rejected');
+dom.sendBtn.disabled = true;
+
+dom.editor.textContent = 'existing user draft';
+assertEq(check(args), 'DRAFT_PRESENT', 'existing user text draft rejected');
+dom.editor.replaceChildren();
+
+// Attachment loaded in input[type="file"] at [data-role] OUTSIDE footer!
+dom.fileInput.files = [{name: 'synthetic.png'}];
+assertEq(check(args), 'DRAFT_PRESENT', 'file input attachment outside footer rejected');
+dom.fileInput.files = [];
+
+// Visible attachment preview chip in [data-role] OUTSIDE footer!
+const chip = el('div', {'data-testid': 'attachment-chip'}, [txt('synthetic.pdf')]);
+dom.roleHost.appendChild(chip);
+assertEq(check(args), 'DRAFT_PRESENT', 'attachment chip outside footer rejected');
+dom.roleHost.removeChild(chip);
+
+// 7. Pre-existing exact outbound payload blocks preflight.
+const dupPriorHex = '09'.repeat(16);
+const dupPriorRow = makeRow({fullId: makeFullId(dupPriorHex), isSelf: true, textNodes: [txt(args.text)]});
+dom.messageList.appendChild(dupPriorRow.row);
+assertEq(check(args), 'OUTBOUND_ALREADY_PRESENT', 'preexisting matching owner row blocks preflight');
+dom.messageList.removeChild(dupPriorRow.row);
+
+// 8. Stage text, verify ready/button, post-stage negative checks, and history drift before click.
+assertEq(insert(args), true, 'insert succeeds on clean non-empty dot thread');
 assertEq(ready(args), true, 'ready succeeds when prior refs match standbyRefs');
 assertEq(nativeStatus(args), 'READY', 'native status ready');
-assertEq(nativeButton(args) === button, true, 'exact Send button selected');
+assertEq(nativeButton(args) === dom.sendBtn, true, 'native button selected');
+assertEq(nativeButtonCurrent(dom.sendBtn, args), true, 'native button current');
 
-// Unexpected turn appearing before click invalidates readiness.
-ids.push(node('concurrent', {'data-message-id': 'dot-concurrent'}));
-assertEq(ready(args), false, 'drifted history blocks ready');
-assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'drifted history fails closed');
-ids.pop();
+// Attachment added outside footer AFTER staging blocks ready/send.
+dom.fileInput.files = [{name: 'late.png'}];
+assertEq(ready(args), false, 'post-stage attachment outside footer blocks ready');
+assertEq(nativeStatus(args), 'DRAFT_PRESENT', 'post-stage attachment reports DRAFT_PRESENT');
+dom.fileInput.files = [];
+
+// Send button disabled / occluded / missing / ambiguous after staging.
+dom.sendBtn.disabled = true;
+assertEq(nativeStatus(args), 'SEND_BUTTON_DISABLED', 'disabled send button after staging');
+dom.sendBtn.disabled = false;
+
+hitOverride.set(dom.sendBtn, blocker);
+assertEq(nativeStatus(args), 'SEND_BUTTON_UNPROVEN', 'occluded send button after staging');
+assertEq(nativeButton(args), null, 'occluded send button returns null');
+hitOverride.clear();
+
+const extraBtn = el('button', {'data-testid': 'send-button'});
+dom.footer.appendChild(extraBtn);
+assertEq(nativeStatus(args), 'SEND_BUTTON_AMBIGUOUS', 'ambiguous send buttons after staging');
+dom.footer.removeChild(extraBtn);
+
+dom.footer.removeChild(dom.sendBtn);
+assertEq(nativeStatus(args), 'SEND_BUTTON_ABSENT', 'missing send button after staging');
+dom.footer.appendChild(dom.sendBtn);
+
+// Concurrent history drift before click invalidates readiness.
+const concurrentRow = makeRow({fullId: makeFullId('0a'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt('late assistant')]});
+dom.messageList.appendChild(concurrentRow.row);
+assertEq(ready(args), false, 'ref drift blocks ready');
+assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'ref drift fails closed');
+assertEq(nativeButton(args), null, 'ref drift blocks nativeButton');
+assertEq(nativeButtonCurrent(dom.sendBtn, args), false, 'ref drift blocks nativeButtonCurrent');
+dom.messageList.removeChild(concurrentRow.row);
 assertEq(ready(args), true, 'restored standbyRefs ready again');
 
-// Project empty-history and AGY controls remain strict and reject generic/Dot authority.
-assertEq(projAgy({...args, action: 'stage', expires_ms: Date.now() + 60000}), false,
-         'project AGY action rejects Dot/non-project args');
+// 9. Post-click _DOT_PROVE negative and positive cases.
+dom.editor.replaceChildren();
+dom.sendBtn.disabled = true;
+
+// 9a. Reused prior ref with matching text rejected.
+const priorSelfRow = groupSelf.childNodes[0];
+const priorSelfText = priorSelfRow.querySelector('.message-text[data-dot-selectable-message="true"]');
+priorSelfText.textContent = args.text;
+assertEq(prove(args), false, 'reused prior ref with matching text rejected');
+priorSelfText.textContent = 'owner baseline 1';
+
+// 9b. Assistant echo (both with and without [data-dot-message]) rejected.
+const echoAsst1 = makeRow({fullId: makeFullId('10'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt(args.text)]});
+dom.messageList.appendChild(echoAsst1.row);
+assertEq(prove(args), false, 'assistant [data-dot-message] echo rejected');
+dom.messageList.removeChild(echoAsst1.row);
+
+const echoAsst2 = makeRow({fullId: makeFullId('11'.repeat(16)), isSelf: false, dotMessage: false, textNodes: [txt(args.text)]});
+dom.messageList.appendChild(echoAsst2.row);
+assertEq(prove(args), false, 'non-self row echo without [data-dot-message] rejected');
+dom.messageList.removeChild(echoAsst2.row);
+
+// 9c. Contradictory .self row with [data-dot-message] or non-user author rejected.
+const contra1 = makeRow({fullId: makeFullId('12'.repeat(16)), isSelf: true, dotMessage: true, textNodes: [txt(args.text)]});
+dom.messageList.appendChild(contra1.row);
+assertEq(prove(args), false, 'contradictory self + [data-dot-message] rejected');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'contradictory row fails inventory in check');
+assertEq(refsFn(args), false, 'contradictory row fails inventory in refs');
+dom.messageList.removeChild(contra1.row);
+
+const contra2 = makeRow({
+  fullId: makeFullId('13'.repeat(16)), isSelf: true, textNodes: [txt(args.text)],
+  extraRowAttrs: {'data-message-author-role': 'assistant'},
+});
+dom.messageList.appendChild(contra2.row);
+assertEq(prove(args), false, 'contradictory self + assistant role rejected');
+dom.messageList.removeChild(contra2.row);
+
+// 9d. Conflicting article vs .message-body IDs rejected.
+const conflictRow = makeRow({
+  fullId: makeFullId('14'.repeat(16)), bodyId: makeFullId('15'.repeat(16)),
+  isSelf: true, textNodes: [txt(args.text)],
+});
+dom.messageList.appendChild(conflictRow.row);
+assertEq(prove(args), false, 'conflicting article/body ids rejected by prove');
+assertEq(refsFn(args), false, 'conflicting article/body ids rejected by refs');
+dom.messageList.removeChild(conflictRow.row);
+
+// 9e. Malformed, uppercase, bare Sentinel_, synthetic localui-, and missing IDs rejected.
+for (const badId of [
+  null,
+  'localui-' + 'a'.repeat(56),
+  'Sentinel_' + '16'.repeat(16),
+  `${'1'.repeat(32)}~${'2'.repeat(32)}~CalpicoMessage~Sentinel_${'AB'.repeat(16)}`,
+  `${'1'.repeat(32)}~${'2'.repeat(32)}~OtherMessage~Sentinel_${'17'.repeat(16)}`,
+  'dot-fresh-legacy',
+]) {
+  const badRow = makeRow({fullId: badId, isSelf: true, textNodes: [txt(args.text)]});
+  dom.messageList.appendChild(badRow.row);
+  assertEq(prove(args), false, `malformed/synthetic id ${String(badId)} rejected by prove`);
+  assertEq(refsFn(args), false, `malformed/synthetic id ${String(badId)} rejected by refs`);
+  dom.messageList.removeChild(badRow.row);
+}
+
+// 9f. Duplicate fresh rows -> AMBIGUOUS DOT TURN.
+const freshHexA = '21'.repeat(16);
+const freshHexB = '22'.repeat(16);
+const dupFresh1 = makeRow({fullId: makeFullId(freshHexA), isSelf: true, textNodes: [txt(args.text)]});
+const dupFresh2 = makeRow({fullId: makeFullId(freshHexB), isSelf: true, textNodes: [txt(args.text)]});
+dom.messageList.appendChild(dupFresh1.row);
+dom.messageList.appendChild(dupFresh2.row);
+assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'duplicate fresh matching rows ambiguous');
+dom.messageList.removeChild(dupFresh2.row);
+
+// 9g. Two fresh owner rows (one matching + one unrelated) -> AMBIGUOUS DOT TURN.
+const extraUnrelatedOwner = makeRow({fullId: makeFullId(freshHexB), isSelf: true, textNodes: [txt('unrelated manual user turn')]});
+dom.messageList.appendChild(extraUnrelatedOwner.row);
+assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'extra concurrent fresh owner row ambiguous');
+dom.messageList.removeChild(extraUnrelatedOwner.row);
+
+// 9h. Same projected Sentinel_<32hex> suffix across two logical rows (even with different prefix) -> AMBIGUOUS DOT TURN.
+const aliasCollision = makeRow({
+  fullId: makeFullId(freshHexA, '9'.repeat(32), '8'.repeat(32)),
+  isSelf: false, dotMessage: true, textNodes: [txt('other')],
+});
+dom.messageList.appendChild(aliasCollision.row);
+assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'same projected Sentinel ref across logical rows ambiguous');
+assertEq(refsFn(args), false, 'duplicate projected ref fails refs');
+dom.messageList.removeChild(aliasCollision.row);
+
+// 9i. Ref outside row+body (both full ID and projected alias, inside row or elsewhere in doc) -> AMBIGUOUS DOT TURN.
+const strayInDoc = el('div', {'data-message-id': makeFullId(freshHexA)});
+dom.outerMain.appendChild(strayInDoc);
+assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'full id outside row+body ambiguous');
+assertEq(refsFn(args), false, 'full id outside row+body fails refs');
+dom.outerMain.removeChild(strayInDoc);
+
+const strayAlias = el('span', {'data-turn-id': `Sentinel_${freshHexA}`});
+dupFresh1.row.appendChild(strayAlias);
+assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'projected alias outside row+body ambiguous');
+dupFresh1.row.removeChild(strayAlias);
+
+const strayOther = el('div', {'data-message-id': makeFullId('29'.repeat(16))});
+dom.outerMain.appendChild(strayOther);
+assertEq(prove(args), false, 'out-of-scope unrelated data-message-id fails closed');
+assertEq(refsFn(args), false, 'out-of-scope unrelated data-message-id fails refs');
+dom.outerMain.removeChild(strayOther);
+
+// 9j. Prefix / suffix / lookalike / collapsed newlines / body-text echo / hidden child / spoofed link rejected.
+for (const [label, builder] of [
+  ['prefix', () => [txt(args.text.slice(0, -1))]],
+  ['extra-space', () => [txt(args.text + ' ')]],
+  ['collapsed-newlines', () => [txt(args.text.replace(/\n/g, ''))]],
+  ['hidden-child', () => [txt(args.text), el('span', {}, [txt('hidden')], {opacity: '0'})]],
+  ['unfaithful-href', () => [
+    txt(args.text.split('\n')[0]), el('br'),
+    el('a', {href: 'https://evil.example/spoof'}, [txt(args.text.split('\n')[1])], {display: 'inline'}),
+  ]],
+]) {
+  dupFresh1.textEl.replaceChildren(...builder());
+  assertEq(prove(args), false, `text lookalike/unfaithful variant (${label}) rejected`);
+}
+// Body text outside .message-text[data-dot-selectable-message="true"] rejected.
+dupFresh1.textEl.replaceChildren(txt('wrong'));
+const bodyEcho = el('div', {class: 'echo'}, [txt(args.text)]);
+dupFresh1.body.appendChild(bodyEcho);
+assertEq(prove(args), false, 'body text echo outside marked .message-text rejected');
+dupFresh1.body.removeChild(bodyEcho);
+
+// 9k. Positive lossless renderer variants: <br>, block fit-line spans, inline fit-line spans + <br>, exact link display, while main is busy!
+const lines = args.text.split('\n');
+const variants = [
+  ['br-breaks', [txt(lines[0]), el('br'), txt(lines[1])]],
+  ['block-fit-line', lines.map(l => el('span', {class: 'fit-line'}, [txt(l)], {display: 'block'}))],
+  ['inline-fit-line-br', [
+    el('span', {class: 'fit-line'}, [txt(lines[0])], {display: 'inline'}),
+    el('br'),
+    el('span', {class: 'fit-line'}, [txt(lines[1])], {display: 'inline'}),
+  ]],
+  ['p-fit-line', lines.map(l => el('p', {}, [el('span', {class: 'fit-line'}, [txt(l)], {display: 'inline'})]))],
+];
+dom.threadMain.setAttribute('aria-busy', 'true');
+for (const [label, nodes] of variants) {
+  dupFresh1.textEl.replaceChildren(...nodes);
+  assertEq(prove(args), `Sentinel_${freshHexA}`, `lossless variant ${label} proven while main busy`);
+}
+dom.threadMain.removeAttribute('aria-busy');
+
+// Exact link display (full HTTPS and bare host) only when href matches faithfully.
+const linkArgs = {...args, text: '[AI COMMERCE PROJECT DECISION WAKE]\nhttps://example.org/item/1 and example.org/item/2'};
+dupFresh1.textEl.replaceChildren(
+  el('span', {class: 'fit-line'}, [txt('[AI COMMERCE PROJECT DECISION WAKE]')], {display: 'block'}),
+  el('span', {class: 'fit-line'}, [
+    el('a', {href: 'https://example.org/item/1'}, [txt('https://example.org/item/1')], {display: 'inline'}),
+    txt(' and '),
+    el('a', {href: 'https://example.org/item/2'}, [txt('example.org/item/2')], {display: 'inline'}),
+  ], {display: 'block'}),
+);
+assertEq(prove(linkArgs), `Sentinel_${freshHexA}`, 'faithful link displays accepted');
+
+// Truncated link display, rewritten href property, or dropped https:// fails closed.
+dupFresh1.textEl.replaceChildren(
+  el('span', {class: 'fit-line'}, [txt('[AI COMMERCE PROJECT DECISION WAKE]')], {display: 'block'}),
+  el('span', {class: 'fit-line'}, [
+    el('a', {href: 'https://example.org/item/1'}, [txt('example.org/item/1')], {display: 'inline'}),
+    txt(' and '),
+    el('a', {href: 'https://example.org/item/2'}, [txt('example.org/item/2')], {display: 'inline'}),
+  ], {display: 'block'}),
+);
+assertEq(prove(linkArgs), false, 'lossy link display dropping https:// rejected');
+
+const rewrittenLink = el('a', {href: 'https://example.org/item/1'}, [txt('https://example.org/item/1')], {display: 'inline'});
+rewrittenLink.href = 'https://evil.example/redirect';
+dupFresh1.textEl.replaceChildren(
+  el('span', {class: 'fit-line'}, [txt('[AI COMMERCE PROJECT DECISION WAKE]')], {display: 'block'}),
+  el('span', {class: 'fit-line'}, [
+    rewrittenLink, txt(' and '),
+    el('a', {href: 'https://example.org/item/2'}, [txt('example.org/item/2')], {display: 'inline'}),
+  ], {display: 'block'}),
+);
+assertEq(prove(linkArgs), false, 'rewritten anchor href property rejected');
+
+const originArgs = {...args, text: '[AI COMMERCE PROJECT DECISION WAKE]\nhttps://example.org'};
+dupFresh1.textEl.replaceChildren(
+  el('p', {}, [txt('[AI COMMERCE PROJECT DECISION WAKE]')]),
+  el('p', {}, [el('a', {href: 'https://example.org'}, [txt('https://example.org')], {display: 'inline'})]),
+);
+assertEq(prove(originArgs), `Sentinel_${freshHexA}`, 'origin-only https link with normalized trailing slash href prop accepted');
+
+// Blank line via <p><br></p> reconstructs losslessly when payload has \n\n.
+const blankLineArgs = {...args, text: '[AI COMMERCE PROJECT DECISION WAKE]\n\nFooter line'};
+dupFresh1.textEl.replaceChildren(
+  el('p', {}, [txt('[AI COMMERCE PROJECT DECISION WAKE]')]),
+  el('p', {}, [el('br')]),
+  el('p', {}, [txt('Footer line')]),
+);
+assertEq(prove(blankLineArgs), `Sentinel_${freshHexA}`, 'blank line paragraph reconstructed losslessly');
+
+// Hidden matching owner row cannot prove delivery.
+dupFresh1.textEl.replaceChildren(txt(args.text));
+dupFresh1.row.style.opacity = '0';
+assertEq(prove(args), false, 'opacity-0 matching owner row rejected');
+dupFresh1.row.style.opacity = '1';
+
+// Fresh streaming assistant reply alongside our fresh owner row still proves our owner row.
+const freshAsstReply = makeRow({fullId: makeFullId('23'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt('Acknowledged.')]});
+dom.messageList.appendChild(freshAsstReply.row);
+assertEq(prove(args), `Sentinel_${freshHexA}`, 'fresh owner row proven alongside assistant reply');
+dom.messageList.removeChild(freshAsstReply.row);
+
+// Inventory cap (> 2048 rows / > 4096 id nodes) fails closed across check, refs and prove.
+const overflowGroup = el('div', {class: 'overflow-group'});
+for (let i = 0; i < 2050; i++) {
+  const hex = i.toString(16).padStart(32, 'f');
+  overflowGroup.appendChild(makeRow({fullId: makeFullId(hex), isSelf: false, dotMessage: true, textNodes: [txt('x')]}).row);
+}
+dom.messageList.appendChild(overflowGroup);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'inventory cap fails check closed');
+assertEq(refsFn(args), false, 'inventory cap fails refs closed');
+assertEq(prove(args), false, 'inventory cap fails prove closed');
+dom.messageList.removeChild(overflowGroup);
+
+// 10. Non-Dot Project / AGY scripts remain strictly isolated from Dot structure & args.
+assertEq(projCheck(args), 'SURFACE_UNPROVEN', 'Project check rejects Dot 2-main non-form DOM');
+assertEq(projProve(args), false, 'Project prove rejects Dot DOM');
+assertEq(projAgy({...args, action: 'stage', expires_ms: Date.now() + 60000}), false, 'Project AGY rejects Dot args');
 const prevUrl = location.href;
 location.href = input.projectHome;
 const projectSpoof = {
@@ -6106,62 +6934,20 @@ const projectSpoof = {
   action: 'stage',
   expires_ms: Date.now() + 60000,
 };
-assertEq(projReady(projectSpoof), false, 'project ready rejects non-empty history even with dotTarget');
-assertEq(projNativeStatus(projectSpoof), 'SURFACE_UNPROVEN', 'project native status rejects non-empty history');
-editor.textContent = editor.innerText = '';
-editor.childNodes = [];
-button.disabled = true;
-assertEq(projInsert(projectSpoof), false, 'project insert rejects non-empty history even with dotTarget');
-assertEq(projAgy(projectSpoof), false, 'project AGY stage rejects non-empty history even with dotTarget');
+assertEq(projReady(projectSpoof), false, 'Project ready rejects Dot non-empty DOM');
+assertEq(projNativeStatus(projectSpoof), 'SURFACE_UNPROVEN', 'Project native status rejects Dot DOM');
+assertEq(projInsert(projectSpoof), false, 'Project insert rejects Dot DOM');
+assertEq(projAgy(projectSpoof), false, 'Project AGY rejects Dot DOM');
 location.href = prevUrl;
-
-// Clear composer after simulated send and test strict _DOT_PROVE negative/positive branches.
-editor.textContent = editor.innerText = '';
-editor.childNodes = [];
-
-// 1. Old prior ref with matching text cannot close.
-const reusedPrior = candidate('dot-prior-1', null);
-roles = [prior1, reusedPrior];
-ids = [prior1, prior2, reusedPrior];
-assertEq(prove(args), false, 'prior ref excluded');
-
-// 2. Synthetic localui ref cannot close Dot.
-const synthetic = candidate('localui-' + 'a'.repeat(56), null);
-roles = [prior1, synthetic];
-ids = [prior1, prior2, synthetic];
-assertEq(prove(args), false, 'synthetic localui ref rejected');
-
-// 3. Text-only bubble without data-message-id / data-turn-id cannot close.
-const noRef = candidate(null, null);
-roles = [prior1, noRef];
-ids = [prior1, prior2];
-assertEq(prove(args), false, 'missing ref rejected');
-
-// 4. Duplicate matching turns report ambiguity on Dot, never on legacy _PROVE.
-const dup1 = candidate('dot-fresh-1', null);
-const dup2 = candidate('dot-fresh-2', null);
-roles = [prior1, dup1, dup2];
-ids = [prior1, prior2, dup1, dup2];
-assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'duplicate matching turns ambiguous');
-assertEq(projProve(args), false, 'non-Dot prove stays strict boolean false on duplicates');
-
-// 5. Fresh real DOM user turn ref succeeds on Dot even while main is busy streaming assistant reply,
-// while non-Dot _PROVE still blocks on main[aria-busy="true"].
-const good = candidate('dot-fresh-1', null);
-roles = [prior1, good];
-ids = [prior1, prior2, good];
-surfaceNodes.set('main[aria-busy="true"]', [main]);
-assertEq(prove(args), 'dot-fresh-1', 'exact fresh user turn ref accepted');
-assertEq(projProve(args), false, 'non-Dot prove ignores dotTarget readback bypass');
-surfaceNodes.delete('main[aria-busy="true"]');
 """
-    _run_doorbell_dom(
+    _run_dot_real_dom(
         program,
         check=doorbell._DOT_CHECK,
         refs=doorbell._DOT_PRE_STAGE_REFS,
         insert=doorbell._DOT_INSERT,
         ready=doorbell._DOT_READY,
         nativeButton=doorbell._DOT_NATIVE_BUTTON,
+        nativeButtonCurrent=doorbell._DOT_NATIVE_BUTTON_CURRENT,
         nativeStatus=doorbell._DOT_NATIVE_READY_STATUS,
         prove=doorbell._DOT_PROVE,
         projCheck=doorbell._CHECK,
@@ -6186,7 +6972,10 @@ surfaceNodes.delete('main[aria-busy="true"]');
 
 
 @pytest.mark.parametrize("case", [
-    "ok", "prior-ref-only", "synthetic-ref", "redirect", "login", "draft", "missing-send", "click-timeout",
+    "ok", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
+    "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
+    "drifted-prior-refs", "insert-blocked", "missing-send", "send-blocked",
+    "multi-context", "unavailable-document", "click-timeout",
 ])
 def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservation(monkeypatch, case):
     _, FakePlaywrightTimeoutError = _install_fake_playwright(monkeypatch)
@@ -6214,7 +7003,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     )
     events = []
     clicks = []
-    prior_history = ["dot-old-1", "dot-old-2"]
+    prior_history = [f"Sentinel_{'01' * 16}", f"Sentinel_{'02' * 16}"]
+    fresh_ref = f"Sentinel_{'aa' * 16}"
+    fresh_ref_2 = f"Sentinel_{'bb' * 16}"
 
     class OwnedDotPage:
         url = "about:blank"
@@ -6222,6 +7013,8 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         clock = 3100.0
         staged_text = None
         clicked = False
+        refs_calls = 0
+        prove_calls = 0
 
         def goto(self, url, *, wait_until, timeout):
             assert url == fake_dot_url and wait_until == "domcontentloaded"
@@ -6239,9 +7032,16 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                 return "READY"
             if script == doorbell._DOT_PRE_STAGE_REFS:
                 assert args["dotTarget"] is True and args["project"] is False
+                self.refs_calls += 1
+                if case == "duplicate-prior-refs":
+                    return [prior_history[0], prior_history[0]]
+                if case == "drifted-prior-refs" and self.refs_calls > 1:
+                    return [*prior_history, f"Sentinel_{'cc' * 16}"]
                 return list(prior_history)
             if script == doorbell._DOT_INSERT:
                 assert args["standbyRefs"] == sorted(prior_history)
+                if case == "insert-blocked":
+                    return False
                 self.staged_text = args["text"]
                 events.append("insert")
                 return True
@@ -6253,13 +7053,20 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                 assert args["dotTarget"] is True and args["priorRefs"] == sorted(prior_history)
                 if not self.clicked:
                     return False
+                self.prove_calls += 1
                 if case == "prior-ref-only":
-                    return "dot-old-1"
+                    return prior_history[0]
                 if case == "synthetic-ref":
                     return doorbell._LOCAL_UI_REF_PREFIX + "f" * 56
+                if case == "ambiguous-turn":
+                    return "AMBIGUOUS DOT TURN"
+                if case == "ref-drift-between-polls":
+                    return fresh_ref if self.prove_calls == 1 else fresh_ref_2
+                if case == "non-contiguous-polls":
+                    return fresh_ref if self.prove_calls in (1, 3, 4) else False
                 if case == "click-timeout":
                     return False
-                return "dot-turn-fresh-1"
+                return fresh_ref
             raise AssertionError("unexpected script in OwnedDotPage")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
@@ -6273,6 +7080,8 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             class SendButton:
                 def evaluate(self, s, a):
                     assert s == doorbell._DOT_NATIVE_BUTTON_CURRENT
+                    if case == "send-blocked":
+                        return False
                     return owned_page.staged_text == a["text"]
 
                 def click(self, *, timeout):
@@ -6310,8 +7119,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
 
         return SimpleNamespace(send=send, detach=lambda: None)
 
+    contexts_list = [context, SimpleNamespace(pages=[])] if case == "multi-context" else [context]
     browser = SimpleNamespace(
-        contexts=[context], new_browser_cdp_session=new_browser_cdp_session, is_connected=lambda: True,
+        contexts=contexts_list, new_browser_cdp_session=new_browser_cdp_session, is_connected=lambda: True,
     )
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
     binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
@@ -6327,8 +7137,14 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
         _fresh_tab=fresh_tabs.append, _attached_browser=browser,
     )
-    if case in ("redirect", "login", "draft"):
-        expected = {"redirect": "TARGET_PAGE_CHANGED", "login": "PROJECT_AUTH_SURFACE", "draft": "DRAFT_PRESENT"}[case]
+    if case in ("redirect", "login", "draft", "duplicate-prior-refs", "multi-context"):
+        expected = {
+            "redirect": "TARGET_PAGE_CHANGED",
+            "login": "PROJECT_AUTH_SURFACE",
+            "draft": "DRAFT_PRESENT",
+            "duplicate-prior-refs": "EXACT_CHAT_TURN_INVENTORY_UNPROVEN",
+            "multi-context": "EXACT_CHAT_CONTEXT_AMBIGUOUS",
+        }[case]
         assert capture_res == doorbell.LocalUISendResult(expected)
         assert not clicks and not surfaces
         return
@@ -6338,24 +7154,42 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     assert len(surfaces) == 1 and surfaces[0].prior_refs == tuple(sorted(prior_history))
     assert fresh_tabs[-1].page is owned_page and fresh_tabs[-1].target_id == owned_target
 
+    unavailable = frozenset({surfaces[0].document}) if case == "unavailable-document" else frozenset()
     send_res = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=message, revalidate=lambda: None,
         before_stage=lambda: events.append("before_stage"),
         before_send=lambda: events.append("before_send"),
         document=surfaces[0].document, prior_refs=surfaces[0].prior_refs,
+        unavailable_documents=unavailable,
         reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
         _attached_browser=browser, _owned_click=(fresh_tabs[-1], click_deadlines.append),
     )
-    if case == "missing-send":
+    if case == "unavailable-document":
+        assert send_res == doorbell.LocalUISendResult("TARGET_PAGE_CHANGED", staged=False)
+        assert not clicks and "before_stage" not in events
+    elif case == "drifted-prior-refs":
+        assert send_res == doorbell.LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN", staged=False)
+        assert not clicks and "before_stage" not in events
+    elif case == "insert-blocked":
+        assert send_res == doorbell.LocalUISendResult("INSERT_BLOCKED", staged=False)
+        assert not clicks and "before_send" not in events
+    elif case == "missing-send":
         assert send_res == doorbell.LocalUISendResult("SEND_BUTTON_ABSENT", staged=False)
         assert not clicks
-    elif case == "ok":
+    elif case == "send-blocked":
+        assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
+        assert not clicks and "before_send" in events
+    elif case in ("ok", "non-contiguous-polls"):
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
         assert send_res.staged is True and send_res.chat_url is None
-        assert send_res.turn_ref == "dot-turn-fresh-1"
+        assert send_res.turn_ref == fresh_ref
         assert send_res.dot_target_sha256 == fake_digest and send_res.document == surfaces[0].document
         assert len(clicks) == 1 and len(click_deadlines) == 1
+        assert owned_page.prove_calls == (4 if case == "non-contiguous-polls" else 2)
         assert events.index("before_stage") < events.index("insert") < events.index("before_send")
+    elif case in ("ambiguous-turn", "ref-drift-between-polls"):
+        assert send_res == doorbell.LocalUISendResult("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", staged=True)
+        assert len(clicks) == 1
     elif case == "click-timeout":
         assert send_res == doorbell.LocalUISendResult("PROJECT_NATIVE_CLICK_TIMEOUT", staged=True)
         assert len(clicks) == 1

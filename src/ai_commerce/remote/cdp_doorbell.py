@@ -84,7 +84,497 @@ const exactLinkHref = node => {
   return node.href === expected ? expected : '';
 };
 """
+def _dot_guard_script() -> str:
+    return """
+const DOT_THREAD_SEL = 'main.thread-pane[data-codex-composer-reference-drop-target]';
+const DOT_WRAP_SEL = '.composer-wrap';
+const DOT_ROOT_SEL = '[data-codex-composer-root][data-dot-composer]';
+const DOT_FOOTER_SEL = '[data-composer-footer-responsive][data-composer-rows]';
+const DOT_MARKDOWN_SEL = '[data-composer-markdown]';
+const DOT_EDITOR_SEL = 'div[contenteditable="true"][role="textbox"][aria-multiline="true"]';
+const DOT_EXTRA_STOP_SEL = '[data-testid="stop-generating-button"], [data-testid="stop-streaming-button"], ' +
+  'button[aria-label="Stop generating" i], button[aria-label="Stop streaming" i], ' +
+  'button[aria-label="D\\u1eebng t\\u1ea1o"], button[aria-label="D\\u1eebng t\\u1ea1o ph\\u1ea3n h\\u1ed3i"]';
+const DOT_NON_USER_SEL = '[data-message-author-role]:not([data-message-author-role="user"]), ' +
+  '[data-turn]:not([data-turn="user"]), [data-author-role]:not([data-author-role="user"]), ' +
+  '[data-author]:not([data-author="user"]), [data-role="assistant"], [data-role="system"], [data-role="tool"]';
+const DOT_FULL_ID = /^[0-9a-f]{32}~[0-9a-f]{32}~CalpicoMessage~(Sentinel_[0-9a-f]{32})$/;
+const DOT_PROJ_REF = /^Sentinel_[0-9a-f]{32}$/;
+const DOT_MAX_TURN_NODES = 4096;
+const DOT_MAX_ROWS = 2048;
+const sendSel = args.send;
+const nativeProjectDraft = !args.project && args.dotTarget === true && args.nativeProjectSend === true;
+const visible = sel => [...document.querySelectorAll(sel)].filter(e => {
+  if (!e.getClientRects().length) return false;
+  const s = getComputedStyle(e);
+  return !!s && s.visibility === 'visible' && s.display !== 'none';
+});
+const opaqueEnough = el => {
+  for (let node = el; node; node = node.parentElement) {
+    const s = getComputedStyle(node);
+    if (!s || s.opacity === '0') return false;
+  }
+  return true;
+};
+const renderedEl = el => {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.matches('[hidden], [inert], [aria-hidden="true"]') ||
+      el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+  const style = getComputedStyle(el);
+  return !!style && style.visibility === 'visible' && style.display !== 'none' &&
+    style.opacity !== '0' && style.contentVisibility !== 'hidden';
+};
+const visibleRendered = el => {
+  if (!renderedEl(el) || !el.getClientRects().length) return false;
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    if (!renderedEl(p)) return false;
+  }
+  return true;
+};
+const sameDocument = () => !args.documentClock || performance.timeOrigin === args.documentClock;
+const sameRoute = () => typeof args.url === 'string' && location.href === args.url;
+const projectMatches = () => args.project === false && args.dotTarget === true &&
+  args.nativeProjectSend === true &&
+  typeof args.documentClock === 'number' && Number.isFinite(args.documentClock) && args.documentClock > 0;
+const accountMatches = () => {
+  if (!args.account_id) return true;
+  const accounts = document.querySelectorAll('[data-account-id]');
+  return accounts.length === 1 && accounts[0].getAttribute('data-account-id') === args.account_id;
+};
+const verificationSelector = 'input[autocomplete="one-time-code"], input[type="password"], form[action^="/auth/"]';
+const authBlocked = () => visible(args.login).length || visible(args.work).length ||
+  visible(verificationSelector).length;
+const dotThread = () => {
+  const visibleMains = visible('main');
+  if (visibleMains.length !== 1 && visibleMains.length !== 2) return null;
+  const allThreads = [...document.querySelectorAll(DOT_THREAD_SEL)];
+  if (allThreads.length !== 1) return null;
+  const thread = allThreads[0];
+  if (!visibleMains.includes(thread) || !visibleRendered(thread)) return null;
+  if (visibleMains.length === 2) {
+    const outer = visibleMains.find(el => el !== thread);
+    if (!outer || outer === thread || !outer.contains(thread) || !visibleRendered(outer)) return null;
+  }
+  return thread;
+};
+const dotSurfaceBlocked = (readbackOnly = false) => {
+  if (document.readyState !== 'complete') return true;
+  if (authBlocked()) return true;
+  const thread = dotThread();
+  if (!thread) return true;
+  if (!readbackOnly && (
+      visible('main[aria-busy="true"], main [role="progressbar"]').length ||
+      !!thread.closest('[aria-busy="true"]'))) return true;
+  if (visible(
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="alert"], iframe'
+    ).some(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 1 && rect.height > 1 && opaqueEnough(el) &&
+        !el.closest('[hidden], [aria-hidden="true"], [inert]');
+    })) return true;
+  return false;
+};
+const unobstructed = (el, requireHit = true) => {
+  if (el.matches(':disabled') || el.closest(
+      '[inert], [hidden], [aria-hidden="true"], [aria-disabled="true"], [aria-busy="true"]')) return false;
+  const style = getComputedStyle(el);
+  if (!style || style.visibility !== 'visible' || style.display === 'none' ||
+      style.pointerEvents === 'none' || style.contentVisibility === 'hidden' || !opaqueEnough(el)) return false;
+  if (!requireHit) return true;
+  const rect = el.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  return !!hit && el.contains(hit);
+};
+const sendBlock = button => {
+  if (button.disabled || button.getAttribute('aria-disabled') === 'true') return 'SEND_BUTTON_DISABLED';
+  if (button.tagName !== 'BUTTON' || !unobstructed(button)) return 'SEND_BUTTON_UNPROVEN';
+  return null;
+};
+const sendEnabled = button => sendBlock(button) === null;
+const editableComposer = (box, requireHit = true) => box.isContentEditable &&
+  !box.closest('[aria-readonly="true"], [readonly]') && unobstructed(box, requireHit);
+const plainDraft = (node, inLink = false, depth = 0) => {
+  if (depth > 8) return null;
+  if (node.nodeType === 3) return node.textContent;
+  if (node.nodeType !== 1) return null;
+  if (node.tagName === 'BR') return node.childNodes.length === 0 && renderedEl(node) ? '\\n' : null;
+  if (!visibleRendered(node)) return null;
+  const link = node.tagName === 'A';
+  if (link && inLink) return null;
+  if (!link && !['SPAN', 'EM', 'STRONG', 'B', 'I'].includes(node.tagName)) return null;
+  let combined = '';
+  for (const child of node.childNodes) {
+    const text = plainDraft(child, inLink || link, depth + 1);
+    if (text === null) return null;
+    combined += text;
+  }
+  if (link && (!/^https:\\/\\/[^\\s]+$/.test(combined) ||
+      node.getAttribute('href') !== combined || node.href !== combined)) return null;
+  return combined;
+};
+const draftContainerText = (container, depth = 0) => {
+  if (depth > 8) return null;
+  const nodes = [...container.childNodes];
+  if (!nodes.length) return null;
+  if (nodes.every(n => n.nodeType === 1 && ['P', 'DIV'].includes(n.tagName))) {
+    const lines = [];
+    for (const p of nodes) {
+      if (!visibleRendered(p)) return null;
+      const children = [...p.childNodes];
+      if (children.length === 1 && children[0].nodeType === 1 &&
+          children[0].tagName === 'BR' && children[0].childNodes.length === 0 && renderedEl(children[0])) {
+        lines.push('');
+        continue;
+      }
+      const text = draftContainerText(p, depth + 1);
+      if (text === null) return null;
+      lines.push(text);
+    }
+    return lines.join('\\n');
+  }
+  let line = '';
+  for (const child of nodes) {
+    const text = plainDraft(child, false, depth + 1);
+    if (text === null) return null;
+    line += text;
+  }
+  return line;
+};
+const equivalent = (box, draft = false) => {
+  if (!draft || !nativeProjectDraft) return false;
+  const text = draftContainerText(box);
+  return typeof text === 'string' && text === args.text;
+};
+const dotBlockDisplay = style =>
+  !!style && ['block', 'flex', 'grid', 'table', 'list-item', 'flow-root'].includes(style.display);
+const dotFlexColumn = style =>
+  !!style && ['flex', 'inline-flex'].includes(style.display) && style.flexDirection === 'column';
+const dotLinkOk = (node, combined) => {
+  if (!combined || /\\s/.test(combined)) return false;
+  const raw = node.getAttribute('href');
+  if (typeof raw !== 'string') return false;
+  const fullHttps = /^https:\\/\\/[^\\s]+$/.test(combined) && raw === combined;
+  const bareHost = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?:\\/[^\\s]*)?$/.test(combined) &&
+    (raw === 'https://' + combined || raw === 'http://' + combined);
+  if (!fullHttps && !bareHost) return false;
+  const prop = node.href;
+  if (prop === raw) return true;
+  return /^https?:\\/\\/[^\\/\\s]+$/.test(raw) && prop === raw + '/';
+};
+const dotInlineText = (node, inLink = false, depth = 0) => {
+  if (depth > 8) return null;
+  if (node.nodeType === 3) return node.textContent;
+  if (node.nodeType !== 1) return null;
+  if (node.tagName === 'BR') return node.childNodes.length === 0 && renderedEl(node) ? '\\n' : null;
+  if (!visibleRendered(node)) return null;
+  const link = node.tagName === 'A';
+  if (link && inLink) return null;
+  if (!link && !['SPAN', 'EM', 'STRONG', 'B', 'I'].includes(node.tagName)) return null;
+  if (!link && node.tagName === 'SPAN' && dotBlockDisplay(getComputedStyle(node))) return null;
+  let combined = '';
+  for (const child of node.childNodes) {
+    const part = dotInlineText(child, inLink || link, depth + 1);
+    if (part === null) return null;
+    combined += part;
+  }
+  if (link && !dotLinkOk(node, combined)) return null;
+  return combined;
+};
+const dotContainerText = (container, depth = 0) => {
+  if (depth > 8) return null;
+  const nodes = [...container.childNodes];
+  if (!nodes.length) return null;
+  const flexCol = dotFlexColumn(getComputedStyle(container));
+  const isBlockChild = n => {
+    if (n.nodeType !== 1) return false;
+    const style = getComputedStyle(n);
+    if (['P', 'DIV'].includes(n.tagName)) {
+      return !style || !['inline', 'inline-block', 'inline-flex', 'inline-grid', 'contents'].includes(style.display);
+    }
+    if (n.tagName === 'SPAN') return flexCol || dotBlockDisplay(style);
+    return false;
+  };
+  if (nodes.every(isBlockChild)) {
+    const lines = [];
+    for (const block of nodes) {
+      if (!visibleRendered(block)) return null;
+      const children = [...block.childNodes];
+      if (children.length === 1 && children[0].nodeType === 1 && children[0].tagName === 'BR' &&
+          children[0].childNodes.length === 0 && renderedEl(children[0])) {
+        lines.push('');
+        continue;
+      }
+      const text = dotContainerText(block, depth + 1);
+      if (text === null) return null;
+      lines.push(text);
+    }
+    return lines.join('\\n');
+  }
+  let combined = '';
+  for (const child of nodes) {
+    const part = dotInlineText(child, false, depth + 1);
+    if (part === null) return null;
+    combined += part;
+  }
+  return combined;
+};
+const dotMessageMatches = textEl => {
+  if (!visibleRendered(textEl)) return false;
+  const text = dotContainerText(textEl);
+  return typeof text === 'string' && text.replace(/\\r\\n/g, '\\n') === args.text;
+};
+const hasAncestorInside = (el, root, sel) => {
+  for (let p = el.parentElement; p && p !== root && root.contains(p); p = p.parentElement) {
+    if (p.matches(sel)) return true;
+  }
+  return false;
+};
+const hasDotMessage = (row, list) =>
+  row.matches('[data-dot-message]') ||
+  hasAncestorInside(row, list, '[data-dot-message]') ||
+  !!row.querySelector('[data-dot-message]');
+const hasNonUserAuthor = (row, list) =>
+  row.matches(DOT_NON_USER_SEL) ||
+  hasAncestorInside(row, list, DOT_NON_USER_SEL) ||
+  !!row.querySelector(DOT_NON_USER_SEL);
+const dotInventory = (thread = dotThread()) => {
+  if (!thread) return {ok: false, ambiguous: false};
+  const allLists = [...document.querySelectorAll('.message-list')];
+  if (allLists.length !== 1 || !thread.contains(allLists[0])) return {ok: false, ambiguous: false};
+  const list = allLists[0];
+  if (!visibleRendered(list)) return {ok: false, ambiguous: false};
+  const allIdNodes = [...document.querySelectorAll('[data-message-id], [data-turn-id]')];
+  if (allIdNodes.length > DOT_MAX_TURN_NODES) return {ok: false, ambiguous: false};
+  const allRowNodes = [...document.querySelectorAll('article.message-row')];
+  if (allRowNodes.length > DOT_MAX_ROWS) return {ok: false, ambiguous: false};
+  for (const row of allRowNodes) {
+    if (!list.contains(row)) return {ok: false, ambiguous: false};
+    if (row.parentElement && row.parentElement.closest('article.message-row')) return {ok: false, ambiguous: false};
+  }
+  const knownIdNodes = new Set();
+  const knownBodies = new Set();
+  const seenFullIds = new Set();
+  const seenRefs = new Set();
+  const rows = [];
+  const refs = [];
+  let duplicateRef = false;
+  for (const row of allRowNodes) {
+    if (row.getAttribute('data-turn-id') !== null) return {ok: false, ambiguous: false};
+    const fullId = row.getAttribute('data-message-id');
+    if (typeof fullId !== 'string') return {ok: false, ambiguous: false};
+    const match = DOT_FULL_ID.exec(fullId);
+    if (!match) return {ok: false, ambiguous: false};
+    const ref = match[1];
+    if (!DOT_PROJ_REF.test(ref)) return {ok: false, ambiguous: false};
+    const rowBodies = [...row.querySelectorAll('.message-body')];
+    const markedBodies = [...row.querySelectorAll('.message-body[data-message-id]')];
+    if (rowBodies.length !== 1 || markedBodies.length !== 1 || rowBodies[0] !== markedBodies[0]) {
+      return {ok: false, ambiguous: false};
+    }
+    const body = markedBodies[0];
+    if (body.getAttribute('data-turn-id') !== null || body.getAttribute('data-message-id') !== fullId) {
+      return {ok: false, ambiguous: false};
+    }
+    if (seenFullIds.has(fullId) || seenRefs.has(ref)) duplicateRef = true;
+    seenFullIds.add(fullId);
+    seenRefs.add(ref);
+    knownIdNodes.add(row);
+    knownIdNodes.add(body);
+    knownBodies.add(body);
+    const isSelf = row.matches('.self');
+    const dotMsg = hasDotMessage(row, list);
+    const nonUser = hasNonUserAuthor(row, list);
+    if (isSelf && (dotMsg || nonUser)) return {ok: false, ambiguous: false};
+    if (!isSelf && (row.matches('[data-message-author-role="user"], [data-turn="user"]') ||
+        hasAncestorInside(row, list, '[data-message-author-role="user"], [data-turn="user"]') ||
+        !!row.querySelector('[data-message-author-role="user"], [data-turn="user"]'))) {
+      return {ok: false, ambiguous: false};
+    }
+    let textEl = null;
+    if (isSelf) {
+      const bodyTexts = [...body.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
+      const rowTexts = [...row.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
+      if (bodyTexts.length !== 1 || rowTexts.length !== 1 || bodyTexts[0] !== rowTexts[0]) {
+        return {ok: false, ambiguous: false};
+      }
+      textEl = bodyTexts[0];
+      if (row.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]') ||
+          textEl.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]')) {
+        return {ok: false, ambiguous: false};
+      }
+    }
+    rows.push({row, body, textEl, fullId, ref, isOwner: isSelf});
+    refs.push(ref);
+  }
+  const allBodyNodes = [...document.querySelectorAll('.message-body')];
+  if (allBodyNodes.length > DOT_MAX_ROWS) return {ok: false, ambiguous: false};
+  for (const body of allBodyNodes) {
+    if (!knownBodies.has(body)) return {ok: false, ambiguous: false};
+  }
+  for (const mt of document.querySelectorAll('.message-text[data-dot-selectable-message="true"]')) {
+    const ownerBody = mt.closest('.message-body');
+    if (!ownerBody || !knownBodies.has(ownerBody)) return {ok: false, ambiguous: false};
+  }
+  let strayDuplicateRef = false;
+  let hasOutOfScopeId = false;
+  for (const el of allIdNodes) {
+    if (knownIdNodes.has(el)) continue;
+    hasOutOfScopeId = true;
+    for (const attr of ['data-message-id', 'data-turn-id']) {
+      const val = el.getAttribute(attr);
+      if (typeof val === 'string') {
+        const m = DOT_FULL_ID.exec(val);
+        const projected = m ? m[1] : val;
+        if (seenFullIds.has(val) || seenRefs.has(val) || seenRefs.has(projected)) {
+          strayDuplicateRef = true;
+        }
+      }
+    }
+  }
+  if (duplicateRef || strayDuplicateRef) return {ok: false, ambiguous: true};
+  if (hasOutOfScopeId) return {ok: false, ambiguous: false};
+  return {ok: true, list, rows, refs};
+};
+const turnRefs = () => {
+  if (dotSurfaceBlocked(false)) return false;
+  const inv = dotInventory();
+  if (!inv.ok) return false;
+  return [...inv.refs];
+};
+const matches = () => {
+  const inv = dotInventory();
+  if (!inv.ok) return [];
+  return inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
+};
+const sameRefs = (refs, expected) => {
+  if (!Array.isArray(refs) || !Array.isArray(expected) || refs.length !== expected.length) return false;
+  const actual = [...refs].sort(), wanted = [...expected].sort();
+  return actual.every((ref, index) => ref === wanted[index]);
+};
+const refsOk = () => {
+  const refs = turnRefs();
+  return !!refs && projectMatches() && sameRefs(refs, args.standbyRefs);
+};
+const inspect = (expectText = false) => {
+  if (!sameDocument() || !sameRoute()) return 'TARGET_PAGE_CHANGED';
+  if (!projectMatches()) return 'SURFACE_UNPROVEN';
+  if (!accountMatches()) return 'ACCOUNT_UNPROVEN';
+  if (authBlocked()) return 'PROJECT_AUTH_SURFACE';
+  if (dotSurfaceBlocked(true)) return 'SURFACE_UNPROVEN';
+  if (visible(args.stop).length || visible(DOT_EXTRA_STOP_SEL).length) return 'GENERATION_ACTIVE';
+  if (dotSurfaceBlocked(false)) return 'SURFACE_UNPROVEN';
+  const thread = dotThread();
+  if (!thread) return 'SURFACE_UNPROVEN';
+  const inv = dotInventory(thread);
+  if (!inv.ok) return 'SURFACE_UNPROVEN';
+  const wraps = visible(DOT_WRAP_SEL);
+  if (wraps.length !== 1) return 'SURFACE_UNPROVEN';
+  const wrap = wraps[0];
+  if (!thread.contains(wrap) || wrap === thread || !visibleRendered(wrap) ||
+      wrap.querySelector(DOT_WRAP_SEL)) return 'SURFACE_UNPROVEN';
+  const roots = visible(DOT_ROOT_SEL);
+  const allCodexRoots = visible('[data-codex-composer-root]');
+  const allDotComposers = visible('[data-dot-composer]');
+  if (roots.length !== 1 || allCodexRoots.length !== 1 || allDotComposers.length !== 1 ||
+      allCodexRoots[0] !== roots[0] || allDotComposers[0] !== roots[0]) return 'SURFACE_UNPROVEN';
+  const root = roots[0];
+  if (!wrap.contains(root) || root === wrap || !visibleRendered(root)) return 'SURFACE_UNPROVEN';
+  let hasRoleBetween = false;
+  for (let p = root.parentElement; p && p !== wrap; p = p.parentElement) {
+    if (p.matches('[data-role]')) { hasRoleBetween = true; break; }
+  }
+  if (!hasRoleBetween) return 'SURFACE_UNPROVEN';
+  const footers = visible(DOT_FOOTER_SEL);
+  const allRespFooters = visible('[data-composer-footer-responsive]');
+  if (footers.length !== 1 || allRespFooters.length !== 1 || allRespFooters[0] !== footers[0]) {
+    return 'SURFACE_UNPROVEN';
+  }
+  const footer = footers[0];
+  if (!root.contains(footer) || footer === root || !visibleRendered(footer)) return 'SURFACE_UNPROVEN';
+  const markdowns = visible(DOT_MARKDOWN_SEL);
+  if (markdowns.length !== 1) return 'SURFACE_UNPROVEN';
+  const markdown = markdowns[0];
+  if (!footer.contains(markdown) || markdown === footer || !visibleRendered(markdown)) return 'SURFACE_UNPROVEN';
+  const editors = visible(DOT_EDITOR_SEL);
+  if (editors.length !== 1) return 'SURFACE_UNPROVEN';
+  const box = editors[0];
+  if (box.tagName !== 'DIV' || box.id === 'prompt-textarea' ||
+      !markdown.contains(box) || !footer.contains(box) ||
+      box.closest('form') || wrap.closest('form')) return 'SURFACE_UNPROVEN';
+  if (visible('#prompt-textarea').length) return 'SURFACE_UNPROVEN';
+  const otherEditables = visible('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], textarea')
+    .filter(el => el !== box && (wrap.contains(el) || thread.contains(el)));
+  if (otherEditables.length) return 'SURFACE_UNPROVEN';
+  if (box.getAttribute('aria-disabled') === 'true') return 'SURFACE_UNPROVEN';
+  if (!editableComposer(box, !(expectText && nativeProjectDraft))) return 'SURFACE_UNPROVEN';
+  const original = box.textContent || '';
+  if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
+  const extraWrapDrafts = [...wrap.querySelectorAll('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')]
+    .filter(el => el !== box && !box.contains(el));
+  for (const el of extraWrapDrafts) {
+    const val = (typeof el.value === 'string' && el.value !== '') ? el.value : (el.textContent || '');
+    if (expectText ? (val !== '' && val !== args.text) : val !== '') return 'DRAFT_PRESENT';
+  }
+  if ([...wrap.querySelectorAll('input[type="file"]')].some(input => input.files && input.files.length)) {
+    return 'DRAFT_PRESENT';
+  }
+  if ([...wrap.querySelectorAll(
+        'img, video, audio, object, embed, canvas, ' +
+        '[data-testid*="attachment-chip" i], [data-testid*="file-preview" i], [data-testid*="file-chip" i]'
+      )].some(el => visibleRendered(el))) {
+    return 'DRAFT_PRESENT';
+  }
+  const allVisibleSends = visible(sendSel);
+  if (allVisibleSends.some(b => !footer.contains(b))) return 'SURFACE_UNPROVEN';
+  const buttons = [...footer.querySelectorAll(sendSel)].filter(b => {
+    if (!b.getClientRects().length || b.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+    const s = getComputedStyle(b);
+    return !!s && s.visibility === 'visible' && s.display !== 'none';
+  });
+  if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : 'SURFACE_UNPROVEN';
+  if (!expectText) {
+    if (buttons.length !== 1) return 'SURFACE_UNPROVEN';
+    const button = buttons[0];
+    if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return 'SURFACE_UNPROVEN';
+    if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') return 'DRAFT_PRESENT';
+  }
+  return {box, buttons};
+};
+const readyProjectSend = () => {
+  const result = inspect(true);
+  if (typeof result === 'string') return result;
+  if (matches().length || !refsOk()) return 'SURFACE_UNPROVEN';
+  if (!result.buttons.length) return 'SEND_BUTTON_ABSENT';
+  const button = result.buttons[0];
+  return sendBlock(button) || button;
+};
+const dotProve = () => {
+  if (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() || dotSurfaceBlocked(true)) {
+    return false;
+  }
+  if (!Array.isArray(args.priorRefs) || args.priorRefs.length > DOT_MAX_ROWS ||
+      new Set(args.priorRefs).size !== args.priorRefs.length ||
+      args.priorRefs.some(ref => typeof ref !== 'string' || !DOT_PROJ_REF.test(ref))) {
+    return false;
+  }
+  const inv = dotInventory();
+  if (!inv.ok) return inv.ambiguous ? 'AMBIGUOUS DOT TURN' : false;
+  const matched = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
+  const freshOwners = inv.rows.filter(r => r.isOwner && !args.priorRefs.includes(r.ref));
+  if (matched.length > 1 || freshOwners.length > 1) return 'AMBIGUOUS DOT TURN';
+  if (matched.length !== 1 || freshOwners.length !== 1 || matched[0] !== freshOwners[0]) return false;
+  const candidate = matched[0];
+  if (!DOT_PROJ_REF.test(candidate.ref) || /^localui-[0-9a-f]{56}$/.test(candidate.ref) ||
+      args.priorRefs.includes(candidate.ref)) return false;
+  return candidate.ref;
+};
+"""
+
+
 def _guard_script(*, dot: bool = False) -> str:
+    if dot:
+        return _dot_guard_script()
     native_draft = (
         "!args.project && args.dotTarget === true && args.nativeProjectSend === true"
         if dot else "args.project && args.directProject && args.nativeProjectSend"
@@ -489,29 +979,7 @@ _PROVE = "(args) => { " + _GUARD + """
  }
  return found.length===1 && found[0].getClientRects().length > 0;
 }"""
-_DOT_PROVE = "(args) => { " + _DOT_GUARD + """
- if (!sameDocument() || !sameRoute() || !projectMatches() || !accountMatches() || surfaceBlocked(true)) return false;
- const found = matches();
- if (found.length > 1) return 'AMBIGUOUS DOT TURN';
- if (found.length !== 1 || !visible('main [data-message-author-role="user"]').includes(found[0]))
-   return false;
- const turn = found[0];
- if (!opaqueEnough(turn) || !equivalent(turn) ||
-     turn.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"],[inert],[hidden],[aria-hidden="true"],[data-message-author-role="assistant"]'))
-   return false;
- const node = turn.closest('[data-message-id], [data-turn-id]');
- if (!node || !node.closest('main') ||
-     [...node.querySelectorAll('[data-message-author-role]')].some(el => el !== turn))
-   return false;
- const ids = ['data-message-id', 'data-turn-id'];
- const refs = ids.map(attr => node.getAttribute(attr)).filter(ref => ref !== null);
- if (!refs.length || !Array.isArray(args.priorRefs) || refs.some(ref => !/^[0-9a-zA-Z._-]{1,64}$/.test(ref) ||
-     args.priorRefs.includes(ref) || /^localui-[0-9a-f]{56}$/.test(ref))) return false;
- const allOwners = turnNodes();
- if (allOwners.length > 4096 || [...allOwners].some(el => el !== node &&
-     ids.some(attr => refs.includes(el.getAttribute(attr))))) return 'AMBIGUOUS DOT TURN';
- return refs[0];
-}"""
+_DOT_PROVE = "(args) => { " + _DOT_GUARD + " return dotProve(); }"
 
 _PRE_STAGE_REFS_BODY = """
  return sameDocument() && sameRoute() && projectMatches() && accountMatches() && turnRefs();
@@ -2937,7 +3405,12 @@ class LocalChromeDoorbellAdapter:
             and before_stage is not None and before_send is not None
             and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
             and type(prior_refs) is tuple and len(prior_refs) <= 8192
-            and all(type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None for ref in prior_refs)
+            and all(
+                type(ref) is str
+                and _UI_TURN_REF.fullmatch(ref) is not None
+                and _LOCAL_UI_TURN_REF.fullmatch(ref) is None
+                for ref in prior_refs
+            )
             and len(set(prior_refs)) == len(prior_refs)
             and _attached_browser is not None and _owned_click is not None
         )
@@ -3122,9 +3595,11 @@ class LocalChromeDoorbellAdapter:
                         return map_check_hold(ready)
                     refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
                     if (type(refs) is not list or len(refs) > 8192
-                            or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None for ref in refs)):
+                            or len(set(refs)) != len(refs)
+                            or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
+                                   or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in refs)):
                         return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
-                    prior = tuple(sorted(set(refs)))
+                    prior = tuple(sorted(refs))
                     check_connected()
                     if dot_witness(page) != (identity, clock):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
@@ -3152,8 +3627,10 @@ class LocalChromeDoorbellAdapter:
                     return map_check_hold(ready)
                 current_refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
                 if (type(current_refs) is not list or len(current_refs) > 8192
-                        or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None for ref in current_refs)
-                        or tuple(sorted(set(current_refs))) != prior_refs):
+                        or len(set(current_refs)) != len(current_refs)
+                        or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
+                               or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in current_refs)
+                        or tuple(sorted(current_refs)) != prior_refs):
                     return LocalUISendResult("EXACT_CHAT_TURN_INVENTORY_UNPROVEN")
                 before_stage()
                 guard(effect=True)
