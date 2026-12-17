@@ -433,6 +433,15 @@ _AGY_UNCERTAIN = frozenset({
 _AGY_TIMEOUT_SECONDS = 180
 _AGY_DEFAULT_OPTIONS = {"model": "gemini-4-hydrogen-low", "effort": "low", "timeout_seconds": _AGY_TIMEOUT_SECONDS}
 _PROJECT_AGY_ENV = "AI_COMMERCE_WAKEHUB_PROJECT_AGY"
+_DOT_URL_ENV = "AI_COMMERCE_WAKEHUB_DOT_URL"
+_DOT_PRE_ADMISSION_HOLDS = frozenset({
+    "DOT_TARGET_INVALID",
+    "DOT_TARGET_DIGEST_MISMATCH",
+    "DOT_TARGET_NOT_FOUND",
+    "DOT_TARGET_AMBIGUOUS",
+    "DOT_TARGET_UNAVAILABLE",
+    "DOT_TARGET_UNVERIFIED",
+})
 _AGY_OUTPUT_LIMIT = 64 * 1024
 _CHROME_READY = {"CHROME_OWNED", "CHROME_OWNED_LAUNCH_UNRESOLVED"}
 # These returns from the fixed task script precede RunEx.
@@ -9755,6 +9764,7 @@ class _ProjectReservation:
     browser: tuple[str, str, int] | None = None  # Owner/logon scope, process commitment, creation ticks.
     _withdrawn_scope: tuple[str, str] | None = None  # Read-only custody for the withdrawn theme variant.
     delivery_reason: tuple[str, str] | None = None
+    dot_target_sha256: str | None = None
 
     def __post_init__(self) -> None:
         _require(type(self.selection) is ProjectSelection and type(self.opening) is bool
@@ -9773,7 +9783,26 @@ class _ProjectReservation:
                      and self._withdrawn_scope is None and type(reason) is tuple and len(reason) == 2
                      and reason[0] in ("HOLD", "UNKNOWN_EFFECT") and _valid_result_code(reason[1]),
                      "PROJECT_RESERVATION_INVALID")
-        if self.payload_sha256 is not None:
+        if self.dot_target_sha256 is not None:
+            _require(_chrome_digest(self.dot_target_sha256)
+                     and self.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+                     and self.selection.direct_project and self._withdrawn_scope is None
+                     and self.chat_url is None
+                     and _chrome_digest(self.payload_sha256)
+                     and self.phase in ("PRE_SEND", "SEND_RESERVED", "UI_TURN_OBSERVED")
+                     and (_chrome_digest(self.document) or (self.phase == "PRE_SEND" and self.document is None
+                                                            and not self.prior_refs and not self.native_staging))
+                     and (self.phase == "PRE_SEND" or (self.native_staging and _chrome_digest(self.document)))
+                     and type(self.prior_refs) is tuple and len(self.prior_refs) <= 8192
+                     and len(set(self.prior_refs)) == len(self.prior_refs),
+                     "PROJECT_RESERVATION_INVALID")
+            if final:
+                _require(type(self.turn_ref) is str
+                         and cdp_doorbell._UI_TURN_REF.fullmatch(self.turn_ref) is not None
+                         and cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(self.turn_ref) is None
+                         and self.turn_ref not in self.prior_refs,
+                         "PROJECT_RESERVATION_INVALID")
+        elif self.payload_sha256 is not None:
             _require(_chrome_digest(self.payload_sha256) and self.phase in ("PRE_SEND", "SEND_RESERVED",
                                                                            "UI_TURN_OBSERVED")
                      and not self.prior_refs
@@ -9810,6 +9839,8 @@ class _ProjectReservation:
         withdrawn = fields.pop("_withdrawn_scope")
         if self.delivery_reason is None:
             del fields["delivery_reason"]
+        if self.dot_target_sha256 is None:
+            del fields["dot_target_sha256"]
         fields["selection"] = self.selection.identity()
         if withdrawn is not None:
             fields["selection"].update(zip(("theme_account_id", "theme_chrome_config_sha256"), withdrawn))
@@ -9825,7 +9856,9 @@ class _ProjectReservation:
     def read(cls, raw: str, chat_id: str | None) -> _ProjectReservation:
         fields = _decode_unique(raw)
         selection = fields["selection"]
-        _require(type(selection) is dict and "_withdrawn_scope" not in fields, "PROJECT_RESERVATION_INVALID")
+        _require(type(selection) is dict and "_withdrawn_scope" not in fields
+                 and ("dot_target_sha256" not in fields or fields["dot_target_sha256"] is not None),
+                 "PROJECT_RESERVATION_INVALID")
         withdrawn = None
         # Retain the exact former scope on disk. It carries custody but cannot authorize UI operations.
         if {"theme_account_id", "theme_chrome_config_sha256"} & selection.keys():
@@ -10783,6 +10816,7 @@ def _validate_pulse_observation_for_reservation(
     _require(
         saved.phase == "SEND_RESERVED"
         and saved._withdrawn_scope is None
+        and saved.dot_target_sha256 is None
         and _chrome_digest(saved.document)
         and _chrome_digest(saved.payload_sha256),
         "PROJECT_RESERVATION_INVALID",
@@ -10929,6 +10963,7 @@ def _pulse_decision_matches_reservation(decision, packet, saved, preview) -> boo
         and decision.evidence_request_sha256 == preview["request_sha256"]
         and saved.phase == "SEND_RESERVED"
         and saved._withdrawn_scope is None
+        and saved.dot_target_sha256 is None
         and _chrome_digest(saved.document)
         and _chrome_digest(saved.payload_sha256)
     ):
@@ -11025,7 +11060,8 @@ def _reconcile_committed_pulse_reservation(
     """If W3a already committed durably in production.sqlite, reconcile the SEND_RESERVED wake."""
     if runtime is None or _PRODUCTION_REVIEW_CONFIG not in runtime.raw or saved.phase != "SEND_RESERVED":
         return None
-    if saved._withdrawn_scope is not None or saved.document is None or saved.payload_sha256 is None:
+    if (saved._withdrawn_scope is not None or saved.dot_target_sha256 is not None
+            or saved.document is None or saved.payload_sha256 is None):
         return None
     db, registration = txn.connection, txn.registration
     preview = _project_wake_preview(db, registration, packet)
@@ -11141,7 +11177,8 @@ def _observe_a10_return(db, runtime: _RuntimeConfig, research: dict, diagnostic:
                      db, registration, runtime, packet, _a10_research_preview_from_proof(proof)),
                  "PROJECT_RESERVATION_INVALID")
         saved = _ProjectReservation.read(raw, chat_id)
-        _require(saved._withdrawn_scope is None and saved.selection == runtime.project,
+        _require(saved._withdrawn_scope is None and saved.dot_target_sha256 is None
+                 and saved.selection == runtime.project,
                  "PROJECT_RESERVATION_INVALID")
         if saved.phase not in ("CREATE_RESERVED", "TARGET_BOUND"):
             doorbell = _project_request(db, registration, packet, saved)
@@ -11496,6 +11533,7 @@ def _a10_research_pre_send_eligible(
             or type(runtime.raw.get(_PRODUCTION_RESEARCH_CONFIG)) is not dict
             or saved.phase != "PRE_SEND"
             or saved._withdrawn_scope is not None
+            or saved.dot_target_sha256 is not None
             or saved.selection != selection
             or saved.payload_sha256 is None
             or saved.delivery_reason is not None
@@ -11576,6 +11614,7 @@ def _validate_a10_research_observation_for_reservation(
     _require(
         saved.phase == "SEND_RESERVED"
         and saved._withdrawn_scope is None
+        and saved.dot_target_sha256 is None
         and _chrome_digest(saved.document)
         and _chrome_digest(saved.payload_sha256),
         "PROJECT_RESERVATION_INVALID",
@@ -11720,6 +11759,7 @@ def _a10_research_receipt_matches_reservation(receipt: dict, packet, saved, prev
         and receipt.get("reservation_id") == saved.id_for(packet, saved.selection)
         and saved.phase == "SEND_RESERVED"
         and saved._withdrawn_scope is None
+        and saved.dot_target_sha256 is None
         and _chrome_digest(saved.document)
         and _chrome_digest(saved.payload_sha256)
     ):
@@ -11813,7 +11853,8 @@ def _reconcile_committed_a10_research_reservation(
     """Resume from the durable M00 result, then close SEND_RESERVED without re-send."""
     if runtime is None or _PRODUCTION_RESEARCH_CONFIG not in runtime.raw or saved.phase != "SEND_RESERVED":
         return None
-    if saved._withdrawn_scope is not None or saved.document is None or saved.payload_sha256 is None:
+    if (saved._withdrawn_scope is not None or saved.dot_target_sha256 is not None
+            or saved.document is None or saved.payload_sha256 is None):
         return None
     db, registration = txn.connection, txn.registration
     preview = _project_wake_preview(db, registration, packet)
@@ -12117,6 +12158,26 @@ def _project_launch_completed(txn: _SQLiteTransaction, prior: DecisionDemand) ->
     return saved.payload_sha256 == bytes_digest(request.canonical_bytes)
 
 
+def _is_dot_generic_project_wake(
+    registration: Registration,
+    selection: ProjectSelection,
+    demand: DecisionDemand,
+    packet: ContinuityPacket,
+    saved: _ProjectReservation | None,
+    *,
+    fresh_tab_custody: bool,
+) -> bool:
+    return (
+        saved is None
+        and registration.project_only
+        and selection.direct_project
+        and fresh_tab_custody
+        and not _is_pulse_project_packet(packet)
+        and not _is_a10_research_project_packet(packet)
+        and _frozen_project_notification_kind(demand, packet) == "generic"
+    )
+
+
 def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -12162,8 +12223,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         )
         for decision_id, packet_id, chat_id, raw in rows:
             saved = _ProjectReservation.read(raw, chat_id)
-            if (saved._withdrawn_scope is not None or saved.selection != selection
-                    or saved.document is None or saved.payload_sha256 is None):
+            if (saved._withdrawn_scope is not None or saved.dot_target_sha256 is not None
+                    or saved.selection != selection or saved.document is None or saved.payload_sha256 is None):
                 continue
             frozen = Journal._read_continuity_packet(db, packet_id)
             _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
@@ -12184,8 +12245,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         )
         for decision_id, packet_id, chat_id, raw in rows:
             saved = _ProjectReservation.read(raw, chat_id)
-            if (saved._withdrawn_scope is not None or saved.selection != selection
-                    or saved.document is None or saved.payload_sha256 is None):
+            if (saved._withdrawn_scope is not None or saved.dot_target_sha256 is not None
+                    or saved.selection != selection or saved.document is None or saved.payload_sha256 is None):
                 continue
             frozen = Journal._read_continuity_packet(db, packet_id)
             _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
@@ -12375,18 +12436,59 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     unresolved.add(demand.obligation_key)
                     eligible.append((frozen, saved))
 
+        dot_env_checked = False
+        dot_env_url: str | None = None
+        dot_env_hold: str | None = None
+        dot_hold: Result | None = None
+        dot_demands: dict[str, DecisionDemand] = {}
+        has_dot_candidate = False
+
+        def read_dot_env() -> tuple[str | None, str | None]:
+            nonlocal dot_env_checked, dot_env_url, dot_env_hold
+            if not dot_env_checked:
+                dot_env_checked = True
+                dot_env_url, dot_env_hold = _read_dot_target_env()
+            return dot_env_url, dot_env_hold
+
         for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
                                                        project_only=registration.project_only):
             demand = journal._read_decision_demand(db, decision_id)
             if demand.obligation_key in unresolved or not launch_eligible(demand):
                 continue
             packet = _project_packet(txn, demand)
-            if packet is not None and source_eligible(demand):
+            if packet is None or not source_eligible(demand):
+                continue
+            if _is_dot_generic_project_wake(
+                registration, selection, demand, packet, None, fresh_tab_custody=fresh_tab_custody,
+            ):
+                env_url, env_hold = read_dot_env()
+                if env_hold is not None:
+                    if dot_hold is None:
+                        dot_hold = Result("HOLD", env_hold, evidence)
+                    continue
+                if env_url is None and health.code != "CHROME_OWNED":
+                    if dot_hold is None:
+                        dot_hold = (Result("HOLD", "DOT_TARGET_NOT_FOUND", evidence)
+                                    if health.code in ("CHROME_ABSENT", "CHROME_ACQUISITION_NOT_READY")
+                                    else health)
+                    continue
+                if has_dot_candidate:
+                    continue
+                has_dot_candidate = True
+                dot_demands[packet.decision_id] = demand
                 eligible.append((packet, None))
-                break
+                if env_url is not None:
+                    break
+                # Env is absent while Chrome is open: keep scanning only so an independent
+                # non-Dot job (e.g., PULSE/A10) can still progress if no approved Dot tab is open.
+                continue
+            eligible.append((packet, None))
+            break
         if not eligible and not pulse_reconcile and not a10_reconcile:
             if a10_downstream_pending is not None:
                 return a10_downstream_pending
+            if dot_hold is not None:
+                return dot_hold
             if not unfinished:
                 return waiting
             if all(saved.phase == "SEND_RESERVED" for saved in unfinished):
@@ -12486,6 +12588,20 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             # Project preflight revalidates before connecting on every delivery.
             if index and not registration.project_only:
                 guard()
+            if saved is None and packet.decision_id in dot_demands:
+                outcome, admitted = _deliver_dot_wake(
+                    txn, adapter, selection, packet, dot_demands[packet.decision_id], guard,
+                    browser, has_wakes, unavailable, dot_url=dot_env_url, **options,
+                )
+                if admitted:
+                    if outcome.status in ("HOLD", "UNKNOWN_EFFECT"):
+                        _record_project_delivery_reason(txn, packet, selection, outcome)
+                    return outcome
+                if outcome.status == "HOLD" and outcome.code in _DOT_PRE_ADMISSION_HOLDS:
+                    if dot_hold is None:
+                        dot_hold = outcome
+                    continue
+                return outcome
             outcome = _deliver_project_wake(txn, adapter, selection, packet, saved, guard,
                                             browser, has_wakes, unavailable, runtime=runtime, **options)
             if (registration.project_only and saved is None and outcome.status in ("HOLD", "UNKNOWN_EFFECT")
@@ -12507,6 +12623,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
         if not eligible and pulse_reconcile_outcome is not None:
             return pulse_reconcile_outcome
+        if dot_hold is not None:
+            return pulse_reconcile_outcome or dot_hold
         return report_unfinished(unfinished, outcome)
 
 
@@ -12533,6 +12651,9 @@ def _record_project_delivery_reason(txn, packet, selection, outcome):
 def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation, *,
                         start: bool = False, create_table: bool = False) -> None:
     chat_id = saved.selection.chat_id(saved.chat_url)
+    if saved.dot_target_sha256 is not None:
+        _require(txn.registration.project_only and saved.selection.direct_project
+                 and saved.chat_url is None and chat_id is None, "PROJECT_RESERVATION_INVALID")
     with txn.execution_write(continuity=start) as db:
         if start:
             txn.journal._save_continuity_packet(db, packet)
@@ -12541,6 +12662,13 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
             db.execute("INSERT INTO project_wakes VALUES (?, ?, ?, ?)",
                        (packet.decision_id, packet.packet_id, chat_id, saved.record()))
         else:
+            existing = db.execute(
+                "SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+                (packet.decision_id, packet.packet_id),
+            ).fetchone()
+            _require(existing is not None, "PROJECT_RESERVATION_INVALID")
+            prior = _ProjectReservation.read(existing[1], existing[0])
+            _require(prior.dot_target_sha256 == saved.dot_target_sha256, "PROJECT_RESERVATION_INVALID")
             if chat_id is not None:
                 _require((txn.registration.project_only or chat_id != _CHAT.fullmatch(
                     txn.registration.binding.chat_url)[1]) and db.execute(
@@ -12653,6 +12781,17 @@ def _project_request(db, registration: Registration, packet: ContinuityPacket,
            else saved.selection.project_url)
     binding = replace(registration.binding, chat_url=url)
     reservation_id = saved.id_for(packet, saved.selection)
+    if saved.dot_target_sha256 is not None:
+        _require(registration.project_only and saved.selection.direct_project, mismatch_code)
+        preview = _project_wake_preview(db, registration, packet)
+        try:
+            compact = _ProjectDoorbell.compact_for_packet(
+                binding, saved.selection, reservation_id, packet, continuation=preview,
+            )
+        except RuntimeHold:
+            raise RuntimeHold(mismatch_code) from None
+        _require(saved.payload_sha256 == bytes_digest(compact.canonical_bytes), mismatch_code)
+        return compact
     legacy = _ProjectDoorbell.for_packet(binding, saved.selection, reservation_id, packet)
     if saved.payload_sha256 in (None, bytes_digest(legacy.canonical_bytes)):
         return legacy
@@ -12673,6 +12812,32 @@ def _project_request(db, registration: Registration, packet: ContinuityPacket,
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
                            observed: cdp_doorbell.LocalUISendResult) -> None:
+    if saved.dot_target_sha256 is not None:
+        _require(
+            saved.phase == "SEND_RESERVED"
+            and saved.selection.direct_project
+            and saved._withdrawn_scope is None
+            and saved.chat_url is None
+            and saved.native_staging
+            and _chrome_digest(saved.document)
+            and _chrome_digest(saved.payload_sha256)
+            and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+            and observed.staged is True
+            and observed.code == _UI_TURN_OBSERVED
+            and observed.chat_url is None
+            and observed.dot_target_sha256 == saved.dot_target_sha256
+            and observed.document == saved.document
+            and observed.assistant_decision is None
+            and observed.assistant_research is None
+            and type(observed.turn_ref) is str
+            and cdp_doorbell._UI_TURN_REF.fullmatch(observed.turn_ref) is not None
+            and cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(observed.turn_ref) is None
+            and observed.turn_ref not in saved.prior_refs,
+            "PROJECT_USER_TURN_UNVERIFIED",
+        )
+        _write_project_wake(txn, packet, replace(saved, phase="UI_TURN_OBSERVED", turn_ref=observed.turn_ref))
+        return
+    _require(observed.dot_target_sha256 is None, "PROJECT_USER_TURN_UNVERIFIED")
     direct_reservation = saved.selection.direct_project and saved.payload_sha256 is not None
     if observed.chat_url is None:
         pulse_reconciled = (
@@ -12748,7 +12913,9 @@ _PROJECT_PREFLIGHT_HOLDS = frozenset({
     "EXACT_CHAT_CDP_TARGET_UNPROVEN", "PROJECT_TARGET_UNVERIFIED", "PROJECT_DOORBELL_INVALID",
     "PROJECT_PAYLOAD_CHANGED", "PROJECT_SURFACE_UNVERIFIED", "PROJECT_SURFACE_AMBIGUOUS",
     "PROJECT_FRESH_SURFACE_UNVERIFIED", "PROJECT_DRAFT_RECONCILE_REQUIRED",
-    "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE", "PROJECT_AUTH_SURFACE",
+    "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
+    "EXACT_CHAT_TURN_INVENTORY_UNPROVEN", "OUTBOUND_ALREADY_PRESENT",
+    *_DOT_PRE_ADMISSION_HOLDS, "PROJECT_AUTH_SURFACE",
     "SUPERVISOR_STOPPED", _LAUNCH_UNKNOWN, "CHROME_OBSERVATION_CHANGED",
     "CHROME_NOT_RUNNING_NATIVE_LAUNCH_CAPABILITY_REQUIRED", "CHROME_OWNER_UNPROVEN",
     "CHROME_OWNER_SCOPE_CHANGED", "CHROME_ENROLLMENT_DRIFT", "LOCAL_AUTHORITY_DRIFT",
@@ -13028,7 +13195,8 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
         and saved.payload_sha256 is not None
         and saved.delivery_reason is None
     )
-    _require(saved is None or (not project_only and saved.phase == "PRE_SEND") or a10_continuing,
+    _require(saved is None or (saved.dot_target_sha256 is None
+                               and ((not project_only and saved.phase == "PRE_SEND") or a10_continuing)),
              "PROJECT_RESERVATION_INVALID")
     if saved is None:
         formatter = (_ProjectDoorbell.compact_for_packet if project_only and selection.direct_project
@@ -13313,6 +13481,236 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                       _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence, replayed=replayed)
 
 
+def _deliver_dot_wake(
+    txn: _SQLiteTransaction,
+    adapter: LocalChromeDoorbellAdapter,
+    selection: ProjectSelection,
+    packet: ContinuityPacket,
+    demand: DecisionDemand,
+    guard: Callable[[], None],
+    browser: tuple[str, str, int],
+    has_wakes: bool,
+    documents: frozenset[str],
+    *,
+    dot_url: str | None,
+    guard_connected: Callable[[], None] | None = None,
+    close_guard: Callable[[], bool] | None = None,
+) -> tuple[Result, bool]:
+    evidence = txn.registration.evidence_type
+    _require(
+        txn.registration.project_only
+        and selection.direct_project
+        and close_guard is not None
+        and not _is_pulse_project_packet(packet)
+        and not _is_a10_research_project_packet(packet)
+        and _frozen_project_notification_kind(demand, packet) == "generic",
+        "PROJECT_RESERVATION_INVALID",
+    )
+    saved: _ProjectReservation | None = None
+    admitted = False
+    diagnostic: _ProjectWakeDiagnostic | None = None
+    fresh_tab: cdp_doorbell._FreshProjectTab | None = None
+    attached_browser = None
+    click_invoked = False
+    close_deadline: float | None = None
+
+    def record_click(deadline: float | None) -> None:
+        nonlocal click_invoked, close_deadline
+        click_invoked = True
+        close_deadline = deadline
+
+    def update(**changes) -> None:
+        nonlocal saved
+        updated = replace(saved, **changes)
+        _write_project_wake(txn, packet, updated)
+        saved = updated
+
+    def capture_fresh_tab(tab: cdp_doorbell._FreshProjectTab) -> None:
+        nonlocal fresh_tab
+        _require(type(tab) is cdp_doorbell._FreshProjectTab, "TARGET_PAGE_CHANGED")
+        if fresh_tab is not None:
+            _require((tab.context_id, tab.target_id) == (fresh_tab.context_id, fresh_tab.target_id)
+                     and fresh_tab.page is None and tab.page is not None, "TARGET_PAGE_CHANGED")
+        fresh_tab = tab
+
+    def before_open() -> None:
+        update(opening=True, browser=browser, document=None)
+
+    def before_send() -> None:
+        if guard_connected is None:
+            guard()
+        update(phase="SEND_RESERVED")
+
+    try:
+        with ExitStack() as connection:
+            # Resolve and validate the exact Dot URL BEFORE durable reservation.
+            if dot_url is not None:
+                try:
+                    dot_sha256 = cdp_doorbell._validate_dot_target_url(dot_url)
+                except ValueError as exc:
+                    return Result("HOLD", _safe_code(exc, "DOT_TARGET_INVALID"), evidence), False
+            else:
+                guard()
+                try:
+                    attached_browser = connection.enter_context(
+                        adapter.inventory._browser(txn.registration.binding.cdp_endpoint)
+                    )
+                except Exception:
+                    return Result("HOLD", "PROJECT_CDP_UNAVAILABLE", evidence), False
+                resolved_url, resolve_code = adapter.resolve_open_dot_target_url(
+                    binding=txn.registration.binding, revalidate=guard, browser=attached_browser,
+                )
+                if resolve_code != "READY" or resolved_url is None:
+                    code = resolve_code if _valid_result_code(resolve_code) else "DOT_TARGET_NOT_FOUND"
+                    return Result("HOLD", code, evidence), False
+                try:
+                    dot_sha256 = cdp_doorbell._validate_dot_target_url(resolved_url)
+                except ValueError as exc:
+                    return Result("HOLD", _safe_code(exc, "DOT_TARGET_INVALID"), evidence), False
+                dot_url = resolved_url
+
+            preview = _project_wake_preview(txn.connection, txn.registration, packet)
+            request = _ProjectDoorbell.compact_for_packet(
+                replace(txn.registration.binding, chat_url=selection.project_url),
+                selection, _ProjectReservation.id_for(packet, selection), packet, continuation=preview,
+            )
+            initial_saved = _ProjectReservation(
+                selection, "PRE_SEND",
+                payload_sha256=bytes_digest(request.canonical_bytes),
+                dot_target_sha256=dot_sha256,
+            )
+            _write_project_wake(txn, packet, initial_saved, start=True, create_table=not has_wakes)
+            saved = initial_saved
+            admitted = True
+            _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
+            diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
+
+            def timing(phase: str):
+                return _project_wake_timing(request.event_key, phase, diagnostic)
+
+            try:
+                surfaces: list[cdp_doorbell.LocalUISurface] = []
+                with timing("PREFLIGHT") as (note_step, finish):
+                    if attached_browser is None:
+                        try:
+                            guard()
+                        except RuntimeHold as exc:
+                            code = str(exc)
+                            finish(code if code in _PROJECT_PREFLIGHT_HOLDS else "HOLD")
+                            raise
+                        note_step("T02_CDP_CONNECT_BEGIN")
+                        try:
+                            attached_browser = connection.enter_context(
+                                adapter.inventory._browser(request.binding.cdp_endpoint)
+                            )
+                        except Exception:
+                            finish("PROJECT_CDP_UNAVAILABLE")
+                            return Result("HOLD", "PROJECT_CDP_UNAVAILABLE", evidence), True
+                        note_step("T02_CDP_CONNECTED")
+                    else:
+                        note_step("T02_CDP_CONNECT_BEGIN")
+                        note_step("T02_CDP_CONNECTED")
+                    preflight_result = adapter.dot_decision_ui(
+                        binding=request.binding,
+                        dot_url=dot_url,
+                        message=request.canonical_bytes.decode("ascii"),
+                        revalidate=guard,
+                        revalidate_connected=guard_connected,
+                        capture=surfaces.append,
+                        before_open=before_open,
+                        unavailable_documents=documents,
+                        reserved_payload_sha256=saved.payload_sha256,
+                        note_step=note_step,
+                        expected_dot_sha256=dot_sha256,
+                        _fresh_tab=capture_fresh_tab,
+                        _attached_browser=attached_browser,
+                    )
+                    if preflight_result.code == "READY":
+                        finish("READY")
+                    elif type(preflight_result.code) is str and preflight_result.code in _PROJECT_PREFLIGHT_HOLDS:
+                        finish(preflight_result.code)
+                    else:
+                        finish("HOLD")
+
+                _require(preflight_result.code == "READY", preflight_result.code)
+                _require(
+                    len(surfaces) == 1
+                    and preflight_result.dot_target_sha256 == dot_sha256
+                    and preflight_result.document == surfaces[0].document
+                    and type(surfaces[0].prior_refs) is tuple
+                    and len(surfaces[0].prior_refs) <= 8192
+                    and len(set(surfaces[0].prior_refs)) == len(surfaces[0].prior_refs)
+                    and all(type(ref) is str and cdp_doorbell._UI_TURN_REF.fullmatch(ref) is not None
+                            for ref in surfaces[0].prior_refs),
+                    "PROJECT_SURFACE_UNVERIFIED",
+                )
+                surface, = surfaces
+                update(document=surface.document, browser=browser, prior_refs=surface.prior_refs)
+                _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
+                _require(
+                    fresh_tab is not None and fresh_tab.page is not None and fresh_tab.document == surface.document,
+                    "TARGET_PAGE_CHANGED",
+                )
+
+                with timing("NATIVE_SEND") as (note_step, finish):
+                    outcome = adapter.dot_decision_ui(
+                        binding=request.binding,
+                        dot_url=dot_url,
+                        message=request.canonical_bytes.decode("ascii"),
+                        revalidate=guard,
+                        revalidate_connected=guard_connected,
+                        before_stage=lambda: update(
+                            native_staging=True, document=surface.document, prior_refs=surface.prior_refs,
+                        ),
+                        before_send=before_send,
+                        document=surface.document,
+                        prior_refs=surface.prior_refs,
+                        unavailable_documents=documents,
+                        reserved_payload_sha256=saved.payload_sha256,
+                        note_step=note_step,
+                        expected_dot_sha256=dot_sha256,
+                        _attached_browser=attached_browser,
+                        _owned_click=(fresh_tab, record_click),
+                    )
+                    if outcome.code == _UI_TURN_OBSERVED:
+                        _complete_project_wake(txn, packet, saved, outcome)
+                        note_step("T12_UI_FINISHED")
+                        finish("UI_TURN_OBSERVED")
+                        return Result("UI_TURN_OBSERVED", outcome.code, evidence), True
+                    status = "RETURNED"
+                    if type(outcome.code) is str:
+                        if outcome.staged and saved.phase == "SEND_RESERVED":
+                            if outcome.code in _PROJECT_NATIVE_READBACK_FAILURES:
+                                status = outcome.code
+                        elif not outcome.staged and outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES:
+                            status = outcome.code
+                    finish(status)
+                if saved.phase == "SEND_RESERVED" and not outcome.staged:
+                    update(phase="PRE_SEND")
+                return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
+                              outcome.code, evidence), True
+            finally:
+                close_ready = not click_invoked or close_deadline is not None
+                if fresh_tab is not None and attached_browser is not None and close_ready:
+                    with suppress(Exception):
+                        if close_deadline is not None:
+                            remaining = close_deadline - cdp_doorbell.time.monotonic()
+                            if remaining > 0:
+                                cdp_doorbell.time.sleep(remaining)
+                        with timing("TAB_CLOSE") as (note_step, finish):
+                            status = adapter._cleanup_project_tab(
+                                binding=request.binding, browser=attached_browser, tab=fresh_tab,
+                                revalidate=close_guard, note_step=note_step,
+                            )
+                            finish(status)
+    except Exception as exc:
+        return (
+            Result("UNKNOWN_EFFECT" if (saved is not None and saved.phase == "SEND_RESERVED") else "HOLD",
+                   _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence),
+            admitted,
+        )
+
+
 def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter,
                             packet: ContinuityPacket, saved: _ProjectReservation, guard: Callable[[], None], *,
                             selection: ProjectSelection | None = None,
@@ -13325,7 +13723,7 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
     if saved.phase != "SEND_RESERVED":
         return Result("UNKNOWN_EFFECT", "PROJECT_RECONCILIATION_UNVERIFIED", evidence, replayed=True)
     try:
-        _require(saved._withdrawn_scope is None, "PROJECT_RESERVATION_SCOPE_CHANGED")
+        _require(saved._withdrawn_scope is None and saved.dot_target_sha256 is None, "PROJECT_RESERVATION_SCOPE_CHANGED")
         if saved.selection.account_id is None and selection is not None:
             _require(selection.identity() == saved.selection.identity(), "PROJECT_RESERVATION_SCOPE_CHANGED")
         if is_pulse:
@@ -13830,6 +14228,27 @@ def _project_user_env(name: str, invalid: str, *, unreadable: RuntimeHold) -> st
 def _project_agy_user_env() -> str | None:
     failure = "PROJECT_AGY_OWNER_SELECTION_REQUIRED"
     return _project_user_env(_PROJECT_AGY_ENV, failure, unreadable=RuntimeHold(failure))
+
+
+def _dot_target_user_env() -> str | None:
+    return _project_user_env(
+        _DOT_URL_ENV, "DOT_TARGET_INVALID",
+        unreadable=RuntimeHold("DOT_TARGET_UNAVAILABLE"),
+    )
+
+
+def _read_dot_target_env() -> tuple[str | None, str | None]:
+    try:
+        raw = _dot_target_user_env()
+    except RuntimeHold as exc:
+        return None, _safe_code(exc, "DOT_TARGET_UNAVAILABLE")
+    if raw is None:
+        return None, None
+    try:
+        cdp_doorbell._validate_dot_target_url(raw)
+    except ValueError as exc:
+        return None, _safe_code(exc, "DOT_TARGET_INVALID")
+    return raw, None
 
 
 def _project_agy_consent(agy: dict) -> dict:

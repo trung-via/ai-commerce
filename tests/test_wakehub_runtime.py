@@ -23013,3 +23013,696 @@ def test_live_project_production_research_reload_observe_projection_and_monotoni
         assert len(staged_demands[1]) == 1 and staged_demands[1][0].endswith(":" + registered_sha)
 
 
+def test_dot_user_env_and_reservation_invariants(project_user_registry, monkeypatch):
+    registry, key = project_user_registry
+    fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    fake_digest = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    other_dot_url = f"https://chatgpt.com/dots/{'c' * 64}~{'d' * 32}"
+    monkeypatch.setattr(r.cdp_doorbell, "_OWNER_DOT_URL_SHA256", fake_digest)
+
+    # 1. Windows User Environment setting resolution (HKCU\Environment).
+    registry.QueryValueEx.return_value = fake_dot_url, registry.REG_SZ
+    assert r._read_dot_target_env() == (fake_dot_url, None)
+    registry.OpenKey.assert_called_once_with(registry.HKEY_CURRENT_USER, "Environment", access=registry.KEY_QUERY_VALUE)
+    registry.QueryValueEx.assert_called_once_with(key, r._DOT_URL_ENV)
+
+    registry.QueryValueEx.return_value = other_dot_url, registry.REG_SZ
+    assert r._read_dot_target_env() == (None, "DOT_TARGET_DIGEST_MISMATCH")
+
+    registry.QueryValueEx.return_value = fake_dot_url + "?q=1", registry.REG_SZ
+    assert r._read_dot_target_env() == (None, "DOT_TARGET_INVALID")
+
+    registry.QueryValueEx.return_value = fake_dot_url + "%TEMP%", registry.REG_EXPAND_SZ
+    assert r._read_dot_target_env() == (None, "DOT_TARGET_INVALID")
+
+    registry.QueryValueEx.side_effect = FileNotFoundError
+    assert r._read_dot_target_env() == (None, None)
+
+    registry.QueryValueEx.side_effect = PermissionError("fixture denied")
+    assert r._read_dot_target_env() == (None, "DOT_TARGET_UNAVAILABLE")
+
+    # 2. _ProjectReservation Dot variant & completion invariants.
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    document, payload = "a" * 64, "b" * 64
+    prior_refs = ("dot-prior-1", "dot-prior-2")
+    dot_send = r._ProjectReservation(
+        selection, "SEND_RESERVED", document=document, prior_refs=prior_refs,
+        native_staging=True, payload_sha256=payload, dot_target_sha256=fake_digest,
+    )
+    assert r._ProjectReservation.read(dot_send.record(), None) == dot_send
+    assert json.loads(dot_send.record())["dot_target_sha256"] == fake_digest
+
+    # Non-Dot reservations remain byte-identical without dot_target_sha256.
+    plain_send = r._ProjectReservation(
+        selection, "SEND_RESERVED", document=document, native_staging=True, payload_sha256=payload,
+    )
+    assert "dot_target_sha256" not in json.loads(plain_send.record())
+
+    writes = []
+    monkeypatch.setattr(r, "_write_project_wake", lambda _txn, _packet, record: writes.append(record))
+    good_obs = r.cdp_doorbell.LocalUISendResult(
+        r._UI_TURN_OBSERVED, staged=True, turn_ref="dot-fresh-1",
+        chat_url=None, dot_target_sha256=fake_digest, document=document,
+    )
+    for bad_saved, bad_obs in (
+        (dot_send, replace(good_obs, turn_ref="dot-prior-1")),  # prior ref excluded
+        (dot_send, replace(good_obs, turn_ref=r.cdp_doorbell._local_project_turn_ref(document, None, payload))),  # synthetic rejected
+        (dot_send, replace(good_obs, dot_target_sha256="f" * 64)),  # wrong target digest
+        (dot_send, replace(good_obs, dot_target_sha256=None)),  # missing target digest
+        (dot_send, replace(good_obs, document="e" * 64)),  # wrong document
+        (dot_send, replace(good_obs, chat_url=selection.project_url.removesuffix("/project") + "/c/00000000-0000-0000-0000-000000000001")),
+        (dot_send, replace(good_obs, staged=False)),
+        (dot_send, replace(good_obs, code=r._UI_TURN_RECONCILED)),
+        (plain_send, good_obs),  # Dot outcome cannot close non-Dot reservation
+    ):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_USER_TURN_UNVERIFIED$"):
+            r._complete_project_wake(None, None, bad_saved, bad_obs)
+    assert not writes
+
+    r._complete_project_wake(None, None, dot_send, good_obs)
+    final, = writes
+    assert final.phase == "UI_TURN_OBSERVED" and final.turn_ref == "dot-fresh-1" and final.chat_url is None
+    assert r._ProjectReservation.read(final.record(), None) == final
+
+    raw_final = json.loads(final.record())
+    for bad_fields, bad_chat_id in (
+        (dict(raw_final, dot_target_sha256="0" * 64), None),
+        (dict(raw_final, dot_target_sha256=None), None),
+        (dict(raw_final, turn_ref="dot-prior-2"), None),
+        (dict(raw_final, turn_ref=r.cdp_doorbell._local_project_turn_ref(document, None, payload)), None),
+        (dict(raw_final, native_staging=False), None),
+        (dict(raw_final, document=None), None),
+        (dict(raw_final, chat_url=f"https://chatgpt.com/g/{selection.project_id}/c/00000000-0000-0000-0000-000000000099"),
+         "00000000-0000-0000-0000-000000000099"),
+        (raw_final, "00000000-0000-0000-0000-000000000099"),
+        (dict(raw_final, selection={"project_id": "g-p-other", "account_id": "acct"}), None),
+    ):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+            r._ProjectReservation.read(r._continuity_json(bad_fields), bad_chat_id)
+
+    # Generic Dot reservations must never authorize PULSE or A10 paths.
+    dummy_packet = SimpleNamespace(packet_id="1" * 64, decision_id="2" * 64, execution_id="3" * 32, context="{}")
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+        r._validate_pulse_observation_for_reservation(None, dummy_packet, dot_send, {}, "0" * 64, good_obs)
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+        r._validate_a10_research_observation_for_reservation(None, dummy_packet, dot_send, {}, "0" * 64, good_obs)
+    assert r._reconcile_committed_pulse_reservation(None, SimpleNamespace(raw={"production_review": {}}), dummy_packet, dot_send) is None
+    assert r._reconcile_committed_a10_research_reservation(None, SimpleNamespace(raw={"production_research": {}}), dummy_packet, dot_send) is None
+
+
+def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_ownership(
+    flat05, tmp_path, monkeypatch,
+):
+    from ai_commerce.hostops_v3 import personal
+
+    i = flat05.i
+    doorbell = r.cdp_doorbell
+    fake_dot_url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    fake_digest = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", fake_digest)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+
+    selection = r.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
+    registration = replace(i["registration"], binding=binding)
+    scope = dict(
+        r._PROJECT_EF02_LEGACY_SELECTION,
+        not_before="2026-11-15T00:00:00Z",
+        completion_not_before="2026-12-09T00:00:00Z",
+    )
+    cfg_path = i["config_path"].with_name("dot-e2e-config.json")
+    journal_path = cfg_path.with_name("dot-e2e.sqlite3")
+    raw_cfg = {
+        "schema": "WakeHubRuntimeR1.v1",
+        "registration": asdict(registration),
+        "journal": str(journal_path),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT, "standing_ef02": scope},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity()},
+    }
+    i["save"](cfg_path, raw_cfg)
+    rt0 = r._read_runtime_config(cfg_path, i["root"])
+    browser_id = (digest([digest("dot-scope"), "desktop"]), digest("dot-proc"), 300)
+    with rt0.journal.locked(registration) as (txn, _):
+        txn.write_chrome({"scope": digest("dot-scope"), "process": digest("dot-proc"), "launch": None}, migrate=True)
+
+    monkeypatch.setattr(r, "_owned_chrome_process", lambda _p, _d: (digest("dot-proc"), 300))
+    monkeypatch.setattr(r, "_check_project_browser_generation", lambda *a, **k: 300)
+    monkeypatch.setattr(r, "_same_project_browser", lambda _a, _b: True)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _k: None)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _k: False)
+    monkeypatch.setattr(r, "_stage_project_ef02", lambda *_a, **_k: r.Result("HOLD", "PROJECT_DECISION_WAITING", "GITHUB_AUTHENTICATED"))
+
+    def admit_wf_run(run_id: int, created_at: str):
+        row = _workflow_completion_run(run_id, created_at=created_at, display_title=f"Dot Run {run_id}")
+        proof = r._extract_workflow_completed_proof(row, r._HOSTOPS_REPOSITORY_ID)
+        ident = r.SourceIdentity(r._WORKFLOW_COMPLETED, r.REPOSITORY, run_id, 1, r._HOSTOPS_REPOSITORY_ID)
+        proof_sha = digest(proof)
+        ev = r.Event("github-workflow-completed-v1:" + ident.key, proof["head_sha"], 1, proof_sha, "GITHUB_AUTHENTICATED")
+        src = r.SourceEvent(ident, proof_sha, ev)
+        scope_pin = r._project_workflow_completion_scope(registration, scope)
+        with rt0.journal.locked(registration, execution_owner=rt0.principal) as (txn, data):
+            ek = ev.key(registration)
+            data["events"][ek] = {"event": asdict(ev), "status": "PENDING", "code": r._WORKFLOW_COMPLETED_ACCEPTED,
+                                  "history": ["PENDING"], "evidence": {}}
+            data["source_identities"][ident.key] = (ek, asdict(ident))
+            txn.stage_execution_source(data, src, proof)
+            txn.write(data)
+            with txn.execution_write(decisions=True) as db:
+                eid = txn.journal._admit_execution(db, r._workflow_completion_request(ident))
+                demand = r.DecisionDemand(
+                    eid, r._WORKFLOW_COMPLETED_CONSUMER, r._WORKFLOW_COMPLETED_OBLIGATION,
+                    f"{scope_pin}:{ident.key}",
+                    (r.DecisionCoverage(ident, ek, r.ExecutionAlias("github_run_attempt", (r.REPOSITORY, run_id, 1)), proof_sha),),
+                    "DECISION_NEEDED",
+                )
+                txn.journal._record_decision_demand(db, registration, demand)
+            return demand
+
+    # Seed historical Project rows (PRE_SEND, SEND_RESERVED, completed URL-bearing, and legacy-alias original request).
+    hist_demands = [admit_wf_run(5001 + idx, f"2026-12-09T01:0{idx}:00Z") for idx in range(4)]
+    hist_chat = f"https://chatgpt.com/g/{selection.project_id}/c/00000000-0000-0000-0000-000000000503"
+    alias_sel = replace(selection, chat_route_alias=selection.project_id + "-ai-commerce")
+    alias_chat = f"https://chatgpt.com/g/{alias_sel.chat_route_alias}/c/00000000-0000-0000-0000-000000000504"
+    hist_expected_requests = []
+    with rt0.journal.locked(registration, execution_owner=rt0.principal) as (txn, _):
+        for idx, d in enumerate(hist_demands):
+            pkt = r._project_packet(txn, d)
+            if idx == 3:
+                req = r._ProjectDoorbell.for_packet(
+                    replace(registration.binding, chat_url=alias_sel.project_url),
+                    alias_sel, r._ProjectReservation.id_for(pkt, alias_sel), pkt,
+                    continuation=r._project_wake_preview(txn.connection, registration, pkt),
+                )
+            else:
+                req = r._ProjectDoorbell.compact_for_packet(
+                    replace(registration.binding, chat_url=selection.project_url),
+                    selection, r._ProjectReservation.id_for(pkt, selection), pkt,
+                    continuation=r._project_wake_preview(txn.connection, registration, pkt),
+                )
+            doc = digest(f"hist-doc-{idx}")
+            sha = r.bytes_digest(req.canonical_bytes)
+            if idx == 0:
+                row = r._ProjectReservation(selection, "PRE_SEND", document=doc, opening=True, native_staging=True,
+                                            browser=browser_id, payload_sha256=sha)
+            elif idx == 1:
+                row = r._ProjectReservation(selection, "SEND_RESERVED", document=doc, opening=True, native_staging=True,
+                                            browser=browser_id, payload_sha256=sha)
+            elif idx == 2:
+                ref = doorbell._local_project_turn_ref(doc, hist_chat, sha)
+                row = r._ProjectReservation(selection, "UI_TURN_OBSERVED", chat_url=hist_chat, document=doc,
+                                            turn_ref=ref, opening=True, native_staging=True,
+                                            browser=browser_id, payload_sha256=sha)
+            else:
+                row = r._ProjectReservation(alias_sel, "UI_TURN_OBSERVED", chat_url=alias_chat, document=doc,
+                                            turn_ref="legacy-alias-turn-1", opening=True, native_staging=True,
+                                            browser=browser_id, payload_sha256=sha)
+            r._write_project_wake(txn, pkt, row, start=True, create_table=(idx == 0))
+            hist_expected_requests.append((pkt, row, req.canonical_bytes))
+
+    with closing(sqlite3.connect(journal_path)) as db:
+        historical_snapshot = db.execute(
+            "SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) FROM project_wakes ORDER BY rowid"
+        ).fetchall()
+
+    # Fake browser with an untouched manual Dot tab + thread history shared across two newly owned tabs.
+    cdp_clock = [0.0]
+    sleeps = []
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(
+        monotonic=lambda: cdp_clock[0],
+        sleep=lambda s: (sleeps.append(s), cdp_clock.__setitem__(0, cdp_clock[0] + s)),
+    ))
+
+    context_id = "c" * 32
+    manual_target = "9" * 32
+
+    def forbidden_manual(*_a, **_k):
+        raise AssertionError("manual Dot tab must never be mutated, navigated, evaluated, or closed")
+
+    manual_tab = SimpleNamespace(
+        url=fake_dot_url, target_id=manual_target,
+        evaluate=forbidden_manual, goto=forbidden_manual, close=forbidden_manual,
+    )
+    pages = [manual_tab]
+    thread_history = ["hist-1", "hist-2"]
+    created_targets = []
+    closed_targets = []
+    click_times = []
+    close_times = []
+    sent_payloads = []
+    probed_refs_by_event = [
+        ["dot-msg-1", "dot-msg-1"],
+        # Event 2 first sees old ref & synthetic localui ref (both must be rejected), then fresh dot-msg-2.
+        ["dot-msg-1", doorbell._LOCAL_UI_REF_PREFIX + "0" * 56, "dot-msg-2", "dot-msg-2"],
+    ]
+
+    class OwnedTab:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.url = "about:blank"
+            self.target_id = f"{idx + 1:032x}"
+            self.clock = 5000.0 + idx
+            self.staged = None
+            self.clicked = False
+            self.prove_seq = list(probed_refs_by_event[idx])
+
+        def goto(self, url, *, wait_until, timeout):
+            assert url == fake_dot_url and wait_until == "domcontentloaded"
+            self.url = url
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._CHECK:
+                return "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                assert args["dotTarget"] is True and args["project"] is False
+                return list(thread_history)
+            if script == doorbell._INSERT:
+                self.staged = args["text"]
+                return True
+            if script == doorbell._READY:
+                return self.staged == args["text"]
+            if script == doorbell._PROVE:
+                assert args["dotTarget"] is True and args["url"] == fake_dot_url
+                if not self.clicked or not self.prove_seq:
+                    return False
+                return self.prove_seq.pop(0)
+            raise AssertionError("unexpected evaluate")
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert self.evaluate(script, arg) is True
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON
+
+            class SendBtn:
+                def evaluate(self, s, a):
+                    assert s == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                    return self_page.staged == a["text"]
+
+                def click(self, *, timeout):
+                    self_page.clicked = True
+                    click_times.append(cdp_clock[0])
+                    sent_payloads.append(self_page.staged)
+                    thread_history.append(f"dot-msg-{self_page.idx + 1}")
+
+            self_page = self
+            return SimpleNamespace(as_element=lambda: SendBtn())
+
+    def new_cdp_session(page):
+        info = {"type": "page", "targetId": page.target_id, "browserContextId": context_id, "url": page.url}
+        return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=pages, new_cdp_session=new_cdp_session)
+
+    def new_browser_cdp_session():
+        def send(method, params=None):
+            if method == "Target.getBrowserContexts":
+                return {"browserContextIds": []}
+            if method == "Target.getTargets":
+                return {"targetInfos": [
+                    {"targetId": p.target_id, "type": "page", "browserContextId": context_id}
+                    for p in pages
+                ]}
+            if method == "Target.createTarget":
+                assert params == {"url": "about:blank", "background": True}
+                tab = OwnedTab(len(created_targets))
+                created_targets.append(tab.target_id)
+                pages.append(tab)
+                return {"targetId": tab.target_id}
+            if method == "Target.closeTarget":
+                tid = params["targetId"]
+                assert tid != manual_target and tid in created_targets
+                closed_targets.append(tid)
+                close_times.append(cdp_clock[0])
+                pages[:] = [p for p in pages if p.target_id != tid]
+                return {"success": True}
+            raise AssertionError(method)
+
+        return SimpleNamespace(send=send, detach=lambda: None)
+
+    browser = SimpleNamespace(
+        contexts=[context], new_browser_cdp_session=new_browser_cdp_session, is_connected=lambda: True,
+    )
+    inv = SimpleNamespace(_browser=lambda _ep: nullcontext(browser))
+
+    def make_chrome():
+        rt = r._read_runtime_config(cfg_path, i["root"])
+        ch = object.__new__(r._SupervisorChrome)
+        ch.runtime = rt
+        ch.stop = lambda: False
+        ch.hostops = False
+        ch.config = {}
+        ch.sender = SimpleNamespace(adapter=SimpleNamespace(inventory=inv))
+        ch._operational_custody = lambda: None
+        ch._route_snapshot = lambda _txn: (Path("C:/local"), 1, "S-1", None, object(), "desktop")
+        return ch
+
+    owned_health = r.Result("ACK", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
+
+    # Event 1: Resolved from private Windows owner env setting.
+    d1 = admit_wf_run(6001, "2026-12-09T02:00:00Z")
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: fake_dot_url)
+    res1 = r._run_project_wake(make_chrome(), owned_health)
+    assert (res1.status, res1.code, res1.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
+    assert len(created_targets) == 1 and closed_targets == created_targets
+    assert close_times[0] - click_times[0] >= doorbell._PROJECT_USER_OBSERVE_SECONDS
+    assert manual_tab in pages and len(pages) == 1
+
+    # Event 2: Env absent -> derived from already-open manual Dot tab, opens its own newly owned tab, closes separately!
+    d2 = admit_wf_run(6002, "2026-12-09T02:05:00Z")
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: None)
+    res2 = r._run_project_wake(make_chrome(), owned_health)
+    assert (res2.status, res2.code, res2.replayed) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED, False)
+    assert len(created_targets) == 2 and closed_targets == created_targets
+    assert close_times[1] - click_times[1] >= doorbell._PROJECT_USER_OBSERVE_SECONDS
+    assert manual_tab in pages and len(pages) == 1
+
+    # Verify both Dot rows closed separately with NULL chat_id/chat_url, exact prior_refs, and NO raw URL leakage.
+    assert fake_dot_url.encode("utf-8") not in journal_path.read_bytes()
+    diag_path = journal_path.with_name(r._PROJECT_DIAGNOSTIC_NAME)
+    assert diag_path.exists() and fake_dot_url.encode("utf-8") not in diag_path.read_bytes()
+    with closing(sqlite3.connect(journal_path)) as db:
+        all_rows = db.execute(
+            "SELECT decision_id, packet_id, chat_id, CAST(record AS BLOB) FROM project_wakes ORDER BY rowid"
+        ).fetchall()
+    assert all_rows[:4] == historical_snapshot
+    assert len(all_rows) == 6
+    with closing(sqlite3.connect(journal_path)) as db:
+        for hist_pkt, hist_row, hist_bytes in hist_expected_requests:
+            assert r._project_request(db, registration, hist_pkt, hist_row).canonical_bytes == hist_bytes
+    rec1 = r._ProjectReservation.read(all_rows[4][3].decode("utf-8"), all_rows[4][2])
+    rec2 = r._ProjectReservation.read(all_rows[5][3].decode("utf-8"), all_rows[5][2])
+    assert all_rows[4][0] == d1.decision_id and all_rows[4][2] is None
+    assert all_rows[5][0] == d2.decision_id and all_rows[5][2] is None
+    assert (rec1.phase, rec1.turn_ref, rec1.prior_refs, rec1.dot_target_sha256, rec1.chat_url) == (
+        "UI_TURN_OBSERVED", "dot-msg-1", ("hist-1", "hist-2"), fake_digest, None,
+    )
+    assert (rec2.phase, rec2.turn_ref, rec2.prior_refs, rec2.dot_target_sha256, rec2.chat_url) == (
+        "UI_TURN_OBSERVED", "dot-msg-2", ("dot-msg-1", "hist-1", "hist-2"), fake_digest, None,
+    )
+    # Historical rows and new Dot rows both validate cleanly under _verify_project_journal and HostOps reader.
+    r._verify_project_journal(r._read_runtime_config(cfg_path, i["root"]), frozen_send_custody=lambda: True)
+    with closing(sqlite3.connect(journal_path)) as db:
+        section = personal._wake_journal_section("OBSERVED")
+        personal._wake_read_journal(db, r, section, [], monotonic() + 30, None)
+        assert section["unresolved"]["malformed"] == 0 and section["unresolved"]["scanned"] == 6
+
+    # Idle tick stays silent without acquiring write lock (no replay).
+    with monkeypatch.context() as idle:
+        idle.setattr(r.Journal, "locked", lambda *_a, **_k: pytest.fail("idle tick acquired lock"))
+        assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
+
+def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_post_admission_faults(
+    flat05, tmp_path, monkeypatch,
+):
+    from datetime import datetime as ReceiverTime
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.production_orchestration import LocalAuthorization, ProductionPipelineOrchestrator
+
+    i = flat05.i
+    doorbell = r.cdp_doorbell
+    fake_dot_url = f"https://chatgpt.com/dots/{'2' * 64}~{'3' * 32}"
+    fake_digest = hashlib.sha256(fake_dot_url.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", fake_digest)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    frozen_now = ReceiverTime.fromisoformat("2026-12-14T14:00:00+00:00")
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "_research_receiver_now", staticmethod(lambda: frozen_now))
+
+    selection = r.ProjectSelection(doorbell._OWNER_PROJECT_ID)
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selection.project_url)
+    registration = replace(i["registration"], binding=binding)
+    scope = dict(
+        r._PROJECT_EF02_LEGACY_SELECTION,
+        not_before="2026-11-15T00:00:00Z",
+        completion_not_before="2026-12-09T00:00:00Z",
+    )
+    auth_ref = "grant:dot-a10-isolation-v1"
+    prod_dir = tmp_path / "dot-prod"
+    a10_dir = tmp_path / "dot-a10"
+    cfg_path = i["config_path"].with_name("dot-hold-config.json")
+    journal_path = cfg_path.with_name("dot-hold.sqlite3")
+    raw_cfg = {
+        "schema": "WakeHubRuntimeR1.v1",
+        "registration": asdict(registration),
+        "journal": str(journal_path),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT, "standing_ef02": scope},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selection.identity()},
+        "production_research": {
+            "state_dir": str(prod_dir), "a10_state_dir": str(a10_dir), "authorization_ref": auth_ref,
+        },
+    }
+    i["save"](cfg_path, raw_cfg)
+    rt0 = r._read_runtime_config(cfg_path, i["root"])
+    with rt0.journal.locked(registration) as (txn, _):
+        txn.write_chrome({"scope": digest("dot-h-scope"), "process": digest("dot-h-proc"), "launch": None}, migrate=True)
+
+    monkeypatch.setattr(r, "_owned_chrome_process", lambda _p, _d: (digest("dot-h-proc"), 400))
+    monkeypatch.setattr(r, "_check_project_browser_generation", lambda *a, **k: 400)
+    monkeypatch.setattr(r, "_same_project_browser", lambda _a, _b: True)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _k: None)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda _k: False)
+    monkeypatch.setattr(r, "_stage_project_ef02", lambda *_a, **_k: r.Result("HOLD", "PROJECT_DECISION_WAITING", "GITHUB_AUTHENTICATED"))
+
+    def admit_wf_run(run_id: int):
+        row = _workflow_completion_run(run_id, created_at="2026-12-09T03:00:00Z", display_title=f"Hold Run {run_id}")
+        proof = r._extract_workflow_completed_proof(row, r._HOSTOPS_REPOSITORY_ID)
+        ident = r.SourceIdentity(r._WORKFLOW_COMPLETED, r.REPOSITORY, run_id, 1, r._HOSTOPS_REPOSITORY_ID)
+        proof_sha = digest(proof)
+        ev = r.Event("github-workflow-completed-v1:" + ident.key, proof["head_sha"], 1, proof_sha, "GITHUB_AUTHENTICATED")
+        src = r.SourceEvent(ident, proof_sha, ev)
+        scope_pin = r._project_workflow_completion_scope(registration, scope)
+        with rt0.journal.locked(registration, execution_owner=rt0.principal) as (txn, data):
+            ek = ev.key(registration)
+            data["events"][ek] = {"event": asdict(ev), "status": "PENDING", "code": r._WORKFLOW_COMPLETED_ACCEPTED,
+                                  "history": ["PENDING"], "evidence": {}}
+            data["source_identities"][ident.key] = (ek, asdict(ident))
+            txn.stage_execution_source(data, src, proof)
+            txn.write(data)
+            with txn.execution_write(decisions=True) as db:
+                eid = txn.journal._admit_execution(db, r._workflow_completion_request(ident))
+                demand = r.DecisionDemand(
+                    eid, r._WORKFLOW_COMPLETED_CONSUMER, r._WORKFLOW_COMPLETED_OBLIGATION,
+                    f"{scope_pin}:{ident.key}",
+                    (r.DecisionCoverage(ident, ek, r.ExecutionAlias("github_run_attempt", (r.REPOSITORY, run_id, 1)), proof_sha),),
+                    "DECISION_NEEDED",
+                )
+                txn.journal._record_decision_demand(db, registration, demand)
+            return demand
+
+    d1 = admit_wf_run(7001)
+    cdp_clock = [0.0]
+    monkeypatch.setattr(doorbell, "time", SimpleNamespace(
+        monotonic=lambda: cdp_clock[0],
+        sleep=lambda s: cdp_clock.__setitem__(0, cdp_clock[0] + s),
+    ))
+    context_id = "d" * 32
+    other_tab = SimpleNamespace(url="about:blank", target_id="8" * 32)
+    pages = [other_tab]
+    mode = ["empty"]  # empty | ambiguous | auth | click-timeout | ok
+    project_visits = []
+    dot_visits = []
+    closed_targets = []
+    demand_calls = []
+
+    class DynamicTab:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.url = "about:blank"
+            self.target_id = f"{idx + 10:032x}"
+            self.clock = 6000.0 + idx
+            self.staged = None
+            self.clicked = False
+
+        def goto(self, url, *, wait_until, timeout):
+            if url == selection.project_url:
+                project_visits.append(url)
+            else:
+                dot_visits.append(url)
+            self.url = url
+
+        def evaluate(self, script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return self.clock
+            if script == doorbell._CHECK:
+                return "PROJECT_AUTH_SURFACE" if mode[0] == "auth" else "READY"
+            if script == doorbell._PRE_STAGE_REFS:
+                return ["prior-1"] if args.get("dotTarget") else []
+            if script == doorbell._INSERT:
+                self.staged = args["text"]
+                return True
+            if script == doorbell._READY:
+                return self.staged == args["text"]
+            if script == doorbell._PROVE:
+                if mode[0] == "ok" and self.clicked:
+                    return f"dot-ref-{self.idx}"
+                return False
+            if script == doorbell._EXISTING_USER_TURN:
+                return doorbell._EXACT_BUBBLE_WITHOUT_REF if self.clicked else False
+            if script == doorbell._PROJECT_DRAFT_PRESENT:
+                return False
+            if script == doorbell._PROJECT_ASSISTANT_DECISION:
+                manifest = json.loads(self.staged.split("\n", 2)[1])
+                cont = manifest["continuation"]
+                return {"status": "COMPLETE", "text": json.dumps({
+                    "schema_version": "A10ResearchResult.v1",
+                    "request_sha256": cont["request_sha256"],
+                    "reservation_id": manifest["reservation_id"],
+                    "outcome": "INSUFFICIENT_EVIDENCE",
+                    "sources": [], "candidates": [], "selected_candidate_key": None,
+                    "limitations": ["Synthetic isolation check"],
+                })}
+            raise AssertionError("unexpected script")
+
+        def wait_for_function(self, script, *, arg, timeout, polling):
+            assert self.evaluate(script, arg) is True
+
+        def evaluate_handle(self, script, args):
+            assert script == doorbell._PROJECT_NATIVE_BUTTON
+
+            class Btn:
+                def evaluate(self, s, a):
+                    assert s == doorbell._PROJECT_NATIVE_BUTTON_CURRENT
+                    return self_page.staged == a["text"]
+
+                def click(self, *, timeout):
+                    self_page.clicked = True
+                    if mode[0] == "click-timeout":
+                        raise TimeoutError("ambiguous click timeout")
+
+            self_page = self
+            return SimpleNamespace(as_element=lambda: Btn())
+
+    created = []
+
+    def new_cdp_session(page):
+        info = {"type": "page", "targetId": page.target_id, "browserContextId": context_id, "url": page.url}
+        return SimpleNamespace(send=lambda _m: {"targetInfo": info}, detach=lambda: None)
+
+    context = SimpleNamespace(pages=pages, new_cdp_session=new_cdp_session)
+
+    def new_browser_cdp_session():
+        def send(method, params=None):
+            if method == "Target.getBrowserContexts":
+                return {"browserContextIds": []}
+            if method == "Target.getTargets":
+                return {"targetInfos": [
+                    {"targetId": p.target_id, "type": "page", "browserContextId": context_id}
+                    for p in pages
+                ]}
+            if method == "Target.createTarget":
+                tab = DynamicTab(len(created))
+                created.append(tab)
+                pages.append(tab)
+                return {"targetId": tab.target_id}
+            if method == "Target.closeTarget":
+                tid = params["targetId"]
+                closed_targets.append(tid)
+                pages[:] = [p for p in pages if p.target_id != tid]
+                return {"success": True}
+            raise AssertionError(method)
+
+        return SimpleNamespace(send=send, detach=lambda: None)
+
+    browser = SimpleNamespace(
+        contexts=[context], new_browser_cdp_session=new_browser_cdp_session, is_connected=lambda: True,
+    )
+    inv = SimpleNamespace(_browser=lambda _ep: nullcontext(browser))
+
+    def make_chrome():
+        rt = r._read_runtime_config(cfg_path, i["root"])
+        ch = object.__new__(r._SupervisorChrome)
+        ch.runtime = rt
+        ch.stop = lambda: False
+        ch.hostops = False
+        ch.config = {}
+        ch.sender = SimpleNamespace(adapter=SimpleNamespace(inventory=inv))
+        ch._operational_custody = lambda: None
+        ch._route_snapshot = lambda _txn: (Path("C:/local"), 1, "S-1", None, object(), "desktop")
+        ch.demand = lambda *a, **k: (demand_calls.append(k), owned_health)[1]
+        return ch
+
+    owned_health = r.Result("ACK", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
+    absent_health = r.Result("HOLD", "CHROME_ABSENT", "GITHUB_AUTHENTICATED")
+
+    # 1. Pre-admission holds: invalid env, wrong digest, absent env + closed Chrome, absent env + open Chrome missing/ambiguous Dot tab.
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: "https://chatgpt.com/dots/bad")
+    assert r._run_project_wake(make_chrome(), owned_health) == r.Result("HOLD", "DOT_TARGET_INVALID", "GITHUB_AUTHENTICATED")
+
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: f"https://chatgpt.com/dots/{'9' * 64}~{'9' * 32}")
+    assert r._run_project_wake(make_chrome(), owned_health) == r.Result("HOLD", "DOT_TARGET_DIGEST_MISMATCH", "GITHUB_AUTHENTICATED")
+
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: None)
+    assert r._run_project_wake(make_chrome(), absent_health) == r.Result("HOLD", "DOT_TARGET_NOT_FOUND", "GITHUB_AUTHENTICATED")
+    assert not demand_calls  # Did not launch Chrome when env absent and Chrome closed.
+
+    assert r._run_project_wake(make_chrome(), owned_health) == r.Result("HOLD", "DOT_TARGET_NOT_FOUND", "GITHUB_AUTHENTICATED")
+    pages.extend([SimpleNamespace(url=fake_dot_url, target_id="e" * 32), SimpleNamespace(url=fake_dot_url, target_id="f" * 32)])
+    assert r._run_project_wake(make_chrome(), owned_health) == r.Result("HOLD", "DOT_TARGET_AMBIGUOUS", "GITHUB_AUTHENTICATED")
+    pages[:] = [other_tab]
+    assert not project_visits and not dot_visits
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is None  # Still unreserved!
+
+    # 2. While generic Dot target is missing, an independent A10 research job still progresses on its existing Project route!
+    grant = LocalAuthorization(
+        journey_id="journey:" + digest("dot-a10-job")[:32], cycle_id="cyc-dot-a10", job_id="dot-a10-job",
+        source_sha=registration.source_sha, authorization_ref=auth_ref,
+        route_id="a10-m05-to-a03", scope="SOURCE_ONLY_LOCAL",
+    )
+    owner_po = ProductionPipelineOrchestrator(state_dir=prod_dir, source_sha=registration.source_sha, local_authorization=grant)
+    run_automation(
+        {
+            "schema_version": "A10ResearchRequest.v1", "job_id": "dot-a10-job", "source_sha": registration.source_sha,
+            "objective": "Independent A10 alongside missing Dot target", "market": "US", "locale": "en-US",
+            "as_of": "2026-12-14T00:00:00Z", "lookback_days": 30, "topic": None,
+        },
+        base_dir=a10_dir, source_sha=registration.source_sha, state_dir=a10_dir,
+        mode="brain-research", permissions=("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"), production=owner_po,
+    )
+    a10_res = r._run_project_wake(make_chrome(), owned_health)
+    assert a10_res.status == "BRAIN_CORRELATED"
+    assert project_visits == [selection.project_url] and not dot_visits  # A10 used Project route, generic Dot stayed unreserved!
+
+    # 3. Post-admission auth hold freezes d1 in PRE_SEND with delivery_reason, no click, no fallback, owned tab closed.
+    monkeypatch.setattr(r, "_dot_target_user_env", lambda: fake_dot_url)
+    mode[0] = "auth"
+    auth_res = r._run_project_wake(make_chrome(), owned_health)
+    assert auth_res == r.Result("HOLD", "PROJECT_AUTH_SURFACE", "GITHUB_AUTHENTICATED")
+    assert dot_visits == [fake_dot_url] and project_visits == [selection.project_url]
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw_d1, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d1.decision_id,)).fetchone()
+    saved_d1 = r._ProjectReservation.read(raw_d1, None)
+    assert saved_d1.phase == "PRE_SEND" and saved_d1.delivery_reason == ("HOLD", "PROJECT_AUTH_SURFACE")
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"  # Frozen, no replay!
+
+    # 4. Ambiguous click timeout freezes d2 in SEND_RESERVED (UNKNOWN_EFFECT), no retry/old route, independent d3 still progresses!
+    d2 = admit_wf_run(7002)
+    mode[0] = "click-timeout"
+    unk_res = r._run_project_wake(make_chrome(), owned_health)
+    assert unk_res == r.Result("UNKNOWN_EFFECT", "PROJECT_NATIVE_CLICK_TIMEOUT", "GITHUB_AUTHENTICATED")
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw_d2, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d2.decision_id,)).fetchone()
+    saved_d2 = r._ProjectReservation.read(raw_d2, None)
+    assert saved_d2.phase == "SEND_RESERVED" and saved_d2.delivery_reason == ("UNKNOWN_EFFECT", "PROJECT_NATIVE_CLICK_TIMEOUT")
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"  # Frozen, no retry!
+
+    d3 = admit_wf_run(7003)
+    mode[0] = "ok"
+    ok_res = r._run_project_wake(make_chrome(), owned_health)
+    assert (ok_res.status, ok_res.code) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED)
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw_d2_after, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d2.decision_id,)).fetchone()
+        raw_d3, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d3.decision_id,)).fetchone()
+    assert raw_d2_after == raw_d2  # Frozen row byte-identical!
+    assert r._ProjectReservation.read(raw_d3, None).phase == "UI_TURN_OBSERVED"
+    assert len(closed_targets) == len(created)
+    r._verify_project_journal(r._read_runtime_config(cfg_path, i["root"]), frozen_send_custody=lambda: True)
+
+
+
