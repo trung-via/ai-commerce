@@ -78,7 +78,10 @@ def _local(value, *, directory=False, missing=False, under=None, metadata=False)
     target = None
     # Source identity callers need the nofollow observation after the ancestor
     # guards, at this exact boundary. Other callers retain their legacy order.
-    parts = (*path.parents, path) if metadata else (path, *path.parents)
+    # Reuse these lexical ancestors within this guard only; never reuse a
+    # filesystem observation or carry a path list across custody boundaries.
+    parents = tuple(path.parents)
+    parts = (*parents, path) if metadata else (path, *parents)
     for part in parts:
         _need(not part.is_symlink() and not getattr(part, "is_junction", lambda: False)(), "PATH_LINK_DENIED")
         try:
@@ -87,14 +90,14 @@ def _local(value, *, directory=False, missing=False, under=None, metadata=False)
             continue
         _need(info.st_mode & 0o170000 != 0o120000, "PATH_LINK_DENIED")
         _need(not (getattr(info, "st_file_attributes", 0) & 0x400), "PATH_REPARSE_DENIED")
-        if part == path:
+        if part is path:
             target = info
     _need(target is not None or (missing and path.parent.is_dir()), "LOCAL_PATH_MISSING")
     if target is not None:
         _need(target.st_mode & 0o170000 == (0o040000 if directory else 0o100000),
               "LOCAL_PATH_TYPE_INVALID")
     if under is not None:
-        _need(Path(under) in path.parents, "ASSET_PATH_ESCAPE")
+        _need(Path(under) in parents, "ASSET_PATH_ESCAPE")
     return (path, target) if metadata else path
 
 
