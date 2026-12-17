@@ -23855,6 +23855,10 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             if script == (doorbell._DOT_CHECK if is_dot else doorbell._CHECK):
                 return "PROJECT_AUTH_SURFACE" if mode[0] == "auth" else "READY"
             if script == (doorbell._DOT_PRE_STAGE_REFS if is_dot else doorbell._PRE_STAGE_REFS):
+                if is_dot and mode[0] == "inventory-grew":
+                    self.inventory_reads = getattr(self, "inventory_reads", 0) + 1
+                    if self.inventory_reads > 1:
+                        return ["prior-1", "prior-2"]
                 return ["prior-1"] if is_dot else []
             if script == (doorbell._DOT_INSERT if is_dot else doorbell._INSERT):
                 if is_dot:
@@ -24128,6 +24132,23 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     assert len(closed_targets) == len(created) - 2  # All owned clean tabs closed; draft_tab & foreign_tab preserved!
     r._verify_project_journal(r._read_runtime_config(cfg_path, i["root"]), frozen_send_custody=lambda: True)
 
+    # A new, still pre-effect Dot wake must retain the precise diagnosis.
+    inv_demand = admit_wf_run(7014)
+    mode[0] = "inventory-grew"
+    blocked = r._run_project_wake(make_chrome(), owned_health)
+    assert (blocked.status, blocked.code) == ("HOLD", "DOT_INVENTORY_RECHECK_GREW")
+    assert created[-1].staged is None and not created[-1].clicked
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw_inv, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (inv_demand.decision_id,)).fetchone()
+    saved_inv = r._ProjectReservation.read(raw_inv, None)
+    assert saved_inv.phase == "PRE_SEND" and not saved_inv.native_staging
+    assert saved_inv.delivery_reason == ("HOLD", "DOT_INVENTORY_RECHECK_GREW")
+    inv_now = r.time_ns() // 1_000_000
+    inv_phase = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, inv_now)["phases"]["NATIVE_SEND"]
+    assert inv_phase["status"] == "DOT_INVENTORY_RECHECK_GREW" and inv_phase["elapsed_ms"] == {}
+    mode[0] = "ok"
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
     # 6. Typed diagnostic mutual-exclusion & phase allowlist negative checks (runner + HostOps snapshot validator).
     now_val = r.time_ns() // 1_000_000
     base_diag = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_val)
@@ -24161,6 +24182,17 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
         bad_receipt = project_diagnostic_receipt(dict(base_journal, project_diagnostic=bad_diag), now_val)
         with pytest.raises(personal.Denied, match="INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
             personal._validate_wakehub_operational_snapshot(bad_receipt)
+
+    for code in sorted(doorbell._DOT_RECHECK_INVENTORY_HOLDS):
+        inv_diag = copy.deepcopy(base_diag)
+        inv_diag["phases"]["NATIVE_SEND"] = {"observed_at_ms": now_val, "status": code, "elapsed_ms": {}}
+        assert r._valid_project_wake_diagnostic(inv_diag, now_val)
+        inv_receipt = project_diagnostic_receipt(dict(base_journal, project_diagnostic=inv_diag), now_val)
+        personal._validate_wakehub_operational_snapshot(inv_receipt)
+        inv_diag["phases"]["NATIVE_SEND"]["elapsed_ms"]["T06_INSERT_CALL"] = 1
+        assert not r._valid_project_wake_diagnostic(inv_diag, now_val)
+        with pytest.raises(personal.Denied, match="INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT"):
+            personal._validate_wakehub_operational_snapshot(inv_receipt)
 
 
 def test_a10_m00_dot_research_return_full_acceptance_and_rejections(flat05, tmp_path, monkeypatch):
