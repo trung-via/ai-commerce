@@ -3139,7 +3139,6 @@ def _r2_mint_verified_observation(monkeypatch, *, req_data: dict, decision: str,
     from ai_commerce.remote.conversation_binding import ResolvedBinding
 
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
     monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
     monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
 
@@ -4119,7 +4118,6 @@ def _m00_mint_verified_research_observation(monkeypatch, *, request_sha256: str,
     from ai_commerce.remote.conversation_binding import ResolvedBinding
 
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
     monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
     monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
 

@@ -44,6 +44,8 @@ _PROJECT_NAVIGATION_MS = 60_000
 _PROJECT_SETTLE_SECONDS = 5
 _PROJECT_READY_SECONDS = 60
 _PROJECT_SEND_READY_MS = 20_000
+# Reuse the former native settle allowance inside the readiness poll.
+_PROJECT_NATIVE_READY_GRACE_MS = 1_500
 _PROJECT_SEND_READINESS_FAILURES = frozenset({
     "DRAFT_PRESENT", "SURFACE_UNPROVEN", "SEND_BUTTON_ABSENT", "SEND_BUTTON_DISABLED",
     "SEND_BUTTON_AMBIGUOUS", "SEND_BUTTON_UNPROVEN", "TARGET_PAGE_CHANGED",
@@ -94,7 +96,6 @@ _DOT_RECHECK_INVENTORY_HOLDS = frozenset({
     "DOT_INVENTORY_RECHECK_SHRANK",
     "DOT_INVENTORY_RECHECK_REPLACED",
 })
-_PROJECT_NATIVE_SETTLE_SECONDS = 1.5
 _PROJECT_NATIVE_CLICK_MS = 10_000
 _PROJECT_USER_OBSERVE_SECONDS = 45
 _PROJECT_POLL_SECONDS = 0.1
@@ -3073,8 +3074,9 @@ class LocalChromeDoorbellAdapter:
         chat_id_for = selection.reserved_chat_id if reserved_new_chat else selection.chat_id
         if known_url is not None and (not observe or chat_id_for(known_url) is None):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
-        can_recover = (selection.direct_project and before_open is not None and capture is not None
-                       and document is None and not resume_draft and not observe and before_send is None)
+        # A valid before_open already implies capture with no pinned document.
+        can_recover = (selection.direct_project and before_open is not None
+                       and not resume_draft and not observe and before_send is None)
         direct_fresh_capture = can_recover and native_send and reserved_new_chat
         direct_fresh_surface = (
             selection.direct_project and native_send and reserved_new_chat
@@ -3894,14 +3896,11 @@ class LocalChromeDoorbellAdapter:
                     if page.evaluate(_INSERT, args) is not True:
                         return LocalUISendResult("INSERT_BLOCKED")
                     record("T06_INSERTED")
+                ready_ms = _PROJECT_SEND_READY_MS if selection.direct_project else 3000
                 if native_send:
-                    record("FIXED_SETTLE_BEGIN")
-                    time.sleep(_PROJECT_NATIVE_SETTLE_SECONDS)
-                    record("FIXED_SETTLE_RETURNED")
+                    ready_ms += _PROJECT_NATIVE_READY_GRACE_MS
                 try:
-                    page.wait_for_function(_READY, arg=args,
-                                           timeout=_PROJECT_SEND_READY_MS if selection.direct_project else 3000,
-                                           polling=100)
+                    page.wait_for_function(_READY, arg=args, timeout=ready_ms, polling=100)
                 except Exception as exc:
                     if not (native_send and selection.direct_project):
                         raise
@@ -4797,11 +4796,10 @@ class LocalChromeDoorbellAdapter:
                 else:
                     record("T06_INSERT_COMMAND_UNKNOWN")
                     return LocalUISendResult("DOT_INSERT_COMMAND_UNKNOWN", staged=False)
-                record("FIXED_SETTLE_BEGIN")
-                time.sleep(_PROJECT_NATIVE_SETTLE_SECONDS)
-                record("FIXED_SETTLE_RETURNED")
                 try:
-                    page.wait_for_function(_DOT_READY, arg=args, timeout=_PROJECT_SEND_READY_MS, polling=100)
+                    page.wait_for_function(_DOT_READY, arg=args,
+                                           timeout=_PROJECT_SEND_READY_MS + _PROJECT_NATIVE_READY_GRACE_MS,
+                                           polling=100)
                 except Exception as exc:
                     if not self._is_playwright_timeout(exc):
                         raise
