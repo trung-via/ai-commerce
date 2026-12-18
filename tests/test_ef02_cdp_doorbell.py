@@ -6134,6 +6134,8 @@ class ElementNode {
     this._hrefProp = undefined;
     for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
   }
+  get children() { return this.childNodes.filter(n => n.nodeType === 1); }
+  get lastChild() { return this.childNodes.at(-1) ?? null; }
   get id() { return this._attrs.id ?? ''; }
   set id(v) { this.setAttribute('id', v); }
   get isContentEditable() {
@@ -6284,7 +6286,8 @@ globalThis.window = {getSelection: () => ({removeAllRanges() {}, addRange() {}})
         input=json.dumps({"program": harness + program, **fixture}),
         text=True, capture_output=True, timeout=45,
     )
-    assert result.returncode == 0, (result.returncode, result.stderr[:1500])
+    if result.returncode != 0:
+        raise AssertionError(result.stderr[:1500])
     return result.stdout
 
 
@@ -8092,6 +8095,24 @@ def _make_valid_a10_research_json(request_sha256: str, reservation_id: str, *, o
     return json.dumps(payload, separators=(",", ":"))
 
 
+def test_a10_research_result_preserves_verified_vietnam_iana_timezone():
+    import json
+
+    payload = json.loads(_make_valid_a10_research_json("c" * 64, "d" * 64))
+    payload["sources"][0].update(geo="Vietnam", locale="vi-VN", timezone="Asia/Ho_Chi_Minh")
+    data = json.dumps(payload).encode("utf-8")
+    parsed, original, _ = doorbell.parse_a10_research_assistant_response(
+        data.decode("utf-8"), expected_request_sha256="c" * 64, expected_reservation_id="d" * 64,
+    )
+    assert parsed["sources"][0]["timezone"] == "Asia/Ho_Chi_Minh"
+    assert original == data
+    payload["sources"][0]["timezone"] = "NotAnArea/NotACity"
+    with pytest.raises(ValueError, match="A10_RESEARCH_RESPONSE_INVALID"):
+        doorbell.parse_a10_research_assistant_response(
+            json.dumps(payload), expected_request_sha256="c" * 64, expected_reservation_id="d" * 64,
+        )
+
+
 def test_dot_assistant_research_dom_observer_positive_and_negative_matrix():
     fake_dot_url = f"https://chatgpt.com/dots/{'7' * 64}~{'8' * 32}"
     req_sha = "c" * 64
@@ -8438,10 +8459,64 @@ for (const [label, nodes, expectedStatus] of [
 
 aOk.textEl.replaceChildren(...makeFencedNodes(validJson));
 assertEq(observe({...args, assistantMaxChars: 50}), {status: 'RESPONSE_TOO_LARGE', userRef}, 'oversize json rejected');
+
+// #2587: the real Dot presents the frozen USER guidance as inline Markdown,
+// and the exact adjacent Mark D JSON in a marked CODE block without PRE.
+s = baseSetup();
+const fence = String.fromCharCode(96).repeat(3);
+const a10Before = '[AI COMMERCE PROJECT DECISION WAKE]\n' +
+  '{"provenance":"LOCAL_PRODUCTION_A10_RESEARCH"}\n' +
+  'A10 M00 Market Research (Brain-owned): reply with a fenced json block (';
+const a10After = ') and no other prose.';
+const a10Args = {...args, text: a10Before + fence + 'json ... ' + fence + a10After};
+const setInline = marker => s.u1.textEl.replaceChildren(el('div', {}, [
+  el('p', {}, [txt(a10Before), el('span', marker ? {'data-markdown-copy': 'inline-code'} : {},
+    [txt('json ... ')], {display: 'inline'}), txt(a10After)]),
+]));
+const jsonHeader = el('div', {'data-markdown-copy': 'exclude'}, [
+  el('div', {}, [txt('json')]),
+  el('button', {type: 'button', 'aria-label': 'copy', 'data-state': 'closed'}),
+]);
+const jsonCode = el('code', {}, [txt(validJson)]);
+const jsonBlock = el('div', {'data-markdown-copy': 'code-block'}, [
+  jsonHeader, el('div', {}, [jsonCode]),
+]);
+const native = makeRow({fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  selectable: false, textNodes: [el('div', {'data-markdown-copy': 'contents'}, [jsonBlock])]});
+s.dom.messageList.appendChild(native.row);
+setInline(true);
+const prove = eval(input.prove);
+assertEq(prove(a10Args), userRef, 'native send witnesses rendered exact typed A10 USER');
+assertEq(observe(a10Args), {
+  status: 'COMPLETE', text: validJson, userRef, assistantRef: asstRef,
+  directReply: false, replyToRef: null, authorEvidence: 'DOT_MESSAGE_MARKED',
+}, 'exact adjacent Mark D JSON with native toolbar projects and stays bound');
+setInline(false);
+assertEq(observe(a10Args), {status: 'NO_USER_TURN'}, 'unmarked text is not trusted as rendered Markdown');
+setInline(true);
+assertEq(observe({...a10Args, text: a10Args.text.replace('LOCAL_PRODUCTION_A10_RESEARCH','UNRELATED')}),
+  {status: 'NO_USER_TURN'}, 'wrong typed request cannot use renderer equivalence');
+assertEq(observe({...a10Args, text: a10Args.text.replace('other prose','any other prose')}),
+  {status: 'NO_USER_TURN'}, 'another payload is not a USER witness');
+native.row.setAttribute('data-state','closed');
+assertEq(observe(a10Args), {status:'FINALITY_UNVERIFIED', userRef}, 'message state is never toolbar state');
+native.row.removeAttribute('data-state');
+const toolbarButton = jsonHeader.querySelector('button');
+toolbarButton.setAttribute('data-complete', 'false');
+assertEq(observe(a10Args), {status:'STREAMING', userRef}, 'typed incomplete flag not ignored on toolbar');
+toolbarButton.removeAttribute('data-complete');
+toolbarButton.removeAttribute('data-state');
+native.textEl.appendChild(el('p', {}, [txt('unexpected prose')]));
+assertEq(observe(a10Args), {status:'RESPONSE_INVALID', userRef}, 'prose after native JSON is not a valid return');
+native.textEl.removeChild(native.textEl.lastChild);
+jsonHeader.appendChild(el('span', {}, [txt('more than language label')]));
+assertEq(observe(a10Args), {status:'RESPONSE_INVALID', userRef}, 'unrecognized marked header does not suppress prose');
+
 """
     _run_dot_real_dom(
         program,
         observe=doorbell._DOT_ASSISTANT_RESEARCH,
+        prove=doorbell._DOT_PROVE,
         validJson=valid_json,
         args={
             **doorbell._ARGS,

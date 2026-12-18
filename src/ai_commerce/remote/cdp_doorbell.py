@@ -343,7 +343,7 @@ const dotLinkOk = (node, combined) => {
   if (prop === raw) return true;
   return /^https?:\\/\\/[^\\/\\s]+$/.test(raw) && prop === raw + '/';
 };
-const dotInlineText = (node, inLink = false, depth = 0) => {
+const dotInlineText = (node, inLink = false, depth = 0, a10Inline = false) => {
   if (depth > 8) return null;
   if (node.nodeType === 3) return node.textContent;
   if (node.nodeType !== 1) return null;
@@ -355,14 +355,23 @@ const dotInlineText = (node, inLink = false, depth = 0) => {
   if (!link && node.tagName === 'SPAN' && dotBlockDisplay(getComputedStyle(node))) return null;
   let combined = '';
   for (const child of node.childNodes) {
-    const part = dotInlineText(child, inLink || link, depth + 1);
+    const part = dotInlineText(child, inLink || link, depth + 1, a10Inline);
     if (part === null) return null;
     combined += part;
   }
   if (link && !dotLinkOk(node, combined)) return null;
+  if (a10Inline && !inLink && node.tagName === 'SPAN' &&
+      node.getAttribute('data-markdown-copy') === 'inline-code' &&
+      node.childNodes.length === 1 && node.childNodes[0].nodeType === 3 &&
+      combined === 'json ... ') {
+    // The typed Wake guidance contains one frozen Markdown example.
+    // Recover just its rendered delimiters; full payload equality still applies.
+    const fence = String.fromCharCode(96).repeat(3);
+    return fence + combined + fence;
+  }
   return combined;
 };
-const dotContainerText = (container, depth = 0) => {
+const dotContainerText = (container, depth = 0, a10Inline = false) => {
   if (depth > 8) return null;
   const nodes = [...container.childNodes];
   if (!nodes.length) return null;
@@ -386,7 +395,7 @@ const dotContainerText = (container, depth = 0) => {
         lines.push('');
         continue;
       }
-      const text = dotContainerText(block, depth + 1);
+      const text = dotContainerText(block, depth + 1, a10Inline);
       if (text === null) return null;
       lines.push(text);
     }
@@ -394,7 +403,7 @@ const dotContainerText = (container, depth = 0) => {
   }
   let combined = '';
   for (const child of nodes) {
-    const part = dotInlineText(child, false, depth + 1);
+    const part = dotInlineText(child, false, depth + 1, a10Inline);
     if (part === null) return null;
     combined += part;
   }
@@ -402,8 +411,18 @@ const dotContainerText = (container, depth = 0) => {
 };
 const dotMessageMatches = textEl => {
   if (!visibleRendered(textEl)) return false;
-  const text = dotContainerText(textEl);
-  return typeof text === 'string' && text.replace(/\\r\\n/g, '\\n') === args.text;
+  const exact = text => typeof text === 'string' && text.replace(/\\r\\n/g, '\\n') === args.text;
+  if (exact(dotContainerText(textEl))) return true;
+  // The raw prompt is still authoritative. Never strip markup or match substrings.
+  const fence = String.fromCharCode(96).repeat(3);
+  const example = '(' + fence + 'json ... ' + fence + ')';
+  return typeof args.text === 'string' &&
+    args.text.startsWith('[AI COMMERCE PROJECT DECISION WAKE]\\n') &&
+    args.text.includes('"provenance":"LOCAL_PRODUCTION_A10_RESEARCH"') &&
+    args.text.includes('A10 M00 Market Research (Brain-owned):') &&
+    args.text.split(example).length === 2 &&
+    textEl.querySelectorAll('[data-markdown-copy="inline-code"]').length === 1 &&
+    exact(dotContainerText(textEl, 0, true));
 };
 const hasAncestorInside = (el, root, sel) => {
   for (let p = el.parentElement; p && p !== root && root.contains(p); p = p.parentElement) {
@@ -1379,8 +1398,28 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
    return raw.includes(args.expectedReservationId) || raw.includes(args.expectedRequestSha256);
  };
 
+ const nativeDotJsonHeader = (block, codeEl) => {
+   if (block.tagName !== 'DIV' || block.children.length !== 2 ||
+       !visibleRendered(block) ||
+       [...block.childNodes].some(n => n.nodeType !== 1 &&
+         (n.nodeType !== 3 || n.textContent.trim() !== ''))) return null;
+   const [header, codeBox] = block.children;
+   if (header.tagName !== 'DIV' || header.getAttribute('data-markdown-copy') !== 'exclude' ||
+       !visibleRendered(header) || header.textContent.trim().toLowerCase() !== 'json' ||
+       header.querySelector('pre,code,a,input,textarea,[contenteditable],iframe,img,video,audio,object,embed') ||
+       codeBox.tagName !== 'DIV' || codeEl.parentElement !== codeBox ||
+       codeBox.children.length !== 1) return null;
+   return header;
+ };
+
  const hasUncertainStatus = row => {
    const nodes = [row, ...row.querySelectorAll('*')];
+   const nativeBlocks = [...row.querySelectorAll('.message-body [data-markdown-copy="code-block"]')];
+   const codes = nativeBlocks.length === 1 ? [...nativeBlocks[0].querySelectorAll('code')] : [];
+   const chrome = codes.length === 1 ? nativeDotJsonHeader(nativeBlocks[0], codes[0]) : null;
+   const isToolbarState = node => chrome && chrome.contains(node) &&
+     node.matches('button[type="button"][aria-label]') &&
+     ['open', 'closed'].includes(node.getAttribute('data-state'));
    for (const node of nodes) {
      if (node !== row && !visibleRendered(node)) continue;
      for (const flag of ['data-final', 'data-complete']) {
@@ -1389,6 +1428,7 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
      }
      for (const attr of DOT_STATUS_ATTRS) {
        const val = node.getAttribute(attr);
+       if (attr === 'data-state' && isToolbarState(node)) continue;
        if (val !== null && !DOT_FINAL_OK_STATES.has(val.trim().toLowerCase())) return true;
      }
    }
@@ -1411,10 +1451,10 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
    return out;
  };
 
- const nonPreTextAllowed = (root, pre) => {
+ const nonPreTextAllowed = (root, pre, dotHeader = null) => {
    const walk = (node, depth = 0) => {
      if (depth > 16) return false;
-     if (node === pre) return true;
+     if (node === pre || node === dotHeader) return true;
      if (node.nodeType === 3) {
        const trimmed = (node.textContent || '').trim();
        if (!trimmed) return true;
@@ -1474,6 +1514,8 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
    if ([...textEl.querySelectorAll('*')].some(el => (el.textContent || '').trim() !== '' && !visibleRendered(el))) {
      return {kind: 'INVALID'};
    }
+   const renderedBlocks = [...textEl.querySelectorAll('[data-markdown-copy="code-block"]')];
+   if (renderedBlocks.length > 1) return {kind: 'INVALID'};
    const pres = [...textEl.querySelectorAll('pre')];
    if (pres.length > 1) return {kind: 'INVALID'};
    let extracted = null;
@@ -1494,7 +1536,14 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
      if (codes.length > 1) return {kind: 'INVALID'};
      if (codes.length === 1) {
        const codeEl = codes[0];
-       if (!visibleRendered(codeEl) || !codeLangOk(codeEl) || !nonPreTextAllowed(textEl, codeEl)) {
+       let dotHeader = null;
+       if (renderedBlocks.length === 1) {
+         // Native Dot renders its fenced JSON without PRE; the first sibling is
+         // chrome (JSON label + copy controls), not a second message payload.
+         dotHeader = nativeDotJsonHeader(renderedBlocks[0], codeEl);
+         if (!dotHeader) return {kind: 'INVALID'};
+       }
+       if (!visibleRendered(codeEl) || !codeLangOk(codeEl) || !nonPreTextAllowed(textEl, codeEl, dotHeader)) {
          return {kind: 'INVALID'};
        }
        const rawCode = codeTextStrict(codeEl);
