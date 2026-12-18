@@ -210,6 +210,20 @@ const dotDraftText = el =>
   (typeof el.value === 'string' && el.value !== '') ? el.value : (el.textContent || '');
 const DOT_DRAFT_CHIP_SEL =
   '[data-testid*="attachment-chip" i], [data-testid*="file-preview" i], [data-testid*="file-chip" i]';
+const DOT_DRAFT_MEDIA_SEL = 'img, video, audio, object, embed, canvas';
+const dotComposerRegion = (thread, list, root) => {
+  if (!thread || !list || !root || root === thread || !thread.contains(root) ||
+      list.contains(root) || root.contains(list)) return null;
+  let region = root;
+  while (region.parentElement && region.parentElement !== thread &&
+         !region.parentElement.contains(list)) region = region.parentElement;
+  return region;
+};
+const dotComposerMedia = (region, list) =>
+  [...region.querySelectorAll(DOT_DRAFT_MEDIA_SEL),
+   ...[...(region.parentElement?.children || [])].filter(el =>
+     !list.contains(el) && !el.contains(list) && el.matches(DOT_DRAFT_MEDIA_SEL))]
+    .some(visibleRendered);
 const dotDraftAttachment = (el, list) => !list?.contains(el) &&
   (el.matches('input[type="file"]') ? !!el.files?.length : visibleRendered(el));
 const dotSurfaceFailure = (readbackOnly = false) => {
@@ -553,6 +567,8 @@ const inspect = (expectText = false, detail = false) => {
   const root = roots[0];
   if (!thread.contains(root) || root === thread || !visibleRendered(root) ||
       visible('[data-codex-composer-root]').some(el => el !== root)) return surface('COMPOSER');
+  const region = dotComposerRegion(thread, inv.list, root);
+  if (!region) return surface('COMPOSER');
   const wrap = root.closest(DOT_WRAP_SEL) || root;
   if (!thread.contains(wrap) || wrap === thread || wrap.closest('form')) return surface('COMPOSER');
   const editors = visible(DOT_EDITOR_SEL);
@@ -578,8 +594,7 @@ const inspect = (expectText = false, detail = false) => {
   }
   if ([...thread.querySelectorAll('input[type="file"], ' + DOT_DRAFT_CHIP_SEL)].some(
         el => dotDraftAttachment(el, inv.list))) return 'DRAFT_PRESENT';
-  if ([...wrap.querySelectorAll('img, video, audio, object, embed, canvas')].some(
-        el => !inv.list.contains(el) && visibleRendered(el))) return 'DRAFT_PRESENT';
+  if (dotComposerMedia(region, inv.list)) return 'DRAFT_PRESENT';
   const allVisibleSends = visible(sendSel);
   if (allVisibleSends.some(b => !root.contains(b))) return surface('SEND_CONTROL');
   const buttons = allVisibleSends.filter(visibleRendered);
@@ -1097,7 +1112,15 @@ _DOT_DRAFT_PRESENT = "(args) => { " + _DOT_GUARD + """
    (el.textContent || '') !== ''
  );
  const thread = dotThread();
- const list = dotHistoryList(thread);
+ const history = dotHistoryList(thread);
+ const roots = [...document.querySelectorAll(DOT_ROOT_SEL)];
+ // Never hide a draft inside contradictory composer/history ownership.
+ const overlaps = history && roots.some(root => history.contains(root) || root.contains(history));
+ const list = overlaps ? null : history;
+ if (list && roots.some(root => {
+       const region = dotComposerRegion(thread, list, root);
+       return region && dotComposerMedia(region, list);
+     })) return true;
  if (thread && [...thread.querySelectorAll(DOT_DRAFT_EDITOR_SEL)].some(
        el => !list?.contains(el) && dotDraftText(el) !== '')) return true;
  const hasAttachments = root =>
