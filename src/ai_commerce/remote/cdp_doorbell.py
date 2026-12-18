@@ -199,14 +199,29 @@ const dotThread = () => {
   const threads = [...document.querySelectorAll(DOT_THREAD_SEL)];
   return threads.length === 1 && visibleRendered(threads[0]) ? threads[0] : null;
 };
+const dotHistoryList = thread => {
+  if (!thread) return null;
+  const lists = [...document.querySelectorAll('.message-list')];
+  return lists.length === 1 && thread.contains(lists[0]) && visibleRendered(lists[0])
+    ? lists[0] : null;
+};
+const DOT_DRAFT_EDITOR_SEL = 'textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+const dotDraftText = el =>
+  (typeof el.value === 'string' && el.value !== '') ? el.value : (el.textContent || '');
+const DOT_DRAFT_CHIP_SEL =
+  '[data-testid*="attachment-chip" i], [data-testid*="file-preview" i], [data-testid*="file-chip" i]';
+const dotDraftAttachment = (el, list) => !list?.contains(el) &&
+  (el.matches('input[type="file"]') ? !!el.files?.length : visibleRendered(el));
 const dotSurfaceFailure = (readbackOnly = false) => {
   if (document.readyState !== 'complete') return 'NOT_READY';
   if (authBlocked()) return 'AUTH';
   const thread = dotThread();
   if (!thread) return 'THREAD';
+  const historyBusy = readbackOnly ? null : dotHistoryList(thread)?.closest('[aria-busy="true"]');
   if (!readbackOnly && (
       visible('[role="progressbar"]').some(el => thread.contains(el)) ||
-      !!thread.closest('[aria-busy="true"]'))) return 'BUSY';
+      !!thread.closest('[aria-busy="true"]') ||
+      (!!historyBusy && thread.contains(historyBusy)))) return 'BUSY';
   if (visible(
       'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'
     ).some(el => {
@@ -397,11 +412,8 @@ const hasNonUserAuthor = (row, list) =>
   hasAncestorInside(row, list, DOT_NON_USER_SEL) ||
   !!row.querySelector(DOT_NON_USER_SEL);
 const dotInventory = (thread = dotThread()) => {
-  if (!thread) return {ok: false, ambiguous: false};
-  const allLists = [...document.querySelectorAll('.message-list')];
-  if (allLists.length !== 1 || !thread.contains(allLists[0])) return {ok: false, ambiguous: false};
-  const list = allLists[0];
-  if (!visibleRendered(list)) return {ok: false, ambiguous: false};
+  const list = dotHistoryList(thread);
+  if (!list) return {ok: false, ambiguous: false};
   const allIdNodes = [...document.querySelectorAll('[data-message-id], [data-turn-id]')];
   if (allIdNodes.length > DOT_MAX_TURN_NODES) return {ok: false, ambiguous: false};
   const allRowNodes = [...document.querySelectorAll('article.message-row')];
@@ -556,21 +568,18 @@ const inspect = (expectText = false, detail = false) => {
   if (!editableComposer(box, !(expectText && nativeProjectDraft))) return surface('EDITOR_BLOCKED');
   const original = box.textContent || '';
   if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
-  const extraWrapDrafts = [...wrap.querySelectorAll('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')]
-    .filter(el => el !== box && !box.contains(el));
-  for (const el of extraWrapDrafts) {
-    const val = (typeof el.value === 'string' && el.value !== '') ? el.value : (el.textContent || '');
-    if (expectText ? (val !== '' && val !== args.text) : val !== '') return 'DRAFT_PRESENT';
+  // Draft controls may be siblings of the marked composer without a wrapper.
+  // Scope semantic controls to this thread, excluding its verified history.
+  const extraDrafts = [...thread.querySelectorAll(DOT_DRAFT_EDITOR_SEL)]
+    .filter(el => el !== box && !box.contains(el) && !inv.list.contains(el));
+  for (const el of extraDrafts) {
+    const val = dotDraftText(el);
+    if (val !== '' && !(expectText && wrap.contains(el) && val === args.text)) return 'DRAFT_PRESENT';
   }
-  if ([...wrap.querySelectorAll('input[type="file"]')].some(input => input.files && input.files.length)) {
-    return 'DRAFT_PRESENT';
-  }
-  if ([...wrap.querySelectorAll(
-        'img, video, audio, object, embed, canvas, ' +
-        '[data-testid*="attachment-chip" i], [data-testid*="file-preview" i], [data-testid*="file-chip" i]'
-      )].some(el => visibleRendered(el))) {
-    return 'DRAFT_PRESENT';
-  }
+  if ([...thread.querySelectorAll('input[type="file"], ' + DOT_DRAFT_CHIP_SEL)].some(
+        el => dotDraftAttachment(el, inv.list))) return 'DRAFT_PRESENT';
+  if ([...wrap.querySelectorAll('img, video, audio, object, embed, canvas')].some(
+        el => !inv.list.contains(el) && visibleRendered(el))) return 'DRAFT_PRESENT';
   const allVisibleSends = visible(sendSel);
   if (allVisibleSends.some(b => !root.contains(b))) return surface('SEND_CONTROL');
   const buttons = allVisibleSends.filter(visibleRendered);
@@ -1087,12 +1096,13 @@ _DOT_DRAFT_PRESENT = "(args) => { " + _DOT_GUARD + """
    (typeof el.value === 'string' && el.value !== '') ||
    (el.textContent || '') !== ''
  );
+ const thread = dotThread();
+ const list = dotHistoryList(thread);
+ if (thread && [...thread.querySelectorAll(DOT_DRAFT_EDITOR_SEL)].some(
+       el => !list?.contains(el) && dotDraftText(el) !== '')) return true;
  const hasAttachments = root =>
-   [...root.querySelectorAll('input[type="file"]')].some(input => input.files && input.files.length) ||
-   [...root.querySelectorAll(
-     'img, video, audio, object, embed, canvas, ' +
-     '[data-testid*="attachment-chip" i], [data-testid*="file-preview" i], [data-testid*="file-chip" i]'
-   )].some(visibleRendered);
+   [...root.querySelectorAll('input[type="file"], img, video, audio, object, embed, canvas, ' +
+      DOT_DRAFT_CHIP_SEL)].some(el => dotDraftAttachment(el, list));
  const scopes = [...new Set([
    ...document.querySelectorAll(DOT_WRAP_SEL),
    ...document.querySelectorAll(DOT_ROOT_SEL),
@@ -1111,10 +1121,8 @@ _DOT_DRAFT_PRESENT = "(args) => { " + _DOT_GUARD + """
      )].some(hasText)) {
    return true;
  }
- if ([...document.querySelectorAll('main input[type="file"]')].some(
-       input => input.files && input.files.length)) {
-   return true;
- }
+ if ([...document.querySelectorAll('input[type="file"], ' + DOT_DRAFT_CHIP_SEL)].some(
+       el => el.closest('main') && dotDraftAttachment(el, list))) return true;
  return false;
 }"""
 _DOT_CLEANUP_BLANK_SAFE = """(args) => {
