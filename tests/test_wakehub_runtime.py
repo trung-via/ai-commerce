@@ -21986,8 +21986,9 @@ def _make_dot_a10_cdp_inventory(monkeypatch, *, selection, dot_url, decision_res
                         return self.check_override
                     return "DRAFT_PRESENT" if (self.staged or self.has_draft) else "READY"
                 if script == r.cdp_doorbell._DOT_PRE_STAGE_REFS:
-                    if state["fail_after_capture"] and not self._capture_seen:
-                        self._capture_seen = True
+                    if state.pop("fail_before_capture", False):
+                        state["connected"] = not state["disconnect_after_capture"]
+                        raise RuntimeError("simulated transport drop before capture")
                     return [m["ref"] for m in state["room_messages"]]
                 if script == r.cdp_doorbell._DOT_INSERT:
                     self.staged = True
@@ -22831,29 +22832,46 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     assert (after_pc.status, after_pc.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
     assert (cdp_state["click_count"], cdp_state["open_count"]) == (clicks, opens_pc + 1)
 
-    # Post-admission transport drop after capture freezes PRE_SEND one-shot without auto-reopen!
-    _register_owner_job("m00-presend-freeze", "cyc-pre-frz", "Discover synthetic cable tray demand")
-    cdp_state["fail_after_capture"] = True
-    opens_r = cdp_state["open_count"]
-    clicks_r = cdp_state["click_count"]
-    closes_r = list(cdp_state["closed_targets"])
-    cap_drop = r._run_project_wake(make_chrome(), owned_health)
-    assert (cap_drop.status, cap_drop.code) == ("HOLD", "PROJECT_CDP_UNAVAILABLE")
-    assert cdp_state["open_count"] == opens_r + 1 and cdp_state["click_count"] == clicks_r
-    rec_page = cdp_state["pages"][-1]
-    assert cdp_state["closed_targets"] == (closes_r if capture_disconnect else [*closes_r, rec_page.target_id])
-    assert (rec_page in cdp_state["context"].pages) == capture_disconnect
-    with closing(sqlite3.connect(journal_path)) as db:
-        rec_row = db.execute("SELECT decision_id, packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
-    rec_saved = r._ProjectReservation.read(rec_row[3], rec_row[2])
-    assert (rec_saved.phase == "PRE_SEND" and rec_saved.opening is True and rec_saved.document is not None
-            and rec_saved.native_staging is False and rec_saved.dot_target_sha256 == fake_dot_sha
-            and rec_saved.delivery_reason == ("HOLD", "PROJECT_CDP_UNAVAILABLE"))
-    cdp_state["connected"] = True
-    # Must NOT auto-reopen on next tick!
-    after_frz = r._run_project_wake(make_chrome(), owned_health)
-    assert (after_frz.status, after_frz.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
-    assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_r + 1, clicks_r)
+    # Transport drops on either side of durable capture freeze PRE_SEND without reopening.
+    real_write_project_wake = r._write_project_wake
+
+    def write_and_arm_after_capture(txn, packet, saved, **kwargs):
+        real_write_project_wake(txn, packet, saved, **kwargs)
+        if (cdp_state["fail_after_capture"] and saved.phase == "PRE_SEND"
+                and saved.opening and saved.document is not None and not saved.native_staging
+                and saved.dot_target_sha256 == fake_dot_sha):
+            cdp_state["pages"][-1]._capture_seen = True
+
+    for after_capture in (False, True):
+        stage = "after" if after_capture else "before"
+        _register_owner_job(f"m00-presend-{stage}", f"cyc-pre-{stage}", "Discover synthetic cable tray demand")
+        cdp_state["fail_before_capture"] = not after_capture
+        cdp_state["fail_after_capture"] = after_capture
+        opens_r = cdp_state["open_count"]
+        clicks_r = cdp_state["click_count"]
+        closes_r = list(cdp_state["closed_targets"])
+        with monkeypatch.context() as capture_patch:
+            capture_patch.setattr(r, "_write_project_wake", write_and_arm_after_capture)
+            cap_drop = r._run_project_wake(make_chrome(), owned_health)
+        assert (cap_drop.status, cap_drop.code) == ("HOLD", "PROJECT_CDP_UNAVAILABLE")
+        assert not cdp_state.get("fail_before_capture") and not cdp_state["fail_after_capture"]
+        assert cdp_state["open_count"] == opens_r + 1 and cdp_state["click_count"] == clicks_r
+        rec_page = cdp_state["pages"][-1]
+        assert rec_page._capture_seen is after_capture
+        assert cdp_state["closed_targets"] == (closes_r if capture_disconnect else [*closes_r, rec_page.target_id])
+        assert (rec_page in cdp_state["context"].pages) == capture_disconnect
+        with closing(sqlite3.connect(journal_path)) as db:
+            rec_row = db.execute("SELECT decision_id, packet_id, chat_id, record FROM project_wakes ORDER BY rowid DESC LIMIT 1").fetchone()
+        rec_saved = r._ProjectReservation.read(rec_row[3], rec_row[2])
+        assert (rec_saved.phase == "PRE_SEND" and rec_saved.opening is True
+                and (rec_saved.document is not None) is after_capture
+                and rec_saved.native_staging is False and rec_saved.dot_target_sha256 == fake_dot_sha
+                and rec_saved.delivery_reason == ("HOLD", "PROJECT_CDP_UNAVAILABLE"))
+        cdp_state["connected"] = True
+        # Must NOT auto-reopen on next tick!
+        after_frz = r._run_project_wake(make_chrome(), owned_health)
+        assert (after_frz.status, after_frz.code) == ("UNKNOWN_EFFECT", "A10_RESEARCH_RESPONSE_RESERVATION_MISMATCH")
+        assert (cdp_state["open_count"], cdp_state["click_count"]) == (opens_r + 1, clicks_r)
 
     # Honest NO_SUITABLE_OPPORTUNITY witness through Dot: consumes once, no brief or A03 fabricated!
     _register_owner_job("m00-no-opp", "cyc-no-opp", "Discover synthetic saturated notebook stand")
@@ -23855,9 +23873,11 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             if script == (doorbell._DOT_CHECK if is_dot else doorbell._CHECK):
                 return "PROJECT_AUTH_SURFACE" if mode[0] == "auth" else "READY"
             if script == (doorbell._DOT_PRE_STAGE_REFS if is_dot else doorbell._PRE_STAGE_REFS):
-                if is_dot and mode[0] == "inventory-grew":
+                if is_dot and mode[0] in {"inventory-grew", "inventory-never-stable"}:
                     self.inventory_reads = getattr(self, "inventory_reads", 0) + 1
-                    if self.inventory_reads > 1:
+                    if mode[0] == "inventory-never-stable":
+                        return [f"prior-{k}" for k in range(self.inventory_reads)]
+                    if self.inventory_reads > 2:
                         return ["prior-1", "prior-2"]
                 return ["prior-1"] if is_dot else []
             if script == (doorbell._DOT_INSERT if is_dot else doorbell._INSERT):
@@ -24168,6 +24188,22 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     phase = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, observed)["phases"]["NATIVE_SEND"]
     assert phase["status"] == precheck
     assert phase["elapsed_ms"].keys() == {"T06_INSERT_CALL", "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"}
+    mode[0] = "ok"
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+
+    never_demand = admit_wf_run(7016)
+    mode[0] = "inventory-never-stable"
+    blocked = r._run_project_wake(make_chrome(), owned_health)
+    assert (blocked.status, blocked.code) == ("HOLD", "DOT_INVENTORY_PREFLIGHT_UNSTABLE")
+    assert created[-1].staged is None and not created[-1].clicked
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (never_demand.decision_id,)).fetchone()
+    saved = r._ProjectReservation.read(raw, None)
+    assert saved.phase == "PRE_SEND" and not saved.native_staging and not saved.prior_refs
+    assert saved.delivery_reason == ("HOLD", "DOT_INVENTORY_PREFLIGHT_UNSTABLE")
+    observed = r.time_ns() // 1_000_000
+    phases = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, observed)["phases"]
+    assert phases["PREFLIGHT"]["status"] == "DOT_INVENTORY_PREFLIGHT_UNSTABLE" and "NATIVE_SEND" not in phases
     mode[0] = "ok"
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 

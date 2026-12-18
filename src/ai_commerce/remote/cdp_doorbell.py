@@ -85,6 +85,9 @@ _DOT_INSERT_FAILURE_STEPS = {
 }
 _DOT_INSERT_FAILURE_CODES = frozenset(_DOT_INSERT_FAILURE_STEPS)
 _DOT_PREFLIGHT_INVENTORY_INVALID = "DOT_INVENTORY_PREFLIGHT_INVALID"
+_DOT_PREFLIGHT_INVENTORY_UNSTABLE = "DOT_INVENTORY_PREFLIGHT_UNSTABLE"
+_DOT_INVENTORY_SAMPLE_SECONDS = 0.25
+_DOT_INVENTORY_STABILITY_SAMPLES = 4  # at most 1 s of sampling sleeps
 _DOT_RECHECK_INVENTORY_HOLDS = frozenset({
     "DOT_INVENTORY_RECHECK_INVALID",
     "DOT_INVENTORY_RECHECK_GREW",
@@ -4698,16 +4701,40 @@ class LocalChromeDoorbellAdapter:
                             ready = page.evaluate(_DOT_CHECK, args)
                     if ready != "READY":
                         return map_check_hold(ready)
-                    refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
-                    if (type(refs) is not list or len(refs) > 8192
-                            or len(set(refs)) != len(refs)
-                            or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
-                                   or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in refs)):
-                        return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_INVALID)
-                    prior = tuple(sorted(refs))
-                    check_connected()
-                    if dot_witness(page) != (identity, clock):
-                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    # READY does not prove the history has finished mounting.
+                    # Before publishing any baseline, require two equal valid
+                    # samples, spaced apart, in the same exact (idle, empty) UI.
+                    # Permit only additive settling here; never forget a row
+                    # already observed. The frozen send/proof checks stay exact.
+                    previous: frozenset[str] | None = None
+                    for sample in range(_DOT_INVENTORY_STABILITY_SAMPLES + 1):
+                        if sample:
+                            time.sleep(_DOT_INVENTORY_SAMPLE_SECONDS)
+                            check_connected()
+                            if dot_witness(page) != (identity, clock):
+                                return LocalUISendResult("TARGET_PAGE_CHANGED")
+                            ready = page.evaluate(_DOT_CHECK, args)
+                            if ready != "READY":
+                                return map_check_hold(ready)
+                        refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
+                        if (type(refs) is not list or len(refs) > 8192
+                                or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
+                                       or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in refs)
+                                or len(set(refs)) != len(refs)):
+                            return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_INVALID)
+                        current = frozenset(refs)
+                        check_connected()
+                        if dot_witness(page) != (identity, clock):
+                            return LocalUISendResult("TARGET_PAGE_CHANGED")
+                        if previous is not None:
+                            if current == previous:
+                                break
+                            if not current > previous:
+                                return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_UNSTABLE)
+                        previous = current
+                    else:
+                        return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_UNSTABLE)
+                    prior = tuple(sorted(current))
                     record("T05_COMPOSER_READY")
                     capture(LocalUISurface(identity, clock, prior))
                     return LocalUISendResult("READY", dot_target_sha256=dot_sha256, document=identity)
