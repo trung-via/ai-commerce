@@ -6508,9 +6508,12 @@ assertEq(refsFn(args), false, 'stale document clock blocks refs');
 Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock}, configurable: true});
 
 document.readyState = 'interactive';
-assertEq(check(args), 'SURFACE_UNPROVEN', 'unready document rejected by check');
-assertEq(refsFn(args), false, 'unready document rejected by refs');
-assertEq(insert(args), 'DOT_INSERT_INITIAL_NOT_READY', 'unready document rejected by insert');
+const unrelatedProgress = el('div', {role: 'progressbar'});
+dom.threadMain.appendChild(unrelatedProgress);
+assertEq(check(args), 'READY', 'a ready composer and history do not depend on page-wide loading');
+assertEq(check({...args, snapshotRefs: true}), snap, 'one browser observation includes the verified refs');
+assertEq(refsFn(args), snap, 'unrelated progress does not invalidate the history');
+dom.threadMain.removeChild(unrelatedProgress);
 document.readyState = 'complete';
 
 // 4. Irrelevant layout mains are allowed; the actual Dot thread must stay unique.
@@ -6540,6 +6543,13 @@ dom.outerMain.removeChild(dupThread);
 dom.threadMain.removeAttribute('data-codex-composer-reference-drop-target');
 assertEq(check(args), 'SURFACE_UNPROVEN', 'foreign main without dot drop-target rejected');
 dom.threadMain.setAttribute('data-codex-composer-reference-drop-target', '');
+dom.threadMain.removeAttribute('class');
+const otherPane = el('div', {'data-codex-composer-root': ''}, [
+  el('div', {id: 'prompt-textarea', contenteditable: 'true'})]);
+dom.outerMain.appendChild(otherPane);
+assertEq(check(args), 'READY', 'exact Dot thread marker is enough; unrelated pane does not block');
+dom.outerMain.removeChild(otherPane);
+dom.threadMain.setAttribute('class', 'thread-pane');
 
 // 5. Out-of-container controls, missing [data-role], form/prompt-textarea, ambiguous composer containers.
 const foreignSend = el('button', {'data-testid': 'send-button'});
@@ -6548,7 +6558,7 @@ dom.markedRoot.appendChild(foreignSend);
 assertEq(check(args), 'SURFACE_UNPROVEN', 'two Send controls in the marked composer are still rejected');
 dom.markedRoot.removeChild(foreignSend);
 dom.threadMain.appendChild(foreignSend);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'visible Send outside marked composer remains a conflict');
+assertEq(check(args), 'READY', 'Send outside the marked composer is not a target');
 dom.threadMain.removeChild(foreignSend);
 
 dom.footer.removeChild(dom.sendBtn);
@@ -7144,8 +7154,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                     return "ACCOUNT_UNPROVEN"
                 if self.refs_calls and case == "preflight-duplicate-appears":
                     return "OUTBOUND_ALREADY_PRESENT"
-                return "READY"
-            if script == doorbell._DOT_PRE_STAGE_REFS:
+                if not args.get("snapshotRefs"):
+                    return "READY"
+            if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 assert args["dotTarget"] is True and args["project"] is False
                 self.refs_calls += 1
                 if case == "duplicate-prior-refs":
@@ -7216,16 +7227,18 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             raise AssertionError("unexpected script in OwnedDotPage")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert script == doorbell._DOT_READY
+            assert script == doorbell._DOT_NATIVE_BUTTON
             assert now[0] == self.inserted_at  # Start observation at insertion; no blind sleep.
             assert (timeout, polling) == (21_500, 100)
             assert "before_send" not in events and not clicks
             if case == "missing-send":
                 raise FakePlaywrightTimeoutError("send button absent")
             if case == "delayed-send":
-                assert self.evaluate(script, arg) is False
+                assert self.evaluate(doorbell._DOT_READY, arg) is False
                 now[0] += 0.3  # Simulate the DOM enabling Send during the existing wait.
-            assert self.evaluate(script, arg) is True
+            assert self.evaluate(doorbell._DOT_READY, arg) is True
+
+            return self.evaluate_handle(script, arg)
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._DOT_NATIVE_BUTTON
@@ -7654,14 +7667,21 @@ dom.editor.focus = () => { throw Error('SECRET_FOCUS_EXCEPTION'); };
 assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'focus exception classified without leaking');
 assertEq(commandCount, 0, 'focus exception executes zero commands');
 
-// 4. Composer owner swap during focus -> DOT_INSERT_FOCUS_IDENTITY_BLOCKED (0 commands).
+// 4. A cosmetic wrapper replacement is fine; a changed composer root is not.
 dom = buildTree();
 const newMarkdown = el('div', {'data-composer-markdown': ''}, [dom.makeEditor()]);
 dom.editor.addEventListener('focus', () => {
   dom.footer.replaceChildren(newMarkdown, dom.sendBtn);
 });
-assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'different markdown owner rejected');
-assertEq(commandCount, 0, 'different owner executes zero commands');
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT_REFOCUSED', 'same composer root permits one refocus after layout replacement');
+assertEq(commandCount, 1, 'layout replacement still executes exactly one insert');
+dom = buildTree();
+dom.editor.addEventListener('focus', () => {
+  const newRoot = el('div', {'data-dot-composer': ''}, [dom.makeEditor(), dom.sendBtn]);
+  dom.roleHost.replaceChildren(newRoot);
+});
+assertEq(insert(args), 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED', 'changed composer root rejected');
+assertEq(commandCount, 0, 'changed composer root executes zero commands');
 
 // 5. Focus-time doc/url/ref/generation/occlusion/auth/draft/attachment drift all rejected BEFORE write (0 commands).
 for (const [label, expectedCode, mutateOnFocus] of [
@@ -8510,9 +8530,9 @@ def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatc
                 raise AssertionError("manual tab must not be evaluated when owned tab exists")
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
-            if script == doorbell._DOT_CHECK:
+            if script == doorbell._DOT_CHECK and not args.get("snapshotRefs"):
                 return "READY"
-            if script == doorbell._DOT_PRE_STAGE_REFS:
+            if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 return [prior_ref]
             if script == doorbell._DOT_INSERT:
                 return "DOT_INSERT_STAGED_EXACT"
@@ -8526,8 +8546,8 @@ def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatc
             raise AssertionError(f"unexpected script: {script[:40]}")
 
         def wait_for_function(self, script, arg=None, timeout=None, polling=None):
-            assert script == doorbell._DOT_READY
-            return True
+            assert script == doorbell._DOT_NATIVE_BUTTON
+            return self.evaluate_handle(script, arg)
 
         def evaluate_handle(self, script, args=None):
             assert script == doorbell._DOT_NATIVE_BUTTON

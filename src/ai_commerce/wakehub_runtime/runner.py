@@ -13902,7 +13902,6 @@ def _deliver_dot_wake(
             _write_project_wake(txn, packet, initial_saved, start=True, create_table=not has_wakes)
             saved = initial_saved
             admitted = True
-            _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
             diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
 
             def timing(phase: str):
@@ -13966,7 +13965,6 @@ def _deliver_dot_wake(
                 )
                 surface, = surfaces
                 update(document=surface.document, browser=browser, prior_refs=surface.prior_refs)
-                _require(saved.document == surface.document, "PROJECT_SURFACE_UNVERIFIED")
                 _require(
                     fresh_tab is not None and fresh_tab.page is not None
                     and fresh_tab.document == surface.document
@@ -13981,9 +13979,7 @@ def _deliver_dot_wake(
                         message=request.canonical_bytes.decode("ascii"),
                         revalidate=guard,
                         revalidate_connected=guard_connected,
-                        before_stage=lambda: update(
-                            native_staging=True, document=surface.document, prior_refs=surface.prior_refs,
-                        ),
+                        before_stage=lambda: update(native_staging=True),
                         before_send=before_send,
                         document=surface.document,
                         prior_refs=surface.prior_refs,
