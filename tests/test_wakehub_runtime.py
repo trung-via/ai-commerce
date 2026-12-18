@@ -14938,7 +14938,7 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
             if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 return list(prior_refs)
             if script == doorbell._DOT_INSERT:
-                assert self.text is None and args["standbyRefs"] == expected_prior
+                assert self.text is None and args["priorRefs"] == expected_prior
                 self.text = args["text"]
                 effects.append("stage")
                 return "DOT_INSERT_STAGED_EXACT"
