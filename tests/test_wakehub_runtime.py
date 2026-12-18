@@ -12974,7 +12974,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
                 competing.evaluate = lambda *_: pytest.fail("readback examined another page")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
+            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 21_500, 100)
 
     def new_page():
         assert not events
@@ -12984,7 +12984,7 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
 
     sleeps = []
     def sleep_for(seconds):
-        assert seconds in (doorbell._PROJECT_POLL_SECONDS, doorbell._PROJECT_NATIVE_SETTLE_SECONDS)
+        assert seconds == doorbell._PROJECT_POLL_SECONDS
         sleeps.append(seconds)
 
     f.context.new_page = new_page
@@ -13058,7 +13058,6 @@ def test_activated_project_operational_wake_observes_first_send_without_replay(
     assert saved_wake() == saved and events == (
         ["load", "stage"] if readback == "click-timeout-before" else ["load", "stage", "send"])
     assert sleeps.count(doorbell._PROJECT_POLL_SECONDS) >= 2
-    assert sleeps.count(doorbell._PROJECT_NATIVE_SETTLE_SECONDS) == 1
     assert f.config.read_bytes() == config_bytes and old.draft == "owner draft"
     assert not f.visits and not f.supervisor.requests
     log = capsys.readouterr().err
@@ -14844,7 +14843,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send
             return "issue-turn" if show_user and sent == [args["text"]] else False
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
+            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 21_500, 100)
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._PROJECT_NATIVE_BUTTON and args["text"] == self.text
@@ -14950,7 +14949,7 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
             return fresh_ref if sent == [args["text"]] else False
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert (script, arg["text"], timeout, polling) == (doorbell._DOT_READY, self.text, 20_000, 100)
+            assert (script, arg["text"], timeout, polling) == (doorbell._DOT_READY, self.text, 21_500, 100)
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._DOT_NATIVE_BUTTON and args["text"] == self.text
@@ -18812,7 +18811,7 @@ def test_direct_project_native_click_progresses_beside_twenty_three_historical_u
             raise FakePlaywrightError("ElementHandle.click: Element is not attached to the DOM")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 20_000, 100)
+            assert (script, arg["text"], timeout, polling) == (doorbell._READY, self.text, 21_500, 100)
 
     def new_page():
         fresh = FreshPage()
@@ -20763,7 +20762,6 @@ def _r2_build_real_r1_wait_brain(tmp_path, monkeypatch, *, state_dir: Path, jour
 def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
     """Deterministic in-memory CDP browser inventory supporting fresh tabs, send, assistant reply, and close."""
     monkeypatch.setattr(r.cdp_doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
     monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_POLL_SECONDS", 0)
     monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
 
@@ -21880,7 +21878,6 @@ def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_pat
 def _make_dot_a10_cdp_inventory(monkeypatch, *, selection, dot_url, decision_responder, pulse_responder=None):
     """Deterministic in-memory CDP browser inventory supporting shared Dot room + Project tabs."""
     monkeypatch.setattr(r.cdp_doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
     monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_POLL_SECONDS", 0)
     monkeypatch.setattr(r.cdp_doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
 

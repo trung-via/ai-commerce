@@ -1930,7 +1930,7 @@ console.log(JSON.stringify(eval(input.script)(args)));
             return True
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert timeout == doorbell._PROJECT_SEND_READY_MS and polling == 100
+            assert timeout == 21_500 and polling == 100
             assert script == doorbell._READY and self.evaluate(script, arg)
             if fault == "wait-error":
                 raise RuntimeError("private DOM error")
@@ -2035,15 +2035,15 @@ console.log(JSON.stringify(eval(input.script)(args)));
         ).hexdigest()[:56]
         assert outcome.turn_ref == "localui-" + commitment
         assert steps.count("T10_EXACT_USER") == 1
-        assert reads == ([1500, 1600, 1700, 1800] if fault == "delayed-bubble" else [1500, 1600])
+        assert reads == ([0, 100, 200, 300] if fault == "delayed-bubble" else [0, 100])
         assert targets[-4:] == [reads[-2]] * 2 + [reads[-1]] * 2
     else:
         assert outcome.turn_ref is None
         assert not {"T10_EXACT_USER", "T12_UI_FINISHED"}.intersection(steps)
     if code == "PROJECT_USER_TURN_UNVERIFIED":
-        assert elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
+        assert elapsed_ms == doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
     if fault == "changed-ref-after-gap":
-        assert reads == [1500, 1600, 1700]
+        assert reads == [0, 100, 200]
     if fault == "encoded-route":
         historical_args = {**doorbell._ARGS, **selection.page_witness(), "project": True, "priorRefs": [],
                            "reservedNewChat": True, "documentClock": 100, "text": message,
@@ -2170,7 +2170,7 @@ def test_project_native_click_budget_classification_and_post_click_readback(
             raise AssertionError(f"unexpected script: {script}")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert timeout == doorbell._PROJECT_SEND_READY_MS and polling == 100
+            assert timeout == 21_500 and polling == 100
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._PROJECT_NATIVE_BUTTON
@@ -2296,11 +2296,11 @@ def test_project_native_click_budget_classification_and_post_click_readback(
     assert secret_url not in outcome.code
     assert calls == ["stage", "insert", "reserve", "click"]
     assert connections == ([] if ownership else [BIND.cdp_endpoint])
-    assert deadlines == ([46.5] if ownership else [])
+    assert deadlines == ([45.0] if ownership else [])
     if case in {"fresh-deadline", "fresh-slow-click"}:
-        assert reads and elapsed_ms == 46_500
+        assert reads and elapsed_ms == 45_000
     if case == "fresh-delayed-user":
-        assert elapsed_ms == 1700
+        assert elapsed_ms == 200
     if case == "fresh-conflict":
         assert len(reads) == 2
     click_markers = [s for s in steps if s in (
@@ -2316,15 +2316,15 @@ def test_project_native_click_budget_classification_and_post_click_readback(
         assert steps.count("T10_EXACT_USER") == 1
         assert len(reads) == (3 if case == "fresh-delayed-user" else 2)
         if case == "slow-return":
-            assert elapsed_ms == 1500 + 5000 + 100
+            assert elapsed_ms == 5000 + 100
     else:
         assert (outcome.chat_url, outcome.turn_ref) == (None, None)
         assert "T10_EXACT_USER" not in steps
     if case in ("disconnected", "disconnected-on-timeout"):
-        assert not reads and elapsed_ms == 1500
+        assert not reads and elapsed_ms == 0
     if case in ("builtin-timeout-before", "pw-timeout-before", "detached-no-user", "error-after-auth-surface",
                 "non-pw-detached-text", "nonbool-connected-no-user"):
-        assert reads and elapsed_ms == 1500 + doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
+        assert reads and elapsed_ms == doorbell._PROJECT_USER_OBSERVE_SECONDS * 1000
 
 
 def _run_doorbell_dom(program, **fixture):
@@ -5473,7 +5473,6 @@ def test_authenticated_bridge_returns_only_concrete_phase_correct_rejections(
 def _make_pulse_dom_browser(monkeypatch, *, selection, chat_url, message, assistant_sequence):
     """Deterministic fake CDP browser exercising LocalChromeDoorbellAdapter.project_decision_ui."""
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0)
     monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0)
     monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.05)
 
@@ -6996,7 +6995,7 @@ location.href = prevUrl;
     "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
     "insert-rejected", "insert-unknown", "insert-readback",
     "insert-raw-boolean", "insert-exception", "insert-disconnected",
-    "missing-send", "send-blocked",
+    "missing-send", "delayed-send", "send-blocked",
     "multi-context", "unavailable-document", "click-timeout",
 ])
 def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservation(monkeypatch, case):
@@ -7109,10 +7108,12 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                     connected[0] = False
                     raise ConnectionError("synthetic disconnect")
                 self.staged_text = args["text"]
+                self.inserted_at = now[0]
                 events.append("insert")
                 return "DOT_INSERT_STAGED_EXACT_REFOCUSED" if case == "ok-refocused" else "DOT_INSERT_STAGED_EXACT"
             if script == doorbell._DOT_READY:
-                return case != "missing-send" and self.staged_text == args["text"]
+                return (case != "missing-send" and self.staged_text == args["text"]
+                        and (case != "delayed-send" or now[0] > self.inserted_at))
             if script == doorbell._DOT_NATIVE_READY_STATUS:
                 return "SEND_BUTTON_ABSENT"
             if script == doorbell._DOT_PROVE:
@@ -7136,8 +7137,15 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             raise AssertionError("unexpected script in OwnedDotPage")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
+            assert script == doorbell._DOT_READY
+            assert now[0] == self.inserted_at  # Start observation at insertion; no blind sleep.
+            assert (timeout, polling) == (21_500, 100)
+            assert "before_send" not in events and not clicks
             if case == "missing-send":
                 raise FakePlaywrightTimeoutError("send button absent")
+            if case == "delayed-send":
+                assert self.evaluate(script, arg) is False
+                now[0] += 0.3  # Simulate the DOM enabling Send during the existing wait.
             assert self.evaluate(script, arg) is True
 
         def evaluate_handle(self, script, args):
@@ -7281,7 +7289,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     elif case == "send-blocked":
         assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
         assert not clicks and "before_send" in events and "T08_CLICK_CALL" not in send_steps
-    elif case in ("ok", "ok-refocused", "non-contiguous-polls", "preflight-grows-then-stable"):
+    elif case in ("ok", "ok-refocused", "non-contiguous-polls", "preflight-grows-then-stable", "delayed-send"):
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
         assert send_res.staged is True and send_res.chat_url is None
         assert send_res.turn_ref == fresh_ref
@@ -8340,7 +8348,6 @@ assertEq(observe({...args, assistantMaxChars: 50}), {status: 'RESPONSE_TOO_LARGE
 
 def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatch):
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
-    monkeypatch.setattr(doorbell, "_PROJECT_NATIVE_SETTLE_SECONDS", 0.0)
     monkeypatch.setattr(doorbell, "_PROJECT_POLL_SECONDS", 0.0)
     monkeypatch.setattr(doorbell, "_PROJECT_USER_OBSERVE_SECONDS", 0.2)
 
