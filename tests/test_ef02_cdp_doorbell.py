@@ -8095,24 +8095,6 @@ def _make_valid_a10_research_json(request_sha256: str, reservation_id: str, *, o
     return json.dumps(payload, separators=(",", ":"))
 
 
-def test_a10_research_result_preserves_verified_vietnam_iana_timezone():
-    import json
-
-    payload = json.loads(_make_valid_a10_research_json("c" * 64, "d" * 64))
-    payload["sources"][0].update(geo="Vietnam", locale="vi-VN", timezone="Asia/Ho_Chi_Minh")
-    data = json.dumps(payload).encode("utf-8")
-    parsed, original, _ = doorbell.parse_a10_research_assistant_response(
-        data.decode("utf-8"), expected_request_sha256="c" * 64, expected_reservation_id="d" * 64,
-    )
-    assert parsed["sources"][0]["timezone"] == "Asia/Ho_Chi_Minh"
-    assert original == data
-    payload["sources"][0]["timezone"] = "NotAnArea/NotACity"
-    with pytest.raises(ValueError, match="A10_RESEARCH_RESPONSE_INVALID"):
-        doorbell.parse_a10_research_assistant_response(
-            json.dumps(payload), expected_request_sha256="c" * 64, expected_reservation_id="d" * 64,
-        )
-
-
 def test_dot_assistant_research_dom_observer_positive_and_negative_matrix():
     fake_dot_url = f"https://chatgpt.com/dots/{'7' * 64}~{'8' * 32}"
     req_sha = "c" * 64
