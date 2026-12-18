@@ -6513,21 +6513,21 @@ assertEq(refsFn(args), false, 'unready document rejected by refs');
 assertEq(insert(args), 'DOT_INSERT_INITIAL_NOT_READY', 'unready document rejected by insert');
 document.readyState = 'complete';
 
-// 4. Nested main topology & ambiguity guards (never globally relax main count).
+// 4. Irrelevant layout mains are allowed; the actual Dot thread must stay unique.
 const siblingMain = el('main', {class: 'foreign-sibling'});
 body.appendChild(siblingMain);
-assertEq(check(args), 'SURFACE_UNPROVEN', '3 visible mains rejected');
+assertEq(check(args), 'READY', 'unrelated layout main does not block the Dot thread');
 body.removeChild(siblingMain);
 
 body.removeChild(dom.outerMain);
 body.appendChild(dom.threadMain);
 body.appendChild(siblingMain);
-assertEq(check(args), 'SURFACE_UNPROVEN', '2 sibling non-nested mains rejected');
+assertEq(check(args), 'READY', 'unrelated sibling main does not block the Dot thread');
 body.removeChild(siblingMain);
 assertEq(check(args), 'READY', '1 visible unique thread main accepted');
 const nestedChildMain = el('main', {class: 'unexpected-inner'});
 dom.threadMain.appendChild(nestedChildMain);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'inverted nested main inside thread rejected');
+assertEq(check(args), 'READY', 'non-thread nested main is incidental layout');
 dom.threadMain.removeChild(nestedChildMain);
 dom.outerMain.replaceChildren(dom.threadMain);
 body.replaceChildren(dom.outerMain);
@@ -6545,11 +6545,14 @@ dom.threadMain.setAttribute('data-codex-composer-reference-drop-target', '');
 const foreignSend = el('button', {'data-testid': 'send-button'});
 foreignSend.disabled = true;
 dom.markedRoot.appendChild(foreignSend);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'send button outside footer rejected');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'two Send controls in the marked composer are still rejected');
 dom.markedRoot.removeChild(foreignSend);
+dom.threadMain.appendChild(foreignSend);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'visible Send outside marked composer remains a conflict');
+dom.threadMain.removeChild(foreignSend);
 
 dom.footer.removeChild(dom.sendBtn);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'missing send button on preflight rejected');
+assertEq(check(args), 'READY', 'no need for Send to be rendered before staging text');
 dom.footer.appendChild(dom.sendBtn);
 
 const divSend = el('div', {'data-testid': 'send-button'});
@@ -6558,12 +6561,28 @@ assertEq(check(args), 'SURFACE_UNPROVEN', 'non-button send control rejected');
 dom.footer.replaceChildren(dom.markdown, dom.sendBtn);
 
 dom.roleHost.removeAttribute('data-role');
-assertEq(check(args), 'SURFACE_UNPROVEN', 'missing [data-role] between wrap and root rejected');
+assertEq(check(args), 'READY', 'unrelated layout role is optional');
 dom.roleHost.setAttribute('data-role', 'composer-host');
+
+dom.footer.removeAttribute('data-composer-footer-responsive');
+dom.markdown.removeAttribute('data-composer-markdown');
+dom.composerWrap.removeAttribute('class');
+dom.markedRoot.removeAttribute('data-codex-composer-root');
+const toast = el('div', {role: 'alert'}, [txt('Non-modal notice')]);
+const sideFrame = el('iframe');
+dom.outerMain.appendChild(toast);
+dom.outerMain.appendChild(sideFrame);
+assertEq(check(args), 'READY', 'one marked Dot composer without decoration accepts input');
+dom.outerMain.removeChild(toast);
+dom.outerMain.removeChild(sideFrame);
+dom.composerWrap.setAttribute('class', 'composer-wrap');
+dom.footer.setAttribute('data-composer-footer-responsive', '');
+dom.markdown.setAttribute('data-composer-markdown', '');
+dom.markedRoot.setAttribute('data-codex-composer-root', '');
 
 const dupWrap = el('div', {class: 'composer-wrap'});
 dom.threadMain.appendChild(dupWrap);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous .composer-wrap rejected');
+assertEq(check(args), 'READY', 'empty layout wrapper is not another composer');
 dom.threadMain.removeChild(dupWrap);
 
 const dupRoot = el('div', {'data-codex-composer-root': '', 'data-dot-composer': ''});
@@ -6573,11 +6592,11 @@ dom.roleHost.removeChild(dupRoot);
 
 const dupFooter = el('div', {'data-composer-footer-responsive': '', 'data-composer-rows': '1'});
 dom.markedRoot.appendChild(dupFooter);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous composer footer rejected');
+assertEq(check(args), 'READY', 'extra empty layout footer is not another Send control');
 dom.markedRoot.removeChild(dupFooter);
 
 dom.footer.appendChild(dom.editor);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'editor outside [data-composer-markdown] rejected');
+assertEq(check(args), 'READY', 'editor mounted directly in the marked composer works');
 dom.markdown.appendChild(dom.editor);
 
 const badForm = el('form');

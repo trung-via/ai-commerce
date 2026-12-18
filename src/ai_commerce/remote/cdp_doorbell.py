@@ -134,7 +134,8 @@ def _dot_guard_script() -> str:
     return """
 const DOT_THREAD_SEL = 'main.thread-pane[data-codex-composer-reference-drop-target]';
 const DOT_WRAP_SEL = '.composer-wrap';
-const DOT_ROOT_SEL = '[data-codex-composer-root][data-dot-composer]';
+const DOT_ROOT_SEL = '[data-dot-composer]';
+// These layout selectors are used only to detect drafts before closing an owned tab.
 const DOT_FOOTER_SEL = '[data-composer-footer-responsive][data-composer-rows]';
 const DOT_MARKDOWN_SEL = '[data-composer-markdown]';
 const DOT_EDITOR_SEL = 'div[contenteditable="true"][role="textbox"][aria-multiline="true"]';
@@ -195,17 +196,8 @@ const verificationSelector = 'input[autocomplete="one-time-code"], input[type="p
 const authBlocked = () => visible(args.login).length || visible(args.work).length ||
   visible(verificationSelector).length;
 const dotThread = () => {
-  const visibleMains = visible('main');
-  if (visibleMains.length !== 1 && visibleMains.length !== 2) return null;
-  const allThreads = [...document.querySelectorAll(DOT_THREAD_SEL)];
-  if (allThreads.length !== 1) return null;
-  const thread = allThreads[0];
-  if (!visibleMains.includes(thread) || !visibleRendered(thread)) return null;
-  if (visibleMains.length === 2) {
-    const outer = visibleMains.find(el => el !== thread);
-    if (!outer || outer === thread || !outer.contains(thread) || !visibleRendered(outer)) return null;
-  }
-  return thread;
+  const threads = [...document.querySelectorAll(DOT_THREAD_SEL)];
+  return threads.length === 1 && visibleRendered(threads[0]) ? threads[0] : null;
 };
 const dotSurfaceFailure = (readbackOnly = false) => {
   if (document.readyState !== 'complete') return 'NOT_READY';
@@ -213,10 +205,10 @@ const dotSurfaceFailure = (readbackOnly = false) => {
   const thread = dotThread();
   if (!thread) return 'THREAD';
   if (!readbackOnly && (
-      visible('main[aria-busy="true"], main [role="progressbar"]').length ||
+      visible('[role="progressbar"]').some(el => thread.contains(el)) ||
       !!thread.closest('[aria-busy="true"]'))) return 'BUSY';
   if (visible(
-      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="alert"], iframe'
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'
     ).some(el => {
       const rect = el.getBoundingClientRect();
       return rect.width > 1 && rect.height > 1 && opaqueEnough(el) &&
@@ -542,40 +534,20 @@ const inspect = (expectText = false, detail = false) => {
   if (!thread) return surface('THREAD');
   const inv = dotInventory(thread);
   if (!inv.ok) return surface('INVENTORY_INVALID');
-  const wraps = visible(DOT_WRAP_SEL);
-  if (wraps.length !== 1) return surface('COMPOSER');
-  const wrap = wraps[0];
-  if (!thread.contains(wrap) || wrap === thread || !visibleRendered(wrap) ||
-      wrap.querySelector(DOT_WRAP_SEL)) return surface('COMPOSER');
+  // The exact Dot and its unique marked composer own the controls. Responsive
+  // wrapper, footer and editor decoration are not required for a usable composer.
   const roots = visible(DOT_ROOT_SEL);
-  const allCodexRoots = visible('[data-codex-composer-root]');
-  const allDotComposers = visible('[data-dot-composer]');
-  if (roots.length !== 1 || allCodexRoots.length !== 1 || allDotComposers.length !== 1 ||
-      allCodexRoots[0] !== roots[0] || allDotComposers[0] !== roots[0]) return surface('COMPOSER');
+  if (roots.length !== 1) return surface('COMPOSER');
   const root = roots[0];
-  if (!wrap.contains(root) || root === wrap || !visibleRendered(root)) return surface('COMPOSER');
-  let hasRoleBetween = false;
-  for (let p = root.parentElement; p && p !== wrap; p = p.parentElement) {
-    if (p.matches('[data-role]')) { hasRoleBetween = true; break; }
-  }
-  if (!hasRoleBetween) return surface('COMPOSER');
-  const footers = visible(DOT_FOOTER_SEL);
-  const allRespFooters = visible('[data-composer-footer-responsive]');
-  if (footers.length !== 1 || allRespFooters.length !== 1 || allRespFooters[0] !== footers[0]) {
-    return surface('COMPOSER');
-  }
-  const footer = footers[0];
-  if (!root.contains(footer) || footer === root || !visibleRendered(footer)) return surface('COMPOSER');
-  const markdowns = visible(DOT_MARKDOWN_SEL);
-  if (markdowns.length !== 1) return surface('COMPOSER');
-  const markdown = markdowns[0];
-  if (!footer.contains(markdown) || markdown === footer || !visibleRendered(markdown)) return surface('COMPOSER');
+  if (!thread.contains(root) || root === thread || !visibleRendered(root) ||
+      visible('[data-codex-composer-root]').some(el => el !== root)) return surface('COMPOSER');
+  const wrap = root.closest(DOT_WRAP_SEL) || root;
+  if (!thread.contains(wrap) || wrap === thread || wrap.closest('form')) return surface('COMPOSER');
   const editors = visible(DOT_EDITOR_SEL);
   if (editors.length !== 1) return surface('EDITOR_COUNT');
   const box = editors[0];
-  if (box.tagName !== 'DIV' || box.id === 'prompt-textarea' ||
-      !markdown.contains(box) || !footer.contains(box) ||
-      box.closest('form') || wrap.closest('form')) return surface('COMPOSER');
+  if (box.id === 'prompt-textarea' || box === root || !root.contains(box) ||
+      box.closest('form')) return surface('COMPOSER');
   if (visible('#prompt-textarea').length) return surface('COMPOSER');
   const otherEditables = visible('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], textarea')
     .filter(el => el !== box && (wrap.contains(el) || thread.contains(el)));
@@ -600,20 +572,15 @@ const inspect = (expectText = false, detail = false) => {
     return 'DRAFT_PRESENT';
   }
   const allVisibleSends = visible(sendSel);
-  if (allVisibleSends.some(b => !footer.contains(b))) return surface('SEND_CONTROL');
-  const buttons = [...footer.querySelectorAll(sendSel)].filter(b => {
-    if (!b.getClientRects().length || b.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
-    const s = getComputedStyle(b);
-    return !!s && s.visibility === 'visible' && s.display !== 'none';
-  });
+  if (allVisibleSends.some(b => !root.contains(b))) return surface('SEND_CONTROL');
+  const buttons = allVisibleSends.filter(visibleRendered);
   if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : surface('SEND_CONTROL');
-  if (!expectText) {
-    if (buttons.length !== 1) return surface('SEND_CONTROL');
+  if (!expectText && buttons.length) {
     const button = buttons[0];
     if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return surface('SEND_CONTROL');
     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') return 'DRAFT_PRESENT';
   }
-  return {box, buttons, thread, wrap, root, footer, markdown};
+  return {box, buttons, thread, wrap, root, editorHost: box.parentElement};
 };
 const readyProjectSend = () => {
   const result = inspect(true);
@@ -958,7 +925,7 @@ def _dot_insert_body() -> str:
     return """
  const sameComposerOwner = (a, b) =>
    !!a && !!b && a.thread === b.thread && a.wrap === b.wrap &&
-   a.root === b.root && a.footer === b.footer && a.markdown === b.markdown;
+   a.root === b.root && a.editorHost === b.editorHost;
  // Only these fixed probe outcomes leave the browser; no DOM text, IDs or URLs.
  const stopped = (phase, observed) => {
    if (observed === 'DRAFT_PRESENT') return 'DOT_INSERT_UNEXPECTED_DRAFT';
