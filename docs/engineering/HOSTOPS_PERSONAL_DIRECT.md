@@ -10,9 +10,13 @@ The trusted `.github/workflows/issue-ingress.yml` is the only issue ingress. It 
 
 **READ:** On 2026-11-05 the Human granted standing approval for safe operational READ diagnostics. No recurring Human approval is required for each safe READ. An authenticated GitHub connector creates an owner-authored Issue titled `[HOSTOPS READ] <purpose>` with an exact JSON body; its opening triggers one Windows operation. READ operations support `inventory`, `runner_runtime_inventory` (strictly three predefined AI Commerce runner names, Task Scheduler state, hidden-launcher presence and listener process/session counts, plus total and unidentified listener count), `cdp_9333_status` (fixed loopback TCP owner/session and DevTools version metadata, no chat access, no Wake), `git_snapshot` (HEAD, branch, count of tracked changes only), `tracked_paths` (up to 50 public git-tracked paths), `read_text` (max 8 KiB, committed and unchanged public source/docs), and `file_digest` (SHA-256/size only for approved scratch/local-note files). Untracked names, changed file content, secrets and credential files are not sent to a public Issue. Standing consent does not authorize public disclosure of private data or any WRITE.
 
-**WRITE:** ChatGPT creates a public Issue titled `[HOSTOPS WRITE] <purpose>` containing the exact target and non-sensitive text. Merely opening it NEVER executes the write. The Human opens this Issue in the ordinary GitHub UI and types **exactly** `APPROVE WRITE #N` (N is the Issue number) as a new comment. The dedicated workflow admits this one owner-comment event, then creates **one new** `hostops-personal-*.txt|md|json` file, <=2048 UTF-8 bytes, in either the existing scratch root `C:\TOOL\AI-Commerce-HostOps-Approved` (`root_id=scratch`) or the existing ignored worktree notes directory `C:\TOOL\ai-commerce\.local` (`root_id=workspace_notes`). A missing directory produces HOLD; no directory auto-creation, overwrite, source edit or arbitrary command. No overwrite, delete or arbitrary PowerShell. Success returns SHA256/size; ambiguous effect returns HOLD and must be checked on disk before attempting a different request.
+**WRITE:** ChatGPT creates a public Issue titled `[HOSTOPS WRITE] <purpose>` containing the exact target and non-sensitive text. Merely opening it NEVER executes the write. The authenticated repository owner posts **exactly** `APPROVE WRITE #N` (N is the Issue number) as a new comment. The Human may post personally, or Brain may submit the delegated owner comment through the authenticated connector when the scoped delegation below applies. For `create_text`, the dedicated workflow admits this one owner-comment event, then creates **one new** `hostops-personal-*.txt|md|json` file, <=2048 UTF-8 bytes, in either the existing scratch root `C:\TOOL\AI-Commerce-HostOps-Approved` (`root_id=scratch`) or the existing ignored worktree notes directory `C:\TOOL\ai-commerce\.local` (`root_id=workspace_notes`). A missing directory produces HOLD; no directory auto-creation, overwrite, source edit or arbitrary command. No overwrite, delete or arbitrary PowerShell. Success returns SHA256/size; ambiguous effect returns HOLD and must be checked on disk before attempting a different request.
 
-**The owner GitHub account can also be used by ChatGPT's connector:** this confirmation is a simple operational workflow, not cryptographically independent Human authentication. ChatGPT must **never create its own WRITE approval comment**. If strong separation becomes necessary later, a separate non-connector approval factor would be needed; do not misrepresent owner comments as such.
+**Delegated approval for bounded Personal HostOps WRITE (owner decision, 2026-12-18).** Under the [standing HostOps grant](https://github.com/trung-via/ai-commerce/issues/993#issuecomment-7684565917) and [post-merge integration grant](https://github.com/trung-via/ai-commerce/issues/993#issuecomment-7716892286), Brain may submit the exact owner comment through the authenticated owner connector for an already-authorized objective using `git_sync_main` or `deploy_wakehub_supervisor` to update the existing Supervisor with its existing configuration. This is delegated authority, not self-authorization or proof that the Human personally typed the comment. Other WRITE operations still require the Human to post personally unless separately delegated under their own current contract.
+
+Before posting, independently verify the live repository, original grant and exact operation; bind the Issue, immutable parameters, current source and intended target; verify prerequisites and reconcile existing approval, run, receipt and possible effects. For an upgrade, verify that exact sync completed and current main and the clean Windows checkout match the target. A later restriction, revocation, source drift, missing proof or ambiguous effect blocks the affected write; do not reuse an old approval, retry an ambiguous submission, switch transport to evade a restriction, or create a duplicate. After posting once, read back the owner comment and verify the matching run and independent native effect. This does not authorize arbitrary shell, enrollment or target changes, Chrome restart/rebind, queue mutation, Wake tests or replay, publication or spend.
+
+The owner account may be shared by the Human and authenticated connector. The GitHub-owner-comment check remains required and is not a cryptographically independent Human signature. Record delegated connector provenance when available; do not substitute it when a particular operation explicitly requires an independent factor or attended confirmation.
 
 ## Exact request examples
 
@@ -123,12 +127,13 @@ Create a worktree-local, ignored handoff note (Human posts `APPROVE WRITE #N` on
 
 These fixed operations are not general PowerShell, arbitrary shell, repo source edit or a PULSE production runtime. The existing EF02/PR pipeline remains the approved route for editing tracked code. READ requests still produce public Issue receipts, so only request public source and nonsensitive machine metadata.
 
-## Attended Git main sync (fast-forward only)
+## Git main sync (fast-forward only)
 
 HostOps also supports the fixed WRITE operation `git_sync_main` in the **existing**
-`C:\TOOL\ai-commerce` worktree. The Human's **one** exact GitHub Issue comment
-`APPROVE WRITE #N` is required for each request. Never approve by ChatGPT
-connector, reuse an earlier approval, or let Issue creation update the laptop.
+`C:\TOOL\ai-commerce` worktree. **One** exact authenticated owner GitHub Issue comment
+`APPROVE WRITE #N` is required per request. Brain may submit it only under the
+bounded delegation above. Never reuse an earlier approval or treat Issue creation
+as a laptop update.
 
 Before creating the Issue, ChatGPT should read the current laptop `git_snapshot`
 receipt and the live GitHub `main` SHA. It pins both values in the immutable
@@ -138,7 +143,7 @@ Issue body (the user need not type SHA values):
 {"schema":"ai-commerce.personal-hostops.v1","operation":"git_sync_main","parameters":{"expected_local_sha":"<40-lowercase-hex-from-local-git-snapshot>","target_sha":"<40-lowercase-hex-from-GitHub-main>"}}
 ```
 
-Once the Human comments on that new `[HOSTOPS WRITE]` Issue, the Windows runner:
+Once an eligible authenticated owner comment is posted on that new `[HOSTOPS WRITE]` Issue, the Windows runner:
 1. Verifies the fixed, non-reparse repo path, attached `main` branch, recognized
    `origin` URL, exact old HEAD, and clean tracked/untracked (excluding ignored)
    worktree.
@@ -157,8 +162,8 @@ changes, and automatic replay of an UNKNOWN outcome. If local untracked files,
 diverging commits, origin mismatch, or a newer remote target appear, the request
 is **HOLD** and no merge is attempted. A network/fetch failure may change Git
 remote-tracking metadata but must not be represented as successful worktree sync.
-The Human-authorized write has the same GitHub-owner-comment limitation as
-`create_text`; the owner identity alone is not an independent signature.
+The write still requires the authenticated owner comment for that Issue;
+for delegated comments, owner identity alone is not an independent Human signature.
 
 After successful WRITE, use **a new ChatGPT-approved** `git_snapshot` READ Issue
 to prove the *actual laptop* `main` HEAD equals the requested target. A GitHub
