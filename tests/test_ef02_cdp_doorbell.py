@@ -6584,7 +6584,7 @@ dom.outerMain.appendChild(toast);
 dom.outerMain.appendChild(sideFrame);
 assertEq(check(args), 'READY', 'one marked Dot composer without decoration accepts input');
 dom.messageList.setAttribute('aria-busy', 'true');
-assertEq(check(args), 'SURFACE_UNPROVEN', 'busy actual history blocks staging without cosmetic main checks');
+assertEq(check(args), 'READY', 'loading history does not block a verified idle composer');
 dom.messageList.removeAttribute('aria-busy');
 dom.outerMain.removeChild(toast);
 dom.outerMain.removeChild(sideFrame);
@@ -6772,10 +6772,10 @@ dom.footer.appendChild(dom.sendBtn);
 // Concurrent history drift before click invalidates readiness.
 const concurrentRow = makeRow({fullId: makeFullId('0a'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt('late assistant')]});
 dom.messageList.appendChild(concurrentRow.row);
-assertEq(ready(args), false, 'ref drift blocks ready');
-assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'ref drift fails closed');
-assertEq(nativeButton(args), null, 'ref drift blocks nativeButton');
-assertEq(nativeButtonCurrent(dom.sendBtn, args), false, 'ref drift blocks nativeButtonCurrent');
+assertEq(ready(args), true, 'unrelated history does not veto Send');
+assertEq(nativeStatus(args), 'READY', 'Send remains ready with valid changed history');
+assertEq(nativeButton(args) === dom.sendBtn, true, 'only the exact Send control remains selected');
+assertEq(nativeButtonCurrent(dom.sendBtn, args), true, 'exact Send control remains actionable');
 dom.messageList.removeChild(concurrentRow.row);
 assertEq(ready(args), true, 'restored standbyRefs ready again');
 
@@ -6853,10 +6853,10 @@ dom.messageList.appendChild(dupFresh2.row);
 assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'duplicate fresh matching rows ambiguous');
 dom.messageList.removeChild(dupFresh2.row);
 
-// 9g. Two fresh owner rows (one matching + one unrelated) -> AMBIGUOUS DOT TURN.
+// 9g. Two owner rows with only one exact match are not ambiguous.
 const extraUnrelatedOwner = makeRow({fullId: makeFullId(freshHexB), isSelf: true, textNodes: [txt('unrelated manual user turn')]});
 dom.messageList.appendChild(extraUnrelatedOwner.row);
-assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'extra concurrent fresh owner row ambiguous');
+assertEq(prove(args), ('Sentinel_' + freshHexA), 'unrelated row does not obscure the exact wake');
 dom.messageList.removeChild(extraUnrelatedOwner.row);
 
 // 9h. Same projected Sentinel_<32hex> suffix across two logical rows (even with different prefix) -> AMBIGUOUS DOT TURN.
@@ -7079,8 +7079,7 @@ location.href = prevUrl;
     "ok", "ok-refocused", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
     "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
     "drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs",
-    "preflight-grows-then-stable", "preflight-keeps-growing", "preflight-shrinks", "preflight-replaces",
-    "preflight-account-drift", "preflight-duplicate-appears", "preflight-clock-drift", "preflight-invalid-shape",
+    "recheck-account-drift", "recheck-duplicate-appears", "preflight-clock-drift", "preflight-invalid-shape",
     "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
     "insert-rejected", "insert-unknown", "insert-readback",
     "insert-raw-boolean", "insert-exception", "insert-disconnected",
@@ -7119,7 +7118,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     fresh_ref = f"Sentinel_{'aa' * 16}"
     fresh_ref_2 = f"Sentinel_{'bb' * 16}"
     insert_failure_map = {
-        "insert-precheck": "DOT_INSERT_INITIAL_INVENTORY_CHANGED",
+        "insert-precheck": "DOT_INSERT_INITIAL_DUPLICATE",
         "insert-draft": "DOT_INSERT_UNEXPECTED_DRAFT",
         "insert-focus": "DOT_INSERT_FOCUS_IDENTITY_BLOCKED",
         "insert-selection": "DOT_INSERT_SELECTION_BLOCKED",
@@ -7150,9 +7149,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                     return "PROJECT_AUTH_SURFACE"
                 if case == "draft":
                     return "DRAFT_PRESENT"
-                if self.refs_calls and case == "preflight-account-drift":
+                if self.refs_calls and case == "recheck-account-drift":
                     return "ACCOUNT_UNPROVEN"
-                if self.refs_calls and case == "preflight-duplicate-appears":
+                if self.refs_calls and case == "recheck-duplicate-appears":
                     return "OUTBOUND_ALREADY_PRESENT"
                 if not args.get("snapshotRefs"):
                     return "READY"
@@ -7163,20 +7162,10 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                     return [prior_history[0], prior_history[0]]
                 if case == "preflight-clock-drift":
                     self.clock += 1
+                if case == "preflight-invalid-shape":
+                    return [prior_history[0], {}]
                 if self.refs_calls > 1:
-                    new_ref = f"Sentinel_{'cc' * 16}"
-                    if case == "preflight-grows-then-stable":
-                        return [*prior_history, new_ref]
-                    if case == "preflight-keeps-growing":
-                        return [*prior_history, *(f"prior-grow-{k}" for k in range(self.refs_calls))]
-                    if case == "preflight-shrinks":
-                        return prior_history[:1]
-                    if case == "preflight-replaces":
-                        return [prior_history[0], new_ref]
-                    if case == "preflight-invalid-shape":
-                        return [prior_history[0], {}]
-                if self.refs_calls > 2:
-                    new_ref = f"Sentinel_{'cc' * 16}"
+                    new_ref = f"Sentinel_{chr(99) * 32}"
                     if case == "drifted-prior-refs":
                         return [*prior_history, new_ref]
                     if case == "shrunk-prior-refs":
@@ -7187,7 +7176,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                         return False
                 return list(prior_history)
             if script == doorbell._DOT_INSERT:
-                assert args["standbyRefs"] == sorted(post_settle_history)
+                assert args["priorRefs"] == sorted(post_settle_history)
                 if case in insert_failure_map:
                     return insert_failure_map[case]
                 if case == "insert-raw-boolean":
@@ -7310,19 +7299,12 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             "draft": "DRAFT_PRESENT",
             "duplicate-prior-refs": "DOT_INVENTORY_PREFLIGHT_INVALID",
             "multi-context": "EXACT_CHAT_CONTEXT_AMBIGUOUS",
-            "preflight-keeps-growing": "DOT_INVENTORY_PREFLIGHT_UNSTABLE",
-            "preflight-shrinks": "DOT_INVENTORY_PREFLIGHT_UNSTABLE",
-            "preflight-replaces": "DOT_INVENTORY_PREFLIGHT_UNSTABLE",
-            "preflight-account-drift": "ACCOUNT_UNPROVEN",
-            "preflight-duplicate-appears": "OUTBOUND_ALREADY_PRESENT",
             "preflight-clock-drift": "TARGET_PAGE_CHANGED",
             "preflight-invalid-shape": "DOT_INVENTORY_PREFLIGHT_INVALID",
     }
     if case in capture_failures:
         assert capture_res == doorbell.LocalUISendResult(capture_failures[case])
         assert "before_stage" not in events and "before_send" not in events
-        if case == "preflight-keeps-growing":
-            assert owned_page.refs_calls == 1 + doorbell._DOT_INVENTORY_STABILITY_SAMPLES
         assert not clicks and not surfaces
         if case == "redirect":
             assert [t.expected_url for t in fresh_tabs] == [None, "about:blank"]
@@ -7332,16 +7314,18 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
 
     assert capture_res.code == "READY"
     assert capture_res.dot_target_sha256 == fake_digest
-    post_settle_history = [*prior_history, f"Sentinel_{'cc' * 16}"] if case == "preflight-grows-then-stable" else prior_history
-    assert len(surfaces) == 1 and surfaces[0].prior_refs == tuple(sorted(post_settle_history))
-    assert owned_page.refs_calls == (3 if case == "preflight-grows-then-stable" else 2)
+    post_settle_history = list(prior_history)
+    if case in {"drifted-prior-refs", "replaced-prior-refs"}:
+        post_settle_history.append(f"Sentinel_{chr(99) * 32}")
+    assert len(surfaces) == 1 and surfaces[0].prior_refs == tuple(sorted(prior_history))
+    assert owned_page.refs_calls == 1
     assert [t.expected_url for t in fresh_tabs] == [None, "about:blank", fake_dot_url]
     assert fresh_tabs[-1].page is owned_page and fresh_tabs[-1].target_id == owned_target
 
     unavailable = frozenset({surfaces[0].document}) if case == "unavailable-document" else frozenset()
     send_res = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=message, revalidate=lambda: None,
-        before_stage=lambda: events.append("before_stage"),
+        before_stage=lambda refs: events.append("before_stage") if refs == tuple(sorted(post_settle_history)) else pytest.fail("baseline not persisted"),
         before_send=lambda: events.append("before_send"),
         document=surfaces[0].document, prior_refs=surfaces[0].prior_refs,
         unavailable_documents=unavailable,
@@ -7352,12 +7336,11 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     if case == "unavailable-document":
         assert send_res == doorbell.LocalUISendResult("TARGET_PAGE_CHANGED", staged=False)
         assert not clicks and "before_stage" not in events and send_steps == []
-    elif case in {"drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs"}:
+    elif case in {"invalid-recheck-refs", "recheck-account-drift", "recheck-duplicate-appears"}:
         expected_code = {
-            "drifted-prior-refs": "DOT_INVENTORY_RECHECK_GREW",
-            "shrunk-prior-refs": "DOT_INVENTORY_RECHECK_SHRANK",
-            "replaced-prior-refs": "DOT_INVENTORY_RECHECK_REPLACED",
             "invalid-recheck-refs": "DOT_INVENTORY_RECHECK_INVALID",
+            "recheck-account-drift": "ACCOUNT_UNPROVEN",
+            "recheck-duplicate-appears": "OUTBOUND_ALREADY_PRESENT",
         }[case]
         assert send_res == doorbell.LocalUISendResult(expected_code, staged=False)
         assert not clicks and "before_stage" not in events and "before_send" not in events and send_steps == []
@@ -7381,7 +7364,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     elif case == "send-blocked":
         assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
         assert not clicks and "before_send" in events and "T08_CLICK_CALL" not in send_steps
-    elif case in ("ok", "ok-refocused", "non-contiguous-polls", "preflight-grows-then-stable", "delayed-send"):
+    elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "ok-refocused", "non-contiguous-polls", "delayed-send"):
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
         assert send_res.staged is True and send_res.chat_url is None
         assert send_res.turn_ref == fresh_ref
@@ -7625,16 +7608,16 @@ assertEq(ready(args), true, 'Send predicate becomes ready after guarded recovery
 assertEq(nativeStatus(args), 'READY', 'native Send status ready');
 assertEq(nativeButton(args) === dom.sendBtn, true, 'same native Send button selected');
 
-// A replacement is safe to refocus once; changes during that second focus still block.
+// A replacement is safe to refocus once even if unrelated history mounts.
 dom = buildTree();
 replacement = dom.makeEditor();
 dom.editor.addEventListener('focus', () => { dom.markdown.replaceChildren(replacement); });
 replacement.addEventListener('focus', () => {
   dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row during second focus'));
 });
-assertEq(insert(args), 'DOT_INSERT_AFTER_REFOCUS_INVENTORY_CHANGED', 'second focus inventory drift diagnosed');
-assertEq(commandCount, 0, 'second focus drift executes no insertion');
-assertEq(replacement.textContent, '', 'second focus drift leaves no draft');
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT_REFOCUSED', 'second focus tolerates unrelated history mount');
+assertEq(commandCount, 1, 'second focus drift inserts once');
+assertEq(ready(args), true, 'logical multiline draft verified after refocus');
 
 // Variant where framework autofocuses the replacement editor inside focus listener.
 dom = buildTree();
@@ -7689,7 +7672,6 @@ for (const [label, expectedCode, mutateOnFocus] of [
     Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock + 1}, configurable: true});
   }],
   ['url-drift', 'DOT_INSERT_AFTER_FOCUS_ROUTE', () => { location.href = args.url + '/'; }],
-  ['ref-drift', 'DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED', () => { dom.messageList.appendChild(makeRow('02'.repeat(16), 'new row')); }],
   ['generation-active', 'DOT_INSERT_AFTER_FOCUS_GENERATION', () => { dom.footer.appendChild(el('button', {'data-testid': 'stop-button'})); }],
   ['auth-surface', 'DOT_INSERT_AFTER_FOCUS_AUTH', () => { body.appendChild(el('button', {'data-testid': 'login-button'})); }],
   ['occluded-replacement', 'DOT_INSERT_AFTER_FOCUS_EDITOR_BLOCKED', () => {
@@ -7753,8 +7735,8 @@ assertEq(commandCount, 0, 'post-selection replacement executes zero commands');
 
 dom = buildTree();
 onSelectionChange = () => { dom.messageList.appendChild(makeRow('03'.repeat(16), 'late row')); };
-assertEq(insert(args), 'DOT_INSERT_BEFORE_WRITE_INVENTORY_CHANGED', 'post-selection ref drift blocked before write');
-assertEq(commandCount, 0, 'post-selection ref drift executes zero commands');
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'post-selection history addition does not block input');
+assertEq(commandCount, 1, 'post-selection history addition inserts once');
 
 dom = buildTree();
 onSelectionChange = () => { dom.editor.textContent = 'user typed'; };
@@ -7792,8 +7774,15 @@ assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'exact write without focus rep
 assertEq(commandCount, 1, 'exact write issues one command');
 assertEq(ready(args), true, 'exact write satisfies native Send predicate');
 
+// History hydration during an exact write is not an insertion failure.
+dom = buildTree();
+rendererMode = 'ref-drift';
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'post-write history change keeps exact insertion');
+assertEq(commandCount, 1, 'post-write history change never retries insert');
+assertEq(ready(args), true, 'Send is ready after exact insertion with changed history');
+
 // 7e. execCommand returns true YET post-call readback fails -> DOT_INSERT_READBACK_UNPROVEN (no duplicate).
-for (const badMode of ['truncated', 'empty-uncommitted', 'hidden-span', 'ref-drift', 'clock-drift']) {
+for (const badMode of ['truncated', 'empty-uncommitted', 'hidden-span', 'clock-drift']) {
   dom = buildTree();
   rendererMode = badMode;
   assertEq(insert(args), 'DOT_INSERT_READBACK_UNPROVEN', `post-call ${badMode} -> readback unproven`);
@@ -8314,7 +8303,7 @@ const ownerLookalike = makeRow({
 });
 s.dom.messageList.appendChild(ownerLookalike.row);
 assertEq(observe({...args, expectedUserRef: userRef}), {status: 'NO_ASSISTANT_TURN', userRef}, 'owner lookalike ignored when pinned');
-assertEq(observe(args), {status: 'AMBIGUOUS_USER_TURN'}, 'extra fresh owner lookalike ambiguous when unpinned');
+assertEq(observe(args), {status: 'NO_ASSISTANT_TURN', userRef}, 'unrelated owner row cannot become an assistant response');
 
 // 9. Negative: non-self row missing [data-dot-message] OR contradictory author attr -> AUTHOR_UNVERIFIED.
 s = baseSetup();
@@ -8575,7 +8564,7 @@ def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatc
 
     res_pending = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
-        before_stage=lambda: events.append(("stage",)),
+        before_stage=lambda _refs: events.append(("stage",)),
         before_send=lambda: events.append(("send",)),
         document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
         expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
@@ -8595,7 +8584,7 @@ def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatc
     gen_tab = doorbell._FreshProjectTab(ctx_id, owned_tid, owned_doc, owned_generic, fake_dot_url)
     res_gen = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
-        before_stage=lambda: None, before_send=lambda: None,
+        before_stage=lambda _refs: None, before_send=lambda: None,
         document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
         expected_dot_sha256=fake_digest, _attached_browser=gen_browser,
         _owned_click=(gen_tab, gen_deadlines.append),
@@ -8614,7 +8603,7 @@ def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatc
     ok_tab = doorbell._FreshProjectTab(ctx_id, owned_tid, owned_doc, owned_ok, fake_dot_url)
     res_ok = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
-        before_stage=lambda: None, before_send=lambda: None,
+        before_stage=lambda _refs: None, before_send=lambda: None,
         document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
         expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
         _attached_browser=ok_browser, _owned_click=(ok_tab, lambda _d: None),
@@ -8637,7 +8626,7 @@ def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatc
     unstable_tab = doorbell._FreshProjectTab(ctx_id, owned_tid, owned_doc, owned_unstable, fake_dot_url)
     res_unstable = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=msg, revalidate=lambda: None,
-        before_stage=lambda: None, before_send=lambda: None,
+        before_stage=lambda _refs: None, before_send=lambda: None,
         document=owned_doc, prior_refs=(prior_ref,), reserved_payload_sha256=msg_sha,
         expected_dot_sha256=fake_digest, a10_research_return=(req_sha, res_id),
         _attached_browser=unstable_browser, _owned_click=(unstable_tab, lambda _d: None),

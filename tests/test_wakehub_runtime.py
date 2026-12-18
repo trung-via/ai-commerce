@@ -14938,7 +14938,7 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
             if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 return list(prior_refs)
             if script == doorbell._DOT_INSERT:
-                assert self.text is None and args["standbyRefs"] == expected_prior
+                assert self.text is None and args["priorRefs"] == expected_prior
                 self.text = args["text"]
                 effects.append("stage")
                 return "DOT_INSERT_STAGED_EXACT"
@@ -23882,11 +23882,11 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
                     return "READY"
             if script in ((doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS) if is_dot
                           else (doorbell._PRE_STAGE_REFS,)):
-                if is_dot and mode[0] in {"inventory-grew", "inventory-never-stable"}:
+                if is_dot and mode[0] == "inventory-invalid":
+                    return ["prior-1", "prior-1"]
+                if is_dot and mode[0] == "inventory-grew":
                     self.inventory_reads = getattr(self, "inventory_reads", 0) + 1
-                    if mode[0] == "inventory-never-stable":
-                        return [f"prior-{k}" for k in range(self.inventory_reads)]
-                    if self.inventory_reads > 2:
+                    if self.inventory_reads > 1:
                         return ["prior-1", "prior-2"]
                 return ["prior-1"] if is_dot else []
             if script == (doorbell._DOT_INSERT if is_dot else doorbell._INSERT):
@@ -23894,7 +23894,7 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
                     if mode[0] == "insert-rejected":
                         return "DOT_INSERT_COMMAND_REJECTED"
                     if mode[0] == "insert-precheck-drift":
-                        return "DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"
+                        return "DOT_INSERT_AFTER_FOCUS_DUPLICATE"
                     if mode[0] == "insert-readback-draft":
                         self.has_draft = True
                         return "DOT_INSERT_READBACK_UNPROVEN"
@@ -23910,7 +23910,7 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             if is_dot and script == doorbell._DOT_CLEANUP_BLANK_SAFE:
                 return True
             if is_dot and script == doorbell._DOT_PROVE:
-                if mode[0] in ("ok", "nav-before-close") and self.clicked:
+                if mode[0] in ("ok", "nav-before-close", "inventory-grew") and self.clicked:
                     return f"dot-ref-{self.idx}"
                 return False
             if not is_dot and script == doorbell._EXISTING_USER_TURN:
@@ -24167,20 +24167,20 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     assert len(closed_targets) == len(created) - 2  # All owned clean tabs closed; draft_tab & foreign_tab preserved!
     r._verify_project_journal(r._read_runtime_config(cfg_path, i["root"]), frozen_send_custody=lambda: True)
 
-    # A new, still pre-effect Dot wake must retain the precise diagnosis.
+    # Reproduce #2583: a history row mounts between preflight and staging.
     inv_demand = admit_wf_run(7014)
     mode[0] = "inventory-grew"
-    blocked = r._run_project_wake(make_chrome(), owned_health)
-    assert (blocked.status, blocked.code) == ("HOLD", "DOT_INVENTORY_RECHECK_GREW")
-    assert created[-1].staged is None and not created[-1].clicked
+    delivered = r._run_project_wake(make_chrome(), owned_health)
+    assert (delivered.status, delivered.code) == ("UI_TURN_OBSERVED", r._UI_TURN_OBSERVED)
+    assert created[-1].clicked and created[-1].target_id in closed_targets
     with closing(sqlite3.connect(journal_path)) as db:
         raw_inv, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (inv_demand.decision_id,)).fetchone()
     saved_inv = r._ProjectReservation.read(raw_inv, None)
-    assert saved_inv.phase == "PRE_SEND" and not saved_inv.native_staging
-    assert saved_inv.delivery_reason == ("HOLD", "DOT_INVENTORY_RECHECK_GREW")
+    assert saved_inv.phase == "UI_TURN_OBSERVED" and saved_inv.native_staging
+    assert saved_inv.prior_refs == ("prior-1", "prior-2")
     inv_now = r.time_ns() // 1_000_000
     inv_phase = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, inv_now)["phases"]["NATIVE_SEND"]
-    assert inv_phase["status"] == "DOT_INVENTORY_RECHECK_GREW" and inv_phase["elapsed_ms"] == {}
+    assert inv_phase["status"] == "UI_TURN_OBSERVED" and "T08_CLICK_CALL" in inv_phase["elapsed_ms"]
     mode[0] = "ok"
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 
@@ -24188,7 +24188,7 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     # reason without reclassifying the reservation or publishing a Send witness.
     precheck_demand = admit_wf_run(7015)
     mode[0] = "insert-precheck-drift"
-    precheck = "DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"
+    precheck = "DOT_INSERT_AFTER_FOCUS_DUPLICATE"
     blocked = r._run_project_wake(make_chrome(), owned_health)
     assert (blocked.status, blocked.code) == ("HOLD", precheck)
     assert created[-1].staged is None and not created[-1].clicked
@@ -24200,23 +24200,23 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     observed = r.time_ns() // 1_000_000
     phase = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, observed)["phases"]["NATIVE_SEND"]
     assert phase["status"] == precheck
-    assert phase["elapsed_ms"].keys() == {"T06_INSERT_CALL", "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED"}
+    assert phase["elapsed_ms"].keys() == {"T06_INSERT_CALL", "T06_INSERT_AFTER_FOCUS_DUPLICATE"}
     mode[0] = "ok"
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 
     never_demand = admit_wf_run(7016)
-    mode[0] = "inventory-never-stable"
+    mode[0] = "inventory-invalid"
     blocked = r._run_project_wake(make_chrome(), owned_health)
-    assert (blocked.status, blocked.code) == ("HOLD", "DOT_INVENTORY_PREFLIGHT_UNSTABLE")
+    assert (blocked.status, blocked.code) == ("HOLD", "DOT_INVENTORY_PREFLIGHT_INVALID")
     assert created[-1].staged is None and not created[-1].clicked
     with closing(sqlite3.connect(journal_path)) as db:
         raw, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (never_demand.decision_id,)).fetchone()
     saved = r._ProjectReservation.read(raw, None)
     assert saved.phase == "PRE_SEND" and not saved.native_staging and not saved.prior_refs
-    assert saved.delivery_reason == ("HOLD", "DOT_INVENTORY_PREFLIGHT_UNSTABLE")
+    assert saved.delivery_reason == ("HOLD", "DOT_INVENTORY_PREFLIGHT_INVALID")
     observed = r.time_ns() // 1_000_000
     phases = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, observed)["phases"]
-    assert phases["PREFLIGHT"]["status"] == "DOT_INVENTORY_PREFLIGHT_UNSTABLE" and "NATIVE_SEND" not in phases
+    assert phases["PREFLIGHT"]["status"] == "DOT_INVENTORY_PREFLIGHT_INVALID" and "NATIVE_SEND" not in phases
     mode[0] = "ok"
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 
@@ -24235,9 +24235,9 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
         ("NATIVE_SEND", precheck,
          {"T06_INSERT_CALL": 5, "T06_INSERT_BEFORE_WRITE_INVENTORY_CHANGED": 10}),
         ("NATIVE_SEND", precheck,
-         {"T06_INSERT_CALL": 5, "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED": 10, "T08_CLICK_CALL": 12}),
+         {"T06_INSERT_CALL": 5, "T06_INSERT_AFTER_FOCUS_DUPLICATE": 10, "T08_CLICK_CALL": 12}),
         ("NATIVE_SEND", "DOT_INSERT_AFTER_FOCUS_private_url",
-         {"T06_INSERT_CALL": 5, "T06_INSERT_AFTER_FOCUS_INVENTORY_CHANGED": 10}),
+         {"T06_INSERT_CALL": 5, "T06_INSERT_AFTER_FOCUS_DUPLICATE": 10}),
         ("NATIVE_SEND", "DOT_INSERT_COMMAND_REJECTED",
          {"T06_INSERT_CALL": 5, "T06_INSERT_COMMAND_REJECTED": 10, "T08_CLICK_CALL": 20}),
         ("NATIVE_SEND", "RETURNED",
