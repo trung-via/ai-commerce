@@ -13979,7 +13979,7 @@ def _deliver_dot_wake(
                         message=request.canonical_bytes.decode("ascii"),
                         revalidate=guard,
                         revalidate_connected=guard_connected,
-                        before_stage=lambda: update(native_staging=True),
+                        before_stage=lambda refs: update(native_staging=True, prior_refs=refs),
                         before_send=before_send,
                         document=surface.document,
                         prior_refs=surface.prior_refs,
@@ -14126,9 +14126,9 @@ def _deliver_dot_a10_research_wake(
         check_cutover()
         update(opening=True, browser=browser, document=None)
 
-    def before_stage() -> None:
+    def before_stage(refs: tuple[str, ...]) -> None:
         check_cutover()
-        update(native_staging=True, document=surface.document, prior_refs=surface.prior_refs)
+        update(native_staging=True, prior_refs=refs)
 
     def before_send() -> None:
         if guard_connected is None:

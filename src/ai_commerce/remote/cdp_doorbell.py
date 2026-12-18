@@ -88,8 +88,6 @@ _DOT_INSERT_FAILURE_STEPS = {
 _DOT_INSERT_FAILURE_CODES = frozenset(_DOT_INSERT_FAILURE_STEPS)
 _DOT_PREFLIGHT_INVENTORY_INVALID = "DOT_INVENTORY_PREFLIGHT_INVALID"
 _DOT_PREFLIGHT_INVENTORY_UNSTABLE = "DOT_INVENTORY_PREFLIGHT_UNSTABLE"
-_DOT_INVENTORY_SAMPLE_SECONDS = 0.25
-_DOT_INVENTORY_STABILITY_SAMPLES = 4  # at most 1 s of sampling sleeps
 _DOT_RECHECK_INVENTORY_HOLDS = frozenset({
     "DOT_INVENTORY_RECHECK_INVALID",
     "DOT_INVENTORY_RECHECK_GREW",
@@ -230,10 +228,8 @@ const dotSurfaceFailure = (readbackOnly = false) => {
   if (authBlocked()) return 'AUTH';
   const thread = dotThread();
   if (!thread) return 'THREAD';
-  const historyBusy = readbackOnly ? null : dotHistoryList(thread)?.closest('[aria-busy="true"]');
-  if (!readbackOnly && (
-      !!thread.closest('[aria-busy="true"]') ||
-      (!!historyBusy && thread.contains(historyBusy)))) return 'BUSY';
+  // Loading history is not a busy composer; validate the visible rows separately.
+  if (!readbackOnly && thread.closest('[aria-busy="true"]')) return 'BUSY';
   if (visible(
       'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'
     ).some(el => {
@@ -538,18 +534,6 @@ const turnRefs = () => {
 };
 const matches = (inv = dotInventory()) =>
   inv.ok ? inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl)) : [];
-const sameRefs = (refs, expected) => {
-  if (!Array.isArray(refs) || !Array.isArray(expected) || refs.length !== expected.length) return false;
-  const actual = [...refs].sort(), wanted = [...expected].sort();
-  return actual.every((ref, index) => ref === wanted[index]);
-};
-const refsFailure = inventory => {
-  const refs = inventory ? inventory.refs : turnRefs();
-  if (!refs) return 'INVENTORY_INVALID';
-  if (!projectMatches()) return 'AUTHORITY';
-  return sameRefs(refs, args.standbyRefs) ? null : 'INVENTORY_CHANGED';
-};
-const refsOk = inventory => refsFailure(inventory) === null;
 const inspect = (expectText = false, detail = false) => {
   const surface = reason => detail ? reason : 'SURFACE_UNPROVEN';
   if (!sameDocument()) return detail ? 'DOCUMENT' : 'TARGET_PAGE_CHANGED';
@@ -611,7 +595,7 @@ const inspect = (expectText = false, detail = false) => {
 const readyProjectSend = () => {
   const result = inspect(true);
   if (typeof result === 'string') return result;
-  if (matches(result.inventory).length || !refsOk(result.inventory)) return 'SURFACE_UNPROVEN';
+  if (matches(result.inventory).length) return 'SURFACE_UNPROVEN';
   if (!result.buttons.length) return 'SEND_BUTTON_ABSENT';
   const button = result.buttons[0];
   return sendBlock(button) || button;
@@ -628,9 +612,8 @@ const dotProve = () => {
   const inv = dotInventory();
   if (!inv.ok) return inv.ambiguous ? 'AMBIGUOUS DOT TURN' : false;
   const matched = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
-  const freshOwners = inv.rows.filter(r => r.isOwner && !args.priorRefs.includes(r.ref));
-  if (matched.length > 1 || freshOwners.length > 1) return 'AMBIGUOUS DOT TURN';
-  if (matched.length !== 1 || freshOwners.length !== 1 || matched[0] !== freshOwners[0]) return false;
+  if (matched.length > 1) return 'AMBIGUOUS DOT TURN';
+  if (matched.length !== 1) return false;
   const candidate = matched[0];
   if (!DOT_PROJ_REF.test(candidate.ref) || /^localui-[0-9a-f]{56}$/.test(candidate.ref) ||
       args.priorRefs.includes(candidate.ref)) return false;
@@ -961,7 +944,7 @@ def _dot_insert_body() -> str:
  const stopped = (phase, observed) => {
    if (observed === 'DRAFT_PRESENT') return 'DOT_INSERT_UNEXPECTED_DRAFT';
    const reason = typeof observed === 'string' ? observed :
-     (matches(observed.inventory).length ? 'DUPLICATE' : refsFailure(observed.inventory));
+     (matches(observed.inventory).length ? 'DUPLICATE' : null);
    return reason === null ? null : 'DOT_INSERT_' + phase + '_' + reason;
  };
  const first = inspect(false, true);
@@ -1055,7 +1038,7 @@ def _dot_insert_body() -> str:
  if (cmdOk === false) {
    try {
      const postReject = inspect();
-     if (typeof postReject === 'string' || matches(postReject.inventory).length || !refsOk(postReject.inventory) ||
+     if (typeof postReject === 'string' || matches(postReject.inventory).length ||
          !sameComposerOwner(first, postReject) || postReject.box !== box) {
        return 'DOT_INSERT_COMMAND_UNKNOWN';
      }
@@ -1068,7 +1051,7 @@ def _dot_insert_body() -> str:
  try {
    const postInsert = inspect(true);
    if (typeof postInsert === 'string' || matches(postInsert.inventory).length ||
-       !refsOk(postInsert.inventory) || !sameComposerOwner(first, postInsert)) {
+       !sameComposerOwner(first, postInsert)) {
      return 'DOT_INSERT_READBACK_UNPROVEN';
    }
  } catch (_err) {
@@ -1299,9 +1282,8 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
    userRow = byRef[0];
  } else {
    const matched = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
-   const freshOwners = inv.rows.filter(r => r.isOwner && !args.priorRefs.includes(r.ref));
-   if (matched.length > 1 || freshOwners.length > 1) return {status: 'AMBIGUOUS_USER_TURN'};
-   if (matched.length !== 1 || freshOwners.length !== 1 || matched[0] !== freshOwners[0]) {
+   if (matched.length > 1) return {status: 'AMBIGUOUS_USER_TURN'};
+   if (matched.length !== 1) {
      return {status: 'NO_USER_TURN'};
    }
    userRow = matched[0];
@@ -4136,7 +4118,7 @@ class LocalChromeDoorbellAdapter:
         revalidate: Callable[[], None],
         capture: Callable[[LocalUISurface], None] | None = None,
         before_open: Callable[[], None] | None = None,
-        before_stage: Callable[[], None] | None = None,
+        before_stage: Callable[[tuple[str, ...]], None] | None = None,
         before_send: Callable[[], None] | None = None,
         document: str | None = None,
         observe: bool = False,
@@ -4236,7 +4218,6 @@ class LocalChromeDoorbellAdapter:
             "project": False,
             "dotTarget": True,
             "nativeProjectSend": True,
-            "standbyRefs": list(prior_refs),
             "priorRefs": list(prior_refs),
         }
         if account_id is not None:
@@ -4587,6 +4568,12 @@ class LocalChromeDoorbellAdapter:
                         post_send=True,
                     )
 
+                def valid_dot_refs(refs: object) -> bool:
+                    return (type(refs) is list and len(refs) <= 8192
+                            and all(type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
+                                    and _LOCAL_UI_TURN_REF.fullmatch(ref) is None for ref in refs)
+                            and len(set(refs)) == len(refs))
+
                 def map_check_hold(code: object) -> LocalUISendResult:
                     if code in {
                         "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
@@ -4700,39 +4687,12 @@ class LocalChromeDoorbellAdapter:
                             refs = page.evaluate(_DOT_CHECK, snapshot_args)
                     if type(refs) is str:
                         return map_check_hold(refs)
-                    # READY does not prove the history has finished mounting.
-                    # Before publishing any baseline, require two equal valid
-                    # samples, spaced apart, in the same exact (idle, empty) UI.
-                    # Permit only additive settling here; never forget a row
-                    # already observed. The frozen send/proof checks stay exact.
-                    previous: frozenset[str] | None = None
-                    for sample in range(_DOT_INVENTORY_STABILITY_SAMPLES + 1):
-                        if sample:
-                            time.sleep(_DOT_INVENTORY_SAMPLE_SECONDS)
-                            check_connected()
-                            if dot_witness(page) != (identity, clock):
-                                return LocalUISendResult("TARGET_PAGE_CHANGED")
-                            refs = page.evaluate(_DOT_CHECK, snapshot_args)
-                            if type(refs) is str:
-                                return map_check_hold(refs)
-                        if (type(refs) is not list or len(refs) > 8192
-                                or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
-                                       or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in refs)
-                                or len(set(refs)) != len(refs)):
-                            return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_INVALID)
-                        current = frozenset(refs)
-                        check_connected()
-                        if dot_witness(page) != (identity, clock):
-                            return LocalUISendResult("TARGET_PAGE_CHANGED")
-                        if previous is not None:
-                            if current == previous:
-                                break
-                            if not current > previous:
-                                return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_UNSTABLE)
-                        previous = current
-                    else:
-                        return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_UNSTABLE)
-                    prior = tuple(sorted(current))
+                    if not valid_dot_refs(refs):
+                        return LocalUISendResult(_DOT_PREFLIGHT_INVENTORY_INVALID)
+                    check_connected()
+                    if dot_witness(page) != (identity, clock):
+                        return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    prior = tuple(sorted(refs))
                     record("T05_COMPOSER_READY")
                     capture(LocalUISurface(identity, clock, prior))
                     return LocalUISendResult("READY", dot_target_sha256=dot_sha256, document=identity)
@@ -4753,22 +4713,15 @@ class LocalChromeDoorbellAdapter:
                 current_refs = page.evaluate(_DOT_CHECK, {**args, "snapshotRefs": True})
                 if type(current_refs) is str:
                     return map_check_hold(current_refs)
-                if (type(current_refs) is not list or len(current_refs) > 8192
-                        or len(set(current_refs)) != len(current_refs)
-                        or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
-                               or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in current_refs)):
+                if not valid_dot_refs(current_refs):
                     return LocalUISendResult("DOT_INVENTORY_RECHECK_INVALID")
-                if tuple(sorted(current_refs)) != prior_refs:
-                    # Preserve the exact equality gate. Distinguish changes to a
-                    # proven inventory without retaining any turn IDs or content.
-                    current_set, prior_set = set(current_refs), set(prior_refs)
-                    reason = (
-                        "DOT_INVENTORY_RECHECK_GREW" if current_set > prior_set
-                        else "DOT_INVENTORY_RECHECK_SHRANK" if current_set < prior_set
-                        else "DOT_INVENTORY_RECHECK_REPLACED"
-                    )
-                    return LocalUISendResult(reason)
-                before_stage()
+                # Remember observed rows for readback, not as a DOM stability gate.
+                # Never forget a pre-existing ref when the list virtualizes rows.
+                prior_refs = tuple(sorted(set(prior_refs).union(current_refs)))
+                if len(prior_refs) > 8192:
+                    return LocalUISendResult("DOT_INVENTORY_RECHECK_INVALID")
+                args["priorRefs"] = list(prior_refs)
+                before_stage(prior_refs)
                 guard(effect=True)
                 record("T06_INSERT_CALL")
                 try:
