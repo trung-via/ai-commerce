@@ -14933,8 +14933,9 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
             assert args["url"] == dot_url and args["documentClock"] == self.clock
             assert args["project"] is False and args["dotTarget"] is True and args["nativeProjectSend"] is True
             if script == doorbell._DOT_CHECK:
-                return "READY"
-            if script == doorbell._DOT_PRE_STAGE_REFS:
+                if not args.get("snapshotRefs"):
+                    return "READY"
+            if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 return list(prior_refs)
             if script == doorbell._DOT_INSERT:
                 assert self.text is None and args["standbyRefs"] == expected_prior
@@ -14949,7 +14950,8 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
             return fresh_ref if sent == [args["text"]] else False
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert (script, arg["text"], timeout, polling) == (doorbell._DOT_READY, self.text, 21_500, 100)
+            assert (script, arg["text"], timeout, polling) == (doorbell._DOT_NATIVE_BUTTON, self.text, 21_500, 100)
+            return self.evaluate_handle(script, arg)
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._DOT_NATIVE_BUTTON and args["text"] == self.text
@@ -21981,8 +21983,11 @@ def _make_dot_a10_cdp_inventory(monkeypatch, *, selection, dot_url, decision_res
                         raise RuntimeError("simulated transport drop after capture before staging")
                     if self.check_override is not None:
                         return self.check_override
-                    return "DRAFT_PRESENT" if (self.staged or self.has_draft) else "READY"
-                if script == r.cdp_doorbell._DOT_PRE_STAGE_REFS:
+                    if self.staged or self.has_draft:
+                        return "DRAFT_PRESENT"
+                    if not args.get("snapshotRefs"):
+                        return "READY"
+                if script in (r.cdp_doorbell._DOT_CHECK, r.cdp_doorbell._DOT_PRE_STAGE_REFS):
                     if state.pop("fail_before_capture", False):
                         state["connected"] = not state["disconnect_after_capture"]
                         raise RuntimeError("simulated transport drop before capture")
@@ -22078,8 +22083,8 @@ def _make_dot_a10_cdp_inventory(monkeypatch, *, selection, dot_url, decision_res
 
         def wait_for_function(self, script, arg=None, timeout=None, polling=None):
             is_dot = self.url == dot_url
-            assert script == (r.cdp_doorbell._DOT_READY if is_dot else r.cdp_doorbell._READY)
-            return True
+            assert script == (r.cdp_doorbell._DOT_NATIVE_BUTTON if is_dot else r.cdp_doorbell._READY)
+            return self.evaluate_handle(script, arg) if is_dot else True
 
     class _PageSession:
         def __init__(self, page):
@@ -23577,8 +23582,9 @@ def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_
             if script == doorbell._DOCUMENT_CLOCK:
                 return self.clock
             if script == doorbell._DOT_CHECK:
-                return "READY"
-            if script == doorbell._DOT_PRE_STAGE_REFS:
+                if not args.get("snapshotRefs"):
+                    return "READY"
+            if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 assert args["dotTarget"] is True and args["project"] is False
                 return list(thread_history)
             if script == doorbell._DOT_INSERT:
@@ -23599,7 +23605,9 @@ def test_dot_generic_wake_end_to_end_env_and_open_tab_multiple_events_and_close_
             raise AssertionError("unexpected evaluate")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert self.evaluate(script, arg) is True
+            assert script == doorbell._DOT_NATIVE_BUTTON
+            assert self.evaluate(doorbell._DOT_READY, arg) is True
+            return self.evaluate_handle(script, arg)
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._DOT_NATIVE_BUTTON
@@ -23868,8 +23876,12 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
                 return self.clock
             is_dot = self.url == fake_dot_url
             if script == (doorbell._DOT_CHECK if is_dot else doorbell._CHECK):
-                return "PROJECT_AUTH_SURFACE" if mode[0] == "auth" else "READY"
-            if script == (doorbell._DOT_PRE_STAGE_REFS if is_dot else doorbell._PRE_STAGE_REFS):
+                if mode[0] == "auth":
+                    return "PROJECT_AUTH_SURFACE"
+                if not args.get("snapshotRefs"):
+                    return "READY"
+            if script in ((doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS) if is_dot
+                          else (doorbell._PRE_STAGE_REFS,)):
                 if is_dot and mode[0] in {"inventory-grew", "inventory-never-stable"}:
                     self.inventory_reads = getattr(self, "inventory_reads", 0) + 1
                     if mode[0] == "inventory-never-stable":
@@ -23919,6 +23931,10 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             raise AssertionError("unexpected script")
 
         def wait_for_function(self, script, *, arg, timeout, polling):
+            if self.url == fake_dot_url:
+                assert script == doorbell._DOT_NATIVE_BUTTON
+                assert self.evaluate(doorbell._DOT_READY, arg) is True
+                return self.evaluate_handle(script, arg)
             assert self.evaluate(script, arg) is True
 
         def evaluate_handle(self, script, args):

@@ -132,7 +132,7 @@ const exactLinkHref = node => {
 """
 def _dot_guard_script() -> str:
     return """
-const DOT_THREAD_SEL = 'main.thread-pane[data-codex-composer-reference-drop-target]';
+const DOT_THREAD_SEL = 'main[data-codex-composer-reference-drop-target]';
 const DOT_WRAP_SEL = '.composer-wrap';
 const DOT_ROOT_SEL = '[data-dot-composer]';
 // These layout selectors are used only to detect drafts before closing an owned tab.
@@ -227,13 +227,11 @@ const dotComposerMedia = (region, list) =>
 const dotDraftAttachment = (el, list) => !list?.contains(el) &&
   (el.matches('input[type="file"]') ? !!el.files?.length : visibleRendered(el));
 const dotSurfaceFailure = (readbackOnly = false) => {
-  if (document.readyState !== 'complete') return 'NOT_READY';
   if (authBlocked()) return 'AUTH';
   const thread = dotThread();
   if (!thread) return 'THREAD';
   const historyBusy = readbackOnly ? null : dotHistoryList(thread)?.closest('[aria-busy="true"]');
   if (!readbackOnly && (
-      visible('[role="progressbar"]').some(el => thread.contains(el)) ||
       !!thread.closest('[aria-busy="true"]') ||
       (!!historyBusy && thread.contains(historyBusy)))) return 'BUSY';
   if (visible(
@@ -500,10 +498,22 @@ const dotInventory = (thread = dotThread()) => {
     const ownerBody = mt.closest('.message-body');
     if (!ownerBody || !knownBodies.has(ownerBody)) return {ok: false, ambiguous: false};
   }
+  // Native reply-chain buttons point to earlier turns (including off-page turns).
+  // They render beside the message body, not as independent history rows.
+  const byRow = new Map(rows.map(r => [r.row, r]));
+  const isReplyNavigationRef = el => {
+    if (!el.matches('button.reply-reference.reply-chain-reference[type="button"]') ||
+        el.getAttribute('data-turn-id') !== null) return false;
+    const owner = byRow.get(el.closest('article.message-row'));
+    if (!owner || owner.body.contains(el) || el.contains(owner.body)) return false;
+    const refId = el.getAttribute('data-message-id');
+    return DOT_FULL_ID.test(refId || '') && refId !== owner.fullId &&
+      refId.split('~', 2).join('~') === owner.fullId.split('~', 2).join('~');
+  };
   let strayDuplicateRef = false;
   let hasOutOfScopeId = false;
   for (const el of allIdNodes) {
-    if (knownIdNodes.has(el)) continue;
+    if (knownIdNodes.has(el) || isReplyNavigationRef(el)) continue;
     hasOutOfScopeId = true;
     for (const attr of ['data-message-id', 'data-turn-id']) {
       const val = el.getAttribute(attr);
@@ -526,36 +536,31 @@ const turnRefs = () => {
   if (!inv.ok) return false;
   return [...inv.refs];
 };
-const matches = () => {
-  const inv = dotInventory();
-  if (!inv.ok) return [];
-  return inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
-};
+const matches = (inv = dotInventory()) =>
+  inv.ok ? inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl)) : [];
 const sameRefs = (refs, expected) => {
   if (!Array.isArray(refs) || !Array.isArray(expected) || refs.length !== expected.length) return false;
   const actual = [...refs].sort(), wanted = [...expected].sort();
   return actual.every((ref, index) => ref === wanted[index]);
 };
-const refsFailure = () => {
-  const refs = turnRefs();
+const refsFailure = inventory => {
+  const refs = inventory ? inventory.refs : turnRefs();
   if (!refs) return 'INVENTORY_INVALID';
   if (!projectMatches()) return 'AUTHORITY';
   return sameRefs(refs, args.standbyRefs) ? null : 'INVENTORY_CHANGED';
 };
-const refsOk = () => refsFailure() === null;
+const refsOk = inventory => refsFailure(inventory) === null;
 const inspect = (expectText = false, detail = false) => {
   const surface = reason => detail ? reason : 'SURFACE_UNPROVEN';
   if (!sameDocument()) return detail ? 'DOCUMENT' : 'TARGET_PAGE_CHANGED';
   if (!sameRoute()) return detail ? 'ROUTE' : 'TARGET_PAGE_CHANGED';
   if (!projectMatches()) return surface('AUTHORITY');
   if (!accountMatches()) return detail ? 'ACCOUNT' : 'ACCOUNT_UNPROVEN';
-  if (authBlocked()) return detail ? 'AUTH' : 'PROJECT_AUTH_SURFACE';
-  const initialSurface = dotSurfaceFailure(true);
-  if (initialSurface !== null) return surface(initialSurface);
+  const surfaceFailure = dotSurfaceFailure(false);
+  if (surfaceFailure === 'AUTH') return detail ? 'AUTH' : 'PROJECT_AUTH_SURFACE';
   if (visible(args.stop).length || visible(DOT_EXTRA_STOP_SEL).length)
     return detail ? 'GENERATION' : 'GENERATION_ACTIVE';
-  const activeSurface = dotSurfaceFailure(false);
-  if (activeSurface !== null) return surface(activeSurface);
+  if (surfaceFailure !== null) return surface(surfaceFailure);
   const thread = dotThread();
   if (!thread) return surface('THREAD');
   const inv = dotInventory(thread);
@@ -566,7 +571,7 @@ const inspect = (expectText = false, detail = false) => {
   if (roots.length !== 1) return surface('COMPOSER');
   const root = roots[0];
   if (!thread.contains(root) || root === thread || !visibleRendered(root) ||
-      visible('[data-codex-composer-root]').some(el => el !== root)) return surface('COMPOSER');
+      visible('[data-codex-composer-root]').some(el => el !== root && thread.contains(el))) return surface('COMPOSER');
   const region = dotComposerRegion(thread, inv.list, root);
   if (!region) return surface('COMPOSER');
   const wrap = root.closest(DOT_WRAP_SEL) || root;
@@ -576,7 +581,6 @@ const inspect = (expectText = false, detail = false) => {
   const box = editors[0];
   if (box.id === 'prompt-textarea' || box === root || !root.contains(box) ||
       box.closest('form')) return surface('COMPOSER');
-  if (visible('#prompt-textarea').length) return surface('COMPOSER');
   const otherEditables = visible('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], textarea')
     .filter(el => el !== box && (wrap.contains(el) || thread.contains(el)));
   if (otherEditables.length) return surface('COMPOSER');
@@ -595,21 +599,19 @@ const inspect = (expectText = false, detail = false) => {
   if ([...thread.querySelectorAll('input[type="file"], ' + DOT_DRAFT_CHIP_SEL)].some(
         el => dotDraftAttachment(el, inv.list))) return 'DRAFT_PRESENT';
   if (dotComposerMedia(region, inv.list)) return 'DRAFT_PRESENT';
-  const allVisibleSends = visible(sendSel);
-  if (allVisibleSends.some(b => !root.contains(b))) return surface('SEND_CONTROL');
-  const buttons = allVisibleSends.filter(visibleRendered);
+  const buttons = visible(sendSel).filter(button => root.contains(button) && visibleRendered(button));
   if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : surface('SEND_CONTROL');
   if (!expectText && buttons.length) {
     const button = buttons[0];
     if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return surface('SEND_CONTROL');
     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') return 'DRAFT_PRESENT';
   }
-  return {box, buttons, thread, wrap, root, editorHost: box.parentElement};
+  return {box, buttons, thread, root, inventory: inv};
 };
 const readyProjectSend = () => {
   const result = inspect(true);
   if (typeof result === 'string') return result;
-  if (matches().length || !refsOk()) return 'SURFACE_UNPROVEN';
+  if (matches(result.inventory).length || !refsOk(result.inventory)) return 'SURFACE_UNPROVEN';
   if (!result.buttons.length) return 'SEND_BUTTON_ABSENT';
   const button = result.buttons[0];
   return sendBlock(button) || button;
@@ -942,26 +944,30 @@ _CHECK_BODY = """
  return 'READY';
 """
 _CHECK = "(args) => { " + _GUARD + _CHECK_BODY + "}"
-_DOT_CHECK = "(args) => { " + _DOT_GUARD + _CHECK_BODY + "}"
+_DOT_SNAPSHOT_BODY = '''
+ const result = inspect();
+ if (typeof result === 'string') return result;
+ if (matches(result.inventory).length) return 'OUTBOUND_ALREADY_PRESENT';
+ return args.snapshotRefs ? result.inventory.refs : 'READY';
+'''
+_DOT_CHECK = "(args) => { " + _DOT_GUARD + _DOT_SNAPSHOT_BODY + "}"
 
 
 def _dot_insert_body() -> str:
     return """
  const sameComposerOwner = (a, b) =>
-   !!a && !!b && a.thread === b.thread && a.wrap === b.wrap &&
-   a.root === b.root && a.editorHost === b.editorHost;
+   !!a && !!b && a.thread === b.thread && a.root === b.root;
  // Only these fixed probe outcomes leave the browser; no DOM text, IDs or URLs.
  const stopped = (phase, observed) => {
    if (observed === 'DRAFT_PRESENT') return 'DOT_INSERT_UNEXPECTED_DRAFT';
    const reason = typeof observed === 'string' ? observed :
-     (matches().length ? 'DUPLICATE' : refsFailure());
+     (matches(observed.inventory).length ? 'DUPLICATE' : refsFailure(observed.inventory));
    return reason === null ? null : 'DOT_INSERT_' + phase + '_' + reason;
  };
  const first = inspect(false, true);
  const firstStop = stopped('INITIAL', first);
  if (firstStop !== null) return firstStop;
  let box = first.box;
- if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
  let recovered = false;
  try {
    box.focus();
@@ -976,7 +982,6 @@ def _dot_insert_body() -> str:
    // At most one guarded re-resolve/refocus strictly before any browser mutation.
    recovered = true;
    box = afterFocus.box;
-   if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
    if (document.activeElement !== box) {
      try {
        box.focus();
@@ -991,10 +996,8 @@ def _dot_insert_body() -> str:
        document.activeElement !== box) {
      return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
    }
-   if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
- } else {
-   if (document.activeElement !== box) return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
-   if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
+ } else if (document.activeElement !== box) {
+   return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
  }
  try {
    const select = window.getSelection();
@@ -1042,7 +1045,6 @@ def _dot_insert_body() -> str:
      document.activeElement !== box) {
    return 'DOT_INSERT_FOCUS_IDENTITY_BLOCKED';
  }
- if ((box.textContent || '') !== '') return 'DOT_INSERT_UNEXPECTED_DRAFT';
  if (typeof document.execCommand !== 'function') return 'DOT_INSERT_COMMAND_REJECTED';
  let cmdOk;
  try {
@@ -1053,9 +1055,8 @@ def _dot_insert_body() -> str:
  if (cmdOk === false) {
    try {
      const postReject = inspect();
-     if (typeof postReject === 'string' || matches().length || !refsOk() ||
-         !sameComposerOwner(first, postReject) || postReject.box !== box ||
-         (box.textContent || '') !== '') {
+     if (typeof postReject === 'string' || matches(postReject.inventory).length || !refsOk(postReject.inventory) ||
+         !sameComposerOwner(first, postReject) || postReject.box !== box) {
        return 'DOT_INSERT_COMMAND_UNKNOWN';
      }
    } catch (_err) {
@@ -1066,8 +1067,8 @@ def _dot_insert_body() -> str:
  if (cmdOk !== true) return 'DOT_INSERT_COMMAND_UNKNOWN';
  try {
    const postInsert = inspect(true);
-   if (typeof postInsert === 'string' || matches().length || !refsOk() ||
-       !sameComposerOwner(first, postInsert) || !equivalent(postInsert.box, true)) {
+   if (typeof postInsert === 'string' || matches(postInsert.inventory).length ||
+       !refsOk(postInsert.inventory) || !sameComposerOwner(first, postInsert)) {
      return 'DOT_INSERT_READBACK_UNPROVEN';
    }
  } catch (_err) {
@@ -4687,17 +4688,18 @@ class LocalChromeDoorbellAdapter:
                     check_connected()
                     if dot_witness(page) != (identity, clock):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
-                    ready = page.evaluate(_DOT_CHECK, args)
-                    if ready == "SURFACE_UNPROVEN":
+                    snapshot_args = {**args, "snapshotRefs": True}
+                    refs = page.evaluate(_DOT_CHECK, snapshot_args)
+                    if refs == "SURFACE_UNPROVEN":
                         deadline = time.monotonic() + _PROJECT_READY_SECONDS
-                        while ready == "SURFACE_UNPROVEN" and time.monotonic() < deadline:
+                        while refs == "SURFACE_UNPROVEN" and time.monotonic() < deadline:
                             time.sleep(_PROJECT_POLL_SECONDS)
                             check_connected()
                             if dot_witness(page) != (identity, clock):
                                 return LocalUISendResult("TARGET_PAGE_CHANGED")
-                            ready = page.evaluate(_DOT_CHECK, args)
-                    if ready != "READY":
-                        return map_check_hold(ready)
+                            refs = page.evaluate(_DOT_CHECK, snapshot_args)
+                    if type(refs) is str:
+                        return map_check_hold(refs)
                     # READY does not prove the history has finished mounting.
                     # Before publishing any baseline, require two equal valid
                     # samples, spaced apart, in the same exact (idle, empty) UI.
@@ -4710,10 +4712,9 @@ class LocalChromeDoorbellAdapter:
                             check_connected()
                             if dot_witness(page) != (identity, clock):
                                 return LocalUISendResult("TARGET_PAGE_CHANGED")
-                            ready = page.evaluate(_DOT_CHECK, args)
-                            if ready != "READY":
-                                return map_check_hold(ready)
-                        refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
+                            refs = page.evaluate(_DOT_CHECK, snapshot_args)
+                            if type(refs) is str:
+                                return map_check_hold(refs)
                         if (type(refs) is not list or len(refs) > 8192
                                 or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
                                        or _LOCAL_UI_TURN_REF.fullmatch(ref) is not None for ref in refs)
@@ -4749,10 +4750,9 @@ class LocalChromeDoorbellAdapter:
                         raise ValueError("TARGET_PAGE_CHANGED")
 
                 guard()
-                ready = page.evaluate(_DOT_CHECK, args)
-                if ready != "READY":
-                    return map_check_hold(ready)
-                current_refs = page.evaluate(_DOT_PRE_STAGE_REFS, args)
+                current_refs = page.evaluate(_DOT_CHECK, {**args, "snapshotRefs": True})
+                if type(current_refs) is str:
+                    return map_check_hold(current_refs)
                 if (type(current_refs) is not list or len(current_refs) > 8192
                         or len(set(current_refs)) != len(current_refs)
                         or any(type(ref) is not str or _UI_TURN_REF.fullmatch(ref) is None
@@ -4795,9 +4795,10 @@ class LocalChromeDoorbellAdapter:
                     record("T06_INSERT_COMMAND_UNKNOWN")
                     return LocalUISendResult("DOT_INSERT_COMMAND_UNKNOWN", staged=False)
                 try:
-                    page.wait_for_function(_DOT_READY, arg=args,
-                                           timeout=_PROJECT_SEND_READY_MS + _PROJECT_NATIVE_READY_GRACE_MS,
-                                           polling=100)
+                    button = page.wait_for_function(
+                        _DOT_NATIVE_BUTTON, arg=args,
+                        timeout=_PROJECT_SEND_READY_MS + _PROJECT_NATIVE_READY_GRACE_MS, polling=100,
+                    ).as_element()
                 except Exception as exc:
                     if not self._is_playwright_timeout(exc):
                         raise
@@ -4813,11 +4814,10 @@ class LocalChromeDoorbellAdapter:
                         return LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
                     return LocalUISendResult(status if type(status) is str and status in
                                              _PROJECT_SEND_READINESS_FAILURES else "PROJECT_SEND_READY_TIMEOUT")
-                record("T07_SEND_ENABLED")
-                guard()
-                button = page.evaluate_handle(_DOT_NATIVE_BUTTON, args).as_element()
                 if button is None:
                     return LocalUISendResult("SEND_BLOCKED")
+                record("T07_SEND_ENABLED")
+                guard()
                 before_send()
                 guard(effect=True)
                 if button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
