@@ -6513,21 +6513,21 @@ assertEq(refsFn(args), false, 'unready document rejected by refs');
 assertEq(insert(args), 'DOT_INSERT_INITIAL_NOT_READY', 'unready document rejected by insert');
 document.readyState = 'complete';
 
-// 4. Nested main topology & ambiguity guards (never globally relax main count).
+// 4. Irrelevant layout mains are allowed; the actual Dot thread must stay unique.
 const siblingMain = el('main', {class: 'foreign-sibling'});
 body.appendChild(siblingMain);
-assertEq(check(args), 'SURFACE_UNPROVEN', '3 visible mains rejected');
+assertEq(check(args), 'READY', 'unrelated layout main does not block the Dot thread');
 body.removeChild(siblingMain);
 
 body.removeChild(dom.outerMain);
 body.appendChild(dom.threadMain);
 body.appendChild(siblingMain);
-assertEq(check(args), 'SURFACE_UNPROVEN', '2 sibling non-nested mains rejected');
+assertEq(check(args), 'READY', 'unrelated sibling main does not block the Dot thread');
 body.removeChild(siblingMain);
 assertEq(check(args), 'READY', '1 visible unique thread main accepted');
 const nestedChildMain = el('main', {class: 'unexpected-inner'});
 dom.threadMain.appendChild(nestedChildMain);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'inverted nested main inside thread rejected');
+assertEq(check(args), 'READY', 'non-thread nested main is incidental layout');
 dom.threadMain.removeChild(nestedChildMain);
 dom.outerMain.replaceChildren(dom.threadMain);
 body.replaceChildren(dom.outerMain);
@@ -6545,11 +6545,14 @@ dom.threadMain.setAttribute('data-codex-composer-reference-drop-target', '');
 const foreignSend = el('button', {'data-testid': 'send-button'});
 foreignSend.disabled = true;
 dom.markedRoot.appendChild(foreignSend);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'send button outside footer rejected');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'two Send controls in the marked composer are still rejected');
 dom.markedRoot.removeChild(foreignSend);
+dom.threadMain.appendChild(foreignSend);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'visible Send outside marked composer remains a conflict');
+dom.threadMain.removeChild(foreignSend);
 
 dom.footer.removeChild(dom.sendBtn);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'missing send button on preflight rejected');
+assertEq(check(args), 'READY', 'no need for Send to be rendered before staging text');
 dom.footer.appendChild(dom.sendBtn);
 
 const divSend = el('div', {'data-testid': 'send-button'});
@@ -6558,12 +6561,54 @@ assertEq(check(args), 'SURFACE_UNPROVEN', 'non-button send control rejected');
 dom.footer.replaceChildren(dom.markdown, dom.sendBtn);
 
 dom.roleHost.removeAttribute('data-role');
-assertEq(check(args), 'SURFACE_UNPROVEN', 'missing [data-role] between wrap and root rejected');
+assertEq(check(args), 'READY', 'unrelated layout role is optional');
 dom.roleHost.setAttribute('data-role', 'composer-host');
+
+dom.footer.removeAttribute('data-composer-footer-responsive');
+dom.markdown.removeAttribute('data-composer-markdown');
+dom.composerWrap.removeAttribute('class');
+dom.markedRoot.removeAttribute('data-codex-composer-root');
+const toast = el('div', {role: 'alert'}, [txt('Non-modal notice')]);
+const sideFrame = el('iframe');
+dom.outerMain.appendChild(toast);
+dom.outerMain.appendChild(sideFrame);
+assertEq(check(args), 'READY', 'one marked Dot composer without decoration accepts input');
+dom.messageList.setAttribute('aria-busy', 'true');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'busy actual history blocks staging without cosmetic main checks');
+dom.messageList.removeAttribute('aria-busy');
+dom.outerMain.removeChild(toast);
+dom.outerMain.removeChild(sideFrame);
+dom.footer.removeChild(dom.sendBtn);
+assertEq(check(args), 'READY', 'wrapperless clean composer can defer Send');
+const wrapperlessChip = el('div', {'data-testid': 'attachment-chip'}, [txt('unsent.pdf')]);
+dom.roleHost.appendChild(wrapperlessChip);
+assertEq(check(args), 'DRAFT_PRESENT', 'wrapperless sibling chip blocks staging');
+assertEq(insert(args), 'DOT_INSERT_UNEXPECTED_DRAFT', 'sibling attachment never stages text');
+dom.roleHost.removeChild(wrapperlessChip);
+const siblingMedia = el('audio', {controls: ''});
+dom.roleHost.appendChild(siblingMedia);
+assertEq(check(args), 'DRAFT_PRESENT', 'wrapperless sibling plain media blocks staging');
+dom.roleHost.removeChild(siblingMedia);
+dom.messageList.appendChild(dom.composerWrap);
+assertEq(check(args), 'SURFACE_UNPROVEN', 'composer nested in history fails closed');
+dom.threadMain.appendChild(dom.composerWrap);
+dom.fileInput.files = [{name: 'sibling.pdf'}];
+assertEq(check(args), 'DRAFT_PRESENT', 'wrapperless sibling file input blocks staging');
+dom.fileInput.files = [];
+const mirrorDraft = el('textarea', {hidden: ''});
+mirrorDraft.value = 'unsent text';
+dom.roleHost.appendChild(mirrorDraft);
+assertEq(check(args), 'DRAFT_PRESENT', 'wrapperless hidden sibling draft blocks staging');
+dom.roleHost.removeChild(mirrorDraft);
+dom.footer.appendChild(dom.sendBtn);
+dom.composerWrap.setAttribute('class', 'composer-wrap');
+dom.footer.setAttribute('data-composer-footer-responsive', '');
+dom.markdown.setAttribute('data-composer-markdown', '');
+dom.markedRoot.setAttribute('data-codex-composer-root', '');
 
 const dupWrap = el('div', {class: 'composer-wrap'});
 dom.threadMain.appendChild(dupWrap);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous .composer-wrap rejected');
+assertEq(check(args), 'READY', 'empty layout wrapper is not another composer');
 dom.threadMain.removeChild(dupWrap);
 
 const dupRoot = el('div', {'data-codex-composer-root': '', 'data-dot-composer': ''});
@@ -6573,11 +6618,11 @@ dom.roleHost.removeChild(dupRoot);
 
 const dupFooter = el('div', {'data-composer-footer-responsive': '', 'data-composer-rows': '1'});
 dom.markedRoot.appendChild(dupFooter);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous composer footer rejected');
+assertEq(check(args), 'READY', 'extra empty layout footer is not another Send control');
 dom.markedRoot.removeChild(dupFooter);
 
 dom.footer.appendChild(dom.editor);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'editor outside [data-composer-markdown] rejected');
+assertEq(check(args), 'READY', 'editor mounted directly in the marked composer works');
 dom.markdown.appendChild(dom.editor);
 
 const badForm = el('form');
@@ -6681,6 +6726,19 @@ dom.fileInput.files = [{name: 'late.png'}];
 assertEq(ready(args), false, 'post-stage attachment outside footer blocks ready');
 assertEq(nativeStatus(args), 'DRAFT_PRESENT', 'post-stage attachment reports DRAFT_PRESENT');
 dom.fileInput.files = [];
+dom.composerWrap.removeAttribute('class');
+dom.roleHost.appendChild(chip);
+assertEq(nativeStatus(args), 'DRAFT_PRESENT', 'late wrapperless sibling chip blocks Send');
+assertEq(nativeButtonCurrent(dom.sendBtn, args), false, 'late sibling chip invalidates selected button');
+dom.roleHost.removeChild(chip);
+dom.roleHost.appendChild(siblingMedia);
+assertEq(nativeButtonCurrent(dom.sendBtn, args), false, 'late wrapperless sibling media blocks click');
+dom.roleHost.removeChild(siblingMedia);
+dom.fileInput.files = [{name: 'late-wrapperless.png'}];
+assertEq(nativeStatus(args), 'DRAFT_PRESENT', 'late wrapperless sibling file input blocks Send');
+dom.fileInput.files = [];
+assertEq(nativeStatus(args), 'READY', 'clean wrapperless staged draft may send');
+dom.composerWrap.setAttribute('class', 'composer-wrap');
 
 // Send button disabled / occluded / missing / ambiguous after staging.
 dom.sendBtn.disabled = true;
@@ -7723,6 +7781,32 @@ const chip = el('div', {'data-testid': 'file-preview'}, [txt('img')]);
 dom.roleHost.appendChild(chip);
 assertEq(dotDraftPresent(args), true, 'attachment preview chip detected as draft');
 dom.roleHost.removeChild(chip);
+dom.composerWrap.removeAttribute('class');
+dom.roleHost.appendChild(chip);
+assertEq(dotDraftPresent(args), true, 'wrapperless sibling preview protects tab custody');
+dom.roleHost.removeChild(chip);
+const bareMedia = el('img', {src: 'blob:synthetic-draft'});
+dom.roleHost.appendChild(bareMedia);
+assertEq(dotDraftPresent(args), true, 'wrapperless sibling bare media protects tab custody');
+dom.roleHost.removeChild(bareMedia);
+dom.messageList.appendChild(bareMedia);
+assertEq(dotDraftPresent(args), false, 'bare media in history does not protect a blank draft');
+dom.messageList.removeChild(bareMedia);
+dom.messageList.appendChild(dom.composerWrap);
+dom.markedRoot.appendChild(chip);
+assertEq(dotDraftPresent(args), true, 'overlapping history never hides a composer attachment');
+dom.markedRoot.removeChild(chip);
+dom.threadMain.appendChild(dom.composerWrap);
+dom.messageList.appendChild(chip);
+assertEq(dotDraftPresent(args), false, 'historical attachment preview is not a draft');
+dom.messageList.removeChild(chip);
+const hiddenDraft = el('textarea', {hidden: ''});
+hiddenDraft.value = 'user draft';
+dom.roleHost.appendChild(hiddenDraft);
+assertEq(dotDraftPresent(args), true, 'wrapperless hidden draft protects tab custody');
+dom.roleHost.removeChild(hiddenDraft);
+assertEq(dotDraftPresent(args), false, 'wrapperless blank draft still permits cleanup');
+dom.composerWrap.setAttribute('class', 'composer-wrap');
 // Document clock or URL drift returns TARGET_PAGE_CHANGED.
 location.href = 'https://chatgpt.com/c/00000000-0000-0000-0000-000000000001';
 assertEq(dotDraftPresent(args), 'TARGET_PAGE_CHANGED', 'navigated foreign URL fails closed in draft probe');
