@@ -6877,6 +6877,27 @@ assertEq(prove(args), false, 'out-of-scope unrelated data-message-id fails close
 assertEq(refsFn(args), false, 'out-of-scope unrelated data-message-id fails refs');
 dom.outerMain.removeChild(strayOther);
 
+// Real Dot reply navigation points to an already loaded turn or to an off-page turn.
+// Neither control changes the unique row inventory or can stand in for a USER turn.
+const replyPreview = id => el('button', {
+  type: 'button', class: 'reply-reference reply-chain-reference', 'data-message-id': id,
+}, [txt(args.text)]);
+const replyLoaded = replyPreview(makeFullId(freshHexA));
+const replyOffPage = replyPreview(makeFullId('29'.repeat(16)));
+priorSelfRow.appendChild(replyLoaded);
+priorSelfRow.appendChild(replyOffPage);
+assertEq(prove(args), 'Sentinel_' + freshHexA, 'reply navigation is not another USER turn');
+assertEq(refsFn(args).filter(ref => ref === 'Sentinel_' + freshHexA).length, 1, 'loaded reference cannot duplicate the canonical id');
+assertEq(refsFn(args).includes('Sentinel_' + '29'.repeat(16)), false, 'off-page reference is not a turn');
+const foreignRoomRef = replyPreview(makeFullId(freshHexA, '9'.repeat(32), '8'.repeat(32)));
+priorSelfRow.appendChild(foreignRoomRef);
+assertEq(refsFn(args), false, 'reply-looking reference to another room still rejected');
+priorSelfRow.removeChild(foreignRoomRef);
+dom.outerMain.appendChild(replyLoaded);
+assertEq(refsFn(args), false, 'reply-looking control outside its history row still rejected');
+dom.outerMain.removeChild(replyLoaded);
+priorSelfRow.removeChild(replyOffPage);
+
 // 9j. Prefix / suffix / lookalike / collapsed newlines / body-text echo / hidden child / spoofed link rejected.
 for (const [label, builder] of [
   ['prefix', () => [txt(args.text.slice(0, -1))]],

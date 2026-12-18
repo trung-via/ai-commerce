@@ -500,10 +500,22 @@ const dotInventory = (thread = dotThread()) => {
     const ownerBody = mt.closest('.message-body');
     if (!ownerBody || !knownBodies.has(ownerBody)) return {ok: false, ambiguous: false};
   }
+  // Native reply-chain buttons point to earlier turns (including off-page turns).
+  // They render beside the message body, not as independent history rows.
+  const byRow = new Map(rows.map(r => [r.row, r]));
+  const isReplyNavigationRef = el => {
+    if (!el.matches('button.reply-reference.reply-chain-reference[type="button"]') ||
+        el.getAttribute('data-turn-id') !== null) return false;
+    const owner = byRow.get(el.closest('article.message-row'));
+    if (!owner || owner.body.contains(el) || el.contains(owner.body)) return false;
+    const refId = el.getAttribute('data-message-id');
+    return DOT_FULL_ID.test(refId || '') && refId !== owner.fullId &&
+      refId.split('~', 2).join('~') === owner.fullId.split('~', 2).join('~');
+  };
   let strayDuplicateRef = false;
   let hasOutOfScopeId = false;
   for (const el of allIdNodes) {
-    if (knownIdNodes.has(el)) continue;
+    if (knownIdNodes.has(el) || isReplyNavigationRef(el)) continue;
     hasOutOfScopeId = true;
     for (const attr of ['data-message-id', 'data-turn-id']) {
       const val = el.getAttribute(attr);
