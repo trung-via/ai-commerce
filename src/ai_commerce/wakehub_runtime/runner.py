@@ -346,6 +346,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "9c24b7a7153976ea4394d52b0f4bc524444c1fe4"),
     # Engineering defaults accept either preferred provider; receipt contract unchanged.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5f4bdadf1693f5be3d7408d051f29429a673f73e"),
+    # M05/A03 validated readback; same protected publisher and existing effect scope.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -424,6 +426,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "9c24b7a7153976ea4394d52b0f4bc524444c1fe4"),
     # Engineering defaults accept either preferred provider; receipt contract unchanged.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5f4bdadf1693f5be3d7408d051f29429a673f73e"),
+    # M05/A03 validated readback; same protected publisher and existing effect scope.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -11184,7 +11188,7 @@ def _a10_return_observation(phase="NOT_OBSERVED", *, decision_id=None) -> dict:
 
 
 def _observe_a10_research(scope: dict | None, job_id: str) -> dict:
-    """Project committed M00 evidence only. Dispatch outcomes require separate consumer proof."""
+    """Project committed M00 evidence and separately verified A03 intake."""
     missing = dict(job_id=job_id, status="NOT_OBSERVED", request_sha256=None, research_source_sha=None,
                    receipt_id=None, response_bytes_sha256=None, downstream_status="NOT_OBSERVED",
                    downstream_receipt_id=None, original_return=_a10_return_observation())
@@ -11216,8 +11220,13 @@ def _observe_a10_research(scope: dict | None, job_id: str) -> dict:
         actual = bytes_digest(raw)
         if receipt != current.accepted_receipt or actual != receipt["response_bytes_sha256"]:
             return uncertain
-        return dict(registered, status="RESULT_VERIFIED", receipt_id=receipt["receipt_id"],
-                    response_bytes_sha256=actual)
+        verified = dict(registered, status="RESULT_VERIFIED", receipt_id=receipt["receipt_id"],
+                        response_bytes_sha256=actual)
+        try:
+            downstream, downstream_id = owner.inspect_a10_downstream(current.request_sha256, receipt, raw)
+        except (OrchestrationError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError):
+            return dict(verified, downstream_status="UNVERIFIED")
+        return dict(verified, downstream_status=downstream, downstream_receipt_id=downstream_id)
     except (OrchestrationError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError):
         return uncertain
 

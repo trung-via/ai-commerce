@@ -88,7 +88,7 @@ from ..signals.importer import prepare_pinned_source
 from ..trends import TrendRule, build_series, evaluate_trend
 from ..trends.tracking import M00_RULE
 from .briefs import CreativeBridgeError, freeform_brief, opportunity_to_brief, selected_opportunity_to_brief
-from .schemas import MAX_RECORD_BYTES, MAX_TEXT_BYTES
+from .schemas import MAX_A03_BRIEF_BYTES, MAX_RECORD_BYTES, MAX_TEXT_BYTES
 
 
 def add_parser(commands) -> None:
@@ -427,13 +427,14 @@ def _job_input(base: Path, name) -> Path:
     return path
 
 
-def _write_job_record(path: Path, value: dict) -> bool:
+def _write_job_record(path: Path, value: dict, *, byte_limit: int = MAX_JOB_RESULT_BYTES,
+                      too_large: str = "JOB_RESULT_TOO_LARGE") -> bool:
     """Immutable content write, exclusive reservation and exact replay only."""
     raw = canonical_bytes(value) + b"\n"
-    require(len(raw) <= MAX_JOB_RESULT_BYTES, "JOB_RESULT_TOO_LARGE")
+    require(len(raw) <= byte_limit, too_large)
     path = local_path(path)
     if path.exists():
-        require(path.stat().st_nlink == 1 and read_local(path, limit=MAX_JOB_RESULT_BYTES) == raw, "JOB_STATE_CONFLICT")
+        require(path.stat().st_nlink == 1 and read_local(path, limit=byte_limit) == raw, "JOB_STATE_CONFLICT")
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     local_path(path)
@@ -444,7 +445,7 @@ def _write_job_record(path: Path, value: dict) -> bool:
             os.fsync(stream.fileno())
         return True
     except FileExistsError:
-        require(read_local(path, limit=MAX_JOB_RESULT_BYTES) == raw, "JOB_STATE_CONFLICT")
+        require(read_local(path, limit=byte_limit) == raw, "JOB_STATE_CONFLICT")
         return False
 
 
@@ -747,9 +748,10 @@ def _run_brain_research_automation(
         if decision["outcome"] == "NO_SUITABLE_OPPORTUNITY":
             return finish("COMPLETE", "NO_SUITABLE_OPPORTUNITY", "NO_SUITABLE_OPPORTUNITY")
         brief = selected_opportunity_to_brief(decision=decision, job_dir=job_dir, **decision_kwargs)
-        _write_job_record(job_dir / "brief.json", brief)
+        _write_job_record(job_dir / "brief.json", brief, byte_limit=MAX_A03_BRIEF_BYTES,
+                          too_large="JOB_BRIEF_TOO_LARGE")
         brief_path = local_path(job_dir / "brief.json")
-        brief_raw = read_local(brief_path, limit=MAX_RECORD_BYTES)
+        brief_raw = read_local(brief_path, limit=MAX_A03_BRIEF_BYTES)
         require(brief_raw == canonical_bytes(brief) + b"\n", "JOB_BRIEF_BYTES_MISMATCH")
         result.update(
             brief=brief,
@@ -1000,9 +1002,10 @@ def _run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_di
         brief = selected_opportunity_to_brief(decision=decision, **context)
         if actor == "HUMAN":
             _write_job_record(job_dir / "selection.json", selection)
-        _write_job_record(job_dir / "brief.json", brief)
+        _write_job_record(job_dir / "brief.json", brief, byte_limit=MAX_A03_BRIEF_BYTES,
+                          too_large="JOB_BRIEF_TOO_LARGE")
         brief_path = local_path(job_dir / "brief.json")
-        brief_raw = read_local(brief_path, limit=MAX_RECORD_BYTES)
+        brief_raw = read_local(brief_path, limit=MAX_A03_BRIEF_BYTES)
         require(brief_raw == canonical_bytes(brief) + b"\n", "JOB_BRIEF_BYTES_MISMATCH")
         result.update(brief=brief, brief_sha256=digest(brief), brief_ref=str(brief_path),
                       brief_bytes_sha256=sha256_bytes(brief_raw))

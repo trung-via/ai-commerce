@@ -11158,7 +11158,10 @@ def _validate_wakehub_operational_snapshot(receipt):
             "research_source_sha": sha if registered else absent,
             "receipt_id": receipt_id if verified else absent,
             "response_bytes_sha256": identifier if verified else absent,
-            "downstream_status": ("NOT_OBSERVED",), "downstream_receipt_id": absent,
+            "downstream_status": (("NOT_OBSERVED", "UNVERIFIED", "UNKNOWN", "NO_SUITABLE_OPPORTUNITY",
+                                   "INSUFFICIENT_EVIDENCE", "A03_INTAKE_VERIFIED") if verified else ("NOT_OBSERVED",)),
+            "downstream_receipt_id": (identifier if verified and research.get("downstream_status")
+                                      == "A03_INTAKE_VERIFIED" else absent),
             "original_return": {
                 "phase": phases_allowed,
                 "decision_id": identifier if reserved or phase == "NO_RESERVATION" else absent,
