@@ -176,3 +176,26 @@ def accept_signed_dot_grade(pilot, raw, *, witness, scope, authority, resume=Fal
     if resume:
         return pilot.resume_after_verified_grade(grade)
     return pilot.accept_verified_grade(grade)
+
+
+def accept_supervisor_training_grade(pilot, raw, *, witness, scope, authority,
+                                     artifacts, revalidate) -> Step:
+    """Protected observe-only receipt admission; no successor reservation or Send.
+
+    The caller supplies immutable bytes read independently, in frozen arm order,
+    and revalidates native custody after the slow signature check.
+    """
+    try:
+        _require(type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
+                 and type(artifacts) is tuple and len(artifacts) == 2
+                 and callable(revalidate)
+                 and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024
+                         for value in artifacts)
+                 and tuple(sha256(value).hexdigest() for value in artifacts)
+                     == witness.outcome.artifact_digests)
+        revalidate()
+        grade = _grade_for(pilot, raw, witness, scope, authority, resume=False)
+        revalidate()
+    except (Denied, OSError, ValueError, RecursionError):
+        return Step.GRADE_REJECTED
+    return pilot.accept_verified_grade(grade, defer_successor=True)

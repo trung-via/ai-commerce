@@ -16043,6 +16043,59 @@ def test_registered_tick_keeps_unknown_hostops_assessment_unresolved(project_iss
     assert f.outbox(pin.execution_id) == [outbox]
 
 
+def test_registered_supervisor_training_return_consumes_one_protected_tick(
+        synthetic_project_activation, monkeypatch):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    deployment = dict(source_sha=runtime.registration.source_sha, source_digest="a" * 64,
+                      config_digest=pin, desktop=f.desktop, session=f.owner[1], sid=runtime.principal,
+                      config=str(f.config), nonce="a" * 32, comment=23,
+                      instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52")
+    f.deployment["Run"] = json.dumps(deployment)
+    monkeypatch.setattr(r, "_deployment_health", lambda *a, **k: (lambda *args, **kw: None, lambda *_: None))
+    slots, calls = set(), []
+
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        assert name not in slots
+        slots.add(name)
+        try:
+            yield
+        finally:
+            slots.remove(name)
+
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+
+    def reconcile(chrome, health, handoff):
+        assert r._SUPERVISOR_TICK_MUTEX in slots
+        assert chrome._operational_custody is not None and handoff is job
+        calls.append("observe")
+        return r.Result("ACK", "TRAINING_RETURN_GRADE_ACCEPTED", health.evidence_type)
+
+    def normal(chrome, health):
+        assert r._SUPERVISOR_TICK_MUTEX in slots
+        calls.append("project")
+        return r.Result("HOLD", "PROJECT_DECISION_WAITING", health.evidence_type)
+
+    monkeypatch.setattr(r, "_reconcile_supervisor_training_return", reconcile)
+    monkeypatch.setattr(r, "_run_project_wake", normal)
+    monkeypatch.setattr(r._SupervisorChrome, "run_once", lambda chrome, **_: r.Result(
+        "HOLD", "CHROME_OWNED", chrome.runtime.registration.evidence_type,
+    ))
+    job = object()  # only scheduling is stubbed; the typed receiver has its own real protocol test
+    assert r.run_supervisor(f.config, f.root, dry_run=True, _deployment=deployment,
+                            _training_return_job=job).code == "DRY_RUN_NO_EFFECTS"
+    assert calls == []
+    r.run_supervisor(f.config, f.root, max_ticks=2, idle_seconds=1,
+                     _deployment=deployment, _training_return_job=job)
+    assert calls == ["observe", "project"]
+    calls.clear()
+    r.run_supervisor(f.config, f.root, max_ticks=1, idle_seconds=1, _deployment=deployment)
+    assert calls == ["project"]
+
+
 def test_scope_only_hostops_receipt_cannot_prove_plain_supervisor_deploy(project_issue_ingress):
     f = project_issue_ingress
     pin = f.bind(operation=r._HOSTOPS_DEPLOY, bound=True)

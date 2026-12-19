@@ -18322,11 +18322,107 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
     return outcome
 
 
+@dataclass(frozen=True, repr=False)
+class _TrainingReturnJob:
+    """Frozen, process-local input from the trusted host composition only.
+
+    Not a config schema, CLI option, issuer enrollment, or Send grant.
+    Artifact bytes must come from the private independent grade producer.
+    """
+
+    pilot: object
+    scope: object
+    grader: object
+    dot_url: str
+    message: str
+    route_generation: int
+    prior_refs: tuple[str, ...]
+    grade: bytes
+    artifacts: tuple[bytes, bytes]
+
+
+def _reconcile_supervisor_training_return(
+    chrome: _SupervisorChrome, health: Result, job: _TrainingReturnJob,
+) -> Result:
+    from ai_commerce.learning.training_grade import (
+        TrainingGradeAuthority, TrainingGradeScope, accept_supervisor_training_grade,
+    )
+    from ai_commerce.learning.training_pilot import Step, TrainingPilot
+
+    runtime = chrome.runtime
+    registration = runtime.registration
+    evidence = registration.evidence_type
+    selection = runtime.project
+    _require(
+        type(job) is _TrainingReturnJob and type(job.pilot) is TrainingPilot
+        and type(job.scope) is TrainingGradeScope and type(job.grader) is TrainingGradeAuthority
+        and type(job.route_generation) is int and job.route_generation == registration.binding.generation
+        and registration.project_only and selection is not None
+        and runtime.chrome_lifecycle != "paused" and not chrome.hostops
+        and health.code == "CHROME_OWNED" and chrome._operational_custody is not None
+        and not chrome.stop(),
+        "TRAINING_RETURN_CUSTODY_UNVERIFIED",
+    )
+    scope = job.scope
+    _require(
+        scope.source_sha == registration.source_sha and scope.account_id == selection.account_id
+        and type(scope.turn) is cdp_doorbell.TrainingDotReturn
+        and type(job.message) is str and job.message.isascii() and 0 < len(job.message) <= 8192
+        and scope.turn.matches_request(job.message)
+        and bytes_digest(job.message.encode("ascii")) == scope.payload_sha256,
+        "TRAINING_RETURN_SCOPE_UNVERIFIED",
+    )
+    custody = chrome._operational_custody
+    sender = chrome.sender
+    adapter = sender.adapter
+    project_context = sender.project_context
+    _require(type(adapter) is LocalChromeDoorbellAdapter and not adapter.allow_submit
+             and project_context is not None, "TRAINING_RETURN_CUSTODY_UNVERIFIED")
+    custody()
+    chrome_before = chrome._lifecycle_snapshot()
+    _require(chrome_before[0] == "OWNED" and not chrome_before[2]
+             and sender._matches_owner(chrome_before, *project_context),
+             "TRAINING_RETURN_CUSTODY_UNVERIFIED")
+
+    def revalidate() -> None:
+        _require(not chrome.stop() and chrome._operational_custody is custody
+                 and sender.project_context == project_context,
+                 "TRAINING_RETURN_CUSTODY_UNVERIFIED")
+        custody()
+        live = chrome._lifecycle_snapshot()
+        _require(live[0] == "OWNED" and not live[2]
+                 and sender._same_lifecycle(chrome_before, live)
+                 and sender._matches_owner(live, *project_context),
+                 "TRAINING_RETURN_CUSTODY_UNVERIFIED")
+
+    revalidate()
+    binding = replace(registration.binding, chat_url=job.dot_url)
+    # Direct CDP can only observe an existing, exact USER turn in a saved
+    # document here. No before_open, before_send or fresh-tab callback exists.
+    outcome = adapter.dot_decision_ui(
+        binding=binding, dot_url=job.dot_url, message=job.message,
+        revalidate=revalidate, observe=True, document=scope.document,
+        prior_refs=job.prior_refs, reserved_payload_sha256=scope.payload_sha256,
+        expected_dot_sha256=scope.dot_target_sha256, training_return=scope.turn,
+        expected_user_turn_ref=scope.user_turn_ref, account_id=scope.account_id,
+    )
+    if outcome.code != _UI_TURN_RECONCILED or outcome.staged or outcome.assistant_training is None:
+        return Result("HOLD", "TRAINING_RETURN_NOT_OBSERVED", evidence)
+    step = accept_supervisor_training_grade(
+        job.pilot, job.grade, witness=outcome.assistant_training, scope=scope,
+        authority=job.grader, artifacts=job.artifacts, revalidate=revalidate,
+    )
+    if step is not Step.GRADE_ACCEPTED:
+        return Result("HOLD", "TRAINING_RETURN_GRADE_REJECTED", evidence)
+    return Result("ACK", "TRAINING_RETURN_GRADE_ACCEPTED", evidence)
+
+
 def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: bool = False,
                    max_ticks: int | None = None, idle_seconds: int = 30,
                    max_backoff_seconds: int = 300, on_health: Callable[[str], None] | None = None,
                    observe_only: bool = False, _deployment: dict | None = None,
-                   _startup_receipt: Callable[[str, str], None] | None = None) -> Result:
+                   _startup_receipt: Callable[[str, str], None] | None = None,
+                   _training_return_job: _TrainingReturnJob | None = None) -> Result:
     """One Chrome health tick and at most one due source per iteration.
 
     max_ticks counts iterations, including health-only ticks while sources wait.
@@ -18348,6 +18444,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     observation_pin = None
     issue_config_seen = False
     issue_config_scope = None
+    training_return_consumed = False
     configured_runtime = None
     deployment_owner = None
     protected_project = False
@@ -18443,7 +18540,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
 
     def registered_tick(*, upgrade_observation: bool = False, operational_scope: ExitStack | None = None) -> Result:
         nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
-        nonlocal issue_config_seen, issue_config_scope
+        nonlocal issue_config_seen, issue_config_scope, training_return_consumed
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -18585,6 +18682,20 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         publish_health(chrome.code)
         if stop.is_set():
             return chrome
+
+        if (_training_return_job is not None and not training_return_consumed
+                and deployment_bound and operational_scope is not None
+                and _deployment.get("source_sha") == runtime.registration.source_sha
+                and chrome_context is not None and chrome_context._operational_custody is not None
+                and runtime.chrome_lifecycle != "paused" and chrome.code == "CHROME_OWNED"):
+            # One readback attempt per private handoff, under the same protected
+            # tick used by ordinary project work. Normal ticks without it are unchanged.
+            training_return_consumed = True
+            training = _registered_result(lambda: _reconcile_supervisor_training_return(
+                chrome_context, chrome, _training_return_job,
+            ))
+            return SupervisorTickResult(training.status, training.code, training.evidence_type,
+                                        False, chrome_health=chrome.code)
 
         entries = {_target_key(entry): entry for entry in runtime.targets}
         project_key = (_PROJECT_WAKE, REPOSITORY)
