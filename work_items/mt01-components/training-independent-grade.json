@@ -4,6 +4,6 @@
   "sources": ["src/ai_commerce/learning/training_grade.py"],
   "tests": ["tests/test_training_grade.py"],
   "acs": ["TRAINING.V2.independent-signed-native-grade"],
-  "consumers": ["src/ai_commerce/wakehub_runtime/runner.py"],
+  "consumers": [],
   "contracts": []
 }
