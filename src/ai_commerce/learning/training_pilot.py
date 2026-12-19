@@ -1,0 +1,147 @@
+"""Bounded receipt-driven Training V2 consumer; no transport or native grants.
+
+The registered caller supplies only final receipts already authenticated by
+its transport, and owns the real send. This module is not a public ingress.
+"""
+from dataclasses import dataclass
+from enum import Enum
+import hashlib
+import json
+from typing import Protocol
+
+from .training_v2 import TrainingLedger, _check_refs
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+
+
+@dataclass(frozen=True)
+class Round:
+    label: str
+    variant: str
+    rubric: str
+    case_ref: str
+    min_gain: int
+
+    def __post_init__(self):
+        _check_refs(self.label, self.variant, self.rubric, self.case_ref)
+        if type(self.min_gain) is not int or not 1 <= self.min_gain <= 100:
+            raise ValueError("invalid training improvement floor")
+
+
+@dataclass(frozen=True)
+class Request:
+    round_id: str
+    case_ref: str
+    variant: str
+    rubric: str
+
+
+@dataclass(frozen=True)
+class FinalGrade:
+    """Transport readback with independent final scoring and exact request ID."""
+    round_id: str
+    rubric: str
+    receipt_id: str
+    baseline: int
+    candidate: int
+    critical_failure: bool
+
+
+class Sender(Protocol):
+    def __call__(self, request: Request, /) -> None: ...
+
+
+class Step(Enum):
+    NOT_ADMITTED = "NOT_ADMITTED"
+    AWAITING_GRADE = "AWAITING_GRADE"
+    UNKNOWN_EFFECT = "UNKNOWN_EFFECT"
+    GRADE_REJECTED = "GRADE_REJECTED"
+    GRADE_ACCEPTED = "GRADE_ACCEPTED"
+
+
+class TrainingPilot:
+    """A frozen pilot of exactly two rounds, with one possible send each.
+
+    This is deliberately not the native Supervisor or an ongoing scheduler.
+    The same pinned plan must be restored on restart. Restoring or observing a
+    reservation never sends. An ambiguous send stays reserved for reconciliation.
+    """
+
+    def __init__(
+        self, ledger: TrainingLedger, *, pilot_id: str,
+        rounds: tuple[Round, Round], send: Sender,
+    ):
+        _check_refs(pilot_id)
+        if (type(rounds) is not tuple or len(rounds) != 2
+                or any(type(item) is not Round for item in rounds)
+                or rounds[0].label == rounds[1].label
+                or rounds[0].case_ref == rounds[1].case_ref):
+            raise ValueError("pilot requires two distinct frozen cases")
+        self._ledger = ledger
+        self._send = send
+        self._rounds = rounds
+        scope = _digest([
+            "TrainingPilot.v1", pilot_id,
+            [[r.label, r.variant, r.rubric, r.case_ref, r.min_gain] for r in rounds],
+        ])
+        self._requests = tuple(
+            Request(_digest([scope, r.label]), r.case_ref, r.variant, r.rubric)
+            for r in rounds
+        )
+
+    def start(self) -> Step:
+        request = self._requests[0]
+        if not self._ledger.reserve(
+            round_id=request.round_id, variant=request.variant, rubric=request.rubric,
+        ):
+            return Step.NOT_ADMITTED
+        return self._dispatch(request)
+
+    def accept_verified_grade(self, grade: FinalGrade) -> Step:
+        """Accept an authenticated final grade; never parse arbitrary replies."""
+        if type(grade) is not FinalGrade:
+            return Step.GRADE_REJECTED
+        if (
+            type(grade.baseline) is not int or not 0 <= grade.baseline <= 100
+            or type(grade.candidate) is not int or not 0 <= grade.candidate <= 100
+            or type(grade.critical_failure) is not bool
+        ):
+            return Step.GRADE_REJECTED
+        try:
+            _check_refs(grade.round_id, grade.rubric, grade.receipt_id)
+        except ValueError:
+            return Step.GRADE_REJECTED
+        for i, request in enumerate(self._requests):
+            if request.round_id == grade.round_id and request.rubric == grade.rubric:
+                break
+        else:
+            return Step.GRADE_REJECTED
+        next_request = self._requests[1] if i == 0 and not grade.critical_failure else None
+        successor = (
+            (next_request.round_id, next_request.variant, next_request.rubric)
+            if next_request is not None else None
+        )
+        accepted, reserved = self._ledger.accept_grade(
+            round_id=grade.round_id, rubric=grade.rubric, grade_id=grade.receipt_id,
+            improved=(not grade.critical_failure and
+                      grade.candidate - grade.baseline >= self._rounds[i].min_gain),
+            successor=successor,
+        )
+        if not accepted:
+            return Step.GRADE_REJECTED
+        if reserved is not None:
+            assert next_request is not None and reserved == next_request.round_id
+            return self._dispatch(next_request)
+        return Step.GRADE_ACCEPTED
+
+    def _dispatch(self, request: Request) -> Step:
+        try:
+            self._send(request)
+        except Exception:
+            # Never infer that an exception means Send did not happen.
+            return Step.UNKNOWN_EFFECT
+        return Step.AWAITING_GRADE

@@ -1,8 +1,8 @@
 {
   "schema_version": "MT01ComponentOwner.v1",
   "component": "training-v2-ledger",
-  "sources": ["src/ai_commerce/learning/training_v2.py"],
-  "tests": ["tests/test_training_v2.py"],
+  "sources": ["src/ai_commerce/learning/training_v2.py", "src/ai_commerce/learning/training_pilot.py"],
+  "tests": ["tests/test_training_v2.py", "tests/test_training_pilot.py"],
   "acs": ["TRAINING.V2.atomic-exact-grade-one-successor-no-replay"],
   "consumers": [],
   "contracts": []
