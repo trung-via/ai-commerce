@@ -13238,7 +13238,7 @@ _A10_RETURN_REASONS = frozenset(
 _PROJECT_WAKE_PHASE_OUTCOMES = {
     "PREFLIGHT": ("READY", "HOLD", "EXCEPTION", *sorted(_PROJECT_PREFLIGHT_HOLDS)),
     "STANDBY": ("READY", "HOLD", "EXCEPTION"),
-    "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION",
+    "NATIVE_SEND": ("RETURNED", "UI_TURN_OBSERVED", "EXCEPTION", "SEND_BLOCKED",
                     *sorted(cdp_doorbell._PROJECT_SEND_READINESS_FAILURES
                             | cdp_doorbell._DOT_INSERT_FAILURE_CODES
                             | cdp_doorbell._DOT_RECHECK_INVENTORY_HOLDS
@@ -14004,6 +14004,7 @@ def _deliver_dot_wake(
                             outcome.code in cdp_doorbell._PROJECT_SEND_READINESS_FAILURES
                             or outcome.code in cdp_doorbell._DOT_INSERT_FAILURE_CODES
                             or outcome.code in cdp_doorbell._DOT_RECHECK_INVENTORY_HOLDS
+                            or outcome.code == "SEND_BLOCKED"
                         ):
                             status = outcome.code
                     finish(status)
