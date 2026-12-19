@@ -4418,6 +4418,7 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
     with pytest.raises(OrchestrationError, match="A10_RESEARCH_RESULT_CONFLICT"):
         owner.accept_a10_research_result(req_sha, observation=diff_obs)
 
+    assert owner.inspect_a10_downstream(req_sha, receipt, obs.assistant_bytes) == ("NOT_OBSERVED", None)
     prod_res, dispatch_res = owner.continue_a10_research(req_sha)
     assert prod_res["status"] == "COMPLETE" and prod_res["reason"] == "A03_BRIEF_CREATED"
     assert len(prod_res["proposals"]) == 2
@@ -4426,9 +4427,21 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
     assert prod_res["brief"]["opportunity_bridge"]["source_status"] == BRAIN_RESEARCH_SOURCE_STATUS
     assert prod_res["brief"]["opportunity_bridge"]["proposal"]["topic"] == "synthetic ceramic pour over dripper"
     assert dispatch_res is not None and dispatch_res.status == "SUCCESS"
+    with monkeypatch.context() as readonly:
+        def forbid_database_write(*args, **kwargs):
+            pytest.fail("receipt readback attempted to open a write database")
+        readonly.setattr(owner, "_database", forbid_database_write)
+        assert owner.inspect_a10_downstream(req_sha, receipt, obs.assistant_bytes) == (
+            "A03_INTAKE_VERIFIED", dispatch_res.event.receipt.sha256)
     store = CreativeStore(case["state_dir"] / "creative")
     saved = store.load_brief(prod_res["brief_sha256"])
     assert saved == prod_res["brief"]
+    artifact = case["state_dir"] / "creative" / "briefs" / (prod_res["brief_sha256"] + ".json")
+    retained = artifact.read_bytes()
+    artifact.write_bytes(retained + b" ")
+    with pytest.raises(OrchestrationError, match="INVOCATION_WITNESS_MISMATCH"):
+        owner.inspect_a10_downstream(req_sha, receipt, obs.assistant_bytes)
+    artifact.write_bytes(retained)
     selected = saved["opportunity_bridge"]["proposal"]
     assert selected["as_of"] == receipt["accepted_at"]
     assert selected["trend"]["status"] == "GROWING"
@@ -4536,6 +4549,8 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
             accepted, duplicate = sub_owner.accept_a10_research_result(rsha, observation=obs_sub)
         assert not duplicate and sub_owner.inspect_a10_research(rsha) == (accepted, obs_sub.assistant_bytes)
         p_out, d_out = sub_owner.continue_a10_research(rsha)
+        if label in ("no-suitable", "insufficient"):
+            assert sub_owner.inspect_a10_downstream(rsha, accepted, obs_sub.assistant_bytes) == (payload["outcome"], None)
         assert (p_out["status"], p_out["reason"]) == (exp_status, exp_reason), (label, p_out)
         if label == "legacy":
             assert accepted == old and "accepted_at" not in old
@@ -4571,7 +4586,56 @@ def test_m00_orchestrator_journey_outcomes_tamper_and_a03_unknown_preservation(t
         p_ac8, d_ac8 = ac8_owner.continue_a10_research(ac8_rsha)
     assert p_ac8["status"] == "COMPLETE" and p_ac8["reason"] == "A03_BRIEF_CREATED"
     assert d_ac8 is not None and d_ac8.status == "UNKNOWN" and d_ac8.reason == "RECEIVER_UNRESOLVED"
+    ac8_receipt, ac8_raw = ac8_owner.inspect_a10_research(ac8_rsha)
+    assert ac8_owner.inspect_a10_downstream(ac8_rsha, ac8_receipt, ac8_raw) == ("UNKNOWN", None)
     # Producer result on disk is intact and NOT rewritten.
     saved_p_ac8 = json.loads((ac8_a10 / ac8_grant.job_id / f"{p_ac8['event_id']}.json").read_bytes())
     assert saved_p_ac8 == p_ac8
 
+
+
+@pytest.mark.parametrize(("market", "big", "status", "reason"), [
+    ("United States", False, "COMPLETE", "A03_BRIEF_CREATED"),
+    ("Vietnam", False, "WAIT", "M00_DECISION_CONFLICT"),
+    ("United States", True, "FAIL", "JOB_BRIEF_TOO_LARGE"),
+])
+def test_m05_rejects_wrong_market_and_large_rendered_brief(
+    tmp_path, monkeypatch, market, big, status, reason,
+):
+    from datetime import datetime, timedelta, timezone
+    from ai_commerce.opportunity.bridge.cli import run_automation
+
+    accepted = datetime.fromisoformat("2026-12-14T14:00:00+00:00")
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "_research_receiver_now", staticmethod(lambda: accepted))
+    source_sha = "3" * 40
+    effects = ("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF")
+    grant = LocalAuthorization(journey_id="journey:" + "4" * 32, cycle_id="m05-test",
+        job_id="m05-test", source_sha=source_sha, authorization_ref="grant:offline-fixture",
+        route_id="a10-m05-to-a03", scope="SOURCE_ONLY_LOCAL")
+    owner = ProductionPipelineOrchestrator(state_dir=tmp_path / "prod",
+        source_sha=source_sha, local_authorization=grant)
+    request = dict(schema_version="A10ResearchRequest.v1", job_id=grant.job_id, source_sha=source_sha,
+        objective="Synthetic scope check", market=market, locale="vi-VN", as_of="2026-12-14T00:00:00Z",
+        lookback_days=30, topic=None, allowed_effects=list(effects))
+    state = tmp_path / "a10"
+    pending = run_automation(request, base_dir=state, source_sha=source_sha, state_dir=state,
+        mode="brain-research", permissions=effects, production=owner)
+    req_sha = pending["research_request_sha256"]
+    payload = _m00_synthetic_research_payload()
+    if big:
+        for source in payload["sources"]:
+            source["excerpt"] = "Catalogue field definition, source method and measurement context. " * 14
+        anchor = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        payload["candidates"][1]["observations"] = [
+            dict(observed_at=(anchor + timedelta(hours=i * 4)).isoformat(), observation_window=None,
+                status="AVAILABLE", value=18 if i < 36 else 61,
+                evidence_excerpt="Synthetic recorded datum with reproducible collection context." * 2)
+            for i in range(78)
+        ]
+    obs = _m00_mint_verified_research_observation(monkeypatch, request_sha256=req_sha, payload=payload)
+    owner.accept_a10_research_result(req_sha, observation=obs)
+    result, dispatch = owner.continue_a10_research(req_sha)
+    assert (result["status"], result["reason"]) == (status, reason)
+    assert (state / grant.job_id / "brief.json").exists() is (status == "COMPLETE")
+    assert (dispatch is not None and dispatch.status == "SUCCESS") is (status == "COMPLETE")
+    assert owner.inspect_a10_research(req_sha) is not None
