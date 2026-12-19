@@ -18341,6 +18341,15 @@ class _TrainingReturnJob:
     artifacts: tuple[bytes, bytes]
 
 
+_TRAINING_READBACK_ATTEMPTS = 3
+_TRAINING_READBACK_COOLDOWN = 10
+_TRAINING_READBACK_WINDOW = 120
+_TRAINING_READBACK_TRANSIENT = frozenset({
+    "PROJECT_CDP_UNAVAILABLE", "TRAINING_DOT_USER_NOT_MOUNTED",
+    "TRAINING_DOT_RESPONSE_PENDING", "TRAINING_DOT_RESPONSE_UNSTABLE",
+})
+
+
 def _reconcile_supervisor_training_return(
     chrome: _SupervisorChrome, health: Result, job: _TrainingReturnJob,
 ) -> Result:
@@ -18406,6 +18415,12 @@ def _reconcile_supervisor_training_return(
         expected_dot_sha256=scope.dot_target_sha256, training_return=scope.turn,
         expected_user_turn_ref=scope.user_turn_ref, account_id=scope.account_id,
     )
+    # The adapter also translates exceptions into result codes. Recheck the
+    # same operational custody before treating any observation as a transient.
+    revalidate()
+    if (not outcome.staged and outcome.assistant_training is None
+            and outcome.code in _TRAINING_READBACK_TRANSIENT):
+        return Result("WAIT", outcome.code, evidence)
     if outcome.code != _UI_TURN_RECONCILED or outcome.staged or outcome.assistant_training is None:
         return Result("HOLD", "TRAINING_RETURN_NOT_OBSERVED", evidence)
     step = accept_supervisor_training_grade(
@@ -18444,7 +18459,11 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     observation_pin = None
     issue_config_seen = False
     issue_config_scope = None
-    training_return_consumed = False
+    training_done = False
+    training_attempts = 0
+    training_due = float("-inf")
+    training_deadline = None
+    training_yield = False
     configured_runtime = None
     deployment_owner = None
     protected_project = False
@@ -18540,7 +18559,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
 
     def registered_tick(*, upgrade_observation: bool = False, operational_scope: ExitStack | None = None) -> Result:
         nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
-        nonlocal issue_config_seen, issue_config_scope, training_return_consumed
+        nonlocal issue_config_seen, issue_config_scope
+        nonlocal training_done, training_attempts, training_due, training_deadline, training_yield
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -18683,19 +18703,42 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         if stop.is_set():
             return chrome
 
-        if (_training_return_job is not None and not training_return_consumed
-                and deployment_bound and operational_scope is not None
-                and _deployment.get("source_sha") == runtime.registration.source_sha
-                and chrome_context is not None and chrome_context._operational_custody is not None
-                and runtime.chrome_lifecycle != "paused" and chrome.code == "CHROME_OWNED"):
-            # One readback attempt per private handoff, under the same protected
-            # tick used by ordinary project work. Normal ticks without it are unchanged.
-            training_return_consumed = True
-            training = _registered_result(lambda: _reconcile_supervisor_training_return(
-                chrome_context, chrome, _training_return_job,
-            ))
-            return SupervisorTickResult(training.status, training.code, training.evidence_type,
-                                        False, chrome_health=chrome.code)
+        training_ready = (_training_return_job is not None and not training_done
+                          and deployment_bound and operational_scope is not None
+                          and _deployment.get("source_sha") == runtime.registration.source_sha
+                          and chrome_context is not None and chrome_context._operational_custody is not None
+                          and runtime.chrome_lifecycle != "paused" and chrome.code == "CHROME_OWNED")
+        if training_ready:
+            now = monotonic()
+            if not training_yield and now >= training_due:
+                if training_deadline is None:
+                    training_deadline = now + _TRAINING_READBACK_WINDOW
+                if now >= training_deadline:
+                    training = Result("HOLD", "TRAINING_RETURN_READBACK_EXHAUSTED",
+                                      runtime.registration.evidence_type)
+                else:
+                    # Same immutable handoff, and only a protected read. Retry
+                    # never reconstructs a document or crosses a Send boundary.
+                    training_attempts += 1
+                    training = _registered_result(lambda: _reconcile_supervisor_training_return(
+                        chrome_context, chrome, _training_return_job,
+                    ))
+                    if training.status == "WAIT" and training.code in _TRAINING_READBACK_TRANSIENT:
+                        if training_attempts < _TRAINING_READBACK_ATTEMPTS and monotonic() < training_deadline:
+                            training_due = min(monotonic() + _TRAINING_READBACK_COOLDOWN, training_deadline)
+                            training_yield = True
+                        else:
+                            training = Result("HOLD", "TRAINING_RETURN_READBACK_EXHAUSTED",
+                                              training.evidence_type)
+                training_done = not training_yield
+                if training_yield:
+                    wake_at = min(wake_at, training_due)
+                return SupervisorTickResult(training.status, training.code, training.evidence_type,
+                                            False, chrome_health=chrome.code)
+            # Reserve an intervening ordinary tick, even if no source is due.
+            # Nothing is scheduled as a new worker or separate loop.
+            training_yield = False
+            wake_at = min(wake_at, training_due)
 
         entries = {_target_key(entry): entry for entry in runtime.targets}
         project_key = (_PROJECT_WAKE, REPOSITORY)

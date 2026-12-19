@@ -222,6 +222,28 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
                 assert tick().code != "TRAINING_RETURN_GRADE_ACCEPTED"
             lifecycle[0] = "OWNED"
             assert ledger.active() == request.round_id and len(sent) == 1
+            page, = browser.contexts[0].pages
+            original_evaluate = page.evaluate
+
+            def disconnect_clock(script, values=None):
+                if script == doorbell._DOCUMENT_CLOCK:
+                    raise OSError("synthetic transient CDP disconnect")
+                return original_evaluate(script, values)
+
+            def streaming(script, values=None):
+                if script == doorbell._DOT_ASSISTANT_RESEARCH:
+                    return dict(status="STREAMING", userRef=witness.turn_ref)
+                return original_evaluate(script, values)
+
+            for evaluate, expected_code in (
+                (disconnect_clock, "PROJECT_CDP_UNAVAILABLE"),
+                (streaming, "TRAINING_DOT_RESPONSE_PENDING"),
+            ):
+                with monkeypatch.context() as interrupted:
+                    interrupted.setattr(page, "evaluate", evaluate)
+                    result = tick()
+                    assert (result.status, result.code) == ("WAIT", expected_code)
+                    assert ledger.active() == request.round_id and len(sent) == 1
             assert tick().code == "TRAINING_RETURN_GRADE_ACCEPTED"
             assert tick().code == "TRAINING_RETURN_GRADE_REJECTED"
             # Even with the ledger unpaused and an improved grade there is no

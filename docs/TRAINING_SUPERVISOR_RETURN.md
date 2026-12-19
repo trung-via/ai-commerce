@@ -15,7 +15,16 @@ Supervisor custody and actual arm bytes before accepting the signed grade, and
 rechecks custody after verification. Student receipt hints are not a grade.
 Duplicate grade admission is rejected by the existing ledger.
 
-One call accepts at most one grade and does not reserve or send a successor,
+The readback is bounded to three attempts, separated by ten seconds of
+cooldown with an intervening ordinary Supervisor tick. All attempts must
+start within two minutes of the first attempt. Retries are read-only for the same immutable handoff:
+temporary CDP failures, an exact USER turn not currently mounted, and an
+unfinished or nonfinal second read can wait. Conflicting completed answers,
+changed identity/custody, a verified missing original document, and rejected
+grades do not retry. Pause or a pending upgrade admits no read. Exhaustion
+does not reopen a tab, resend the request, or activate Training.
+
+One handoff accepts at most one grade and does not reserve or send a successor,
 even on an improvement in an unpaused ledger. This leaves the accepted exact
 receipt available for the existing authorized resume path. Training bytes,
 account and document details do not appear in the Supervisor result.
