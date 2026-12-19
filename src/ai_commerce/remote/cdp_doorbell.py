@@ -11,6 +11,7 @@ continues to return UNKNOWN and holds the event against blind replay.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from weakref import WeakValueDictionary
 import hashlib
 import json
 import os
@@ -1862,7 +1863,7 @@ _ASSISTANT_OBSERVATION_TOKEN = object()
 _TRAINING_DOT_HEADER = "[AI COMMERCE TRAINING OUTCOME REQUEST]\n"
 _TRAINING_DOT_MAX = 4096
 _TRAINING_DOT_DIGEST = re.compile(r"[0-9a-f]{64}")
-_TRAINING_DOT_WITNESS_TOKEN = object()
+_ISSUED_TRAINING_DOT_WITNESSES = WeakValueDictionary()
 
 _PROJECT_ASSISTANT_DECISION = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + r"""
  const find = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -2962,11 +2963,11 @@ class DotTrainingOutcomeWitness:
     assistant_turn_ref: str
     direct_reply: bool
     reply_to_turn_ref: str | None
-    _token: object = field(default=None, repr=False, compare=False)
-
     @property
     def verified_by_doorbell(self) -> bool:
-        return self._token is _TRAINING_DOT_WITNESS_TOKEN
+        # Exact process-local object, not a serializable credential. A new
+        # CDP read is necessary after restart; copying fields grants nothing.
+        return _ISSUED_TRAINING_DOT_WITNESSES.get(id(self)) is self
 
 
 @dataclass(frozen=True, repr=False)
@@ -4675,13 +4676,14 @@ class LocalChromeDoorbellAdapter:
                             on_user_turn_witnessed(persisted_user_ref)
                     if is_training:
                         record("T10_EXACT_USER")
+                        witness = DotTrainingOutcomeWitness(
+                            training_return, parsed1, raw_bytes1, raw_sha1, reserved_payload_sha256,
+                            dot_sha256, account_id, document, u_ref1, a_ref1, direct1, reply_to1,
+                        )
+                        _ISSUED_TRAINING_DOT_WITNESSES[id(witness)] = witness
                         return LocalUISendResult(
                             success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256, document=document,
-                            assistant_training=DotTrainingOutcomeWitness(
-                                training_return, parsed1, raw_bytes1, raw_sha1, reserved_payload_sha256,
-                                dot_sha256, account_id, document, u_ref1, a_ref1, direct1, reply_to1,
-                                _token=_TRAINING_DOT_WITNESS_TOKEN,
-                            ),
+                            assistant_training=witness,
                         )
                     obs = DotAssistantObservation(
                         request_sha256=expected_req_sha,

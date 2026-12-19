@@ -101,6 +101,10 @@ class TrainingPilot:
             return Step.NOT_ADMITTED
         return self._dispatch(request)
 
+    def request_for_round(self, round_id: str) -> Request | None:
+        """Read the frozen request identity without reserving or dispatching."""
+        return next((request for request in self._requests if request.round_id == round_id), None)
+
     def accept_verified_grade(self, grade: FinalGrade) -> Step:
         """Accept an authenticated final grade; never parse arbitrary replies."""
         i = self._grade_index(grade)
