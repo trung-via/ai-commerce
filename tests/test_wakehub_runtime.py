@@ -15006,6 +15006,66 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
                            page=page, survivor=survivor, context=context, browser=browser_inventory)
 
 
+@pytest.mark.parametrize("phase", ["PRE_SEND", "SEND_RESERVED", "UI_TURN_OBSERVED"])
+def test_a10_dot_timezone_guidance_matches_only_frozen_payload_bytes(phase, monkeypatch):
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    registration = SimpleNamespace(project_only=True, binding=ResolvedBinding(
+        "test-route", 1, selection.project_url, "http://127.0.0.1:9444"))
+    packet = SimpleNamespace(
+        execution_id="a" * 32, decision_id="b" * 64, checkpoint="c" * 64,
+        packet_id="d" * 64, context_sha256="e" * 64,
+        context=json.dumps({"decision":{"obligation":r._A10_RESEARCH_OBLIGATION},
+                            "execution":{"consumer":r._A10_RESEARCH_CONSUMER}}),
+    )
+    preview = {
+        "next_action":"RESEARCH", "objective_ref":"a10-research:" + "f" * 64,
+        "request_sha256":"f" * 64, "provenance":r._A10_RESEARCH_PROVENANCE,
+        "job_id":"timezone-proof", "source_sha":"1" * 40, "objective":"Preserve the source window.",
+        "market":"Vietnam", "locale":"vi-VN", "as_of":"2026-12-19T00:00:00Z",
+        "lookback_days":30, "topic":None,
+    }
+    monkeypatch.setattr(r, "_project_wake_preview", lambda *_: preview)
+    pin = r.cdp_doorbell._OWNER_DOT_URL_SHA256
+    reservation_id = r._ProjectReservation.id_for(packet, selection)
+    old = r._ProjectDoorbell.compact_for_packet(
+        registration.binding, selection, reservation_id, packet, continuation=preview,
+        dot_target_sha256=pin, legacy_dot_a10_guidance=True)
+    future = r._ProjectDoorbell.compact_for_packet(
+        registration.binding, selection, reservation_id, packet, continuation=preview,
+        dot_target_sha256=pin)
+    legacy_project = r._ProjectDoorbell.compact_for_packet(
+        registration.binding, selection, reservation_id, packet, continuation=preview)
+    assert old.canonical_bytes.splitlines()[:2] == future.canonical_bytes.splitlines()[:2]
+    # Baseline 4a21ac5 exact guidance bytes; neither reconstruction nor a
+    # later edit may silently make a different payload the historical one.
+    assert r.bytes_digest(old.canonical_bytes.split(b"\n", 2)[2]) == (
+        "7a43654d1334aeb015d50e552136fe060bf3c8fc1eecc7aaf3ff3854e23ad9ed")
+    assert b"UTC+HH:MM or an IANA name" in old.canonical_bytes
+    assert b"UTC+HH:MM or an IANA name" in legacy_project.canonical_bytes
+    assert b"preserves the same measurement windows" in future.canonical_bytes
+    assert b"Never infer an offset from geo or locale" in future.canonical_bytes
+    assert b"omit the affected evidence rather than guessing" in future.canonical_bytes
+    assert b"UTC+HH:MM or an IANA name" not in future.canonical_bytes
+    attrs = {
+        "document":"2" * 64 if phase != "PRE_SEND" else None,
+        "native_staging":phase != "PRE_SEND",
+        "user_turn_ref":"old-user-ref" if phase == "SEND_RESERVED" else None,
+        "turn_ref":"terminal-turn-ref" if phase == "UI_TURN_OBSERVED" else None,
+    }
+    for request in (old, future):
+        record = r._ProjectReservation(
+            selection, phase, payload_sha256=r.bytes_digest(request.canonical_bytes),
+            dot_target_sha256=pin, **attrs)
+        saved = r._ProjectReservation.read(record.record(), None)
+        readback = r._project_request(None, registration, packet, saved)
+        assert readback.canonical_bytes == request.canonical_bytes
+        assert readback.event_key == reservation_id
+        assert saved.record() == record.record()
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_PAYLOAD_CHANGED$"):
+            r._project_request(None, registration, packet, replace(
+                saved, payload_sha256=r.bytes_digest(request.canonical_bytes + b" ")))
+
+
 def test_a10_snapshot_binding_and_ambiguous_owner(monkeypatch):
     from ai_commerce.hostops_v3 import personal
 
