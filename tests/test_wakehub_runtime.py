@@ -15042,10 +15042,36 @@ def test_a10_dot_timezone_guidance_matches_only_frozen_payload_bytes(phase, monk
         "7a43654d1334aeb015d50e552136fe060bf3c8fc1eecc7aaf3ff3854e23ad9ed")
     assert b"UTC+HH:MM or an IANA name" in old.canonical_bytes
     assert b"UTC+HH:MM or an IANA name" in legacy_project.canonical_bytes
-    assert b"preserves the same measurement windows" in future.canonical_bytes
-    assert b"Never infer an offset from geo or locale" in future.canonical_bytes
-    assert b"omit the affected evidence rather than guessing" in future.canonical_bytes
+    assert b"only if source-equivalent over the whole measured window" in future.canonical_bytes
+    assert b"never infer from geo/locale" in future.canonical_bytes
+    assert b"omit affected evidence and explain reported timezone and period in limitations" in future.canonical_bytes
     assert b"UTC+HH:MM or an IANA name" not in future.canonical_bytes
+    assert len(future.canonical_bytes) <= len(old.canonical_bytes)
+    if phase == "PRE_SEND":
+        # Pick the last accepted escaped Unicode input; the next code point
+        # adds 12 ASCII characters to the escaped prompt, not one.
+        def escaped_render(size, legacy):
+            wide = {**preview, "objective": "\U0001f600" * size}
+            return r._ProjectDoorbell.compact_for_packet(
+                registration.binding, selection, reservation_id, packet, continuation=wide,
+                dot_target_sha256=pin, legacy_dot_a10_guidance=legacy)
+        lo, hi = 1, 512
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            try:
+                escaped_render(mid, True)
+            except r.RuntimeHold as exc:
+                assert str(exc) == "A10_RESEARCH_PROMPT_TOO_LARGE"
+                hi = mid
+            else:
+                lo = mid
+        r._check_a10_research_prompt_bounds({**preview, "objective": "\U0001f600" * lo})
+        old_at_limit = escaped_render(lo, True)
+        future_at_limit = escaped_render(lo, False)
+        assert 8181 <= len(old_at_limit.canonical_bytes) <= 8192
+        assert len(future_at_limit.canonical_bytes) <= len(old_at_limit.canonical_bytes)
+        with pytest.raises(r.RuntimeHold, match="^A10_RESEARCH_PROMPT_TOO_LARGE$"):
+            escaped_render(hi, True)
     attrs = {
         "document":"2" * 64 if phase != "PRE_SEND" else None,
         "native_staging":phase != "PRE_SEND",
