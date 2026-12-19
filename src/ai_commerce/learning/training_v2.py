@@ -31,6 +31,10 @@ class TrainingLedger:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_training_round
                 ON training_round ((1)) WHERE grade_id IS NULL;
+                CREATE TABLE IF NOT EXISTS training_resume_witness(
+                    grade_id TEXT PRIMARY KEY,
+                    witness TEXT NOT NULL
+                );
             """)
             return db
         except BaseException:
@@ -52,6 +56,7 @@ class TrainingLedger:
 
     def resume_after(
         self, *, grade_id: str, successor: tuple[str, str, str],
+        resume_witness: str | None = None,
     ) -> str | None:
         """On explicit readiness/resume, advance from the exact latest grade.
 
@@ -60,12 +65,19 @@ class TrainingLedger:
         """
         _check_refs(grade_id)
         _check_candidate(successor)
+        if resume_witness is not None:
+            _check_refs(resume_witness)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT grade_id FROM training_round ORDER BY ordinal DESC LIMIT 1"
             ).fetchone()
             if row != (grade_id,):
+                return None
+            witness = db.execute(
+                "SELECT witness FROM training_resume_witness WHERE grade_id = ?", (grade_id,)
+            ).fetchone()
+            if witness != (None if resume_witness is None else (resume_witness,)):
                 return None
             return successor[0] if self._reserve(db, successor) else None
 
@@ -90,6 +102,7 @@ class TrainingLedger:
     def accept_grade(
         self, *, round_id: str, rubric: str, grade_id: str, improved: bool,
         successor: tuple[str, str, str] | None = None,
+        resume_witness: str | None = None,
     ) -> tuple[bool, str | None]:
         """Accept a verified grade and optionally reserve one successor atomically.
 
@@ -103,6 +116,8 @@ class TrainingLedger:
             raise ValueError("improved must be boolean")
         if successor is not None:
             _check_candidate(successor)
+        if resume_witness is not None:
+            _check_refs(resume_witness)
         with closing(self._connect()) as db, db:
             cursor = db.execute("""
                 UPDATE OR IGNORE training_round SET grade_id = ?, improved = ?
@@ -110,6 +125,9 @@ class TrainingLedger:
             """, (grade_id, improved, round_id, rubric))
             if cursor.rowcount != 1:
                 return False, None
+            if resume_witness is not None:
+                db.execute("INSERT INTO training_resume_witness VALUES (?, ?)",
+                           (grade_id, resume_witness))
             if successor is not None and self._reserve(db, successor):
                 return True, successor[0]
             return True, None

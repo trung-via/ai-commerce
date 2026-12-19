@@ -87,3 +87,59 @@ def test_plan_binding_and_invalid_grade_do_not_move_state(tmp_path):
     assert pilot.accept_verified_grade(replace(grade, candidate=101)) is Step.GRADE_REJECTED
     assert db.active() == grade.round_id
     assert len(sent) == 1
+
+
+def test_authorized_resume_uses_exact_final_grade_and_only_one_reservation(tmp_path):
+    db, sent, pilot = setup_pilot(tmp_path)
+    db.set_paused(False)
+    assert pilot.start() is Step.AWAITING_GRADE
+    grade = final(sent[0])
+    assert pilot.resume_after_verified_grade(grade) is Step.NOT_ADMITTED
+    db.set_paused(True)
+    assert pilot.accept_verified_grade(grade) is Step.GRADE_ACCEPTED
+    assert pilot.resume_after_verified_grade(grade) is Step.NOT_ADMITTED
+    reopened = TrainingLedger(db.database)
+    restored = TrainingPilot(reopened, pilot_id="p1", rounds=ROUNDS, send=sent.append)
+    reopened.set_paused(False)
+    assert restored.start() is Step.NOT_ADMITTED
+    assert restored.accept_verified_grade(grade) is Step.GRADE_REJECTED
+    assert restored.resume_after_verified_grade(replace(grade, receipt_id="other")) is Step.NOT_ADMITTED
+    assert restored.resume_after_verified_grade(replace(grade, candidate=99)) is Step.NOT_ADMITTED
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: restored.resume_after_verified_grade(grade), range(8)))
+    assert results.count(Step.AWAITING_GRADE) == 1
+    assert results.count(Step.NOT_ADMITTED) == 7
+    assert [req.case_ref for req in sent] == ["case-a", "case-b"]
+    second = final(sent[1], "g2")
+    assert restored.accept_verified_grade(second) is Step.GRADE_ACCEPTED
+    assert restored.resume_after_verified_grade(second) is Step.NOT_ADMITTED
+
+
+def test_critical_grade_and_ambiguous_successor_are_not_resumed(tmp_path):
+    critical, sent, pilot = setup_pilot(tmp_path)
+    critical.set_paused(False)
+    assert pilot.start() is Step.AWAITING_GRADE
+    grade = replace(final(sent[0]), critical_failure=True)
+    assert pilot.accept_verified_grade(grade) is Step.GRADE_ACCEPTED
+    assert pilot.resume_after_verified_grade(grade) is Step.NOT_ADMITTED
+    assert pilot.resume_after_verified_grade(replace(grade, critical_failure=False)) is Step.NOT_ADMITTED
+    assert len(sent) == 1
+
+    ledger = TrainingLedger(tmp_path / "ambiguous.sqlite")
+    ledger.set_paused(False)
+
+    def send(request):
+        sent.append(request)
+        if request.case_ref == "case-b":
+            raise TimeoutError
+
+    pilot = TrainingPilot(ledger, pilot_id="p1", rounds=ROUNDS, send=send)
+    assert pilot.start() is Step.AWAITING_GRADE
+    ledger.set_paused(True)
+    grade = final(sent[-1])
+    assert pilot.accept_verified_grade(grade) is Step.GRADE_ACCEPTED
+    ledger.set_paused(False)
+    assert pilot.resume_after_verified_grade(grade) is Step.UNKNOWN_EFFECT
+    restored = TrainingPilot(TrainingLedger(ledger.database), pilot_id="p1", rounds=ROUNDS, send=send)
+    assert restored.resume_after_verified_grade(grade) is Step.NOT_ADMITTED
+    assert [request.case_ref for request in sent] == ["case-a", "case-a", "case-b"]

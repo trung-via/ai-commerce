@@ -103,22 +103,8 @@ class TrainingPilot:
 
     def accept_verified_grade(self, grade: FinalGrade) -> Step:
         """Accept an authenticated final grade; never parse arbitrary replies."""
-        if type(grade) is not FinalGrade:
-            return Step.GRADE_REJECTED
-        if (
-            type(grade.baseline) is not int or not 0 <= grade.baseline <= 100
-            or type(grade.candidate) is not int or not 0 <= grade.candidate <= 100
-            or type(grade.critical_failure) is not bool
-        ):
-            return Step.GRADE_REJECTED
-        try:
-            _check_refs(grade.round_id, grade.rubric, grade.receipt_id)
-        except ValueError:
-            return Step.GRADE_REJECTED
-        for i, request in enumerate(self._requests):
-            if request.round_id == grade.round_id and request.rubric == grade.rubric:
-                break
-        else:
+        i = self._grade_index(grade)
+        if i is None:
             return Step.GRADE_REJECTED
         next_request = self._requests[1] if i == 0 and not grade.critical_failure else None
         successor = (
@@ -130,6 +116,7 @@ class TrainingPilot:
             improved=(not grade.critical_failure and
                       grade.candidate - grade.baseline >= self._rounds[i].min_gain),
             successor=successor,
+            resume_witness=self._resume_witness(grade, next_request),
         )
         if not accepted:
             return Step.GRADE_REJECTED
@@ -137,6 +124,49 @@ class TrainingPilot:
             assert next_request is not None and reserved == next_request.round_id
             return self._dispatch(next_request)
         return Step.GRADE_ACCEPTED
+
+    def resume_after_verified_grade(self, grade: FinalGrade) -> Step:
+        """On authorized resume, use the same immutable authenticated receipt.
+
+        Never reuse a student reply as a grade. A previous successor reservation
+        (including an ambiguous Send) prevents dispatch, even after restart.
+        """
+        if self._grade_index(grade) != 0 or grade.critical_failure:
+            return Step.NOT_ADMITTED
+        request = self._requests[1]
+        reserved = self._ledger.resume_after(
+            grade_id=grade.receipt_id, resume_witness=self._resume_witness(grade, request),
+            successor=(request.round_id, request.variant, request.rubric),
+        )
+        if reserved is None:
+            return Step.NOT_ADMITTED
+        return self._dispatch(request)
+
+    @staticmethod
+    def _resume_witness(grade: FinalGrade, next_request: Request | None) -> str:
+        return _digest([
+            "TrainingPilotResume.v1", grade.round_id, grade.rubric, grade.receipt_id,
+            grade.baseline, grade.candidate, grade.critical_failure,
+            next_request.round_id if next_request is not None else None,
+        ])
+
+    def _grade_index(self, grade: FinalGrade) -> int | None:
+        if type(grade) is not FinalGrade:
+            return None
+        if (
+            type(grade.baseline) is not int or not 0 <= grade.baseline <= 100
+            or type(grade.candidate) is not int or not 0 <= grade.candidate <= 100
+            or type(grade.critical_failure) is not bool
+        ):
+            return None
+        try:
+            _check_refs(grade.round_id, grade.rubric, grade.receipt_id)
+        except ValueError:
+            return None
+        for i, request in enumerate(self._requests):
+            if request.round_id == grade.round_id and request.rubric == grade.rubric:
+                return i
+        return None
 
     def _dispatch(self, request: Request) -> Step:
         try:
