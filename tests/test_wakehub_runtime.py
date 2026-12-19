@@ -16043,6 +16043,96 @@ def test_registered_tick_keeps_unknown_hostops_assessment_unresolved(project_iss
     assert f.outbox(pin.execution_id) == [outbox]
 
 
+@pytest.mark.parametrize("scenario", ["ready", "recover", "terminal", "exhaust", "expired"])
+def test_registered_supervisor_training_return_bounded_and_fair(
+        synthetic_project_activation, monkeypatch, scenario):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    runtime = r._read_runtime_config(f.config, f.root)
+    pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    deployment = dict(source_sha=runtime.registration.source_sha, source_digest="a" * 64,
+                      config_digest=pin, desktop=f.desktop, session=f.owner[1], sid=runtime.principal,
+                      config=str(f.config), nonce="a" * 32, comment=23,
+                      instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52")
+    f.deployment["Run"] = json.dumps(deployment)
+    monkeypatch.setattr(r, "_deployment_health", lambda *a, **k: (lambda *args, **kw: None, lambda *_: None))
+    slots, calls, samples = set(), [], []
+    clock = 0.0
+    original_supervise = r.supervise
+
+    def wait(delay):
+        nonlocal clock
+        clock += 121 if scenario == "expired" and clock == 0 else delay
+        return False
+
+    def observe_ticks(tick, **options):
+        def capture():
+            outcome = tick()
+            samples.append(outcome.code)
+            return outcome
+
+        return original_supervise(capture, **options)
+
+    monkeypatch.setattr(r, "monotonic", lambda: clock)
+    monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    monkeypatch.setattr(r, "supervise", observe_ticks)
+
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        assert name not in slots
+        slots.add(name)
+        try:
+            yield
+        finally:
+            slots.remove(name)
+
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+
+    def reconcile(chrome, health, handoff):
+        assert r._SUPERVISOR_TICK_MUTEX in slots
+        assert chrome._operational_custody is not None and handoff is job
+        calls.append("observe")
+        attempts.append(clock)
+        if scenario == "terminal":
+            return r.Result("HOLD", "TRAINING_RETURN_GRADE_REJECTED", health.evidence_type)
+        if scenario in ("exhaust", "expired") or (scenario == "recover" and len(attempts) == 1):
+            return r.Result("WAIT", "PROJECT_CDP_UNAVAILABLE", health.evidence_type)
+        return r.Result("ACK", "TRAINING_RETURN_GRADE_ACCEPTED", health.evidence_type)
+
+    def normal(chrome, health):
+        assert r._SUPERVISOR_TICK_MUTEX in slots
+        calls.append("project")
+        return r.Result("HOLD", "PROJECT_DECISION_WAITING", health.evidence_type)
+
+    monkeypatch.setattr(r, "_reconcile_supervisor_training_return", reconcile)
+    monkeypatch.setattr(r, "_run_project_wake", normal)
+    monkeypatch.setattr(r._SupervisorChrome, "run_once", lambda chrome, **_: r.Result(
+        "HOLD", "CHROME_OWNED", chrome.runtime.registration.evidence_type,
+    ))
+    job = object()  # only scheduling is stubbed; the typed receiver has its own real protocol test
+    assert r.run_supervisor(f.config, f.root, dry_run=True, _deployment=deployment,
+                            _training_return_job=job).code == "DRY_RUN_NO_EFFECTS"
+    assert calls == []
+    attempts = []
+    r.run_supervisor(f.config, f.root, max_ticks=40, idle_seconds=1,
+                     _deployment=deployment, _training_return_job=job)
+    expected_count, terminal = {
+        "ready": (1, "TRAINING_RETURN_GRADE_ACCEPTED"),
+        "recover": (2, "TRAINING_RETURN_GRADE_ACCEPTED"),
+        "terminal": (1, "TRAINING_RETURN_GRADE_REJECTED"),
+        "exhaust": (3, "TRAINING_RETURN_READBACK_EXHAUSTED"),
+        "expired": (1, "TRAINING_RETURN_READBACK_EXHAUSTED"),
+    }[scenario]
+    assert len(attempts) == expected_count and samples.count(terminal) == 1
+    assert all(b - a >= r._TRAINING_READBACK_COOLDOWN for a, b in zip(attempts, attempts[1:]))
+    assert attempts[-1] - attempts[0] < r._TRAINING_READBACK_WINDOW
+    assert calls[0] == "observe" and calls[-1] == "project"
+    assert ["observe", "observe"] not in [calls[i:i+2] for i in range(len(calls) - 1)]
+    calls.clear()
+    r.run_supervisor(f.config, f.root, max_ticks=1, idle_seconds=1, _deployment=deployment)
+    assert calls == ["project"]
+
+
 def test_scope_only_hostops_receipt_cannot_prove_plain_supervisor_deploy(project_issue_ingress):
     f = project_issue_ingress
     pin = f.bind(operation=r._HOSTOPS_DEPLOY, bound=True)

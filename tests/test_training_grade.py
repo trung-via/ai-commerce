@@ -12,7 +12,8 @@ from ai_commerce.remote import cdp_doorbell as doorbell
 from ai_commerce.remote.conversation_binding import ResolvedBinding
 
 
-def test_native_training_grade_bridge(monkeypatch, tmp_path):
+@pytest.mark.parametrize("supervisor", [False, True])
+def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor):
     ledger = TrainingLedger(tmp_path / "training.sqlite")
     ledger.set_paused(False)
     sent = []
@@ -27,9 +28,12 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path):
     monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", dot_sha)
     expected = doorbell.TrainingDotReturn("a" * 64, "b" * 64, sent[0].round_id, ("d" * 64, "e" * 64))
     message = expected.request_manifest() + "\nFrozen synthetic outcome test"
+    arm_bytes = (b"frozen ordered arm A", b"frozen ordered arm B")
+    arm_digests = tuple(hashlib.sha256(raw).hexdigest() for raw in arm_bytes)
     payload = {"schema_version": "TrainingDotOutcome.v1", "request_sha256": expected.request_sha256,
                "reservation_id": expected.reservation_id, "round_id": expected.round_id,
-               "artifacts": [{"artifact_ref": label, "sha256": "f" * 64} for label in expected.artifact_refs],
+               "artifacts": [{"artifact_ref": label, "sha256": digest}
+                             for label, digest in zip(expected.artifact_refs, arm_digests)],
                "grade_receipt_hint": "1" * 64}
     user, assistant, prior = (f"Sentinel_{v * 16}" for v in ("11", "22", "33"))
     clock, ctx, target = 900.0, "9" * 32, "8" * 32
@@ -62,14 +66,19 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path):
     observed = adapter.dot_decision_ui(**args)
     assert observed.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED and not observed.staged
     witness = observed.assistant_training
-    assert witness.verified_by_doorbell and witness.outcome.artifact_digests == ("f" * 64, "f" * 64)
+    assert witness.verified_by_doorbell and witness.outcome.artifact_digests == arm_digests
     text = json.dumps(payload | {"grade_receipt_hint": None})
     alternate_witness = adapter.dot_decision_ui(**args).assistant_training
     assert alternate_witness.outcome.grade_receipt_hint is None
-    _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness)
+    text = json.dumps(payload)
+    _assert_native_training_grade_roundtrip(
+        monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness,
+        supervisor, args, arm_bytes, adapter, browser,
+    )
 
 
-def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness):
+def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness,
+                                            supervisor, args, arm_bytes, adapter, browser):
     import base64
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
@@ -159,9 +168,92 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
         assert accept(original.replace(b'"scores":', b'"scores":null,"scores":')) is Step.GRADE_REJECTED
         assert [item.case_ref for item in sent] == ["case-one"]
 
-        ledger.set_paused(True)
-        assert accept(original) is Step.GRADE_ACCEPTED
-        assert accept(original) is Step.GRADE_REJECTED
+        if supervisor:
+            from contextlib import nullcontext
+            from ai_commerce.wakehub_runtime import runner
+
+            monkeypatch.setattr(adapter, "inventory", SimpleNamespace(_browser=lambda _url: nullcontext(browser)))
+            lifecycle = ["OWNED", (), False]
+            custody_checks = []
+            runtime = SimpleNamespace(
+                registration=SimpleNamespace(source_sha=scope.source_sha, binding=args["binding"],
+                                             evidence_type="SYNTHETIC_FIXTURE", project_only=True),
+                chrome_lifecycle="observe", project=SimpleNamespace(account_id=scope.account_id),
+            )
+            sender = SimpleNamespace(
+                adapter=adapter, project_context=("fixture-owner", "fixture-desktop"),
+                lifecycle_snapshot=lambda: tuple(lifecycle),
+                _matches_owner=lambda _snapshot, _owner, _desktop: True,
+                _same_lifecycle=lambda before, live: before == live,
+            )
+            chrome = runner._SupervisorChrome(runtime, sender, {}, lambda: False)
+            chrome._operational_custody = lambda: custody_checks.append("checked")
+            job = runner._TrainingReturnJob(
+                pilot=pilot, scope=scope, grader=authority, dot_url=args["dot_url"], message=args["message"],
+                route_generation=args["binding"].generation, prior_refs=args["prior_refs"],
+                grade=original, artifacts=arm_bytes,
+            )
+            health = runner.Result("HOLD", "CHROME_OWNED", "SYNTHETIC_FIXTURE")
+            monkeypatch.setattr(runner, "_supervisor_slot", lambda *_: nullcontext())
+            pending = {}
+            monkeypatch.setattr(runner, "_supervisor_deployment_value", pending.get)
+
+            def tick(subject=job):
+                return runner._protected_operational_tick(
+                    lambda: runner._registered_result(lambda:
+                        runner._reconcile_supervisor_training_return(chrome, health, subject)),
+                    lambda: runner.Result("HOLD", "CHROME_OBSERVATION_HOLD", "SYNTHETIC_FIXTURE"),
+                )
+
+            pending["UpgradePending"] = object()
+            assert tick().code == "CHROME_OBSERVATION_HOLD"
+            pending.clear()
+            assert not custody_checks
+            assert tick(replace(job, route_generation=77)).code == "TRAINING_RETURN_CUSTODY_UNVERIFIED"
+            assert tick(replace(job, artifacts=arm_bytes[::-1])).code == "TRAINING_RETURN_GRADE_REJECTED"
+            assert tick(replace(job, grade=witness.assistant_bytes)).code == "TRAINING_RETURN_GRADE_REJECTED"
+            assert tick(replace(job, scope=replace(scope, document="0" * 64))).code == "TRAINING_RETURN_NOT_OBSERVED"
+            original_check = training_grade._verify_grader
+            def revoke_after_verification(*values):
+                original_check(*values)
+                lifecycle[0] = "ABSENT"
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(training_grade, "_verify_grader", revoke_after_verification)
+                assert tick().code != "TRAINING_RETURN_GRADE_ACCEPTED"
+            lifecycle[0] = "OWNED"
+            assert ledger.active() == request.round_id and len(sent) == 1
+            page, = browser.contexts[0].pages
+            original_evaluate = page.evaluate
+
+            def disconnect_clock(script, values=None):
+                if script == doorbell._DOCUMENT_CLOCK:
+                    raise OSError("synthetic transient CDP disconnect")
+                return original_evaluate(script, values)
+
+            def streaming(script, values=None):
+                if script == doorbell._DOT_ASSISTANT_RESEARCH:
+                    return dict(status="STREAMING", userRef=witness.turn_ref)
+                return original_evaluate(script, values)
+
+            for evaluate, expected_code in (
+                (disconnect_clock, "PROJECT_CDP_UNAVAILABLE"),
+                (streaming, "TRAINING_DOT_RESPONSE_PENDING"),
+            ):
+                with monkeypatch.context() as interrupted:
+                    interrupted.setattr(page, "evaluate", evaluate)
+                    result = tick()
+                    assert (result.status, result.code) == ("WAIT", expected_code)
+                    assert ledger.active() == request.round_id and len(sent) == 1
+            assert tick().code == "TRAINING_RETURN_GRADE_ACCEPTED"
+            assert tick().code == "TRAINING_RETURN_GRADE_REJECTED"
+            # Even with the ledger unpaused and an improved grade there is no
+            # successor reservation or Send from the return-only tick.
+            assert len(sent) == 1 and ledger.active() is None
+            ledger.set_paused(True)
+        else:
+            ledger.set_paused(True)
+            assert accept(original) is Step.GRADE_ACCEPTED
+            assert accept(original) is Step.GRADE_REJECTED
         assert accept(original, resume=True) is Step.NOT_ADMITTED
         assert len(sent) == 1 and ledger.active() is None
         with closing(sqlite3.connect(ledger.database)) as db:

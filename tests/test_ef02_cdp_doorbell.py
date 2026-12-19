@@ -8508,7 +8508,7 @@ assertEq(observe(a10Args), {status:'RESPONSE_INVALID', userRef}, 'unrecognized m
 // Training uses the same DOM proof, but never the A10 prompt-rendering exception.
 const trainingArgs = {...args, text: input.trainingMessage, expectedUserRef: userRef, account_id: 'acct-owner-1',
   expectedRequestSha256: input.trainingRequest, expectedReservationId: input.trainingReservation,
-  assistantMaxChars: 4096};
+  assistantMaxChars: 4096, trainingReturn: true};
 s = baseSetup();
 s.u1.textEl.replaceChildren(txt(input.trainingMessage));
 const trainingAssistant = makeRow({fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
@@ -8520,6 +8520,16 @@ assertEq(observe({...trainingArgs, account_id:'foreign-account'}), {status:'ACCO
 assertEq(observe({...trainingArgs, text:args.text}), {status:'NO_USER_TURN'}, 'A10 prompt cannot witness Training');
 trainingAssistant.row.setAttribute('data-state','running');
 assertEq(observe(trainingArgs), {status:'STREAMING', userRef}, 'unfinished Training outcome remains pending');
+s.dom.messageList.removeChild(s.u1.row);
+assertEq(observe(trainingArgs), {status:'PINNED_USER_NOT_MOUNTED'}, 'exact history may not be mounted');
+assertEq(observe({...trainingArgs, trainingReturn:false}), {status:'NO_USER_TURN'}, 'A10 behavior unchanged');
+const copy = makeRow({fullId: makeFullId('45'.repeat(16)), textNodes:[txt(input.trainingMessage)]});
+s.dom.messageList.appendChild(copy.row);
+assertEq(observe(trainingArgs), {status:'AMBIGUOUS_USER_TURN'}, 'copied payload never stands in for old turn');
+s.dom.messageList.removeChild(copy.row);
+s.dom.messageList.replaceChildren(s.u1.row, trainingAssistant.row);
+trainingAssistant.row.removeAttribute('data-state');
+assertEq(observe(trainingArgs).status, 'COMPLETE', 'remount of exact turn can complete normally');
 
 """
     training, training_message, training_payload = _training_dot_fixture()
@@ -8627,7 +8637,10 @@ def test_dot_training_observes_only_original_owned_document_and_sends_nothing(mo
         ([dict(status="STREAMING", userRef=user)], "TRAINING_DOT_RESPONSE_PENDING"),
         ([dict(status="ACCOUNT_UNPROVEN")], "ACCOUNT_UNPROVEN"),
         ([dict(status="AMBIGUOUS_ASSISTANT_TURN", userRef=user)], "TRAINING_DOT_RESPONSE_CONFLICT"),
-        ([confirmed(wire), confirmed(json.dumps(payload | {"grade_receipt_hint": None}))], "TRAINING_DOT_RESPONSE_UNSTABLE"),
+        ([confirmed(wire), confirmed(json.dumps(payload | {"grade_receipt_hint": None}))], "TRAINING_DOT_RESPONSE_CONFLICT"),
+        ([confirmed(wire), dict(status="STREAMING", userRef=user)], "TRAINING_DOT_RESPONSE_UNSTABLE"),
+        ([dict(status="PINNED_USER_NOT_MOUNTED")], "TRAINING_DOT_USER_NOT_MOUNTED"),
+        ([dict(status="NO_USER_TURN")], "PROJECT_USER_TURN_UNVERIFIED"),
         ([confirmed(wire) | {"assistantRef": prior}], "TRAINING_DOT_RESPONSE_UNPROVEN"),
         ([confirmed(wire) | {"authorEvidence": "USER_TEXT"}], "TRAINING_DOT_RESPONSE_UNPROVEN"),
         ([confirmed(wire) | {"replyToRef": prior}], "TRAINING_DOT_RESPONSE_UNPROVEN"),

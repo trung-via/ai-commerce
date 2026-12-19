@@ -1295,6 +1295,12 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
      return {status: 'SURFACE_UNPROVEN'};
    }
    const byRef = inv.rows.filter(r => r.ref === expectedUserRef);
+   if (args.trainingReturn === true && byRef.length === 0) {
+     // The already captured turn can be outside the currently mounted history.
+     // Never substitute a different USER turn, even if it contains the same text.
+     const copied = inv.rows.some(r => r.isOwner && dotMessageMatches(r.textEl));
+     return {status: copied ? 'AMBIGUOUS_USER_TURN' : 'PINNED_USER_NOT_MOUNTED'};
+   }
    if (byRef.length !== 1) return {status: 'NO_USER_TURN'};
    if (!byRef[0].isOwner || !dotMessageMatches(byRef[0].textEl)) return {status: 'NO_USER_TURN'};
    const matchedOwners = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
@@ -4523,6 +4529,8 @@ class LocalChromeDoorbellAdapter:
                     }
                     if user_ref_pin is not None:
                         read_args["expectedUserRef"] = user_ref_pin
+                    if is_training:
+                        read_args["trainingReturn"] = True
                     raw = obs_page.evaluate(_DOT_ASSISTANT_RESEARCH, read_args)
                     if type(raw) is not dict or type(raw.get("status")) is not str:
                         return "PENDING", f"{response_prefix}_RESPONSE_PENDING", None
@@ -4535,6 +4543,8 @@ class LocalChromeDoorbellAdapter:
                     )
                     if status in ("STREAMING", "NO_ASSISTANT_TURN"):
                         return "PENDING", f"{response_prefix}_RESPONSE_PENDING", seen_user_ref
+                    if status == "PINNED_USER_NOT_MOUNTED" and is_training and user_ref_pin is not None:
+                        return "PENDING", "TRAINING_DOT_USER_NOT_MOUNTED", None
                     if status == "NO_USER_TURN":
                         return "TERMINAL", "PROJECT_USER_TURN_UNVERIFIED", None
                     if status == "AMBIGUOUS_USER_TURN":
@@ -4662,8 +4672,11 @@ class LocalChromeDoorbellAdapter:
                         if persisted_user_ref is None and seen_ref2 == u_ref1 and on_user_turn_witnessed is not None:
                             persisted_user_ref = u_ref1
                             on_user_turn_witnessed(persisted_user_ref)
+                        # Two conflicting completed reads are not a pending render.
+                        code = ("TRAINING_DOT_RESPONSE_CONFLICT" if is_training and kind2 == "COMPLETE"
+                                else f"{response_prefix}_RESPONSE_UNSTABLE")
                         return LocalUISendResult(
-                            f"{response_prefix}_RESPONSE_UNSTABLE",
+                            code,
                             staged=possible_send,
                             turn_ref=persisted_user_ref,
                             chat_url=None,
@@ -4722,6 +4735,7 @@ class LocalChromeDoorbellAdapter:
                     if len(pages) > 64:
                         return LocalUISendResult("DOT_TARGET_AMBIGUOUS")
                     dot_tabs = []
+                    unreadable_clock = False
                     for candidate in pages:
                         c_url = getattr(candidate, "url", None)
                         if (type(c_url) is not str or c_url != dot_url
@@ -4734,6 +4748,7 @@ class LocalChromeDoorbellAdapter:
                         try:
                             c_clock = candidate.evaluate(_DOCUMENT_CLOCK)
                         except Exception:
+                            unreadable_clock = True
                             continue
                         if type(c_clock) not in (int, float) or not 0 < c_clock < 2**53:
                             continue
@@ -4752,6 +4767,10 @@ class LocalChromeDoorbellAdapter:
                     else:
                         # Owned tab disappeared/restarted: inspect the exact frozen Dot route
                         # read-only ONLY if old stable verified USER turn ref was persisted.
+                        if is_training and unreadable_clock:
+                            # Cannot tell whether the original document is among the
+                            # unreadable tabs. A later read must still prove its exact hash.
+                            return LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
                         if is_training or expected_user_turn_ref is None:
                             return LocalUISendResult("PROJECT_POST_SEND_PAGE_MISSING")
                         if not dot_tabs:

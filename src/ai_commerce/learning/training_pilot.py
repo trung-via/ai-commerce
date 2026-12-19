@@ -105,8 +105,10 @@ class TrainingPilot:
         """Read the frozen request identity without reserving or dispatching."""
         return next((request for request in self._requests if request.round_id == round_id), None)
 
-    def accept_verified_grade(self, grade: FinalGrade) -> Step:
-        """Accept an authenticated final grade; never parse arbitrary replies."""
+    def accept_verified_grade(self, grade: FinalGrade, *, defer_successor: bool = False) -> Step:
+        """Accept an authenticated grade; readback-only callers defer the successor."""
+        if type(defer_successor) is not bool:
+            return Step.GRADE_REJECTED
         i = self._grade_index(grade)
         if i is None:
             return Step.GRADE_REJECTED
@@ -119,7 +121,7 @@ class TrainingPilot:
             round_id=grade.round_id, rubric=grade.rubric, grade_id=grade.receipt_id,
             improved=(not grade.critical_failure and
                       grade.candidate - grade.baseline >= self._rounds[i].min_gain),
-            successor=successor,
+            successor=None if defer_successor else successor,
             resume_witness=self._resume_witness(grade, next_request),
         )
         if not accepted:
