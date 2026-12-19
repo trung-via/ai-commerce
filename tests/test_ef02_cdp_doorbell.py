@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -8504,12 +8505,33 @@ native.textEl.removeChild(native.textEl.lastChild);
 jsonHeader.appendChild(el('span', {}, [txt('more than language label')]));
 assertEq(observe(a10Args), {status:'RESPONSE_INVALID', userRef}, 'unrecognized marked header does not suppress prose');
 
+// Training uses the same DOM proof, but never the A10 prompt-rendering exception.
+const trainingArgs = {...args, text: input.trainingMessage, expectedUserRef: userRef, account_id: 'acct-owner-1',
+  expectedRequestSha256: input.trainingRequest, expectedReservationId: input.trainingReservation,
+  assistantMaxChars: 4096};
+s = baseSetup();
+s.u1.textEl.replaceChildren(txt(input.trainingMessage));
+const trainingAssistant = makeRow({fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  textNodes: makeFencedNodes(input.trainingJson)});
+s.dom.messageList.appendChild(trainingAssistant.row);
+assertEq(observe(trainingArgs), {status:'COMPLETE', text:input.trainingJson, userRef, assistantRef:asstRef,
+  directReply:false, replyToRef:null, authorEvidence:'DOT_MESSAGE_MARKED'}, 'bound Training DOM readback');
+assertEq(observe({...trainingArgs, account_id:'foreign-account'}), {status:'ACCOUNT_UNPROVEN'}, 'different account fails');
+assertEq(observe({...trainingArgs, text:args.text}), {status:'NO_USER_TURN'}, 'A10 prompt cannot witness Training');
+trainingAssistant.row.setAttribute('data-state','running');
+assertEq(observe(trainingArgs), {status:'STREAMING', userRef}, 'unfinished Training outcome remains pending');
+
 """
+    training, training_message, training_payload = _training_dot_fixture()
     _run_dot_real_dom(
         program,
         observe=doorbell._DOT_ASSISTANT_RESEARCH,
         prove=doorbell._DOT_PROVE,
         validJson=valid_json,
+        trainingMessage=training_message,
+        trainingRequest=training.request_sha256,
+        trainingReservation=training.reservation_id,
+        trainingJson=json.dumps(training_payload),
         args={
             **doorbell._ARGS,
             "url": fake_dot_url,
@@ -8525,6 +8547,118 @@ assertEq(observe(a10Args), {status:'RESPONSE_INVALID', userRef}, 'unrecognized m
             "text": "[AI COMMERCE PROJECT DECISION WAKE]\n{\"reservation_id\":\"" + res_id + "\"}\nA10 test",
         },
     )
+
+
+def _training_dot_fixture():
+    expected = doorbell.TrainingDotReturn("a" * 64, "b" * 64, "c" * 64, ("d" * 64, "e" * 64))
+    fields = dict(request_sha256="a" * 64, reservation_id="b" * 64, round_id="c" * 64)
+    message = "[AI COMMERCE TRAINING OUTCOME REQUEST]\n" + json.dumps({
+        "schema_version": "TrainingDotRequest.v1", **fields, "artifact_refs": ["d" * 64, "e" * 64],
+    }, sort_keys=True, separators=(",", ":")) + "\nFrozen synthetic outcome test"
+    assert message == expected.request_manifest() + "\nFrozen synthetic outcome test"
+    payload = {"schema_version": "TrainingDotOutcome.v1", **fields,
+               "artifacts": [{"artifact_ref": label, "sha256": "f" * 64} for label in expected.artifact_refs],
+               "grade_receipt_hint": "1" * 64}
+    return expected, message, payload
+
+
+def test_dot_training_observes_only_original_owned_document_and_sends_nothing(monkeypatch):
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    fake_url = f"https://chatgpt.com/dots/{'7' * 64}~{'8' * 32}"
+    dot_sha = hashlib.sha256(fake_url.encode()).hexdigest()
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", dot_sha)
+    expected, message, payload = _training_dot_fixture()
+    user = f"Sentinel_{'11' * 16}"
+    assistant = f"Sentinel_{'22' * 16}"
+    prior = f"Sentinel_{'33' * 16}"
+    clock, ctx, target = 900.0, "9" * 32, "8" * 32
+    doc = hashlib.sha256(f"{ctx}:{target}:{clock.hex()}".encode()).hexdigest()
+
+    def confirmed(text):
+        return dict(status="COMPLETE", userRef=user, assistantRef=assistant,
+                    directReply=True, replyToRef=user, authorEvidence="DOT_MESSAGE_MARKED", text=text)
+
+    wire = json.dumps(payload)
+    checks = []
+    responses = []
+
+    def read(script, args=None):
+        if script == doorbell._DOCUMENT_CLOCK:
+            return clock
+        assert script == doorbell._DOT_ASSISTANT_RESEARCH
+        assert (args["url"], args["account_id"], args["expectedUserRef"], args["priorRefs"], args["text"]) == (
+            fake_url, "acct-owner-1", user, [prior], message,
+        )
+        checks.append("read")
+        return responses.pop(0)
+
+    page = SimpleNamespace(url=fake_url, evaluate=read)
+    context = SimpleNamespace(pages=[page], new_cdp_session=lambda _page: SimpleNamespace(
+        send=lambda _m: {"targetInfo": {"type": "page", "url": fake_url,
+                                        "targetId": target, "browserContextId": ctx}}, detach=lambda: None,
+    ))
+    browser = SimpleNamespace(contexts=[context], is_connected=lambda: True)
+    adapter = LocalChromeDoorbellAdapter(allow_submit=False, send_only=True)
+    binding = replace(BIND, route_id="decision-project", generation=1)
+    base = dict(binding=binding, dot_url=fake_url, revalidate=lambda: checks.append("guard"),
+                observe=True, document=doc, prior_refs=(prior,), expected_dot_sha256=dot_sha,
+                expected_user_turn_ref=user, account_id="acct-owner-1", training_return=expected,
+                _attached_browser=browser)
+
+    def call(*, prompt=message, **overrides):
+        return adapter.dot_decision_ui(**(base | {
+            "message": prompt, "reserved_payload_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        } | overrides))
+
+    responses[:] = [confirmed(wire), confirmed(wire)]
+    result = call()
+    assert result.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED
+    assert not result.staged and result.assistant_research is None and result.assistant_decision is None
+    witness = result.assistant_training
+    assert witness.verified_by_doorbell and witness.document == doc and witness.turn_ref == user
+    assert witness.account_id == "acct-owner-1" and witness.assistant_turn_ref == assistant
+    assert witness.expected == expected and witness.outcome.artifact_digests == ("f" * 64, "f" * 64)
+    assert witness.outcome.grade_receipt_hint == "1" * 64
+    assert witness.assistant_bytes == wire.encode() and witness.assistant_sha256 == hashlib.sha256(wire.encode()).hexdigest()
+    assert not replace(witness, _token=None).verified_by_doorbell
+    assert checks.count("read") == 2 and "guard" in checks
+
+    for samples, code in (
+        ([dict(status="STREAMING", userRef=user)], "TRAINING_DOT_RESPONSE_PENDING"),
+        ([dict(status="ACCOUNT_UNPROVEN")], "ACCOUNT_UNPROVEN"),
+        ([dict(status="AMBIGUOUS_ASSISTANT_TURN", userRef=user)], "TRAINING_DOT_RESPONSE_CONFLICT"),
+        ([confirmed(wire), confirmed(json.dumps(payload | {"grade_receipt_hint": None}))], "TRAINING_DOT_RESPONSE_UNSTABLE"),
+        ([confirmed(wire) | {"assistantRef": prior}], "TRAINING_DOT_RESPONSE_UNPROVEN"),
+        ([confirmed(wire) | {"authorEvidence": "USER_TEXT"}], "TRAINING_DOT_RESPONSE_UNPROVEN"),
+        ([confirmed(wire) | {"replyToRef": prior}], "TRAINING_DOT_RESPONSE_UNPROVEN"),
+        ([confirmed(json.dumps(payload | {"candidate_score": 100}))], "TRAINING_DOT_RESPONSE_INVALID"),
+        ([confirmed(json.dumps(payload | {"artifacts": payload["artifacts"][::-1]}))], "TRAINING_DOT_RESPONSE_INVALID"),
+        ([confirmed(json.dumps(payload | {"request_sha256": "2" * 64}))], "TRAINING_DOT_RESPONSE_BINDING_MISMATCH"),
+        ([confirmed(json.dumps(payload | {"reservation_id": "2" * 64}))], "TRAINING_DOT_RESPONSE_BINDING_MISMATCH"),
+        ([confirmed(json.dumps(payload | {"round_id": "2" * 64}))], "TRAINING_DOT_RESPONSE_BINDING_MISMATCH"),
+        ([confirmed(wire.replace('"artifact_ref":', '"artifact_ref":"duplicate","artifact_ref":', 1))], "TRAINING_DOT_RESPONSE_INVALID"),
+        ([confirmed(wire.replace('"grade_receipt_hint":', '"grade_receipt_hint":null,"grade_receipt_hint":', 1))], "TRAINING_DOT_RESPONSE_INVALID"),
+        ([confirmed(wire.replace("f" * 64, "F" * 64))], "TRAINING_DOT_RESPONSE_INVALID"),
+        ([confirmed(wire + ' ' * 4096)], "TRAINING_DOT_RESPONSE_TOO_LARGE"),
+    ):
+        responses[:] = samples
+        rejected = call()
+        assert rejected.code == code and rejected.assistant_training is None
+        assert not rejected.staged
+
+    old_reads = checks.count("read")
+    assert call(document="0" * 64).code == "PROJECT_POST_SEND_PAGE_MISSING"
+    assert call(expected_user_turn_ref=None).code == "TRAINING_DOT_REQUEST_INVALID"
+    assert call(account_id=None).code == "TRAINING_DOT_REQUEST_INVALID"
+    assert call(prompt=message.replace("TRAINING OUTCOME REQUEST", "PROJECT DECISION WAKE")).code == "TRAINING_DOT_REQUEST_INVALID"
+    assert call(a10_research_return=("a" * 64, "b" * 64)).code == "TRAINING_DOT_REQUEST_INVALID"
+    assert call(prompt=message.replace('"round_id":', '"round_id":null,"round_id":', 1)).code == "TRAINING_DOT_REQUEST_INVALID"
+    assert call(observe=False).code == "PROJECT_TARGET_UNVERIFIED"
+    adapter.allow_submit = True
+    assert call(observe=False).code == "TRAINING_DOT_REQUEST_INVALID"
+    assert checks.count("read") == old_reads
+    with pytest.raises(ValueError, match="TRAINING_DOT_REQUEST_INVALID"):
+        replace(expected, artifact_refs=(expected.artifact_refs[0],) * 2)
 
 
 def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatch):

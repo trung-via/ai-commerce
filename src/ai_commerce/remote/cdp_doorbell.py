@@ -1859,6 +1859,10 @@ _PULSE_RATIONALE_MAX_CHARS = 4096
 _A10_RESEARCH_RESPONSE_MAX_BYTES = 32768
 _A10_RESEARCH_RESPONSE_MAX_CHARS = 32768
 _ASSISTANT_OBSERVATION_TOKEN = object()
+_TRAINING_DOT_HEADER = "[AI COMMERCE TRAINING OUTCOME REQUEST]\n"
+_TRAINING_DOT_MAX = 4096
+_TRAINING_DOT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_TRAINING_DOT_WITNESS_TOKEN = object()
 
 _PROJECT_ASSISTANT_DECISION = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + r"""
  const find = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -2001,6 +2005,94 @@ def parse_a10_research_assistant_response(
         )
     except OpportunityError as exc:
         raise ValueError(exc.code) from None
+
+
+@dataclass(frozen=True, repr=False)
+class TrainingDotReturn:
+    """Frozen Training request/reservation identities; not Send authority."""
+
+    request_sha256: str
+    reservation_id: str
+    round_id: str
+    artifact_refs: tuple[str, str]
+
+    def __post_init__(self):
+        if (type(self.artifact_refs) is not tuple or len(self.artifact_refs) != 2
+                or not all(_training_dot_digest(v) for v in (
+                    self.request_sha256, self.reservation_id, self.round_id, *self.artifact_refs,
+                )) or self.artifact_refs[0] == self.artifact_refs[1]):
+            raise ValueError("TRAINING_DOT_REQUEST_INVALID")
+
+    def _wire_identity(self) -> dict:
+        return {"request_sha256": self.request_sha256, "reservation_id": self.reservation_id,
+                "round_id": self.round_id}
+
+    def request_manifest(self) -> str:
+        """Exact USER wire prefix; the caller owns the entire saved prompt digest."""
+        return _TRAINING_DOT_HEADER + json.dumps({
+            "schema_version": "TrainingDotRequest.v1", **self._wire_identity(),
+            "artifact_refs": list(self.artifact_refs),
+        }, sort_keys=True, separators=(",", ":"))
+
+    def matches_request(self, message: str) -> bool:
+        if not message.startswith(_TRAINING_DOT_HEADER):
+            return False
+        expected = self.request_manifest()
+        return message == expected or message.startswith(expected + "\n")
+
+
+@dataclass(frozen=True, repr=False)
+class TrainingDotOutcome:
+    artifact_digests: tuple[str, str]
+    grade_receipt_hint: str | None  # Copyable hint, never an authenticated grade.
+
+
+def _training_dot_digest(value: object) -> bool:
+    return type(value) is str and _TRAINING_DOT_DIGEST.fullmatch(value) is not None
+
+
+def _parse_training_dot_outcome(
+    raw_text: object, expected: TrainingDotReturn,
+) -> tuple[TrainingDotOutcome, bytes, str]:
+    def unique_pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+            value[key] = item
+        return value
+
+    def reject_constant(_value):
+        raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+
+    if type(raw_text) is not str:
+        raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+    if len(raw_text) > _TRAINING_DOT_MAX:
+        raise ValueError("TRAINING_DOT_RESPONSE_TOO_LARGE")
+    try:
+        raw_bytes = raw_text.encode("utf-8")
+        value = json.loads(raw_text, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        raise ValueError("TRAINING_DOT_RESPONSE_INVALID") from None
+    if len(raw_bytes) > _TRAINING_DOT_MAX:
+        raise ValueError("TRAINING_DOT_RESPONSE_TOO_LARGE")
+    identity = expected._wire_identity()
+    if (type(value) is not dict or set(value) != {
+        "schema_version", *identity, "artifacts", "grade_receipt_hint",
+    } or value["schema_version"] != "TrainingDotOutcome.v1"):
+        raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+    if any(value[key] != v for key, v in identity.items()):
+        raise ValueError("TRAINING_DOT_RESPONSE_BINDING_MISMATCH")
+    artifacts = value["artifacts"]
+    hint = value["grade_receipt_hint"]
+    if (type(artifacts) is not list or len(artifacts) != 2
+            or any(type(item) is not dict or set(item) != {"artifact_ref", "sha256"}
+                   or item["artifact_ref"] != ref or not _training_dot_digest(item["sha256"])
+                   for item, ref in zip(artifacts, expected.artifact_refs))
+            or (hint is not None and not _training_dot_digest(hint))):
+        raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+    outcome = TrainingDotOutcome((artifacts[0]["sha256"], artifacts[1]["sha256"]), hint)
+    return outcome, raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
 
 def _project_draft_present(page) -> bool:
     result = page.evaluate(_PROJECT_DRAFT_PRESENT, {"composer": _COMPOSER})
@@ -2855,6 +2947,29 @@ class DotAssistantObservation(ProjectAssistantObservation):
 
 
 @dataclass(frozen=True, repr=False)
+class DotTrainingOutcomeWitness:
+    """Local Dot provenance only, not server attestation or grade authority."""
+
+    expected: TrainingDotReturn
+    outcome: TrainingDotOutcome
+    assistant_bytes: bytes
+    assistant_sha256: str
+    payload_sha256: str
+    dot_target_sha256: str
+    account_id: str
+    document: str
+    turn_ref: str
+    assistant_turn_ref: str
+    direct_reply: bool
+    reply_to_turn_ref: str | None
+    _token: object = field(default=None, repr=False, compare=False)
+
+    @property
+    def verified_by_doorbell(self) -> bool:
+        return self._token is _TRAINING_DOT_WITNESS_TOKEN
+
+
+@dataclass(frozen=True, repr=False)
 class LocalUISendResult:
     code: str
     staged: bool = False  # Project delivery sets this once Send may have been invoked.
@@ -2864,6 +2979,7 @@ class LocalUISendResult:
     assistant_research: ProjectAssistantObservation | None = None
     dot_target_sha256: str | None = None
     document: str | None = None
+    assistant_training: DotTrainingOutcomeWitness | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -4178,6 +4294,7 @@ class LocalChromeDoorbellAdapter:
         revalidate_connected: Callable[[], None] | None = None,
         expected_dot_sha256: str | None = None,
         a10_research_return: tuple[str, str] | None = None,
+        training_return: TrainingDotReturn | None = None,
         expected_user_turn_ref: str | None = None,
         on_user_turn_witnessed: Callable[[str], None] | None = None,
         account_id: str | None = None,
@@ -4186,7 +4303,11 @@ class LocalChromeDoorbellAdapter:
         _attached_browser=None,
         _owned_click: tuple[_FreshProjectTab, Callable[[float | None], None]] | None = None,
     ) -> LocalUISendResult:
-        """Deliver or observe a wake/A10 research return on the exact owner-enrolled Dot URL."""
+        """Deliver Wake/A10, or observe a typed outcome on the exact owner-enrolled Dot URL.
+
+        Training is observe-only and requires the caller's previously captured
+        exact USER turn and original owned document; no native grant is minted.
+        """
         if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
                 or not _is_windows() or not callable(revalidate) or type(observe) is not bool):
             return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
@@ -4196,8 +4317,17 @@ class LocalChromeDoorbellAdapter:
             dot_sha256 = _validate_dot_target_url(dot_url, expected_sha256=expected_dot_sha256)
         except ValueError as exc:
             return LocalUISendResult(str(exc))
-        if (type(message) is not str or not message.isascii() or len(message) > 8192
-                or not message.startswith("[AI COMMERCE PROJECT DECISION WAKE]\n")):
+        is_training = training_return is not None
+        if type(message) is not str or not message.isascii() or len(message) > 8192:
+            return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+        if is_training:
+            if (type(training_return) is not TrainingDotReturn or not observe
+                    or a10_research_return is not None or not training_return.matches_request(message)
+                    or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or expected_user_turn_ref is None or on_user_turn_witnessed is not None
+                    or _observed_owned_tab is not None):
+                return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
+        elif not message.startswith("[AI COMMERCE PROJECT DECISION WAKE]\n"):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         if (type(reserved_payload_sha256) is not str
                 or reserved_payload_sha256 != hashlib.sha256(message.encode("ascii")).hexdigest()):
@@ -4214,6 +4344,9 @@ class LocalChromeDoorbellAdapter:
                 return LocalUISendResult("PROJECT_DOORBELL_INVALID")
             if binding.route_id != "decision-project" or type(binding.generation) is not int or binding.generation <= 0:
                 return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
+        if is_training and (binding.route_id != "decision-project"
+                            or type(binding.generation) is not int or binding.generation <= 0):
+            return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
         if on_user_turn_witnessed is not None and not callable(on_user_turn_witnessed):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         valid_prior_refs = (
@@ -4247,7 +4380,7 @@ class LocalChromeDoorbellAdapter:
             observe and capture is None and before_open is None
             and before_stage is None and before_send is None
             and _owned_click is None and _fresh_tab is None
-            and is_a10_research
+            and (is_a10_research or is_training)
             and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
             and valid_prior_refs
             and (expected_user_turn_ref is None or (
@@ -4259,6 +4392,10 @@ class LocalChromeDoorbellAdapter:
         )
         if sum((capture_mode, send_mode, observe_mode)) != 1:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
+
+        response_prefix = "TRAINING_DOT" if is_training else "A10_RESEARCH"
+        reply_binding = ((training_return.request_sha256, training_return.reservation_id)
+                         if is_training else a10_research_return)
 
         args = {
             **_ARGS,
@@ -4362,7 +4499,7 @@ class LocalChromeDoorbellAdapter:
                         and ref not in prior_refs
                     )
 
-                def sample_dot_a10_research(
+                def sample_dot_final_json(
                     obs_page,
                     *,
                     obs_target: tuple[str, str],
@@ -4371,7 +4508,7 @@ class LocalChromeDoorbellAdapter:
                     user_ref_pin: str | None,
                     post_send: bool,
                 ):
-                    expected_req_sha, expected_res_id = a10_research_return
+                    expected_req_sha, expected_res_id = reply_binding
                     revalidate()
                     wit_doc, wit_clock = dot_witness(obs_page, post_send=post_send, expected_target=obs_target)
                     if (wit_doc, wit_clock) != (obs_doc, obs_clock):
@@ -4381,13 +4518,13 @@ class LocalChromeDoorbellAdapter:
                         "documentClock": obs_clock,
                         "expectedRequestSha256": expected_req_sha,
                         "expectedReservationId": expected_res_id,
-                        "assistantMaxChars": _A10_RESEARCH_RESPONSE_MAX_CHARS,
+                        "assistantMaxChars": _TRAINING_DOT_MAX if is_training else _A10_RESEARCH_RESPONSE_MAX_CHARS,
                     }
                     if user_ref_pin is not None:
                         read_args["expectedUserRef"] = user_ref_pin
                     raw = obs_page.evaluate(_DOT_ASSISTANT_RESEARCH, read_args)
                     if type(raw) is not dict or type(raw.get("status")) is not str:
-                        return "PENDING", "A10_RESEARCH_RESPONSE_PENDING", None
+                        return "PENDING", f"{response_prefix}_RESPONSE_PENDING", None
                     status = raw["status"]
                     raw_user_ref = raw.get("userRef")
                     seen_user_ref = (
@@ -4396,29 +4533,29 @@ class LocalChromeDoorbellAdapter:
                         else None
                     )
                     if status in ("STREAMING", "NO_ASSISTANT_TURN"):
-                        return "PENDING", "A10_RESEARCH_RESPONSE_PENDING", seen_user_ref
+                        return "PENDING", f"{response_prefix}_RESPONSE_PENDING", seen_user_ref
                     if status == "NO_USER_TURN":
                         return "TERMINAL", "PROJECT_USER_TURN_UNVERIFIED", None
                     if status == "AMBIGUOUS_USER_TURN":
                         return "TERMINAL", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", None
                     if status == "HISTORY_REORDERED":
-                        return "TERMINAL", "A10_RESEARCH_HISTORY_REORDERED", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_HISTORY_REORDERED", seen_user_ref
                     if status == "RESPONSE_ERROR":
-                        return "TERMINAL", "A10_RESEARCH_RESPONSE_ERROR", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_RESPONSE_ERROR", seen_user_ref
                     if status == "AMBIGUOUS_ASSISTANT_TURN":
-                        return "TERMINAL", "A10_RESEARCH_RESPONSE_CONFLICT", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_RESPONSE_CONFLICT", seen_user_ref
                     if status == "RESPONSE_TOO_LARGE":
-                        return "TERMINAL", "A10_RESEARCH_RESPONSE_TOO_LARGE", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_RESPONSE_TOO_LARGE", seen_user_ref
                     if status == "RESPONSE_INVALID":
-                        return "TERMINAL", "A10_RESEARCH_RESPONSE_INVALID", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_RESPONSE_INVALID", seen_user_ref
                     if status == "AUTHOR_UNVERIFIED":
-                        return "TERMINAL", "A10_RESEARCH_AUTHOR_UNVERIFIED", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_AUTHOR_UNVERIFIED", seen_user_ref
                     if status == "REPLY_UNBOUND":
-                        return "TERMINAL", "A10_RESEARCH_REPLY_UNBOUND", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_REPLY_UNBOUND", seen_user_ref
                     if status == "FINALITY_UNVERIFIED":
-                        return "TERMINAL", "A10_RESEARCH_FINALITY_UNVERIFIED", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_FINALITY_UNVERIFIED", seen_user_ref
                     if status == "INTERVENING_USER_TURN":
-                        return "TERMINAL", "A10_RESEARCH_INTERVENING_USER_TURN", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_INTERVENING_USER_TURN", seen_user_ref
                     if status in ("TARGET_PAGE_CHANGED", "ACCOUNT_UNPROVEN", "PROJECT_AUTH_SURFACE"):
                         return "TERMINAL", status, seen_user_ref
                     if status != "COMPLETE":
@@ -4433,13 +4570,18 @@ class LocalChromeDoorbellAdapter:
                             or type(direct_reply) is not bool
                             or (reply_to_ref != seen_user_ref if direct_reply else reply_to_ref is not None)
                             or author_ev != "DOT_MESSAGE_MARKED"):
-                        return "TERMINAL", "A10_RESEARCH_RESPONSE_UNPROVEN", seen_user_ref
+                        return "TERMINAL", f"{response_prefix}_RESPONSE_UNPROVEN", seen_user_ref
                     try:
-                        parsed_result, raw_bytes, raw_sha = parse_a10_research_assistant_response(
-                            raw.get("text"),
-                            expected_request_sha256=expected_req_sha,
-                            expected_reservation_id=expected_res_id,
-                        )
+                        if is_training:
+                            parsed_result, raw_bytes, raw_sha = _parse_training_dot_outcome(
+                                raw.get("text"), training_return,
+                            )
+                        else:
+                            parsed_result, raw_bytes, raw_sha = parse_a10_research_assistant_response(
+                                raw.get("text"),
+                                expected_request_sha256=expected_req_sha,
+                                expected_reservation_id=expected_res_id,
+                            )
                     except ValueError as exc:
                         return "TERMINAL", str(exc), seen_user_ref
                     revalidate()
@@ -4450,7 +4592,7 @@ class LocalChromeDoorbellAdapter:
                         parsed_result, raw_bytes, raw_sha,
                     ), seen_user_ref
 
-                def read_stable_dot_a10_research(
+                def read_stable_dot_final_json(
                     obs_page,
                     *,
                     obs_target: tuple[str, str],
@@ -4461,8 +4603,8 @@ class LocalChromeDoorbellAdapter:
                     success_code: str,
                     post_send: bool,
                 ) -> LocalUISendResult:
-                    expected_req_sha, expected_res_id = a10_research_return
-                    kind1, detail1, seen_ref1 = sample_dot_a10_research(
+                    expected_req_sha, expected_res_id = reply_binding
+                    kind1, detail1, seen_ref1 = sample_dot_final_json(
                         obs_page,
                         obs_target=obs_target,
                         obs_doc=obs_doc,
@@ -4473,7 +4615,7 @@ class LocalChromeDoorbellAdapter:
                     persisted_user_ref = user_ref_pin
                     if persisted_user_ref is None and seen_ref1 is not None and kind1 != "COMPLETE":
                         # Confirm newly discovered USER turn stably before persisting witness.
-                        _, _, seen_ref_u2 = sample_dot_a10_research(
+                        _, _, seen_ref_u2 = sample_dot_final_json(
                             obs_page,
                             obs_target=obs_target,
                             obs_doc=obs_doc,
@@ -4495,7 +4637,7 @@ class LocalChromeDoorbellAdapter:
                             document=document if persisted_user_ref is not None else None,
                         )
                     u_ref1, a_ref1, direct1, reply_to1, author1, parsed1, raw_bytes1, raw_sha1 = detail1
-                    kind2, detail2, seen_ref2 = sample_dot_a10_research(
+                    kind2, detail2, seen_ref2 = sample_dot_final_json(
                         obs_page,
                         obs_target=obs_target,
                         obs_doc=obs_doc,
@@ -4520,7 +4662,7 @@ class LocalChromeDoorbellAdapter:
                             persisted_user_ref = u_ref1
                             on_user_turn_witnessed(persisted_user_ref)
                         return LocalUISendResult(
-                            "A10_RESEARCH_RESPONSE_UNSTABLE",
+                            f"{response_prefix}_RESPONSE_UNSTABLE",
                             staged=possible_send,
                             turn_ref=persisted_user_ref,
                             chat_url=None,
@@ -4531,6 +4673,16 @@ class LocalChromeDoorbellAdapter:
                         persisted_user_ref = u_ref1
                         if on_user_turn_witnessed is not None:
                             on_user_turn_witnessed(persisted_user_ref)
+                    if is_training:
+                        record("T10_EXACT_USER")
+                        return LocalUISendResult(
+                            success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256, document=document,
+                            assistant_training=DotTrainingOutcomeWitness(
+                                training_return, parsed1, raw_bytes1, raw_sha1, reserved_payload_sha256,
+                                dot_sha256, account_id, document, u_ref1, a_ref1, direct1, reply_to1,
+                                _token=_TRAINING_DOT_WITNESS_TOKEN,
+                            ),
+                        )
                     obs = DotAssistantObservation(
                         request_sha256=expected_req_sha,
                         reservation_id=expected_res_id,
@@ -4598,7 +4750,7 @@ class LocalChromeDoorbellAdapter:
                     else:
                         # Owned tab disappeared/restarted: inspect the exact frozen Dot route
                         # read-only ONLY if old stable verified USER turn ref was persisted.
-                        if expected_user_turn_ref is None:
+                        if is_training or expected_user_turn_ref is None:
                             return LocalUISendResult("PROJECT_POST_SEND_PAGE_MISSING")
                         if not dot_tabs:
                             return LocalUISendResult("PROJECT_POST_SEND_PAGE_MISSING")
@@ -4606,7 +4758,7 @@ class LocalChromeDoorbellAdapter:
                             return LocalUISendResult("DOT_TARGET_AMBIGUOUS")
                         obs_page, obs_target, obs_doc, obs_clock = dot_tabs[0]
                         recovered_by_turn_ref = True
-                    return read_stable_dot_a10_research(
+                    return read_stable_dot_final_json(
                         obs_page,
                         obs_target=obs_target,
                         obs_doc=obs_doc,
@@ -4873,7 +5025,7 @@ class LocalChromeDoorbellAdapter:
                                 # Persist verified exact self USER turn witness BEFORE bounded result read.
                                 if on_user_turn_witnessed is not None:
                                     on_user_turn_witnessed(proof)
-                                return read_stable_dot_a10_research(
+                                return read_stable_dot_final_json(
                                     page,
                                     obs_target=pinned_target,
                                     obs_doc=identity,
