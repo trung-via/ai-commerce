@@ -8620,7 +8620,7 @@ def test_dot_training_observes_only_original_owned_document_and_sends_nothing(mo
     assert witness.expected == expected and witness.outcome.artifact_digests == ("f" * 64, "f" * 64)
     assert witness.outcome.grade_receipt_hint == "1" * 64
     assert witness.assistant_bytes == wire.encode() and witness.assistant_sha256 == hashlib.sha256(wire.encode()).hexdigest()
-    assert not replace(witness, _token=None).verified_by_doorbell
+    assert not replace(witness).verified_by_doorbell
     assert checks.count("read") == 2 and "guard" in checks
 
     for samples, code in (
