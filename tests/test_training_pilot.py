@@ -174,7 +174,9 @@ def test_native_binding_precedes_both_sends_and_cannot_be_replayed(tmp_path):
     for manifest in (None, first, second):
         assert restored.start(native_manifest_sha256=manifest) is Step.NOT_ADMITTED
     grade = final(sent[0][0])
-    assert restored.accept_verified_grade(grade) is Step.GRADE_ACCEPTED
+    assert restored.accept_verified_grade(grade) is Step.GRADE_REJECTED
+    assert restored.accept_verified_grade(grade, defer_successor=True, native_manifest_sha256=second) is Step.GRADE_REJECTED
+    assert restored.accept_verified_grade(grade, defer_successor=True, native_manifest_sha256=first) is Step.GRADE_ACCEPTED
     assert reopened.active() is None
     assert restored.resume_after_verified_grade(grade) is Step.NOT_ADMITTED
     assert restored.resume_after_verified_grade(grade, native_manifest_sha256=first) is Step.NOT_ADMITTED

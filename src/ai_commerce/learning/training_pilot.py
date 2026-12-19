@@ -93,8 +93,19 @@ class TrainingPilot:
             for r in rounds
         )
 
+    @property
+    def first_request(self) -> Request:
+        """Frozen first request, readable before the owner admits the pilot."""
+        return self._requests[0]
+
+    def native_manifest(self, round_id: str) -> str | None:
+        """Read the durable admission witness without opening a send path."""
+        if self.request_for_round(round_id) is None:
+            return None
+        return self._ledger.native_manifest(round_id)
+
     def start(self, *, native_manifest_sha256: str | None = None) -> Step:
-        request = self._requests[0]
+        request = self.first_request
         if not self._ledger.reserve(
             round_id=request.round_id, variant=request.variant, rubric=request.rubric,
             native_manifest_sha256=native_manifest_sha256,
@@ -106,9 +117,12 @@ class TrainingPilot:
         """Read the frozen request identity without reserving or dispatching."""
         return next((request for request in self._requests if request.round_id == round_id), None)
 
-    def accept_verified_grade(self, grade: FinalGrade, *, defer_successor: bool = False) -> Step:
+    def accept_verified_grade(
+        self, grade: FinalGrade, *, defer_successor: bool = False,
+        native_manifest_sha256: str | None = None,
+    ) -> Step:
         """Accept an authenticated grade; readback-only callers defer the successor."""
-        if type(defer_successor) is not bool:
+        if type(defer_successor) is not bool or (native_manifest_sha256 is not None and not defer_successor):
             return Step.GRADE_REJECTED
         i = self._grade_index(grade)
         if i is None:
@@ -124,6 +138,7 @@ class TrainingPilot:
                       grade.candidate - grade.baseline >= self._rounds[i].min_gain),
             successor=None if defer_successor else successor,
             resume_witness=self._resume_witness(grade, next_request),
+            native_manifest_sha256=native_manifest_sha256,
         )
         if not accepted:
             return Step.GRADE_REJECTED

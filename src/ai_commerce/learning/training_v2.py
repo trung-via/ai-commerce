@@ -153,6 +153,7 @@ class TrainingLedger:
         self, *, round_id: str, rubric: str, grade_id: str, improved: bool,
         successor: tuple[str, str, str] | None = None,
         resume_witness: str | None = None,
+        native_manifest_sha256: str | None = None,
     ) -> tuple[bool, str | None]:
         """Accept a verified grade and optionally reserve one successor atomically.
 
@@ -162,6 +163,7 @@ class TrainingLedger:
         intake can record the grade, but must not reserve a successor.
         """
         _check_refs(round_id, rubric, grade_id)
+        _check_native_manifest(native_manifest_sha256)
         if type(improved) is not bool:
             raise ValueError("improved must be boolean")
         if successor is not None:
@@ -169,6 +171,9 @@ class TrainingLedger:
         if resume_witness is not None:
             _check_refs(resume_witness)
         with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._native_manifest(db, round_id) != native_manifest_sha256:
+                return False, None
             cursor = db.execute("""
                 UPDATE OR IGNORE training_round SET grade_id = ?, improved = ?
                 WHERE round_id = ? AND rubric = ? AND grade_id IS NULL
