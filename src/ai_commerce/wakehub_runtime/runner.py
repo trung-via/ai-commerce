@@ -189,7 +189,7 @@ _A10_DOT_RESEARCH_GUIDANCE_PORTABLE_TZ = (
         1,
     ).replace(
         "If this Dot room supports direct message replies, reply directly to this message. ",
-        "Reply directly to this Dot message when supported. ",
+        "If supported, reply directly to this message. ",
         1,
     ).replace(
         "Use offset-aware ISO 8601 timestamps; timezone is UTC, UTC+HH:MM or an IANA name. ",
