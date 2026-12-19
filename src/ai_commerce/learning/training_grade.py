@@ -1,0 +1,178 @@
+"""Training-only signature and provenance bridge, not an activated runtime.
+
+The trusted Supervisor composition must supply frozen private reservation/scope
+and approved signer/binary pins, not values from a receipt, a student, or the
+public runner. This proves verification under those pins, not signer enrollment,
+private key custody, blind grading, organizational independence or Send rights.
+"""
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import time
+
+from ai_commerce.hostops_v3.auth import verify_signature
+from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
+from ai_commerce.remote.cdp_doorbell import (
+    DotTrainingOutcomeWitness, TrainingDotReturn, _parse_training_dot_outcome,
+)
+
+from .training_pilot import FinalGrade, Step, TrainingPilot
+
+
+GRADE_NAMESPACE = "training-v2-independent-grade@ai-commerce"
+_GRADE_SCHEMA = "TrainingIndependentGrade.v1"
+_MAX_WIRE = 24576
+_MAX_GRADE_SECONDS = 3600
+
+
+def _hex(value, size=64):
+    return type(value) is str and re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is not None
+
+
+@dataclass(frozen=True, repr=False)
+class TrainingGradeAuthority:
+    principal: str
+    allowed_signers: Path
+    allowed_signers_sha256: str
+    ssh_keygen: Path
+    ssh_keygen_sha256: str
+
+
+@dataclass(frozen=True, repr=False)
+class TrainingGradeScope:
+    turn: TrainingDotReturn
+    source_sha: str
+    rubric_sha256: str
+    case_sha256: str
+    baseline_slot: int
+    blind_map_nonce: str
+    payload_sha256: str
+    dot_target_sha256: str
+    account_id: str
+    document: str
+    user_turn_ref: str
+    not_before: int
+
+    def blind_mapping_sha256(self) -> str:
+        """Pre-freeze the ordered arm mapping without disclosing it to the grader."""
+        return sha256(canonical([
+            "TrainingBlindArmMapping.v1", self.turn.round_id, list(self.turn.artifact_refs),
+            self.baseline_slot, self.blind_map_nonce,
+        ])).hexdigest()
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError("TRAINING_GRADE_REJECTED")
+
+
+def _pinned_file(path, expected, limit):
+    _require(isinstance(path, Path) and path.is_absolute() and _hex(expected) and not path.is_symlink())
+    for part in (path, *path.parents):
+        _require(not part.is_symlink() and not (getattr(part.lstat(), "st_file_attributes", 0) & 0x400))
+    _require(path.is_file())
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    _require(0 < len(raw) <= limit and sha256(raw).hexdigest() == expected)
+    return raw
+
+
+def _verify_grader(body, signature, authority):
+    _require(type(authority) is TrainingGradeAuthority and type(authority.principal) is str
+             and re.fullmatch(r"training-grader-[a-z0-9-]{1,48}", authority.principal) is not None
+             and type(signature) is str and 40 <= len(signature) <= 16384)
+    signers = _pinned_file(authority.allowed_signers, authority.allowed_signers_sha256, 8192)
+    row = signers.decode("ascii").splitlines()
+    _require(len(row) == 1)
+    columns = row[0].split()
+    _require(len(columns) == 3 and columns[:2] == [authority.principal, "ssh-ed25519"])
+    _pinned_file(authority.ssh_keygen, authority.ssh_keygen_sha256, 16 * 1024 * 1024)
+    # Verify using the exact checked public policy bytes, not the original
+    # mutable file. Binary path remains an operator-managed trusted location.
+    with TemporaryDirectory(prefix="training-grade-policy-") as folder:
+        snapshot = Path(folder) / "allowed_signers"
+        snapshot.write_bytes(signers)
+        verify_signature(body, signature, snapshot, authority.principal, GRADE_NAMESPACE, authority.ssh_keygen)
+
+
+def _receipt_window(body, not_before, *, resume):
+    issued, expires = body["issued_at"], body["expires_at"]
+    now = int(time.time())
+    _require(type(not_before) is int and type(issued) is int and type(expires) is int
+             and 0 <= not_before <= issued <= now and (resume or now < expires)
+             and 1 <= expires - issued <= _MAX_GRADE_SECONDS)
+
+
+def _grade_for(pilot, raw, witness, scope, authority, *, resume):
+    _require(type(pilot) is TrainingPilot and type(scope) is TrainingGradeScope
+             and type(scope.turn) is TrainingDotReturn and type(authority) is TrainingGradeAuthority
+             and type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
+             and type(raw) is bytes and type(scope.baseline_slot) is int and scope.baseline_slot in (0, 1)
+             and _hex(scope.source_sha, 40) and all(_hex(v) for v in (
+                 scope.case_sha256, scope.rubric_sha256, scope.document,
+                 scope.payload_sha256, scope.dot_target_sha256, scope.blind_map_nonce,
+             )))
+    request = pilot.request_for_round(scope.turn.round_id)
+    _require(request is not None and witness.expected == scope.turn
+             and (witness.payload_sha256, witness.dot_target_sha256, witness.account_id,
+                  witness.document, witness.turn_ref) == (
+                 scope.payload_sha256, scope.dot_target_sha256, scope.account_id,
+                 scope.document, scope.user_turn_ref,
+             ) and type(witness.assistant_bytes) is bytes and len(witness.assistant_bytes) <= 4096)
+    outcome, exact_bytes, output_sha256 = _parse_training_dot_outcome(
+        witness.assistant_bytes.decode("utf-8"), scope.turn,
+    )
+    _require(exact_bytes == witness.assistant_bytes and output_sha256 == witness.assistant_sha256
+             and outcome == witness.outcome)
+    envelope = decode(raw, _MAX_WIRE)
+    shape(envelope, "body signature_b64")
+    _require(raw == canonical(envelope))
+    body = envelope["body"]
+    shape(body, "schema grader_principal receipt_id issued_at expires_at binding scores critical_failure")
+    _require(body["schema"] == _GRADE_SCHEMA and body["grader_principal"] == authority.principal
+             and _hex(body["receipt_id"]) and type(body["critical_failure"]) is bool)
+    _receipt_window(body, scope.not_before, resume=resume)
+    _require(body["binding"] == {
+        "source_sha": scope.source_sha, "round_id": request.round_id,
+        "case_ref": request.case_ref, "case_sha256": scope.case_sha256,
+        "rubric": request.rubric, "rubric_sha256": scope.rubric_sha256,
+        "blind_mapping_sha256": scope.blind_mapping_sha256(),
+        "request_sha256": scope.turn.request_sha256, "reservation_id": scope.turn.reservation_id,
+        "payload_sha256": scope.payload_sha256, "dot_target_sha256": scope.dot_target_sha256,
+        "account_id": scope.account_id, "document": scope.document,
+        "user_turn_ref": scope.user_turn_ref, "assistant_turn_ref": witness.assistant_turn_ref,
+        "assistant_sha256": output_sha256,
+        "artifacts": [{"artifact_ref": ref, "sha256": artifact_sha}
+                      for ref, artifact_sha in zip(scope.turn.artifact_refs, outcome.artifact_digests)],
+    })
+    scores = body["scores"]
+    _require(type(scores) is list and len(scores) == 2 and all(type(v) is int and 0 <= v <= 100 for v in scores))
+    # The learner's opaque receipt hint is neither a grade nor a veto.
+    _verify_grader(body, envelope["signature_b64"], authority)
+    _receipt_window(body, scope.not_before, resume=resume)
+    # Scores are a bounded pilot-routing input. No claim of better decisions,
+    # generalization, or promotion can be made by this acceptance seam.
+    ledger_grade_id = sha256(canonical([
+        GRADE_NAMESPACE, authority.allowed_signers_sha256, body,
+    ])).hexdigest()
+    return FinalGrade(request.round_id, request.rubric, ledger_grade_id,
+                      scores[scope.baseline_slot], scores[1 - scope.baseline_slot], body["critical_failure"])
+
+
+def accept_signed_dot_grade(pilot, raw, *, witness, scope, authority, resume=False) -> Step:
+    """Native grade-ingress seam; not itself enabled or callable by an external service.
+
+    Restore may reverify an old receipt only through the ledger's exact
+    previously accepted witness, never via fresh acceptance or Send replay.
+    """
+    if type(resume) is not bool:
+        return Step.GRADE_REJECTED
+    try:
+        grade = _grade_for(pilot, raw, witness, scope, authority, resume=resume)
+    except (Denied, OSError, ValueError, RecursionError):
+        return Step.GRADE_REJECTED
+    if resume:
+        return pilot.resume_after_verified_grade(grade)
+    return pilot.accept_verified_grade(grade)

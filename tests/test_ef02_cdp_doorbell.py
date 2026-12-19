@@ -8549,9 +8549,9 @@ assertEq(observe(trainingArgs), {status:'STREAMING', userRef}, 'unfinished Train
     )
 
 
-def _training_dot_fixture():
-    expected = doorbell.TrainingDotReturn("a" * 64, "b" * 64, "c" * 64, ("d" * 64, "e" * 64))
-    fields = dict(request_sha256="a" * 64, reservation_id="b" * 64, round_id="c" * 64)
+def _training_dot_fixture(round_id="c" * 64):
+    expected = doorbell.TrainingDotReturn("a" * 64, "b" * 64, round_id, ("d" * 64, "e" * 64))
+    fields = dict(request_sha256="a" * 64, reservation_id="b" * 64, round_id=round_id)
     message = "[AI COMMERCE TRAINING OUTCOME REQUEST]\n" + json.dumps({
         "schema_version": "TrainingDotRequest.v1", **fields, "artifact_refs": ["d" * 64, "e" * 64],
     }, sort_keys=True, separators=(",", ":")) + "\nFrozen synthetic outcome test"
@@ -8562,12 +8562,23 @@ def _training_dot_fixture():
     return expected, message, payload
 
 
-def test_dot_training_observes_only_original_owned_document_and_sends_nothing(monkeypatch):
+def test_dot_training_observes_only_original_owned_document_and_sends_nothing(monkeypatch, tmp_path):
+    from ai_commerce.learning.training_pilot import Round, Step, TrainingPilot
+    from ai_commerce.learning.training_v2 import TrainingLedger
+
+    ledger = TrainingLedger(tmp_path / "training.sqlite")
+    ledger.set_paused(False)
+    sent = []
+    pilot = TrainingPilot(ledger, pilot_id="private-trial", rounds=(
+        Round("first", "creative", "frozen-rubric", "case-one", 5),
+        Round("second", "creative", "frozen-rubric", "case-two", 5),
+    ), send=sent.append)
+    assert pilot.start() is Step.AWAITING_GRADE
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     fake_url = f"https://chatgpt.com/dots/{'7' * 64}~{'8' * 32}"
     dot_sha = hashlib.sha256(fake_url.encode()).hexdigest()
     monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", dot_sha)
-    expected, message, payload = _training_dot_fixture()
+    expected, message, payload = _training_dot_fixture(sent[0].round_id)
     user = f"Sentinel_{'11' * 16}"
     assistant = f"Sentinel_{'22' * 16}"
     prior = f"Sentinel_{'33' * 16}"
@@ -8620,8 +8631,12 @@ def test_dot_training_observes_only_original_owned_document_and_sends_nothing(mo
     assert witness.expected == expected and witness.outcome.artifact_digests == ("f" * 64, "f" * 64)
     assert witness.outcome.grade_receipt_hint == "1" * 64
     assert witness.assistant_bytes == wire.encode() and witness.assistant_sha256 == hashlib.sha256(wire.encode()).hexdigest()
-    assert not replace(witness, _token=None).verified_by_doorbell
+    assert not replace(witness).verified_by_doorbell
     assert checks.count("read") == 2 and "guard" in checks
+    no_hint = json.dumps(payload | {"grade_receipt_hint": None})
+    responses[:] = [confirmed(no_hint), confirmed(no_hint)]
+    alternate_witness = call().assistant_training
+    assert alternate_witness.outcome.grade_receipt_hint is None
 
     for samples, code in (
         ([dict(status="STREAMING", userRef=user)], "TRAINING_DOT_RESPONSE_PENDING"),
@@ -8659,6 +8674,125 @@ def test_dot_training_observes_only_original_owned_document_and_sends_nothing(mo
     assert checks.count("read") == old_reads
     with pytest.raises(ValueError, match="TRAINING_DOT_REQUEST_INVALID"):
         replace(expected, artifact_refs=(expected.artifact_refs[0],) * 2)
+    # The real composition uses the object issued above, not a fake grade or
+    # a manually constructed witness. Signing below uses throwaway test keys.
+    _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness)
+
+
+def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness):
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from pathlib import Path
+    from shutil import which
+    import sqlite3
+    import subprocess
+    from tempfile import TemporaryDirectory
+    import time
+
+    from ai_commerce.hostops_v3.contract import canonical
+    from ai_commerce.learning import training_grade
+    from ai_commerce.learning.training_grade import (
+        GRADE_NAMESPACE, TrainingGradeAuthority, TrainingGradeScope, accept_signed_dot_grade,
+    )
+    from ai_commerce.learning.training_pilot import Step
+
+    executable = which("ssh-keygen")
+    if not executable:
+        pytest.fail("OpenSSH ssh-keygen is required for the native grade contract test")
+    exe = Path(executable).resolve()
+    principal = "training-grader-test"
+    now = int(time.time())
+    request = sent[0]
+    scope = TrainingGradeScope(
+        turn=witness.expected, source_sha="7" * 40, rubric_sha256="9" * 64, case_sha256="8" * 64,
+        baseline_slot=1, blind_map_nonce="2" * 64, payload_sha256=witness.payload_sha256,
+        dot_target_sha256=witness.dot_target_sha256, account_id=witness.account_id,
+        document=witness.document, user_turn_ref=witness.turn_ref, not_before=now - 5,
+    )
+    binding = dict(
+        source_sha=scope.source_sha, round_id=request.round_id, case_ref=request.case_ref,
+        case_sha256=scope.case_sha256, rubric=request.rubric, rubric_sha256=scope.rubric_sha256,
+        blind_mapping_sha256=scope.blind_mapping_sha256(), request_sha256=scope.turn.request_sha256,
+        reservation_id=scope.turn.reservation_id, payload_sha256=scope.payload_sha256,
+        dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
+        document=scope.document, user_turn_ref=scope.user_turn_ref,
+        assistant_turn_ref=witness.assistant_turn_ref, assistant_sha256=witness.assistant_sha256,
+        artifacts=[{"artifact_ref": ref, "sha256": sha} for ref, sha in
+                   zip(scope.turn.artifact_refs, witness.outcome.artifact_digests)],
+    )
+    grade = dict(schema="TrainingIndependentGrade.v1", grader_principal=principal,
+                 receipt_id="2" * 64, issued_at=now, expires_at=now + 600,
+                 binding=binding, scores=[88, 72], critical_failure=False)
+    assert grade["receipt_id"] != witness.outcome.grade_receipt_hint  # Not learner-controlled.
+
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        key, unrelated = (Path(folder) / name for name in ("grader", "unrelated"))
+        for ephemeral in (key, unrelated):
+            subprocess.run([str(exe), "-q", "-t", "ed25519", "-N", "", "-f", str(ephemeral)],
+                           capture_output=True, check=True, timeout=15)
+        signer_file = Path(folder) / "allowed_signers"
+        public_key = key.with_suffix(".pub").read_text().split()[:2]
+        signer_file.write_bytes((" ".join([principal, *public_key]) + "\n").encode("ascii"))
+        authority = TrainingGradeAuthority(principal, signer_file, hashlib.sha256(signer_file.read_bytes()).hexdigest(),
+                                           exe, hashlib.sha256(exe.read_bytes()).hexdigest())
+
+        def signed(value=grade, *, path=key, namespace=GRADE_NAMESPACE):
+            signature = subprocess.run([str(exe), "-Y", "sign", "-n", namespace, "-f", str(path)],
+                                       capture_output=True, check=True, timeout=15, input=canonical(value)).stdout
+            return canonical({"body": value, "signature_b64": base64.b64encode(signature).decode("ascii")})
+
+        def accept(raw, **overrides):
+            return accept_signed_dot_grade(pilot, raw, **({
+                "witness": witness, "scope": scope, "authority": authority,
+            } | overrides))
+
+        original = signed()
+        assert accept(original, resume=True) is Step.NOT_ADMITTED
+        assert accept(witness.assistant_bytes) is Step.GRADE_REJECTED
+        assert accept(original, witness=replace(witness)) is Step.GRADE_REJECTED
+        assert accept(original, witness=replace(witness, assistant_bytes=b"{}")) is Step.GRADE_REJECTED
+        assert accept(original, scope=replace(scope, account_id="foreign")) is Step.GRADE_REJECTED
+        assert accept(original, scope=replace(scope, baseline_slot=0)) is Step.GRADE_REJECTED
+        assert accept(original, authority=replace(authority, allowed_signers_sha256="0" * 64)) is Step.GRADE_REJECTED
+        assert accept(signed(path=unrelated)) is Step.GRADE_REJECTED
+        assert accept(signed(namespace="hostops-v3-request")) is Step.GRADE_REJECTED
+        assert accept(signed(grade | {"issued_at": now - 5, "expires_at": now - 1})) is Step.GRADE_REJECTED
+        assert accept(signed(grade | {"issued_at": now + 400})) is Step.GRADE_REJECTED
+        assert accept(signed(grade | {"scores": [True, 72]})) is Step.GRADE_REJECTED
+        assert accept(signed(grade | {"binding": binding | {"artifacts": binding["artifacts"][::-1]}})) is Step.GRADE_REJECTED
+        changed = [binding["artifacts"][0], binding["artifacts"][1] | {"sha256": "aa" * 32}]
+        assert accept(signed(grade | {"binding": binding | {"artifacts": changed}})) is Step.GRADE_REJECTED
+        assert accept(signed(grade | {"binding": binding | {"assistant_turn_ref": f"Sentinel_{'55' * 16}"}})) is Step.GRADE_REJECTED
+        assert accept(signed(grade | {"binding": binding | {"round_id": "a" * 64}})) is Step.GRADE_REJECTED
+        assert accept(original.replace(b'"scores":[88,72]', b'"scores":[99,72]')) is Step.GRADE_REJECTED
+        assert accept(original.replace(b'"scores":', b'"scores":null,"scores":')) is Step.GRADE_REJECTED
+        assert [item.case_ref for item in sent] == ["case-one"]
+
+        ledger.set_paused(True)
+        assert accept(original) is Step.GRADE_ACCEPTED
+        assert accept(original) is Step.GRADE_REJECTED
+        assert accept(original, resume=True) is Step.NOT_ADMITTED
+        assert len(sent) == 1 and ledger.active() is None
+        with closing(sqlite3.connect(ledger.database)) as db:
+            assert db.execute("SELECT grade_id, improved FROM training_round").fetchone() == (
+                hashlib.sha256(canonical([GRADE_NAMESPACE, authority.allowed_signers_sha256, grade])).hexdigest(), 1,
+            )  # Baseline is slot 1; blind score order is not arm order.
+        ledger.set_paused(False)
+        alternate = signed(grade | {"binding": binding | {"assistant_sha256": alternate_witness.assistant_sha256}})
+        # Same logical issuer ID and scores, but different exact response bytes.
+        # A valid signature for that alternate response may not resume the original.
+        assert accept(alternate, witness=alternate_witness, resume=True) is Step.NOT_ADMITTED
+        # After a long pause only a receipt accepted while fresh can resume.
+        monkeypatch.setattr(training_grade, "time", SimpleNamespace(time=lambda: now + 7200))
+        assert accept(original) is Step.GRADE_REJECTED
+        assert accept(alternate, witness=alternate_witness, resume=True) is Step.NOT_ADMITTED
+        with ThreadPoolExecutor(3) as pool:
+            resumed = list(pool.map(lambda _item: accept(original, resume=True), range(3)))
+        assert resumed.count(Step.AWAITING_GRADE) == 1
+        assert resumed.count(Step.NOT_ADMITTED) == 2
+        assert [item.case_ref for item in sent] == ["case-one", "case-two"]
+        assert accept(original) is Step.GRADE_REJECTED
 
 
 def test_dot_decision_ui_a10_send_observe_and_reconcile_url_contracts(monkeypatch):
