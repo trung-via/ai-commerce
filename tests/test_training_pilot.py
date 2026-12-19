@@ -1,4 +1,6 @@
+from contextlib import closing
 from dataclasses import replace
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -143,3 +145,66 @@ def test_critical_grade_and_ambiguous_successor_are_not_resumed(tmp_path):
     restored = TrainingPilot(TrainingLedger(ledger.database), pilot_id="p1", rounds=ROUNDS, send=send)
     assert restored.resume_after_verified_grade(grade) is Step.NOT_ADMITTED
     assert [request.case_ref for request in sent] == ["case-a", "case-a", "case-b"]
+
+
+def test_native_binding_precedes_both_sends_and_cannot_be_replayed(tmp_path):
+    path = tmp_path / "training.sqlite"
+    ledger = TrainingLedger(path)
+    sent = []
+    first, second = "a" * 64, "b" * 64
+
+    def send(request):
+        # Read through a fresh, read-only connection: the reservation already
+        # survived the transaction before the browser transport may be called.
+        sent.append((request, TrainingLedger(path).native_manifest(request.round_id)))
+        raise TimeoutError
+
+    pilot = TrainingPilot(ledger, pilot_id="p1", rounds=ROUNDS, send=send)
+    assert ledger.native_manifest("missing") is None
+    assert not path.exists()
+    assert pilot.start(native_manifest_sha256=first) is Step.NOT_ADMITTED
+    ledger.set_paused(False)
+    with pytest.raises(ValueError, match="invalid native training manifest"):
+        pilot.start(native_manifest_sha256="invalid")
+    assert ledger.active() is None
+    assert pilot.start(native_manifest_sha256=first) is Step.UNKNOWN_EFFECT
+    assert sent[0][1] == first
+    reopened = TrainingLedger(path)
+    restored = TrainingPilot(reopened, pilot_id="p1", rounds=ROUNDS, send=send)
+    for manifest in (None, first, second):
+        assert restored.start(native_manifest_sha256=manifest) is Step.NOT_ADMITTED
+    grade = final(sent[0][0])
+    assert restored.accept_verified_grade(grade) is Step.GRADE_ACCEPTED
+    assert reopened.active() is None
+    assert restored.resume_after_verified_grade(grade) is Step.NOT_ADMITTED
+    assert restored.resume_after_verified_grade(grade, native_manifest_sha256=first) is Step.NOT_ADMITTED
+    reopened.set_paused(True)
+    assert restored.resume_after_verified_grade(grade, native_manifest_sha256=second) is Step.NOT_ADMITTED
+    reopened.set_paused(False)
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(
+            lambda _: restored.resume_after_verified_grade(grade, native_manifest_sha256=second),
+            range(8),
+        ))
+    assert results.count(Step.UNKNOWN_EFFECT) == 1
+    assert results.count(Step.NOT_ADMITTED) == 7
+    assert sent[1][1] == second
+    assert restored.resume_after_verified_grade(grade, native_manifest_sha256="c" * 64) is Step.NOT_ADMITTED
+    assert [manifest for _, manifest in sent] == [first, second]
+
+
+def test_native_binding_failure_rolls_back_admission_before_transport(tmp_path):
+    ledger, sent, pilot = setup_pilot(tmp_path)
+    ledger.set_paused(False)
+    with closing(sqlite3.connect(ledger.database)) as db, db:
+        db.execute("""
+            CREATE TRIGGER reject_native_binding BEFORE INSERT ON training_native_attempt
+            BEGIN SELECT RAISE(ABORT, 'synthetic native binding error'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic native binding error"):
+        pilot.start(native_manifest_sha256="a" * 64)
+    assert ledger.active() is None and not sent
+    with closing(sqlite3.connect(ledger.database)) as db, db:
+        db.execute("DROP TRIGGER reject_native_binding")
+    assert pilot.start(native_manifest_sha256="a" * 64) is Step.AWAITING_GRADE
+    assert ledger.native_manifest(sent[0].round_id) == "a" * 64

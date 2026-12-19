@@ -93,10 +93,11 @@ class TrainingPilot:
             for r in rounds
         )
 
-    def start(self) -> Step:
+    def start(self, *, native_manifest_sha256: str | None = None) -> Step:
         request = self._requests[0]
         if not self._ledger.reserve(
             round_id=request.round_id, variant=request.variant, rubric=request.rubric,
+            native_manifest_sha256=native_manifest_sha256,
         ):
             return Step.NOT_ADMITTED
         return self._dispatch(request)
@@ -131,7 +132,9 @@ class TrainingPilot:
             return self._dispatch(next_request)
         return Step.GRADE_ACCEPTED
 
-    def resume_after_verified_grade(self, grade: FinalGrade) -> Step:
+    def resume_after_verified_grade(
+        self, grade: FinalGrade, *, native_manifest_sha256: str | None = None,
+    ) -> Step:
         """On authorized resume, use the same immutable authenticated receipt.
 
         Never reuse a student reply as a grade. A previous successor reservation
@@ -143,6 +146,7 @@ class TrainingPilot:
         reserved = self._ledger.resume_after(
             grade_id=grade.receipt_id, resume_witness=self._resume_witness(grade, request),
             successor=(request.round_id, request.variant, request.rubric),
+            native_manifest_sha256=native_manifest_sha256,
         )
         if reserved is None:
             return Step.NOT_ADMITTED

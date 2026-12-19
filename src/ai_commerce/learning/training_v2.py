@@ -31,6 +31,10 @@ class TrainingLedger:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_training_round
                 ON training_round ((1)) WHERE grade_id IS NULL;
+                CREATE TABLE IF NOT EXISTS training_native_attempt(
+                    round_id TEXT PRIMARY KEY,
+                    manifest_sha256 TEXT NOT NULL UNIQUE
+                );
                 CREATE TABLE IF NOT EXISTS training_resume_witness(
                     grade_id TEXT PRIMARY KEY,
                     witness TEXT NOT NULL
@@ -48,15 +52,47 @@ class TrainingLedger:
         with closing(self._connect()) as db, db:
             db.execute("UPDATE training_control SET paused = ?", (paused,))
 
-    def reserve(self, *, round_id: str, variant: str, rubric: str) -> bool:
-        """Explicit first start only. Subsequent admissions require a new grade."""
+    def reserve(
+        self, *, round_id: str, variant: str, rubric: str,
+        native_manifest_sha256: str | None = None,
+    ) -> bool:
+        """Explicit first start only; commit the native binding before dispatch.
+
+        The digest is the caller's frozen attempt manifest, not an effect grant.
+        """
         _check_refs(round_id, variant, rubric)
+        _check_native_manifest(native_manifest_sha256)
         with closing(self._connect()) as db, db:
-            return self._reserve(db, (round_id, variant, rubric), first=True)
+            if native_manifest_sha256 is not None:
+                db.execute("BEGIN IMMEDIATE")
+            return self._reserve(
+                db, (round_id, variant, rubric), first=True, manifest=native_manifest_sha256,
+            )
+
+    def native_manifest(self, round_id: str) -> str | None:
+        """Read a committed binding without creating, reserving or migrating."""
+        _check_refs(round_id)
+        if not self.database.exists():
+            return None
+        uri = self.database.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='training_native_attempt'"
+            ).fetchone() is None:
+                return None
+            return self._native_manifest(db, round_id)
+
+    @staticmethod
+    def _native_manifest(db, round_id: str) -> str | None:
+        row = db.execute(
+            "SELECT manifest_sha256 FROM training_native_attempt WHERE round_id = ?", (round_id,),
+        ).fetchone()
+        return row[0] if row is not None else None
 
     def resume_after(
         self, *, grade_id: str, successor: tuple[str, str, str],
         resume_witness: str | None = None,
+        native_manifest_sha256: str | None = None,
     ) -> str | None:
         """On explicit readiness/resume, advance from the exact latest grade.
 
@@ -65,25 +101,35 @@ class TrainingLedger:
         """
         _check_refs(grade_id)
         _check_candidate(successor)
+        _check_native_manifest(native_manifest_sha256)
         if resume_witness is not None:
             _check_refs(resume_witness)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT grade_id FROM training_round ORDER BY ordinal DESC LIMIT 1"
+                "SELECT grade_id, round_id FROM training_round ORDER BY ordinal DESC LIMIT 1"
             ).fetchone()
-            if row != (grade_id,):
+            if row is None or row[0] != grade_id:
+                return None
+            original_manifest = self._native_manifest(db, row[1])
+            if (original_manifest is None) != (native_manifest_sha256 is None):
                 return None
             witness = db.execute(
                 "SELECT witness FROM training_resume_witness WHERE grade_id = ?", (grade_id,)
             ).fetchone()
             if witness != (None if resume_witness is None else (resume_witness,)):
                 return None
-            return successor[0] if self._reserve(db, successor) else None
+            return successor[0] if self._reserve(db, successor, manifest=native_manifest_sha256) else None
 
     @staticmethod
-    def _reserve(db, candidate: tuple[str, str, str], *, first: bool = False) -> bool:
+    def _reserve(
+        db, candidate: tuple[str, str, str], *, first: bool = False, manifest: str | None = None,
+    ) -> bool:
         round_id, variant, rubric = candidate
+        if manifest is not None and db.execute(
+            "SELECT 1 FROM training_native_attempt WHERE manifest_sha256 = ?", (manifest,),
+        ).fetchone() is not None:
+            return False
         cursor = db.execute("""
             INSERT OR IGNORE INTO training_round(round_id, variant, rubric)
             SELECT :round_id, :variant, :rubric FROM training_control
@@ -97,7 +143,11 @@ class TrainingLedger:
                 ) HAVING COUNT(*) = 2
             ), 1) > 0
         """, dict(round_id=round_id, variant=variant, rubric=rubric, first=first))
-        return cursor.rowcount == 1
+        if cursor.rowcount != 1:
+            return False
+        if manifest is not None:
+            db.execute("INSERT INTO training_native_attempt VALUES (?, ?)", (round_id, manifest))
+        return True
 
     def accept_grade(
         self, *, round_id: str, rubric: str, grade_id: str, improved: bool,
@@ -128,7 +178,10 @@ class TrainingLedger:
             if resume_witness is not None:
                 db.execute("INSERT INTO training_resume_witness VALUES (?, ?)",
                            (grade_id, resume_witness))
-            if successor is not None and self._reserve(db, successor):
+            # Native successors require an independently frozen manifest; the
+            # old immediate branch must never create an unbound native send.
+            if (successor is not None and self._native_manifest(db, round_id) is None
+                    and self._reserve(db, successor)):
                 return True, successor[0]
             return True, None
 
@@ -153,3 +206,11 @@ def _check_candidate(successor: tuple[str, str, str]) -> None:
     if not isinstance(successor, tuple) or len(successor) != 3:
         raise ValueError("invalid training successor")
     _check_refs(*successor)
+
+
+def _check_native_manifest(value: str | None) -> None:
+    if value is not None and (
+        type(value) is not str or len(value) != 64 or
+        any(char not in "0123456789abcdef" for char in value)
+    ):
+        raise ValueError("invalid native training manifest digest")
