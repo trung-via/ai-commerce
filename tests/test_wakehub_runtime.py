@@ -23944,6 +23944,9 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
             class Btn:
                 def evaluate(self, s, a):
                     assert s == (doorbell._DOT_NATIVE_BUTTON_CURRENT if is_dot else doorbell._PROJECT_NATIVE_BUTTON_CURRENT)
+                    if is_dot and mode[0] == "preclick-control-changed":
+                        self_page.has_draft = True
+                        return False
                     return self_page.staged == a["text"]
 
                 def click(self, *, timeout):
@@ -24112,6 +24115,26 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     pages.remove(draft_tab)  # Clear held draft fixture tab before subsequent scenarios.
     assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 
+    # Recognize a staged exact draft whose candidate Send control is replaced
+    # and whose replacement never validates: no click, no close, no replay.
+    dm = admit_wf_run(7099)
+    mode[0] = "preclick-control-changed"
+    assert r._run_project_wake(make_chrome(), owned_health) == r.Result(
+        "HOLD", "SEND_BLOCKED", "GITHUB_AUTHENTICATED")
+    blocked_tab = created[-1]
+    assert not blocked_tab.clicked and blocked_tab in pages and blocked_tab.target_id not in closed_targets
+    now_blocked = r.time_ns() // 1_000_000
+    diag_blocked = r._read_project_wake_diagnostic(journal_path, i["root"], rt0.principal, now_blocked)
+    assert diag_blocked["phases"]["NATIVE_SEND"]["status"] == "SEND_BLOCKED"
+    assert "T07_SEND_ENABLED" in diag_blocked["phases"]["NATIVE_SEND"]["elapsed_ms"]
+    assert "T08_CLICK_CALL" not in diag_blocked["phases"]["NATIVE_SEND"]["elapsed_ms"]
+    assert diag_blocked["phases"]["TAB_CLOSE"]["status"] == "WAIT_DRAFT"
+    with closing(sqlite3.connect(journal_path)) as db:
+        raw_dm, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (dm.decision_id,)).fetchone()
+    assert r._ProjectReservation.read(raw_dm, None).phase == "PRE_SEND"
+    assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
+    pages.remove(blocked_tab)
+
     # 4. Ambiguous click timeout freezes d2 in SEND_RESERVED (UNKNOWN_EFFECT), no retry/old route, 45s after click, owned tab closed!
     d2 = admit_wf_run(7002)
     mode[0] = "click-timeout"
@@ -24164,7 +24187,8 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     assert raw_d1b_after == raw_d1b
     assert raw_d2_after == raw_d2  # Frozen rows byte-identical!
     assert r._ProjectReservation.read(raw_d3, None).phase == "UI_TURN_OBSERVED"
-    assert len(closed_targets) == len(created) - 2  # All owned clean tabs closed; draft_tab & foreign_tab preserved!
+    assert set(closed_targets) == ({tab.target_id for tab in created}
+                                   - {draft_tab.target_id, blocked_tab.target_id, foreign_tab.target_id})
     r._verify_project_journal(r._read_runtime_config(cfg_path, i["root"]), frozen_send_custody=lambda: True)
 
     # Reproduce #2583: a history row mounts between preflight and staging.

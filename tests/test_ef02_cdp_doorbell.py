@@ -7086,7 +7086,7 @@ location.href = prevUrl;
     "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
     "insert-rejected", "insert-unknown", "insert-readback",
     "insert-raw-boolean", "insert-exception", "insert-disconnected",
-    "missing-send", "delayed-send", "send-blocked",
+    "missing-send", "delayed-send", "send-blocked", "replacement-send", "replacement-absent",
     "multi-context", "unavailable-document", "click-timeout",
 ])
 def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservation(monkeypatch, case):
@@ -7234,11 +7234,17 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
 
         def evaluate_handle(self, script, args):
             assert script == doorbell._DOT_NATIVE_BUTTON
+            events.append("sample_send")
+            replacement = events.count("sample_send") == 2
+            if replacement and case == "replacement-absent":
+                return SimpleNamespace(as_element=lambda: None)
 
             class SendButton:
                 def evaluate(self, s, a):
                     assert s == doorbell._DOT_NATIVE_BUTTON_CURRENT
-                    if case == "send-blocked":
+                    if case == "send-blocked" or (
+                        case in {"replacement-send", "replacement-absent"} and not replacement
+                    ):
                         return False
                     return owned_page.staged_text == a["text"]
 
@@ -7364,10 +7370,14 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     elif case == "missing-send":
         assert send_res == doorbell.LocalUISendResult("SEND_BUTTON_ABSENT", staged=False)
         assert not clicks and send_steps[:2] == ["T06_INSERT_CALL", "T06_INSERTED"]
-    elif case == "send-blocked":
+    elif case in {"send-blocked", "replacement-absent"}:
         assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
-        assert not clicks and "before_send" in events and "T08_CLICK_CALL" not in send_steps
-    elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "ok-refocused", "non-contiguous-polls", "delayed-send"):
+        assert not clicks and events.count("before_send") == 1 and "T08_CLICK_CALL" not in send_steps
+        assert events.count("sample_send") == 2 and events.count("insert") == 1
+    elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "ok-refocused",
+                   "non-contiguous-polls", "delayed-send", "replacement-send"):
+        assert events.count("sample_send") == (2 if case == "replacement-send" else 1)
+        assert events.count("before_send") == 1 and events.count("insert") == 1
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
         assert send_res.staged is True and send_res.chat_url is None
         assert send_res.turn_ref == fresh_ref

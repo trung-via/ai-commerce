@@ -4823,7 +4823,15 @@ class LocalChromeDoorbellAdapter:
                 before_send()
                 guard(effect=True)
                 if button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
-                    return LocalUISendResult("SEND_BLOCKED")
+                    if is_a10_research:
+                        return LocalUISendResult("SEND_BLOCKED")
+                    # The reservation is durable, but the click has not been invoked.
+                    # A render may replace the handle: sample the same exact draft
+                    # and unique current control once, never insert or reserve again.
+                    button = page.evaluate_handle(_DOT_NATIVE_BUTTON, args).as_element()
+                    guard(effect=True)
+                    if button is None or button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
+                        return LocalUISendResult("SEND_BLOCKED")
                 record("T08_CLICK_CALL")
                 possible_send = True
                 click_error = None
