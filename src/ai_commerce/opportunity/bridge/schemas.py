@@ -6,6 +6,7 @@ from copy import deepcopy
 from ..core.schemas import SHA, SOURCE_STATUS, SOURCE_STATUSES, obj, text
 from ..proposals import schema as proposal_schema
 
+MAX_A03_BRIEF_BYTES = 131_072  # Exact ContentBrief file bytes, including trailing LF.
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 MAX_TEXT_BYTES = 256 * 1024
 EDITABLE = {

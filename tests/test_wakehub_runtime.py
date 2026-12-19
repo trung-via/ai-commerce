@@ -22633,7 +22633,10 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
             read_only.setattr(ProductionPipelineOrchestrator, method, forbidden)
         verified = r._observe_a10_research(scope, "m00-job-1")
     assert verified == dict(pending, status="RESULT_VERIFIED", receipt_id=receipt["receipt_id"],
-                            response_bytes_sha256=r.bytes_digest(response_path.read_bytes()))
+                            response_bytes_sha256=r.bytes_digest(response_path.read_bytes()),
+                            downstream_status="A03_INTAKE_VERIFIED",
+                            downstream_receipt_id=verified["downstream_receipt_id"])
+    assert len(verified["downstream_receipt_id"]) == 64
     from ai_commerce.hostops_v3 import personal
 
     snapshot = project_diagnostic_receipt(personal._wake_journal_section("CONFIG_UNVERIFIED"), 1800000000000)

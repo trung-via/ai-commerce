@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import unicodedata
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -2279,6 +2280,21 @@ def verify_research_job_artifacts(job_dir: Path, research_context: dict) -> None
                 "RESEARCH_CAPTURE_TAMPERED")
 
 
+_MARKET_ALIASES = {
+    "vn": "vn", "vnm": "vn", "vietnam": "vn", "viet nam": "vn",
+    "us": "us", "usa": "us", "u.s.": "us", "u.s.a.": "us",
+    "united states": "us", "united states of america": "us",
+}
+
+
+def _market_scope(value: str) -> str:
+    # Normalize spelling, not geographic containment or source language.
+    normalized = unicodedata.normalize("NFKD", value.casefold())
+    plain = "".join(c for c in normalized if not unicodedata.combining(c))
+    label = " ".join(plain.split())
+    return _MARKET_ALIASES.get(label, label)
+
+
 def _bound_brain_research_choice(
     research_context: dict,
     *,
@@ -2392,6 +2408,10 @@ def _bound_brain_research_choice(
     else:
         sel_key = parsed["selected_candidate_key"]
         require(sel_key in mappings, "M00_DECISION_CONFLICT")
+        primary_key = candidates_by_key[sel_key]["primary_source_key"]
+        primary = next(src for src in parsed["sources"] if src["source_key"] == primary_key)
+        require(_market_scope(primary["geo"]) == _market_scope(request["market"]),
+                "M00_DECISION_CONFLICT")
         target_pid = mappings[sel_key]["proposal_id"]
         target_score = next((s for s in scores if s["proposal_id"] == target_pid), None)
         require(target_score is not None and target_score["eligible"] is True and target_score["score"] >= 60,

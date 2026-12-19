@@ -1431,3 +1431,34 @@ def test_m00_cli_brain_research_registration_idempotency_and_negative_gates(tmp_
     )
     assert smuggled_res["status"] == "FAIL" and smuggled_res["reason"] == "JOB_SOURCE_STATUS_INVALID"
 
+
+
+@pytest.mark.parametrize("market,geo,eligible", [
+    ("Việt Nam", "VN", True),
+    ("Vietnam", "Viet Nam", True),
+    ("United States", "US", True),
+    ("Vietnam", "US", False),
+    ("Vietnam", "Vietnam + Thailand", False),
+])
+def test_m00_market_scope_keeps_country_and_mixed_scope_distinct(market, geo, eligible):
+    from ai_commerce.opportunity.core.models import _market_scope
+
+    assert (_market_scope(market) == _market_scope(geo)) is eligible
+
+
+def test_m05_brief_file_limit_counts_utf8_and_trailing_lf(tmp_path):
+    from ai_commerce.opportunity.bridge.cli import _write_job_record
+    from ai_commerce.opportunity.bridge.schemas import MAX_A03_BRIEF_BYTES
+    from ai_commerce.opportunity.core.models import OpportunityError, canonical_bytes
+
+    cap = MAX_A03_BRIEF_BYTES
+    path = tmp_path / "brief.json"
+    fixed = len(canonical_bytes({"objective": "é"}) + b"\n")
+    exact = {"objective": "é" + "x" * (cap - fixed)}
+    over = {"objective": exact["objective"] + "x"}
+    with pytest.raises(OpportunityError, match="JOB_BRIEF_TOO_LARGE"):
+        _write_job_record(path, over, byte_limit=cap, too_large="JOB_BRIEF_TOO_LARGE")
+    assert not path.exists()
+    assert _write_job_record(path, exact, byte_limit=cap, too_large="JOB_BRIEF_TOO_LARGE")
+    assert path.stat().st_size == cap
+    assert not _write_job_record(path, exact, byte_limit=cap, too_large="JOB_BRIEF_TOO_LARGE")

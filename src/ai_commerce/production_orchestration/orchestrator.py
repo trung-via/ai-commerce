@@ -34,6 +34,7 @@ from ai_commerce.contracts.schema import validate_record
 from ai_commerce.core.provenance import canonical_bytes as artifact_bytes
 from ai_commerce.media import generation as media_generation
 from ai_commerce.opportunity.bridge.briefs import selected_opportunity_to_brief, validate_bridge
+from ai_commerce.opportunity.bridge.schemas import MAX_A03_BRIEF_BYTES
 from ai_commerce.opportunity.core.models import (
     RESEARCH_CHOICE_POLICY,
     RESEARCH_REQUIRED_EFFECTS,
@@ -386,7 +387,7 @@ class ProductionPipelineOrchestrator:
                 and result_ref.parent.name == grant.job_id, "PRODUCER_REFERENCE_MISMATCH")
         saved, source = self._read_json(result_ref)
         require(saved == result, "PRODUCER_RESULT_MISMATCH")
-        brief, raw = self._read_json(brief_ref, limit=131072)
+        brief, raw = self._read_json(brief_ref, limit=MAX_A03_BRIEF_BYTES)
         require(result.get("brief_ref") == str(brief_ref)
                 and result.get("brief_bytes_sha256") == bytes_digest(raw), "OUTPUT_BYTES_MISMATCH")
         require(result.get("brief") == brief and result.get("brief_sha256") == digest(brief),
@@ -3770,6 +3771,55 @@ class ProductionPipelineOrchestrator:
         except OpportunityError:
             raise OrchestrationError("A10_RESEARCH_RECEIPT_TAMPERED") from None
         return saved_receipt, saved_resp
+
+    def inspect_a10_downstream(self, request_sha256: str, receipt: dict, raw: bytes) -> tuple[str, str | None]:
+        """Read the original route's committed receipt without recovering or dispatching it."""
+        grant = self._grant()
+        require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
+        pair = self._load_committed_a10_research_pair(request_sha256)
+        require(pair is not None and pair[1] is not None, "A10_RESEARCH_RECEIPT_REQUIRED")
+        reg, accepted = pair
+        require(
+            (reg["journey_id"], reg["cycle_id"], reg["job_id"], reg["source_sha"], reg["authorization_ref"])
+            == (grant.journey_id, grant.cycle_id, grant.job_id, grant.source_sha, grant.authorization_ref)
+            and self._matches_research_acceptance(receipt, accepted)
+            and bytes_digest(artifact_bytes(receipt)) == accepted["receipt_sha256"]
+            and bytes_digest(raw) == accepted["response_bytes_sha256"],
+            "A10_RESEARCH_SCOPE_MISMATCH",
+        )
+        outcome = json.loads(raw)["outcome"]
+        if outcome in ("NO_SUITABLE_OPPORTUNITY", "INSUFFICIENT_EVIDENCE"):
+            return outcome, None
+        require(outcome == "SELECT", "A10_RESEARCH_OUTCOME_INVALID")
+        with self._read_database() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT * FROM outbox WHERE slot=?", (self._base_slot(grant),)).fetchone()
+            if row is None:
+                return "NOT_OBSERVED", None
+            if row["state"] != "SUCCESS":
+                return ("UNKNOWN" if row["state"] in ("RUNNING", "UNKNOWN") else "NOT_OBSERVED"), None
+            require(row["witness"] is not None and row["dispatched"] is not None,
+                    "DISPATCH_RECEIPT_BINDING")
+            completed = ProductionStageCompleted.from_dict(json.loads(row["completed"]))
+            spec = completed.spec
+            handoff = spec.local_handoff
+            require(handoff is not None and row["key"] == spec.idempotency_key,
+                    "LOCAL_COMPLETION_BINDING")
+            producer, producer_bytes = self._read_json(Path(handoff.producer_result_ref))
+            require(bytes_digest(producer_bytes) == handoff.producer_result_sha256
+                    and producer["research_request_sha256"] == request_sha256
+                    and producer["research_receipt_id"] == receipt["receipt_id"]
+                    and producer["research_receipt_sha256"] == digest(receipt),
+                    "A10_RESEARCH_SCOPE_MISMATCH")
+            # On an already dispatched row this rechecks, never repairs, the
+            # committed witness, exact producer bytes and consumer artifact.
+            result = self._finish_local(db, row, completed)
+            proof = result.event.receipt
+            records = db.execute("SELECT body FROM journal WHERE key=? AND kind=?",
+                                 (row["key"], proof.schema_version)).fetchall()
+            require(len(records) == 1 and json.loads(records[0]["body"]) == proof.to_dict(),
+                    "DISPATCH_RECEIPT_BINDING")
+            return "A03_INTAKE_VERIFIED", proof.sha256
 
     @staticmethod
     def _write_immutable_bytes(path: Path, raw: bytes, *, limit: int) -> None:
