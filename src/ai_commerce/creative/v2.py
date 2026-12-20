@@ -1946,6 +1946,10 @@ def run_creative_cycle(job: A03CreativeCycleJob, store: CreativeStore | Creative
         observed = sidecars.observed_step(pending)
         result = A03CreativeCycleResult(job, grant, tuple(steps), "HOLD", failure,
                                         halted_step=pending, observed=observed)
+    if not fresh and pending is not None:
+        # A duplicate cannot tell a crashed claimant from one still running.
+        # Return the unresolved observation without finalizing its slot.
+        return result
     sidecars.save_cycle(result)
     return sidecars.load_cycle(job)
 
@@ -2351,15 +2355,14 @@ def run_creative_production(
             if production is not None and loaded.status == "CREATIVE_COMPLETE" and loaded.package is not None:
                 production.complete_a03(loaded, store=sidecars)
             return loaded
-        # Interrupted claim recovery: never re-invoke a provider.
+        # Report unresolved claims without invoking a provider or finalizing.
+        # The original claimant can still be active and owns the terminal ref.
         request = _production_request(job, cycle, selected_record, parent_package)
         stage_job = _production_stage_job(job, request)
         observed = sidecars.observed_step(stage_job)
-        result = A03CreativeProductionResult(
+        return A03CreativeProductionResult(
             job, saved_grant, "HOLD", "UNRESOLVED_PRODUCTION_STEP", observed=observed,
         )
-        sidecars.save_production_result(result)
-        return sidecars.load_production_result(job)
 
     operation = "REVISE_PACKAGE" if parent_package is not None else "PRODUCE_PACKAGE"
     route_hold = (_reasoning_route_hold(job.configuration, operation)
@@ -4984,8 +4987,10 @@ def compare_benchmark_observations(
     """Compare persisted observations across strategy labels on a fixed cohort.
 
     Re-verifies every case and observation from CreativeSidecarStore. Returns
-    NOT_REAL_BENCHMARK / INSUFFICIENT_EVIDENCE / INCOMPLETE / HOLD instead of
-    fabricating a winner without complete trusted real samples.
+    NOT_REAL_BENCHMARK / INSUFFICIENT_EVIDENCE / INCOMPLETE / HOLD for
+    diagnostic observations. Publishing a new ranked V1 result requires
+    independently verified scoring, consumer outcomes and balanced coverage;
+    the direct observation store currently has no such verifier.
     """
     from .sidecars import CreativeSidecarStore
 

@@ -1316,6 +1316,17 @@ class CreativeSidecarStore:
         valid = A03BenchmarkComparison.from_dict(comp.to_dict())
         with self._verify_ctx():
             self._validate_benchmark_comparison(valid)
+        # V1 can reproduce archived scores, but its direct observation route
+        # cannot verify independent judge and useful-consumer receipts or
+        # balanced sample coverage. Keep exact archived ranks read-only.
+        if valid.outcome == "COMPARED":
+            try:
+                archived = self.load_benchmark_comparison_by_digest(valid.digest)
+            except FileNotFoundError:
+                raise CreativeValidationError("BENCHMARK_RANKING_EVIDENCE_UNVERIFIED") from None
+            if archived != valid:
+                raise VersionConflict("VERSION_CONFLICT: benchmark comparison archive mismatch")
+            return archived.digest
         self._save("benchmark-comparison-slots", valid.slot, {"comparison_digest": valid.digest})
         return self._save("benchmark-comparisons", valid.digest, valid.to_dict())
 

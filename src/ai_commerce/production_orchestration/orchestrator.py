@@ -1487,8 +1487,15 @@ class ProductionPipelineOrchestrator:
                 artifact_path = local_path(witness["artifact_ref"])
                 require(artifact_path == expected_artifact and artifact_path.parent == receipt_dir,
                         "INVOCATION_WITNESS_MISMATCH")
-                raw_receipt = read_local(artifact_path, limit=131072)
-                loaded_receipt = media_generation.load_a04_handoff_receipt(artifact_path)
+                try:
+                    raw_receipt = read_local(artifact_path, limit=131072)
+                    loaded_receipt = media_generation.load_a04_handoff_receipt(artifact_path)
+                except (OpportunityError, OSError) as exc:
+                    # The adapter has already executed; a missing or unreadable
+                    # exact receipt is not a contradiction or permission to try again.
+                    if isinstance(exc, OSError) or exc.code == "FILE_IO_ERROR":
+                        raise OrchestrationError("A04_RECEIPT_READBACK_UNAVAILABLE") from exc
+                    raise
                 loaded_receipt = self._validate_a04_receipt(completed, loaded_receipt)
                 sidecars = CreativeSidecarStore(local_path(handoff.creative_store_root))
                 origin, verified_pkg, _ = sidecars.verify_production_package_lineage(
@@ -1649,6 +1656,7 @@ class ProductionPipelineOrchestrator:
         """At-least-once delivery; a stale uncertain lease is never reclaimed."""
         self._grant()
         a03_readback = None
+        a04_readback = None
         try:
             with self._database() as db:
                 row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
@@ -1660,6 +1668,8 @@ class ProductionPipelineOrchestrator:
                 if row["witness"] is not None:
                     if completed.spec.local_handoff is not None:
                         a03_readback = completed
+                    elif completed.spec.package_handoff is not None:
+                        a04_readback = completed
                     return self._finish_local(db, row, completed)
                 if row["state"] == "RUNNING":
                     state = "UNKNOWN" if row["lease_until"] <= time.time() else "RUNNING"
@@ -1695,9 +1705,11 @@ class ProductionPipelineOrchestrator:
                     "attempt": attempts, "execution_ref": execution_ref,
                     "completed_sha256": completed.sha256, "status": "RUNNING"})
         except (OrchestrationError, OpportunityError, OSError) as exc:
-            if a03_readback is None:
-                raise
-            return self._unresolved_a03_readback(a03_readback, exc)
+            if a04_readback is not None:
+                return self._unresolved_a04_receipt_readback(a04_readback, exc)
+            if a03_readback is not None:
+                return self._unresolved_a03_readback(a03_readback, exc)
+            raise
         # Reservation is committed before entering the actual local function.
         try:
             self._authorize_completed(completed)
@@ -1730,9 +1742,19 @@ class ProductionPipelineOrchestrator:
                 row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
                 return self._finish_local(db, row, completed)
         except (OrchestrationError, OpportunityError, OSError) as exc:
-            if completed.spec.local_handoff is None:
-                raise
-            return self._unresolved_a03_readback(completed, exc)
+            if completed.spec.local_handoff is not None:
+                return self._unresolved_a03_readback(completed, exc)
+            if completed.spec.package_handoff is not None:
+                return self._unresolved_a04_receipt_readback(completed, exc)
+            raise
+
+    @staticmethod
+    def _unresolved_a04_receipt_readback(completed: ProductionStageCompleted, exc: Exception) -> DispatchResult:
+        # Only the rollback of an exact witnessed receipt read can reach this
+        # branch. Leave the outbox and the receiver witness intact for readback.
+        if isinstance(exc, OrchestrationError) and str(exc) == "A04_RECEIPT_READBACK_UNAVAILABLE":
+            return DispatchResult(status="UNKNOWN", completed=completed, reason="RECEIVER_STATUS_UNAVAILABLE")
+        raise exc
 
     @classmethod
     def _unresolved_a03_readback(cls, completed: ProductionStageCompleted, exc: Exception) -> DispatchResult:
