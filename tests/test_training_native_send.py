@@ -11,7 +11,7 @@ from ai_commerce.learning.training_v2 import TrainingLedger
 from ai_commerce.remote import cdp_doorbell
 
 
-@pytest.mark.parametrize("crash", (None, "open", "stage", "click", "pause-before-click"))
+@pytest.mark.parametrize("crash", (None, "open", "stage", "click", "pause-before-click", "revoke-before-click"))
 def test_native_sender_fences_in_order_and_never_restores(crash, tmp_path, monkeypatch):
     ledger = TrainingLedger(tmp_path / "training.sqlite3")
     ledger.set_paused(False)
@@ -27,10 +27,14 @@ def test_native_sender_fences_in_order_and_never_restores(crash, tmp_path, monke
     trace = []
     calls = []
     offer = None
+    grant_active = True
+    def revalidate_grant():
+        if not grant_active:
+            raise ValueError("expired owner grant")
     sender_args = dict(
         ledger=ledger, manifest=manifest, dot=dot, url=url, binding=binding,
         account_id="fixture-owner", inventory=SimpleNamespace(_browser=lambda _: nullcontext(browser)),
-        guard=lambda: None, revalidate_grant=lambda: None,
+        guard=lambda: None, revalidate_grant=revalidate_grant,
     )
     rounds = (Round("first", "recipe", "rubric", "case-one", 1),
               Round("next", "recipe", "rubric", "case-two", 1))
@@ -51,6 +55,7 @@ def test_native_sender_fences_in_order_and_never_restores(crash, tmp_path, monke
         def __init__(self, **kwargs):
             assert kwargs["allow_submit"] and kwargs["send_only"]
         def dot_decision_ui(self, **kwargs):
+            nonlocal grant_active
             calls.append(kwargs.get("capture") is not None)
             assert kwargs["_attached_browser"] is browser
             assert kwargs["training_send"] is turn and kwargs["message"] == offer.message
@@ -78,6 +83,8 @@ def test_native_sender_fences_in_order_and_never_restores(crash, tmp_path, monke
             assert ledger.native_custody(request.round_id).fence == 3
             if crash == "pause-before-click":
                 ledger.set_paused(True)
+            if crash == "revoke-before-click":
+                grant_active = False
             kwargs["_owned_click"][1](None)
             trace.append("click")
             if crash == "click":
@@ -92,7 +99,7 @@ def test_native_sender_fences_in_order_and_never_restores(crash, tmp_path, monke
     assert first == (Step.AWAITING_GRADE if crash is None else Step.UNKNOWN_EFFECT)
     order = ("open", "stage", "click", "USER")
     expected = {"open": order[:1], "stage": order[:2], "click": order[:3],
-                "pause-before-click": order[:2], None: order}
+                "pause-before-click": order[:2], "revoke-before-click": order[:2], None: order}
     assert tuple(trace) == expected[crash]
     assert ledger.native_custody(request.round_id).user_ref == (witness if crash is None else None)
     prior_calls = list(calls)

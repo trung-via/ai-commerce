@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from threading import Event as StopEvent, Thread
+from threading import Event as StopEvent, Lock, Thread
 import time
 from time import monotonic, monotonic_ns, sleep, time_ns
 from types import SimpleNamespace
@@ -18351,6 +18351,49 @@ class _TrainingGradeInput:
     artifacts: tuple[bytes, bytes]
 
 
+class _TrainingCompletionSlot:
+    """One immutable producer result, not an admission/grade or a queue.
+
+    The installed launcher never provisions it. The Supervisor arms it only
+    after this launch's proven original USER. A protected future producer
+    can supply one bounded result for that exact round. Reads never block on
+    the producer and no state is restored or recreated across launches.
+    """
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._round: str | None = None
+        self._result: _TrainingGradeInput | None = None
+        self._closed = False
+
+    def _after_original_user(self, round_id: str) -> bool:
+        with self._lock:
+            if self._closed or self._round is not None or not _chrome_digest(round_id):
+                return False
+            self._round = round_id
+            return True
+
+    def publish(self, result: _TrainingGradeInput) -> bool:
+        with self._lock:
+            if (self._closed or self._round is None or self._result is not None
+                    or type(result) is not _TrainingGradeInput or result.original_round_id != self._round
+                    or type(result.grade) is not bytes or not 0 < len(result.grade) <= 24576
+                    or type(result.artifacts) is not tuple or len(result.artifacts) != 2
+                    or not all(type(arm) is bytes and 0 < len(arm) <= 1024 * 1024
+                               for arm in result.artifacts)):
+                return False
+            self._result = result
+            return True
+
+    def _read(self) -> _TrainingGradeInput | None:
+        with self._lock:
+            return None if self._closed else self._result
+
+    def _close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._result = None
+
+
 @dataclass(frozen=True, repr=False)
 class _TrainingFirstSendJob:
     """Process-local private plan and signature; contains no executable callback."""
@@ -18679,7 +18722,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                    _training_return_job: _TrainingReturnJob | None = None,
                    _training_first_job: _TrainingFirstSendJob | None = None,
                    _training_owner_enrollment=None,
-                   _training_original_grade: _TrainingGradeInput | None = None) -> Result:
+                   _training_completion: _TrainingCompletionSlot | None = None) -> Result:
     """One Chrome health tick and at most one due source per iteration.
 
     max_ticks counts iterations, including health-only ticks while sources wait.
@@ -18702,7 +18745,11 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     issue_config_seen = False
     issue_config_scope = None
     training_done = False
-    training_first_done = False
+    training_stage = "FIRST"
+    training_completion_limit = None
+    training_successor_due = None
+    training_successor_deadline = None
+    training_successor_reads = 0
     training_attempts = 0
     training_due = float("-inf")
     training_deadline = None
@@ -18804,7 +18851,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
         nonlocal issue_config_seen, issue_config_scope
         nonlocal training_done, training_attempts, training_due, training_deadline, training_yield
-        nonlocal training_first_done
+        nonlocal training_stage, training_completion_limit, training_successor_due
+        nonlocal training_successor_deadline, training_successor_reads
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -18947,25 +18995,72 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         if stop.is_set():
             return chrome
 
-        # At most one private admission, even after a HOLD or an uncertain effect.
-        # No legacy/observe caller or installed launcher supplies these inputs.
-        if (_training_first_job is not None and _training_owner_enrollment is not None
-                and not training_first_done and deployment_bound and operational_scope is not None
-                and _deployment.get("source_sha") == runtime.registration.source_sha
-                and chrome_context is not None and chrome_context._operational_custody is not None
-                and runtime.chrome_lifecycle != "paused" and chrome.code == "CHROME_OWNED"):
-            training_first_done = True
-            # The private composition may explicitly request a successor
-            # by supplying already produced ordered grade bytes. It never
-            # falls back to first-send when that readback fails.
-            operation = ({"original_grade": _training_original_grade}
-                         if _training_original_grade is not None else {})
+        # One private original and one independent continuation on this exact
+        # launch. The installed launcher supplies no job, enrollment or slot.
+        native_training_ready = (
+            type(_training_first_job) is _TrainingFirstSendJob
+            and _training_owner_enrollment is not None
+            and type(_training_completion) is _TrainingCompletionSlot
+            and deployment_bound and operational_scope is not None
+            and _deployment.get("source_sha") == runtime.registration.source_sha
+            and chrome_context is not None and chrome_context._operational_custody is not None
+            and runtime.chrome_lifecycle != "paused" and chrome.code == "CHROME_OWNED"
+        )
+        if native_training_ready and training_stage == "FIRST":
+            training_stage = "DONE"  # also on HOLD/UNKNOWN, never retry first
             first = _registered_result(lambda: _admit_supervisor_training_first(
                 chrome_context, chrome, _training_first_job, _training_owner_enrollment,
-                run=live_run, repository_root=repository_root, **operation,
+                run=live_run, repository_root=repository_root,
             ))
+            if (first.status, first.code) == ("UI_TURN_OBSERVED", "TRAINING_NATIVE_USER_OBSERVED"):
+                # The source-owned sender reported its durable, exact USER
+                # witness. Only now may the producer supply a result.
+                if _training_completion._after_original_user(_training_first_job.offers[0].turn.round_id):
+                    training_stage = "AWAITING_GRADE"
+                    training_completion_limit = monotonic() + 3600
+                else:
+                    _training_completion._close()
+            else:
+                _training_completion._close()
             return SupervisorTickResult(first.status, first.code, first.evidence_type,
                                         False, chrome_health=chrome.code)
+
+        if native_training_ready and training_stage == "AWAITING_GRADE":
+            now = monotonic()
+            if now >= training_completion_limit:
+                training_stage = "DONE"
+                _training_completion._close()
+            elif training_successor_due is None or now >= training_successor_due:
+                original = _training_completion._read()
+                if original is not None:
+                    if training_successor_deadline is None:
+                        training_successor_deadline = min(now + _TRAINING_READBACK_WINDOW,
+                                                          training_completion_limit)
+                    if now >= training_successor_deadline:
+                        second = Result("HOLD", "TRAINING_RETURN_READBACK_EXHAUSTED",
+                                        runtime.registration.evidence_type)
+                    else:
+                        training_successor_reads += 1
+                        second = _registered_result(lambda: _admit_supervisor_training_first(
+                            chrome_context, chrome, _training_first_job, _training_owner_enrollment,
+                            run=live_run, repository_root=repository_root, original_grade=original,
+                        ))
+                        if (
+                            second.status == "WAIT" and second.code in _TRAINING_READBACK_TRANSIENT
+                            and training_successor_reads < _TRAINING_READBACK_ATTEMPTS
+                            and monotonic() < training_successor_deadline
+                        ):
+                            # A retry is allowed only for exact-document readback
+                            # prior to successor reservation. Yield normal work.
+                            training_successor_due = min(monotonic() + _TRAINING_READBACK_COOLDOWN,
+                                                         training_successor_deadline)
+                            wake_at = min(wake_at, training_successor_due)
+                            return SupervisorTickResult(second.status, second.code, second.evidence_type,
+                                                        False, chrome_health=chrome.code)
+                    training_stage = "DONE"
+                    _training_completion._close()
+                    return SupervisorTickResult(second.status, second.code, second.evidence_type,
+                                                False, chrome_health=chrome.code)
 
         training_ready = (_training_return_job is not None and not training_done
                           and deployment_bound and operational_scope is not None
@@ -19119,9 +19214,13 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             clear_health()
         return result
 
-    outcome = supervise(tick, stop=stop, max_ticks=max_ticks, idle_seconds=idle_seconds,
-                        max_backoff_seconds=max_backoff_seconds, on_health=on_health,
-                        _wait_after_tick=lambda: max(0.0, wake_at - monotonic()), _on_slot_exit=clear_health)
+    try:
+        outcome = supervise(tick, stop=stop, max_ticks=max_ticks, idle_seconds=idle_seconds,
+                            max_backoff_seconds=max_backoff_seconds, on_health=on_health,
+                            _wait_after_tick=lambda: max(0.0, wake_at - monotonic()), _on_slot_exit=clear_health)
+    finally:
+        if type(_training_completion) is _TrainingCompletionSlot:
+            _training_completion._close()
     if not first_health_published and outcome.code in ("SUPERVISOR_ACTIVE", "SUPERVISOR_SLOT_UNAVAILABLE"):
         _report_startup_stage(
             _startup_receipt, "FIRST_HEALTH",

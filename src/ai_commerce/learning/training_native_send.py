@@ -65,6 +65,10 @@ def send_first_reserved_training(*, ledger, request, offer, manifest, payload,
 
     def native_click_invoked(_deadline):
         nonlocal click_invoked
+        # The already-fenced button is not authority. A grant can expire or
+        # lose the pinned owner policy since the previous before_send check.
+        guard()
+        revalidate_grant()
         guard()
         if click_invoked or not ledger.native_click_still_allowed(
             round_id=round_id, manifest_sha256=manifest, document=current_tab.document,

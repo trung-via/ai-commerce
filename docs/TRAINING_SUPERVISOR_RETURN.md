@@ -61,9 +61,14 @@ retry, resume-on-restore, second tab, queue, new grant or production enablement
 is provided by this source. A new approved native composition, ordinary
 trusted Windows CI and real host verification are still required.
 
-For the optional second round, a protected private composition may supply
-one exact immutable grade input (signed receipt and two ordered arm files),
-not a grade, target or callback inferred from the learner. The consumer
+For the optional second round, the same running protected Supervisor opens
+one private process-local completion slot only after the original exact USER
+was observed. A protected private producer may supply one immutable result
+(signed receipt and two ordered arm files) for that exact original round,
+not a grade, target or callback inferred from the learner. The slot admits
+no history, backlog, replacement, pre-USER result, or restart restoration;
+no extra worker or polling clock is created. The ordinary tick reads it
+without waiting for the producer. The consumer
 reconstructs the original scope from the frozen plan and durable document and
 USER witness, uses the same observe-only adapter on that exact document, and
 validates the signed receipt and actual arm digests before invoking the
