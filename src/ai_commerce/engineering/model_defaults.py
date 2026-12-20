@@ -17,6 +17,7 @@ from pathlib import Path
 from .profile import ExecutorSelection, SelectionError
 
 POLICY_PATH = Path("config/engineering/model-defaults.v1.json")
+EF02_POLICY_PATH = Path("config/engineering/ef02-model-default.v1.json")
 STATE_PATH = Path(".local/engineering/model-defaults-state.v1.json")
 
 
@@ -65,6 +66,24 @@ def _policy(repo: Path) -> tuple[ExecutorSelection, ExecutorSelection, int]:
         raise SelectionError("MODEL_DEFAULTS_POLICY_INVALID") from exc
 
 
+def _ef02_preferred(repo: Path, shared: ExecutorSelection) -> ExecutorSelection:
+    """Read the independent EF02 authoring policy; legacy checkouts use shared."""
+    try:
+        raw = (repo / EF02_POLICY_PATH).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return shared
+    except (OSError, ValueError) as exc:
+        raise SelectionError("EF02_MODEL_DEFAULT_POLICY_INVALID") from exc
+    try:
+        obj = json.loads(raw)
+        if (type(obj) is not dict or set(obj) != {"version", "preferred"}
+                or type(obj["version"]) is not int or obj["version"] != 1):
+            raise ValueError("invalid EF02 policy version or shape")
+        return ExecutorSelection(**obj["preferred"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise SelectionError("EF02_MODEL_DEFAULT_POLICY_INVALID") from exc
+
+
 def _state(repo: Path, *, preferred: ExecutorSelection | None = None) -> dict:
     file = repo / STATE_PATH
     if not file.is_file():
@@ -97,6 +116,8 @@ def resolve_model(repo: Path, *, override: ExecutorSelection | None = None,
     if override is not None:
         return ModelDecision(override, "HUMAN_EXPLICIT", "OVERRIDE")
     preferred, fallback, _ = _policy(Path(repo))
+    if lane == "ef02":
+        preferred = _ef02_preferred(Path(repo), preferred)
     state = _state(Path(repo), preferred=preferred)
     if state["mode"] == "QUOTA_FALLBACK":
         retry_after = state["retry_after"]

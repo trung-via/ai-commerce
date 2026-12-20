@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "preferred": {
+    "executor": "antigravity",
+    "model": "gemini-4-neon-high",
+    "effort": "high"
+  }
+}
