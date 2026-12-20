@@ -528,10 +528,13 @@ class ProductionPipelineOrchestrator:
         try:
             self.last_result = self.dispatch_local(key) if dispatch else DispatchResult(status="PENDING", completed=completed)
         except (OrchestrationError, OpportunityError, OSError) as exc:
-            if not self._ordinary_local_readback_failure(exc):
+            if self._ordinary_local_readback_failure(exc):
+                reason = "RECEIVER_STATUS_UNAVAILABLE"
+            elif isinstance(exc, OrchestrationError) and str(exc) == "A03_WITNESS_RECONCILIATION_REQUIRED":
+                reason = str(exc)
+            else:
                 raise
-            self.last_result = DispatchResult(status="UNKNOWN", completed=completed,
-                                              reason="RECEIVER_STATUS_UNAVAILABLE")
+            self.last_result = DispatchResult(status="UNKNOWN", completed=completed, reason=reason)
         return self.last_result
 
     def _a03_producer(
@@ -1695,10 +1698,9 @@ class ProductionPipelineOrchestrator:
                     "attempt": attempts, "execution_ref": execution_ref,
                     "completed_sha256": completed.sha256, "status": "RUNNING"})
         except (OrchestrationError, OpportunityError, OSError) as exc:
-            if a03_readback is None or not self._ordinary_local_readback_failure(exc):
+            if a03_readback is None:
                 raise
-            return DispatchResult(status="UNKNOWN", completed=a03_readback,
-                                  reason="RECEIVER_STATUS_UNAVAILABLE")
+            return self._unresolved_a03_readback(a03_readback, exc)
         # Reservation is committed before entering the actual local function.
         try:
             self._authorize_completed(completed)
@@ -1731,10 +1733,26 @@ class ProductionPipelineOrchestrator:
                 row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
                 return self._finish_local(db, row, completed)
         except (OrchestrationError, OpportunityError, OSError) as exc:
-            if completed.spec.local_handoff is None or not self._ordinary_local_readback_failure(exc):
+            if completed.spec.local_handoff is None:
                 raise
+            return self._unresolved_a03_readback(completed, exc)
+
+    @classmethod
+    def _unresolved_a03_readback(cls, completed: ProductionStageCompleted, exc: Exception) -> DispatchResult:
+        # _database() has already rolled back. Its record-error wrapper must
+        # not hide a typed ordinary file read failure in this witnessed path.
+        underlying = exc.__context__
+        wrapped_read_failure = (isinstance(exc, OrchestrationError)
+                                and str(exc) == "JOURNAL_RECORD_INVALID"
+                                and isinstance(underlying, OpportunityError)
+                                and underlying.code == "FILE_IO_ERROR")
+        if cls._ordinary_local_readback_failure(exc) or wrapped_read_failure:
             return DispatchResult(status="UNKNOWN", completed=completed,
                                   reason="RECEIVER_STATUS_UNAVAILABLE")
+        if isinstance(exc, OrchestrationError) and str(exc) in {
+                "INVOCATION_WITNESS_MISMATCH", "DISPATCH_RECEIPT_BINDING"}:
+            raise OrchestrationError("A03_WITNESS_RECONCILIATION_REQUIRED") from exc
+        raise exc
 
     @staticmethod
     def _ordinary_local_readback_failure(exc: Exception) -> bool:

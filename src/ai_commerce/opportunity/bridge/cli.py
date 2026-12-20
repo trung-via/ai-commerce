@@ -337,6 +337,8 @@ def _dispatch_a03(args) -> dict:
     except OpportunityError as exc:
         return {**response, "reason": exc.code}
     except OrchestrationError as exc:
+        if str(exc) == "A03_WITNESS_RECONCILIATION_REQUIRED":
+            return {**response, "status": "UNKNOWN", "reason": str(exc)}
         return {**response, "reason": str(exc)}
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return {**response, "reason": "HANDOFF_INPUT_OR_STORAGE_INVALID"}
