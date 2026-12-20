@@ -65,6 +65,15 @@ _DOT_INSERT_PRECHECK_REASONS = (
     "BUSY",
     "THREAD",
     "INVENTORY_INVALID",
+    "INVENTORY_AMBIGUOUS",
+    "INVENTORY_HISTORY_LIST",
+    "INVENTORY_LIMIT",
+    "INVENTORY_ROW_SCOPE",
+    "INVENTORY_ROW_ID",
+    "INVENTORY_BODY",
+    "INVENTORY_AUTHOR",
+    "INVENTORY_TEXT_SCOPE",
+    "INVENTORY_STRAY_ID",
     "INVENTORY_CHANGED",
     "COMPOSER",
     "EDITOR_COUNT",
@@ -87,6 +96,10 @@ _DOT_INSERT_FAILURE_STEPS = {
     "DOT_INSERT_READBACK_UNPROVEN": "T06_INSERT_READBACK_UNPROVEN",
 }
 _DOT_INSERT_FAILURE_CODES = frozenset(_DOT_INSERT_FAILURE_STEPS)
+_DOT_INSERT_INITIAL_HISTORY_RECHECK = frozenset(
+    f"DOT_INSERT_INITIAL_INVENTORY_{reason}"
+    for reason in ("HISTORY_LIST", "ROW_SCOPE", "BODY", "STRAY_ID")
+)
 _DOT_PREFLIGHT_INVENTORY_INVALID = "DOT_INVENTORY_PREFLIGHT_INVALID"
 _DOT_PREFLIGHT_INVENTORY_UNSTABLE = "DOT_INVENTORY_PREFLIGHT_UNSTABLE"
 _DOT_RECHECK_INVENTORY_HOLDS = frozenset({
@@ -440,15 +453,16 @@ const hasNonUserAuthor = (row, list) =>
   hasAncestorInside(row, list, DOT_NON_USER_SEL) ||
   !!row.querySelector(DOT_NON_USER_SEL);
 const dotInventory = (thread = dotThread()) => {
+  const invalid = reason => ({ok: false, ambiguous: false, reason});
   const list = dotHistoryList(thread);
-  if (!list) return {ok: false, ambiguous: false};
+  if (!list) return invalid('HISTORY_LIST');
   const allIdNodes = [...document.querySelectorAll('[data-message-id], [data-turn-id]')];
-  if (allIdNodes.length > DOT_MAX_TURN_NODES) return {ok: false, ambiguous: false};
+  if (allIdNodes.length > DOT_MAX_TURN_NODES) return invalid('LIMIT');
   const allRowNodes = [...document.querySelectorAll('article.message-row')];
-  if (allRowNodes.length > DOT_MAX_ROWS) return {ok: false, ambiguous: false};
+  if (allRowNodes.length > DOT_MAX_ROWS) return invalid('LIMIT');
   for (const row of allRowNodes) {
-    if (!list.contains(row)) return {ok: false, ambiguous: false};
-    if (row.parentElement && row.parentElement.closest('article.message-row')) return {ok: false, ambiguous: false};
+    if (!list.contains(row)) return invalid('ROW_SCOPE');
+    if (row.parentElement && row.parentElement.closest('article.message-row')) return invalid('ROW_SCOPE');
   }
   const knownIdNodes = new Set();
   const knownBodies = new Set();
@@ -458,21 +472,21 @@ const dotInventory = (thread = dotThread()) => {
   const refs = [];
   let duplicateRef = false;
   for (const row of allRowNodes) {
-    if (row.getAttribute('data-turn-id') !== null) return {ok: false, ambiguous: false};
+    if (row.getAttribute('data-turn-id') !== null) return invalid('ROW_ID');
     const fullId = row.getAttribute('data-message-id');
-    if (typeof fullId !== 'string') return {ok: false, ambiguous: false};
+    if (typeof fullId !== 'string') return invalid('ROW_ID');
     const match = DOT_FULL_ID.exec(fullId);
-    if (!match) return {ok: false, ambiguous: false};
+    if (!match) return invalid('ROW_ID');
     const ref = match[1];
-    if (!DOT_PROJ_REF.test(ref)) return {ok: false, ambiguous: false};
+    if (!DOT_PROJ_REF.test(ref)) return invalid('ROW_ID');
     const rowBodies = [...row.querySelectorAll('.message-body')];
     const markedBodies = [...row.querySelectorAll('.message-body[data-message-id]')];
     if (rowBodies.length !== 1 || markedBodies.length !== 1 || rowBodies[0] !== markedBodies[0]) {
-      return {ok: false, ambiguous: false};
+      return invalid('BODY');
     }
     const body = markedBodies[0];
     if (body.getAttribute('data-turn-id') !== null || body.getAttribute('data-message-id') !== fullId) {
-      return {ok: false, ambiguous: false};
+      return invalid('BODY');
     }
     if (seenFullIds.has(fullId) || seenRefs.has(ref)) duplicateRef = true;
     seenFullIds.add(fullId);
@@ -483,36 +497,36 @@ const dotInventory = (thread = dotThread()) => {
     const isSelf = row.matches('.self');
     const dotMsg = hasDotMessage(row, list);
     const nonUser = hasNonUserAuthor(row, list);
-    if (isSelf && (dotMsg || nonUser)) return {ok: false, ambiguous: false};
+    if (isSelf && (dotMsg || nonUser)) return invalid('AUTHOR');
     if (!isSelf && (row.matches('[data-message-author-role="user"], [data-turn="user"]') ||
         hasAncestorInside(row, list, '[data-message-author-role="user"], [data-turn="user"]') ||
         !!row.querySelector('[data-message-author-role="user"], [data-turn="user"]'))) {
-      return {ok: false, ambiguous: false};
+      return invalid('AUTHOR');
     }
     let textEl = null;
     if (isSelf) {
       const bodyTexts = [...body.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
       const rowTexts = [...row.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
       if (bodyTexts.length !== 1 || rowTexts.length !== 1 || bodyTexts[0] !== rowTexts[0]) {
-        return {ok: false, ambiguous: false};
+        return invalid('TEXT_SCOPE');
       }
       textEl = bodyTexts[0];
       if (row.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]') ||
           textEl.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]')) {
-        return {ok: false, ambiguous: false};
+        return invalid('TEXT_SCOPE');
       }
     }
     rows.push({row, body, textEl, fullId, ref, isOwner: isSelf});
     refs.push(ref);
   }
   const allBodyNodes = [...document.querySelectorAll('.message-body')];
-  if (allBodyNodes.length > DOT_MAX_ROWS) return {ok: false, ambiguous: false};
+  if (allBodyNodes.length > DOT_MAX_ROWS) return invalid('LIMIT');
   for (const body of allBodyNodes) {
-    if (!knownBodies.has(body)) return {ok: false, ambiguous: false};
+    if (!knownBodies.has(body)) return invalid('BODY');
   }
   for (const mt of document.querySelectorAll('.message-text[data-dot-selectable-message="true"]')) {
     const ownerBody = mt.closest('.message-body');
-    if (!ownerBody || !knownBodies.has(ownerBody)) return {ok: false, ambiguous: false};
+    if (!ownerBody || !knownBodies.has(ownerBody)) return invalid('TEXT_SCOPE');
   }
   // Native reply-chain buttons point to earlier turns (including off-page turns).
   // They render beside the message body, not as independent history rows.
@@ -543,7 +557,7 @@ const dotInventory = (thread = dotThread()) => {
     }
   }
   if (duplicateRef || strayDuplicateRef) return {ok: false, ambiguous: true};
-  if (hasOutOfScopeId) return {ok: false, ambiguous: false};
+  if (hasOutOfScopeId) return invalid('STRAY_ID');
   return {ok: true, list, rows, refs};
 };
 const turnRefs = () => {
@@ -568,7 +582,7 @@ const inspect = (expectText = false, detail = false) => {
   const thread = dotThread();
   if (!thread) return surface('THREAD');
   const inv = dotInventory(thread);
-  if (!inv.ok) return surface('INVENTORY_INVALID');
+  if (!inv.ok) return surface(inv.ambiguous ? 'INVENTORY_AMBIGUOUS' : 'INVENTORY_' + inv.reason);
   // The exact Dot and its unique marked composer own the controls. Responsive
   // wrapper, footer and editor decoration are not required for a usable composer.
   const roots = visible(DOT_ROOT_SEL);
@@ -963,8 +977,13 @@ def _dot_insert_body() -> str:
  // Only these fixed probe outcomes leave the browser; no DOM text, IDs or URLs.
  const stopped = (phase, observed) => {
    if (observed === 'DRAFT_PRESENT') return 'DOT_INSERT_UNEXPECTED_DRAFT';
-   const reason = typeof observed === 'string' ? observed :
+   let reason = typeof observed === 'string' ? observed :
      (matches(observed.inventory).length ? 'DUPLICATE' : null);
+   if (reason === null && args.requireKnownPriorRefs === true &&
+       (!Array.isArray(args.priorRefs) ||
+        observed.inventory.refs.some(ref => !args.priorRefs.includes(ref)))) {
+     reason = 'INVENTORY_CHANGED';
+   }
    return reason === null ? null : 'DOT_INSERT_' + phase + '_' + reason;
  };
  const first = inspect(false, true);
@@ -4949,6 +4968,23 @@ class LocalChromeDoorbellAdapter:
                 try:
                     insert_outcome = page.evaluate(_DOT_INSERT, args)
                 except Exception:
+                    insert_outcome = None
+                # INITIAL means the browser returned before focus, selection or writing.
+                # Give a briefly remounted history one read-only recheck on this same
+                # document. Never retry ambiguity, an exception, or a later failure.
+                if type(insert_outcome) is str and insert_outcome in _DOT_INSERT_INITIAL_HISTORY_RECHECK:
+                    time.sleep(_PROJECT_POLL_SECONDS)
+                    guard()
+                    refreshed_refs = page.evaluate(_DOT_CHECK, {**args, "snapshotRefs": True})
+                    # Do not stage against a new unseen row or write the reservation twice.
+                    # All admissible rows must already be in the durable prior-ref union.
+                    if valid_dot_refs(refreshed_refs) and set(refreshed_refs) <= set(prior_refs):
+                        guard(effect=True)
+                        try:
+                            insert_outcome = page.evaluate(_DOT_INSERT, {**args, "requireKnownPriorRefs": True})
+                        except Exception:
+                            insert_outcome = None
+                if insert_outcome is None:
                     record("T06_INSERT_COMMAND_UNKNOWN")
                     is_connected = getattr(browser, "is_connected", None)
                     if callable(is_connected):
