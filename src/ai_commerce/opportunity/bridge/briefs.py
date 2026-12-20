@@ -174,7 +174,7 @@ def selected_opportunity_to_brief(proposals: list[dict], decision: dict, *, job_
 
     AI choice/rationale remains in its decision receipt, never manual_idea, Human
     edits, observations or mutations of the deterministic M04 proposal. This
-    prepares an A03 brief; dispatch belongs to the future orchestrator consumer.
+    prepares an A03 brief; only the separately authorized orchestrator dispatches it.
     """
     if isinstance(decision, dict) and decision.get("policy") == RESEARCH_CHOICE_POLICY:
         _check(research_context is not None, "RESEARCH_CONTEXT_REQUIRED")
