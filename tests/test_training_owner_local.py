@@ -397,7 +397,8 @@ def test_real_validator_first_feed_then_final_grade_and_no_third(owner_local, mo
     assert len(sent) == 2 and ledger.active() is None
 
 
-def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeypatch):
+@pytest.mark.parametrize("outcome_version", [1, 2])
+def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeypatch, outcome_version):
     import json
     from types import SimpleNamespace
     from ai_commerce.learning.training_grade import TrainingGradeScope
@@ -422,15 +423,35 @@ def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeyp
     adapter = doorbell.LocalChromeDoorbellAdapter(allow_submit=False, send_only=True)
     binding = ResolvedBinding(route_id="decision-project", generation=launch.route_generation,
                               chat_url=url, cdp_endpoint="http://127.0.0.1:9444")
+    case_sha = "f" * 64
+    rubric_sha = "e" * 64
+    oracle = None
     arms = (b"blind candidate one", b"blind candidate two")
+    if outcome_version == 2:
+        weights = {"causal": 25, "evidence": 25, "decision": 20, "preservation": 20, "minimality": 10}
+        rules = {key: {"allowed": ["correct"], "critical": [],
+                       "tiers": [{"tokens": ["correct"], "points": weight}]}
+                 for key, weight in weights.items()}
+        oracle = canonical({"schema": "TrainingObjectiveOracle.v1", "case_sha256": case_sha,
+                            "rules": rules})
+        rubric_sha = hashlib.sha256(oracle).hexdigest()
+        answer = {"schema": "TrainingObjectiveAnswer.v1", "case_sha256": case_sha,
+                  **{key: ["correct"] for key in weights}}
+        arms = (canonical(answer), canonical({**answer, "minimality": []}))
     digest = tuple(hashlib.sha256(v).hexdigest() for v in arms)
 
     idx, request = 0, pilot._requests[0]
-    turn = TrainingDotReturn("a" * 64, "b" * 64, request.round_id, ("c" * 64, "d" * 64))
+    turn = TrainingDotReturn("a" * 64, "b" * 64, request.round_id, ("c" * 64, "d" * 64),
+                             outcome_version=outcome_version)
     payload = {"schema_version": "TrainingDotOutcome.v1", "request_sha256": turn.request_sha256,
                "reservation_id": turn.reservation_id, "round_id": turn.round_id,
                "artifacts": [{"artifact_ref": ref, "sha256": value}
                              for ref, value in zip(turn.artifact_refs, digest)], "grade_receipt_hint": None}
+    if outcome_version == 2:
+        payload["schema_version"] = "TrainingDotOutcome.v2"
+        payload["artifacts"] = [{"artifact_ref": ref, "payload": raw.decode("utf-8")}
+                                for ref, raw in zip(turn.artifact_refs, arms, strict=True)]
+        del payload["grade_receipt_hint"]
     user = f"Sentinel_{('1' if not idx else '4') * 32}"
     assistant = f"Sentinel_{('2' if not idx else '5') * 32}"
     prev = f"Sentinel_{'3' * 32}"
@@ -461,20 +482,49 @@ def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeyp
     )
     assert observed.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED
     witness = observed.assistant_training
-    scope = TrainingGradeScope(turn, launch.source_sha, "e" * 64, "f" * 64, 0, "8" * 64,
+    scope = TrainingGradeScope(turn, launch.source_sha, rubric_sha, case_sha, 0, "8" * 64,
                                payload_sha256, dot, launch.account_id, document, user, now - 10)
 
-    before = sorted(tmp_path.iterdir())
     authority = TrainingGradeAuthority("synthetic-assessor", tmp_path / "absent-policy", "1" * 64,
                                        tmp_path / "absent-verifier", "2" * 64)
     args = dict(pilot=pilot, witness=witness, scope=scope, authority=authority, artifacts=arms,
                 scores=(70, 91), critical_failure=False, receipt_id="4" * 64,
                 issued_at=now, expires_at=now + 30)
-    prepared = local.prepare_unsigned_grade(**args)
+    objective = {key: args[key] for key in ("pilot", "witness", "scope", "authority", "receipt_id",
+                                            "issued_at", "expires_at")}
+    objective["route_generation"] = launch.route_generation
+    if outcome_version == 2:
+        from ai_commerce.learning.training_grade import native_manifest_sha256
+
+        with pytest.raises(ValueError):
+            local.prepare_witnessed_objective_grade(**objective, oracle_raw=oracle)
+        manifest = native_manifest_sha256(
+            turn, source_sha=scope.source_sha, case_sha256=scope.case_sha256,
+            rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
+            dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
+            route_generation=launch.route_generation, blind_map_sha256=scope.blind_mapping_sha256(),
+            not_before=scope.not_before, authority=authority,
+        )
+        # Synthetic existing reservation; do not call the sender even in this fixture.
+        ledger.set_paused(False)
+        assert ledger.reserve(round_id=request.round_id, variant=request.variant, rubric=request.rubric,
+                              native_manifest_sha256=manifest)
+    before = sorted(tmp_path.iterdir())
+    if outcome_version == 2:
+        with pytest.raises(ValueError):
+            local.prepare_unsigned_grade(**args)  # Real V2 bytes cannot get caller-supplied scores.
+        objective_result = local.prepare_witnessed_objective_grade(**objective, oracle_raw=oracle)
+        assert objective_result.artifacts == arms
+        prepared = objective_result.prepared
+    else:
+        prepared = local.prepare_unsigned_grade(**args)
     body = json.loads(prepared.unsigned_body)
     assert prepared.unsigned_body == canonical(body)
-    assert body["binding"]["artifacts"] == payload["artifacts"]
-    assert body["binding"]["assistant_turn_ref"] == assistant and body["scores"] == [70, 91]
+    assert body["binding"]["artifacts"] == [
+        {"artifact_ref": ref, "sha256": sha} for ref, sha in zip(turn.artifact_refs, digest, strict=True)
+    ]
+    assert body["binding"]["assistant_turn_ref"] == assistant
+    assert body["scores"] == ([100, 90] if outcome_version == 2 else [70, 91])
     assert "signature_b64" not in body and "baseline_slot" not in body["binding"]
     assert prepared.relative_directory == ("training-v2-completion", request.round_id)
     assert prepared.ordered_arm_files == tuple(
@@ -487,4 +537,32 @@ def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeyp
                    {"scope": replace(scope, document="0" * 64)}):
         with pytest.raises(ValueError):
             local.prepare_unsigned_grade(**(args | change))
+    if outcome_version == 2:
+        assert body["critical_failure"] is False
+        assert "correct" not in repr(witness.outcome)
+        with pytest.raises(ValueError):
+            local.prepare_witnessed_objective_grade(**objective, oracle_raw=oracle + b" ")
+        changed_oracle = json.loads(oracle)
+        changed_oracle["rules"]["minimality"]["allowed"].append("extra")
+        changed_bytes = canonical(changed_oracle)
+        changed_scope = replace(scope, rubric_sha256=hashlib.sha256(changed_bytes).hexdigest())
+        with pytest.raises(ValueError):
+            local.prepare_witnessed_objective_grade(
+                **(objective | {"scope": changed_scope}), oracle_raw=changed_bytes,
+            )
+        with pytest.raises(ValueError):
+            local.prepare_witnessed_objective_grade(
+                **(objective | {"route_generation": launch.route_generation + 1}), oracle_raw=oracle,
+            )
+        with pytest.raises(ValueError):
+            local.prepare_witnessed_objective_grade(
+                **(objective | {"scope": replace(scope, document="0" * 64)}), oracle_raw=oracle,
+            )
+        with pytest.raises(ValueError):
+            local.prepare_witnessed_objective_grade(
+                **(objective | {"witness": replace(witness)}), oracle_raw=oracle,
+            )
+    else:
+        with pytest.raises(ValueError):
+            local.prepare_witnessed_objective_grade(**objective, oracle_raw=b"{}")
     assert sorted(tmp_path.iterdir()) == before and sent == []

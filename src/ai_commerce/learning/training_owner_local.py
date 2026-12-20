@@ -16,7 +16,7 @@ from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
 from .training_admission import TrainingLaunchBinding, TrainingOwnerEnrollment, verify_training_admission
 from .training_grade import (
     TrainingGradeAuthority, _GRADE_SCHEMA, _MAX_WIRE, _exact_grade_binding, _grade_scores,
-    _hex, _ordered_grade_artifacts, _receipt_window, _verify_grader,
+    _hex, _ordered_grade_artifacts, _receipt_window, _verify_grader, native_manifest_sha256,
 )
 from .training_v2 import TrainingLedger
 
@@ -286,7 +286,18 @@ def prepare_unsigned_grade(
     and is never a substitute for the protected signed-receipt validator.
     """
     binding = _exact_grade_binding(pilot, witness, scope, authority)
+    _check(scope.turn.outcome_version == 1)
     _ordered_grade_artifacts(witness, artifacts)
+    return _prepare_bound_unsigned_grade(
+        binding=binding, scope=scope, authority=authority, artifacts=artifacts, scores=scores,
+        critical_failure=critical_failure, receipt_id=receipt_id, issued_at=issued_at, expires_at=expires_at,
+    )
+
+
+def _prepare_bound_unsigned_grade(
+    *, binding, scope, authority, artifacts, scores, critical_failure, receipt_id, issued_at, expires_at,
+) -> PreparedUnsignedGrade:
+    """Only call after exact witness and arm verification and the applicable assessor path."""
     _check(type(scores) is tuple and type(critical_failure) is bool and _hex(receipt_id))
     bounded_scores = list(scores)
     _grade_scores(bounded_scores)
@@ -302,3 +313,49 @@ def prepare_unsigned_grade(
               for name, data, item in zip(_ARMS, artifacts, binding["artifacts"], strict=True)),
         _RECEIPT,
     )
+
+
+@dataclass(frozen=True, repr=False)
+class PreparedObjectiveTraining:
+    """Bounded private material for a separately enrolled grader; never a receipt."""
+
+    prepared: PreparedUnsignedGrade
+    artifacts: tuple[bytes, bytes]
+
+
+def prepare_witnessed_objective_grade(
+    *, pilot, witness, scope, authority: TrainingGradeAuthority, oracle_raw: bytes,
+    route_generation: int, receipt_id: str, issued_at: int, expires_at: int,
+) -> PreparedObjectiveTraining:
+    """Evaluate only the actual ordered bytes from a verified V2 observation.
+
+    Recompute and check the durable reserved manifest before grading. The
+    private caller supplies the separately held oracle for the rubric in that
+    manifest. The caller still owns protected launch/custody authorization.
+    No caller can inject scores or
+    substitute artifacts. The output remains unsigned and never writes files,
+    accepts a grade, enrolls a signer, changes Pause, or reserves another round.
+    """
+    from .training_objective_grader import grade_training_artifacts
+
+    binding = _exact_grade_binding(pilot, witness, scope, authority)
+    _check(scope.turn.outcome_version == 2)
+    manifest = native_manifest_sha256(
+        scope.turn, source_sha=scope.source_sha, case_sha256=scope.case_sha256,
+        rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
+        dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
+        route_generation=route_generation, blind_map_sha256=scope.blind_mapping_sha256(),
+        not_before=scope.not_before, authority=authority,
+    )
+    _check(pilot.native_manifest(scope.turn.round_id) == manifest)
+    artifacts = witness.outcome.artifact_bytes
+    _ordered_grade_artifacts(witness, artifacts)
+    verdict = grade_training_artifacts(
+        oracle_raw, artifacts, case_sha256=scope.case_sha256, rubric_sha256=scope.rubric_sha256,
+    )
+    prepared = _prepare_bound_unsigned_grade(
+        binding=binding, scope=scope, authority=authority, artifacts=artifacts,
+        scores=verdict.scores, critical_failure=verdict.critical_failure, receipt_id=receipt_id,
+        issued_at=issued_at, expires_at=expires_at,
+    )
+    return PreparedObjectiveTraining(prepared, artifacts)

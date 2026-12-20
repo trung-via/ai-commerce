@@ -1887,6 +1887,8 @@ _A10_RESEARCH_RESPONSE_MAX_CHARS = 32768
 _ASSISTANT_OBSERVATION_TOKEN = object()
 _TRAINING_DOT_HEADER = "[AI COMMERCE TRAINING OUTCOME REQUEST]\n"
 _TRAINING_DOT_MAX = 4096
+_TRAINING_DOT_V2_MAX = 16 * 1024
+_TRAINING_DOT_V2_ARM_MAX = 4096
 _TRAINING_DOT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ISSUED_TRAINING_DOT_WITNESSES = WeakValueDictionary()
 
@@ -2041,9 +2043,11 @@ class TrainingDotReturn:
     reservation_id: str
     round_id: str
     artifact_refs: tuple[str, str]
+    outcome_version: int = 1
 
     def __post_init__(self):
-        if (type(self.artifact_refs) is not tuple or len(self.artifact_refs) != 2
+        if (type(self.outcome_version) is not int or self.outcome_version not in (1, 2)
+                or type(self.artifact_refs) is not tuple or len(self.artifact_refs) != 2
                 or not all(_training_dot_digest(v) for v in (
                     self.request_sha256, self.reservation_id, self.round_id, *self.artifact_refs,
                 )) or self.artifact_refs[0] == self.artifact_refs[1]):
@@ -2053,10 +2057,14 @@ class TrainingDotReturn:
         return {"request_sha256": self.request_sha256, "reservation_id": self.reservation_id,
                 "round_id": self.round_id}
 
+    @property
+    def response_max_bytes(self) -> int:
+        return _TRAINING_DOT_MAX if self.outcome_version == 1 else _TRAINING_DOT_V2_MAX
+
     def request_manifest(self) -> str:
         """Exact USER wire prefix; the caller owns the entire saved prompt digest."""
         return _TRAINING_DOT_HEADER + json.dumps({
-            "schema_version": "TrainingDotRequest.v1", **self._wire_identity(),
+            "schema_version": f"TrainingDotRequest.v{self.outcome_version}", **self._wire_identity(),
             "artifact_refs": list(self.artifact_refs),
         }, sort_keys=True, separators=(",", ":"))
 
@@ -2071,6 +2079,7 @@ class TrainingDotReturn:
 class TrainingDotOutcome:
     artifact_digests: tuple[str, str]
     grade_receipt_hint: str | None  # Copyable hint, never an authenticated grade.
+    artifact_bytes: tuple[bytes, bytes] | None = field(default=None, repr=False)  # V2 ordered UTF-8.
 
 
 def _training_dot_digest(value: object) -> bool:
@@ -2091,33 +2100,68 @@ def _parse_training_dot_outcome(
     def reject_constant(_value):
         raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
 
-    if type(raw_text) is not str:
+    if type(raw_text) is not str or type(expected) is not TrainingDotReturn:
         raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
-    if len(raw_text) > _TRAINING_DOT_MAX:
+    limit = expected.response_max_bytes
+    if len(raw_text) > limit:
         raise ValueError("TRAINING_DOT_RESPONSE_TOO_LARGE")
     try:
         raw_bytes = raw_text.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("TRAINING_DOT_RESPONSE_INVALID") from None
+    if expected.outcome_version == 2 and len(raw_bytes) > limit:
+        raise ValueError("TRAINING_DOT_RESPONSE_TOO_LARGE")
+    try:
         value = json.loads(raw_text, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
     except (ValueError, RecursionError):
         raise ValueError("TRAINING_DOT_RESPONSE_INVALID") from None
-    if len(raw_bytes) > _TRAINING_DOT_MAX:
+    if len(raw_bytes) > limit:
         raise ValueError("TRAINING_DOT_RESPONSE_TOO_LARGE")
     identity = expected._wire_identity()
-    if (type(value) is not dict or set(value) != {
-        "schema_version", *identity, "artifacts", "grade_receipt_hint",
-    } or value["schema_version"] != "TrainingDotOutcome.v1"):
+    required = {"schema_version", *identity, "artifacts"}
+    if expected.outcome_version == 1:
+        required.add("grade_receipt_hint")
+    if (type(value) is not dict or set(value) != required
+            or value["schema_version"] != f"TrainingDotOutcome.v{expected.outcome_version}"):
         raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
     if any(value[key] != v for key, v in identity.items()):
         raise ValueError("TRAINING_DOT_RESPONSE_BINDING_MISMATCH")
     artifacts = value["artifacts"]
-    hint = value["grade_receipt_hint"]
-    if (type(artifacts) is not list or len(artifacts) != 2
-            or any(type(item) is not dict or set(item) != {"artifact_ref", "sha256"}
-                   or item["artifact_ref"] != ref or not _training_dot_digest(item["sha256"])
-                   for item, ref in zip(artifacts, expected.artifact_refs))
-            or (hint is not None and not _training_dot_digest(hint))):
+    if type(artifacts) is not list or len(artifacts) != 2:
         raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
-    outcome = TrainingDotOutcome((artifacts[0]["sha256"], artifacts[1]["sha256"]), hint)
+    if expected.outcome_version == 1:
+        hint = value["grade_receipt_hint"]
+        if (any(type(item) is not dict or set(item) != {"artifact_ref", "sha256"}
+                or item["artifact_ref"] != ref or not _training_dot_digest(item["sha256"])
+                for item, ref in zip(artifacts, expected.artifact_refs))
+                or (hint is not None and not _training_dot_digest(hint))):
+            raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+        outcome = TrainingDotOutcome((artifacts[0]["sha256"], artifacts[1]["sha256"]), hint)
+    else:
+        payloads = []
+        for item, ref in zip(artifacts, expected.artifact_refs):
+            if (type(item) is not dict or set(item) != {"artifact_ref", "payload"}
+                    or item["artifact_ref"] != ref or type(item["payload"]) is not str):
+                raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+            payload = item["payload"]
+            try:
+                arm_bytes = payload.encode("utf-8")
+            except UnicodeError:
+                raise ValueError("TRAINING_DOT_RESPONSE_INVALID") from None
+            if len(arm_bytes) > _TRAINING_DOT_V2_ARM_MAX:
+                raise ValueError("TRAINING_DOT_RESPONSE_TOO_LARGE")
+            try:
+                arm = json.loads(payload, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+            except (ValueError, RecursionError):
+                raise ValueError("TRAINING_DOT_RESPONSE_INVALID") from None
+            if type(arm) is not dict or not arm:
+                raise ValueError("TRAINING_DOT_RESPONSE_INVALID")
+            payloads.append(arm_bytes)
+        first, second = payloads
+        outcome = TrainingDotOutcome(
+            (hashlib.sha256(first).hexdigest(), hashlib.sha256(second).hexdigest()),
+            None, (first, second),
+        )
     return outcome, raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
 
 def _project_draft_present(page) -> bool:
@@ -4560,7 +4604,8 @@ class LocalChromeDoorbellAdapter:
                         "documentClock": obs_clock,
                         "expectedRequestSha256": expected_req_sha,
                         "expectedReservationId": expected_res_id,
-                        "assistantMaxChars": _TRAINING_DOT_MAX if is_training else _A10_RESEARCH_RESPONSE_MAX_CHARS,
+                        "assistantMaxChars": (training_return.response_max_bytes
+                                              if is_training else _A10_RESEARCH_RESPONSE_MAX_CHARS),
                     }
                     if user_ref_pin is not None:
                         read_args["expectedUserRef"] = user_ref_pin

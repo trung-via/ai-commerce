@@ -145,7 +145,8 @@ def _exact_grade_binding(pilot, witness, scope, authority):
                   witness.document, witness.turn_ref) == (
                  scope.payload_sha256, scope.dot_target_sha256, scope.account_id,
                  scope.document, scope.user_turn_ref,
-             ) and type(witness.assistant_bytes) is bytes and len(witness.assistant_bytes) <= 4096)
+             ) and type(witness.assistant_bytes) is bytes
+             and len(witness.assistant_bytes) <= scope.turn.response_max_bytes)
     outcome, exact_bytes, output_sha256 = _parse_training_dot_outcome(
         witness.assistant_bytes.decode("utf-8"), scope.turn,
     )
@@ -171,7 +172,9 @@ def _ordered_grade_artifacts(witness, artifacts):
              and type(artifacts) is tuple and len(artifacts) == 2
              and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024 for value in artifacts)
              and tuple(sha256(value).hexdigest() for value in artifacts)
-                 == witness.outcome.artifact_digests)
+                 == witness.outcome.artifact_digests
+             and (witness.expected.outcome_version == 1
+                  or artifacts == witness.outcome.artifact_bytes))
 
 
 def _grade_scores(scores):
