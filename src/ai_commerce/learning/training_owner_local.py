@@ -18,7 +18,7 @@ from .training_grade import (
     TrainingGradeAuthority, _GRADE_SCHEMA, _MAX_WIRE, _exact_grade_binding, _grade_scores,
     _hex, _ordered_grade_artifacts, _receipt_window, _verify_grader, native_manifest_sha256,
 )
-from .training_v2 import TrainingLedger
+from .training_v2 import TrainingLedger, _has_owner_start
 
 _LEDGER = "training-v2.sqlite3"
 _HANDOFF = "training-v2-completion"
@@ -103,7 +103,32 @@ def _owner_ledger(config: Path, repository_root: Path, sid: str, *, mutation: bo
             os.close(fd)
 
 
-def _set_pinned_pause(*, config, repository_root, sid, paused, expected_paused, revalidate):
+def _record_start(db, grant_sha256: str) -> None:
+    # This is control provenance, not a second attempt ledger. The table is
+    # created only during an explicit owner Start on the pinned existing DB.
+    # Do not use executescript: its implicit commit would split the CAS.
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS training_owner_start(
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            grant_sha256 TEXT NOT NULL CHECK(length(grant_sha256) = 64)
+        )
+    """)
+    # A generic/old control adapter may legally set Pause. Any control write
+    # must invalidate provenance, even if it toggles back to unpaused later.
+    for event in ("UPDATE", "INSERT", "DELETE"):
+        db.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS invalidate_training_start_{event.lower()}
+            AFTER {event} ON training_control
+            BEGIN DELETE FROM training_owner_start WHERE singleton = 1; END
+        """)
+    db.execute("INSERT INTO training_owner_start VALUES (1, ?) "
+               "ON CONFLICT(singleton) DO UPDATE SET grant_sha256 = excluded.grant_sha256",
+               (grant_sha256,))
+
+
+def _set_pinned_pause(*, config, repository_root, sid, paused, expected_paused, revalidate,
+                      start_grant_sha256: str | None = None):
+    _check(start_grant_sha256 is None or (not paused and expected_paused and _hex(start_grant_sha256)))
     with _owner_ledger(config, repository_root, sid, mutation=True) as (ledger, same_file):
         revalidate()
         same_file()
@@ -122,6 +147,8 @@ def _set_pinned_pause(*, config, repository_root, sid, paused, expected_paused, 
                     changed = db.execute("UPDATE training_control SET paused = ? "
                                          "WHERE singleton = 1 AND paused = ?",
                                          (int(paused), int(expected_paused))).rowcount
+                    if changed == 1 and start_grant_sha256 is not None:
+                        _record_start(db, start_grant_sha256)
                     same_file()
                     db.commit()
                     return changed == 1
@@ -144,7 +171,8 @@ def set_owner_training_paused(
 ) -> bool:
     """Exact fresh grant control; no implicit start or HostOps command."""
     _check(type(paused) is bool and type(expected_paused) is bool and paused != expected_paused
-           and type(launch) is TrainingLaunchBinding)
+           and type(launch) is TrainingLaunchBinding
+           and type(grant) is bytes and 0 < len(grant) <= _MAX_WIRE)
 
     def revalidate():
         revalidate_owner()
@@ -152,7 +180,38 @@ def set_owner_training_paused(
 
     return _set_pinned_pause(config=config, repository_root=repository_root,
                              sid=launch.windows_sid, paused=paused, expected_paused=expected_paused,
-                             revalidate=revalidate)
+                             revalidate=revalidate,
+                             start_grant_sha256=None if paused else sha256(grant).hexdigest())
+
+
+def read_owner_training_started(
+    *, config: Path, repository_root: Path, launch: TrainingLaunchBinding,
+    enrollment: TrainingOwnerEnrollment, grader: TrainingGradeAuthority,
+    manifests: tuple[str, str], grant: bytes, revalidate_owner, now,
+) -> bool:
+    """Read exact current-Run Start; never upgrade a legacy unpaused state.
+
+    The typed protected caller revalidates the live Run and operational route.
+    Start provenance and Pause are read from one zero-wait read-only snapshot.
+    Only an explicit, successful same-file owner CAS can issue provenance.
+    """
+    _check(type(launch) is TrainingLaunchBinding and type(grant) is bytes and 0 < len(grant) <= _MAX_WIRE)
+    revalidate_owner()
+    with _owner_ledger(config, repository_root, launch.windows_sid) as (ledger, same_file):
+        same_file()
+        uri = ledger.database.absolute().as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN")
+                started = _has_owner_start(db, sha256(grant).hexdigest())
+        except sqlite3.Error:
+            raise ValueError("TRAINING_PRIVATE_START_READ_UNVERIFIED") from None
+        same_file()
+        revalidate_owner()
+        verify_training_admission(grant, enrollment, launch, manifests, grader, now=now())
+        same_file()
+        return started
 
 
 def mirror_existing_protected_pause(*, chrome, launch: TrainingLaunchBinding, repository_root: Path) -> bool:

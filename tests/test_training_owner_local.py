@@ -566,3 +566,115 @@ def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeyp
         with pytest.raises(ValueError):
             local.prepare_witnessed_objective_grade(**objective, oracle_raw=b"{}")
     assert sorted(tmp_path.iterdir()) == before and sent == []
+
+
+@pytest.fixture()
+def owner_start_control(tmp_path, monkeypatch):
+    """Exercise exact Start CAS without keys; admission pin validation has its own suite."""
+    sid = "S-1-5-21-11-22-33-1000"
+    monkeypatch.setattr(r, "_private_identity", lambda path: sid)
+    monkeypatch.setattr(local, "_native_no_delete_supported", lambda: True)
+    private = tmp_path / "owner-values"
+    repo = tmp_path / "source-checkout"
+    private.mkdir(mode=0o700)
+    repo.mkdir()
+    config = private / "runtime-config.json"
+    config.write_text("{}")
+    launch = TrainingLaunchBinding("a" * 40, "12345678-aaaa-bbbb-cccc-1234567890ab",
+                                  sid, "owner-account", 7, "f" * 64)
+    next_launch = replace(launch, launch_instance="12345678-aaaa-bbbb-cccc-1234567890ac")
+    grant, other = b"fixed test admission", b"fixed different-Run admission"
+    manifests = ("1" * 64, "2" * 64)
+    ledger = TrainingLedger(private / local._LEDGER)
+    ledger.set_paused(True)
+
+    def verify(raw, _enrollment, bindings, supplied, _grader, *, now):
+        if (raw, bindings) not in ((grant, launch), (other, next_launch)) or supplied != manifests or now != 100:
+            raise ValueError("TRAINING_ADMISSION_UNVERIFIED")
+    monkeypatch.setattr(local, "verify_training_admission", verify)
+    common = dict(config=config, repository_root=repo, launch=launch, enrollment=None, grader=None,
+                  manifests=manifests, grant=grant, revalidate_owner=lambda: None, now=lambda: 100)
+    protected = TrainingLedger(ledger.database, owner_start_grant_sha256=hashlib.sha256(grant).hexdigest())
+    return locals()
+
+
+def test_owner_start_is_exact_and_legacy_unpause_never_mints_provenance(owner_start_control):
+    x = owner_start_control
+    old, protected, args = x["ledger"], x["protected"], x["common"]
+    native = {"round_id": "3" * 64, "manifest_sha256": x["manifests"][0]}
+
+    def reserve():
+        return protected.reserve(round_id=native["round_id"], variant="v", rubric="r",
+                                 native_manifest_sha256=native["manifest_sha256"])
+
+    old.set_paused(False)
+    assert not local.read_owner_training_started(**args) and not reserve()
+    assert not local.set_owner_training_paused(**args, paused=False, expected_paused=True)
+    with sqlite3.connect(old.database) as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='training_owner_start'").fetchone() is None
+
+    old.set_paused(True)
+    assert local.set_owner_training_paused(**args, paused=False, expected_paused=True)
+    assert local.read_owner_training_started(**args) and reserve()
+    assert local.read_owner_training_started(**{**args, "launch": x["next_launch"], "grant": x["other"]}) is False
+    with pytest.raises(ValueError, match="TRAINING_ADMISSION_UNVERIFIED"):
+        local.read_owner_training_started(**{**args, "now": lambda: 200})
+    assert protected.fence_native_open(**native)
+
+    old.set_paused(True)
+    old.set_paused(False)
+    assert not local.read_owner_training_started(**args)
+    assert not protected.fence_native_stage(**native, document="b" * 64, prior_refs=())
+    assert protected.native_custody(native["round_id"]).fence == 1
+    assert not local.set_owner_training_paused(**args, paused=False, expected_paused=True)
+
+
+def test_owner_start_receipt_and_pause_cas_are_atomic_after_unknown(owner_start_control, monkeypatch):
+    x = owner_start_control
+    old, args = x["ledger"], x["common"]
+    original = sqlite3.connect
+    class DropCommitReply:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+        def commit(self):
+            self.wrapped.commit()
+            raise sqlite3.OperationalError("synthetic commit reply loss")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(sqlite3, "connect", lambda *aa, **kk: DropCommitReply(original(*aa, **kk)))
+        with pytest.raises(ValueError, match="TRAINING_PRIVATE_CONTROL_UNKNOWN_READBACK"):
+            local.set_owner_training_paused(**args, paused=False, expected_paused=True)
+    assert local.read_owner_training_started(**args)  # same-file readback, not a second CAS
+    assert old.active() is None
+    assert local.set_owner_training_paused(**args, paused=True, expected_paused=False)
+    assert not local.read_owner_training_started(**args)
+
+
+def test_owner_start_provenance_guards_successor_and_final_click(owner_start_control):
+    x = owner_start_control
+    old, protected, args = x["ledger"], x["protected"], x["common"]
+    first, second = x["manifests"]
+    native = {"round_id": "3" * 64, "manifest_sha256": first}
+    origin = {"document": "b" * 64, "user_ref": "Sentinel_" + "c" * 32}
+    assert local.set_owner_training_paused(**args, paused=False, expected_paused=True)
+    assert protected.reserve(round_id=native["round_id"], variant="v", rubric="r",
+                             native_manifest_sha256=first)
+    assert protected.fence_native_open(**native)
+    assert protected.fence_native_stage(**native, document=origin["document"], prior_refs=())
+    assert protected.fence_native_click(**native, document=origin["document"])
+    assert protected.native_click_still_allowed(**native, document=origin["document"])
+
+    # Generic unpause cannot recreate exact Start while before-click is held.
+    old.set_paused(True)
+    old.set_paused(False)
+    assert not protected.native_click_still_allowed(**native, document=origin["document"])
+    # Reconciliation of an already executed USER remains legal without a new Start.
+    assert protected.record_native_user(**native, **origin)
+    assert protected.accept_grade(round_id=native["round_id"], rubric="r", grade_id="g",
+                                  improved=True, resume_witness="w", native_manifest_sha256=first) == (True, None)
+    assert protected.resume_after(grade_id="g", successor=("4" * 64, "v", "r"), resume_witness="w",
+                                  native_manifest_sha256=second, original_manifest_sha256=first,
+                                  native_origin=tuple(origin.values())) is None
+    assert protected.native_manifest("4" * 64) is None
