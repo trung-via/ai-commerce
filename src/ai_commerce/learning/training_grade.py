@@ -203,26 +203,61 @@ def accept_signed_dot_grade(pilot, raw, *, witness, scope, authority, resume=Fal
     return pilot.accept_verified_grade(grade)
 
 
+def _supervisor_grade_for(pilot, raw, *, witness, scope, authority, artifacts,
+                          revalidate, manifest_sha256, resume):
+    _require(type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
+             and type(artifacts) is tuple and len(artifacts) == 2
+             and callable(revalidate) and _hex(manifest_sha256)
+             and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024
+                     for value in artifacts)
+             and tuple(sha256(value).hexdigest() for value in artifacts)
+                 == witness.outcome.artifact_digests)
+    revalidate()
+    grade = _grade_for(pilot, raw, witness, scope, authority, resume=resume)
+    revalidate()
+    return grade
+
+
 def accept_supervisor_training_grade(pilot, raw, *, witness, scope, authority,
                                      artifacts, revalidate, manifest_sha256) -> Step:
-    """Protected observe-only receipt admission; no successor reservation or Send.
-
-    The caller supplies immutable bytes read independently, in frozen arm order,
-    and revalidates native custody after the slow signature check.
-    """
+    """Observe and admit the independently signed grade; never reserve a successor."""
     try:
-        _require(type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
-                 and type(artifacts) is tuple and len(artifacts) == 2
-                 and callable(revalidate) and _hex(manifest_sha256)
-                 and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024
-                         for value in artifacts)
-                 and tuple(sha256(value).hexdigest() for value in artifacts)
-                     == witness.outcome.artifact_digests)
-        revalidate()
-        grade = _grade_for(pilot, raw, witness, scope, authority, resume=False)
-        revalidate()
+        grade = _supervisor_grade_for(
+            pilot, raw, witness=witness, scope=scope, authority=authority, artifacts=artifacts,
+            revalidate=revalidate, manifest_sha256=manifest_sha256, resume=False,
+        )
     except (Denied, OSError, ValueError, RecursionError):
         return Step.GRADE_REJECTED
     return pilot.accept_verified_grade(
         grade, defer_successor=True, native_manifest_sha256=manifest_sha256,
+    )
+
+
+def resume_supervisor_training_successor(
+    pilot, raw, *, witness, scope, authority, artifacts, revalidate,
+    route_generation: int, successor_manifest_sha256: str,
+) -> Step:
+    """Explicit, protected caller path. Reconcile the exact accepted grade only."""
+    try:
+        _require(type(scope) is TrainingGradeScope and _hex(successor_manifest_sha256))
+        original_manifest = native_manifest_sha256(
+            scope.turn, source_sha=scope.source_sha, case_sha256=scope.case_sha256,
+            rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
+            dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
+            route_generation=route_generation, blind_map_sha256=scope.blind_mapping_sha256(),
+            not_before=scope.not_before, authority=authority,
+        )
+        _require(original_manifest != successor_manifest_sha256)
+        grade = _supervisor_grade_for(
+            pilot, raw, witness=witness, scope=scope, authority=authority, artifacts=artifacts,
+            revalidate=revalidate, manifest_sha256=original_manifest, resume=True,
+        )
+    except (Denied, OSError, ValueError, RecursionError):
+        return Step.GRADE_REJECTED
+    # The ledger transaction checks the original document/USER and exact
+    # accepted receipt, pause and single winner before reserving new bytes.
+    return pilot.resume_after_verified_grade(
+        grade, native_manifest_sha256=successor_manifest_sha256,
+        original_manifest_sha256=original_manifest,
+        native_origin=(scope.document, scope.user_turn_ref),
     )

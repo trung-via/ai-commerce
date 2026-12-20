@@ -1,0 +1,15 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "training-native-admission",
+  "sources": [
+    "src/ai_commerce/learning/training_admission.py",
+    "src/ai_commerce/learning/training_native_send.py"
+  ],
+  "tests": [
+    "tests/test_training_admission.py",
+    "tests/test_training_native_send.py"
+  ],
+  "acs": ["TRAINING.V2.privately-authorized-native-one-shot"],
+  "consumers": ["src/ai_commerce/wakehub_runtime/runner.py"],
+  "contracts": []
+}

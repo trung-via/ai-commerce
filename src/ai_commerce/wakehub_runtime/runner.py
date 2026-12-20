@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from threading import Event as StopEvent, Thread
+from threading import Event as StopEvent, Lock, Thread
 import time
 from time import monotonic, monotonic_ns, sleep, time_ns
 from types import SimpleNamespace
@@ -18332,6 +18332,251 @@ def _observe_only_supervisor(config_path: Path | None, repository_root: Path, *,
 
 
 @dataclass(frozen=True, repr=False)
+class _TrainingRoundOffer:
+    """Pre-send data: no invented document or USER turn."""
+    turn: cdp_doorbell.TrainingDotReturn
+    message: str
+    case_sha256: str
+    rubric_sha256: str
+    baseline_slot: int
+    blind_map_nonce: str
+    not_before: int
+
+
+@dataclass(frozen=True, repr=False)
+class _TrainingGradeInput:
+    """Private producer output only. Neither bytes nor receipt imply authority."""
+    original_round_id: str
+    grade: bytes
+    artifacts: tuple[bytes, bytes]
+
+
+class _TrainingCompletionSlot:
+    """One immutable producer result, not an admission/grade or a queue.
+
+    The installed launcher never provisions it. The Supervisor arms it only
+    after this launch's proven original USER. A protected future producer
+    can supply one bounded result for that exact round. Reads never block on
+    the producer and no state is restored or recreated across launches.
+    """
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._round: str | None = None
+        self._result: _TrainingGradeInput | None = None
+        self._closed = False
+
+    def _after_original_user(self, round_id: str) -> bool:
+        with self._lock:
+            if self._closed or self._round is not None or not _chrome_digest(round_id):
+                return False
+            self._round = round_id
+            return True
+
+    def publish(self, result: _TrainingGradeInput) -> bool:
+        with self._lock:
+            if (self._closed or self._round is None or self._result is not None
+                    or type(result) is not _TrainingGradeInput or result.original_round_id != self._round
+                    or type(result.grade) is not bytes or not 0 < len(result.grade) <= 24576
+                    or type(result.artifacts) is not tuple or len(result.artifacts) != 2
+                    or not all(type(arm) is bytes and 0 < len(arm) <= 1024 * 1024
+                               for arm in result.artifacts)):
+                return False
+            self._result = result
+            return True
+
+    def _read(self) -> _TrainingGradeInput | None:
+        with self._lock:
+            return None if self._closed else self._result
+
+    def _close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._result = None
+
+
+@dataclass(frozen=True, repr=False)
+class _TrainingFirstSendJob:
+    """Process-local private plan and signature; contains no executable callback."""
+    pilot_id: str
+    rounds: tuple
+    offers: tuple[_TrainingRoundOffer, _TrainingRoundOffer]
+    grader: object
+    dot_url: str
+    grant: bytes
+
+
+def _admit_supervisor_training_first(
+    chrome: _SupervisorChrome, health: Result, job: _TrainingFirstSendJob,
+    enrollment, *, run: dict, repository_root: Path,
+    original_grade: _TrainingGradeInput | None = None,
+) -> Result:
+    """Attempt the exact first round, or one exact graded successor."""
+    from ai_commerce.learning.training_admission import (
+        TrainingLaunchBinding, TrainingOwnerEnrollment, verify_training_admission,
+    )
+    from ai_commerce.hostops_v3.contract import canonical
+    from ai_commerce.learning.training_grade import (
+        TrainingGradeScope, accept_supervisor_training_grade, native_manifest_sha256,
+        resume_supervisor_training_successor,
+    )
+    from ai_commerce.learning.training_pilot import Step, TrainingPilot
+    from ai_commerce.learning.training_v2 import TrainingLedger
+    from time import time as wall_time
+
+    runtime = chrome.runtime
+    registration = runtime.registration
+    evidence = registration.evidence_type
+    sender = chrome.sender
+    custody = chrome._operational_custody
+    context = sender.project_context
+    observer = sender.adapter
+    selection = runtime.project
+    _require(
+        type(job) is _TrainingFirstSendJob and type(enrollment) is TrainingOwnerEnrollment
+        and type(job.offers) is tuple and len(job.offers) == 2
+        and all(type(offer) is _TrainingRoundOffer for offer in job.offers)
+        and registration.project_only and selection is not None
+        and health.code == "CHROME_OWNED" and custody is not None
+        and context is not None and not chrome.hostops and not chrome.stop()
+        and runtime.chrome_lifecycle != "paused"
+        and type(observer) is LocalChromeDoorbellAdapter and not observer.allow_submit,
+        "TRAINING_ADMISSION_UNVERIFIED",
+    )
+    custody()
+    dot = cdp_doorbell._validate_dot_target_url(
+        job.dot_url, expected_sha256=cdp_doorbell._OWNER_DOT_URL_SHA256,
+    )
+    binding = replace(registration.binding, chat_url=job.dot_url)
+    launch = TrainingLaunchBinding(registration.source_sha, run.get("instance"),
+                                   runtime.principal, selection.account_id, binding.generation, dot)
+    _require(binding.route_id == "decision-project", "TRAINING_ADMISSION_UNVERIFIED")
+    ledger_path = runtime.path.parent / "training-v2.sqlite3"
+    _require(ledger_path.is_file(), "TRAINING_ADMISSION_UNCONFIGURED")
+    ledger = TrainingLedger(ledger_path)
+    payloads = []
+    manifests = []
+    deriving_successor = original_grade is not None
+    _require(not deriving_successor or (
+        type(original_grade) is _TrainingGradeInput
+        and type(original_grade.grade) is bytes and 0 < len(original_grade.grade) <= 24576
+        and type(original_grade.artifacts) is tuple and len(original_grade.artifacts) == 2
+        and all(type(arm) is bytes and 0 < len(arm) <= 1024 * 1024 for arm in original_grade.artifacts)
+    ), "TRAINING_ADMISSION_UNVERIFIED")
+    sending = 1 if deriving_successor else 0
+    for offer in job.offers:
+        _require(type(offer.turn) is cdp_doorbell.TrainingDotReturn
+                 and type(offer.message) is str and offer.message.isascii()
+                 and 0 < len(offer.message) <= 8192 and offer.turn.matches_request(offer.message)
+                 and type(offer.baseline_slot) is int and offer.baseline_slot in (0, 1)
+                 and _chrome_digest(offer.blind_map_nonce),
+                 "TRAINING_ADMISSION_UNVERIFIED")
+        payloads.append(bytes_digest(offer.message.encode("ascii")))
+        blind = bytes_digest(canonical(["TrainingBlindArmMapping.v1", offer.turn.round_id,
+                                        list(offer.turn.artifact_refs), offer.baseline_slot,
+                                        offer.blind_map_nonce]))
+        manifests.append(native_manifest_sha256(
+            offer.turn, source_sha=launch.source_sha, case_sha256=offer.case_sha256,
+            rubric_sha256=offer.rubric_sha256, payload_sha256=payloads[-1], dot_target_sha256=dot,
+            account_id=launch.account_id, route_generation=launch.route_generation,
+            blind_map_sha256=blind, not_before=offer.not_before, authority=job.grader,
+        ))
+    frozen_manifests = tuple(manifests)
+    verify_training_admission(job.grant, enrollment, launch, frozen_manifests, job.grader, now=int(wall_time()))
+    initial = chrome._lifecycle_snapshot()
+    _require(initial[0] == "OWNED" and not initial[2] and sender._matches_owner(initial, *context),
+             "TRAINING_ADMISSION_UNVERIFIED")
+    state, owned = sender._owner_snapshot()
+    _require(state == "OWNED", "TRAINING_ADMISSION_UNVERIFIED")
+    _, created = _owned_chrome_process(owned[4], owned[5])
+    native_created = _check_project_browser_generation(owned, created)
+
+    def guard() -> None:
+        _require(chrome._operational_custody is custody and sender.project_context == context
+                 and not chrome.stop() and runtime.chrome_lifecycle != "paused",
+                 "TRAINING_ADMISSION_UNVERIFIED")
+        custody()
+        live = chrome._lifecycle_snapshot()
+        _require(live[0] == "OWNED" and not live[2] and sender._matches_owner(live, *context)
+                 and sender._same_lifecycle(initial, live), "TRAINING_ADMISSION_UNVERIFIED")
+        state_now, owned_now = sender._owner_snapshot()
+        _require(state_now == "OWNED" and _same_project_browser(owned, owned_now),
+                 "TRAINING_ADMISSION_UNVERIFIED")
+        _check_project_browser_generation(owned_now, created, native_created=native_created)
+
+    with _private_access(ledger_path, repository_root) as (owner, _):
+        _require(owner == runtime.principal and _private_identity(ledger_path) == owner,
+                 "TRAINING_ADMISSION_UNVERIFIED")
+
+        def dispatch(request) -> None:
+            """No arbitrary sender crosses the protected composition."""
+            from ai_commerce.learning.training_native_send import send_first_reserved_training
+            send_first_reserved_training(
+                ledger=ledger, request=request, offer=job.offers[sending], manifest=manifests[sending],
+                payload=payloads[sending], dot=dot, url=job.dot_url, binding=binding, account_id=launch.account_id,
+                inventory=observer.inventory, guard=guard,
+                revalidate_grant=lambda: verify_training_admission(
+                    job.grant, enrollment, launch, frozen_manifests, job.grader, now=int(wall_time()),
+                ),
+            )
+
+        pilot = TrainingPilot(ledger, pilot_id=job.pilot_id, rounds=job.rounds, send=dispatch)
+        _require(pilot.first_request.round_id == job.offers[0].turn.round_id
+                 and job.offers[1].turn.round_id != pilot.first_request.round_id
+                 and pilot.request_for_round(job.offers[1].turn.round_id) is not None,
+                 "TRAINING_ADMISSION_UNVERIFIED")
+        guard()
+        if not deriving_successor:
+            result = pilot.start(native_manifest_sha256=manifests[0])
+        else:
+            original = job.offers[0]
+            row = ledger.native_custody(original.turn.round_id)
+            _require(original_grade.original_round_id == original.turn.round_id
+                     and row is not None and row.manifest_sha256 == manifests[0]
+                     and row.fence == 3 and row.document is not None and row.user_ref is not None,
+                     "TRAINING_RETURN_RESERVATION_UNVERIFIED")
+            original_scope = TrainingGradeScope(
+                original.turn, launch.source_sha, original.rubric_sha256, original.case_sha256,
+                original.baseline_slot, original.blind_map_nonce, payloads[0], dot,
+                launch.account_id, row.document, row.user_ref, original.not_before,
+            )
+            readback = _TrainingReturnJob(pilot, original_scope, job.grader, job.dot_url,
+                                          original.message, launch.route_generation, row.prior_refs,
+                                          original_grade.grade, original_grade.artifacts)
+            observed = _observe_supervisor_training_grade(chrome, health, readback)
+            if type(observed) is Result:
+                return observed
+            witness, read_guard, observed_manifest = observed
+            _require(observed_manifest == manifests[0], "TRAINING_RETURN_RESERVATION_UNVERIFIED")
+
+            def revalidate_grade_and_grant():
+                guard()
+                read_guard()
+                verify_training_admission(job.grant, enrollment, launch, frozen_manifests,
+                                          job.grader, now=int(wall_time()))
+
+            # Grade-only acceptance never dispatches; only the exact accepted
+            # receipt may separately reserve the independently frozen second round.
+            accepted = accept_supervisor_training_grade(
+                pilot, original_grade.grade, witness=witness, scope=original_scope,
+                authority=job.grader, artifacts=original_grade.artifacts,
+                revalidate=revalidate_grade_and_grant, manifest_sha256=manifests[0],
+            )
+            _require(accepted in (Step.GRADE_ACCEPTED, Step.GRADE_REJECTED),
+                     "TRAINING_RETURN_GRADE_REJECTED")
+            result = resume_supervisor_training_successor(
+                pilot, original_grade.grade, witness=witness, scope=original_scope,
+                authority=job.grader, artifacts=original_grade.artifacts,
+                revalidate=revalidate_grade_and_grant, route_generation=launch.route_generation,
+                successor_manifest_sha256=manifests[1],
+            )
+    if result is Step.AWAITING_GRADE:
+        return Result("UI_TURN_OBSERVED", "TRAINING_NATIVE_USER_OBSERVED", evidence)
+    if result is Step.UNKNOWN_EFFECT:
+        return Result("UNKNOWN_EFFECT", "TRAINING_NATIVE_RECONCILE_REQUIRED", evidence)
+    return Result("HOLD", "TRAINING_NATIVE_NOT_ADMITTED", evidence)
+
+
+@dataclass(frozen=True, repr=False)
 class _TrainingReturnJob:
     """Frozen, process-local input from the trusted host composition only.
 
@@ -18359,14 +18604,13 @@ _TRAINING_READBACK_TRANSIENT = frozenset({
 })
 
 
-def _reconcile_supervisor_training_return(
+def _observe_supervisor_training_grade(
     chrome: _SupervisorChrome, health: Result, job: _TrainingReturnJob,
-) -> Result:
+) -> Result | tuple:
     from ai_commerce.learning.training_grade import (
-        TrainingGradeAuthority, TrainingGradeScope, accept_supervisor_training_grade,
-        native_manifest_sha256,
+        TrainingGradeAuthority, TrainingGradeScope, native_manifest_sha256,
     )
-    from ai_commerce.learning.training_pilot import Step, TrainingPilot
+    from ai_commerce.learning.training_pilot import TrainingPilot
 
     runtime = chrome.runtime
     registration = runtime.registration
@@ -18447,8 +18691,22 @@ def _reconcile_supervisor_training_return(
         return Result("WAIT", outcome.code, evidence)
     if outcome.code != _UI_TURN_RECONCILED or outcome.staged or outcome.assistant_training is None:
         return Result("HOLD", "TRAINING_RETURN_NOT_OBSERVED", evidence)
+    return outcome.assistant_training, revalidate, manifest
+
+
+def _reconcile_supervisor_training_return(
+    chrome: _SupervisorChrome, health: Result, job: _TrainingReturnJob,
+) -> Result:
+    from ai_commerce.learning.training_grade import accept_supervisor_training_grade
+    from ai_commerce.learning.training_pilot import Step
+
+    observed = _observe_supervisor_training_grade(chrome, health, job)
+    if type(observed) is Result:
+        return observed
+    witness, revalidate, manifest = observed
+    evidence = chrome.runtime.registration.evidence_type
     step = accept_supervisor_training_grade(
-        job.pilot, job.grade, witness=outcome.assistant_training, scope=scope,
+        job.pilot, job.grade, witness=witness, scope=job.scope,
         authority=job.grader, artifacts=job.artifacts, revalidate=revalidate, manifest_sha256=manifest,
     )
     if step is not Step.GRADE_ACCEPTED:
@@ -18461,7 +18719,10 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                    max_backoff_seconds: int = 300, on_health: Callable[[str], None] | None = None,
                    observe_only: bool = False, _deployment: dict | None = None,
                    _startup_receipt: Callable[[str, str], None] | None = None,
-                   _training_return_job: _TrainingReturnJob | None = None) -> Result:
+                   _training_return_job: _TrainingReturnJob | None = None,
+                   _training_first_job: _TrainingFirstSendJob | None = None,
+                   _training_owner_enrollment=None,
+                   _training_completion: _TrainingCompletionSlot | None = None) -> Result:
     """One Chrome health tick and at most one due source per iteration.
 
     max_ticks counts iterations, including health-only ticks while sources wait.
@@ -18484,6 +18745,11 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     issue_config_seen = False
     issue_config_scope = None
     training_done = False
+    training_stage = "FIRST"
+    training_completion_limit = None
+    training_successor_due = None
+    training_successor_deadline = None
+    training_successor_reads = 0
     training_attempts = 0
     training_due = float("-inf")
     training_deadline = None
@@ -18585,6 +18851,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         nonlocal chrome_retry, next_source_at, wake_at, tick_startup_reported, observation_pin, liveness_published
         nonlocal issue_config_seen, issue_config_scope
         nonlocal training_done, training_attempts, training_due, training_deadline, training_yield
+        nonlocal training_stage, training_completion_limit, training_successor_due
+        nonlocal training_successor_deadline, training_successor_reads
         chrome_context = None
         if _deployment is None:
             runtime = _read_runtime_config(config_path, repository_root)
@@ -18726,6 +18994,73 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         publish_health(chrome.code)
         if stop.is_set():
             return chrome
+
+        # One private original and one independent continuation on this exact
+        # launch. The installed launcher supplies no job, enrollment or slot.
+        native_training_ready = (
+            type(_training_first_job) is _TrainingFirstSendJob
+            and _training_owner_enrollment is not None
+            and type(_training_completion) is _TrainingCompletionSlot
+            and deployment_bound and operational_scope is not None
+            and _deployment.get("source_sha") == runtime.registration.source_sha
+            and chrome_context is not None and chrome_context._operational_custody is not None
+            and runtime.chrome_lifecycle != "paused" and chrome.code == "CHROME_OWNED"
+        )
+        if native_training_ready and training_stage == "FIRST":
+            training_stage = "DONE"  # also on HOLD/UNKNOWN, never retry first
+            first = _registered_result(lambda: _admit_supervisor_training_first(
+                chrome_context, chrome, _training_first_job, _training_owner_enrollment,
+                run=live_run, repository_root=repository_root,
+            ))
+            if (first.status, first.code) == ("UI_TURN_OBSERVED", "TRAINING_NATIVE_USER_OBSERVED"):
+                # The source-owned sender reported its durable, exact USER
+                # witness. Only now may the producer supply a result.
+                if _training_completion._after_original_user(_training_first_job.offers[0].turn.round_id):
+                    training_stage = "AWAITING_GRADE"
+                    training_completion_limit = monotonic() + 3600
+                else:
+                    _training_completion._close()
+            else:
+                _training_completion._close()
+            return SupervisorTickResult(first.status, first.code, first.evidence_type,
+                                        False, chrome_health=chrome.code)
+
+        if native_training_ready and training_stage == "AWAITING_GRADE":
+            now = monotonic()
+            if now >= training_completion_limit:
+                training_stage = "DONE"
+                _training_completion._close()
+            elif training_successor_due is None or now >= training_successor_due:
+                original = _training_completion._read()
+                if original is not None:
+                    if training_successor_deadline is None:
+                        training_successor_deadline = min(now + _TRAINING_READBACK_WINDOW,
+                                                          training_completion_limit)
+                    if now >= training_successor_deadline:
+                        second = Result("HOLD", "TRAINING_RETURN_READBACK_EXHAUSTED",
+                                        runtime.registration.evidence_type)
+                    else:
+                        training_successor_reads += 1
+                        second = _registered_result(lambda: _admit_supervisor_training_first(
+                            chrome_context, chrome, _training_first_job, _training_owner_enrollment,
+                            run=live_run, repository_root=repository_root, original_grade=original,
+                        ))
+                        if (
+                            second.status == "WAIT" and second.code in _TRAINING_READBACK_TRANSIENT
+                            and training_successor_reads < _TRAINING_READBACK_ATTEMPTS
+                            and monotonic() < training_successor_deadline
+                        ):
+                            # A retry is allowed only for exact-document readback
+                            # prior to successor reservation. Yield normal work.
+                            training_successor_due = min(monotonic() + _TRAINING_READBACK_COOLDOWN,
+                                                         training_successor_deadline)
+                            wake_at = min(wake_at, training_successor_due)
+                            return SupervisorTickResult(second.status, second.code, second.evidence_type,
+                                                        False, chrome_health=chrome.code)
+                    training_stage = "DONE"
+                    _training_completion._close()
+                    return SupervisorTickResult(second.status, second.code, second.evidence_type,
+                                                False, chrome_health=chrome.code)
 
         training_ready = (_training_return_job is not None and not training_done
                           and deployment_bound and operational_scope is not None
@@ -18879,9 +19214,13 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             clear_health()
         return result
 
-    outcome = supervise(tick, stop=stop, max_ticks=max_ticks, idle_seconds=idle_seconds,
-                        max_backoff_seconds=max_backoff_seconds, on_health=on_health,
-                        _wait_after_tick=lambda: max(0.0, wake_at - monotonic()), _on_slot_exit=clear_health)
+    try:
+        outcome = supervise(tick, stop=stop, max_ticks=max_ticks, idle_seconds=idle_seconds,
+                            max_backoff_seconds=max_backoff_seconds, on_health=on_health,
+                            _wait_after_tick=lambda: max(0.0, wake_at - monotonic()), _on_slot_exit=clear_health)
+    finally:
+        if type(_training_completion) is _TrainingCompletionSlot:
+            _training_completion._close()
     if not first_health_published and outcome.code in ("SUPERVISOR_ACTIVE", "SUPERVISOR_SLOT_UNAVAILABLE"):
         _report_startup_stage(
             _startup_receipt, "FIRST_HEALTH",

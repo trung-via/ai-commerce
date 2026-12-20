@@ -12,8 +12,35 @@ from ai_commerce.remote import cdp_doorbell as doorbell
 from ai_commerce.remote.conversation_binding import ResolvedBinding
 
 
-@pytest.mark.parametrize("supervisor", [False, True])
-def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor):
+# Transitive fixtures for the separate real protected Scheduler invocation.
+from test_wakehub_runtime import (composition, ingress, native_ingress, r3a_ingress,
+                                 supervisor, synthetic_project_activation)
+
+
+@pytest.mark.parametrize("supervisor_mode", [False, True])
+def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, request):
+    import subprocess
+    from shutil import which
+    from pathlib import Path
+
+    genuine_dot_ui = doorbell.LocalChromeDoorbellAdapter.dot_decision_ui
+    genuine_run = subprocess.run
+    protected = request.getfixturevalue("synthetic_project_activation") if supervisor_mode else None
+    if protected is not None:
+        task_fixture_run = subprocess.run
+        test_ssh = str(Path(which("ssh-keygen")).resolve()) if which("ssh-keygen") else None
+
+        def ssh_or_task_fixture(argv, *args, **kwargs):
+            # Only the exact fixture OpenSSH binary runs; all synthetic
+            # Windows task commands stay intercepted by their own fixture.
+            if type(argv) is list and argv[0] == test_ssh:
+                return genuine_run(argv, *args, **kwargs)
+            return task_fixture_run(argv, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", ssh_or_task_fixture)
+        # Restore the real decoder from the activation fixture's fail-fast
+        # sentinel so the existing synthetic document read can exercise it.
+        monkeypatch.setattr(doorbell.LocalChromeDoorbellAdapter, "dot_decision_ui", genuine_dot_ui)
     ledger = TrainingLedger(tmp_path / "training.sqlite")
     ledger.set_paused(False)
     sent = []
@@ -72,12 +99,12 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor):
     text = json.dumps(payload)
     _assert_native_training_grade_roundtrip(
         monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness,
-        supervisor, args, arm_bytes, adapter, browser,
+        supervisor_mode, args, arm_bytes, adapter, browser, protected=protected,
     )
 
 
 def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness,
-                                            supervisor, args, arm_bytes, adapter, browser):
+                                            supervisor, args, arm_bytes, adapter, browser, *, protected=None):
     import base64
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
@@ -92,7 +119,7 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
     from ai_commerce.learning import training_grade
     from ai_commerce.learning.training_grade import (
         GRADE_NAMESPACE, TrainingGradeAuthority, TrainingGradeScope, accept_signed_dot_grade,
-        native_manifest_sha256,
+        native_manifest_sha256, resume_supervisor_training_successor,
     )
     from ai_commerce.learning.training_pilot import Step
 
@@ -104,7 +131,7 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
     now = int(time.time())
     request = pilot.first_request
     scope = TrainingGradeScope(
-        turn=witness.expected, source_sha="7" * 40, rubric_sha256="9" * 64, case_sha256="8" * 64,
+        turn=witness.expected, source_sha=(protected.registration.source_sha if protected else "7" * 40), rubric_sha256="9" * 64, case_sha256="8" * 64,
         baseline_slot=1, blind_map_nonce="2" * 64, payload_sha256=witness.payload_sha256,
         dot_target_sha256=witness.dot_target_sha256, account_id=witness.account_id,
         document=witness.document, user_turn_ref=witness.turn_ref, not_before=now - 5,
@@ -144,6 +171,12 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
             not_before=scope.not_before, authority=authority,
         )
         assert pilot.start(native_manifest_sha256=attempt if supervisor else None) is Step.AWAITING_GRADE
+        if supervisor:
+            custody = dict(round_id=request.round_id, manifest_sha256=attempt)
+            assert ledger.fence_native_open(**custody)
+            assert ledger.fence_native_stage(**custody, document=scope.document, prior_refs=args["prior_refs"])
+            assert ledger.fence_native_click(**custody, document=scope.document)
+            assert ledger.record_native_user(**custody, document=scope.document, user_ref=scope.user_turn_ref)
 
         def signed(value=grade, *, path=key, namespace=GRADE_NAMESPACE):
             signature = subprocess.run([str(exe), "-Y", "sign", "-n", namespace, "-f", str(path)],
@@ -156,6 +189,11 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
             } | overrides))
 
         original = signed()
+        if supervisor:
+            _assert_dormant_signed_successor(
+                monkeypatch, tmp_path, scope, args, witness, grade, arm_bytes,
+                authority, unrelated, signed, original, pilot, protected,
+            )
         assert accept(original, resume=True) is Step.NOT_ADMITTED
         assert accept(witness.assistant_bytes) is Step.GRADE_REJECTED
         assert accept(original, witness=replace(witness)) is Step.GRADE_REJECTED
@@ -299,8 +337,187 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
             # resume to dispatch an unbound successor.
             assert resumed == [Step.NOT_ADMITTED] * 3
             assert [item.case_ref for item in sent] == ["case-one"]
+            def resume_native(raw=original, **overrides):
+                return resume_supervisor_training_successor(pilot, raw, **({
+                    "witness": witness, "scope": scope, "authority": authority,
+                    "artifacts": arm_bytes, "revalidate": lambda: None,
+                    "route_generation": 1, "successor_manifest_sha256": "f" * 64,
+                } | overrides))
+            assert resume_native(artifacts=arm_bytes[::-1]) is Step.GRADE_REJECTED
+            assert resume_native(alternate, witness=alternate_witness) is Step.NOT_ADMITTED
+            assert resume_native(route_generation=2) is Step.NOT_ADMITTED
+            assert resume_native(successor_manifest_sha256=attempt) is Step.GRADE_REJECTED
+            ledger.set_paused(True)
+            assert resume_native() is Step.NOT_ADMITTED
+            ledger.set_paused(False)
+            with ThreadPoolExecutor(4) as pool:
+                native = list(pool.map(lambda _: resume_native(), range(8)))
+            assert native.count(Step.AWAITING_GRADE) == 1
+            assert native.count(Step.NOT_ADMITTED) == 7
+            assert [item.case_ref for item in sent] == ["case-one", "case-two"]
+            assert ledger.native_manifest(sent[1].round_id) == "f" * 64
+            assert resume_native(successor_manifest_sha256="0" * 64) is Step.NOT_ADMITTED
         else:
             assert resumed.count(Step.AWAITING_GRADE) == 1
             assert resumed.count(Step.NOT_ADMITTED) == 2
             assert [item.case_ref for item in sent] == ["case-one", "case-two"]
         assert accept(original) is Step.GRADE_REJECTED
+
+
+def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness, grade,
+                                       arm_bytes, authority, owner_key, signed, independent, original_pilot,
+                                       protected):
+    """Real signatures + ledger + protected consumer, no native launch, CDP or send."""
+    from contextlib import nullcontext
+
+    from ai_commerce.hostops_v3.contract import canonical
+    from ai_commerce.learning import training_native_send
+    from ai_commerce.learning.training_admission import TrainingOwnerEnrollment
+    from ai_commerce.learning.training_grade import native_manifest_sha256
+    from ai_commerce.wakehub_runtime import runner as r
+
+    source = scope.source_sha
+    route = args["binding"].generation
+    owner = "training-owner-fixture"
+    assert protected is not None and protected.activate() == r._PROJECT_ACTIVATED
+    config = protected.config
+    configured = json.loads(config.read_text())
+    configured[r._PROJECT_WAKE]["account_id"] = scope.account_id
+    config.write_text(json.dumps(configured))
+    runtime = r._read_runtime_config(config, protected.root)
+    sid = runtime.principal
+    instance = "87654321-1234-abcd-4321-0123456789ab"
+    pin_hash, _ = r._deployment_config(config, protected.root, protected.owner)
+    deployment = dict(source_sha=source, source_digest="a" * 64, config_digest=pin_hash,
+                      desktop=protected.desktop, session=protected.owner[1], sid=sid, config=str(config),
+                      nonce="a" * 32, comment=23, instance=instance)
+    protected.deployment["Run"] = json.dumps(deployment)
+    pub = owner_key.with_suffix(".pub").read_text().split()[:2]
+    pin = tmp_path / "owner-admission-signers"
+    pin.write_bytes((" ".join([owner, *pub]) + "\n").encode("ascii"))
+    enrolled = TrainingOwnerEnrollment(owner, pin, hashlib.sha256(pin.read_bytes()).hexdigest(),
+                                        authority.ssh_keygen, authority.ssh_keygen_sha256,
+                                        authority.principal, authority.allowed_signers_sha256)
+    ledger = TrainingLedger(config.parent / "training-v2.sqlite3")
+    ledger.set_paused(False)
+    frozen_rounds = original_pilot._rounds
+    fresh_pilot = TrainingPilot(ledger, pilot_id="private-trial", rounds=frozen_rounds, send=lambda _: None)
+    assert fresh_pilot.first_request.round_id == scope.turn.round_id
+    next_round = fresh_pilot._requests[1].round_id
+    second = doorbell.TrainingDotReturn("6" * 64, "5" * 64, next_round, ("4" * 64, "3" * 64))
+    offers = (
+        r._TrainingRoundOffer(scope.turn, args["message"], scope.case_sha256, scope.rubric_sha256,
+                              scope.baseline_slot, scope.blind_map_nonce, scope.not_before),
+        r._TrainingRoundOffer(second, second.request_manifest() + "\nSecond test", "3" * 64, "4" * 64,
+                              0, "1" * 64, scope.not_before),
+    )
+    manifests = tuple(native_manifest_sha256(
+        offer.turn, source_sha=source, case_sha256=offer.case_sha256,
+        rubric_sha256=offer.rubric_sha256, payload_sha256=hashlib.sha256(offer.message.encode()).hexdigest(),
+        dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id, route_generation=route,
+        blind_map_sha256=hashlib.sha256(canonical(["TrainingBlindArmMapping.v1", offer.turn.round_id,
+                            list(offer.turn.artifact_refs), offer.baseline_slot, offer.blind_map_nonce])).hexdigest(),
+        not_before=offer.not_before, authority=authority,
+    ) for offer in offers)
+    body = dict(schema="TrainingNativeOwnerAdmission.v1", owner_principal=owner,
+                issued_at=grade["issued_at"], expires_at=grade["expires_at"], binding={
+                    "source_sha": source, "launch_instance": instance, "windows_sid": sid,
+                    "account_id": scope.account_id, "route_id": "decision-project",
+                    "route_generation": route, "dot_target_sha256": scope.dot_target_sha256,
+                    "manifests": list(manifests), "grader_principal": authority.principal,
+                    "grader_policy_sha256": authority.allowed_signers_sha256,
+                })
+    grant = signed(body, path=owner_key, namespace="training-v2-owner-admission@ai-commerce")
+    job = r._TrainingFirstSendJob("private-trial", frozen_rounds, offers, authority, args["dot_url"], grant)
+    native = (None, None, None, None, (), "")
+    samples = []
+    instances = []
+    attempts = []
+
+    def synthetic_send(**params):
+        request, manifest = params["request"], params["manifest"]
+        offset = len(attempts)
+        assert offset < 2 and manifest == manifests[offset]
+        assert params["offer"] is offers[offset]
+        assert request.round_id == offers[offset].turn.round_id
+        assert ledger.native_manifest(request.round_id) == manifest
+        params["guard"]()
+        params["revalidate_grant"]()
+        exact = dict(round_id=request.round_id, manifest_sha256=manifest)
+        doc = scope.document if offset == 0 else "a" * 64
+        user_ref = scope.user_turn_ref if offset == 0 else "Sentinel_" + "f" * 32
+        assert ledger.fence_native_open(**exact)
+        assert ledger.fence_native_stage(**exact, document=doc, prior_refs=args["prior_refs"])
+        assert ledger.fence_native_click(**exact, document=doc)
+        assert ledger.record_native_user(**exact, document=doc, user_ref=user_ref)
+        attempts.append(request.case_ref)
+
+    def exact_observe(_chrome, _health, received):
+        assert received.scope == scope and received.dot_url == args["dot_url"]
+        assert received.prior_refs == args["prior_refs"]
+        return witness, lambda: None, manifests[0]
+
+    with monkeypatch.context() as fake:
+        from contextlib import contextmanager
+        slots = set()
+        completion = r._TrainingCompletionSlot()
+        exact_grade = r._TrainingGradeInput(scope.turn.round_id, independent, arm_bytes)
+        wrong_grade = r._TrainingGradeInput(next_round, independent, arm_bytes)
+        assert not completion.publish(exact_grade)
+
+        @contextmanager
+        def slot(name=r._SUPERVISOR_MUTEX):
+            assert name not in slots
+            slots.add(name)
+            try:
+                yield
+            finally:
+                slots.remove(name)
+
+        original_compose = r._compose_supervisor_chrome
+        def compose(runtime, stopped, **kwargs):
+            chrome = original_compose(runtime, stopped, **kwargs)
+            fake.setattr(chrome.sender, "_owner_snapshot", lambda: ("OWNED", native))
+            fake.setattr(chrome.sender, "_matches_owner", lambda *args: True)
+            fake.setattr(chrome.sender, "_same_lifecycle", lambda *args: True)
+            fake.setattr(chrome, "_lifecycle_snapshot", lambda: ("OWNED", None, False))
+            return chrome
+
+        def ordinary(chrome, health):
+            # Arrives strictly between Supervisor ticks, while holding the
+            # same protected launch. No first proof -> slot cannot be armed.
+            assert r._SUPERVISOR_TICK_MUTEX in slots
+            if attempts == ["case-one"] and samples == []:
+                assert not completion.publish(wrong_grade)
+                assert completion.publish(exact_grade)
+                assert not completion.publish(exact_grade)
+                samples.append("producer")
+            return r.Result("HOLD", "PROJECT_DECISION_WAITING", health.evidence_type)
+
+        def validate_launch(*args, **kwargs):
+            actual = r._decode_unique(protected.deployment["Run"])
+            assert actual["instance"] == instance and r._SUPERVISOR_TICK_MUTEX in slots
+            instances.append(actual["instance"])
+            return synthetic_send(**kwargs)
+
+        fake.setattr(r, "_supervisor_slot", slot)
+        fake.setattr(r, "_deployment_health", lambda *a, **k: (lambda *a, **k: None, lambda *a: None))
+        fake.setattr(r, "_compose_supervisor_chrome", compose)
+        fake.setattr(r._SupervisorChrome, "run_once", lambda c, **_: r.Result(
+            "HOLD", "CHROME_OWNED", c.runtime.registration.evidence_type,
+        ))
+        fake.setattr(r, "_run_project_wake", ordinary)
+        fake.setattr(r, "_private_identity", lambda *args: sid)
+        fake.setattr(r, "_owned_chrome_process", lambda *args: ("generation", 10))
+        fake.setattr(r, "_check_project_browser_generation", lambda *args, **kw: 10)
+        fake.setattr(r, "_same_project_browser", lambda *args: True)
+        fake.setattr(r, "_observe_supervisor_training_grade", exact_observe)
+        fake.setattr(training_native_send, "send_first_reserved_training", validate_launch)
+        r.run_supervisor(config, protected.root, max_ticks=5, idle_seconds=1, _deployment=deployment,
+                         _training_first_job=job, _training_owner_enrollment=enrolled,
+                         _training_completion=completion)
+        assert samples == ["producer"]
+        assert attempts == ["case-one", "case-two"]
+        assert instances == [instance, instance]
+        assert ledger.active() == next_round
+        assert completion._read() is None and not completion.publish(exact_grade)

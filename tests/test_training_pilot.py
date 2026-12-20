@@ -151,12 +151,19 @@ def test_native_binding_precedes_both_sends_and_cannot_be_replayed(tmp_path):
     path = tmp_path / "training.sqlite"
     ledger = TrainingLedger(path)
     sent = []
-    first, second = "a" * 64, "b" * 64
+    first, second, document = "a" * 64, "b" * 64, "e" * 64
+    user, prior = "Sentinel_new", "Sentinel_prior"
 
     def send(request):
         # Read through a fresh, read-only connection: the reservation already
         # survived the transaction before the browser transport may be called.
         sent.append((request, TrainingLedger(path).native_manifest(request.round_id)))
+        if request.case_ref == "case-a":
+            key = {"round_id": request.round_id, "manifest_sha256": first}
+            assert ledger.fence_native_open(**key)
+            assert ledger.fence_native_stage(**key, document=document, prior_refs=(prior,))
+            assert ledger.fence_native_click(**key, document=document)
+            assert ledger.record_native_user(**key, document=document, user_ref=user)
         raise TimeoutError
 
     pilot = TrainingPilot(ledger, pilot_id="p1", rounds=ROUNDS, send=send)
@@ -183,9 +190,16 @@ def test_native_binding_precedes_both_sends_and_cannot_be_replayed(tmp_path):
     reopened.set_paused(True)
     assert restored.resume_after_verified_grade(grade, native_manifest_sha256=second) is Step.NOT_ADMITTED
     reopened.set_paused(False)
+    assert restored.resume_after_verified_grade(grade, native_manifest_sha256=second) is Step.NOT_ADMITTED
+    origin = {"original_manifest_sha256": first, "native_origin": (document, user)}
+    assert restored.resume_after_verified_grade(
+        grade, native_manifest_sha256=second, **(origin | {"native_origin": (document, prior)})
+    ) is Step.NOT_ADMITTED
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(
-            lambda _: restored.resume_after_verified_grade(grade, native_manifest_sha256=second),
+            lambda _: restored.resume_after_verified_grade(
+                grade, native_manifest_sha256=second, **origin,
+            ),
             range(8),
         ))
     assert results.count(Step.UNKNOWN_EFFECT) == 1
