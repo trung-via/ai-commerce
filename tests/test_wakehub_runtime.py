@@ -21209,7 +21209,8 @@ def test_a03_source_admission_reuses_project_journal_and_proves_custody(project_
     assert r._frozen_project_notification_kind(demand, packet) is None
     from ai_commerce.production_orchestration import a03_brain_request
     monkeypatch.setattr(r, "_read_a03_brain_standing_policy", lambda _: policy)
-    runtime = SimpleNamespace(registration=f.registration, raw={r._PRODUCTION_RESEARCH_CONFIG: dict(
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    runtime = SimpleNamespace(registration=f.registration, project=selection, raw={r._PRODUCTION_RESEARCH_CONFIG: dict(
         state_dir="protected-product-root", a10_state_dir="protected-a10-root", authorization_ref="owner-bound",
     )})
     observed = []
@@ -21218,6 +21219,21 @@ def test_a03_source_admission_reuses_project_journal_and_proves_custody(project_
     with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
         assert r._reopen_project_a03_brain_demand(txn, runtime, demand) == (policy, a10_sha, task)
         assert observed[0]["a10_request_sha256"] == a10_sha
+        frozen = r._project_packet(txn, demand)
+        assert frozen is not None
+        bound = r._project_a03_brain_request(txn, runtime, frozen)
+        assert bound.expected.request_sha256 == task.request_sha256
+        assert bound.expected.reservation_id == r._ProjectReservation.id_for(frozen, selection)
+        assert bound.expected.matches_request(bound.canonical_bytes.decode("ascii"))
+        assert r._project_wake_preview(txn.connection, f.registration, frozen) is None
+        saved = r._ProjectReservation(selection, "PRE_SEND", payload_sha256=bound.payload_sha256,
+                                      dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256)
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_TYPED_REQUEST_REQUIRED$"):
+            r._project_request(txn.connection, f.registration, frozen, saved)
+        r._write_project_wake(txn, frozen, saved, start=True, create_table=True)
+        assert r._project_a03_brain_request(txn, runtime, frozen, saved) == bound
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_SCOPE_CHANGED$"):
+            r._project_a03_brain_request(txn, runtime, frozen, replace(saved, payload_sha256="0" * 64))
         monkeypatch.setattr(a03_brain_request, "discover_a03_brain_intakes",
                             lambda **_: ((a10_sha, replace(task, brief_sha256="7" * 64)),))
         with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_SCOPE_CHANGED$"):

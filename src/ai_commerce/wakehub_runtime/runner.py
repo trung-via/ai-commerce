@@ -11712,6 +11712,51 @@ def _reopen_project_a03_brain_demand(txn: _SQLiteTransaction, runtime: _RuntimeC
     return policy, a10_sha, task
 
 
+@dataclass(frozen=True, repr=False)
+class _A03BrainWakePayload:
+    expected: cdp_doorbell.A03BrainDotReturn
+    canonical_bytes: bytes
+    policy: _A03BrainStandingPolicy
+
+    @property
+    def payload_sha256(self) -> str:
+        return bytes_digest(self.canonical_bytes)
+
+
+def _project_a03_brain_request(txn: _SQLiteTransaction, runtime: _RuntimeConfig,
+                               packet: ContinuityPacket, saved: _ProjectReservation | None = None
+                               ) -> _A03BrainWakePayload:
+    """Render the private typed request from current owner evidence, not a generic preview."""
+    from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
+
+    journal, db, registration = txn.journal, txn.connection, txn.registration
+    selection = runtime.project
+    _require(selection is not None and selection.direct_project and registration == runtime.registration,
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    demand = journal._read_decision_demand(db, packet.decision_id)
+    _require(demand is not None and demand.execution_id == packet.execution_id
+             and journal._current_decision_revision(db, demand.obligation_key) == demand.decision_id,
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    if saved is None:
+        _require(_project_packet(txn, demand) == packet, "A03_BRAIN_SOURCE_INVALID")
+    else:
+        _require(saved.selection == selection and saved._withdrawn_scope is None
+                 and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+                 and saved.chat_url is None
+                 and journal._read_continuity_packet(db, packet.packet_id) == packet,
+                 "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+        row = db.execute("SELECT record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+                         (demand.decision_id, packet.packet_id)).fetchone()
+        _require(row is not None and row[0] == saved.record(), "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    policy, _, task = _reopen_project_a03_brain_demand(txn, runtime, demand)
+    reservation_id = _ProjectReservation.id_for(packet, selection)
+    expected = cdp_doorbell.A03BrainDotReturn(task.request_sha256, reservation_id, task.to_dict()["correlation_id"])
+    result = _A03BrainWakePayload(expected, render_a03_brain_dot_carrier(task, reservation_id), policy)
+    if saved is not None:
+        _require(saved.payload_sha256 == result.payload_sha256, "PROJECT_PAYLOAD_CHANGED")
+    return result
+
+
 def _stage_project_a03_brain(chrome: _SupervisorChrome) -> Result:
     """Stage only owner-admitted A03 intakes. This path never reserves or sends."""
     runtime = chrome.runtime
@@ -13470,6 +13515,8 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
 
 def _project_request(db, registration: Registration, packet: ContinuityPacket,
                      saved: _ProjectReservation, *, mismatch_code: str = "PROJECT_PAYLOAD_CHANGED") -> _ProjectDoorbell:
+    _require(_decode_unique(packet.context).get("decision", {}).get("obligation") != _A03_BRAIN_OBLIGATION,
+             "A03_BRAIN_TYPED_REQUEST_REQUIRED")
     url = (saved.chat_url if saved.payload_sha256 is None and saved.chat_url is not None
            else saved.selection.project_url)
     binding = replace(registration.binding, chat_url=url)
