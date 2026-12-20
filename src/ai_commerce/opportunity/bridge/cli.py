@@ -308,6 +308,7 @@ def _dispatch_a03(args) -> dict:
                 "status": "BLOCKED", "reason": None, "producer_status": None,
                 "accepted_consumer": None, "completed": None, "event": None}
     resume = args.opportunity_operation == "resume-a03"
+    owner = None
     try:
         require(args.handoff_grant is not None, "LOCAL_AUTHORIZATION_REQUIRED")
         grant = LocalAuthorization.from_dict(_json(args.handoff_grant, limit=MAX_JOB_BYTES))
@@ -334,11 +335,14 @@ def _dispatch_a03(args) -> dict:
             if downstream is None:
                 status = {"WAIT": "HOLD", "FAIL": "BLOCKED"}.get(producer["status"], "NOT_DISPATCHED")
                 return {**response, "status": status, "reason": producer["reason"]}
-    except OpportunityError as exc:
-        return {**response, "reason": exc.code}
-    except OrchestrationError as exc:
-        return {**response, "reason": str(exc)}
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    except (OpportunityError, OrchestrationError, OSError) as exc:
+        issue = owner._a03_readback_issue(exc) if resume and owner is not None else None
+        if issue is not None:
+            return {**response, "status": "UNKNOWN", "reason": issue}
+        reason = exc.code if isinstance(exc, OpportunityError) else (
+            str(exc) if isinstance(exc, OrchestrationError) else "HANDOFF_INPUT_OR_STORAGE_INVALID")
+        return {**response, "reason": reason}
+    except (ValueError, TypeError, KeyError, RecursionError):
         return {**response, "reason": "HANDOFF_INPUT_OR_STORAGE_INVALID"}
 
     return {**response, "status": downstream.status, "reason": downstream.reason,
@@ -504,8 +508,17 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
     if production is not None and (result["status"], result["reason"], result["next_step"]) == (
             "COMPLETE", "A03_BRIEF_CREATED", "READY_FOR_A03_DISPATCH"):
         job_dir = local_path(state_dir) / result["job_id"]
-        production.complete_a10(result, result_ref=job_dir / (result["event_id"] + ".json"),
-                                brief_ref=job_dir / "brief.json")
+        from ai_commerce.production_orchestration import DispatchResult, OrchestrationError
+        try:
+            production.complete_a10(result, result_ref=job_dir / (result["event_id"] + ".json"),
+                                    brief_ref=job_dir / "brief.json")
+        except (OrchestrationError, OpportunityError, OSError) as exc:
+            # M05 is committed. Only a definite pre-effect contract failure
+            # may be FAILED; an unreadable existing A03 journal proves no
+            # outcome either way, even on a repeated automate call.
+            issue = production._a03_readback_issue(exc)
+            reason = issue or (exc.code if isinstance(exc, OpportunityError) else str(exc))
+            production.last_result = DispatchResult(status="UNKNOWN" if issue else "FAILED", reason=reason)
     return result
 
 

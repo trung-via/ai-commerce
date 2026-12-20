@@ -19106,10 +19106,13 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                                         runtime.registration.evidence_type)
                     else:
                         training_successor_reads += 1
+                        # Only the new final owner-local route supplies
+                        # its read-only mode; original/legacy calls stay exact.
+                        final_mode = {"final_grade_only": True} if final_grade_only else {}
                         second = _registered_result(lambda: _admit_supervisor_training_first(
                             chrome_context, chrome, _training_first_job, _training_owner_enrollment,
                             run=live_run, repository_root=repository_root, original_grade=original,
-                            final_grade_only=final_grade_only,
+                            **final_mode,
                         ))
                         if (
                             second.status == "WAIT" and second.code in _TRAINING_READBACK_TRANSIENT

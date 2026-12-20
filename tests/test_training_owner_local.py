@@ -2,6 +2,7 @@
 import base64
 from dataclasses import replace
 import hashlib
+import os
 import time
 from pathlib import Path
 import shutil
@@ -195,10 +196,21 @@ def test_control_busy_expiry_file_swap_and_unknown_are_never_replayed(owner_loca
         if len(checks) == 2:
             dbpath.replace(backup)
             replacement.database.replace(dbpath)
-    with pytest.raises(ValueError, match="TRAINING_PRIVATE_INPUT_UNVERIFIED"):
-        start(revalidate_owner=replace_target)
-    assert local.read_owner_training_pause(**params)
-    with sqlite3.connect(backup) as untouched:
+    if os.name == "nt":
+        # A native no-delete handle must prevent even the first rename.
+        # Do not retry it or construct another target after the OS denial.
+        with pytest.raises(OSError) as denied:
+            start(revalidate_owner=replace_target)
+        assert denied.value.winerror == 32 and not backup.exists()
+        untouched_path = dbpath
+    else:
+        # The portable fixture has no native no-delete handle; the
+        # independent same-file identity check must still reject the change.
+        with pytest.raises(ValueError, match="TRAINING_PRIVATE_INPUT_UNVERIFIED"):
+            start(revalidate_owner=replace_target)
+        untouched_path = backup
+    assert checks == [True, True] and local.read_owner_training_pause(**params)
+    with sqlite3.connect(untouched_path) as untouched:
         assert untouched.execute("SELECT paused FROM training_control").fetchone() == (1,)
 
     connect = sqlite3.connect
