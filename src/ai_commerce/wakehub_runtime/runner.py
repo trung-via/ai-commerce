@@ -13416,6 +13416,67 @@ def _persist_a03_original_before_projection(
     return readback
 
 
+def _settle_project_a03_brain_turn(
+    txn: _SQLiteTransaction, runtime: _RuntimeConfig, packet: ContinuityPacket,
+    saved: _ProjectReservation, *, observation: cdp_doorbell.A03BrainDotObservation | None = None,
+):
+    """Commit exactly one original reply; resume pinned storage without a browser."""
+    from ai_commerce.production_orchestration.a03_brain_acceptance import (
+        A03BrainOwnerReadback, resume_a03_brain_turn,
+    )
+
+    _require(saved.phase == "SEND_RESERVED" and saved.user_turn_ref is not None,
+             "A03_BRAIN_RESERVED_TURN_REQUIRED")
+    bound = _project_a03_brain_request(txn, runtime, packet, saved)
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    demand = txn.journal._read_decision_demand(txn.connection, packet.decision_id)
+    policy, a10_sha, task = _reopen_project_a03_brain_demand(txn, runtime, demand)
+    _require(policy == bound.policy and task.request_sha256 == bound.expected.request_sha256,
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    candidates = ProductionPipelineOrchestrator.discover_committed_a10_research(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], include_accepted=True, request_sha256=a10_sha,
+    )
+    candidates = tuple(c for c in candidates if c.request_sha256 == a10_sha and c.source_sha == policy.source_sha
+                       and c.accepted_receipt is not None and c.accepted_receipt["outcome"] == "SELECT")
+    _require(len(candidates) == 1, "A03_BRAIN_INTAKE_REQUIRED")
+    owner = ProductionPipelineOrchestrator(state_dir=scope["state_dir"], source_sha=policy.source_sha,
+                                          local_authorization=candidates[0].grant)
+    _require(owner.inspect_a03_brain_request(a10_sha) == ("A03_BRAIN_REQUEST_READY", task),
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+
+    if saved.a03_observation_sha256 is None:
+        _require(type(observation) is cdp_doorbell.A03BrainDotObservation and saved.delivery_reason is None,
+                 "A03_BRAIN_RESERVED_TURN_REQUIRED")
+        saved = _persist_a03_original_before_projection(
+            txn, packet, saved, owner, a10_sha, expected=bound.expected,
+            observed=observation, account_id=policy.account_id,
+        )
+    else:
+        _require(observation is None, "A03_BRAIN_ORIGINAL_ALREADY_PINNED")
+        _require(_read_pinned_a03_turn(txn, packet) == saved, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    _require(saved.a03_account_sha256 == bytes_digest(policy.account_id.encode("utf-8")),
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    readback = resume_a03_brain_turn(
+        owner, a10_sha, expected=bound.expected, observation_sha256=saved.a03_observation_sha256,
+        payload_sha256=saved.payload_sha256, destination_sha256=saved.dot_target_sha256,
+        account_id=policy.account_id, document=saved.document, user_turn_ref=saved.user_turn_ref,
+    )
+    _require(type(readback) is A03BrainOwnerReadback and readback.observation_sha256 == saved.a03_observation_sha256
+             and _chrome_digest(readback.r2_sha256), "A03_BRAIN_OWNER_READBACK_REQUIRED")
+    if readback.status == "R3_OUTPUT_INVALID_R2_RETAINED":
+        return readback
+    if readback.status == "R2_R3_BRAIN_OUTPUT_VERIFIED":
+        _require(_chrome_digest(readback.r3_sha256) and _chrome_digest(readback.package_sha256),
+                 "A03_BRAIN_OWNER_READBACK_REQUIRED")
+    else:
+        _require(readback.status in ("STOP", "REFUSED") and readback.r3_sha256 is None
+                 and readback.package_sha256 is None, "A03_BRAIN_OWNER_READBACK_REQUIRED")
+    _write_project_wake(txn, packet, replace(saved, phase="UI_TURN_OBSERVED", turn_ref=saved.user_turn_ref,
+                                            user_turn_ref=None))
+    return readback
+
+
 def _project_wake_preview(db, registration: Registration, packet: ContinuityPacket) -> dict | None:
     context = _decode_unique(packet.context)
     # Only an exact source covered by the frozen decision can supply details.

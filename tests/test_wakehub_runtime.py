@@ -21277,6 +21277,97 @@ def test_a03_stage_owner_admission_does_not_reserve_or_send(project_issue_ingres
         assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='project_wakes'").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("scenario", ["valid", "interrupted", "invalid", "unsealed"])
+def test_a03_settle_pins_original_before_storage_and_never_resends(project_issue_ingress, monkeypatch, tmp_path,
+                                                                 scenario):
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+    from ai_commerce.creative.store import CreativeStore
+    from ai_commerce.production_orchestration import a03_brain_acceptance, a03_brain_request
+    from ai_commerce.production_orchestration.contracts import OrchestrationError
+    from test_a03_brain_aggregate import IDENTITY, make, wire
+
+    f = project_issue_ingress
+    task = a03_brain_request.A03CreativeBrainRequest(
+        f.registration.source_sha, "journey:synthetic", "cycle:synthetic", "job-1", "a" * 64, "receipt",
+        IDENTITY["brief_sha256"], json.dumps({"brief_id": IDENTITY["brief_id"],
+                                               "source_refs": list(IDENTITY["authorized_source_refs"])}).encode(),
+    )
+    a10_sha = "e" * 64
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    policy = r._A03BrainStandingPolicy("d" * 64, "fixture-only", "2026-12-21T00:00:00Z", task.source_sha)
+    runtime = SimpleNamespace(registration=f.registration, project=selection, raw={
+        r._PRODUCTION_RESEARCH_CONFIG: dict(state_dir=str(tmp_path), a10_state_dir=str(tmp_path / "a10"),
+                                            authorization_ref="owner-bound")})
+    monkeypatch.setattr(r, "_read_a03_brain_standing_policy", lambda _: policy)
+    monkeypatch.setattr(a03_brain_request, "discover_a03_brain_intakes", lambda **_: ((a10_sha, task),))
+    candidate = SimpleNamespace(request_sha256=a10_sha, source_sha=task.source_sha,
+                                accepted_receipt={"outcome": "SELECT"}, grant=None)
+    monkeypatch.setattr(r.ProductionPipelineOrchestrator, "discover_committed_a10_research", lambda **_: (candidate,))
+    monkeypatch.setattr(r.ProductionPipelineOrchestrator, "inspect_a03_brain_request",
+                        lambda _, digest: ("A03_BRAIN_REQUEST_READY", task) if digest == a10_sha else (None, None))
+    store = CreativeSidecarStore(CreativeStore(tmp_path / "creative-fixture-only"))
+    monkeypatch.setattr(a03_brain_acceptance, "_store", lambda *_: (store, task))
+
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+        demand = r._admit_project_a03_brain_source(txn, data, f.registration,
+                                                  a10_request_sha256=a10_sha, task=task, policy=policy)
+        packet = r._project_packet(txn, demand)
+        bound = r._project_a03_brain_request(txn, runtime, packet)
+        saved = r._ProjectReservation(selection, "SEND_RESERVED", document="c" * 64,
+                                      payload_sha256=bound.payload_sha256, native_staging=True,
+                                      dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+                                      user_turn_ref="fixture-user")
+        r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+        result = make()
+        result.update(request_sha256=bound.expected.request_sha256,
+                      reservation_id=bound.expected.reservation_id, correlation_id=bound.expected.correlation_id)
+        if scenario == "invalid":
+            result["r3"]["candidate_index"] = 0
+        raw = wire(result)
+        witness = r.cdp_doorbell.A03BrainDotObservation(
+            bound.expected, raw, r.bytes_digest(raw), saved.payload_sha256, saved.dot_target_sha256,
+            policy.account_id, saved.document, saved.document, saved.user_turn_ref,
+            "fixture-assistant", True, saved.user_turn_ref, False,
+        )
+        if scenario == "unsealed":
+            with pytest.raises(OrchestrationError, match="RESERVED_TURN"):
+                r._settle_project_a03_brain_turn(txn, runtime, packet, saved, observation=witness)
+            assert not (store.root / "brain-turn-by-request").exists()
+            with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_OBSERVATION_NOT_PINNED$"):
+                r._read_pinned_a03_turn(txn, packet)
+            return
+
+        monkeypatch.setitem(r.cdp_doorbell._ISSUED_A03_BRAIN_DOT_OBSERVATIONS, id(witness), witness)
+        if scenario == "interrupted":
+            save = CreativeSidecarStore._save
+
+            def interrupt(self, kind, *args):
+                if kind == "brain-production-packages":
+                    assert r._read_pinned_a03_turn(txn, packet).phase == "SEND_RESERVED"
+                    raise OSError("fixture package write interrupted")
+                return save(self, kind, *args)
+
+            with monkeypatch.context() as temp:
+                temp.setattr(CreativeSidecarStore, "_save", interrupt)
+                with pytest.raises(OSError, match="fixture package write interrupted"):
+                    r._settle_project_a03_brain_turn(txn, runtime, packet, saved, observation=witness)
+            pinned = r._read_pinned_a03_turn(txn, packet)
+            with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_ORIGINAL_ALREADY_PINNED$"):
+                r._settle_project_a03_brain_turn(txn, runtime, packet, pinned, observation=witness)
+            out = r._settle_project_a03_brain_turn(txn, runtime, packet, pinned)
+        else:
+            out = r._settle_project_a03_brain_turn(txn, runtime, packet, saved, observation=witness)
+        actual = r._read_pinned_a03_turn(txn, packet)
+        assert out.observation_sha256 == actual.a03_observation_sha256
+        assert len(list((store.root / "brain-r2-results").glob("*.json"))) == 1
+        if scenario == "invalid":
+            assert out.status == "R3_OUTPUT_INVALID_R2_RETAINED" and out.package_sha256 is None
+            assert actual.phase == "SEND_RESERVED" and actual.user_turn_ref == "fixture-user"
+        else:
+            assert out.status == "R2_R3_BRAIN_OUTPUT_VERIFIED" and out.package_sha256 is not None
+            assert actual.phase == "UI_TURN_OBSERVED" and actual.turn_ref == "fixture-user"
+
+
 def test_a03_source_event_is_typed_and_keeps_identity_across_policy_drift():
     from ai_commerce.production_orchestration.a03_brain_request import A03CreativeBrainRequest
 
