@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from typing import Callable, Protocol
 from pathlib import Path
 
+from ..creative.brain_aggregate import MAX_RESPONSE_BYTES as _A03_BRAIN_DOT_MAX_BYTES
 from ..wakehub_cdp import authenticated_turn as cdp_turn
 from .conversation_binding import ResolvedBinding, _CHAT, _REPOSITORY, _endpoint
 from .trusted_origin import (
@@ -1556,7 +1557,7 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
      if (!nonPreTextAllowed(textEl, pre)) return {kind: 'INVALID'};
      const rawCode = codeTextStrict(codeRoot);
      if (typeof rawCode !== 'string') return {kind: 'INVALID'};
-     extracted = rawCode.replace(/\r\n/g, '\n').trim();
+     extracted = args.a03BrainReturn === true ? rawCode : rawCode.replace(/\r\n/g, '\n').trim();
    } else {
      const codes = [...textEl.querySelectorAll('code')];
      if (codes.length > 1) return {kind: 'INVALID'};
@@ -1574,10 +1575,15 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
        }
        const rawCode = codeTextStrict(codeEl);
        if (typeof rawCode !== 'string') return {kind: 'INVALID'};
-       extracted = rawCode.replace(/\r\n/g, '\n').trim();
+       extracted = args.a03BrainReturn === true ? rawCode : rawCode.replace(/\r\n/g, '\n').trim();
      } else {
        const rawPlain = dotContainerText(textEl);
        if (typeof rawPlain !== 'string') return {kind: 'INVALID'};
+       if (args.a03BrainReturn === true) {
+         const exactFence = /^```json\r?\n([\s\S]+?)\r?\n```$/.exec(rawPlain.trim());
+         if (!exactFence || exactFence[1].includes('```')) return {kind: 'INVALID'};
+         extracted = exactFence[1];
+       } else {
        let candidateText = rawPlain.replace(/\r\n/g, '\n').trim();
        const fenced = /^```(?:json)?\n([\s\S]+?)\n```$/.exec(candidateText);
        if (fenced) {
@@ -1585,11 +1591,12 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
          candidateText = fenced[1].trim();
        }
        extracted = candidateText;
+       }
      }
    }
    if (!extracted) return {kind: 'EMPTY'};
    if (extracted.length > maxChars) return {kind: 'TOO_LARGE'};
-   if (!extracted.startsWith('{') || !extracted.endsWith('}')) return {kind: 'INVALID'};
+   if (!extracted.trim().startsWith('{') || !extracted.trim().endsWith('}')) return {kind: 'INVALID'};
    return {kind: 'OK', text: extracted};
  };
 
@@ -1891,6 +1898,8 @@ _TRAINING_DOT_V2_MAX = 16 * 1024
 _TRAINING_DOT_V2_ARM_MAX = 4096
 _TRAINING_DOT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ISSUED_TRAINING_DOT_WITNESSES = WeakValueDictionary()
+_ISSUED_A03_BRAIN_DOT_OBSERVATIONS = WeakValueDictionary()
+_A03_BRAIN_DOT_HEADER = "[AI COMMERCE A03 CREATIVE BRAIN WAKE]\n"
 
 _PROJECT_ASSISTANT_DECISION = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + r"""
  const find = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -2033,6 +2042,58 @@ def parse_a10_research_assistant_response(
         )
     except OpportunityError as exc:
         raise ValueError(exc.code) from None
+
+
+@dataclass(frozen=True, repr=False)
+class A03BrainDotReturn:
+    """Frozen A03 observation identity, not permission to send."""
+
+    request_sha256: str
+    reservation_id: str
+    correlation_id: str
+
+    def __post_init__(self):
+        if (not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+                    for v in (self.request_sha256, self.reservation_id))
+                or type(self.correlation_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}", self.correlation_id) is None):
+            raise ValueError("A03_BRAIN_DOT_REQUEST_INVALID")
+
+    def manifest(self) -> str:
+        return _A03_BRAIN_DOT_HEADER + json.dumps({
+            "schema_version": "A03CreativeBrainRequest.v1",
+            "request_sha256": self.request_sha256, "reservation_id": self.reservation_id,
+            "correlation_id": self.correlation_id,
+        }, sort_keys=True, separators=(",", ":"))
+
+    def matches_request(self, message: str) -> bool:
+        expected = self.manifest()
+        return message == expected or message.startswith(expected + "\n")
+
+
+def _parse_a03_brain_dot_envelope(raw_text: object, expected: A03BrainDotReturn) -> tuple[dict, bytes, str]:
+    """Read only the exact JSON body extracted by the existing fenced-DOM verifier."""
+    if type(raw_text) is not str:
+        raise ValueError("A03_BRAIN_DOT_RESPONSE_INVALID")
+    try:
+        raw = raw_text.encode("utf-8", errors="strict")
+    except UnicodeError:
+        raise ValueError("A03_BRAIN_DOT_RESPONSE_INVALID") from None
+    if len(raw) > _A03_BRAIN_DOT_MAX_BYTES:
+        raise ValueError("A03_BRAIN_DOT_RESPONSE_TOO_LARGE")
+
+    from ai_commerce.creative.brain_aggregate import parse_brain_wire
+    from ai_commerce.creative._validation import CreativeValidationError
+
+    try:
+        data = parse_brain_wire(raw, request_sha256=expected.request_sha256,
+                                reservation_id=expected.reservation_id,
+                                correlation_id=expected.correlation_id)
+    except CreativeValidationError as exc:
+        code = ("A03_BRAIN_DOT_RESPONSE_BINDING_MISMATCH"
+                if str(exc) == "A03 aggregate binding mismatch" else "A03_BRAIN_DOT_RESPONSE_INVALID")
+        raise ValueError(code) from None
+    return data, raw, hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True, repr=False)
@@ -3040,6 +3101,29 @@ class DotTrainingOutcomeWitness:
 
 
 @dataclass(frozen=True, repr=False)
+class A03BrainDotObservation:
+    """Process-local proof of one Mark D DOM response, not a server/model receipt."""
+
+    expected: A03BrainDotReturn
+    assistant_bytes: bytes
+    assistant_sha256: str
+    payload_sha256: str
+    dot_target_sha256: str
+    account_id: str
+    document: str
+    observed_document: str
+    turn_ref: str
+    assistant_turn_ref: str
+    direct_reply: bool
+    reply_to_turn_ref: str | None
+    recovered_by_turn_ref: bool
+
+    @property
+    def verified_by_doorbell(self) -> bool:
+        return _ISSUED_A03_BRAIN_DOT_OBSERVATIONS.get(id(self)) is self
+
+
+@dataclass(frozen=True, repr=False)
 class LocalUISendResult:
     code: str
     staged: bool = False  # Project delivery sets this once Send may have been invoked.
@@ -3050,6 +3134,7 @@ class LocalUISendResult:
     dot_target_sha256: str | None = None
     document: str | None = None
     assistant_training: DotTrainingOutcomeWitness | None = None
+    assistant_a03_brain: A03BrainDotObservation | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -4364,6 +4449,8 @@ class LocalChromeDoorbellAdapter:
         revalidate_connected: Callable[[], None] | None = None,
         expected_dot_sha256: str | None = None,
         a10_research_return: tuple[str, str] | None = None,
+        a03_brain_return: A03BrainDotReturn | None = None,
+        a03_brain_send: A03BrainDotReturn | None = None,
         training_return: TrainingDotReturn | None = None,
         training_send: TrainingDotReturn | None = None,
         expected_user_turn_ref: str | None = None,
@@ -4377,8 +4464,8 @@ class LocalChromeDoorbellAdapter:
         """Deliver Wake/A10, or observe a typed outcome on the exact owner-enrolled Dot URL.
 
         Training return still observes a previously captured exact USER turn.
-        A typed Training send is separate and uses the existing guarded capture
-        and native click on one attached browser. Neither type is a Send grant.
+        Typed A03 and Training sends use the existing guarded capture and
+        native click on one attached browser. A wire identity is not a grant.
         """
         if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
                 or not _is_windows() or not callable(revalidate) or type(observe) is not bool):
@@ -4391,9 +4478,32 @@ class LocalChromeDoorbellAdapter:
             return LocalUISendResult(str(exc))
         is_training = training_return is not None
         is_training_send = training_send is not None
+        is_a03_brain = a03_brain_return is not None
+        is_a03_brain_send = a03_brain_send is not None
+        is_typed_send = is_training_send or is_a03_brain_send
         if type(message) is not str or not message.isascii() or len(message) > 8192:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
-        if is_training:
+        if is_a03_brain:
+            if (type(a03_brain_return) is not A03BrainDotReturn or not observe
+                    or is_training or is_typed_send or a10_research_return is not None
+                    or not a03_brain_return.matches_request(message)
+                    or binding.route_id != "decision-project"
+                    or type(binding.generation) is not int or binding.generation <= 0
+                    or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or expected_user_turn_ref is None or on_user_turn_witnessed is not None
+                    or _observed_owned_tab is not None):
+                return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID")
+        elif is_a03_brain_send:
+            if (type(a03_brain_send) is not A03BrainDotReturn or observe
+                    or is_training or is_training_send or a10_research_return is not None
+                    or not a03_brain_send.matches_request(message)
+                    or binding.route_id != "decision-project"
+                    or type(binding.generation) is not int or binding.generation <= 0
+                    or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or expected_user_turn_ref is not None or _observed_owned_tab is not None
+                    or _attached_browser is None):
+                return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID")
+        elif is_training:
             if (type(training_return) is not TrainingDotReturn or not observe or is_training_send
                     or a10_research_return is not None or not training_return.matches_request(message)
                     or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
@@ -4453,14 +4563,14 @@ class LocalChromeDoorbellAdapter:
             and valid_prior_refs
             and expected_user_turn_ref is None
             and _observed_owned_tab is None
-            and (on_user_turn_witnessed is None or is_a10_research or is_training_send)
+            and (on_user_turn_witnessed is None or is_a10_research or is_typed_send)
             and _attached_browser is not None and _owned_click is not None
         )
         observe_mode = (
             observe and capture is None and before_open is None
             and before_stage is None and before_send is None
             and _owned_click is None and _fresh_tab is None
-            and (is_a10_research or is_training)
+            and (is_a10_research or is_training or is_a03_brain)
             and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
             and valid_prior_refs
             and (expected_user_turn_ref is None or (
@@ -4470,18 +4580,22 @@ class LocalChromeDoorbellAdapter:
                 and expected_user_turn_ref not in prior_refs
             ))
         )
-        if is_training_send and not (
+        if is_typed_send and not (
             (capture_mode and callable(capture) and callable(before_open) and callable(_fresh_tab))
             or (send_mode and callable(before_stage) and callable(before_send)
                 and callable(on_user_turn_witnessed))
         ):
-            return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
+            return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID" if is_a03_brain_send
+                                     else "TRAINING_DOT_REQUEST_INVALID")
         if sum((capture_mode, send_mode, observe_mode)) != 1:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
 
-        response_prefix = "TRAINING_DOT" if is_training else "A10_RESEARCH"
-        reply_binding = ((training_return.request_sha256, training_return.reservation_id)
-                         if is_training else a10_research_return)
+        response_prefix = "TRAINING_DOT" if is_training else ("A03_BRAIN_DOT" if is_a03_brain else "A10_RESEARCH")
+        if is_a03_brain:
+            reply_binding = (a03_brain_return.request_sha256, a03_brain_return.reservation_id)
+        else:
+            reply_binding = ((training_return.request_sha256, training_return.reservation_id)
+                             if is_training else a10_research_return)
 
         args = {
             **_ARGS,
@@ -4605,12 +4719,15 @@ class LocalChromeDoorbellAdapter:
                         "expectedRequestSha256": expected_req_sha,
                         "expectedReservationId": expected_res_id,
                         "assistantMaxChars": (training_return.response_max_bytes
-                                              if is_training else _A10_RESEARCH_RESPONSE_MAX_CHARS),
+                                              if is_training else (_A03_BRAIN_DOT_MAX_BYTES if is_a03_brain
+                                                                   else _A10_RESEARCH_RESPONSE_MAX_CHARS)),
                     }
                     if user_ref_pin is not None:
                         read_args["expectedUserRef"] = user_ref_pin
                     if is_training:
                         read_args["trainingReturn"] = True
+                    if is_a03_brain:
+                        read_args["a03BrainReturn"] = True
                     raw = obs_page.evaluate(_DOT_ASSISTANT_RESEARCH, read_args)
                     if type(raw) is not dict or type(raw.get("status")) is not str:
                         return "PENDING", f"{response_prefix}_RESPONSE_PENDING", None
@@ -4666,6 +4783,10 @@ class LocalChromeDoorbellAdapter:
                         if is_training:
                             parsed_result, raw_bytes, raw_sha = _parse_training_dot_outcome(
                                 raw.get("text"), training_return,
+                            )
+                        elif is_a03_brain:
+                            parsed_result, raw_bytes, raw_sha = _parse_a03_brain_dot_envelope(
+                                raw.get("text"), a03_brain_return,
                             )
                         else:
                             parsed_result, raw_bytes, raw_sha = parse_a10_research_assistant_response(
@@ -4777,6 +4898,18 @@ class LocalChromeDoorbellAdapter:
                         return LocalUISendResult(
                             success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256, document=document,
                             assistant_training=witness,
+                        )
+                    if is_a03_brain:
+                        record("T10_EXACT_USER")
+                        observation = A03BrainDotObservation(
+                            a03_brain_return, raw_bytes1, raw_sha1, reserved_payload_sha256,
+                            dot_sha256, account_id, document, obs_doc, u_ref1, a_ref1,
+                            direct1, reply_to1, recovered_by_turn_ref,
+                        )
+                        _ISSUED_A03_BRAIN_DOT_OBSERVATIONS[id(observation)] = observation
+                        return LocalUISendResult(
+                            success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256,
+                            document=document, assistant_a03_brain=observation,
                         )
                     obs = DotAssistantObservation(
                         request_sha256=expected_req_sha,
@@ -5095,7 +5228,7 @@ class LocalChromeDoorbellAdapter:
                 before_send()
                 guard(effect=True)
                 if button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
-                    if is_a10_research or is_training_send:
+                    if is_a10_research or is_typed_send:
                         return LocalUISendResult("SEND_BLOCKED")
                     # The reservation is durable, but the click has not been invoked.
                     # A render may replace the handle: sample the same exact draft
@@ -5155,7 +5288,7 @@ class LocalChromeDoorbellAdapter:
                                     success_code=LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,
                                     post_send=True,
                                 )
-                            if is_training_send:
+                            if is_typed_send:
                                 on_user_turn_witnessed(proof)
                             return LocalUISendResult(
                                 LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,

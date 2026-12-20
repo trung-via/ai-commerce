@@ -1,0 +1,9 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "a03-brain-request",
+  "sources": ["src/ai_commerce/production_orchestration/a03_brain_request.py"],
+  "tests": ["tests/test_a03_brain_request.py"],
+  "acs": ["PRODUCTION.A03.brain-request-intake"],
+  "consumers": [],
+  "contracts": []
+}
