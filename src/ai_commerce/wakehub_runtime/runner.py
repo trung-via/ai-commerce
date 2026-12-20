@@ -94,9 +94,11 @@ _A10_RESEARCH_EVIDENCE = "LOCAL_PRODUCTION"
 _A10_RESEARCH_CONSUMER = "a10"
 _A10_RESEARCH_SLOT = "research"
 _A10_RESEARCH_OBLIGATION = "A10_RESEARCH"
+_A03_BRAIN_OBLIGATION = "A03_BRAIN_CREATIVE"
 _A10_RESEARCH_LINEAGE = "A10_RESEARCH_BOUND"
 _A10_RESEARCH_PROVENANCE = "LOCAL_PRODUCTION_A10_RESEARCH"
 _PRODUCTION_RESEARCH_CONFIG = "production_research"
+_PRODUCTION_A03_BRAIN_CONFIG = "production_a03_brain"
 _PRODUCTION_RESEARCH_AUTH_REF = "owner:301941572:a10-research-v1"
 _A10_RESEARCH_GUIDANCE = (
     "A10 M00 Market Research (Brain-owned): use your actually available Web Research to read primary sources "
@@ -8782,6 +8784,80 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
     return outcome(code)
 
 
+def _validate_a03_brain_policy_fields(raw: object) -> None:
+    from ai_commerce.opportunity.core.models import research_instant
+
+    _require(type(raw) is dict and set(raw) == {"account_id", "request_not_before"}
+             and type(raw["account_id"]) is str
+             and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", raw["account_id"]) is not None
+             and type(raw["request_not_before"]) is str,
+             "A03_BRAIN_POLICY_INVALID")
+    try:
+        research_instant(raw["request_not_before"])
+    except (ValueError, TypeError, OverflowError):
+        raise RuntimeHold("A03_BRAIN_POLICY_INVALID") from None
+
+
+@dataclass(frozen=True, repr=False)
+class _A03BrainStandingPolicy:
+    scope_sha256: str
+    account_id: str
+    request_not_before: str
+    source_sha: str
+
+
+def _read_a03_brain_standing_policy(runtime: _RuntimeConfig) -> _A03BrainStandingPolicy | None:
+    """Read the native owner's existing protected config, never fields from a Wake."""
+    _require(type(runtime) is _RuntimeConfig, "A03_BRAIN_POLICY_INVALID")
+    if _PRODUCTION_A03_BRAIN_CONFIG not in runtime.raw:
+        return None
+    _revalidate_owned(_snapshots((runtime.path, runtime.raw)), runtime.journal.repository_root,
+                      runtime.path, runtime.principal)
+    registration, _, _ = _runtime_config_contents(runtime.raw, registration_only=False)
+    _require(registration == runtime.registration and registration.project_only
+             and registration.evidence_type == "GITHUB_AUTHENTICATED"
+             and runtime.project.direct_project,
+             "A03_BRAIN_POLICY_INVALID")
+    policy = runtime.raw[_PRODUCTION_A03_BRAIN_CONFIG]
+    a10_scope = _project_a10_research_scope(registration, runtime.raw[_PRODUCTION_RESEARCH_CONFIG])
+    scope_sha256 = digest(["a03-brain-wake-standing.v1", registration.marker, a10_scope,
+                           cdp_doorbell._OWNER_DOT_URL_SHA256, policy])
+    return _A03BrainStandingPolicy(scope_sha256, policy["account_id"], policy["request_not_before"],
+                                   registration.source_sha)
+
+
+def _discover_registered_a03_brain_intakes(runtime: _RuntimeConfig):
+    """Reuse verified A10 roots and source; no new job, grant or native Send."""
+    from ai_commerce.production_orchestration.a03_brain_request import (
+        discover_a03_brain_intakes, render_a03_brain_dot_carrier,
+    )
+
+    from ai_commerce.production_orchestration.contracts import OrchestrationError
+
+    policy = _read_a03_brain_standing_policy(runtime)
+    if policy is None:
+        return None, (), ()
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    candidates = discover_a03_brain_intakes(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], source_sha=policy.source_sha,
+        request_not_before=policy.request_not_before,
+    )
+    # Any future real reservation is also a 64-hex digest. A length preflight
+    # with a fixed dummy digest cannot authorize a reservation or transport.
+    ready, oversized = [], []
+    for source_digest, task in candidates:
+        try:
+            render_a03_brain_dot_carrier(task, "0" * 64)
+        except OrchestrationError as exc:
+            if str(exc) != "A03_BRAIN_REQUEST_TOO_LARGE":
+                raise
+            oversized.append(source_digest)
+        else:
+            ready.append((source_digest, task))
+    return policy, tuple(ready), tuple(oversized)
+
+
 def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[Registration, str, list]:
     required = {"schema", "registration", "journal"}
     # Reject inline credentials and self-declared native authority.
@@ -8864,11 +8940,17 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
         _require(type(ar_auth) is str and 0 < len(ar_auth) <= 512 and ar_auth == ar_auth.strip()
                  and not any(ord(c) < 32 for c in ar_auth),
                  "PRODUCTION_RESEARCH_CONFIG_INVALID")
+    if _PRODUCTION_A03_BRAIN_CONFIG in config:
+        _require(project_only and _PRODUCTION_RESEARCH_CONFIG in config and _PROJECT_WAKE in config
+                 and selected.direct_project and consent.get("transport") == _PLAYWRIGHT,
+                 "A03_BRAIN_POLICY_INVALID")
+        _validate_a03_brain_policy_fields(config[_PRODUCTION_A03_BRAIN_CONFIG])
     if project_only:
         fields = required | {"chrome_config", "ui_delivery", _PROJECT_WAKE}
         _require(
             fields <= config.keys() <= fields | {
                 "chrome_lifecycle", "owner_decision_ingress", _PRODUCTION_REVIEW_CONFIG, _PRODUCTION_RESEARCH_CONFIG,
+                _PRODUCTION_A03_BRAIN_CONFIG,
             },
             "PROJECT_ONLY_CONFIG_INVALID",
         )
@@ -9853,6 +9935,8 @@ class _ProjectReservation:
     delivery_reason: tuple[str, str] | None = None
     dot_target_sha256: str | None = None
     user_turn_ref: str | None = None
+    a03_observation_sha256: str | None = None
+    a03_account_sha256: str | None = None
 
     def __post_init__(self) -> None:
         _require(type(self.selection) is ProjectSelection and type(self.opening) is bool
@@ -9883,6 +9967,15 @@ class _ProjectReservation:
                 and self.user_turn_ref not in self.prior_refs,
                 "PROJECT_RESERVATION_INVALID",
             )
+        _require((self.a03_observation_sha256 is None) == (self.a03_account_sha256 is None),
+                 "PROJECT_RESERVATION_INVALID")
+        if self.a03_observation_sha256 is not None:
+            _require(_chrome_digest(self.a03_observation_sha256) and _chrome_digest(self.a03_account_sha256)
+                     and self.dot_target_sha256 is not None
+                     and self.delivery_reason is None
+                     and ((self.phase == "SEND_RESERVED" and self.user_turn_ref is not None)
+                          or (final and self.turn_ref is not None)),
+                     "PROJECT_RESERVATION_INVALID")
         if self.dot_target_sha256 is not None:
             _require(_chrome_digest(self.dot_target_sha256)
                      and self.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
@@ -9943,6 +10036,8 @@ class _ProjectReservation:
             del fields["dot_target_sha256"]
         if self.user_turn_ref is None:
             del fields["user_turn_ref"]
+        if self.a03_observation_sha256 is None:
+            del fields["a03_observation_sha256"], fields["a03_account_sha256"]
         fields["selection"] = self.selection.identity()
         if withdrawn is not None:
             fields["selection"].update(zip(("theme_account_id", "theme_chrome_config_sha256"), withdrawn))
@@ -12917,6 +13012,33 @@ def _record_project_delivery_reason(txn, packet, selection, outcome, *, pre_send
                    (updated.record(), *key, row[1]))
 
 
+def _verify_a03_reservation_observation_transition(packet: ContinuityPacket, prior: _ProjectReservation | None,
+                                                   saved: _ProjectReservation) -> None:
+    """The existing journal can pin one original answer, only after a witnessed USER turn."""
+    original = None if prior is None else prior.a03_observation_sha256
+    current = saved.a03_observation_sha256
+    if original is None and current is None:
+        return
+    ctx = _decode_unique(packet.context)
+    _require(ctx.get("decision", {}).get("obligation") == _A03_BRAIN_OBLIGATION
+             and ctx.get("execution", {}).get("consumer") == "a03"
+             and prior is not None and current is not None,
+             "PROJECT_RESERVATION_INVALID")
+    _require(prior.selection == saved.selection and prior.payload_sha256 == saved.payload_sha256
+             and prior.dot_target_sha256 == saved.dot_target_sha256 and prior.document == saved.document
+             and prior.prior_refs == saved.prior_refs and prior.browser == saved.browser
+             and prior.opening == saved.opening and prior.native_staging == saved.native_staging,
+             "PROJECT_RESERVATION_INVALID")
+    _require((original is None and prior.phase == saved.phase == "SEND_RESERVED"
+              and prior.user_turn_ref is not None and prior.user_turn_ref == saved.user_turn_ref)
+             or (original == current and prior.a03_account_sha256 == saved.a03_account_sha256 and (
+                 (prior.phase == saved.phase and prior.user_turn_ref == saved.user_turn_ref
+                  and prior.turn_ref == saved.turn_ref)
+                 or (prior.phase == "SEND_RESERVED" and saved.phase == "UI_TURN_OBSERVED"
+                     and prior.user_turn_ref == saved.turn_ref))),
+             "PROJECT_RESERVATION_INVALID")
+
+
 def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation, *,
                         start: bool = False, create_table: bool = False) -> None:
     chat_id = saved.selection.chat_id(saved.chat_url)
@@ -12925,6 +13047,7 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
                  and saved.chat_url is None and chat_id is None, "PROJECT_RESERVATION_INVALID")
     with txn.execution_write(continuity=start) as db:
         if start:
+            _verify_a03_reservation_observation_transition(packet, None, saved)
             txn.journal._save_continuity_packet(db, packet)
             if create_table:
                 db.execute(_PROJECT_WAKE_TABLE)
@@ -12938,6 +13061,7 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
             _require(existing is not None, "PROJECT_RESERVATION_INVALID")
             prior = _ProjectReservation.read(existing[1], existing[0])
             _require(prior.dot_target_sha256 == saved.dot_target_sha256, "PROJECT_RESERVATION_INVALID")
+            _verify_a03_reservation_observation_transition(packet, prior, saved)
             if prior.user_turn_ref is not None:
                 if saved.phase == "UI_TURN_OBSERVED":
                     _require(saved.user_turn_ref is None and saved.turn_ref == prior.user_turn_ref,
@@ -12951,9 +13075,58 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
                     "SELECT 1 FROM project_wakes WHERE chat_id=? AND decision_id<>?", (chat_id, packet.decision_id)
                 ).fetchone() is None, "PROJECT_TARGET_NOT_FRESH")
             changed = db.execute("UPDATE project_wakes SET chat_id=?, record=? WHERE decision_id=? AND packet_id=? "
-                                 "AND (chat_id IS NULL OR chat_id=?)",
-                                 (chat_id, saved.record(), packet.decision_id, packet.packet_id, chat_id))
+                                 "AND (chat_id IS NULL OR chat_id=?) AND record=?",
+                                 (chat_id, saved.record(), packet.decision_id, packet.packet_id, chat_id, existing[1]))
             _require(changed.rowcount == 1, "PROJECT_RESERVATION_INVALID")
+
+
+def _read_pinned_a03_turn(txn: _SQLiteTransaction, packet: ContinuityPacket) -> _ProjectReservation:
+    row = txn.connection.execute(
+        "SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+        (packet.decision_id, packet.packet_id),
+    ).fetchone()
+    _require(row is not None, "PROJECT_RESERVATION_INVALID")
+    saved = _ProjectReservation.read(row[1], row[0])
+    _require(saved.a03_observation_sha256 is not None, "A03_BRAIN_OBSERVATION_NOT_PINNED")
+    _verify_a03_reservation_observation_transition(packet, saved, saved)
+    return saved
+
+
+def _persist_a03_original_before_projection(
+    txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
+    owner: ProductionPipelineOrchestrator, a10_request_sha256: str, *,
+    expected: cdp_doorbell.A03BrainDotReturn,
+    observed: cdp_doorbell.A03BrainDotObservation, account_id: str,
+) -> _ProjectReservation:
+    """Keep native Wake journal and owner sidecars separate; no Send or R2/R3."""
+    from ai_commerce.production_orchestration.a03_brain_acceptance import capture_a03_brain_turn
+
+    ctx = _decode_unique(packet.context)
+    _require(ctx.get("decision", {}).get("obligation") == _A03_BRAIN_OBLIGATION
+             and ctx.get("execution", {}).get("consumer") == "a03"
+             and txn.registration.project_only
+             and type(account_id) is str and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", account_id) is not None
+             and saved.phase == "SEND_RESERVED" and saved.user_turn_ref is not None
+             and type(expected) is cdp_doorbell.A03BrainDotReturn
+             and expected.reservation_id == _ProjectReservation.id_for(packet, saved.selection),
+             "PROJECT_RESERVATION_INVALID")
+    current = txn.connection.execute(
+        "SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+        (packet.decision_id, packet.packet_id),
+    ).fetchone()
+    _require(current is not None and _ProjectReservation.read(current[1], current[0]) == saved,
+             "PROJECT_RESERVATION_INVALID")
+    original_sha = capture_a03_brain_turn(
+        owner, a10_request_sha256, expected=expected, witness=observed, document=saved.document,
+        payload_sha256=saved.payload_sha256, destination_sha256=saved.dot_target_sha256,
+        account_id=account_id, user_turn_ref=saved.user_turn_ref,
+    )
+    updated = replace(saved, a03_observation_sha256=original_sha,
+                      a03_account_sha256=bytes_digest(account_id.encode("utf-8")))
+    _write_project_wake(txn, packet, updated)
+    readback = _read_pinned_a03_turn(txn, packet)
+    _require(readback == updated, "PROJECT_RESERVATION_INVALID")
+    return readback
 
 
 def _project_wake_preview(db, registration: Registration, packet: ContinuityPacket) -> dict | None:
@@ -13099,6 +13272,10 @@ def _project_request(db, registration: Registration, packet: ContinuityPacket,
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
                            observed: cdp_doorbell.LocalUISendResult) -> None:
+    _require(saved.a03_observation_sha256 is None
+             and (packet is None or _decode_unique(packet.context).get("decision", {}).get("obligation")
+                  != _A03_BRAIN_OBLIGATION),
+             "A03_BRAIN_TYPED_COMPLETION_REQUIRED")
     if saved.dot_target_sha256 is not None:
         if _is_a10_research_project_packet(packet):
             obs = observed.assistant_research
@@ -15745,6 +15922,11 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
             for decision_id, packet_id, chat_id, record in db.execute(
                     "SELECT decision_id, packet_id, chat_id, record FROM project_wakes"):
                 saved = _ProjectReservation.read(record, chat_id)
+                if saved.a03_observation_sha256 is not None:
+                    pinned_packet = journal._read_continuity_packet(db, packet_id)
+                    _require(pinned_packet is not None and pinned_packet.decision_id == decision_id,
+                             "PROJECT_RESERVATION_INVALID")
+                    _verify_a03_reservation_observation_transition(pinned_packet, saved, saved)
                 if saved.phase == "UI_TURN_OBSERVED" or (
                         saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging):
                     continue

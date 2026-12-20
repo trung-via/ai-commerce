@@ -21176,6 +21176,72 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
     return _Inv(), state
 
 
+def test_a03_standing_policy_is_scoped_to_owned_project_config_and_reuses_a10(flat05, monkeypatch):
+    i = flat05.i
+    selected = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    binding = replace(i["registration"].binding, route_id=r._PROJECT_ROUTE, chat_url=selected.project_url)
+    registration = replace(i["registration"], binding=binding, evidence_type="GITHUB_AUTHENTICATED")
+    base = {
+        "schema": "WakeHubRuntimeR1.v1", "registration": asdict(registration),
+        "journal": str(i["config_path"].with_name("a03-config-test.sqlite3")),
+        "chrome_config": i["config"]["chrome_config"],
+        "ui_delivery": {"schema": r._UI_DELIVERY_SCHEMA, "transport": r._PLAYWRIGHT},
+        r._PROJECT_WAKE: {"schema": r._PROJECT_WAKE_SCHEMA, **selected.identity()},
+        r._PRODUCTION_RESEARCH_CONFIG: {
+            "state_dir": str(i["config_path"].with_name("prod-a03")),
+            "a10_state_dir": str(i["config_path"].with_name("prod-a10")),
+            "authorization_ref": "owner:existing-a10",
+        },
+    }
+    value = {"account_id": "owner-bound", "request_not_before": "2026-12-21T00:00:00Z"}
+    enabled = {**base, r._PRODUCTION_A03_BRAIN_CONFIG: value}
+
+    cfg_path = i["config_path"].with_name("a03-policy-test.json")
+    i["save"](cfg_path, enabled)
+    runtime = r._read_runtime_config(cfg_path, i["root"])
+    ownership_checks = []
+    monkeypatch.setattr(r, "_revalidate_owned", lambda *_: ownership_checks.append(1))
+    first = r._read_a03_brain_standing_policy(runtime)
+    assert first.account_id == value["account_id"] and first.source_sha == registration.source_sha
+    assert first.request_not_before == value["request_not_before"]
+    assert first == r._read_a03_brain_standing_policy(runtime)
+    assert len(ownership_checks) == 2
+    candidates = []
+    from ai_commerce.production_orchestration import a03_brain_request
+    monkeypatch.setattr(a03_brain_request, "discover_a03_brain_intakes",
+                        lambda **kwargs: candidates.append(kwargs) or ())
+    assert r._discover_registered_a03_brain_intakes(runtime) == (first, (), ())
+    assert candidates[0]["authorization_ref"] == "owner:existing-a10"
+    assert candidates[0]["source_sha"] == registration.source_sha
+    assert candidates[0]["request_not_before"] == value["request_not_before"]
+    from ai_commerce.production_orchestration.contracts import OrchestrationError
+    monkeypatch.setattr(a03_brain_request, "discover_a03_brain_intakes",
+                        lambda **_: (("a" * 64, "large-task"), ("b" * 64, "small-task")))
+
+    def wire_bounds(task, claim):
+        assert claim == "0" * 64
+        if task == "large-task":
+            raise OrchestrationError("A03_BRAIN_REQUEST_TOO_LARGE")
+        return b"small valid fixture"
+
+    monkeypatch.setattr(a03_brain_request, "render_a03_brain_dot_carrier", wire_bounds)
+    assert r._discover_registered_a03_brain_intakes(runtime) == (
+        first, (("b" * 64, "small-task"),), ("a" * 64,),
+    )
+    assert r._discover_registered_a03_brain_intakes(replace(runtime, raw=base)) == (None, (), ())
+
+    for invalid in ({**value, "grant": "payload"}, {**value, "budget": 0},
+                    {**value, "account_id": ""}, {**value, "request_not_before": "yesterday"}):
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_POLICY_INVALID$"):
+            r._runtime_config_contents({**base, r._PRODUCTION_A03_BRAIN_CONFIG: invalid},
+                                       registration_only=False)
+    without_owner_roots = dict(enabled)
+    without_owner_roots.pop(r._PRODUCTION_RESEARCH_CONFIG)
+    with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_POLICY_INVALID$"):
+        r._runtime_config_contents(without_owner_roots, registration_only=False)
+    assert not Path(base["journal"]).exists()
+
+
 def test_r2_runtime_config_production_review_whitelist_and_validation(flat05):
     i = flat05.i
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
@@ -23523,6 +23589,84 @@ def test_live_project_production_research_reload_observe_projection_and_monotoni
         }
         assert staged_demands[0] == ()
         assert len(staged_demands[1]) == 1 and staged_demands[1][0].endswith(":" + registered_sha)
+
+
+def test_a03_observation_pin_belongs_to_one_durable_project_wake(monkeypatch):
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    packet = SimpleNamespace(context=json.dumps({
+        "decision": {"obligation": r._A03_BRAIN_OBLIGATION},
+        "execution": {"consumer": "a03"},
+    }))
+    wrong_packet = SimpleNamespace(context=json.dumps({
+        "decision": {"obligation": r._A10_RESEARCH_OBLIGATION},
+        "execution": {"consumer": "a10"},
+    }))
+    pre = r._ProjectReservation(
+        selection, "SEND_RESERVED", document="a" * 64, prior_refs=("old-turn",),
+        opening=True, native_staging=True, payload_sha256="b" * 64,
+        dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+        browser=("c" * 64, "d" * 64, 1),
+    )
+    assert "a03_observation_sha256" not in json.loads(pre.record())
+    witnessed = replace(pre, user_turn_ref="exact-user-turn")
+    pinned = replace(witnessed, a03_observation_sha256="e" * 64, a03_account_sha256="9" * 64)
+    completed = replace(pinned, phase="UI_TURN_OBSERVED",
+                        user_turn_ref=None, turn_ref="exact-user-turn")
+    for before, after in ((witnessed, pinned), (pinned, pinned), (pinned, completed), (completed, completed)):
+        r._verify_a03_reservation_observation_transition(packet, before, after)
+        assert r._ProjectReservation.read(after.record(), None) == after
+    for pkt, before, after in (
+        (packet, None, pinned), (packet, pre, pinned), (wrong_packet, witnessed, pinned),
+        (packet, pinned, witnessed), (packet, pinned, replace(pinned, a03_observation_sha256="f" * 64)),
+        (packet, pinned, replace(pinned, payload_sha256="f" * 64)),
+        (packet, witnessed, replace(pinned, user_turn_ref="other-user-turn")),
+        (packet, pinned, replace(pinned, document="f" * 64)),
+        (packet, pinned, replace(pinned, a03_account_sha256="f" * 64)),
+        (packet, pinned, replace(completed, turn_ref="other-user-turn")),
+        (packet, completed, pinned),
+    ):
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+            r._verify_a03_reservation_observation_transition(pkt, before, after)
+    with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+        replace(pre, a03_observation_sha256="e" * 64)
+    with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_TYPED_COMPLETION_REQUIRED$"):
+        r._complete_project_wake(None, packet, witnessed, None)
+
+    from ai_commerce.production_orchestration import a03_brain_acceptance
+
+    exact_packet = r.ContinuityPacket("1" * 32, "2" * 64, "3" * 64, packet.context)
+    expected = r.cdp_doorbell.A03BrainDotReturn(
+        "4" * 64, r._ProjectReservation.id_for(exact_packet, selection), "a03:exact",
+    )
+    enter_args = []
+
+    def capture(_owner, a10_sha, **kwargs):
+        enter_args.append((a10_sha, kwargs))
+        return "e" * 64
+
+    monkeypatch.setattr(a03_brain_acceptance, "capture_a03_brain_turn", capture)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute(r._PROJECT_WAKE_TABLE)
+        db.execute("INSERT INTO project_wakes VALUES (?, ?, ?, ?)",
+                   (exact_packet.decision_id, exact_packet.packet_id, None, witnessed.record()))
+        txn = SimpleNamespace(connection=db, registration=SimpleNamespace(project_only=True),
+                              execution_write=lambda **_: nullcontext(db))
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_OBSERVATION_NOT_PINNED$"):
+            r._read_pinned_a03_turn(txn, exact_packet)
+        written = r._persist_a03_original_before_projection(
+            txn, exact_packet, witnessed, None, "5" * 64,
+            expected=expected, observed=None, account_id="owner-bound",
+        )
+        assert written.a03_observation_sha256 == "e" * 64
+        assert written.a03_account_sha256 == hashlib.sha256(b"owner-bound").hexdigest()
+        assert r._read_pinned_a03_turn(txn, exact_packet) == written
+        assert enter_args[0][1]["user_turn_ref"] == witnessed.user_turn_ref
+        with pytest.raises(r.RuntimeHold, match="^PROJECT_RESERVATION_INVALID$"):
+            r._persist_a03_original_before_projection(
+                txn, exact_packet, witnessed, None, "5" * 64,
+                expected=expected, observed=None, account_id="rebound-account",
+            )
+        assert len(enter_args) == 1
 
 
 def test_dot_user_env_and_reservation_invariants(project_user_registry, monkeypatch):

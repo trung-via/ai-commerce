@@ -63,3 +63,23 @@ original observation digest and reservation scope. A resume request must
 supply that independent journal pin, not trust a sidecar pointer alone.
 A partially written immutable artifact is a safe HOLD pending storage
 repair under owner authority, never an overwrite or a model retry.
+
+### Standing policy boundary (source checkpoint)
+
+The native owner configuration may carry `production_a03_brain` with
+only `account_id` and `request_not_before`. The existing protected
+`production_research` scope supplies the roots and authorization pin;
+the existing registration supplies source, target and generation. No
+budget, arbitrary policy/grant override or external effect is sourced
+from the request. Without this policy, discovery stays inactive. A
+policy record is not UI permission: the guarded adapter must still
+witness the pinned account on the same exact owner-registered target.
+Oversized obligations stay unsent before reservation and do not prevent
+ready independent obligations from being discovered.
+
+The Wake journal stores only hashes for the original accepted
+observation and account, alongside the existing payload/document/USER
+binding. The A03 owner retains original response bytes in its protected
+sidecar. A verified read-back of the Wake pin is required before
+projecting the same original response. At this checkpoint the live
+Supervisor does not invoke the source admission path or send A03.
