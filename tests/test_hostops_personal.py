@@ -11345,7 +11345,7 @@ $out | ConvertTo-Json -Compress
             row = runtime._ProjectReservation.read(raw, None)
             db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
                        (replace(row, native_staging=True, opening=False).record(), decision_id))
-        self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+        self.assertEqual(self.dispatch()["code"], "PROJECT_JOURNAL_CONFLICT")
         self.stop_effect.assert_not_called()
         self.launch.assert_not_called()
         journal.write_bytes(before)

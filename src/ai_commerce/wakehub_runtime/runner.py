@@ -348,6 +348,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5f4bdadf1693f5be3d7408d051f29429a673f73e"),
     # M05/A03 validated readback; same protected publisher and existing effect scope.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
+    # P3 retirement HOLD reports a fixed diagnostic without new effects.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5fb0431b1ae846794876c6d59b4ce6b003ec499c"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -428,6 +430,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5f4bdadf1693f5be3d7408d051f29429a673f73e"),
     # M05/A03 validated readback; same protected publisher and existing effect scope.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
+    # P3 retirement HOLD reports a fixed diagnostic without new effects.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5fb0431b1ae846794876c6d59b4ce6b003ec499c"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
