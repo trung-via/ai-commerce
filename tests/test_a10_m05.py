@@ -1464,7 +1464,7 @@ def test_m05_brief_file_limit_counts_utf8_and_trailing_lf(tmp_path):
     assert not _write_job_record(path, exact, byte_limit=cap, too_large="JOB_BRIEF_TOO_LARGE")
 
 
-@pytest.mark.parametrize("failure", ["before_outbox", "before_outbox_io", "observed_readback"])
+@pytest.mark.parametrize("failure", ["before_outbox", "before_outbox_io", "observed_readback", "previously_completed_io"])
 def test_cli_preserves_producer_success_when_a03_readback_is_unavailable(cli_handoff, capsys, monkeypatch, failure):
     from ai_commerce.production_orchestration import OrchestrationError, ProductionPipelineOrchestrator
     from ai_commerce.production_orchestration import orchestrator as local
@@ -1488,9 +1488,29 @@ def test_cli_preserves_producer_success_when_a03_readback_is_unavailable(cli_han
                 raise OpportunityError("FILE_IO_ERROR")
             return original(path, create=create)
         monkeypatch.setattr(local, "ledger_path", unavailable)
-        actual = handoff_cli(capsys, argv, code=2)
-        assert actual["status"] == "FAILED" and actual["reason"] == "FILE_IO_ERROR"
+        actual = handoff_cli(capsys, argv, code=4)
+        assert actual["status"] == "UNKNOWN" and actual["reason"] == "RECEIVER_STATUS_UNAVAILABLE"
         assert not (owner_dir / "production.sqlite").exists()
+    elif failure == "previously_completed_io":
+        finished = handoff_cli(capsys, argv)
+        assert finished["status"] == "SUCCESS"
+        original = sqlite3.connect
+        def unavailable(path, *args, **kwargs):
+            if Path(path) == owner_dir / "production.sqlite":
+                exc = sqlite3.OperationalError("synthetic temporary unavailable SQLite journal")
+                exc.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+                raise exc
+            return original(path, *args, **kwargs)
+        with monkeypatch.context() as scope:
+            scope.setattr(sqlite3, "connect", unavailable)
+            actual = handoff_cli(capsys, argv, code=4)
+            assert actual["status"] == "UNKNOWN" and actual["reason"] == "RECEIVER_STATUS_UNAVAILABLE"
+            held = handoff_cli(capsys, resume, code=4)
+            assert held == {**actual, "producer_status": None}
+        assert handoff_cli(capsys, resume) == {**finished, "producer_status": None}
+        with sqlite3.connect(owner_dir / "production.sqlite") as db:
+            counts = dict(db.execute("SELECT kind, COUNT(*) FROM journal GROUP BY kind"))
+        assert counts["ProductionDispatchAttempt.v1"] == counts["A03LocalInvocation.v1"] == counts["ProductionStageReceipt.v1"] == 1
     else:
         finish = ProductionPipelineOrchestrator._finish_local
         read_local = local.read_local

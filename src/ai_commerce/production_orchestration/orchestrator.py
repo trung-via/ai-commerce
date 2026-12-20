@@ -528,11 +528,8 @@ class ProductionPipelineOrchestrator:
         try:
             self.last_result = self.dispatch_local(key) if dispatch else DispatchResult(status="PENDING", completed=completed)
         except (OrchestrationError, OpportunityError, OSError) as exc:
-            if self._ordinary_local_readback_failure(exc):
-                reason = "RECEIVER_STATUS_UNAVAILABLE"
-            elif isinstance(exc, OrchestrationError) and str(exc) == "A03_WITNESS_RECONCILIATION_REQUIRED":
-                reason = str(exc)
-            else:
+            reason = self._a03_readback_issue(exc)
+            if reason is None:
                 raise
             self.last_result = DispatchResult(status="UNKNOWN", completed=completed, reason=reason)
         return self.last_result
@@ -1746,20 +1743,34 @@ class ProductionPipelineOrchestrator:
                                 and str(exc) == "JOURNAL_RECORD_INVALID"
                                 and isinstance(underlying, OpportunityError)
                                 and underlying.code == "FILE_IO_ERROR")
-        if cls._ordinary_local_readback_failure(exc) or wrapped_read_failure:
+        if wrapped_read_failure or cls._a03_readback_issue(exc) == "RECEIVER_STATUS_UNAVAILABLE":
             return DispatchResult(status="UNKNOWN", completed=completed,
                                   reason="RECEIVER_STATUS_UNAVAILABLE")
-        if isinstance(exc, OrchestrationError) and str(exc) in {
+        if cls._a03_readback_issue(exc) or isinstance(exc, OrchestrationError) and str(exc) in {
                 "INVOCATION_WITNESS_MISMATCH", "DISPATCH_RECEIPT_BINDING"}:
             raise OrchestrationError("A03_WITNESS_RECONCILIATION_REQUIRED") from exc
         raise exc
 
     @staticmethod
-    def _ordinary_local_readback_failure(exc: Exception) -> bool:
-        return (isinstance(exc, OSError)
-                or isinstance(exc, OpportunityError) and exc.code == "FILE_IO_ERROR"
-                or isinstance(exc, OrchestrationError)
-                and str(exc) in ("JOURNAL_UNAVAILABLE", "JOURNAL_INVALID"))
+    def _a03_readback_issue(exc: Exception) -> str | None:
+        """Classify only an already authorized local A03 state read."""
+        unavailable = "RECEIVER_STATUS_UNAVAILABLE"
+        reconcile = "A03_WITNESS_RECONCILIATION_REQUIRED"
+        if isinstance(exc, OSError) or isinstance(exc, OpportunityError) and exc.code == "FILE_IO_ERROR":
+            return unavailable
+        if not isinstance(exc, OrchestrationError):
+            return None
+        if str(exc) in ("JOURNAL_UNAVAILABLE", "JOURNAL_INVALID"):
+            cause = exc.__cause__ or exc.__context__
+            code = getattr(cause, "sqlite_errorcode", None)
+            if isinstance(cause, sqlite3.Error) and isinstance(code, int) and (code & 0xff) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR,
+                    sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN):
+                return unavailable
+            return reconcile
+        if str(exc) in ("JOURNAL_SCHEMA_VERSION", "JOURNAL_RECORD_INVALID", reconcile):
+            return reconcile
+        return None
 
     def resume_local(self) -> tuple[DispatchResult, ...]:
         """Resume this caller's bounded journey/cycle; never run another grant."""
