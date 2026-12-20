@@ -226,3 +226,37 @@ def accept_supervisor_training_grade(pilot, raw, *, witness, scope, authority,
     return pilot.accept_verified_grade(
         grade, defer_successor=True, native_manifest_sha256=manifest_sha256,
     )
+
+
+
+def resume_supervisor_training_successor(
+    pilot, raw, *, witness, scope, authority, artifacts, revalidate,
+    original_manifest_sha256, successor_manifest_sha256,
+) -> Step:
+    """Explicit internal native successor seam; never an unbound signature-only resume.
+
+    Reverifies the signed receipt and ordered prior arm bytes, then lets the ledger
+    atomically bind the distinct successor manifest to the exact original custody.
+    A restored receipt uses accepted-receipt semantics, not fresh acceptance.
+    """
+    try:
+        _require(type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
+                 and type(artifacts) is tuple and len(artifacts) == 2
+                 and callable(revalidate) and _hex(original_manifest_sha256)
+                 and _hex(successor_manifest_sha256)
+                 and original_manifest_sha256 != successor_manifest_sha256
+                 and type(pilot) is TrainingPilot and type(scope) is TrainingGradeScope
+                 and pilot.native_manifest(scope.turn.round_id) == original_manifest_sha256
+                 and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024
+                         for value in artifacts)
+                 and tuple(sha256(value).hexdigest() for value in artifacts)
+                     == witness.outcome.artifact_digests)
+        revalidate()
+        grade = _grade_for(pilot, raw, witness, scope, authority, resume=True)
+        revalidate()
+    except (Denied, OSError, ValueError, RecursionError):
+        return Step.GRADE_REJECTED
+    return pilot.resume_after_verified_grade(
+        grade, native_manifest_sha256=successor_manifest_sha256,
+        original_manifest_sha256=original_manifest_sha256,
+    )

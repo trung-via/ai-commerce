@@ -149,6 +149,7 @@ class TrainingPilot:
 
     def resume_after_verified_grade(
         self, grade: FinalGrade, *, native_manifest_sha256: str | None = None,
+        original_manifest_sha256: str | None = None,
     ) -> Step:
         """On authorized resume, use the same immutable authenticated receipt.
 
@@ -162,6 +163,7 @@ class TrainingPilot:
             grade_id=grade.receipt_id, resume_witness=self._resume_witness(grade, request),
             successor=(request.round_id, request.variant, request.rubric),
             native_manifest_sha256=native_manifest_sha256,
+            original_manifest_sha256=original_manifest_sha256,
         )
         if reserved is None:
             return Step.NOT_ADMITTED

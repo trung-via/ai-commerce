@@ -8,6 +8,13 @@ from pathlib import Path
 import sqlite3
 
 
+# Backward-compatible private custody; legacy digest-only rows keep NULL/0 and can never send.
+_NATIVE_CUSTODY_COLUMNS = (
+    ("document", "TEXT"), ("prior_ref", "TEXT"), ("user_ref", "TEXT"),
+    ("fence", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
 class TrainingLedger:
     def __init__(self, database: Path):
         self.database = database
@@ -40,6 +47,10 @@ class TrainingLedger:
                     witness TEXT NOT NULL
                 );
             """)
+            have = {row[1] for row in db.execute("PRAGMA table_info(training_native_attempt)")}
+            for name, ddl in _NATIVE_CUSTODY_COLUMNS:
+                if name not in have:
+                    db.execute(f"ALTER TABLE training_native_attempt ADD COLUMN {name} {ddl}")
             return db
         except BaseException:
             db.close()
@@ -89,10 +100,76 @@ class TrainingLedger:
         ).fetchone()
         return row[0] if row is not None else None
 
+    def record_native_document(
+        self, *, round_id: str, manifest_sha256: str, document: str, prior_ref: str,
+    ) -> bool:
+        """Once, before any stage/click: private actual document and prior refs."""
+        _check_refs(round_id, document, prior_ref)
+        _check_native_manifest(manifest_sha256)
+        with closing(self._connect()) as db, db:
+            return db.execute(
+                "UPDATE training_native_attempt SET document = ?, prior_ref = ? "
+                "WHERE round_id = ? AND manifest_sha256 = ? AND document IS NULL AND fence = 0",
+                (document, prior_ref, round_id, manifest_sha256),
+            ).rowcount == 1
+
+    def advance_native_fence(self, *, round_id: str, manifest_sha256: str, to: int) -> bool:
+        """Monotonic one-shot compare-and-set: 1 = stage may start, 2 = click may start.
+
+        Record before the effect; True is the only authority to attempt it. Never reset.
+        """
+        _check_refs(round_id)
+        _check_native_manifest(manifest_sha256)
+        if type(to) is not int or to not in (1, 2):
+            raise ValueError("invalid native fence")
+        with closing(self._connect()) as db, db:
+            return db.execute(
+                "UPDATE training_native_attempt SET fence = ? WHERE round_id = ? "
+                "AND manifest_sha256 = ? AND document IS NOT NULL AND fence = ?",
+                (to, round_id, manifest_sha256, to - 1),
+            ).rowcount == 1
+
+    def record_native_user(self, *, round_id: str, manifest_sha256: str, user_ref: str) -> bool:
+        """Once, after the click was fenced: the read-back stable USER witness."""
+        _check_refs(round_id, user_ref)
+        _check_native_manifest(manifest_sha256)
+        with closing(self._connect()) as db, db:
+            return db.execute(
+                "UPDATE training_native_attempt SET user_ref = ? WHERE round_id = ? "
+                "AND manifest_sha256 = ? AND fence = 2 AND user_ref IS NULL",
+                (user_ref, round_id, manifest_sha256),
+            ).rowcount == 1
+
+    def native_custody(self, round_id: str) -> dict | None:
+        """Read-only private custody; legacy rows report None fields and fence 0."""
+        _check_refs(round_id)
+        if not self.database.exists():
+            return None
+        uri = self.database.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            cols = {row[1] for row in db.execute("PRAGMA table_info(training_native_attempt)")}
+            if "manifest_sha256" not in cols:
+                return None
+            names = [n for n, _ in _NATIVE_CUSTODY_COLUMNS if n in cols]
+            row = db.execute(
+                f"SELECT manifest_sha256, {', '.join(names)} FROM training_native_attempt "
+                "WHERE round_id = ?", (round_id,),
+            ).fetchone() if names else db.execute(
+                "SELECT manifest_sha256 FROM training_native_attempt WHERE round_id = ?",
+                (round_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        found = dict(zip(["manifest_sha256", *names], row))
+        return {"manifest_sha256": found["manifest_sha256"], "document": found.get("document"),
+                "prior_ref": found.get("prior_ref"), "user_ref": found.get("user_ref"),
+                "fence": found.get("fence", 0)}
+
     def resume_after(
         self, *, grade_id: str, successor: tuple[str, str, str],
         resume_witness: str | None = None,
         native_manifest_sha256: str | None = None,
+        original_manifest_sha256: str | None = None,
     ) -> str | None:
         """On explicit readiness/resume, advance from the exact latest grade.
 
@@ -102,6 +179,7 @@ class TrainingLedger:
         _check_refs(grade_id)
         _check_candidate(successor)
         _check_native_manifest(native_manifest_sha256)
+        _check_native_manifest(original_manifest_sha256)
         if resume_witness is not None:
             _check_refs(resume_witness)
         with closing(self._connect()) as db, db:
@@ -113,6 +191,10 @@ class TrainingLedger:
                 return None
             original_manifest = self._native_manifest(db, row[1])
             if (original_manifest is None) != (native_manifest_sha256 is None):
+                return None
+            if original_manifest_sha256 is not None and original_manifest != original_manifest_sha256:
+                return None
+            if native_manifest_sha256 is not None and native_manifest_sha256 == original_manifest:
                 return None
             witness = db.execute(
                 "SELECT witness FROM training_resume_witness WHERE grade_id = ?", (grade_id,)
@@ -146,7 +228,10 @@ class TrainingLedger:
         if cursor.rowcount != 1:
             return False
         if manifest is not None:
-            db.execute("INSERT INTO training_native_attempt VALUES (?, ?)", (round_id, manifest))
+            db.execute(
+                "INSERT INTO training_native_attempt(round_id, manifest_sha256) VALUES (?, ?)",
+                (round_id, manifest),
+            )
         return True
 
     def accept_grade(
