@@ -2097,6 +2097,20 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert cli_path in selected["affected_paths"]
     assert "tests/test_hov01_observability.py" in observability.tests
 
+    # Training's protected admission reuses the same Supervisor runner.
+    # The runner imports the bridge package, so both planners reach this
+    # registered consumer without adding a direct Training-to-M05 edge.
+    runner = "src/ai_commerce/wakehub_runtime/runner.py"
+    bridge_init = "src/ai_commerce/opportunity/bridge/__init__.py"
+    _assert_import_chain(real_tree.graph[0], [runner, bridge_init, path])
+    training = next(g for g in real_tree.groups if g.name == "training-native-admission")
+    assert training.name in real_tree.persisted_names
+    assert runner in training.consumers and runner in selected["affected_paths"]
+    assert set(training.tests) == {"tests/test_training_admission.py", "tests/test_training_native_send.py"}
+    training_binding = next(e["binding"] for e in selected["groups"] if e["group"] == training.name)
+    assert set(training.tests) <= set(training_binding["argv"])
+    assert training_binding["candidate_files"][path] == real_tree.files[path]
+
     if v21:
         # V2.1 bounds imports to two edges. The schema reaches the A03
         # registration via briefs.py before it reaches any A03 source or test.
@@ -2128,7 +2142,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         assert wakehub_runner in selected["affected_paths"]
         expected_v21 = {
             "a03", "a10", "cli", "observability", "production-orchestration",
-            "wakehub-cdp-native", "wakehub-runtime",
+            "training-native-admission", "wakehub-cdp-native", "wakehub-runtime",
         } | production_consumers
         if path == producer:
             # The orchestrator is used by creative/v2.py, A04's registered
@@ -2215,7 +2229,8 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         "hostops-d5-control", "hostops-ef02-attempt-r02",
         "hostops-ef02-attempt-reconcile", "hostops-personal", "integrity",
         "mt01", "mt01-v21", "observability", "production-orchestration",
-        "provider", "repair", "training-independent-grade", "training-v2-ledger", "wakehub-cdp-native", "wakehub-g2-native",
+        "provider", "repair", "training-independent-grade", "training-native-admission",
+        "training-v2-ledger", "wakehub-cdp-native", "wakehub-g2-native",
         "wakehub-g2-private-broker", "wakehub-g3-native-enrollment",
         "wakehub-runtime",
     }

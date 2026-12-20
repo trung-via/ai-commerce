@@ -975,7 +975,9 @@ def approved_groups() -> tuple[TestGroup, ...]:
                   + sources("opportunity/bridge", "__init__ briefs cli schemas"),
                   consumers=("scripts/a10_demo.py",),
                   contracts=contracts("SignalImport.v1 SignalSourceSnapshot.v1 TrendSignal.v1 AudienceInsight.v1 OpportunityProposal.v1 OpportunityCreativeBridge.v1")
-                  + ("src/ai_commerce/opportunity/proposals/verification.json", "src/ai_commerce/opportunity/bridge/verification.json")),
+                  + ("src/ai_commerce/opportunity/proposals/verification.json",
+                     "src/ai_commerce/opportunity/bridge/verification.json",
+                     "src/ai_commerce/opportunity/bridge/README.md")),
         TestGroup("a10-m02", ("src/ai_commerce/opportunity/trends/tests/test_m02.py",), ("A10.trends",),
                   sources("opportunity/trends", "__init__ schemas tracking"),
                   contracts=tuple(f"src/ai_commerce/opportunity/trends/{name}.v1.schema.json"
