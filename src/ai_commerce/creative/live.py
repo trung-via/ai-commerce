@@ -929,6 +929,11 @@ class AntigravityCliTerminalReceipt:
     error_code: str
     observed_model: str = "UNKNOWN"
     observed_usage: tuple[tuple[str, int], ...] | None = None
+    # Structural capture commitments, not authenticated execution fields.
+    request_stdin_sha256: str | None = None
+    response_text_sha256: str | None = None
+    structured_output_sha256: str | None = None
+    conversation_id_sha256: str | None = None
     observed_effort: Literal["UNKNOWN"] = field(init=False, default="UNKNOWN")
     observed_account: Literal["UNKNOWN"] = field(init=False, default="UNKNOWN")
     observed_session: Literal["UNKNOWN"] = field(init=False, default="UNKNOWN")
@@ -1067,10 +1072,16 @@ class AntigravityCliTurn:
                 return receipt("AGY_TERMINAL_SCHEMA_INVALID")
             if not Draft202012Validator(schema).is_valid(envelope):
                 return receipt("AGY_TERMINAL_SCHEMA_INVALID")
-            parse_creative_output(self.task.job.request, canonical_bytes(envelope["output"]).decode("utf-8"))
-        except (ValueError, TypeError, RecursionError):
+            output_bytes = canonical_bytes(envelope["output"])
+            parse_creative_output(self.task.job.request, output_bytes.decode("utf-8"))
+            response_digest = sha256_bytes(terminal["response"].encode("utf-8"))
+            conversation_digest = sha256_bytes(terminal["conversation_id"].encode("utf-8"))
+        except (KeyError, ValueError, TypeError, RecursionError):
             return receipt("AGY_TERMINAL_SCHEMA_INVALID")
-        result = receipt(_AGY_SESSION_UNAVAILABLE, "SUCCESS")
+        result = replace(receipt(_AGY_SESSION_UNAVAILABLE, "SUCCESS"),
+                         response_text_sha256=response_digest,
+                         structured_output_sha256=sha256_bytes(output_bytes),
+                         conversation_id_sha256=conversation_digest)
         if cwd is None:
             return result
         # The terminal usage is session-cumulative. The parser permits just one turn.
@@ -1266,8 +1277,9 @@ class AntigravityCliCreativeClient:
                         _need(self._verify_executable() == identity, "AGY_CLI_EXECUTABLE_CHANGED")
                     except (OSError, ValueError, RuntimeError, _CLIStopped):
                         raise _CLIStopped("AGY_CLI_EXECUTABLE_CHANGED") from None
-                return turn._check_claimed_terminal(process.stdout, returncode=process.returncode,
-                                                    capture_complete=True, cwd=directory, stderr=process.stderr)
+                capture = turn._check_claimed_terminal(process.stdout, returncode=process.returncode,
+                                                       capture_complete=True, cwd=directory, stderr=process.stderr)
+                return replace(capture, request_stdin_sha256=sha256_bytes(packet))
         except subprocess.TimeoutExpired:
             return turn._check_claimed_terminal(b"", returncode=None, capture_complete=False, timed_out=True)
         except _CLIStopped as exc:

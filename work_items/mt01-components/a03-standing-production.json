@@ -1,0 +1,9 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "a03-standing-production",
+  "sources": ["src/ai_commerce/creative/standing_policy.py"],
+  "tests": ["tests/test_a03_standing_policy.py"],
+  "acs": ["CREATIVE.a03-production-standing-policy"],
+  "consumers": [],
+  "contracts": []
+}

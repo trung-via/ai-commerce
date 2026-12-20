@@ -1,0 +1,9 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "a03-checkpoint",
+  "sources": ["src/ai_commerce/production_orchestration/a03_checkpoint.py"],
+  "tests": ["tests/test_a03_checkpoint.py"],
+  "acs": ["PRODUCTION.A03.dormant-intake-r2-r3-checkpoint"],
+  "consumers": [],
+  "contracts": []
+}

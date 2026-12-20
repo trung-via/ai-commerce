@@ -1780,6 +1780,9 @@ def test_agy_native_turn_sends_one_private_event_and_closes_stdin(agy_preflight_
     assert receipt.job_sha256 == task.job.digest and receipt.source_brief_sha256 == task.job.source_brief_digest
     assert receipt.requested_configuration_sha256 == sha256_bytes(canonical_bytes(config.to_dict()))
     assert receipt.observed_model == config.model and dict(receipt.observed_usage) == AGY_USAGE
+    packet = canonical_bytes({"event": "user", "message": {"content": turn.canonical_payload.decode("utf-8")}}) + b"\n"
+    assert receipt.request_stdin_sha256 == sha256_bytes(packet)
+    assert receipt.response_text_sha256 and receipt.structured_output_sha256 and receipt.conversation_id_sha256
     assert (receipt.observed_effort, receipt.observed_account, receipt.observed_session) == ("UNKNOWN",) * 3
     public_fields = asdict(receipt)
     assert "verified_reasoning_receipt" not in public_fields
@@ -1988,6 +1991,10 @@ def test_agy_structural_success_is_private_task_bound_hold_and_one_shot(
     assert receipt.output_schema_sha256 == sha256_bytes(canonical_bytes(turn.output_schema))
     assert receipt.stdout_sha256 == sha256_bytes(raw) and receipt.stream_nonce == envelope["stream_nonce"]
     assert receipt.observed_model == "UNKNOWN" and receipt.observed_usage is None
+    assert receipt.request_stdin_sha256 is None
+    assert receipt.structured_output_sha256 == sha256_bytes(canonical_bytes(envelope["output"]))
+    assert receipt.response_text_sha256 == sha256_bytes(events[-1]["result"]["response"].encode("utf-8"))
+    assert receipt.conversation_id_sha256 == sha256_bytes(AGY_CONVERSATION_ID.encode("utf-8"))
     public = json.dumps(asdict(receipt))
     assert all(value not in public for value in (
         TEXT, task.authorization.authorization_ref, "private-account", "private-session", AGY_CONVERSATION_ID,

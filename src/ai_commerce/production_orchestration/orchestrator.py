@@ -3860,6 +3860,13 @@ class ProductionPipelineOrchestrator:
 
     def inspect_a10_downstream(self, request_sha256: str, receipt: dict, raw: bytes) -> tuple[str, str | None]:
         """Read the original route's committed receipt without recovering or dispatching it."""
+        outcome, proof = self._inspect_a10_downstream_receipt(request_sha256, receipt, raw)
+        return outcome, proof.sha256 if proof is not None else None
+
+    def _inspect_a10_downstream_receipt(
+        self, request_sha256: str, receipt: dict, raw: bytes,
+    ) -> tuple[str, ProductionStageReceipt | None]:
+        """Owner-only exact receipt for in-process continuation, never repairs."""
         grant = self._grant()
         require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
         pair = self._load_committed_a10_research_pair(request_sha256)
@@ -3905,7 +3912,7 @@ class ProductionPipelineOrchestrator:
                                  (row["key"], proof.schema_version)).fetchall()
             require(len(records) == 1 and json.loads(records[0]["body"]) == proof.to_dict(),
                     "DISPATCH_RECEIPT_BINDING")
-            return "A03_INTAKE_VERIFIED", proof.sha256
+            return "A03_INTAKE_VERIFIED", proof
 
     @staticmethod
     def _write_immutable_bytes(path: Path, raw: bytes, *, limit: int) -> None:
