@@ -21224,6 +21224,43 @@ def test_a03_source_admission_reuses_project_journal_and_proves_custody(project_
             r._reopen_project_a03_brain_demand(txn, runtime, demand)
 
 
+@pytest.mark.parametrize("scenario", ["ready", "drift", "oversized", "blocked"])
+def test_a03_stage_owner_admission_does_not_reserve_or_send(project_issue_ingress, monkeypatch, scenario):
+    from ai_commerce.production_orchestration.a03_brain_request import A03CreativeBrainRequest
+
+    f = project_issue_ingress
+    raw = {r._PRODUCTION_A03_BRAIN_CONFIG: {}} if scenario != "blocked" else {}
+    chrome = SimpleNamespace(runtime=SimpleNamespace(registration=f.registration, journal=f.journal,
+                                                     principal=f.owner, raw=raw), stop=lambda: False)
+    task = A03CreativeBrainRequest(f.registration.source_sha, "journey:synthetic", "cycle:synthetic",
+                                   "job-1", "b" * 64, "receipt", "c" * 64, b'{"brief_id":"fixture"}')
+    policy = r._A03BrainStandingPolicy("d" * 64, "private-account", "2026-12-21T00:00:00Z", task.source_sha)
+    ready = (("e" * 64, task),)
+    oversize = ("f" * 64,)
+    initial = (policy, () if scenario == "oversized" else ready, oversize)
+    live = (policy, (), oversize) if scenario == "drift" else initial
+    calls = iter((initial, live, initial, live) if scenario != "blocked" else ())
+    monkeypatch.setattr(r, "_discover_registered_a03_brain_intakes", lambda _: next(calls))
+    # Initialize the real owner journal, but with no staged A03 work.
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+        txn.write(data)
+    if scenario == "drift":
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_SCOPE_CHANGED$"):
+            r._stage_project_a03_brain(chrome)
+    else:
+        want = "PROJECT_DECISION_WAITING" if scenario == "blocked" else "A03_BRAIN_REQUEST_TOO_LARGE"
+        assert r._stage_project_a03_brain(chrome).code == want
+        if scenario == "ready":
+            assert r._stage_project_a03_brain(chrome).code == want
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        db = txn.connection
+        present = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='decision_demands'").fetchone()[0]
+        assert (db.execute("SELECT COUNT(*) FROM decision_demands").fetchone()[0] if present else 0) == (
+            1 if scenario == "ready" else 0
+        )
+        assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='project_wakes'").fetchone() == (0,)
+
+
 def test_a03_source_event_is_typed_and_keeps_identity_across_policy_drift():
     from ai_commerce.production_orchestration.a03_brain_request import A03CreativeBrainRequest
 

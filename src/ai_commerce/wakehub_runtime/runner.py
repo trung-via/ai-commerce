@@ -11712,6 +11712,38 @@ def _reopen_project_a03_brain_demand(txn: _SQLiteTransaction, runtime: _RuntimeC
     return policy, a10_sha, task
 
 
+def _stage_project_a03_brain(chrome: _SupervisorChrome) -> Result:
+    """Stage only owner-admitted A03 intakes. This path never reserves or sends."""
+    runtime = chrome.runtime
+    journal, registration = runtime.journal, runtime.registration
+    waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
+    if _PRODUCTION_A03_BRAIN_CONFIG not in runtime.raw or not journal.path.exists():
+        return waiting
+    _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+    initial_policy, ready, oversized = _discover_registered_a03_brain_intakes(runtime)
+    if initial_policy is None:
+        return waiting
+    if ready:
+        initial = {sha: task for sha, task in ready}
+        _require(len(initial) == len(ready), "A03_BRAIN_SOURCE_INVALID")
+        with journal.locked(registration, execution_owner=runtime.principal) as (txn, data):
+            _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+            live_policy, live_ready, _ = _discover_registered_a03_brain_intakes(runtime)
+            live = {sha: task for sha, task in live_ready}
+            _require(live_policy == initial_policy and len(live) == len(live_ready),
+                     "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+            # A new intake is left for the next scan; no stale one is admitted.
+            _require(all(live.get(sha) == task for sha, task in initial.items()),
+                     "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+            for sha, task in ready:
+                _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+                _admit_project_a03_brain_source(txn, data, registration,
+                                               a10_request_sha256=sha, task=task, policy=live_policy)
+    if oversized:
+        return Result("HOLD", "A03_BRAIN_REQUEST_TOO_LARGE", "LOCAL_PRODUCTION")
+    return waiting
+
+
 def _stage_project_a10_research(chrome: _SupervisorChrome) -> Result:
     runtime = chrome.runtime
     journal, registration = runtime.journal, runtime.registration
@@ -13358,6 +13390,8 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
             continue
         if identity.kind == _ISSUE and context["decision"]["obligation"] != _PROJECT_ISSUE_OBLIGATION:
             continue  # Keep Issue coverage out of existing EF02 preview commitments.
+        if identity.kind == _A03_BRAIN_SOURCE:
+            continue  # Typed A03 is not a generic GitHub/EF02 preview.
         stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
                             (identity.key,)).fetchone()
         _require(stored is not None, "DECISION_SOURCE_UNVERIFIED")
