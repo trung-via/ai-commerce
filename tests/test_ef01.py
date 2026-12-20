@@ -1300,3 +1300,25 @@ def test_reasoning_model_state_custody(tmp_path, monkeypatch, existing, mutate):
         assert result["status"] == "REASONING_READY"
         assert result["reasoning_receipt"]["model_state_sha256_before"] == before
         assert result["reasoning_receipt"]["model_state_sha256_after"] == before
+
+
+def test_lane_specific_ef02_default_does_not_change_ef01_or_an_explicit_override(tmp_path):
+    repo = _soft_default_repo(tmp_path)
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    policy_path = repo / "config/engineering/model-defaults.v1.json"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["ef02_preferred"] = {"executor": "antigravity", "model": "gemini-4-neon-high", "effort": "high"}
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    shared = ExecutorSelection(**policy["preferred"])
+    backup = ExecutorSelection(**policy["fallback"])
+    high = ExecutorSelection(**policy["ef02_preferred"])
+    explicit = ExecutorSelection("antigravity", "claude-sonnet-5-5-medium", "medium")
+
+    assert resolve_model(repo, now=now, lane="ef01").selection == shared
+    assert resolve_model(repo, now=now, lane="ef02").selection == high
+    assert resolve_model(repo, now=now, lane="ef02", override=explicit).selection == explicit
+    quota = _soft_default_report(now, status="QUOTA_EXHAUSTED")
+    quota.update(executor=shared.executor, model=shared.model, reasoning_effort=shared.effort)
+    assert observe_result(repo, quota, now=now) == "QUOTA_FALLBACK_RECORDED"
+    assert resolve_model(repo, now=now, lane="ef01").selection == backup
+    assert resolve_model(repo, now=now, lane="ef02").selection == high

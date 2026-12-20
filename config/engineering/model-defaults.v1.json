@@ -11,5 +11,10 @@
     "model": "gpt-6.2-sol",
     "effort": "high"
   },
-  "recovery_probe_cooldown_seconds": 3600
+  "recovery_probe_cooldown_seconds": 3600,
+  "ef02_preferred": {
+    "executor": "antigravity",
+    "model": "gemini-4-neon-high",
+    "effort": "high"
+  }
 }

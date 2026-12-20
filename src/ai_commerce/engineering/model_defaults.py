@@ -1,4 +1,4 @@
-"""Human-overridable project soft defaults for NEW EF01/EF02 authoring.
+"""Human-overridable shared and EF02-specific soft defaults for NEW EF01/EF02 authoring.
 
 This module never edits a claimed EF02 packet or replays an executor. A quota
 signal permits automatic fallback only for standalone EF01. EF02 keeps its
@@ -48,12 +48,14 @@ def _parse(value: str) -> datetime:
     return _utc(date)
 
 
-def _policy(repo: Path) -> tuple[ExecutorSelection, ExecutorSelection, int]:
+def _policy(repo: Path, *, lane: str = "ef01") -> tuple[ExecutorSelection, ExecutorSelection, int]:
     try:
         obj = json.loads((repo / POLICY_PATH).read_text(encoding="utf-8"))
         if obj.get("version") != 1 or obj.get("hard_default") is not False:
             raise SelectionError("MODEL_DEFAULTS_POLICY_UNSUPPORTED")
-        primary = ExecutorSelection(**obj["preferred"])
+        shared = ExecutorSelection(**obj["preferred"])
+        primary = (ExecutorSelection(**obj["ef02_preferred"])
+                   if lane == "ef02" and "ef02_preferred" in obj else shared)
         backup = ExecutorSelection(**obj["fallback"])
         seconds = obj["recovery_probe_cooldown_seconds"]
         if {primary.executor, backup.executor} != {"codex", "antigravity"}:
@@ -96,7 +98,7 @@ def resolve_model(repo: Path, *, override: ExecutorSelection | None = None,
         raise SelectionError("MODEL_DEFAULTS_LANE_INVALID")
     if override is not None:
         return ModelDecision(override, "HUMAN_EXPLICIT", "OVERRIDE")
-    preferred, fallback, _ = _policy(Path(repo))
+    preferred, fallback, _ = _policy(Path(repo), lane=lane)
     state = _state(Path(repo), preferred=preferred)
     if state["mode"] == "QUOTA_FALLBACK":
         retry_after = state["retry_after"]
