@@ -98,7 +98,7 @@ _DOT_INSERT_FAILURE_STEPS = {
 _DOT_INSERT_FAILURE_CODES = frozenset(_DOT_INSERT_FAILURE_STEPS)
 _DOT_INSERT_INITIAL_HISTORY_RECHECK = frozenset(
     f"DOT_INSERT_INITIAL_INVENTORY_{reason}"
-    for reason in ("HISTORY_LIST", "ROW_SCOPE", "BODY", "STRAY_ID")
+    for reason in ("HISTORY_LIST", "ROW_SCOPE", "BODY", "STRAY_ID", "AMBIGUOUS")
 )
 _DOT_PREFLIGHT_INVENTORY_INVALID = "DOT_INVENTORY_PREFLIGHT_INVALID"
 _DOT_PREFLIGHT_INVENTORY_UNSTABLE = "DOT_INVENTORY_PREFLIGHT_UNSTABLE"
@@ -4971,7 +4971,9 @@ class LocalChromeDoorbellAdapter:
                     insert_outcome = None
                 # INITIAL means the browser returned before focus, selection or writing.
                 # Give a briefly remounted history one read-only recheck on this same
-                # document. Never retry ambiguity, an exception, or a later failure.
+                # document, even if the first sample contains competing rows.
+                # Persistent ambiguity still holds; mutation requires a clean exact
+                # inventory and never follows an exception or later failure.
                 if type(insert_outcome) is str and insert_outcome in _DOT_INSERT_INITIAL_HISTORY_RECHECK:
                     time.sleep(_PROJECT_POLL_SECONDS)
                     guard()
