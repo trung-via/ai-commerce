@@ -95,6 +95,10 @@ _A10_RESEARCH_CONSUMER = "a10"
 _A10_RESEARCH_SLOT = "research"
 _A10_RESEARCH_OBLIGATION = "A10_RESEARCH"
 _A03_BRAIN_OBLIGATION = "A03_BRAIN_CREATIVE"
+_A03_BRAIN_SOURCE = "a03-brain-creative"
+_A03_BRAIN_PROOF = "a03-brain-creative.v1"
+_A03_BRAIN_SOURCE_ACCEPTED = "A03_BRAIN_SOURCE_ACCEPTED"
+_A03_BRAIN_LINEAGE = "A03_BRAIN_BOUND"
 _A10_RESEARCH_LINEAGE = "A10_RESEARCH_BOUND"
 _A10_RESEARCH_PROVENANCE = "LOCAL_PRODUCTION_A10_RESEARCH"
 _PRODUCTION_RESEARCH_CONFIG = "production_research"
@@ -350,6 +354,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5f4bdadf1693f5be3d7408d051f29429a673f73e"),
     # M05/A03 validated readback; same protected publisher and existing effect scope.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
+    # P3 retirement HOLD reports a fixed diagnostic without new effects.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5fb0431b1ae846794876c6d59b4ce6b003ec499c"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -430,6 +436,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5f4bdadf1693f5be3d7408d051f29429a673f73e"),
     # M05/A03 validated readback; same protected publisher and existing effect scope.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
+    # P3 retirement HOLD reports a fixed diagnostic without new effects.
+    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5fb0431b1ae846794876c6d59b4ce6b003ec499c"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -609,6 +617,9 @@ class Event:
         if self.event_id.startswith("pulse-wait-brain-v1:"):
             _require(re.fullmatch(r"pulse-wait-brain-v1:[0-9a-f]{64}", self.event_id) is not None
                      and self.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE, "EVENT_INVALID")
+        elif self.event_id.startswith("a03-brain-creative-v1:"):
+            _require(re.fullmatch(r"a03-brain-creative-v1:[0-9a-f]{64}", self.event_id) is not None
+                     and self.attempt == 1 and self.evidence_type == "LOCAL_PRODUCTION", "EVENT_INVALID")
         elif self.event_id.startswith("a10-research-v1:"):
             _require(re.fullmatch(r"a10-research-v1:[0-9a-f]{64}", self.event_id) is not None
                      and self.evidence_type == _A10_RESEARCH_EVIDENCE, "EVENT_INVALID")
@@ -629,7 +640,7 @@ def _github_id(value: object) -> bool:
 
 @dataclass(frozen=True)
 class SourceIdentity:
-    kind: Literal["ef02-completion", "github-issue-created", "github-workflow-completed", "pulse-wait-brain", "a10-research"]
+    kind: Literal["ef02-completion", "github-issue-created", "github-workflow-completed", "pulse-wait-brain", "a10-research", "a03-brain-creative"]
     repository: str
     object_id: int | str  # GitHub run/Issue ID, or full 64-hex request_sha256 for local production sources
     attempt: int | None = None
@@ -640,10 +651,10 @@ class SourceIdentity:
                  and self.repository == self.repository.lower()
                  and _REPOSITORY.fullmatch(self.repository) is not None
                  and not {".", ".."}.intersection(self.repository.split("/")), "SOURCE_IDENTITY_INVALID")
-        if self.kind in (_PULSE_WAIT_BRAIN, _A10_RESEARCH):
+        if self.kind in (_PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE):
             _require(self.repository == REPOSITORY and type(self.object_id) is str
                      and _chrome_digest(self.object_id) and _github_id(self.attempt)
-                     and (self.kind != _A10_RESEARCH or self.attempt == 1)
+                     and (self.kind not in (_A10_RESEARCH, _A03_BRAIN_SOURCE) or self.attempt == 1)
                      and self.repository_id is None, "SOURCE_IDENTITY_INVALID")
             return
         _require(_github_id(self.object_id), "SOURCE_IDENTITY_INVALID")
@@ -735,6 +746,12 @@ class SourceEvent:
                      and self.payload.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
                      and self.payload.attempt == self.identity.attempt
                      and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
+        elif self.identity.kind == _A03_BRAIN_SOURCE:
+            _require(type(self.payload) is Event
+                     and self.payload.event_id == "a03-brain-creative-v1:" + self.identity.key
+                     and self.payload.evidence_type == "LOCAL_PRODUCTION"
+                     and self.payload.attempt == self.identity.attempt
+                     and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
         elif self.identity.kind == _A10_RESEARCH:
             _require(type(self.payload) is Event
                      and self.payload.event_id == "a10-research-v1:" + self.identity.key
@@ -773,12 +790,12 @@ class ExecutionRequest:
 class ExecutionAlias:
     """Typed external selector. Parent selectors can label several actions."""
     kind: Literal["github_issue", "ef02_batch", "ef02_action", "ef02_attempt",
-                  "github_run", "github_run_attempt", "pulse_review", "a10_research"]
+                  "github_run", "github_run_attempt", "pulse_review", "a10_research", "a03_brain"]
     parts: tuple[str | int, ...]
 
     def __post_init__(self) -> None:
         sizes = {"github_issue": 2, "ef02_batch": 2, "ef02_action": 3, "ef02_attempt": 4,
-                 "github_run": 2, "github_run_attempt": 3, "pulse_review": 2, "a10_research": 2}
+                 "github_run": 2, "github_run_attempt": 3, "pulse_review": 2, "a10_research": 2, "a03_brain": 2}
         _require(type(self.kind) is str and type(self.parts) is tuple
                  and len(self.parts) == sizes.get(self.kind), "EXECUTION_ALIAS_INVALID")
         if self.kind == "github_issue":
@@ -788,7 +805,7 @@ class ExecutionAlias:
         _require(type(repository) is str and len(repository) <= 201
                  and repository == repository.lower() and _REPOSITORY.fullmatch(repository) is not None
                  and not {".", ".."}.intersection(repository.split("/")), "EXECUTION_ALIAS_INVALID")
-        if self.kind in ("pulse_review", "a10_research"):
+        if self.kind in ("pulse_review", "a10_research", "a03_brain"):
             _require(repository == REPOSITORY and len(ids) == 1 and type(ids[0]) is str
                      and _chrome_digest(ids[0]), "EXECUTION_ALIAS_INVALID")
             return
@@ -818,7 +835,7 @@ class ExecutionLineage:
     alias: ExecutionAlias
     code: Literal["OWNER_REQUEST_PRODUCER_UNAVAILABLE", "EXECUTION_ALIAS_CONFLICT",
                   "ATTEMPT_ACTIVATION_UNVERIFIED", "OWNER_ISSUE_REQUEST_BOUND",
-                  "WORKFLOW_COMPLETION_BOUND", "PULSE_REVIEW_BOUND", "A10_RESEARCH_BOUND"]
+                  "WORKFLOW_COMPLETION_BOUND", "PULSE_REVIEW_BOUND", "A10_RESEARCH_BOUND", "A03_BRAIN_BOUND"]
     execution_id: str | None = None
     attempt_number: int | None = None
     parents: tuple[ExecutionAlias, ...] = ()
@@ -850,6 +867,7 @@ class DecisionCoverage:
             _WORKFLOW_COMPLETED: "github_run_attempt",
             _PULSE_WAIT_BRAIN: "pulse_review",
             _A10_RESEARCH: "a10_research",
+            _A03_BRAIN_SOURCE: "a03_brain",
         }.get(self.identity.kind)
         _require(type(self.identity) is SourceIdentity and type(self.selector) is ExecutionAlias
                  and self.selector.kind == expected_selector
@@ -3806,6 +3824,10 @@ def _execution_aliases(identity: SourceIdentity, source_event: dict) -> tuple[Ex
     if identity.kind == _PULSE_WAIT_BRAIN:
         _validate_pulse_wait_brain_proof(source_event)
         return (ExecutionAlias("pulse_review", (identity.repository, identity.object_id)),)
+    if identity.kind == _A03_BRAIN_SOURCE:
+        _validate_a03_brain_source_proof(source_event)
+        _require(identity.object_id == source_event["request_sha256"], "A03_BRAIN_SOURCE_INVALID")
+        return (ExecutionAlias("a03_brain", (identity.repository, identity.object_id)),)
     if identity.kind == _A10_RESEARCH:
         _validate_a10_research_proof(source_event)
         return (ExecutionAlias("a10_research", (identity.repository, identity.object_id)),)
@@ -4431,6 +4453,19 @@ def _validate_records(data: dict, registration: Registration) -> None:
                              and record["evidence"] == {},
                              "JOURNAL_INVALID")
                     continue
+                if saved.event_id.startswith("a03-brain-creative-v1:"):
+                    _require(registration.project_only and key in by_event, "JOURNAL_INVALID")
+                    identity = by_event[key]
+                    _require(identity.kind == _A03_BRAIN_SOURCE
+                             and saved.event_id == "a03-brain-creative-v1:" + identity.key
+                             and identity.attempt == saved.attempt
+                             and saved.evidence_type == "LOCAL_PRODUCTION"
+                             and record["status"] == "PENDING"
+                             and record["history"] == ["PENDING"]
+                             and record["code"] == _A03_BRAIN_SOURCE_ACCEPTED
+                             and record["evidence"] == {},
+                             "JOURNAL_INVALID")
+                    continue
                 if saved.event_id.startswith("a10-research-v1:"):
                     _require(registration.project_only and key in by_event, "JOURNAL_INVALID")
                     identity = by_event[key]
@@ -4554,6 +4589,17 @@ class _SQLiteTransaction:
                      and verified["attempt"] == event.payload.attempt
                      and event.payload.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
                      and event.payload.event_id == "pulse-wait-brain-v1:" + identity.key
+                     and digest(verified) == event.payload_sha256,
+                     "SOURCE_PROOF_MISSING")
+        elif identity.kind == _A03_BRAIN_SOURCE:
+            _require(self.registration.project_only and type(verified) is dict, "SOURCE_PROOF_MISSING")
+            _validate_a03_brain_source_proof(verified, code="SOURCE_PROOF_MISSING")
+            _require((verified["repository"], verified["request_sha256"])
+                     == (identity.repository, identity.object_id)
+                     and verified["source_sha"] == event.payload.source_sha
+                     and event.payload.attempt == identity.attempt == 1
+                     and event.payload.evidence_type == "LOCAL_PRODUCTION"
+                     and event.payload.event_id == "a03-brain-creative-v1:" + identity.key
                      and digest(verified) == event.payload_sha256,
                      "SOURCE_PROOF_MISSING")
         elif identity.kind == _A10_RESEARCH:
@@ -4984,6 +5030,23 @@ class Journal:
                 lineage = ExecutionLineage(alias, _PULSE_REVIEW_LINEAGE, execution_id)
             coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
             return (DecisionSourceEvidence(coverage, lineage, custody),)
+        if stored.kind == _A03_BRAIN_SOURCE:
+            alias, = aliases
+            if selector not in (None, alias):
+                return ()
+            expected_request = _a03_brain_execution_request(stored)
+            req_row = db.execute("SELECT execution_id, contract FROM execution_requests WHERE request_key=?",
+                                 (expected_request.key,)).fetchone()
+            if req_row is None:
+                lineage = ExecutionLineage(alias, "OWNER_REQUEST_PRODUCER_UNAVAILABLE")
+            else:
+                execution_id, saved_contract = req_row
+                _require(_execution_id(execution_id)
+                         and saved_contract == cls._execution_contract(expected_request),
+                         "EXECUTION_LINEAGE_INVALID")
+                lineage = ExecutionLineage(alias, _A03_BRAIN_LINEAGE, execution_id)
+            coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
+            return (DecisionSourceEvidence(coverage, lineage, custody),)
         if stored.kind == _A10_RESEARCH:
             alias, = aliases
             if selector not in (None, alias):
@@ -5089,6 +5152,23 @@ class Journal:
                          and digest(source) == event.payload_sha256
                          and history == ["PENDING"]
                          and record["code"] == _PULSE_WAIT_BRAIN_ACCEPTED
+                         and record["evidence"] == {},
+                         "EXECUTION_LINEAGE_INVALID")
+            elif identity.kind == _A03_BRAIN_SOURCE:
+                event = Event(**raw)
+                _validate_a03_brain_source_proof(source)
+                _require(registration.project_only
+                         and stored == identity
+                         and event.key(registration) == row[1]
+                         and event.evidence_type == "LOCAL_PRODUCTION"
+                         and event.event_id == "a03-brain-creative-v1:" + stored.key
+                         and event.attempt == stored.attempt == 1
+                         and event.source_sha == source["source_sha"]
+                         and (source["repository"], source["request_sha256"])
+                         == (stored.repository, stored.object_id)
+                         and digest(source) == event.payload_sha256
+                         and history == ["PENDING"]
+                         and record["code"] == _A03_BRAIN_SOURCE_ACCEPTED
                          and record["evidence"] == {},
                          "EXECUTION_LINEAGE_INVALID")
             elif identity.kind == _A10_RESEARCH:
@@ -5596,7 +5676,7 @@ class Journal:
             _require(evidence[0].custody not in ("EFFECT_RESERVED", "UNKNOWN"),
                      "DECISION_SOURCE_CUSTODY_UNRESOLVED")
         for coverage in demand.coverage:
-            if coverage.identity.kind not in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH):
+            if coverage.identity.kind not in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE):
                 continue
             try:
                 evidence = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
@@ -5987,7 +6067,11 @@ class Journal:
                     and execution.consumer == _A10_RESEARCH_CONSUMER
                     and execution.operation_slot == _A10_RESEARCH_SLOT
                     and len(demand.coverage) == 1
-                    and demand.coverage[0].identity.kind == _A10_RESEARCH)):
+                    and demand.coverage[0].identity.kind == _A10_RESEARCH)
+                or (demand.obligation == _A03_BRAIN_OBLIGATION
+                    and demand.consumer == execution.consumer == "a03"
+                    and execution.operation_slot == "creative-r2-r3" and len(demand.coverage) == 1
+                    and demand.coverage[0].identity.kind == _A03_BRAIN_SOURCE)):
             gaps.remove("OWNER_REQUEST_PRODUCER_UNAVAILABLE")
         if plan is None:
             gaps.add("DECISION_PLAN_UNAVAILABLE")
@@ -6030,7 +6114,7 @@ class Journal:
                             evidence_for=None):
         covered = set(demand.coverage)
         for coverage in demand.coverage:
-            if coverage.identity.kind in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH):
+            if coverage.identity.kind in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE):
                 item, = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
                          if evidence_for is None else evidence_for(coverage.identity, coverage.selector))
                 _require(item.coverage == coverage and item.lineage.execution_id == demand.execution_id,
@@ -8826,6 +8910,53 @@ def _read_a03_brain_standing_policy(runtime: _RuntimeConfig) -> _A03BrainStandin
                                    registration.source_sha)
 
 
+def _validate_a03_brain_source_proof(proof: object, *, code: str = "A03_BRAIN_SOURCE_INVALID") -> None:
+    hashes = {"request_sha256", "a10_request_sha256", "scope_sha256", "intake_sha256", "brief_sha256"}
+    _require(type(proof) is dict and proof.keys() == hashes | {"schema", "repository", "source_sha"}
+             and proof["schema"] == _A03_BRAIN_PROOF and proof["repository"] == REPOSITORY
+             and _hostops_sha(proof["source_sha"]) and all(_chrome_digest(proof[k]) for k in hashes),
+             code)
+
+
+def _build_a03_brain_source_event(a10_request_sha256, task, policy: _A03BrainStandingPolicy):
+    """Freeze a typed local A03 identity without putting private bytes into a source event.
+
+    Caller must have reopened the accepted intake from protected scope, rather
+    than using a Wake or model supplied object. The source identity excludes
+    policy/attempt: policy drift cannot re-key an existing eligible intake.
+    """
+    from ai_commerce.production_orchestration.a03_brain_request import A03CreativeBrainRequest
+
+    _require(type(task) is A03CreativeBrainRequest and type(policy) is _A03BrainStandingPolicy
+             and task.source_sha == policy.source_sha, "A03_BRAIN_SOURCE_INVALID")
+    proof = {
+        "schema": _A03_BRAIN_PROOF, "repository": REPOSITORY, "source_sha": task.source_sha,
+        "request_sha256": task.request_sha256, "a10_request_sha256": a10_request_sha256,
+        "scope_sha256": policy.scope_sha256, "intake_sha256": task.intake_receipt_sha256,
+        "brief_sha256": task.brief_sha256,
+    }
+    _validate_a03_brain_source_proof(proof)
+    identity = SourceIdentity(_A03_BRAIN_SOURCE, REPOSITORY, task.request_sha256, 1, None)
+    proof_sha = digest(proof)
+    event = Event("a03-brain-creative-v1:" + identity.key, task.source_sha, 1, proof_sha, "LOCAL_PRODUCTION")
+    return SourceEvent(identity, proof_sha, event), proof
+
+
+def _a03_brain_execution_request(identity: SourceIdentity) -> ExecutionRequest:
+    _require(type(identity) is SourceIdentity and identity.kind == _A03_BRAIN_SOURCE,
+             "EXECUTION_REQUEST_INVALID")
+    key = f"a03-brain:{identity.object_id}"
+    return ExecutionRequest(key, key, "a03", "creative-r2-r3")
+
+
+def _revalidate_a03_brain_source_event(selected: SourceEvent, proof: dict, a10_request_sha256, task,
+                                       policy: _A03BrainStandingPolicy) -> None:
+    _validate_a03_brain_source_proof(proof)
+    event_live, proof_live = _build_a03_brain_source_event(a10_request_sha256, task, policy)
+    _require(type(selected) is SourceEvent and (selected, proof) == (event_live, proof_live),
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+
+
 def _discover_registered_a03_brain_intakes(runtime: _RuntimeConfig):
     """Reuse verified A10 roots and source; no new job, grant or native Send."""
     from ai_commerce.production_orchestration.a03_brain_request import (
@@ -9900,7 +10031,7 @@ def _project_packet(txn: _SQLiteTransaction, demand: DecisionDemand) -> Continui
     try:
         journal._check_decision_source_custody(db, registration, demand, evidence_for=evidence_for)
         for coverage in demand.coverage:
-            if coverage.identity.kind in (_ISSUE, _WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH) and any(
+            if coverage.identity.kind in (_ISSUE, _WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE) and any(
                     item.custody in ("EFFECT_RESERVED", "UNKNOWN")
                     for item in evidence_for(coverage.identity, coverage.selector)):
                 return None
@@ -11500,6 +11631,85 @@ def _admit_project_a10_research(txn: _SQLiteTransaction, event: SourceEvent, sco
             "DECISION_NEEDED",
         )
         journal._record_decision_demand(db, registration, demand)
+
+
+def _admit_project_a03_brain_source(
+    txn: _SQLiteTransaction, data: dict, registration: Registration, *,
+    a10_request_sha256: str, task, policy: _A03BrainStandingPolicy,
+) -> DecisionDemand:
+    """Admit verified intake to the existing continuity journal, never the browser.
+
+    The caller owns the same Supervisor lock, rechecks the protected policy
+    before entering and must supply the reopened owner intake, not prompt data.
+    """
+    _require(txn.registration == registration and registration.project_only
+             and registration.source_sha == policy.source_sha, "A03_BRAIN_SOURCE_INVALID")
+    event, proof = _build_a03_brain_source_event(a10_request_sha256, task, policy)
+    identity, payload = event.identity, event.payload
+    key, encoded = payload.key(registration), asdict(payload)
+    pin = (key, asdict(identity))
+    if identity.key in data["source_identities"]:
+        _require(data["source_identities"][identity.key] == pin
+                 and data["events"].get(key, {}).get("event") == encoded,
+                 "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    else:
+        _require(key not in data["events"], "EVENT_IDENTITY_DRIFT")
+        data["events"][key] = {"event": encoded, "status": "PENDING",
+                               "code": _A03_BRAIN_SOURCE_ACCEPTED, "history": ["PENDING"], "evidence": {}}
+        data["source_identities"][identity.key] = pin
+    if txn.stage_execution_source(data, event, proof):
+        txn.write(data)
+    request = _a03_brain_execution_request(identity)
+    selector, = _execution_aliases(identity, proof)
+    coverage = DecisionCoverage(identity, key, selector, event.payload_sha256)
+    with txn.execution_write(decisions=True) as db:
+        execution_id = txn.journal._admit_execution(db, request)
+        demand = DecisionDemand(execution_id, request.consumer, _A03_BRAIN_OBLIGATION,
+                                f"{policy.scope_sha256}:{identity.object_id}", (coverage,), "DECISION_NEEDED")
+        txn.journal._record_decision_demand(db, registration, demand)
+    return demand
+
+
+def _reopen_project_a03_brain_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfig,
+                                      demand: DecisionDemand):
+    """Read-only exact counterpart to admission; never recreate or re-key the task."""
+    from ai_commerce.production_orchestration.a03_brain_request import discover_a03_brain_intakes
+
+    policy = _read_a03_brain_standing_policy(runtime)
+    _require(policy is not None and txn.registration == runtime.registration
+             and demand.classification == "DECISION_NEEDED"
+             and demand.obligation == _A03_BRAIN_OBLIGATION and demand.consumer == "a03"
+             and len(demand.coverage) == 1, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    coverage, = demand.coverage
+    identity = coverage.identity
+    _require(identity.kind == _A03_BRAIN_SOURCE
+             and demand.revision == f"{policy.scope_sha256}:{identity.object_id}",
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    db, journal = txn.connection, txn.journal
+    _require(journal._read_decision_demand(db, demand.decision_id) == demand
+             and journal._read_execution_request(db, demand.execution_id) == _a03_brain_execution_request(identity),
+             "A03_BRAIN_SOURCE_INVALID")
+    raw = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                     (identity.key,)).fetchone()
+    _require(raw is not None, "A03_BRAIN_SOURCE_INVALID")
+    _, event_key, record, aliases = journal._read_execution_source(db, identity, txn.registration, raw[0])
+    _require(event_key == coverage.event_key and aliases == (coverage.selector,)
+             and record["event"]["payload_sha256"] == coverage.payload_sha256,
+             "A03_BRAIN_SOURCE_INVALID")
+    proof = _decode_unique(raw[0])
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    matches = discover_a03_brain_intakes(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], source_sha=policy.source_sha,
+        request_not_before=policy.request_not_before, a10_request_sha256=proof["a10_request_sha256"],
+    )
+    _require(len(matches) == 1, "A03_BRAIN_INTAKE_REQUIRED")
+    a10_sha, task = matches[0]
+    _revalidate_a03_brain_source_event(
+        SourceEvent(identity, coverage.payload_sha256, Event(**record["event"])),
+        proof, a10_sha, task, policy,
+    )
+    return policy, a10_sha, task
 
 
 def _stage_project_a10_research(chrome: _SupervisorChrome) -> Result:

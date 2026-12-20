@@ -21176,6 +21176,87 @@ def _r2_make_cdp_inventory(monkeypatch, *, selection, decision_responder):
     return _Inv(), state
 
 
+def test_a03_source_admission_reuses_project_journal_and_proves_custody(project_issue_ingress, monkeypatch):
+    from ai_commerce.production_orchestration.a03_brain_request import A03CreativeBrainRequest
+
+    f = project_issue_ingress
+    task = A03CreativeBrainRequest(f.registration.source_sha, "journey:synthetic", "cycle:synthetic",
+                                   "job-1", "b" * 64, "receipt", "c" * 64, b'{"brief_id":"fixture"}')
+    policy = r._A03BrainStandingPolicy("d" * 64, "private-account", "2026-12-21T00:00:00Z", task.source_sha)
+    a10_sha = "e" * 64
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+        demand = r._admit_project_a03_brain_source(txn, data, f.registration,
+                                                  a10_request_sha256=a10_sha, task=task, policy=policy)
+        assert demand.consumer == "a03" and demand.obligation == r._A03_BRAIN_OBLIGATION
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+        assert r._admit_project_a03_brain_source(txn, data, f.registration,
+                                              a10_request_sha256=a10_sha, task=task, policy=policy) == demand
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_SCOPE_CHANGED$"):
+            r._admit_project_a03_brain_source(txn, data, f.registration, a10_request_sha256=a10_sha,
+                                              task=task, policy=replace(policy, scope_sha256="8" * 64))
+        assert txn.connection.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (1,)
+        assert txn.connection.execute("SELECT COUNT(*) FROM execution_source_events").fetchone() == (1,)
+        assert txn.connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='project_wakes'").fetchone() == (0,)
+    (cover,) = demand.coverage
+    (evidence,) = f.journal.decision_source_evidence(f.registration, cover.identity, principal=f.owner)
+    assert evidence.coverage == cover and evidence.lineage.code == r._A03_BRAIN_LINEAGE
+    packet = f.journal.build_continuity_packet(f.registration, demand.execution_id, demand.decision_id,
+                                               principal=f.owner)
+    assert packet is not None
+    context = json.loads(packet.context)
+    assert context["execution"]["consumer"] == "a03"
+    assert "private-account" not in packet.context and "brief_id" not in packet.context
+    assert r._frozen_project_notification_kind(demand, packet) is None
+    from ai_commerce.production_orchestration import a03_brain_request
+    monkeypatch.setattr(r, "_read_a03_brain_standing_policy", lambda _: policy)
+    runtime = SimpleNamespace(registration=f.registration, raw={r._PRODUCTION_RESEARCH_CONFIG: dict(
+        state_dir="protected-product-root", a10_state_dir="protected-a10-root", authorization_ref="owner-bound",
+    )})
+    observed = []
+    monkeypatch.setattr(a03_brain_request, "discover_a03_brain_intakes",
+                        lambda **kw: observed.append(kw) or ((a10_sha, task),))
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+        assert r._reopen_project_a03_brain_demand(txn, runtime, demand) == (policy, a10_sha, task)
+        assert observed[0]["a10_request_sha256"] == a10_sha
+        monkeypatch.setattr(a03_brain_request, "discover_a03_brain_intakes",
+                            lambda **_: ((a10_sha, replace(task, brief_sha256="7" * 64)),))
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_SCOPE_CHANGED$"):
+            r._reopen_project_a03_brain_demand(txn, runtime, demand)
+
+
+def test_a03_source_event_is_typed_and_keeps_identity_across_policy_drift():
+    from ai_commerce.production_orchestration.a03_brain_request import A03CreativeBrainRequest
+
+    task = A03CreativeBrainRequest("a" * 40, "journey:synthetic", "cycle:synthetic", "job-1",
+                                   "b" * 64, "local-receipt", "c" * 64, b'{"brief_id":"fixture"}')
+    policy = r._A03BrainStandingPolicy("d" * 64, "no-wire-account", "2026-12-21T00:00:00Z", task.source_sha)
+    a10_sha = "e" * 64
+    source, proof = r._build_a03_brain_source_event(a10_sha, task, policy)
+    assert source.identity.kind == r._A03_BRAIN_SOURCE and source.identity.object_id == task.request_sha256
+    assert source.payload.evidence_type == "LOCAL_PRODUCTION" and source.payload_sha256 == r.digest(proof)
+    (alias,) = r._execution_aliases(source.identity, proof)
+    reply = r._a03_brain_execution_request(source.identity)
+    assert (alias.kind, reply.consumer, reply.operation_slot) == ("a03_brain", "a03", "creative-r2-r3")
+    cover = r.DecisionCoverage(source.identity, "1" * 64, alias, source.payload_sha256)
+    assert r.DecisionCoverage._from_record(asdict(cover)) == cover
+    with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_INVALID$"):
+        r._execution_aliases(source.identity, {**proof, "request_sha256": "2" * 64})
+    assert "no-wire-account" not in str(proof) and "fixture" not in str(proof) and "local-receipt" not in str(proof)
+    r._revalidate_a03_brain_source_event(source, proof, a10_sha, task, policy)
+    changed = replace(policy, scope_sha256="9" * 64)
+    next_event, next_proof = r._build_a03_brain_source_event(a10_sha, task, changed)
+    assert next_event.identity == source.identity and next_proof != proof
+    with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_SCOPE_CHANGED$"):
+        r._revalidate_a03_brain_source_event(source, proof, a10_sha, task, changed)
+    for injected in ({**proof, "authorization_ref": "untrusted"}, {**proof, "brief_sha256": "wrong"}):
+        with pytest.raises(r.RuntimeHold, match="^A03_BRAIN_SOURCE_INVALID$"):
+            r._revalidate_a03_brain_source_event(source, injected, a10_sha, task, policy)
+    with pytest.raises(r.RuntimeHold, match="^SOURCE_IDENTITY_INVALID$"):
+        replace(source.identity, attempt=2)
+    with pytest.raises(r.RuntimeHold, match="^SOURCE_EVENT_INVALID$"):
+        replace(source, identity=replace(source.identity, kind=r._A10_RESEARCH))
+
+
 def test_a03_standing_policy_is_scoped_to_owned_project_config_and_reuses_a10(flat05, monkeypatch):
     i = flat05.i
     selected = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
