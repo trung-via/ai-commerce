@@ -504,8 +504,14 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
     if production is not None and (result["status"], result["reason"], result["next_step"]) == (
             "COMPLETE", "A03_BRIEF_CREATED", "READY_FOR_A03_DISPATCH"):
         job_dir = local_path(state_dir) / result["job_id"]
-        production.complete_a10(result, result_ref=job_dir / (result["event_id"] + ".json"),
-                                brief_ref=job_dir / "brief.json")
+        from ai_commerce.production_orchestration import DispatchResult, OrchestrationError
+        try:
+            production.complete_a10(result, result_ref=job_dir / (result["event_id"] + ".json"),
+                                    brief_ref=job_dir / "brief.json")
+        except OrchestrationError as exc:
+            # Producer bytes and the requested result are already committed.
+            # Failed handoff validation is not an M05 producer failure.
+            production.last_result = DispatchResult(status="FAILED", reason=str(exc))
     return result
 
 

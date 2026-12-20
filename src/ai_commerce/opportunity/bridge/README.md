@@ -38,8 +38,9 @@ raw byte hashes, signal availability/zero values, note statuses, uncertainty,
 counterevidence, lineage and caller edits. Its content-addressed `bridge_id`
 detects receipt changes. `validate_bridge()` validates that serialized receipt.
 
-The brief retains every source ref and adds the proposal ID. Provenance stays
-`USER_SUPPLIED_NOT_LIVE_VERIFIED`, proposal interpretation stays `INFERRED`, A03
+The brief retains every source ref and adds the proposal ID. For this manual
+bridge example, provenance stays `USER_SUPPLIED_NOT_LIVE_VERIFIED`; proposal
+interpretation stays `INFERRED`, A03
 factual status stays `UNVERIFIED`, and rights stay `UNKNOWN`. Hashes establish
 local integrity; they do not authenticate a provider or validate an audience
 claim. Bridge-only intake does not reopen missing ledgers or claim renewed replay.
@@ -53,7 +54,7 @@ the receipt documents the original transfer, not an attestation of later prose.
 hash/size distinguishes original bytes from decoded-text identity. Keep the source
 file for raw replay. The bridge does not silently redact or rewrite accepted text.
 Inputs must be deidentified. Conservative scanning rejects common contacts,
-handles, phone patterns and contact links; arbitrary names or indirect identifiers
+phone patterns and contact links; arbitrary names or indirect identifiers
 cannot all be recognized. Record/text/file bounds reject oversized inputs.
 
 Use `synthetic=True` / `--synthetic` only for caller-declared toy fixtures. The
@@ -96,6 +97,22 @@ fields are not trusted: M04 replays each actual series and evaluates its rule.
 `bridge` requires an unambiguous proposal selection or independent `--text` /
 `--text-file`. Nullable creative fields and absence of evidence are valid inputs.
 
+## Automated producer and authorized local intake
+
+`opportunity automate` writes its producer result separately from A03 intake.
+Offline SYSTEM and authenticated execute choices use their own selection context;
+the `brain-research` mode starts from an already accepted M00 research receipt.
+M00 captures and counterevidence remain inferred/unverified data, not creative
+instructions or authority. The legacy receipt keeps its existing plain brief.
+A non-selected result creates no A03 brief or local dispatch.
+
+For eligible autonomous jobs, a separate `--handoff-grant` authorizes only the
+local `a10-m05-to-a03` intake; `opportunity resume-a03` reconciles that same
+grant and journal. `dispatch-a03` is not a public subcommand. The immutable M05
+result can remain COMPLETE while A03 is blocked or unresolved; only a verified
+A03 receipt establishes intake, not creative generation. The pure `bridge` command,
+freeform A03 entry, and later Human edits are separate from this path.
+
 ## Reproducible synthetic Vietnamese demo
 
 ```powershell
@@ -126,8 +143,8 @@ Final content artifacts, SQLite bytes and `demo.json` are identical; the separat
 `execution.json` truthfully distinguishes fresh/duplicate invocation results.
 Clocks, upstream sources and evidence records are never patched to fake identity.
 
-This component has no provider/network, model, account, publication, spending,
-A11 dashboard or external-action implementation. A07/A08/A09 evidence remains
+The pure bridge and this demo do not call a provider, publish, spend or perform
+external actions. An authenticated chooser in automated execute mode is separate. A07/A08/A09 evidence remains
 under its existing consumers and tests. Verification and repair evidence is in
 `verification.json` and ignored `.local/a10-m05/`; Ubuntu and publication require
 separate observed evidence.

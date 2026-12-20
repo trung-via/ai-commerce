@@ -44,10 +44,8 @@ from ai_commerce.opportunity.core.models import (
     research_acceptance_time,
     research_instant,
     validate_a10_research_receipt,
-    validate_opportunity_decision,
     validate_research_request,
     validate_research_result_bytes,
-    verify_research_job_artifacts,
 )
 from ai_commerce.opportunity.signals.files import local_path, read_local
 from ai_commerce.opportunity.signals.files import ledger_path
@@ -441,22 +439,18 @@ class ProductionPipelineOrchestrator:
             if "accepted_at" in saved_receipt:
                 from ai_commerce.opportunity.signals import SignalLedger
                 research_context["signal_ledger"] = SignalLedger(job_dir / "signals.sqlite")
-                expected_brief = selected_opportunity_to_brief(
-                    proposals=result["proposals"], decision=decision, job_id=grant.job_id,
-                    manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
-                    research_context=research_context, job_dir=job_dir)
-                require(raw == artifact_bytes(expected_brief) + b"\n", "M05_INPUT_BINDING")
-            else:
-                verify_research_job_artifacts(job_dir, research_context)
-                validate_opportunity_decision(decision, proposals=result["proposals"], job_id=grant.job_id,
-                    manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
-                    research_context=research_context)
+            decision_context = {"research_context": research_context, "job_dir": job_dir}
         else:
             require(binding["manifest"].get("decision_mode", "autonomous") == "autonomous",
                     "PRODUCER_BINDING_MISMATCH")
-            validate_opportunity_decision(decision, proposals=result["proposals"], job_id=grant.job_id,
-                manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha,
-                assessment=result.get("assessment"), assessment_task=result.get("ai_task"))
+            decision_context = {"assessment": result.get("assessment"),
+                                "assessment_task": result.get("ai_task")}
+        # All eligible lanes use the same writer, not a transport's account of
+        # which creative fields it generated. The writer verifies its inputs.
+        expected_brief = selected_opportunity_to_brief(
+            proposals=result["proposals"], decision=decision, job_id=grant.job_id,
+            manifest_sha256=result["manifest_sha256"], source_sha=grant.source_sha, **decision_context)
+        require(raw == artifact_bytes(expected_brief) + b"\n", "M05_INPUT_BINDING")
         bridge = validate_bridge(brief.get("opportunity_bridge"))
         automation = brief.get("opportunity_automation", {})
         require(type(automation) is dict, "M05_INPUT_BINDING")
@@ -531,7 +525,13 @@ class ProductionPipelineOrchestrator:
                 db.execute("INSERT INTO outbox(key,slot,completed,state) VALUES (?,?,?,'PENDING')",
                            (key, slot, canonical_bytes(completed.to_dict()).decode("utf-8")))
                 self._journal(db, key, completed.schema_version, completed.to_dict())
-        self.last_result = self.dispatch_local(key) if dispatch else DispatchResult(status="PENDING", completed=completed)
+        try:
+            self.last_result = self.dispatch_local(key) if dispatch else DispatchResult(status="PENDING", completed=completed)
+        except (OrchestrationError, OpportunityError, OSError) as exc:
+            if not self._ordinary_local_readback_failure(exc):
+                raise
+            self.last_result = DispatchResult(status="UNKNOWN", completed=completed,
+                                              reason="RECEIVER_STATUS_UNAVAILABLE")
         return self.last_result
 
     def _a03_producer(
@@ -1648,48 +1648,57 @@ class ProductionPipelineOrchestrator:
     def dispatch_local(self, key: str) -> DispatchResult:
         """At-least-once delivery; a stale uncertain lease is never reclaimed."""
         self._grant()
-        with self._database() as db:
-            row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
-            require(row is not None, "COMPLETED_NOT_FOUND")
-            completed = ProductionStageCompleted.from_dict(json.loads(row["completed"]))
-            require(row["key"] == completed.spec.idempotency_key, "LOCAL_COMPLETION_BINDING")
-            require(type(row["attempts"]) is int and 0 <= row["attempts"] <= 3, "RETRY_BOUND")
-            self._authorize_completed(completed)
-            if row["witness"] is not None:
-                return self._finish_local(db, row, completed)
-            if row["state"] == "RUNNING":
-                state = "UNKNOWN" if row["lease_until"] <= time.time() else "RUNNING"
-                if state == "UNKNOWN":
-                    db.execute("UPDATE outbox SET state='UNKNOWN',reason='UNRESOLVED_INVOCATION' WHERE key=?", (key,))
-                    self._journal(db, key, "UNKNOWN", {"reason": "UNRESOLVED_INVOCATION"})
-                return DispatchResult(status=state, completed=completed, reason="UNRESOLVED_INVOCATION")
-            if row["state"] in ("UNKNOWN", "FAILED"):
-                return DispatchResult(status=row["state"], completed=completed, reason=row["reason"])
-            require(row["state"] in ("PENDING", "RETRY_SAFE"), "JOURNAL_STATE_INVALID")
-            attempts = row["attempts"] + 1
-            try:
-                raw = self._verified_input(completed)
-            except (ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
-                # Missing local files may be restored safely: no invocation has
-                # been reserved. Integrity/contract failures are terminal.
-                safe = isinstance(exc, OSError) or getattr(exc, "code", None) == "FILE_IO_ERROR"
-                state = "RETRY_SAFE" if safe and attempts < self._max_attempts else "FAILED"
-                reason = "INPUT_UNAVAILABLE" if safe else "INPUT_REJECTED"
-                db.execute("UPDATE outbox SET state=?,attempts=?,reason=? WHERE key=?", (state, attempts, reason, key))
-                self._journal(db, key, state, {"reason": reason, "attempt": attempts})
-                return DispatchResult(status=state, completed=completed, reason=reason)
-            is_a04 = completed.spec.package_handoff is not None
-            is_pulse = completed.spec.pulse_handoff is not None
-            prefix = "local:pulse:" if is_pulse else ("local:a04:" if is_a04 else "local:a03:")
-            execution_ref = prefix + key
-            db.execute("UPDATE outbox SET state='RUNNING',attempts=?,lease_until=? WHERE key=?",
-                       (attempts, time.time() + self._lease_seconds, key))
-            dispatched = ProductionStageDispatched(spec=completed.spec, completed_sha256=completed.sha256,
-                receipt=None, receipt_sha256=None, phase="DISPATCHED", dispatch_ref=execution_ref)
-            self._journal(db, key, dispatched.schema_version, dispatched.to_dict())
-            self._journal(db, key, "ProductionDispatchAttempt.v1", {
-                "attempt": attempts, "execution_ref": execution_ref,
-                "completed_sha256": completed.sha256, "status": "RUNNING"})
+        a03_readback = None
+        try:
+            with self._database() as db:
+                row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
+                require(row is not None, "COMPLETED_NOT_FOUND")
+                completed = ProductionStageCompleted.from_dict(json.loads(row["completed"]))
+                require(row["key"] == completed.spec.idempotency_key, "LOCAL_COMPLETION_BINDING")
+                require(type(row["attempts"]) is int and 0 <= row["attempts"] <= 3, "RETRY_BOUND")
+                self._authorize_completed(completed)
+                if row["witness"] is not None:
+                    if completed.spec.local_handoff is not None:
+                        a03_readback = completed
+                    return self._finish_local(db, row, completed)
+                if row["state"] == "RUNNING":
+                    state = "UNKNOWN" if row["lease_until"] <= time.time() else "RUNNING"
+                    if state == "UNKNOWN":
+                        db.execute("UPDATE outbox SET state='UNKNOWN',reason='UNRESOLVED_INVOCATION' WHERE key=?", (key,))
+                        self._journal(db, key, "UNKNOWN", {"reason": "UNRESOLVED_INVOCATION"})
+                    return DispatchResult(status=state, completed=completed, reason="UNRESOLVED_INVOCATION")
+                if row["state"] in ("UNKNOWN", "FAILED"):
+                    return DispatchResult(status=row["state"], completed=completed, reason=row["reason"])
+                require(row["state"] in ("PENDING", "RETRY_SAFE"), "JOURNAL_STATE_INVALID")
+                attempts = row["attempts"] + 1
+                try:
+                    raw = self._verified_input(completed)
+                except (ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
+                    # Missing local files may be restored safely: no invocation has
+                    # been reserved. Integrity/contract failures are terminal.
+                    safe = isinstance(exc, OSError) or getattr(exc, "code", None) == "FILE_IO_ERROR"
+                    state = "RETRY_SAFE" if safe and attempts < self._max_attempts else "FAILED"
+                    reason = "INPUT_UNAVAILABLE" if safe else "INPUT_REJECTED"
+                    db.execute("UPDATE outbox SET state=?,attempts=?,reason=? WHERE key=?", (state, attempts, reason, key))
+                    self._journal(db, key, state, {"reason": reason, "attempt": attempts})
+                    return DispatchResult(status=state, completed=completed, reason=reason)
+                is_a04 = completed.spec.package_handoff is not None
+                is_pulse = completed.spec.pulse_handoff is not None
+                prefix = "local:pulse:" if is_pulse else ("local:a04:" if is_a04 else "local:a03:")
+                execution_ref = prefix + key
+                db.execute("UPDATE outbox SET state='RUNNING',attempts=?,lease_until=? WHERE key=?",
+                           (attempts, time.time() + self._lease_seconds, key))
+                dispatched = ProductionStageDispatched(spec=completed.spec, completed_sha256=completed.sha256,
+                    receipt=None, receipt_sha256=None, phase="DISPATCHED", dispatch_ref=execution_ref)
+                self._journal(db, key, dispatched.schema_version, dispatched.to_dict())
+                self._journal(db, key, "ProductionDispatchAttempt.v1", {
+                    "attempt": attempts, "execution_ref": execution_ref,
+                    "completed_sha256": completed.sha256, "status": "RUNNING"})
+        except (OrchestrationError, OpportunityError, OSError) as exc:
+            if a03_readback is None or not self._ordinary_local_readback_failure(exc):
+                raise
+            return DispatchResult(status="UNKNOWN", completed=a03_readback,
+                                  reason="RECEIVER_STATUS_UNAVAILABLE")
         # Reservation is committed before entering the actual local function.
         try:
             self._authorize_completed(completed)
@@ -1712,14 +1721,27 @@ class ProductionPipelineOrchestrator:
             "A04PulseLocalInvocation.v1" if is_pulse
             else ("A04LocalInvocation.v1" if is_a04 else "A03LocalInvocation.v1")
         )
-        with self._database() as db:
-            db.execute("UPDATE outbox SET witness=? WHERE key=?",
-                       (canonical_bytes(witness).decode("utf-8"), key))
-            self._journal(db, key, witness_kind, witness)
-        # Separate commit makes crash-after-invocation / before-receipt resumable.
-        with self._database() as db:
-            row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
-            return self._finish_local(db, row, completed)
+        try:
+            with self._database() as db:
+                db.execute("UPDATE outbox SET witness=? WHERE key=?",
+                           (canonical_bytes(witness).decode("utf-8"), key))
+                self._journal(db, key, witness_kind, witness)
+            # Separate commit makes crash-after-invocation / before-receipt resumable.
+            with self._database() as db:
+                row = db.execute("SELECT * FROM outbox WHERE key=?", (key,)).fetchone()
+                return self._finish_local(db, row, completed)
+        except (OrchestrationError, OpportunityError, OSError) as exc:
+            if completed.spec.local_handoff is None or not self._ordinary_local_readback_failure(exc):
+                raise
+            return DispatchResult(status="UNKNOWN", completed=completed,
+                                  reason="RECEIVER_STATUS_UNAVAILABLE")
+
+    @staticmethod
+    def _ordinary_local_readback_failure(exc: Exception) -> bool:
+        return (isinstance(exc, OSError)
+                or isinstance(exc, OpportunityError) and exc.code == "FILE_IO_ERROR"
+                or isinstance(exc, OrchestrationError)
+                and str(exc) in ("JOURNAL_UNAVAILABLE", "JOURNAL_INVALID"))
 
     def resume_local(self) -> tuple[DispatchResult, ...]:
         """Resume this caller's bounded journey/cycle; never run another grant."""
