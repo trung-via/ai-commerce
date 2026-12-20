@@ -2153,10 +2153,23 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
             # via bridge/__init__.py -> opportunity/__init__.py -> cdp_doorbell.py).
             assert "ef02-wake" not in selected["selected_groups"]
             assert "src/ai_commerce/remote/cdp_doorbell.py" not in selected["affected_paths"]
+            # The orchestrator directly imports the M05 schema byte limit.
+            # Its facade re-export keeps creative/v2 within V2.1's two-edge
+            # closure, even if the explicit A03 registration is removed.
+            creative = "src/ai_commerce/creative/v2.py"
+            package = "src/ai_commerce/production_orchestration/__init__.py"
+            orchestrator = "src/ai_commerce/production_orchestration/orchestrator.py"
+            _assert_import_chain(real_tree.graph[0], [creative, package, orchestrator, path])
+            assert creative in next(g for g in groups if g.name == "a04").contracts
+            expected_v21.add("a04")
             previous = select(without_a03_consumer)
-            assert set(previous["selected_groups"]) == expected_v21 - {"a03"}
+            assert creative in previous["affected_paths"]
+            assert set(previous["selected_groups"]) == expected_v21
             assert previous["unknown_tests"] == previous["unknown_consumers"] == []
             assert all(entry["state"] == "EXECUTE" for entry in previous["groups"])
+            for owner in ("a03", "a04"):
+                binding = next(e["binding"] for e in previous["groups"] if e["group"] == owner)
+                assert binding["candidate_files"][path] == real_tree.files[path]
         assert set(selected["selected_groups"]) == expected_v21
         assert selected["reason_codes"] == ["SCOPED_CONSUMER_CLOSURE"]
         # Generic CLI smoke imports, deeper creative/runtime consumers, and
@@ -2202,7 +2215,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         "hostops-d5-control", "hostops-ef02-attempt-r02",
         "hostops-ef02-attempt-reconcile", "hostops-personal", "integrity",
         "mt01", "mt01-v21", "observability", "production-orchestration",
-        "provider", "repair", "wakehub-cdp-native", "wakehub-g2-native",
+        "provider", "repair", "training-independent-grade", "training-v2-ledger", "wakehub-cdp-native", "wakehub-g2-native",
         "wakehub-g2-private-broker", "wakehub-g3-native-enrollment",
         "wakehub-runtime",
     }

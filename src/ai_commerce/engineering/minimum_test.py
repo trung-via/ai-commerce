@@ -1032,6 +1032,7 @@ def approved_groups() -> tuple[TestGroup, ...]:
                   (eng + "runner.py", eng + "adapters.py", eng + "profile.py", eng + "cli.py", eng + "__main__.py", eng + "__init__.py", eng + "model_defaults.py"),
                   (rem + "worker.py",),
                   ("config/engineering/model-defaults.v1.json",
+                   "config/engineering/ef02-model-default.v1.json",
                    "docs/governance/HUMAN_DECISION_2026-11-02_SOFT_MODEL_DEFAULTS.md")),
         TestGroup("repair", ("tests/test_ef01_repair.py",), ("EF01.repair",),
                   (eng + "runner.py",), (rem + "worker.py", rem + "scheduler.py")),
