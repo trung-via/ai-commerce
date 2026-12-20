@@ -2499,6 +2499,9 @@ def test_r2_interrupted_attempt_reconstructs_saved_prefix_and_holds_without_repl
     assert held.status == "HOLD" and held.failure == "UNRESOLVED_CREATIVE_STEP"
     assert len(held.steps) == 1 and held.halted_step.request.operation == "CRITIQUE"
     assert held.observed is None and len(client.calls) == calls
+    assert not CreativeSidecarStore(tmp_path).has_cycle_result(job)
+    assert run_creative_cycle(job, tmp_path, cycle_adapter(client)) == held
+    assert len(client.calls) == calls
 
 
 @pytest.mark.parametrize("mutation", ["brief", "configuration", "critic", "output", "decision", "raw-output", "extra-step"])
@@ -3337,6 +3340,9 @@ def test_r3_negative_replayed_ambiguous_refusal_and_interrupted_provider(tmp_pat
     recovered = run_creative_production(crash_job, sidecars, cycle_adapter(crash_client))
     assert recovered.status == "HOLD" and recovered.failure == "UNRESOLVED_PRODUCTION_STEP"
     assert recovered.package is None and len(crash_client.calls) == calls_before
+    assert not sidecars.has_production_result(crash_job)
+    assert run_creative_production(crash_job, sidecars, cycle_adapter(crash_client)) == recovered
+    assert len(crash_client.calls) == calls_before
     # 5) Duplicate attempt slot with different parameters -> VersionConflict.
     with pytest.raises(VersionConflict):
         run_creative_production(replace(crash_job, correlation_id="rebound"), sidecars,
@@ -5099,3 +5105,73 @@ def test_r5b2_retry_has_distinct_request_and_keeps_each_cost_observation(r5b2_ex
     assert [trace.usage for trace in done.observation.role_traces] == [usage, usage]
     assert [trace.is_retry for trace in done.observation.role_traces] == [False, True]
     assert len(client.calls) == 2
+
+
+@pytest.mark.parametrize("lane", ["r2", "r3"])
+def test_same_slot_observer_cannot_finalize_an_active_creative_attempt(tmp_path, lane):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def delayed_fixture(request, output):
+        entered.set()
+        if not release.wait(15):
+            raise AssertionError("TEST_ONLY_MOCK callback release timed out")
+
+    caller_store = CreativeSidecarStore(tmp_path)
+    observer_store = CreativeSidecarStore(tmp_path)
+    if lane == "r2":
+        job, run = cycle_job(), run_creative_cycle
+        caller_client = CycleFakeClient(callback=delayed_fixture)
+        observer_client = CycleFakeClient()
+        has_receipt = observer_store.has_cycle_result
+        failure = "UNRESOLVED_CREATIVE_STEP"
+    else:
+        cycle = run_creative_cycle(cycle_job(), caller_store, cycle_adapter(CycleFakeClient()))
+        job, run = production_job(cycle), run_creative_production
+        caller_client = ProductionFakeClient(callback=delayed_fixture)
+        observer_client = ProductionFakeClient()
+        has_receipt = observer_store.has_production_result
+        failure = "UNRESOLVED_PRODUCTION_STEP"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(run, job, caller_store, cycle_adapter(caller_client))
+        try:
+            assert entered.wait(15)
+            second = run(job, observer_store, cycle_adapter(observer_client))
+            finalized_by_observer = has_receipt(job)
+        finally:
+            release.set()
+        assert second.status == "HOLD" and second.failure == failure
+        assert not finalized_by_observer
+        assert first.result(timeout=15).status == "TEST_ONLY_MOCK"
+
+    assert has_receipt(job)
+    assert run(job, observer_store, cycle_adapter(observer_client)) == first.result()
+    assert not observer_client.calls
+
+
+def test_r2_reconstructs_terminal_from_all_exact_saved_steps(tmp_path, monkeypatch):
+    store = CreativeSidecarStore(tmp_path)
+    job = cycle_job()
+    fixture = CycleFakeClient()
+    adapter = cycle_adapter(fixture)
+    terminal_snapshots = []
+
+    def no_terminal_commit(result):
+        terminal_snapshots.append(result)
+        raise OSError("TEST_ONLY_MOCK storage interruption before terminal commit")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(store, "save_cycle", no_terminal_commit)
+        with pytest.raises(OSError, match="before terminal commit"):
+            run_creative_cycle(job, store, adapter)
+    assert not store.has_cycle_result(job)
+    assert terminal_snapshots[0].status == "TEST_ONLY_MOCK"
+    calls = len(fixture.calls)
+    result = run_creative_cycle(job, store, adapter)
+    assert result == terminal_snapshots[0]
+    assert store.has_cycle_result(job)
+    assert store.load_cycle_by_digest(job.digest, result.digest) == result
+    assert len(fixture.calls) == calls

@@ -1175,6 +1175,57 @@ def test_r4_crash_windows_never_blindly_reinvoke_a04(a03_r3_case, monkeypatch, w
     assert len(invocation_rows(first, "ProductionStageReceipt.v1")) == (window == "after-witness")
 
 
+@pytest.mark.parametrize("phase", ["first-readback", "resume"])
+def test_r4_unavailable_receipt_readback_preserves_witness_without_redispatch(a03_r3_case, monkeypatch, phase):
+    from ai_commerce.media import generation as mg
+
+    owner = a03_r3_case["make_owner"]()
+    sidecars, product = a03_r3_case["sidecars"], a03_r3_case["result"]
+    real_accept, calls = mg.accept_creative_production_package, []
+    receipt_path = None
+
+    def accept(**kwargs):
+        nonlocal receipt_path
+        receipt = real_accept(**kwargs)
+        calls.append(receipt.receipt_id)
+        receipt_path = mg.a04_handoff_receipt_path(kwargs["receipt_dir"], receipt.receipt_id)
+        return receipt
+
+    monkeypatch.setattr(mg, "accept_creative_production_package", accept)
+
+    def set_aside():
+        receipt_path.rename(receipt_path.with_suffix(".temporarily-unavailable"))
+
+    if phase == "first-readback":
+        real_finish = owner._finish_local
+
+        def first_finish(*args):
+            set_aside()
+            return real_finish(*args)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(owner, "_finish_local", first_finish)
+            result = owner.complete_a03(product, store=sidecars)
+        assert not invocation_rows(owner, "ProductionStageReceipt.v1")
+    else:
+        accepted = owner.complete_a03(product, store=sidecars)
+        assert accepted.status == "SUCCESS"
+        set_aside()
+        result = a03_r3_case["make_owner"]().resume_local()[0]
+    assert result.status == "UNKNOWN" and result.reason == "RECEIVER_STATUS_UNAVAILABLE"
+    assert result.event is None and result.receiver_receipt is None
+    assert len(invocation_rows(owner, "A04LocalInvocation.v1")) == 1
+    assert len(invocation_rows(owner, "ProductionDispatchAttempt.v1")) == 1
+    assert len(calls) == 1
+
+    receipt_path.with_suffix(".temporarily-unavailable").rename(receipt_path)
+    recovered = a03_r3_case["make_owner"]().resume_local()[0]
+    assert recovered.status == "SUCCESS"
+    assert recovered.receiver_receipt.status == "SOURCE_HANDOFF_VERIFIED"
+    assert recovered.receiver_receipt.media_execution == "NOT_ATTEMPTED"
+    assert len(invocation_rows(owner, "ProductionStageReceipt.v1")) == len(calls) == 1
+
+
 @pytest.mark.parametrize("failure,expected", [("reject", "UNKNOWN"), ("alter", "UNKNOWN"), ("unknown", "UNKNOWN")])
 def test_r4_receiver_failure_and_unknown_effect_never_mint_success(a03_r3_case, monkeypatch, failure, expected):
     from ai_commerce.media import generation as mg
