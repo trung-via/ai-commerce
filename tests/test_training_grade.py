@@ -17,8 +17,10 @@ from test_wakehub_runtime import (composition, ingress, native_ingress, r3a_ingr
                                  supervisor, synthetic_project_activation)
 
 
-@pytest.mark.parametrize("supervisor_mode", [False, True, "owner-local", "owner-local-unconfigured"])
-def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, request):
+@pytest.mark.parametrize(("supervisor_mode", "version"), [
+    (False, 1), (True, 1), ("owner-local", 1), ("owner-local-unconfigured", 1), (False, 2),
+])
+def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, version, request):
     import subprocess
     from shutil import which
     from pathlib import Path
@@ -52,7 +54,10 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, re
     fake_url = f"https://chatgpt.com/dots/{'7' * 64}~{'8' * 32}"
     dot_sha = hashlib.sha256(fake_url.encode()).hexdigest()
     monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", dot_sha)
-    expected = doorbell.TrainingDotReturn("a" * 64, "b" * 64, pilot.first_request.round_id, ("d" * 64, "e" * 64))
+    expected = doorbell.TrainingDotReturn(
+        "a" * 64, "b" * 64, pilot.first_request.round_id, ("d" * 64, "e" * 64),
+        outcome_version=version,
+    )
     message = expected.request_manifest() + "\nFrozen synthetic outcome test"
     arm_bytes = (b"frozen ordered arm A", b"frozen ordered arm B")
     arm_digests = tuple(hashlib.sha256(raw).hexdigest() for raw in arm_bytes)
@@ -61,10 +66,22 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, re
                "artifacts": [{"artifact_ref": label, "sha256": digest}
                              for label, digest in zip(expected.artifact_refs, arm_digests)],
                "grade_receipt_hint": "1" * 64}
+    if version == 2:
+        answers = (
+            json.dumps({"verdict": "Giữ nguyên " + "đ" * 1200}, ensure_ascii=False) + "\r\n",
+            "  " + json.dumps({"verdict": "Đối chiếu " + "ệ" * 800}, ensure_ascii=False),
+        )
+        arm_bytes = tuple(answer.encode("utf-8") for answer in answers)
+        arm_digests = tuple(hashlib.sha256(raw).hexdigest() for raw in arm_bytes)
+        payload = {"schema_version": "TrainingDotOutcome.v2", **expected._wire_identity(),
+                   "artifacts": [{"artifact_ref": label, "payload": answer}
+                                 for label, answer in zip(expected.artifact_refs, answers)]}
     user, assistant, prior = (f"Sentinel_{v * 16}" for v in ("11", "22", "33"))
     clock, ctx, target = 900.0, "9" * 32, "8" * 32
     doc = hashlib.sha256(f"{ctx}:{target}:{clock.hex()}".encode()).hexdigest()
-    text = json.dumps(payload)
+    text = json.dumps(payload, ensure_ascii=False)
+    if version == 2:
+        assert len(text.encode("utf-8")) > 4096
 
     def read(script, args=None):
         if script == doorbell._DOCUMENT_CLOCK:
@@ -73,6 +90,7 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, re
         assert (args["url"], args["account_id"], args["expectedUserRef"], args["priorRefs"], args["text"]) == (
             fake_url, "acct-owner-1", user, [prior], message,
         )
+        assert args["assistantMaxChars"] == expected.response_max_bytes
         return dict(status="COMPLETE", userRef=user, assistantRef=assistant, directReply=True,
                     replyToRef=user, authorEvidence="DOT_MESSAGE_MARKED", text=text)
 
@@ -93,14 +111,84 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, re
     assert observed.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED and not observed.staged
     witness = observed.assistant_training
     assert witness.verified_by_doorbell and witness.outcome.artifact_digests == arm_digests
-    text = json.dumps(payload | {"grade_receipt_hint": None})
+    assert witness.outcome.artifact_bytes == (arm_bytes if version == 2 else None)
+    if version == 2:
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        from ai_commerce.learning.training_grade import _ordered_grade_artifacts
+        _ordered_grade_artifacts(witness, arm_bytes)
+        with pytest.raises(ValueError, match="TRAINING_GRADE_REJECTED"):
+            _ordered_grade_artifacts(witness, arm_bytes[::-1])
+    else:
+        text = json.dumps(payload | {"grade_receipt_hint": None})
     alternate_witness = adapter.dot_decision_ui(**args).assistant_training
     assert alternate_witness.outcome.grade_receipt_hint is None
-    text = json.dumps(payload)
+    text = json.dumps(payload, ensure_ascii=False)
     _assert_native_training_grade_roundtrip(
         monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness,
         supervisor_mode, args, arm_bytes, adapter, browser, protected=protected,
     )
+
+
+
+def test_v2_training_return_is_selected_by_frozen_request():
+    legacy = doorbell.TrainingDotReturn("a" * 64, "b" * 64, "c" * 64, ("d" * 64, "e" * 64))
+    expected = replace(legacy, outcome_version=2)
+    assert '"schema_version":"TrainingDotRequest.v1"' in legacy.request_manifest()
+    assert '"schema_version":"TrainingDotRequest.v2"' in expected.request_manifest()
+    assert not legacy.matches_request(expected.request_manifest())
+    assert not expected.matches_request(legacy.request_manifest())
+    assert legacy.response_max_bytes == 4096
+    with pytest.raises(ValueError, match="REQUEST_INVALID"):
+        replace(legacy, outcome_version=True)
+    with pytest.raises(ValueError, match="REQUEST_INVALID"):
+        replace(legacy, outcome_version=3)
+    v1 = {"schema_version": "TrainingDotOutcome.v1", **legacy._wire_identity(),
+          "artifacts": [{"artifact_ref": ref, "sha256": "f" * 64} for ref in legacy.artifact_refs],
+          "grade_receipt_hint": None}
+    v2 = {"schema_version": "TrainingDotOutcome.v2", **expected._wire_identity(),
+          "artifacts": [{"artifact_ref": ref, "payload": '{"result":"giữ nguyên"}'}
+                        for ref in expected.artifact_refs]}
+    old_outcome = doorbell._parse_training_dot_outcome(json.dumps(v1), legacy)[0]
+    assert old_outcome.artifact_bytes is None
+    for manifest, response in ((legacy, v2), (expected, v1)):
+        with pytest.raises(ValueError, match="RESPONSE_INVALID"):
+            doorbell._parse_training_dot_outcome(json.dumps(response), manifest)
+    text = json.dumps(v2, ensure_ascii=False)
+    outcome, raw, digest = doorbell._parse_training_dot_outcome(text, expected)
+    assert raw == text.encode("utf-8")
+    assert digest == hashlib.sha256(raw).hexdigest()
+    assert outcome.artifact_bytes == tuple(arm["payload"].encode() for arm in v2["artifacts"])
+
+
+def test_v2_training_return_rejects_bad_shape_identity_and_bounds():
+    turn = doorbell.TrainingDotReturn("a" * 64, "b" * 64, "c" * 64, ("d" * 64, "e" * 64),
+                                      outcome_version=2)
+    first, second = ({"artifact_ref": ref, "payload": '{"result":"ok"}'} for ref in turn.artifact_refs)
+    response = {"schema_version": "TrainingDotOutcome.v2", **turn._wire_identity(),
+                "artifacts": [first, second]}
+    def parse(payload):
+        return doorbell._parse_training_dot_outcome(json.dumps(payload, ensure_ascii=False), turn)
+    with pytest.raises(ValueError, match="RESPONSE_BINDING_MISMATCH"):
+        parse(response | {"round_id": "0" * 64})
+    for payload in (
+        response | {"artifacts": [second, first]},
+        response | {"artifacts": [first, first]},
+        response | {"artifacts": [first | {"sha256": "1" * 64}, second]},
+        response | {"grade_receipt_hint": None},
+        response | {"schema_version": "TrainingDotOutcome.v3"},
+        *(response | {"artifacts": [first | {"payload": bad}, second]}
+          for bad in ("", '"not structured"', '{"a":1,"a":2}', '{"x":NaN}', [], "{}", "\ud800")),
+    ):
+        with pytest.raises(ValueError, match="RESPONSE_INVALID"):
+            parse(payload)
+    with pytest.raises(ValueError, match="RESPONSE_INVALID"):
+        doorbell._parse_training_dot_outcome('{"round_id":0,"round_id":1}', turn)
+    oversize_arm = json.dumps({"x": "ệ" * 1500}, ensure_ascii=False)
+    assert len(oversize_arm) < doorbell._TRAINING_DOT_V2_ARM_MAX
+    with pytest.raises(ValueError, match="RESPONSE_TOO_LARGE"):
+        parse(response | {"artifacts": [first | {"payload": oversize_arm}, second]})
+    with pytest.raises(ValueError, match="RESPONSE_TOO_LARGE"):
+        doorbell._parse_training_dot_outcome("ệ" * 6000, turn)
 
 
 def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger, sent, witness, alternate_witness,

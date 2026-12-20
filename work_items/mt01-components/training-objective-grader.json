@@ -1,0 +1,9 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "training-objective-grader",
+  "sources": ["src/ai_commerce/learning/training_objective_grader.py"],
+  "tests": ["tests/test_training_objective_grader.py"],
+  "acs": ["TRAINING.V2.witnessed-objective-grade-preparation"],
+  "consumers": ["src/ai_commerce/learning/training_owner_local.py"],
+  "contracts": []
+}

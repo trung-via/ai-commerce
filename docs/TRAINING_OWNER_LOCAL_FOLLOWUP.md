@@ -109,3 +109,36 @@ data yields normal work, unsafe data stops Training, and no new background
 process is created. The installed launcher continues supplying no composition;
 an authorized operator must provide a genuinely enrolled, exact-launch plan
 and an independent owner-local publisher before a production integration.
+
+### HT-PILOT-REAL-01: pinned V2 arm bytes and objective preparation
+
+This is signed-grade **preparation**, not publication or activation. A
+protected Training plan may explicitly set `TrainingDotReturn.outcome_version=2`.
+It then uses `TrainingDotRequest.v2` in the exact reserved ASCII prompt and
+`TrainingDotOutcome.v2` in the exact original final assistant response. The
+manifest binds the outcome mode through the exact prompt digest. The response
+contains exactly two ordered `{artifact_ref, payload}` items. Each payload is a
+JSON string containing the original structured arm JSON; the observed decoded
+string's exact UTF-8 bytes, including any interior whitespace, are retained.
+The host derives the arm digests. The total V2 response is bounded at 16 KiB
+and each arm at 4 KiB. V1 remains digest-only; it cannot feed objective grading.
+
+`prepare_witnessed_objective_grade` requires the existing process-local
+verified Doorbell witness, frozen case and rubric digests and an independently
+held oracle. Learners see case facts and admissible answer categories, not
+the oracle. The deterministic scorer uses the two exact observed answers (the older
+caller-supplied score API accepts V1 only) and returns an unsigned body and the two exact artifact bytes in memory. Do not
+publish those bytes or substitute fixture keys for the grader. Invalid or
+mismatched results produce no unsigned candidate from this route. No score
+or evidence claimed by the learner is trusted as a grade.
+
+The installed launcher remains unchanged. Before attempting a real pilot,
+the existing protected tick must be able to observe the original final
+assistant **before** waiting for its signed completion receipt. A registered
+independent native signer and owner-local receipt-last publisher must then
+receive the pinned evidence under the current grant. An already-unpaused
+ledger is not a current Run's Start; require the exact fresh authenticated
+Start/readback. Do not infer this from a GitHub Issue, an old Run or CI. No
+extra worker, queue or public ingress. Never re-send on unknown delivery.
+Two real rounds would verify transport and grading, not improvement in model
+quality.
