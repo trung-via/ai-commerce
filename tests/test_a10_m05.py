@@ -1546,3 +1546,34 @@ def test_cli_preserves_producer_success_when_a03_readback_is_unavailable(cli_han
     assert producer["next_state"] == "READY_FOR_A03_DISPATCH"
     assert raw == canonical_bytes(producer["brief"]) + b"\n"
     assert sha256_bytes(raw) == producer["brief_bytes_sha256"]
+
+
+def test_cli_witnessed_a03_input_recheck_failure_preserves_unknown(cli_handoff, capsys, monkeypatch):
+    from ai_commerce.production_orchestration import OrchestrationError, ProductionPipelineOrchestrator
+
+    _, base, automate, resume, grant = cli_handoff
+    argv = [*automate, *grant, "--mode", "offline", "--allow-effect", "IMPORT_SIGNALS",
+            "--allow-effect", "CREATE_BRIEF"]
+    finish = ProductionPipelineOrchestrator._finish_local
+    reads = []
+    def fail_recheck(owner, db, row, completed):
+        assert row["witness"] is not None
+        def unavailable(_completed):
+            reads.append(_completed.sha256)
+            raise OrchestrationError("M05_INPUT_BINDING")
+        with monkeypatch.context() as scope:
+            scope.setattr(owner, "_verified_input", unavailable)
+            return finish(owner, db, row, completed)
+    with monkeypatch.context() as scope:
+        scope.setattr(ProductionPipelineOrchestrator, "_finish_local", fail_recheck)
+        first = handoff_cli(capsys, argv, code=4)
+        assert first["producer_status"] == read(base / "event.json")["status"] == "COMPLETE"
+        held = handoff_cli(capsys, resume, code=4)
+        for outcome in (first, held):
+            assert (outcome["status"], outcome["reason"], outcome["accepted_consumer"], outcome["event"]) == (
+                "UNKNOWN", "A03_WITNESS_RECONCILIATION_REQUIRED", None, None)
+    assert len(reads) == 2 and reads[0] == reads[1]
+    assert handoff_cli(capsys, resume)["status"] == "SUCCESS"
+    with sqlite3.connect(base / "state" / ".production" / "production.sqlite") as db:
+        counts = dict(db.execute("SELECT kind, COUNT(*) FROM journal GROUP BY kind"))
+    assert counts["ProductionDispatchAttempt.v1"] == counts["A03LocalInvocation.v1"] == counts["ProductionStageReceipt.v1"] == 1

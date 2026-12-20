@@ -1746,8 +1746,17 @@ class ProductionPipelineOrchestrator:
         if wrapped_read_failure or cls._a03_readback_issue(exc) == "RECEIVER_STATUS_UNAVAILABLE":
             return DispatchResult(status="UNKNOWN", completed=completed,
                                   reason="RECEIVER_STATUS_UNAVAILABLE")
-        if cls._a03_readback_issue(exc) or isinstance(exc, OrchestrationError) and str(exc) in {
-                "INVOCATION_WITNESS_MISMATCH", "DISPATCH_RECEIPT_BINDING"}:
+        # Rechecking the producer after a durable A03 witness can reject
+        # receipt acceptance, but must not imply that A03 never ran.
+        witnessed_integrity = {
+            "M05_INPUT_BINDING", "SOURCE_HASH_MISMATCH", "PRODUCER_EVENT_HASH",
+            "OUTPUT_HASH_MISMATCH", "OUTPUT_BYTES_MISMATCH", "PRODUCER_BINDING_MISMATCH",
+            "PRODUCER_DECISION_MISMATCH", "PRODUCER_RESULT_MISMATCH", "PRODUCER_REFERENCE_MISMATCH",
+            "INVOCATION_WITNESS_MISMATCH", "DISPATCH_RECEIPT_BINDING",
+        }
+        if cls._a03_readback_issue(exc) or (
+            isinstance(exc, OrchestrationError) and str(exc) in witnessed_integrity
+        ):
             raise OrchestrationError("A03_WITNESS_RECONCILIATION_REQUIRED") from exc
         raise exc
 
