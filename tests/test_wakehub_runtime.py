@@ -16131,6 +16131,57 @@ def test_registered_supervisor_training_return_bounded_and_fair(
     calls.clear()
     r.run_supervisor(f.config, f.root, max_ticks=1, idle_seconds=1, _deployment=deployment)
     assert calls == ["project"]
+    # A single protected invocation sees the producer arrive after proven
+    # USER. Existing deployments and an unbound slot remain inert.
+    turn = r.cdp_doorbell.TrainingDotReturn("1" * 64, "2" * 64, "3" * 64, ("4" * 64, "5" * 64))
+    first_job = r._TrainingFirstSendJob("pilot", (), (
+        r._TrainingRoundOffer(turn, "", "a" * 64, "b" * 64, 0, "c" * 64, 0), None,
+    ), None, "", b"grant")
+    enrollment = object()
+    slot = r._TrainingCompletionSlot()
+    grade = r._TrainingGradeInput(turn.round_id, b"signed late result", (b"a", b"b"))
+    assert not slot.publish(grade)
+    state = []
+    def staged_attempt(chrome, health, received, authority, *, run, repository_root, original_grade=None):
+        assert received is first_job and authority is enrollment
+        assert r._SUPERVISOR_TICK_MUTEX in slots
+        assert chrome._operational_custody is not None
+        assert run["instance"] == deployment["instance"] and repository_root == f.root
+        if original_grade is None:
+            assert not state and slots and not slot.publish(grade)
+            state.append(("first", run["instance"]))
+            if scenario == "terminal":
+                return r.Result("UNKNOWN_EFFECT", "TRAINING_NATIVE_RECONCILE_REQUIRED", health.evidence_type)
+        else:
+            assert state == [("first", run["instance"]), ("producer", run["instance"])]
+            assert original_grade is grade
+            state.append(("successor", run["instance"]))
+        return r.Result("UI_TURN_OBSERVED", "TRAINING_NATIVE_USER_OBSERVED", health.evidence_type)
+
+    def producer_after_normal_tick(chrome, health):
+        outcome = normal(chrome, health)
+        if state == [("first", deployment["instance"])]:
+            supplied = slot.publish(grade)
+            assert supplied is (scenario != "terminal")
+            if supplied:
+                assert not slot.publish(grade)
+                state.append(("producer", deployment["instance"]))
+        return outcome
+
+    monkeypatch.setattr(r, "_admit_supervisor_training_first", staged_attempt)
+    monkeypatch.setattr(r, "_run_project_wake", producer_after_normal_tick)
+    calls.clear()
+    r.run_supervisor(f.config, f.root, max_ticks=1, idle_seconds=1,
+                     _deployment=deployment, _training_first_job=first_job)
+    assert not state and calls == ["project"]
+    calls.clear()
+    r.run_supervisor(f.config, f.root, max_ticks=5, idle_seconds=1,
+                     _deployment=deployment, _training_first_job=first_job,
+                     _training_owner_enrollment=enrollment, _training_completion=slot)
+    assert [stage for stage, _ in state] == (
+        ["first"] if scenario == "terminal" else ["first", "producer", "successor"])
+    assert len({instance for _, instance in state}) == 1
+    assert calls and not slot.publish(grade)
 
 
 def test_scope_only_hostops_receipt_cannot_prove_plain_supervisor_deploy(project_issue_ingress):

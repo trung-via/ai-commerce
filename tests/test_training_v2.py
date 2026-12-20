@@ -87,3 +87,48 @@ def test_reject_free_text_and_non_boolean_grade(tmp_path):
         reserve(ledger, "prompt text")
     with pytest.raises(ValueError):
         grade(ledger, 1, improved="yes")
+
+
+def test_native_custody_uses_one_fence_and_all_prior_refs(tmp_path):
+    ledger = TrainingLedger(tmp_path / "trial.sqlite")
+    key = {"round_id": "1", "manifest_sha256": "a" * 64}
+    document = "d" * 64
+    old = ("Sentinel_prior_one", "Sentinel_prior_two")
+    ledger.set_paused(False)
+    assert ledger.reserve(round_id="1", variant="creative", rubric="r1", native_manifest_sha256="a" * 64)
+    with ThreadPoolExecutor(4) as pool:
+        assert sum(pool.map(lambda _: ledger.fence_native_open(**key), range(8))) == 1
+    assert not ledger.fence_native_click(**key, document=document)
+    assert ledger.fence_native_stage(**key, document=document, prior_refs=old)
+    ledger.set_paused(True)
+    assert not ledger.fence_native_click(**key, document=document)
+    ledger.set_paused(False)
+    assert not ledger.fence_native_click(**key, document="e" * 64)
+    with ThreadPoolExecutor(4) as pool:
+        assert sum(pool.map(lambda _: ledger.fence_native_click(**key, document=document), range(8))) == 1
+    assert not ledger.record_native_user(**key, document=document, user_ref=old[1])
+    assert not ledger.record_native_user(**key, document="e" * 64, user_ref="Sentinel_new")
+    ledger.set_paused(True)
+    assert ledger.record_native_user(**key, document=document, user_ref="Sentinel_new")
+    assert not ledger.record_native_user(**key, document=document, user_ref="Sentinel_another")
+    snapshot = TrainingLedger(ledger.database).native_custody("1")
+    assert (snapshot.document, snapshot.prior_refs, snapshot.user_ref, snapshot.fence) == (
+        document, old, "Sentinel_new", 3,
+    )
+
+
+def test_native_legacy_migration_does_not_invent_custody(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    ledger = TrainingLedger(tmp_path / "old.sqlite")
+    with closing(sqlite3.connect(ledger.database)) as db, db:
+        db.execute("CREATE TABLE training_native_attempt(round_id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL UNIQUE)")
+        db.execute("INSERT INTO training_native_attempt VALUES (?, ?)", ("1", "a" * 64))
+    assert ledger.native_manifest("1") == "a" * 64 and ledger.native_custody("1") is None
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: ledger.set_paused(False), range(8)))
+    snapshot = ledger.native_custody("1")
+    assert snapshot.manifest_sha256 == "a" * 64
+    assert (snapshot.document, snapshot.user_ref, snapshot.fence) == (None, None, 0)
+    assert not ledger.fence_native_open(round_id="1", manifest_sha256="a" * 64)

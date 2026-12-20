@@ -4321,6 +4321,7 @@ class LocalChromeDoorbellAdapter:
         expected_dot_sha256: str | None = None,
         a10_research_return: tuple[str, str] | None = None,
         training_return: TrainingDotReturn | None = None,
+        training_send: TrainingDotReturn | None = None,
         expected_user_turn_ref: str | None = None,
         on_user_turn_witnessed: Callable[[str], None] | None = None,
         account_id: str | None = None,
@@ -4331,8 +4332,9 @@ class LocalChromeDoorbellAdapter:
     ) -> LocalUISendResult:
         """Deliver Wake/A10, or observe a typed outcome on the exact owner-enrolled Dot URL.
 
-        Training is observe-only and requires the caller's previously captured
-        exact USER turn and original owned document; no native grant is minted.
+        Training return still observes a previously captured exact USER turn.
+        A typed Training send is separate and uses the existing guarded capture
+        and native click on one attached browser. Neither type is a Send grant.
         """
         if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
                 or not _is_windows() or not callable(revalidate) or type(observe) is not bool):
@@ -4344,14 +4346,22 @@ class LocalChromeDoorbellAdapter:
         except ValueError as exc:
             return LocalUISendResult(str(exc))
         is_training = training_return is not None
+        is_training_send = training_send is not None
         if type(message) is not str or not message.isascii() or len(message) > 8192:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         if is_training:
-            if (type(training_return) is not TrainingDotReturn or not observe
+            if (type(training_return) is not TrainingDotReturn or not observe or is_training_send
                     or a10_research_return is not None or not training_return.matches_request(message)
                     or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
                     or expected_user_turn_ref is None or on_user_turn_witnessed is not None
                     or _observed_owned_tab is not None):
+                return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
+        elif is_training_send:
+            if (type(training_send) is not TrainingDotReturn or observe
+                    or a10_research_return is not None or not training_send.matches_request(message)
+                    or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or expected_user_turn_ref is not None or _observed_owned_tab is not None
+                    or _attached_browser is None):
                 return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
         elif not message.startswith("[AI COMMERCE PROJECT DECISION WAKE]\n"):
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
@@ -4370,7 +4380,7 @@ class LocalChromeDoorbellAdapter:
                 return LocalUISendResult("PROJECT_DOORBELL_INVALID")
             if binding.route_id != "decision-project" or type(binding.generation) is not int or binding.generation <= 0:
                 return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
-        if is_training and (binding.route_id != "decision-project"
+        if (is_training or is_training_send) and (binding.route_id != "decision-project"
                             or type(binding.generation) is not int or binding.generation <= 0):
             return LocalUISendResult("PROJECT_TARGET_UNVERIFIED")
         if on_user_turn_witnessed is not None and not callable(on_user_turn_witnessed):
@@ -4399,7 +4409,7 @@ class LocalChromeDoorbellAdapter:
             and valid_prior_refs
             and expected_user_turn_ref is None
             and _observed_owned_tab is None
-            and (on_user_turn_witnessed is None or is_a10_research)
+            and (on_user_turn_witnessed is None or is_a10_research or is_training_send)
             and _attached_browser is not None and _owned_click is not None
         )
         observe_mode = (
@@ -4416,6 +4426,12 @@ class LocalChromeDoorbellAdapter:
                 and expected_user_turn_ref not in prior_refs
             ))
         )
+        if is_training_send and not (
+            (capture_mode and callable(capture) and callable(before_open) and callable(_fresh_tab))
+            or (send_mode and callable(before_stage) and callable(before_send)
+                and callable(on_user_turn_witnessed))
+        ):
+            return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
         if sum((capture_mode, send_mode, observe_mode)) != 1:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
 
@@ -5034,7 +5050,7 @@ class LocalChromeDoorbellAdapter:
                 before_send()
                 guard(effect=True)
                 if button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
-                    if is_a10_research:
+                    if is_a10_research or is_training_send:
                         return LocalUISendResult("SEND_BLOCKED")
                     # The reservation is durable, but the click has not been invoked.
                     # A render may replace the handle: sample the same exact draft
@@ -5094,6 +5110,8 @@ class LocalChromeDoorbellAdapter:
                                     success_code=LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,
                                     post_send=True,
                                 )
+                            if is_training_send:
+                                on_user_turn_witnessed(proof)
                             return LocalUISendResult(
                                 LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,
                                 staged=True,
