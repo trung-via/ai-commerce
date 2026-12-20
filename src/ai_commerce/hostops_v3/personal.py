@@ -6645,8 +6645,8 @@ def _executor_defaults() -> ExecutorDefaults:
         if not 0 < len(raw) <= _HEALTH_LIMIT:
             return invalid
         obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_object_unique)
-        if (type(obj) is not dict or set(obj) != {
-                "version", "hard_default", "preferred", "fallback", "recovery_probe_cooldown_seconds"}
+        required = {"version", "hard_default", "preferred", "fallback", "recovery_probe_cooldown_seconds"}
+        if (type(obj) is not dict or not required <= set(obj) <= required | {"ef02_preferred"}
                 or type(obj["version"]) is not int or obj["version"] != 1
                 or obj["hard_default"] is not False):
             return invalid
@@ -6657,6 +6657,11 @@ def _executor_defaults() -> ExecutorDefaults:
                 return invalid
             ExecutorSelection(**selection)
             result[field] = selection
+        if "ef02_preferred" in obj:
+            ef02 = obj["ef02_preferred"]
+            if type(ef02) is not dict or set(ef02) != {"executor", "model", "effort"}:
+                return invalid
+            ExecutorSelection(**ef02)
         if {result["preferred"]["executor"], result["fallback"]["executor"]} != {"codex", "antigravity"}:
             return invalid
         seconds = obj["recovery_probe_cooldown_seconds"]

@@ -58,7 +58,7 @@ def _policy(repo: Path, *, lane: str = "ef01") -> tuple[ExecutorSelection, Execu
                    if lane == "ef02" and "ef02_preferred" in obj else shared)
         backup = ExecutorSelection(**obj["fallback"])
         seconds = obj["recovery_probe_cooldown_seconds"]
-        if {primary.executor, backup.executor} != {"codex", "antigravity"}:
+        if {shared.executor, backup.executor} != {"codex", "antigravity"}:
             raise SelectionError("MODEL_DEFAULTS_EXECUTORS_INVALID")
         if type(seconds) is not int or not 60 <= seconds <= 604800:
             raise SelectionError("MODEL_DEFAULTS_COOLDOWN_INVALID")
