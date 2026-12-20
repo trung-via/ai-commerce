@@ -7084,7 +7084,9 @@ location.href = prevUrl;
 
 
 @pytest.mark.parametrize("case", [
-    "ok", "ok-refocused", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
+    "ok", "training-send-ok", "training-send-missing-witness", "training-send-wrong-route",
+    "training-send-stale-generation", "training-send-missing-account", "training-send-payload-drift",
+    "ok-refocused", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
     "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
     "drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs",
     "recheck-account-drift", "recheck-duplicate-appears", "preflight-clock-drift", "preflight-invalid-shape",
@@ -7328,7 +7330,22 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
     binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
     message = "[AI COMMERCE PROJECT DECISION WAKE]\n{\"decision_id\":\"1\"}\nNotify Dot"
+    training = case.startswith("training-send-")
+    outbound = {}
+    training_witnesses = []
+    if training:
+        request, message, _ = _training_dot_fixture()
+        outbound = {"training_send": request, "account_id": "acct-owner-1"}
+        binding = replace(binding, route_id="decision-project", generation=1)
     payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
+    if case == "training-send-wrong-route":
+        binding = replace(binding, route_id="legacy")
+    if case == "training-send-stale-generation":
+        binding = replace(binding, generation=0)
+    if case == "training-send-missing-account":
+        outbound["account_id"] = None
+    if case == "training-send-payload-drift":
+        payload_sha = "0" * 64
     surfaces = []
     fresh_tabs = []
     click_deadlines = []
@@ -7337,7 +7354,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         binding=binding, dot_url=fake_dot_url, message=message, revalidate=lambda: None,
         capture=surfaces.append, before_open=lambda: events.append("before_open"),
         reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
-        _fresh_tab=fresh_tabs.append, _attached_browser=browser,
+        _fresh_tab=fresh_tabs.append, _attached_browser=browser, **outbound,
     )
     capture_failures = {
             "redirect": "TARGET_PAGE_CHANGED",
@@ -7348,6 +7365,16 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             "preflight-clock-drift": "TARGET_PAGE_CHANGED",
             "preflight-invalid-shape": "DOT_INVENTORY_PREFLIGHT_INVALID",
     }
+    unbound_training = {
+        "training-send-wrong-route": "PROJECT_TARGET_UNVERIFIED",
+        "training-send-stale-generation": "PROJECT_TARGET_UNVERIFIED",
+        "training-send-missing-account": "TRAINING_DOT_REQUEST_INVALID",
+        "training-send-payload-drift": "PROJECT_PAYLOAD_CHANGED",
+    }
+    if case in unbound_training:
+        assert capture_res == doorbell.LocalUISendResult(unbound_training[case])
+        assert not clicks and not events and not surfaces and not fresh_tabs
+        return
     if case in capture_failures:
         assert capture_res == doorbell.LocalUISendResult(capture_failures[case])
         assert "before_stage" not in events and "before_send" not in events
@@ -7369,6 +7396,8 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     assert fresh_tabs[-1].page is owned_page and fresh_tabs[-1].target_id == owned_target
 
     unavailable = frozenset({surfaces[0].document}) if case == "unavailable-document" else frozenset()
+    if training and case != "training-send-missing-witness":
+        outbound["on_user_turn_witnessed"] = training_witnesses.append
     send_res = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=message, revalidate=lambda: None,
         before_stage=lambda refs: events.append("before_stage") if refs == tuple(sorted(post_settle_history)) else pytest.fail("baseline not persisted"),
@@ -7377,14 +7406,17 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         unavailable_documents=unavailable,
         reserved_payload_sha256=payload_sha, expected_dot_sha256=fake_digest,
         note_step=send_steps.append,
-        _attached_browser=browser, _owned_click=(fresh_tabs[-1], click_deadlines.append),
+        _attached_browser=browser, _owned_click=(fresh_tabs[-1], click_deadlines.append), **outbound,
     )
     if case in history_recheck_cases | {"insert-exception", "insert-unknown"}:
         assert owned_page.insert_calls == (2 if case in {"insert-history-recovers", "insert-history-persists",
                                                         "insert-history-ambiguous-recovers"} else 1)
         assert owned_page.refs_calls == (3 if case in history_recheck_cases else 2)
         assert events.count("before_stage") == 1
-    if case == "unavailable-document":
+    if case == "training-send-missing-witness":
+        assert send_res == doorbell.LocalUISendResult("TRAINING_DOT_REQUEST_INVALID", staged=False)
+        assert not clicks and not training_witnesses and not owned_page.insert_calls
+    elif case == "unavailable-document":
         assert send_res == doorbell.LocalUISendResult("TARGET_PAGE_CHANGED", staged=False)
         assert not clicks and "before_stage" not in events and send_steps == []
     elif case in {"invalid-recheck-refs", "recheck-account-drift", "recheck-duplicate-appears"}:
@@ -7416,7 +7448,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
         assert not clicks and events.count("before_send") == 1 and "T08_CLICK_CALL" not in send_steps
         assert events.count("sample_send") == 2 and events.count("insert") == 1
-    elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "ok-refocused",
+    elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "training-send-ok", "ok-refocused",
                    "non-contiguous-polls", "delayed-send", "replacement-send", "insert-history-recovers",
                    "insert-history-ambiguous-recovers"):
         assert events.count("sample_send") == (2 if case == "replacement-send" else 1)
@@ -7426,6 +7458,8 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert send_res.turn_ref == fresh_ref
         assert send_res.dot_target_sha256 == fake_digest and send_res.document == surfaces[0].document
         assert len(clicks) == 1 and len(click_deadlines) == 1
+        if training:
+            assert training_witnesses == [fresh_ref] and send_res.assistant_training is None
         assert owned_page.prove_calls == (4 if case == "non-contiguous-polls" else 2)
         assert events.index("before_stage") < events.index("insert") < events.index("before_send")
         expected_prefix = (["T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED"]

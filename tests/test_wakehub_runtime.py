@@ -16131,6 +16131,26 @@ def test_registered_supervisor_training_return_bounded_and_fair(
     calls.clear()
     r.run_supervisor(f.config, f.root, max_ticks=1, idle_seconds=1, _deployment=deployment)
     assert calls == ["project"]
+    # Existing deployment does not invoke the seam using a missing private grant.
+    first_job, enrollment = object(), object()
+    first_rounds = []
+    def first(chrome, health, received, authority, *, run, repository_root):
+        assert received is first_job and authority is enrollment
+        assert r._SUPERVISOR_TICK_MUTEX in slots
+        assert chrome._operational_custody is not None
+        assert run["instance"] == deployment["instance"] and repository_root == f.root
+        first_rounds.append("first")
+        return r.Result("UNKNOWN_EFFECT", "TRAINING_NATIVE_RECONCILE_REQUIRED", health.evidence_type)
+    monkeypatch.setattr(r, "_admit_supervisor_training_first", first)
+    calls.clear()
+    r.run_supervisor(f.config, f.root, max_ticks=1, idle_seconds=1,
+                     _deployment=deployment, _training_first_job=first_job)
+    assert not first_rounds and calls == ["project"]
+    calls.clear()
+    r.run_supervisor(f.config, f.root, max_ticks=3, idle_seconds=1,
+                     _deployment=deployment, _training_first_job=first_job,
+                     _training_owner_enrollment=enrollment)
+    assert first_rounds == ["first"] and calls == ["project", "project"]
 
 
 def test_scope_only_hostops_receipt_cannot_prove_plain_supervisor_deploy(project_issue_ingress):
