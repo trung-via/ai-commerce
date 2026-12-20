@@ -6883,7 +6883,7 @@ dom.outerMain.removeChild(strayInDoc);
 const strayAlias = el('span', {'data-turn-id': `Sentinel_${freshHexA}`});
 dupFresh1.row.appendChild(strayAlias);
 assertEq(insert(args), 'DOT_INSERT_INITIAL_INVENTORY_AMBIGUOUS',
-         'ambiguous inventory must not be classified as recoverable');
+         'ambiguous inventory returns before any DOM mutation');
 assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'projected alias outside row+body ambiguous');
 dupFresh1.row.removeChild(strayAlias);
 
@@ -7089,7 +7089,9 @@ location.href = prevUrl;
     "drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs",
     "recheck-account-drift", "recheck-duplicate-appears", "preflight-clock-drift", "preflight-invalid-shape",
     "insert-history-recovers", "insert-history-persists", "insert-history-new-ref",
-    "insert-history-ambiguous", "insert-history-account-drift",
+    "insert-history-ambiguous", "insert-history-ambiguous-recovers",
+    "insert-history-ambiguous-new-ref", "insert-history-ambiguous-dup-payload",
+    "insert-history-account-drift",
     "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
     "insert-rejected", "insert-unknown", "insert-readback",
     "insert-raw-boolean", "insert-exception", "insert-disconnected",
@@ -7130,9 +7132,13 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     history_recheck_cases = {
         "insert-history-recovers", "insert-history-persists",
         "insert-history-new-ref", "insert-history-account-drift",
+        "insert-history-ambiguous", "insert-history-ambiguous-recovers",
+        "insert-history-ambiguous-new-ref", "insert-history-ambiguous-dup-payload",
     }
     insert_failure_map = {
         "insert-history-ambiguous": "DOT_INSERT_INITIAL_INVENTORY_AMBIGUOUS",
+        "insert-history-ambiguous-new-ref": "DOT_INSERT_INITIAL_INVENTORY_AMBIGUOUS",
+        "insert-history-ambiguous-dup-payload": "DOT_INSERT_INITIAL_INVENTORY_AMBIGUOUS",
         "insert-history-persists": "DOT_INSERT_INITIAL_INVENTORY_BODY",
         "insert-history-new-ref": "DOT_INSERT_INITIAL_INVENTORY_BODY",
         "insert-history-account-drift": "DOT_INSERT_INITIAL_INVENTORY_BODY",
@@ -7178,8 +7184,12 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                 assert args["dotTarget"] is True and args["project"] is False
                 self.refs_calls += 1
                 if self.refs_calls == 3:
-                    if case == "insert-history-new-ref":
+                    if case in {"insert-history-new-ref", "insert-history-ambiguous-new-ref"}:
                         return [*prior_history, f"Sentinel_{'dd' * 16}"]
+                    if case == "insert-history-ambiguous":
+                        return "SURFACE_UNPROVEN"
+                    if case == "insert-history-ambiguous-dup-payload":
+                        return "OUTBOUND_ALREADY_PRESENT"
                     if case == "insert-history-account-drift":
                         return "ACCOUNT_UNPROVEN"
                 if case == "duplicate-prior-refs":
@@ -7204,7 +7214,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                 assert args.get("requireKnownPriorRefs", False) is (self.insert_calls == 2)
                 assert args["priorRefs"] == sorted(post_settle_history)
                 if case in history_recheck_cases and self.insert_calls == 1:
-                    return "DOT_INSERT_INITIAL_INVENTORY_BODY"
+                    return ("DOT_INSERT_INITIAL_INVENTORY_AMBIGUOUS"
+                            if case.startswith("insert-history-ambiguous")
+                            else "DOT_INSERT_INITIAL_INVENTORY_BODY")
                 if case in insert_failure_map:
                     return insert_failure_map[case]
                 if case == "insert-raw-boolean":
@@ -7367,8 +7379,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         note_step=send_steps.append,
         _attached_browser=browser, _owned_click=(fresh_tabs[-1], click_deadlines.append),
     )
-    if case in history_recheck_cases | {"insert-history-ambiguous", "insert-exception", "insert-unknown"}:
-        assert owned_page.insert_calls == (2 if case in {"insert-history-recovers", "insert-history-persists"} else 1)
+    if case in history_recheck_cases | {"insert-exception", "insert-unknown"}:
+        assert owned_page.insert_calls == (2 if case in {"insert-history-recovers", "insert-history-persists",
+                                                        "insert-history-ambiguous-recovers"} else 1)
         assert owned_page.refs_calls == (3 if case in history_recheck_cases else 2)
         assert events.count("before_stage") == 1
     if case == "unavailable-document":
@@ -7404,7 +7417,8 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert not clicks and events.count("before_send") == 1 and "T08_CLICK_CALL" not in send_steps
         assert events.count("sample_send") == 2 and events.count("insert") == 1
     elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "ok-refocused",
-                   "non-contiguous-polls", "delayed-send", "replacement-send", "insert-history-recovers"):
+                   "non-contiguous-polls", "delayed-send", "replacement-send", "insert-history-recovers",
+                   "insert-history-ambiguous-recovers"):
         assert events.count("sample_send") == (2 if case == "replacement-send" else 1)
         assert events.count("before_send") == 1 and events.count("insert") == 1
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
