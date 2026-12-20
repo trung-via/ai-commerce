@@ -7896,7 +7896,8 @@ $out | ConvertTo-Json -Compress
             runtime._write_project_wake(txn, packet, reservation, start=True)
         unresolved = journal.read_bytes()
         with redirect_stderr(io.StringIO()) as log:
-            self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+            result = self.dispatch()
+            self.assertEqual((result["status"], result["code"]), ("HOLD", "PROJECT_JOURNAL_CONFLICT"))
         self.assertIn("SUPERVISOR_PROJECT_CUSTODY PROJECT_JOURNAL_CONFLICT", log.getvalue().splitlines())
         self.assertEqual((legacy.read_bytes(), journal.read_bytes()), (legacy_bytes, unresolved))
         self.assertEqual(self.values, before | mailbox)
@@ -8296,15 +8297,15 @@ $out | ConvertTo-Json -Compress
         invalid = "PROJECT_RESERVATION_INVALID"
         for statement, args, reason, code in (
             (rows, (replace(saved, selection=runtime.ProjectSelection("g-p-other")).record(), decision_id),
-             "PROJECT_JOURNAL_CONFLICT", "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+             "PROJECT_JOURNAL_CONFLICT", "PROJECT_JOURNAL_CONFLICT"),
             (rows, (replace(saved, payload_sha256="f" * 64).record(), decision_id),
-             invalid, "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+             invalid, invalid),
             (rows, (runtime._continuity_json(dict(json.loads(raw), document="invalid")), decision_id),
-             invalid, "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+             invalid, invalid),
             (rows, (runtime._continuity_json(dict(json.loads(raw), payload_sha256=None)), decision_id),
-             invalid, "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+             invalid, invalid),
             (rows, (replace(saved, browser=None).record(), decision_id),
-             "PROJECT_JOURNAL_CONFLICT", "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"),
+             "PROJECT_JOURNAL_CONFLICT", "PROJECT_JOURNAL_CONFLICT"),
             ("UPDATE chrome_lifecycle SET record=?", (json.dumps(dict(json.loads(lifecycle), launch="UNKNOWN")),),
              None, runtime._LAUNCH_UNKNOWN),
         ):
@@ -8325,7 +8326,7 @@ $out | ConvertTo-Json -Compress
         snapshot = runtime.NativeChrome9444.lifecycle_snapshot
         with patch.object(snapshot, "return_value", ("CONFLICT", *snapshot.return_value[1:])):
             with redirect_stderr(io.StringIO()) as log:
-                self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+                self.assertEqual(self.dispatch()["code"], "PROJECT_CHROME_UNVERIFIED")
             self.assertIn("SUPERVISOR_PROJECT_CUSTODY PROJECT_CHROME_UNVERIFIED", log.getvalue().splitlines())
         config_bytes = self.config.read_bytes()
         self.config.write_text(json.dumps(dict(json.loads(config_bytes), chrome_lifecycle="paused")), encoding="utf-8")
@@ -11577,7 +11578,7 @@ $out | ConvertTo-Json -Compress
                     db.execute(f"UPDATE project_wakes SET {column}=? WHERE decision_id=?",
                                (value, second.decision_id))
                 with redirect_stderr(io.StringIO()) as log:
-                    self.assertEqual(self.dispatch()["code"], "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
+                    self.assertEqual(self.dispatch()["code"], reason or "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED")
                 if reason is not None:
                     self.assertIn(f"SUPERVISOR_PROJECT_CUSTODY {reason}", log.getvalue())
                 self.stop_effect.assert_not_called()
@@ -17575,3 +17576,34 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_retirement_receipt_discloses_only_fixed_pre_stop_custody_reasons():
+    """The public refinement does not grant stop, start, or unrestricted exception text."""
+    from types import SimpleNamespace
+
+    class RuntimeHold(Exception):
+        pass
+
+    codes = (
+        "PROJECT_JOURNAL_CONFLICT",
+        "PROJECT_RESERVATION_INVALID",
+        "DECISION_OPERATION_CUSTODY_UNRESOLVED",
+        "PROJECT_CHROME_UNVERIFIED",
+        "arbitrary private exception text",
+    )
+    for code in codes:
+        failing = Mock(side_effect=RuntimeHold(code))
+        runtime = SimpleNamespace(RuntimeHold=RuntimeHold, _CHROME_HEALTH_ONLY="HEALTH_ONLY",
+                                  _supervisor_retirement_custody=failing)
+        with patch.object(hostops, "_supervisor_upgrade_enrollment_pending", return_value=None):
+            got = hostops._supervisor_retirement_custody(
+                runtime, Path("."), ("owner", 1, "sid"), {"config": "private", "config_digest": "pin"},
+                1, Path("private"),
+            )
+        expected = code if code in codes[:-1] else "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"
+        assert got == expected
+        receipt = hostops._supervisor_receipt(got, 100, "a" * 40)
+        assert receipt["status"] == "HOLD" and receipt["code"] == expected
+        assert receipt["wake_sent"] is False and receipt["exact_chat_verified"] is False
+        assert "private" not in str(receipt)
