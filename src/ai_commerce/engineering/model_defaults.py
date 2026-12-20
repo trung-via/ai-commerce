@@ -1,4 +1,4 @@
-"""Human-overridable shared and EF02-specific soft defaults for NEW EF01/EF02 authoring.
+"""Human-overridable project soft defaults for NEW EF01/EF02 authoring.
 
 This module never edits a claimed EF02 packet or replays an executor. A quota
 signal permits automatic fallback only for standalone EF01. EF02 keeps its
@@ -17,6 +17,7 @@ from pathlib import Path
 from .profile import ExecutorSelection, SelectionError
 
 POLICY_PATH = Path("config/engineering/model-defaults.v1.json")
+EF02_POLICY_PATH = Path("config/engineering/ef02-model-default.v1.json")
 STATE_PATH = Path(".local/engineering/model-defaults-state.v1.json")
 
 
@@ -48,23 +49,39 @@ def _parse(value: str) -> datetime:
     return _utc(date)
 
 
-def _policy(repo: Path, *, lane: str = "ef01") -> tuple[ExecutorSelection, ExecutorSelection, int]:
+def _policy(repo: Path) -> tuple[ExecutorSelection, ExecutorSelection, int]:
     try:
         obj = json.loads((repo / POLICY_PATH).read_text(encoding="utf-8"))
         if obj.get("version") != 1 or obj.get("hard_default") is not False:
             raise SelectionError("MODEL_DEFAULTS_POLICY_UNSUPPORTED")
-        shared = ExecutorSelection(**obj["preferred"])
-        primary = (ExecutorSelection(**obj["ef02_preferred"])
-                   if lane == "ef02" and "ef02_preferred" in obj else shared)
+        primary = ExecutorSelection(**obj["preferred"])
         backup = ExecutorSelection(**obj["fallback"])
         seconds = obj["recovery_probe_cooldown_seconds"]
-        if {shared.executor, backup.executor} != {"codex", "antigravity"}:
+        if {primary.executor, backup.executor} != {"codex", "antigravity"}:
             raise SelectionError("MODEL_DEFAULTS_EXECUTORS_INVALID")
         if type(seconds) is not int or not 60 <= seconds <= 604800:
             raise SelectionError("MODEL_DEFAULTS_COOLDOWN_INVALID")
         return primary, backup, seconds
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SelectionError("MODEL_DEFAULTS_POLICY_INVALID") from exc
+
+
+def _ef02_preferred(repo: Path, shared: ExecutorSelection) -> ExecutorSelection:
+    """Read the independent EF02 authoring policy; legacy checkouts use shared."""
+    try:
+        raw = (repo / EF02_POLICY_PATH).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return shared
+    except (OSError, ValueError) as exc:
+        raise SelectionError("EF02_MODEL_DEFAULT_POLICY_INVALID") from exc
+    try:
+        obj = json.loads(raw)
+        if (type(obj) is not dict or set(obj) != {"version", "preferred"}
+                or type(obj["version"]) is not int or obj["version"] != 1):
+            raise ValueError("invalid EF02 policy version or shape")
+        return ExecutorSelection(**obj["preferred"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise SelectionError("EF02_MODEL_DEFAULT_POLICY_INVALID") from exc
 
 
 def _state(repo: Path, *, preferred: ExecutorSelection | None = None) -> dict:
@@ -98,7 +115,9 @@ def resolve_model(repo: Path, *, override: ExecutorSelection | None = None,
         raise SelectionError("MODEL_DEFAULTS_LANE_INVALID")
     if override is not None:
         return ModelDecision(override, "HUMAN_EXPLICIT", "OVERRIDE")
-    preferred, fallback, _ = _policy(Path(repo), lane=lane)
+    preferred, fallback, _ = _policy(Path(repo))
+    if lane == "ef02":
+        preferred = _ef02_preferred(Path(repo), preferred)
     state = _state(Path(repo), preferred=preferred)
     if state["mode"] == "QUOTA_FALLBACK":
         retry_after = state["retry_after"]
