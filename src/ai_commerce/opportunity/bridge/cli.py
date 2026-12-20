@@ -512,6 +512,10 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
             # Producer bytes and the requested result are already committed.
             # Failed handoff validation is not an M05 producer failure.
             production.last_result = DispatchResult(status="FAILED", reason=str(exc))
+        except OpportunityError as exc:
+            production.last_result = DispatchResult(status="FAILED", reason=exc.code)
+        except OSError:
+            production.last_result = DispatchResult(status="FAILED", reason="LOCAL_HANDOFF_STORAGE_UNAVAILABLE")
     return result
 
 

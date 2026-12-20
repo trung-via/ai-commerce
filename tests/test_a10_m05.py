@@ -1464,7 +1464,7 @@ def test_m05_brief_file_limit_counts_utf8_and_trailing_lf(tmp_path):
     assert not _write_job_record(path, exact, byte_limit=cap, too_large="JOB_BRIEF_TOO_LARGE")
 
 
-@pytest.mark.parametrize("failure", ["before_outbox", "observed_readback"])
+@pytest.mark.parametrize("failure", ["before_outbox", "before_outbox_io", "observed_readback"])
 def test_cli_preserves_producer_success_when_a03_readback_is_unavailable(cli_handoff, capsys, monkeypatch, failure):
     from ai_commerce.production_orchestration import OrchestrationError, ProductionPipelineOrchestrator
     from ai_commerce.production_orchestration import orchestrator as local
@@ -1480,6 +1480,16 @@ def test_cli_preserves_producer_success_when_a03_readback_is_unavailable(cli_han
         monkeypatch.setattr(ProductionPipelineOrchestrator, "_producer", unavailable)
         actual = handoff_cli(capsys, argv, code=2)
         assert actual["status"] == "FAILED" and actual["reason"] == "PRODUCER_CONTRACT_INVALID"
+        assert not (owner_dir / "production.sqlite").exists()
+    elif failure == "before_outbox_io":
+        original = local.ledger_path
+        def unavailable(path, *, create):
+            if Path(path) == owner_dir / "production.sqlite":
+                raise OpportunityError("FILE_IO_ERROR")
+            return original(path, create=create)
+        monkeypatch.setattr(local, "ledger_path", unavailable)
+        actual = handoff_cli(capsys, argv, code=2)
+        assert actual["status"] == "FAILED" and actual["reason"] == "FILE_IO_ERROR"
         assert not (owner_dir / "production.sqlite").exists()
     else:
         finish = ProductionPipelineOrchestrator._finish_local
