@@ -21,12 +21,11 @@ def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor):
         Round("first", "creative", "frozen-rubric", "case-one", 5),
         Round("second", "creative", "frozen-rubric", "case-two", 5),
     ), send=sent.append)
-    assert pilot.start() is Step.AWAITING_GRADE
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     fake_url = f"https://chatgpt.com/dots/{'7' * 64}~{'8' * 32}"
     dot_sha = hashlib.sha256(fake_url.encode()).hexdigest()
     monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", dot_sha)
-    expected = doorbell.TrainingDotReturn("a" * 64, "b" * 64, sent[0].round_id, ("d" * 64, "e" * 64))
+    expected = doorbell.TrainingDotReturn("a" * 64, "b" * 64, pilot.first_request.round_id, ("d" * 64, "e" * 64))
     message = expected.request_manifest() + "\nFrozen synthetic outcome test"
     arm_bytes = (b"frozen ordered arm A", b"frozen ordered arm B")
     arm_digests = tuple(hashlib.sha256(raw).hexdigest() for raw in arm_bytes)
@@ -93,6 +92,7 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
     from ai_commerce.learning import training_grade
     from ai_commerce.learning.training_grade import (
         GRADE_NAMESPACE, TrainingGradeAuthority, TrainingGradeScope, accept_signed_dot_grade,
+        native_manifest_sha256,
     )
     from ai_commerce.learning.training_pilot import Step
 
@@ -102,7 +102,7 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
     exe = Path(executable).resolve()
     principal = "training-grader-test"
     now = int(time.time())
-    request = sent[0]
+    request = pilot.first_request
     scope = TrainingGradeScope(
         turn=witness.expected, source_sha="7" * 40, rubric_sha256="9" * 64, case_sha256="8" * 64,
         baseline_slot=1, blind_map_nonce="2" * 64, payload_sha256=witness.payload_sha256,
@@ -135,6 +135,15 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
         signer_file.write_bytes((" ".join([principal, *public_key]) + "\n").encode("ascii"))
         authority = TrainingGradeAuthority(principal, signer_file, hashlib.sha256(signer_file.read_bytes()).hexdigest(),
                                            exe, hashlib.sha256(exe.read_bytes()).hexdigest())
+
+        attempt = native_manifest_sha256(
+            scope.turn, source_sha=scope.source_sha, case_sha256=scope.case_sha256,
+            rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
+            dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
+            route_generation=args["binding"].generation, blind_map_sha256=scope.blind_mapping_sha256(),
+            not_before=scope.not_before, authority=authority,
+        )
+        assert pilot.start(native_manifest_sha256=attempt if supervisor else None) is Step.AWAITING_GRADE
 
         def signed(value=grade, *, path=key, namespace=GRADE_NAMESPACE):
             signature = subprocess.run([str(exe), "-Y", "sign", "-n", namespace, "-f", str(path)],
@@ -210,6 +219,19 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
             pending.clear()
             assert not custody_checks
             assert tick(replace(job, route_generation=77)).code == "TRAINING_RETURN_CUSTODY_UNVERIFIED"
+            assert tick(replace(job, scope=replace(scope, case_sha256="1" * 64))).code == (
+                "TRAINING_RETURN_RESERVATION_UNVERIFIED"
+            )
+            assert tick(replace(job, grader=replace(authority, principal="another-grader"))).code == (
+                "TRAINING_RETURN_RESERVATION_UNVERIFIED"
+            )
+            from pathlib import Path
+            absent_path = Path(tmp_path) / "absent.sqlite"
+            other_pilot = TrainingPilot(TrainingLedger(absent_path), pilot_id="private-trial",
+                rounds=pilot._rounds, send=sent.append)
+            assert tick(replace(job, pilot=other_pilot)).code == "TRAINING_RETURN_RESERVATION_UNVERIFIED"
+            assert not absent_path.exists() and not custody_checks
+
             assert tick(replace(job, artifacts=arm_bytes[::-1])).code == "TRAINING_RETURN_GRADE_REJECTED"
             assert tick(replace(job, grade=witness.assistant_bytes)).code == "TRAINING_RETURN_GRADE_REJECTED"
             assert tick(replace(job, scope=replace(scope, document="0" * 64))).code == "TRAINING_RETURN_NOT_OBSERVED"
@@ -244,6 +266,7 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
                     result = tick()
                     assert (result.status, result.code) == ("WAIT", expected_code)
                     assert ledger.active() == request.round_id and len(sent) == 1
+            assert accept(original) is Step.GRADE_REJECTED  # Legacy entry cannot grade a native round.
             assert tick().code == "TRAINING_RETURN_GRADE_ACCEPTED"
             assert tick().code == "TRAINING_RETURN_GRADE_REJECTED"
             # Even with the ledger unpaused and an improved grade there is no
@@ -271,7 +294,13 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
         assert accept(alternate, witness=alternate_witness, resume=True) is Step.NOT_ADMITTED
         with ThreadPoolExecutor(3) as pool:
             resumed = list(pool.map(lambda _item: accept(original, resume=True), range(3)))
-        assert resumed.count(Step.AWAITING_GRADE) == 1
-        assert resumed.count(Step.NOT_ADMITTED) == 2
-        assert [item.case_ref for item in sent] == ["case-one", "case-two"]
+        if supervisor:
+            # The consume-only Supervisor slice does not allow legacy
+            # resume to dispatch an unbound successor.
+            assert resumed == [Step.NOT_ADMITTED] * 3
+            assert [item.case_ref for item in sent] == ["case-one"]
+        else:
+            assert resumed.count(Step.AWAITING_GRADE) == 1
+            assert resumed.count(Step.NOT_ADMITTED) == 2
+            assert [item.case_ref for item in sent] == ["case-one", "case-two"]
         assert accept(original) is Step.GRADE_REJECTED

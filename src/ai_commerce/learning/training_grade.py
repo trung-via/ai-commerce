@@ -63,6 +63,31 @@ class TrainingGradeScope:
         ])).hexdigest()
 
 
+def native_manifest_sha256(
+    turn: TrainingDotReturn, *, source_sha: str, case_sha256: str, rubric_sha256: str,
+    payload_sha256: str, dot_target_sha256: str, account_id: str, route_generation: int,
+    blind_map_sha256: str, not_before: int, authority: TrainingGradeAuthority,
+) -> str:
+    """Stable before the click: no future document or USER turn is invented."""
+    _require(
+        type(turn) is TrainingDotReturn and type(authority) is TrainingGradeAuthority
+        and _hex(source_sha, 40) and all(_hex(value) for value in (
+            case_sha256, rubric_sha256, payload_sha256, dot_target_sha256, blind_map_sha256,
+            authority.allowed_signers_sha256, authority.ssh_keygen_sha256,
+        ))
+        and type(account_id) is str and 0 < len(account_id) <= 256 and account_id.isascii()
+        and type(authority.principal) is str and 0 < len(authority.principal) <= 256
+        and authority.principal.isascii()
+        and type(route_generation) is int and route_generation > 0
+        and type(not_before) is int and not_before >= 0
+    )
+    return sha256(canonical([
+        "TrainingNativeAttempt.v1", turn.request_manifest(), source_sha, case_sha256, rubric_sha256,
+        payload_sha256, dot_target_sha256, account_id, route_generation, blind_map_sha256,
+        not_before, authority.principal, authority.allowed_signers_sha256, authority.ssh_keygen_sha256,
+    ])).hexdigest()
+
+
 def _require(condition):
     if not condition:
         raise ValueError("TRAINING_GRADE_REJECTED")
@@ -179,7 +204,7 @@ def accept_signed_dot_grade(pilot, raw, *, witness, scope, authority, resume=Fal
 
 
 def accept_supervisor_training_grade(pilot, raw, *, witness, scope, authority,
-                                     artifacts, revalidate) -> Step:
+                                     artifacts, revalidate, manifest_sha256) -> Step:
     """Protected observe-only receipt admission; no successor reservation or Send.
 
     The caller supplies immutable bytes read independently, in frozen arm order,
@@ -188,7 +213,7 @@ def accept_supervisor_training_grade(pilot, raw, *, witness, scope, authority,
     try:
         _require(type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
                  and type(artifacts) is tuple and len(artifacts) == 2
-                 and callable(revalidate)
+                 and callable(revalidate) and _hex(manifest_sha256)
                  and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024
                          for value in artifacts)
                  and tuple(sha256(value).hexdigest() for value in artifacts)
@@ -198,4 +223,6 @@ def accept_supervisor_training_grade(pilot, raw, *, witness, scope, authority,
         revalidate()
     except (Denied, OSError, ValueError, RecursionError):
         return Step.GRADE_REJECTED
-    return pilot.accept_verified_grade(grade, defer_successor=True)
+    return pilot.accept_verified_grade(
+        grade, defer_successor=True, native_manifest_sha256=manifest_sha256,
+    )

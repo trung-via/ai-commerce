@@ -18364,6 +18364,7 @@ def _reconcile_supervisor_training_return(
 ) -> Result:
     from ai_commerce.learning.training_grade import (
         TrainingGradeAuthority, TrainingGradeScope, accept_supervisor_training_grade,
+        native_manifest_sha256,
     )
     from ai_commerce.learning.training_pilot import Step, TrainingPilot
 
@@ -18390,6 +18391,19 @@ def _reconcile_supervisor_training_return(
         and bytes_digest(job.message.encode("ascii")) == scope.payload_sha256,
         "TRAINING_RETURN_SCOPE_UNVERIFIED",
     )
+    manifest = native_manifest_sha256(
+        scope.turn, source_sha=scope.source_sha, case_sha256=scope.case_sha256,
+        rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
+        dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
+        route_generation=job.route_generation, blind_map_sha256=scope.blind_mapping_sha256(),
+        not_before=scope.not_before, authority=job.grader,
+    )
+
+    def require_original_manifest() -> None:
+        _require(job.pilot.native_manifest(scope.turn.round_id) == manifest,
+                 "TRAINING_RETURN_RESERVATION_UNVERIFIED")
+
+    require_original_manifest()
     custody = chrome._operational_custody
     sender = chrome.sender
     adapter = sender.adapter
@@ -18407,6 +18421,7 @@ def _reconcile_supervisor_training_return(
                  and sender.project_context == project_context,
                  "TRAINING_RETURN_CUSTODY_UNVERIFIED")
         custody()
+        require_original_manifest()
         live = chrome._lifecycle_snapshot()
         _require(live[0] == "OWNED" and not live[2]
                  and sender._same_lifecycle(chrome_before, live)
@@ -18434,7 +18449,7 @@ def _reconcile_supervisor_training_return(
         return Result("HOLD", "TRAINING_RETURN_NOT_OBSERVED", evidence)
     step = accept_supervisor_training_grade(
         job.pilot, job.grade, witness=outcome.assistant_training, scope=scope,
-        authority=job.grader, artifacts=job.artifacts, revalidate=revalidate,
+        authority=job.grader, artifacts=job.artifacts, revalidate=revalidate, manifest_sha256=manifest,
     )
     if step is not Step.GRADE_ACCEPTED:
         return Result("HOLD", "TRAINING_RETURN_GRADE_REJECTED", evidence)
