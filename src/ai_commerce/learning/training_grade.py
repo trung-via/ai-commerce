@@ -130,11 +130,11 @@ def _receipt_window(body, not_before, *, resume):
              and 1 <= expires - issued <= _MAX_GRADE_SECONDS)
 
 
-def _grade_for(pilot, raw, witness, scope, authority, *, resume):
+def _exact_grade_binding(pilot, witness, scope, authority):
     _require(type(pilot) is TrainingPilot and type(scope) is TrainingGradeScope
              and type(scope.turn) is TrainingDotReturn and type(authority) is TrainingGradeAuthority
              and type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
-             and type(raw) is bytes and type(scope.baseline_slot) is int and scope.baseline_slot in (0, 1)
+             and type(scope.baseline_slot) is int and scope.baseline_slot in (0, 1)
              and _hex(scope.source_sha, 40) and all(_hex(v) for v in (
                  scope.case_sha256, scope.rubric_sha256, scope.document,
                  scope.payload_sha256, scope.dot_target_sha256, scope.blind_map_nonce,
@@ -151,15 +151,7 @@ def _grade_for(pilot, raw, witness, scope, authority, *, resume):
     )
     _require(exact_bytes == witness.assistant_bytes and output_sha256 == witness.assistant_sha256
              and outcome == witness.outcome)
-    envelope = decode(raw, _MAX_WIRE)
-    shape(envelope, "body signature_b64")
-    _require(raw == canonical(envelope))
-    body = envelope["body"]
-    shape(body, "schema grader_principal receipt_id issued_at expires_at binding scores critical_failure")
-    _require(body["schema"] == _GRADE_SCHEMA and body["grader_principal"] == authority.principal
-             and _hex(body["receipt_id"]) and type(body["critical_failure"]) is bool)
-    _receipt_window(body, scope.not_before, resume=resume)
-    _require(body["binding"] == {
+    return {
         "source_sha": scope.source_sha, "round_id": request.round_id,
         "case_ref": request.case_ref, "case_sha256": scope.case_sha256,
         "rubric": request.rubric, "rubric_sha256": scope.rubric_sha256,
@@ -171,9 +163,35 @@ def _grade_for(pilot, raw, witness, scope, authority, *, resume):
         "assistant_sha256": output_sha256,
         "artifacts": [{"artifact_ref": ref, "sha256": artifact_sha}
                       for ref, artifact_sha in zip(scope.turn.artifact_refs, outcome.artifact_digests)],
-    })
-    scores = body["scores"]
+    }
+
+
+def _ordered_grade_artifacts(witness, artifacts):
+    _require(type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
+             and type(artifacts) is tuple and len(artifacts) == 2
+             and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024 for value in artifacts)
+             and tuple(sha256(value).hexdigest() for value in artifacts)
+                 == witness.outcome.artifact_digests)
+
+
+def _grade_scores(scores):
     _require(type(scores) is list and len(scores) == 2 and all(type(v) is int and 0 <= v <= 100 for v in scores))
+
+
+def _grade_for(pilot, raw, witness, scope, authority, *, resume):
+    _require(type(raw) is bytes)
+    binding = _exact_grade_binding(pilot, witness, scope, authority)
+    envelope = decode(raw, _MAX_WIRE)
+    shape(envelope, "body signature_b64")
+    _require(raw == canonical(envelope))
+    body = envelope["body"]
+    shape(body, "schema grader_principal receipt_id issued_at expires_at binding scores critical_failure")
+    _require(body["schema"] == _GRADE_SCHEMA and body["grader_principal"] == authority.principal
+             and _hex(body["receipt_id"]) and type(body["critical_failure"]) is bool)
+    _receipt_window(body, scope.not_before, resume=resume)
+    _require(body["binding"] == binding)
+    scores = body["scores"]
+    _grade_scores(scores)
     # The learner's opaque receipt hint is neither a grade nor a veto.
     _verify_grader(body, envelope["signature_b64"], authority)
     _receipt_window(body, scope.not_before, resume=resume)
@@ -182,7 +200,7 @@ def _grade_for(pilot, raw, witness, scope, authority, *, resume):
     ledger_grade_id = sha256(canonical([
         GRADE_NAMESPACE, authority.allowed_signers_sha256, body,
     ])).hexdigest()
-    return FinalGrade(request.round_id, request.rubric, ledger_grade_id,
+    return FinalGrade(binding["round_id"], binding["rubric"], ledger_grade_id,
                       scores[scope.baseline_slot], scores[1 - scope.baseline_slot], body["critical_failure"])
 
 
@@ -205,13 +223,8 @@ def accept_signed_dot_grade(pilot, raw, *, witness, scope, authority, resume=Fal
 
 def _supervisor_grade_for(pilot, raw, *, witness, scope, authority, artifacts,
                           revalidate, manifest_sha256, resume):
-    _require(type(witness) is DotTrainingOutcomeWitness and witness.verified_by_doorbell
-             and type(artifacts) is tuple and len(artifacts) == 2
-             and callable(revalidate) and _hex(manifest_sha256)
-             and all(type(value) is bytes and 0 < len(value) <= 1024 * 1024
-                     for value in artifacts)
-             and tuple(sha256(value).hexdigest() for value in artifacts)
-                 == witness.outcome.artifact_digests)
+    _require(callable(revalidate) and _hex(manifest_sha256))
+    _ordered_grade_artifacts(witness, artifacts)
     revalidate()
     grade = _grade_for(pilot, raw, witness, scope, authority, resume=resume)
     revalidate()
