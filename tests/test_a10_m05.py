@@ -1548,7 +1548,8 @@ def test_cli_preserves_producer_success_when_a03_readback_is_unavailable(cli_han
     assert sha256_bytes(raw) == producer["brief_bytes_sha256"]
 
 
-def test_cli_witnessed_a03_input_recheck_failure_preserves_unknown(cli_handoff, capsys, monkeypatch):
+@pytest.mark.parametrize("failure", ["M05_INPUT_BINDING", "ARTIFACT_BYTES_INVALID"])
+def test_cli_witnessed_a03_input_recheck_failure_preserves_unknown(cli_handoff, capsys, monkeypatch, failure):
     from ai_commerce.production_orchestration import OrchestrationError, ProductionPipelineOrchestrator
 
     _, base, automate, resume, grant = cli_handoff
@@ -1560,7 +1561,7 @@ def test_cli_witnessed_a03_input_recheck_failure_preserves_unknown(cli_handoff, 
         assert row["witness"] is not None
         def unavailable(_completed):
             reads.append(_completed.sha256)
-            raise OrchestrationError("M05_INPUT_BINDING")
+            raise OrchestrationError(failure)
         with monkeypatch.context() as scope:
             scope.setattr(owner, "_verified_input", unavailable)
             return finish(owner, db, row, completed)

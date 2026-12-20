@@ -1746,17 +1746,21 @@ class ProductionPipelineOrchestrator:
         if wrapped_read_failure or cls._a03_readback_issue(exc) == "RECEIVER_STATUS_UNAVAILABLE":
             return DispatchResult(status="UNKNOWN", completed=completed,
                                   reason="RECEIVER_STATUS_UNAVAILABLE")
-        # Rechecking the producer after a durable A03 witness can reject
-        # receipt acceptance, but must not imply that A03 never ran.
-        witnessed_integrity = {
-            "M05_INPUT_BINDING", "SOURCE_HASH_MISMATCH", "PRODUCER_EVENT_HASH",
-            "OUTPUT_HASH_MISMATCH", "OUTPUT_BYTES_MISMATCH", "PRODUCER_BINDING_MISMATCH",
-            "PRODUCER_DECISION_MISMATCH", "PRODUCER_RESULT_MISMATCH", "PRODUCER_REFERENCE_MISMATCH",
-            "INVOCATION_WITNESS_MISMATCH", "DISPATCH_RECEIPT_BINDING",
-        }
-        if cls._a03_readback_issue(exc) or (
-            isinstance(exc, OrchestrationError) and str(exc) in witnessed_integrity
-        ):
+        # Grant and path denials still take precedence over reconciliation.
+        if isinstance(exc, OrchestrationError) and str(exc) in {
+                "LOCAL_AUTHORIZATION_REQUIRED", "SOURCE_SHA_MISMATCH", "STATE_DIR_REQUIRED",
+                "ROUTE_NOT_AUTHORIZED", "LOCAL_ROUTE_MISMATCH"}:
+            raise exc
+        path_failure = exc if isinstance(exc, OpportunityError) else underlying
+        if isinstance(path_failure, OpportunityError) and path_failure.code in {
+                "UNSAFE_PATH", "PATH_TRAVERSAL", "PATH_LINK_NOT_ALLOWED",
+                "PATH_PARENT_NOT_DIRECTORY", "RESEARCH_CAPTURE_PATH_INVALID",
+                "LEDGER_NOT_REGULAR_FILE", "LEDGER_SIDECAR_UNSAFE"}:
+            raise path_failure from None
+        # A rejected recheck cannot attest success or prove the invocation
+        # never happened. Creative/schema ValueErrors are rolled back by
+        # _database() as JOURNAL_RECORD_INVALID and keep their cause.
+        if isinstance(exc, (OrchestrationError, OpportunityError)):
             raise OrchestrationError("A03_WITNESS_RECONCILIATION_REQUIRED") from exc
         raise exc
 
