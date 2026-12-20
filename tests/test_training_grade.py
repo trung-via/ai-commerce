@@ -17,7 +17,7 @@ from test_wakehub_runtime import (composition, ingress, native_ingress, r3a_ingr
                                  supervisor, synthetic_project_activation)
 
 
-@pytest.mark.parametrize("supervisor_mode", [False, True])
+@pytest.mark.parametrize("supervisor_mode", [False, True, "owner-local", "owner-local-unconfigured"])
 def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, request):
     import subprocess
     from shutil import which
@@ -192,7 +192,7 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
         if supervisor:
             _assert_dormant_signed_successor(
                 monkeypatch, tmp_path, scope, args, witness, grade, arm_bytes,
-                authority, unrelated, signed, original, pilot, protected,
+                authority, unrelated, signed, original, pilot, protected, supervisor,
             )
         assert accept(original, resume=True) is Step.NOT_ADMITTED
         assert accept(witness.assistant_bytes) is Step.GRADE_REJECTED
@@ -366,7 +366,7 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
 
 def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness, grade,
                                        arm_bytes, authority, owner_key, signed, independent, original_pilot,
-                                       protected):
+                                       protected, supervisor_mode):
     """Real signatures + ledger + protected consumer, no native launch, CDP or send."""
     from contextlib import nullcontext
 
@@ -433,6 +433,61 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
     samples = []
     instances = []
     attempts = []
+    imports = []
+    from ai_commerce.learning import training_owner_local as owner_local
+    owner_local_mode = supervisor_mode == "owner-local"
+    default_off = supervisor_mode == "owner-local-unconfigured"
+
+    final_user = "Sentinel_" + "f" * 32
+    final_assistant = "Sentinel_" + "a" * 32
+    final_target, final_browser_context, final_clock = "7" * 32, "9" * 32, 901.0
+    final_document = hashlib.sha256(
+        f"{final_browser_context}:{final_target}:{final_clock.hex()}".encode()
+    ).hexdigest()
+    final_scope = replace(
+        scope, turn=second, document=final_document, user_turn_ref=final_user,
+        case_sha256=offers[1].case_sha256, rubric_sha256=offers[1].rubric_sha256,
+        baseline_slot=offers[1].baseline_slot, blind_map_nonce=offers[1].blind_map_nonce,
+        payload_sha256=hashlib.sha256(offers[1].message.encode()).hexdigest(),
+    )
+    if owner_local_mode:
+        from ai_commerce.remote.cdp_doorbell import LocalChromeDoorbellAdapter
+        # Same protected launch; successor has its own synthetic document.
+        final_payload = {
+            "schema_version": "TrainingDotOutcome.v1", "request_sha256": second.request_sha256,
+            "reservation_id": second.reservation_id, "round_id": second.round_id,
+            "artifacts": [{"artifact_ref": ref, "sha256": hashlib.sha256(data).hexdigest()}
+                          for ref, data in zip(second.artifact_refs, arm_bytes, strict=True)],
+            "grade_receipt_hint": None,
+        }
+
+        def read_final(script, knobs=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return final_clock
+            assert script == doorbell._DOT_ASSISTANT_RESEARCH
+            assert knobs["expectedUserRef"] == final_user
+            return dict(status="COMPLETE", userRef=final_user, assistantRef=final_assistant, directReply=True,
+                        replyToRef=final_user, authorEvidence="DOT_MESSAGE_MARKED", text=json.dumps(final_payload))
+
+        page = SimpleNamespace(url=args["dot_url"], evaluate=read_final)
+        context = SimpleNamespace(pages=[page], new_cdp_session=lambda _: SimpleNamespace(
+            send=lambda _m: {"targetInfo": {"type": "page", "url": args["dot_url"], "targetId": final_target,
+                                            "browserContextId": final_browser_context}}, detach=lambda: None,
+        ))
+        browser = SimpleNamespace(contexts=[context], is_connected=lambda: True)
+        adapter = LocalChromeDoorbellAdapter(allow_submit=False, send_only=True)
+        final_observation = adapter.dot_decision_ui(**(args | dict(
+            message=offers[1].message, document=final_document, expected_user_turn_ref=final_user, training_return=second,
+            reserved_payload_sha256=final_scope.payload_sha256, _attached_browser=browser,
+        )))
+        assert final_observation.code == doorbell.LOCAL_UI_EXISTING_TURN_RECONCILED
+        final_witness = final_observation.assistant_training
+        final_body = owner_local.prepare_unsigned_grade(
+            pilot=fresh_pilot, scope=final_scope, witness=final_witness, authority=authority,
+            artifacts=arm_bytes, scores=(71, 93), critical_failure=False, receipt_id="a" * 64,
+            issued_at=grade["issued_at"], expires_at=grade["expires_at"],
+        )
+        final_receipt = signed(json.loads(final_body.unsigned_body))
 
     def synthetic_send(**params):
         request, manifest = params["request"], params["manifest"]
@@ -444,8 +499,8 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
         params["guard"]()
         params["revalidate_grant"]()
         exact = dict(round_id=request.round_id, manifest_sha256=manifest)
-        doc = scope.document if offset == 0 else "a" * 64
-        user_ref = scope.user_turn_ref if offset == 0 else "Sentinel_" + "f" * 32
+        doc = scope.document if offset == 0 else final_document
+        user_ref = scope.user_turn_ref if offset == 0 else final_user
         assert ledger.fence_native_open(**exact)
         assert ledger.fence_native_stage(**exact, document=doc, prior_refs=args["prior_refs"])
         assert ledger.fence_native_click(**exact, document=doc)
@@ -453,8 +508,10 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
         attempts.append(request.case_ref)
 
     def exact_observe(_chrome, _health, received):
-        assert received.scope == scope and received.dot_url == args["dot_url"]
-        assert received.prior_refs == args["prior_refs"]
+        assert received.dot_url == args["dot_url"] and received.prior_refs == args["prior_refs"]
+        if owner_local_mode and received.scope == final_scope:
+            return final_witness, lambda: None, manifests[1]
+        assert received.scope == scope
         return witness, lambda: None, manifests[0]
 
     with monkeypatch.context() as fake:
@@ -488,10 +545,28 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             # same protected launch. No first proof -> slot cannot be armed.
             assert r._SUPERVISOR_TICK_MUTEX in slots
             if attempts == ["case-one"] and samples == []:
-                assert not completion.publish(wrong_grade)
-                assert completion.publish(exact_grade)
-                assert not completion.publish(exact_grade)
+                if owner_local_mode:
+                    # The source-owned reader ran under protected custody and
+                    # found no grade yet. The benign fixture arrives after USER.
+                    assert imports == [(False, False)]
+                    directory = config.parent / owner_local._HANDOFF / scope.turn.round_id
+                    directory.mkdir(mode=0o700, parents=True)
+                    for name, data in zip(owner_local._ARMS, arm_bytes, strict=True):
+                        (directory / name).write_bytes(data)
+                    (directory / owner_local._RECEIPT).write_bytes(independent)
+                else:
+                    assert not completion.publish(wrong_grade)
+                    assert completion.publish(exact_grade)
+                    assert not completion.publish(exact_grade)
                 samples.append("producer")
+            if owner_local_mode and attempts == ["case-one", "case-two"] and samples == ["producer"]:
+                assert imports == [(False, False), (False, True), (True, False)]
+                directory = config.parent / owner_local._HANDOFF / second.round_id
+                directory.mkdir(mode=0o700, parents=True)
+                for name, data in zip(owner_local._ARMS, arm_bytes, strict=True):
+                    (directory / name).write_bytes(data)
+                (directory / owner_local._RECEIPT).write_bytes(final_receipt)
+                samples.append("final-producer")
             return r.Result("HOLD", "PROJECT_DECISION_WAITING", health.evidence_type)
 
         def validate_launch(*args, **kwargs):
@@ -513,11 +588,31 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
         fake.setattr(r, "_same_project_browser", lambda *args: True)
         fake.setattr(r, "_observe_supervisor_training_grade", exact_observe)
         fake.setattr(training_native_send, "send_first_reserved_training", validate_launch)
-        r.run_supervisor(config, protected.root, max_ticks=5, idle_seconds=1, _deployment=deployment,
-                         _training_first_job=job, _training_owner_enrollment=enrolled,
-                         _training_completion=completion)
-        assert samples == ["producer"]
+        read_private = owner_local.read_owner_training_completion
+
+        def observed_read(**opts):
+            final = opts["final"]
+            assert r._SUPERVISOR_TICK_MUTEX in slots and attempts == (
+                ["case-one", "case-two"] if final else ["case-one"]
+            )
+            assert opts["launch"].launch_instance == instance
+            assert opts["manifests"] == manifests and opts["offer"] is offers[int(final)]
+            data = read_private(**opts)
+            imports.append((final, data is not None))
+            return data
+
+        fake.setattr(owner_local, "read_owner_training_completion", observed_read)
+        options = (dict(_training_owner_local=r._TrainingOwnerLocalComposition(job, enrolled))
+                   if owner_local_mode else {} if default_off else
+                   dict(_training_first_job=job, _training_owner_enrollment=enrolled,
+                        _training_completion=completion))
+        r.run_supervisor(config, protected.root, max_ticks=10 if owner_local_mode else 5, idle_seconds=1, _deployment=deployment, **options)
+        if default_off:
+            assert attempts == imports == samples == [] and ledger.active() is None
+            return
+        assert imports == ([(False, False), (False, True), (True, False), (True, True)] if owner_local_mode else [])
+        assert samples == (["producer", "final-producer"] if owner_local_mode else ["producer"])
         assert attempts == ["case-one", "case-two"]
         assert instances == [instance, instance]
-        assert ledger.active() == next_round
+        assert ledger.active() == (None if owner_local_mode else next_round)
         assert completion._read() is None and not completion.publish(exact_grade)
