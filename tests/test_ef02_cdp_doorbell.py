@@ -6882,11 +6882,15 @@ dom.outerMain.removeChild(strayInDoc);
 
 const strayAlias = el('span', {'data-turn-id': `Sentinel_${freshHexA}`});
 dupFresh1.row.appendChild(strayAlias);
+assertEq(insert(args), 'DOT_INSERT_INITIAL_INVENTORY_AMBIGUOUS',
+         'ambiguous inventory must not be classified as recoverable');
 assertEq(prove(args), 'AMBIGUOUS DOT TURN', 'projected alias outside row+body ambiguous');
 dupFresh1.row.removeChild(strayAlias);
 
 const strayOther = el('div', {'data-message-id': makeFullId('29'.repeat(16))});
 dom.outerMain.appendChild(strayOther);
+assertEq(insert(args), 'DOT_INSERT_INITIAL_INVENTORY_STRAY_ID',
+         'an unrelated ID cannot become a canonical row or permit mutation');
 assertEq(prove(args), false, 'out-of-scope unrelated data-message-id fails closed');
 assertEq(refsFn(args), false, 'out-of-scope unrelated data-message-id fails refs');
 dom.outerMain.removeChild(strayOther);
@@ -7084,6 +7088,8 @@ location.href = prevUrl;
     "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
     "drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs",
     "recheck-account-drift", "recheck-duplicate-appears", "preflight-clock-drift", "preflight-invalid-shape",
+    "insert-history-recovers", "insert-history-persists", "insert-history-new-ref",
+    "insert-history-ambiguous", "insert-history-account-drift",
     "insert-precheck", "insert-draft", "insert-focus", "insert-selection",
     "insert-rejected", "insert-unknown", "insert-readback",
     "insert-raw-boolean", "insert-exception", "insert-disconnected",
@@ -7121,7 +7127,15 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     prior_history = [f"Sentinel_{'01' * 16}", f"Sentinel_{'02' * 16}"]
     fresh_ref = f"Sentinel_{'aa' * 16}"
     fresh_ref_2 = f"Sentinel_{'bb' * 16}"
+    history_recheck_cases = {
+        "insert-history-recovers", "insert-history-persists",
+        "insert-history-new-ref", "insert-history-account-drift",
+    }
     insert_failure_map = {
+        "insert-history-ambiguous": "DOT_INSERT_INITIAL_INVENTORY_AMBIGUOUS",
+        "insert-history-persists": "DOT_INSERT_INITIAL_INVENTORY_BODY",
+        "insert-history-new-ref": "DOT_INSERT_INITIAL_INVENTORY_BODY",
+        "insert-history-account-drift": "DOT_INSERT_INITIAL_INVENTORY_BODY",
         "insert-precheck": "DOT_INSERT_INITIAL_DUPLICATE",
         "insert-draft": "DOT_INSERT_UNEXPECTED_DRAFT",
         "insert-focus": "DOT_INSERT_FOCUS_IDENTITY_BLOCKED",
@@ -7132,6 +7146,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     }
 
     class OwnedDotPage:
+        insert_calls = 0
         url = "about:blank"
         target_id = owned_target
         clock = 3100.0
@@ -7162,6 +7177,11 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
             if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 assert args["dotTarget"] is True and args["project"] is False
                 self.refs_calls += 1
+                if self.refs_calls == 3:
+                    if case == "insert-history-new-ref":
+                        return [*prior_history, f"Sentinel_{'dd' * 16}"]
+                    if case == "insert-history-account-drift":
+                        return "ACCOUNT_UNPROVEN"
                 if case == "duplicate-prior-refs":
                     return [prior_history[0], prior_history[0]]
                 if case == "preflight-clock-drift":
@@ -7180,7 +7200,11 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                         return False
                 return list(prior_history)
             if script == doorbell._DOT_INSERT:
+                self.insert_calls += 1
+                assert args.get("requireKnownPriorRefs", False) is (self.insert_calls == 2)
                 assert args["priorRefs"] == sorted(post_settle_history)
+                if case in history_recheck_cases and self.insert_calls == 1:
+                    return "DOT_INSERT_INITIAL_INVENTORY_BODY"
                 if case in insert_failure_map:
                     return insert_failure_map[case]
                 if case == "insert-raw-boolean":
@@ -7343,6 +7367,10 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         note_step=send_steps.append,
         _attached_browser=browser, _owned_click=(fresh_tabs[-1], click_deadlines.append),
     )
+    if case in history_recheck_cases | {"insert-history-ambiguous", "insert-exception", "insert-unknown"}:
+        assert owned_page.insert_calls == (2 if case in {"insert-history-recovers", "insert-history-persists"} else 1)
+        assert owned_page.refs_calls == (3 if case in history_recheck_cases else 2)
+        assert events.count("before_stage") == 1
     if case == "unavailable-document":
         assert send_res == doorbell.LocalUISendResult("TARGET_PAGE_CHANGED", staged=False)
         assert not clicks and "before_stage" not in events and send_steps == []
@@ -7376,7 +7404,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert not clicks and events.count("before_send") == 1 and "T08_CLICK_CALL" not in send_steps
         assert events.count("sample_send") == 2 and events.count("insert") == 1
     elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "ok-refocused",
-                   "non-contiguous-polls", "delayed-send", "replacement-send"):
+                   "non-contiguous-polls", "delayed-send", "replacement-send", "insert-history-recovers"):
         assert events.count("sample_send") == (2 if case == "replacement-send" else 1)
         assert events.count("before_send") == 1 and events.count("insert") == 1
         assert send_res.code == doorbell.LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED
@@ -7632,6 +7660,26 @@ replacement.addEventListener('focus', () => {
 assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT_REFOCUSED', 'second focus tolerates unrelated history mount');
 assertEq(commandCount, 1, 'second focus drift inserts once');
 assertEq(ready(args), true, 'logical multiline draft verified after refocus');
+
+// A bounded recovery must not stage against a newly arrived canonical row
+// after the Python snapshot or during the synchronous pre-write checks.
+const recoveryArgs = {...args, requireKnownPriorRefs: true, priorRefs: ['Sentinel_' + '01'.repeat(16)]};
+dom = buildTree();
+dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row before recovery insert'));
+assertEq(insert(recoveryArgs), 'DOT_INSERT_INITIAL_INVENTORY_CHANGED', 'recovery rejects new row on entry');
+assertEq(commandCount, 0, 'recovery entry rejects before any write');
+dom = buildTree();
+dom.editor.addEventListener('focus', () => {
+  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row during recovery focus'));
+});
+assertEq(insert(recoveryArgs), 'DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED', 'recovery detects row during focus');
+assertEq(commandCount, 0, 'recovery focus rejects before any write');
+dom = buildTree();
+onSelectionChange = () => {
+  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row after recovery selection'));
+};
+assertEq(insert(recoveryArgs), 'DOT_INSERT_BEFORE_WRITE_INVENTORY_CHANGED', 'last check sees row after selection');
+assertEq(commandCount, 0, 'recovery last check rejects before any write');
 
 // Variant where framework autofocuses the replacement editor inside focus listener.
 dom = buildTree();
