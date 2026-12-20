@@ -28,9 +28,26 @@ class NativeCustody:
     fence: int
 
 
+def _has_owner_start(db, grant_sha256: str) -> bool:
+    """An absent pre-pilot schema is not proof of Start; caller owns transaction."""
+    if db.execute("SELECT 1 FROM sqlite_master "
+                  "WHERE type='table' AND name='training_owner_start'").fetchone() is None:
+        return False
+    return db.execute(
+        "SELECT 1 FROM training_owner_start AS s JOIN training_control AS c USING (singleton) "
+        "WHERE s.singleton = 1 AND c.paused = 0 AND s.grant_sha256 = ?", (grant_sha256,),
+    ).fetchone() == (1,)
+
+
 class TrainingLedger:
-    def __init__(self, database: Path):
+    def __init__(self, database: Path, *, owner_start_grant_sha256: str | None = None):
+        if owner_start_grant_sha256 is not None:
+            _check_digest(owner_start_grant_sha256)
         self.database = database
+        self._owner_start_grant_sha256 = owner_start_grant_sha256
+
+    def _start_allows_native(self, db) -> bool:
+        return self._owner_start_grant_sha256 is None or _has_owner_start(db, self._owner_start_grant_sha256)
 
     def _connect(self):
         db = sqlite3.connect(self.database, isolation_level="IMMEDIATE")
@@ -168,6 +185,8 @@ class TrainingLedger:
         # fresh reservation. A database row is never itself authority.
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if not self._start_allows_native(db):
+                return False
             values = [following]
             setter = "fence = ?"
             capture_guard = ""
@@ -195,7 +214,11 @@ class TrainingLedger:
         _check_digest(manifest_sha256)
         _check_digest(document)
         uri = self.database.absolute().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
+        timeout = 0 if self._owner_start_grant_sha256 is not None else 5
+        with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
+            db.execute("BEGIN")
+            if not self._start_allows_native(db):
+                return False
             return db.execute(
                 "SELECT 1 FROM training_native_attempt WHERE round_id = ? "
                 "AND manifest_sha256 = ? AND document = ? AND fence = 3 AND user_ref IS NULL "
@@ -276,10 +299,11 @@ class TrainingLedger:
                 return None
             return successor[0] if self._reserve(db, successor, manifest=native_manifest_sha256) else None
 
-    @staticmethod
     def _reserve(
-        db, candidate: tuple[str, str, str], *, first: bool = False, manifest: str | None = None,
+        self, db, candidate: tuple[str, str, str], *, first: bool = False, manifest: str | None = None,
     ) -> bool:
+        if self._owner_start_grant_sha256 is not None and (manifest is None or not self._start_allows_native(db)):
+            return False
         round_id, variant, rubric = candidate
         if manifest is not None and db.execute(
             "SELECT 1 FROM training_native_attempt WHERE manifest_sha256 = ?", (manifest,),

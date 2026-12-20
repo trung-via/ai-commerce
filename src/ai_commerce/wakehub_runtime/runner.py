@@ -18419,8 +18419,10 @@ def _admit_supervisor_training_first(
     original_grade: _TrainingGradeInput | None = None,
     owner_local_completion: _TrainingCompletionSlot | None = None,
     final_grade_only: bool = False,
-) -> Result:
-    """Attempt the exact first round, or one exact graded successor."""
+    observe_original_only: bool = False,
+    require_owner_start: bool = False,
+) -> Result | _TrainingObservedOriginal:
+    """Attempt the exact round, or reconcile its original response without sending."""
     from ai_commerce.learning.training_admission import (
         TrainingLaunchBinding, TrainingOwnerEnrollment, verify_training_admission,
     )
@@ -18462,7 +18464,7 @@ def _admit_supervisor_training_first(
     _require(binding.route_id == "decision-project", "TRAINING_ADMISSION_UNVERIFIED")
     ledger_path = runtime.path.parent / "training-v2.sqlite3"
     _require(ledger_path.is_file(), "TRAINING_ADMISSION_UNCONFIGURED")
-    ledger = TrainingLedger(ledger_path)
+    _require(type(require_owner_start) is bool, "TRAINING_ADMISSION_UNVERIFIED")
     payloads = []
     manifests = []
     deriving_successor = original_grade is not None
@@ -18472,8 +18474,11 @@ def _admit_supervisor_training_first(
         and type(original_grade.artifacts) is tuple and len(original_grade.artifacts) == 2
         and all(type(arm) is bytes and 0 < len(arm) <= 1024 * 1024 for arm in original_grade.artifacts)
     ), "TRAINING_ADMISSION_UNVERIFIED")
-    _require(not final_grade_only or (deriving_successor or owner_local_completion is not None),
-             "TRAINING_ADMISSION_UNVERIFIED")
+    _require(type(observe_original_only) is bool and (
+                not observe_original_only or (not deriving_successor and owner_local_completion is None)
+             ) and (not final_grade_only or (
+                 deriving_successor or owner_local_completion is not None or observe_original_only
+             )), "TRAINING_ADMISSION_UNVERIFIED")
     reading = int(final_grade_only)
     sending = 1 if deriving_successor else 0
     for offer in job.offers:
@@ -18495,6 +18500,8 @@ def _admit_supervisor_training_first(
         ))
     frozen_manifests = tuple(manifests)
     verify_training_admission(job.grant, enrollment, launch, frozen_manifests, job.grader, now=int(wall_time()))
+    ledger = (TrainingLedger(ledger_path, owner_start_grant_sha256=bytes_digest(job.grant))
+              if require_owner_start else TrainingLedger(ledger_path))
     initial = chrome._lifecycle_snapshot()
     _require(initial[0] == "OWNED" and not initial[2] and sender._matches_owner(initial, *context),
              "TRAINING_ADMISSION_UNVERIFIED")
@@ -18538,7 +18545,7 @@ def _admit_supervisor_training_first(
 
         def dispatch(request) -> None:
             """No arbitrary sender crosses the protected composition."""
-            _require(not final_grade_only, "TRAINING_ADMISSION_UNVERIFIED")
+            _require(not final_grade_only and not observe_original_only, "TRAINING_ADMISSION_UNVERIFIED")
             from ai_commerce.learning.training_native_send import send_first_reserved_training
             send_first_reserved_training(
                 ledger=ledger, request=request, offer=job.offers[sending], manifest=manifests[sending],
@@ -18555,12 +18562,12 @@ def _admit_supervisor_training_first(
                  and pilot.request_for_round(job.offers[1].turn.round_id) is not None,
                  "TRAINING_ADMISSION_UNVERIFIED")
         guard()
-        if not deriving_successor:
+        if not deriving_successor and not observe_original_only:
             result = pilot.start(native_manifest_sha256=manifests[0])
         else:
             original = job.offers[reading]
             row = ledger.native_custody(original.turn.round_id)
-            _require(original_grade.original_round_id == original.turn.round_id
+            _require((original_grade is None or original_grade.original_round_id == original.turn.round_id)
                      and row is not None and row.manifest_sha256 == manifests[reading]
                      and row.fence == 3 and row.document is not None and row.user_ref is not None,
                      "TRAINING_RETURN_RESERVATION_UNVERIFIED")
@@ -18569,9 +18576,14 @@ def _admit_supervisor_training_first(
                 original.baseline_slot, original.blind_map_nonce, payloads[reading], dot,
                 launch.account_id, row.document, row.user_ref, original.not_before,
             )
-            readback = _TrainingReturnJob(pilot, original_scope, job.grader, job.dot_url,
-                                          original.message, launch.route_generation, row.prior_refs,
-                                          original_grade.grade, original_grade.artifacts)
+            readback = _TrainingObservationJob(pilot, original_scope, job.grader, job.dot_url,
+                                               original.message, launch.route_generation, row.prior_refs)
+            if not observe_original_only:
+                # Preserve the exact legacy observer/input shape.
+                readback = _TrainingReturnJob(
+                    pilot, original_scope, job.grader, job.dot_url, original.message,
+                    launch.route_generation, row.prior_refs, original_grade.grade, original_grade.artifacts,
+                )
             observed = _observe_supervisor_training_grade(chrome, health, readback)
             if type(observed) is Result:
                 return observed
@@ -18583,6 +18595,10 @@ def _admit_supervisor_training_first(
                 read_guard()
                 verify_training_admission(job.grant, enrollment, launch, frozen_manifests,
                                           job.grader, now=int(wall_time()))
+
+            if observe_original_only:
+                revalidate_grade_and_grant()
+                return _TrainingObservedOriginal(readback, witness, observed_manifest, revalidate_grade_and_grant)
 
             # Grade-only acceptance never dispatches; only the exact accepted
             # receipt may separately reserve the independently frozen second round.
@@ -18611,12 +18627,8 @@ def _admit_supervisor_training_first(
 
 
 @dataclass(frozen=True, repr=False)
-class _TrainingReturnJob:
-    """Frozen, process-local input from the trusted host composition only.
-
-    Not a config schema, CLI option, issuer enrollment, or Send grant.
-    Artifact bytes must come from the private independent grade producer.
-    """
+class _TrainingObservationJob:
+    """The exact original USER/document, independent of any grade file."""
 
     pilot: object
     scope: object
@@ -18625,8 +18637,24 @@ class _TrainingReturnJob:
     message: str
     route_generation: int
     prior_refs: tuple[str, ...]
+
+
+@dataclass(frozen=True, repr=False)
+class _TrainingReturnJob(_TrainingObservationJob):
+    """Exact observation plus a separately supplied private grade and arms."""
+
     grade: bytes
     artifacts: tuple[bytes, bytes]
+
+
+@dataclass(frozen=True, repr=False)
+class _TrainingObservedOriginal:
+    """In-process exact original; never persisted or accepted as a grade."""
+
+    observation: _TrainingObservationJob
+    witness: cdp_doorbell.DotTrainingOutcomeWitness
+    manifest_sha256: str
+    revalidate: Callable[[], None]
 
 
 _TRAINING_READBACK_ATTEMPTS = 3
@@ -18639,7 +18667,7 @@ _TRAINING_READBACK_TRANSIENT = frozenset({
 
 
 def _observe_supervisor_training_grade(
-    chrome: _SupervisorChrome, health: Result, job: _TrainingReturnJob,
+    chrome: _SupervisorChrome, health: Result, job: _TrainingObservationJob,
 ) -> Result | tuple:
     from ai_commerce.learning.training_grade import (
         TrainingGradeAuthority, TrainingGradeScope, native_manifest_sha256,
@@ -18651,7 +18679,7 @@ def _observe_supervisor_training_grade(
     evidence = registration.evidence_type
     selection = runtime.project
     _require(
-        type(job) is _TrainingReturnJob and type(job.pilot) is TrainingPilot
+        type(job) in (_TrainingObservationJob, _TrainingReturnJob) and type(job.pilot) is TrainingPilot
         and type(job.scope) is TrainingGradeScope and type(job.grader) is TrainingGradeAuthority
         and type(job.route_generation) is int and job.route_generation == registration.binding.generation
         and registration.project_only and selection is not None
@@ -18734,6 +18762,7 @@ def _reconcile_supervisor_training_return(
     from ai_commerce.learning.training_grade import accept_supervisor_training_grade
     from ai_commerce.learning.training_pilot import Step
 
+    _require(type(job) is _TrainingReturnJob, "TRAINING_RETURN_GRADE_REJECTED")
     observed = _observe_supervisor_training_grade(chrome, health, job)
     if type(observed) is Result:
         return observed
@@ -19060,9 +19089,10 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         )
         if native_training_ready and training_stage == "FIRST":
             training_stage = "DONE"  # also on HOLD/UNKNOWN, never retry first
+            start_mode = {"require_owner_start": True} if _training_owner_local is not None else {}
             first = _registered_result(lambda: _admit_supervisor_training_first(
                 chrome_context, chrome, _training_first_job, _training_owner_enrollment,
-                run=live_run, repository_root=repository_root,
+                run=live_run, repository_root=repository_root, **start_mode,
             ))
             if (first.status, first.code) == ("UI_TURN_OBSERVED", "TRAINING_NATIVE_USER_OBSERVED"):
                 # The source-owned sender reported its durable, exact USER
@@ -19109,6 +19139,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                         # Only the new final owner-local route supplies
                         # its read-only mode; original/legacy calls stay exact.
                         final_mode = {"final_grade_only": True} if final_grade_only else {}
+                        if _training_owner_local is not None:
+                            final_mode["require_owner_start"] = True
                         second = _registered_result(lambda: _admit_supervisor_training_first(
                             chrome_context, chrome, _training_first_job, _training_owner_enrollment,
                             run=live_run, repository_root=repository_root, original_grade=original,

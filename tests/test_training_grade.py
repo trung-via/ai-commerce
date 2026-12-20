@@ -358,6 +358,20 @@ def _assert_native_training_grade_roundtrip(monkeypatch, tmp_path, pilot, ledger
             assert tick(replace(job, pilot=other_pilot)).code == "TRAINING_RETURN_RESERVATION_UNVERIFIED"
             assert not absent_path.exists() and not custody_checks
 
+            # The independent producer can observe the exact original before
+            # a signed grade exists, but observation confers no grade or Send.
+            precursor = runner._TrainingObservationJob(
+                pilot=pilot, scope=scope, grader=authority, dot_url=args["dot_url"],
+                message=args["message"], route_generation=args["binding"].generation,
+                prior_refs=args["prior_refs"],
+            )
+            observed = runner._protected_operational_tick(
+                lambda: runner._observe_supervisor_training_grade(chrome, health, precursor),
+                lambda: runner.Result("HOLD", "CHROME_OBSERVATION_HOLD", "SYNTHETIC_FIXTURE"),
+            )
+            assert type(observed) is tuple and observed[0].outcome == witness.outcome
+            assert ledger.active() == request.round_id and len(sent) == 1
+            assert tick(precursor).code == "TRAINING_RETURN_GRADE_REJECTED"
             assert tick(replace(job, artifacts=arm_bytes[::-1])).code == "TRAINING_RETURN_GRADE_REJECTED"
             assert tick(replace(job, grade=witness.assistant_bytes)).code == "TRAINING_RETURN_GRADE_REJECTED"
             assert tick(replace(job, scope=replace(scope, document="0" * 64))).code == "TRAINING_RETURN_NOT_OBSERVED"
@@ -634,6 +648,17 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             assert r._SUPERVISOR_TICK_MUTEX in slots
             if attempts == ["case-one"] and samples == []:
                 if owner_local_mode:
+                    # No signed file or grade is supplied. The source-owned
+                    # branch observes the already witnessed original only.
+                    precursor = r._admit_supervisor_training_first(
+                        chrome, health, job, enrolled, run=r._decode_unique(protected.deployment["Run"]),
+                        repository_root=protected.root, observe_original_only=True,
+                    )
+                    assert type(precursor) is r._TrainingObservedOriginal
+                    assert precursor.witness is witness and precursor.manifest_sha256 == manifests[0]
+                    assert not hasattr(precursor.observation, "grade")
+                    assert ledger.native_custody(scope.turn.round_id).fence == 3
+                    assert attempts == ["case-one"] and completion._read() is None
                     # The source-owned reader ran under protected custody and
                     # found no grade yet. The benign fixture arrives after USER.
                     assert imports == [(False, False)]
@@ -690,6 +715,20 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             return data
 
         fake.setattr(owner_local, "read_owner_training_completion", observed_read)
+        if owner_local_mode:
+            from ai_commerce.learning.training_admission import TrainingLaunchBinding
+            from time import time
+            # This synthetic owner deliberately Start-authorizes the exact
+            # current Run. Loading the source composition alone never starts.
+            ledger.set_paused(True)
+            fake.setattr(owner_local, "_native_no_delete_supported", lambda: True)
+            assert owner_local.set_owner_training_paused(
+                config=config, repository_root=protected.root,
+                launch=TrainingLaunchBinding(source, instance, sid, scope.account_id, route,
+                                             scope.dot_target_sha256),
+                enrollment=enrolled, grader=authority, manifests=manifests, grant=grant,
+                paused=False, expected_paused=True, revalidate_owner=lambda: None, now=lambda: int(time()),
+            )
         options = (dict(_training_owner_local=r._TrainingOwnerLocalComposition(job, enrolled))
                    if owner_local_mode else {} if default_off else
                    dict(_training_first_job=job, _training_owner_enrollment=enrolled,
