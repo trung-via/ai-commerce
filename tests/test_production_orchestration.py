@@ -4639,3 +4639,59 @@ def test_m05_rejects_wrong_market_and_large_rendered_brief(
     assert (state / grant.job_id / "brief.json").exists() is (status == "COMPLETE")
     assert (dispatch is not None and dispatch.status == "SUCCESS") is (status == "COMPLETE")
     assert owner.inspect_a10_research(req_sha) is not None
+
+
+@pytest.mark.parametrize("historic_receipt", [False, True], ids=["accepted-at", "legacy"])
+def test_m05_replays_canonical_brief_for_both_valid_m00_receipt_formats(tmp_path, monkeypatch, historic_receipt):
+    """Validate normal writer/consumer interoperability; no provider or external effect."""
+    from datetime import datetime
+    from ai_commerce.core.provenance import canonical_bytes as encode
+    from ai_commerce.creative.store import CreativeStore
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.opportunity.core.models import make_a10_research_receipt
+
+    moment = datetime.fromisoformat("2026-12-14T14:00:00+00:00")
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "_research_receiver_now", staticmethod(lambda: moment))
+    source_sha = "3" * 40
+    effects = ("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF")
+    grant = LocalAuthorization(journey_id="journey:" + "4" * 32, cycle_id="m05-format",
+        job_id="m05-format", source_sha=source_sha, authorization_ref="grant:offline-fixture",
+        route_id="a10-m05-to-a03", scope="SOURCE_ONLY_LOCAL")
+    prod = tmp_path / "production"
+    owner = ProductionPipelineOrchestrator(state_dir=prod, source_sha=source_sha, local_authorization=grant)
+    request = dict(schema_version="A10ResearchRequest.v1", job_id=grant.job_id, source_sha=source_sha,
+        objective="Synthetic scope check", market="US", locale="en-US", as_of="2026-12-14T00:00:00Z",
+        lookback_days=30, topic=None, allowed_effects=list(effects))
+    state = tmp_path / "a10"
+    pending = run_automation(request, base_dir=state, source_sha=source_sha, state_dir=state,
+        mode="brain-research", permissions=effects, production=owner)
+    assert (pending["status"], pending["reason"]) == ("WAIT", "M00_RESEARCH_PENDING")
+    req_sha = pending["research_request_sha256"]
+    payload = _m00_synthetic_research_payload(selected="c_alpha" if historic_receipt else "c_beta")
+    if historic_receipt:
+        for record in payload["sources"]:
+            record["retrieved_at"] = "2026-12-13T12:00:00Z"
+    obs = _m00_mint_verified_research_observation(monkeypatch, request_sha256=req_sha, payload=payload)
+    job_dir = state / grant.job_id
+    if historic_receipt:
+        original = job_dir / "research_response.json"
+        old_format = make_a10_research_receipt(
+            request_sha256=req_sha, journey_id=grant.journey_id, cycle_id=grant.cycle_id,
+            job_id=grant.job_id, source_sha=grant.source_sha, authorization_ref=grant.authorization_ref,
+            reservation_id=obs.reservation_id, response_bytes=obs.assistant_bytes,
+            response_ref=str(original), local_correlation={key: getattr(obs, key) for key in
+                ("document", "turn_ref", "chat_url", "assistant_sha256", "reservation_id")})
+        original.write_bytes(obs.assistant_bytes)
+        (job_dir / "research_receipt.json").write_bytes(encode(old_format) + b"\n")
+    accepted, duplicate = owner.accept_a10_research_result(req_sha, observation=obs)
+    assert not duplicate and ("accepted_at" in accepted) is not historic_receipt
+    out, dispatch = owner.continue_a10_research(req_sha)
+    assert out["status"] == "COMPLETE"
+    assert ("research_context" in out["brief"]) is not historic_receipt
+    assert out["brief"]["product_ref"] is out["brief"]["cta"] is None
+    assert dispatch.status == "SUCCESS"
+    assert (job_dir / "brief.json").read_bytes() == encode(out["brief"]) + b"\n"
+    assert CreativeStore(prod / "creative").load_brief(out["brief_sha256"]) == out["brief"]
+    assert owner.inspect_a10_downstream(req_sha, accepted, obs.assistant_bytes) == (
+        "A03_INTAKE_VERIFIED", dispatch.event.receipt.sha256)
+
