@@ -1197,6 +1197,19 @@ def test_v21_gate_allows_known_node_controls_but_blocks_unknown_control(gate):
 
 
 
+def test_reviewed_a10_bridge_readme_requires_existing_owner_tests(gate, monkeypatch):
+    from ai_commerce.engineering.minimum_test import approved_groups as real_groups
+
+    monkeypatch.setattr(gate, "protected_owner_groups", real_groups)
+    path = "src/ai_commerce/opportunity/bridge/README.md"
+    paths, tests = gate.reviewed_coverage_for_changed_files([{"filename": path, "status": "modified"}])
+    assert paths == (path,)
+    assert set(tests) == {
+        "tests/test_a10_m01.py", "tests/test_a10_m03.py",
+        "tests/test_a10_m04.py", "tests/test_a10_m05.py",
+    }
+
+
 def test_generic_trusted_main_component_ownership_prevents_partial_receipt(gate, monkeypatch):
     from ai_commerce.engineering.minimum_test import approved_groups as real_groups
     monkeypatch.setattr(gate, "approved_groups", real_groups)
