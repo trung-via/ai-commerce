@@ -7224,6 +7224,13 @@ const observeOwner = eval(input.ownerAccount);
 const observeRoom = eval(input.ownerRoom);
 const observeRoomText = eval(input.ownerRoomText);
 const roomArgs = {...historicalArgs, text: 'đã mở'};
+const diagnosed = {...historicalArgs, a03RoomDiagnostic: true};
+const roomFailure = (args, expected) => assertEq(
+    JSON.stringify(observeRoomText(args)), JSON.stringify({roomFailure:expected}), expected);
+assertEq(observeRoomText(diagnosed), 'đã mở', 'diagnostics leave positive room evidence unchanged');
+roomFailure({...diagnosed, url: input.projectHome}, 'ROUTE');
+roomFailure({...diagnosed, documentClock: args.documentClock + 1}, 'DOCUMENT');
+roomFailure({...diagnosed, ownerUserRef: 'Sentinel_' + '72'.repeat(16)}, 'ANCHOR_NOT_VISIBLE');
 assertEq(observeOwner(historicalArgs), null, 'missing account marker fails');
 assertEq(observeRoom(roomArgs), true, 'exact self row and owner text prove room, not login ID');
 assertEq(observeRoomText(historicalArgs), 'đã mở', 'read exact room body for hash-only comparison');
@@ -7234,10 +7241,12 @@ assertEq(observeRoom({...roomArgs, documentClock: args.documentClock + 1}), fals
 historicRow.row.style.opacity = '0';
 assertEq(observeRoom(roomArgs), false, 'hidden owner row fails room proof');
 assertEq(observeRoomText(historicalArgs), null, 'hidden owner row fails hash-only proof');
+roomFailure(diagnosed, 'ANCHOR_NOT_VISIBLE');
 historicRow.row.style.opacity = '1';
 body.appendChild(marker);
 assertEq(observeRoom(roomArgs), false, 'available account marker cannot be downgraded');
 assertEq(observeRoomText(historicalArgs), null, 'literal account marker blocks hash-only proof');
+roomFailure(diagnosed, 'ACCOUNT_MARKER');
 assertEq(observeOwner(historicalArgs), 'owner-native-account', 'exact historical owner and one account');
 assertEq(observeOwner({...historicalArgs, ownerUserRef:'Sentinel_' + '72'.repeat(16)}), null, 'wrong ref fails');
 assertEq(observeOwner({...historicalArgs, documentClock: args.documentClock + 1}), null, 'document drift fails');

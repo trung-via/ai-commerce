@@ -21385,6 +21385,323 @@ def test_a03_settle_pins_original_before_storage_and_never_resends(project_issue
             assert actual.phase == "UI_TURN_OBSERVED" and actual.turn_ref == "fixture-user"
 
 
+@pytest.mark.parametrize(("case", "expected_code", "exact"), [
+    ("valid", "A03_PRESEND_EXACT_ROOM_AND_EMPTY_COMPOSER", True),
+    ("draft", "A03_PRESEND_DRAFT_PRESENT", True),
+    ("room", "A03_PRESEND_ROOM_ANCHOR_NOT_VISIBLE", True),
+    ("unstable", "A03_PRESEND_INVENTORY_UNVERIFIED", True),
+    ("moved", "A03_PRESEND_DOCUMENT_UNVERIFIED", False),
+    ("opaque", "A03_PRESEND_CDP_UNVERIFIED", False),
+])
+def test_a03_retained_observer_only_uses_original_private_reads(monkeypatch, case, expected_code, exact):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from ai_commerce.wakehub_cdp import cdp_exact_dot_effect as cdp
+
+    dot_sha = r.cdp_doorbell._OWNER_DOT_URL_SHA256
+    anchor = r.cdp_doorbell.A03OwnerRoomAnchor(dot_sha, "Sentinel_" + "0" * 32, "a" * 64, "b" * 64)
+    policy = SimpleNamespace(owner_room=anchor)
+    wire = b"frozen-private-carrier"
+    saved = SimpleNamespace(cdp_context_id="1" * 32, cdp_target_id="2" * 32, document="3" * 64,
+                            cdp_frame_id="4" * 32, cdp_loader_id="5" * 32, a03_native_run_sha256="6" * 64,
+                            browser=("7" * 64, "8" * 64, 9999), dot_target_sha256=dot_sha,
+                            payload_sha256=r.bytes_digest(wire))
+    original = cdp.OwnedDotDocument(saved.cdp_context_id, saved.cdp_target_id, saved.document,
+                                   saved.cdp_frame_id, saved.cdp_loader_id)
+    observed_calls = []
+
+    @asynccontextmanager
+    async def attach(**options):
+        assert options["expected"] == original and options["prior_refs"] == ()
+        assert options["generation"] == options["revalidate"]() == saved.browser[1]
+        assert options["room_scope"] == options["revalidate_room"]()
+        assert options["room_scope"].native_run_sha256 == "9" * 64
+        assert options["room_scope"].native_run_sha256 != saved.a03_native_run_sha256
+        assert not (options.keys() & {"terminal_cleanup", "read_a10", "read_a03", "opening", "staging", "sending"})
+        assert options["message"].encode() == wire and options["payload_sha256"] == saved.payload_sha256
+        if case == "moved":
+            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+        if case == "opaque":
+            raise ValueError("secret path/body must not be returned")
+
+        async def snapshot(doc):
+            assert doc == original
+            observed_calls.append(doc)
+            if case == "room":
+                options["room_note"]("T05_ROOM_ANCHOR_NOT_VISIBLE")
+                raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+            if case == "draft":
+                return "DRAFT_PRESENT"
+            return ("u-test-1",) if case != "unstable" or len(observed_calls) == 1 else ("u-test-2",)
+
+        yield SimpleNamespace(snapshot_refs=snapshot), original
+
+    monkeypatch.setattr(cdp, "open_original_dot_readback", attach)
+    _install_no_socket_wake_loop(monkeypatch)
+    out = asyncio.run(r._observe_exact_retained_a03(
+        saved, policy, wire, "fixture-exact-url", generation_guard=lambda: saved.browser[1],
+        observer_source="a" * 40, observer_run_sha256="9" * 64,
+    ))
+    assert out == (expected_code, exact)
+    assert len(observed_calls) == (0 if case in ("moved", "opaque") else 1 if case == "room" else 2)
+
+
+@pytest.mark.parametrize("case", ["stable", "before", "retained_drift", "run_drift"])
+def test_a03_retained_observer_brackets_current_run_and_historical_row(monkeypatch, tmp_path, case):
+    from contextlib import contextmanager
+
+    owner = (tmp_path, 2, "fixture-owner")
+    protected = {"desktop": "fixture-desktop", "source_sha": "a" * 40}
+    current, historical = "1" * 64, "2" * 64
+    supervised_scope = "3" * 64
+    generation = "4" * 64
+    before = (owner[0], owner[1], owner[2], "native-env", ("unshared-native-inventory",), protected["desktop"])
+    scope = r.digest([supervised_scope, protected["desktop"]])
+    saved = SimpleNamespace(browser=(scope, generation, 333), a03_native_run_sha256=historical)
+    policy = object()
+    original = (saved, policy, b"source-owned private payload", supervised_scope)
+    proof = {"source_sha": protected["source_sha"], "source_digest": "5" * 64}
+    runtime = SimpleNamespace(path=tmp_path / "config.json", raw={}, principal=owner[2],
+                              journal=SimpleNamespace(repository_root=tmp_path))
+    live = ("OWNED", before, False)
+    env = SimpleNamespace(config_path=tmp_path / "chrome.json")
+    sender = SimpleNamespace(environment=env, project_context=None, lifecycle_snapshot=lambda: live,
+                             _matches_owner=lambda *_: True, _owner_snapshot=lambda: ("OWNED", before),
+                             _same_lifecycle=lambda *_: True)
+    chrome = SimpleNamespace(sender=sender, config={})
+    auth_calls, readonly_calls = [], []
+    observed = []
+
+    @contextmanager
+    def owner_context(bootstrap):
+        assert bootstrap == proof
+
+        def pin():
+            auth_calls.append("checked")
+            if case == "before" or case == "run_drift" and observed:
+                raise r.RuntimeHold("A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+
+        yield runtime, protected, owner, current, pin
+        pin()
+
+    def retained(actual, **selectors):
+        assert actual is runtime and selectors == {"decision_id": "6" * 64}
+        readonly_calls.append("read")
+        if case == "retained_drift" and observed:
+            return (replace_snapshot, *original[1:])
+        return original
+
+    replace_snapshot = object()
+
+    async def probe(saved_arg, policy_arg, wire, url, *, generation_guard, observer_source, observer_run_sha256):
+        assert (saved_arg, policy_arg, wire, url) == (*original[:3], "fixture-dot-url")
+        assert generation_guard() == generation
+        assert (observer_source, observer_run_sha256) == (protected["source_sha"], current)
+        observed.append(True)
+        return "A03_PRESEND_EXACT_ROOM_AND_EMPTY_COMPOSER", True
+
+    monkeypatch.setattr(r, "_native_a03_owner_reader", owner_context)
+    monkeypatch.setattr(r, "_read_exact_retained_a03", retained)
+    monkeypatch.setattr(r, "_compose_supervisor_chrome", lambda *_a, **_k: chrome)
+    monkeypatch.setattr(r, "_read_dot_target_env", lambda: ("fixture-dot-url", None))
+    monkeypatch.setattr(r, "_chrome_scope", lambda *_: supervised_scope)
+    monkeypatch.setattr(r, "_owned_chrome_process", lambda *_: (generation, 333))
+    monkeypatch.setattr(r, "_check_project_browser_generation", lambda *_a, **_k: 3330)
+    monkeypatch.setattr(r, "_supervisor_deployment_value", lambda _: None)
+    monkeypatch.setattr(r, "_same_project_browser", lambda *_: True)
+    monkeypatch.setattr(r, "_supervised_desktop", lambda *_: protected["desktop"])
+    monkeypatch.setattr(r, "_revalidate_owned", lambda *_: None)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_launch_pending", lambda: False)
+    monkeypatch.setattr(r.chrome_acquisition, "_clean_pending", lambda *_: False)
+    monkeypatch.setattr(r.chrome_acquisition, "_enrollment_operator", lambda **_: owner)
+    monkeypatch.setattr(r, "_observe_exact_retained_a03", probe)
+    _install_no_socket_wake_loop(monkeypatch)
+    if case != "stable":
+        fail = "A03_PRESEND_CUSTODY_CHANGED" if case == "retained_drift" else "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED"
+        with pytest.raises(r.RuntimeHold, match=fail):
+            r.inspect_native_a03_retained_presend(bootstrap_proof=proof, decision_id="6" * 64)
+        assert observed == ([] if case == "before" else [True])
+        return
+    result = r.inspect_native_a03_retained_presend(bootstrap_proof=proof, decision_id="6" * 64)
+    assert result == {"schema_version": "A03RetainedPreSendObservation.v1", "status": "OBSERVED",
+                      "code": "A03_PRESEND_EXACT_ROOM_AND_EMPTY_COMPOSER", "exact_document": True,
+                      "original_run_matches_current": False, "continuation_authorized": False}
+    assert observed == [True] and readonly_calls == ["read", "read"] and len(auth_calls) > 2
+
+
+def test_a03_room_diagnostic_keeps_only_one_fixed_preflight_failure():
+    binding = dict.fromkeys(r._PROJECT_DIAGNOSTIC_BINDING, "a" * 64)
+    now = 1000
+    record = dict(binding, producer=r._PROJECT_DIAGNOSTIC_PRODUCER, agy=None)
+    timing = {"observed_at_ms": now, "status": "HOLD", "elapsed_ms": {"T05_ROOM_ACCOUNT_MARKER": 3}}
+    assert r._valid_project_wake_diagnostic(record | {"phases": {"PREFLIGHT": timing}}, now)
+    for extra in ("T05_ROOM_ANCHOR_NOT_VISIBLE", "T05_COMPOSER_READY", "private-user-text"):
+        invalid = timing | {"elapsed_ms": timing["elapsed_ms"] | {extra: 4}}
+        assert not r._valid_project_wake_diagnostic(record | {"phases": {"PREFLIGHT": invalid}}, now)
+    assert not r._valid_project_wake_diagnostic(record | {"phases": {"NATIVE_SEND": timing}}, now)
+    assert not r._valid_project_wake_diagnostic(
+        record | {"phases": {"PREFLIGHT": timing | {"status": "READY"}}}, now,
+    )
+
+
+@pytest.mark.parametrize("assumed", [True, False, "retained"])
+def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_issue_ingress, monkeypatch,
+                                                                    tmp_path, assumed):
+    from datetime import datetime
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+    from ai_commerce.creative.store import CreativeStore
+    from ai_commerce.production_orchestration.a03_brain_request import A03_OWNER_LOCAL_READER
+    from ai_commerce.production_orchestration.orchestrator import LocalAuthorization, RESEARCH_REQUIRED_EFFECTS
+    from test_a03_brain_aggregate import make, wire
+    from test_production_orchestration import _m00_mint_verified_research_observation, _m00_synthetic_research_payload
+
+    f = project_issue_ingress
+    prod, a10 = tmp_path / "production", tmp_path / "a10"
+    a10.mkdir()
+    grant = LocalAuthorization(journey_id="real01", cycle_id="real01", job_id="a10_a03_e2e_real_01",
+                               source_sha=f.registration.source_sha, authorization_ref="source-native-test")
+    owner = r.ProductionPipelineOrchestrator(state_dir=prod, source_sha=grant.source_sha, local_authorization=grant)
+    request = {"schema_version": "A10ResearchRequest.v1", "job_id": grant.job_id,
+               "source_sha": grant.source_sha, "objective": "Vietnam affiliate", "market": "VN",
+               "locale": "vi-VN", "as_of": "2026-12-14T00:00:00Z", "lookback_days": 30, "topic": None,
+               "allowed_effects": sorted(RESEARCH_REQUIRED_EFFECTS)}
+    a10_sha, _ = owner.register_a10_research_request(
+        request=request, a10_state_dir=a10, authorized_effects=RESEARCH_REQUIRED_EFFECTS,
+    )
+    job = a10 / grant.job_id
+    job.mkdir(exist_ok=True)
+    (job / "research_request.json").write_bytes(r.canonical_bytes(request) + b"\n")
+    original_reservation = "d" * 64
+    market = _m00_synthetic_research_payload()
+    for source in market["sources"]:
+        source.update(geo="VN", locale="vi-VN")
+    research = _m00_mint_verified_research_observation(
+        monkeypatch, request_sha256=a10_sha, payload=market, reservation_id=original_reservation,
+    )
+    if assumed:
+        native_proof = dict(approval_sha256="b" * 64, native_run_sha256="c" * 64, revalidate=lambda: None)
+        completed, duplicate = owner._record_owner_assumption(
+            a10_sha, reservation_id=original_reservation, product="fold-flat-laundry-rack", **native_proof,
+        )
+        assert not duplicate and owner.inspect_a03_brain_request(a10_sha) == ("NOT_OBSERVED", None)
+        assert owner._dispatch_owner_assumption(completed.spec.idempotency_key, **native_proof).status == "SUCCESS"
+    else:
+        monkeypatch.setattr(owner, "_research_receiver_now",
+                            lambda: datetime.fromisoformat("2026-12-14T14:00:00+00:00"))
+    accepted, duplicate = owner.accept_a10_research_result(a10_sha, observation=research)
+    assert not duplicate and accepted["outcome"] == "SELECT"
+    if assumed:
+        assert accepted["schema_version"] == "A10LateResearchObservedOnly.v1"
+        assert owner.inspect_late_m00_observed_only(a10_sha, reservation_id=original_reservation)
+        assert owner.inspect_a10_research(a10_sha) is None
+    else:
+        assert owner.inspect_a10_research(a10_sha) == (accepted, research.assistant_bytes)
+        assert owner.continue_a10_research(a10_sha)[1].status == "SUCCESS"
+    status, task = owner.inspect_a03_brain_request(a10_sha)
+    assert status == "A03_BRAIN_REQUEST_READY"
+    assert (task.selection_provenance == "OWNER_ASSUMPTION") is bool(assumed)
+
+    selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
+    anchor = (r.cdp_doorbell.A03OwnerRoomAnchor(
+        r.cdp_doorbell._OWNER_DOT_URL_SHA256, "Sentinel_" + "1" * 32, "b" * 64, "c" * 64,
+    ) if assumed == "retained" else None)
+    policy = r._A03BrainStandingPolicy("d" * 64, None if anchor else "fixture-only",
+                                       "2026-12-13T00:00:00Z", grant.source_sha,
+                                       reader_mode=A03_OWNER_LOCAL_READER, owner_room=anchor)
+    runtime = SimpleNamespace(registration=f.registration, project=selection, journal=f.journal, principal=f.owner, raw={
+        r._PRODUCTION_RESEARCH_CONFIG: dict(state_dir=str(prod), a10_state_dir=str(a10),
+                                            authorization_ref=grant.authorization_ref)})
+    monkeypatch.setattr(r, "_read_a03_brain_standing_policy", lambda _: policy)
+    with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+        demand = r._admit_project_a03_brain_source(txn, data, f.registration,
+                                                  a10_request_sha256=a10_sha, task=task, policy=policy)
+        packet = r._project_packet(txn, demand)
+        bound = r._project_a03_brain_request(txn, runtime, packet)
+        if anchor is not None:
+            saved = r._ProjectReservation(
+                selection, "PRE_SEND", payload_sha256=bound.payload_sha256,
+                dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+                a03_room_anchor_sha256=anchor.commitment, a03_native_run_sha256="e" * 64,
+            )
+            r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+            browser = ("a" * 64, "b" * 64, 123456789)
+            txn.write_chrome({"scope": "a" * 64, "process": browser[1], "launch": None}, migrate=True)
+            for changes in (
+                {"opening": True, "browser": browser},
+                {"cdp_target_id": "1" * 32, "cdp_context_id": "2" * 32},
+                {"document": "c" * 64, "cdp_frame_id": "3" * 32, "cdp_loader_id": "4" * 32},
+                {"delivery_reason": r._A03_PRESEND_EXACT_FAILURE},
+            ):
+                saved = replace(saved, **changes)
+                r._write_project_wake(txn, packet, saved)
+        else:
+            saved = r._ProjectReservation(selection, "SEND_RESERVED", document="c" * 64,
+                                      payload_sha256=bound.payload_sha256, native_staging=True,
+                                      dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+                                      user_turn_ref="fixture-user")
+            r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+            payload = make()
+            payload.update(request_sha256=bound.expected.request_sha256,
+                           reservation_id=bound.expected.reservation_id, correlation_id=bound.expected.correlation_id)
+            for concept in payload["r2"]["explore"]:
+                concept["source_refs"] = []
+            payload["r3"]["evidence_refs"] = []
+            raw = wire(payload)
+            witness = r.cdp_doorbell.A03BrainDotObservation(
+                bound.expected, raw, r.bytes_digest(raw), saved.payload_sha256, saved.dot_target_sha256,
+                policy.account_id, saved.document, saved.document, saved.user_turn_ref,
+                "fixture-assistant", True, saved.user_turn_ref, False,
+            )
+            monkeypatch.setitem(r.cdp_doorbell._ISSUED_A03_BRAIN_DOT_OBSERVATIONS, id(witness), witness)
+            out = r._settle_project_a03_brain_turn(txn, runtime, packet, saved, observation=witness)
+            actual = r._read_pinned_a03_turn(txn, packet)
+            assert actual.phase == "UI_TURN_OBSERVED" and actual.turn_ref == "fixture-user"
+            assert out.observation_sha256 == actual.a03_observation_sha256
+            assert out.status == "R2_R3_BRAIN_OUTPUT_VERIFIED"
+            assert out.a04_readiness == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED"
+            assert (out.selection_provenance == "OWNER_ASSUMPTION") is assumed
+            store = CreativeSidecarStore(CreativeStore(prod / "creative"))
+            for name, digest in (("brain-r2-results", out.r2_sha256), ("brain-r3-results", out.r3_sha256),
+                                 ("brain-production-packages", out.package_sha256),
+                                 ("brain-a04-readiness", out.a04_readiness_sha256)):
+                evidence = store._read(name, digest)
+                assert (evidence.get("selection_provenance") == "OWNER_ASSUMPTION") is assumed
+                assert (evidence.get("factual_status") == "UNVERIFIED") is assumed
+            assert evidence["a04_invoked"] is False
+    if anchor is not None:
+        exact = dict(decision_id=packet.decision_id, packet_id=packet.packet_id,
+                     request_sha256=task.request_sha256, reservation_id=bound.expected.reservation_id)
+        before = f.journal.path.read_bytes()
+        readback = r._read_exact_retained_a03(runtime, **exact)
+        assert readback == (saved, policy, bound.canonical_bytes, "a" * 64)
+        for key in exact:
+            with pytest.raises(r.RuntimeHold, match="A03_PRESEND_RETAINED_ROW_UNVERIFIED"):
+                r._read_exact_retained_a03(runtime, **(exact | {key: "f" * 64}))
+        with f.journal._registered_snapshot(f.registration, f.owner) as (db, *_):
+            with pytest.raises(r.RuntimeHold, match="A03_BRAIN_TYPED_REQUEST_REQUIRED"):
+                r._project_request(db, f.registration, packet, saved)
+        with pytest.raises(r.RuntimeHold, match="SUPERVISOR_DELIVERY_UNRESOLVED"):
+            r._verify_project_journal(runtime, frozen_send_custody=lambda: False)
+        freeze_calls = []
+        r._verify_project_journal(runtime, frozen_send_custody=lambda: not freeze_calls.append(True))
+        assert freeze_calls == [True] and before == f.journal.path.read_bytes()
+
+        # Demonstrate the original typed-carrier and room pins are verified,
+        # rather than passing just because the row is classified PRE_SEND.
+        for changed in (replace(saved, payload_sha256="f" * 64),
+                        replace(saved, a03_room_anchor_sha256="f" * 64),
+                        replace(saved, native_staging=True)):
+            with closing(sqlite3.connect(f.journal.path)) as db, db:
+                db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                           (changed.record(), packet.decision_id))
+            with pytest.raises(r.RuntimeHold, match="A03_PRESEND_RETAINED_ROW_UNVERIFIED"):
+                r._verify_project_journal(runtime, frozen_send_custody=lambda: pytest.fail("invalid row reached fence"))
+            with pytest.raises(r.RuntimeHold, match="A03_PRESEND_RETAINED_ROW_UNVERIFIED"):
+                r._read_exact_retained_a03(runtime, **exact)
+    with owner._read_database() as db:
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1
+
+
 @pytest.mark.parametrize("scenario", ["valid", "ambiguous", "preclick", "lost_user_recovered", "lost_document", "successor", "successor_old_send"])
 @pytest.mark.parametrize("room_mode", [False, True])
 def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch, tmp_path, scenario, room_mode):
@@ -21724,6 +22041,17 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
             )
             assert len(sent) == 1 and state["click_count"] == 1
             assert len(readback_count) == 2 and task.source_sha == room_source
+            if scenario == "successor":
+                packet_id, = db.execute("SELECT packet_id FROM project_wakes").fetchone()
+                packet = r.Journal._read_continuity_packet(db, packet_id)
+                diagnostic = r._read_project_wake_diagnostic(
+                    rt.journal.path, rt.journal.repository_root, rt.principal, r.time_ns() // 1_000_000,
+                    binding=(packet.decision_id, packet_id, saved.id_for(packet, saved.selection), saved.payload_sha256),
+                )
+                readback = diagnostic["phases"]["READBACK"]
+                assert readback["status"] == "RETURNED"
+                assert set(readback["elapsed_ms"]) == {"T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED"}
+                assert "T08_CLICK_RETURNED" in diagnostic["phases"]["NATIVE_SEND"]["elapsed_ms"]
         if scenario == "lost_document":
             assert saved.user_turn_ref is None
 
@@ -22998,16 +23326,8 @@ def test_r2_pulse_custody_scope_and_interrupted_receipt_recovery(flat05, tmp_pat
         ).fetchone()[0] == 0
 
 
-def _install_fake_exact_dot_driver(monkeypatch, *, browser, ctx_id, dot_url, state):
-    ctx, = browser.contexts
-
-    # Keep the existing synthetic DOM and responders. Only the private Native
-    # driver factory is replaced; Supervisor reservation and typed parsing are real.
+def _install_no_socket_wake_loop(monkeypatch):
     import asyncio
-    from contextlib import asynccontextmanager
-    from types import ModuleType
-    from ai_commerce.wakehub_cdp import cdp_exact_dot_effect as exact
-
     import selectors
 
     class _NoSocketSelector(selectors.SelectSelector):
@@ -23040,6 +23360,18 @@ def _install_fake_exact_dot_driver(monkeypatch, *, browser, ctx_id, dot_url, sta
             return owner.run(coro)
 
     monkeypatch.setattr(asyncio, "run", _run_test_loop)
+
+def _install_fake_exact_dot_driver(monkeypatch, *, browser, ctx_id, dot_url, state):
+    ctx, = browser.contexts
+
+    # Keep the existing synthetic DOM and responders. Only the private Native
+    # driver factory is replaced; Supervisor reservation and typed parsing are real.
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import ModuleType
+    from ai_commerce.wakehub_cdp import cdp_exact_dot_effect as exact
+
+    _install_no_socket_wake_loop(monkeypatch)
 
     virtual_clock = [0.0]
     real_async_sleep = asyncio.tasks.sleep
@@ -23918,7 +24250,12 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
         assert r._valid_project_wake_diagnostic(diagnostic, now)
         assert observe_return(db, slow, diagnostic)["reason"] == "PROJECT_POST_SEND_PAGE_MISSING"
         assert observe_return(db, slow, dict(diagnostic, reservation_id="0" * 64)) == exact
-        assert observe_return(db, verified, diagnostic)["diagnostic"] == "NOT_OBSERVED"
+        # A mismatched supplied diagnostic cannot leak the slow job's
+        # error. The verified job's own exact archived Send is available.
+        exact_verified = observe_return(db, verified, diagnostic)
+        assert exact_verified["diagnostic"] == "NATIVE_SEND"
+        assert exact_verified["reason"] != "PROJECT_POST_SEND_PAGE_MISSING"
+        assert exact_verified["decision_id"] != exact["decision_id"]
         with monkeypatch.context() as no_recent:
             no_recent.setattr(personal, "_WAKE_RECENT_LIMIT", 0)
             assert observe_return(db, slow, diagnostic)["reason"] == "PROJECT_POST_SEND_PAGE_MISSING"
@@ -23939,6 +24276,13 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     t_slow_done = r._run_project_wake(make_chrome(), owned_health)
     assert t_slow_done.status == "BRAIN_CORRELATED" and t_slow_done.code == "A10_RESEARCH_A03_ACCEPTED"
     assert cdp_state["click_count"] == 3  # Zero second send!
+    readback = r._read_project_wake_diagnostic(
+        config.journal.path, config.journal.repository_root, config.principal, r.time_ns() // 1_000_000,
+        binding=(exact["decision_id"], exact["packet_id"], exact["reservation_id"], saved.payload_sha256),
+    )
+    assert readback["phases"]["READBACK"]["status"] == "RETURNED"
+    assert set(readback["phases"]["READBACK"]["elapsed_ms"]) == {"T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED"}
+    assert "T08_CLICK_RETURNED" in readback["phases"]["NATIVE_SEND"]["elapsed_ms"]
     assert cdp_state["manual_tab"] in cdp_state["context"].pages
     assert cdp_state["manual_tab"].target_id not in cdp_state["closed_targets"]
     assert cdp_state["project_visits"] == []  # Zero Project fallback!

@@ -110,7 +110,7 @@ class NativeDotDriver:
     def __init__(self, wire, *, url, target_sha256, message, payload_sha256,
                  opening, staging, sending, cleanup, revalidate_owner,
                  account_id=None, room_scope=None, revalidate_room=None,
-                 read_a10=None, read_a03=None):
+                 read_a10=None, read_a03=None, room_note=None):
         _require(target_sha256 == dot._OWNER_DOT_URL_SHA256
                  and dot._validate_dot_target_url(url, expected_sha256=target_sha256) == target_sha256
                  and type(message) is str and message.isascii() and 0 < len(message) <= 8192
@@ -125,6 +125,7 @@ class NativeDotDriver:
         self._opening, self._staging, self._sending, self._cleanup = opening, staging, sending, cleanup
         self._owner, self._account, self._room, self._room_current = revalidate_owner, account_id, room_scope, revalidate_room
         self._read_a10, self._read_a03 = read_a10, read_a03
+        self._room_note = room_note
         self._target = self._doc = self._frame = self._button = self._hit = self._prior = None
         self._insert_verified = False
         self._read_only = False
@@ -233,7 +234,8 @@ class NativeDotDriver:
     def _reads(self, doc):
         return ExactDotReads(_ReadView(self, doc), context_id=doc.context_id,
                              target_id=doc.target_id, url=self._url,
-                             expected_dot_sha256=self._hash, document=doc.document, revalidate=self._owner)
+                             expected_dot_sha256=self._hash, document=doc.document, revalidate=self._owner,
+                             room_note=self._room_note)
 
     async def reprove(self, document, *, effect):
         await self._assert_document(document)
