@@ -18504,6 +18504,18 @@ def _admit_supervisor_training_first(
         ))
     frozen_manifests = tuple(manifests)
     verify_training_admission(job.grant, enrollment, launch, frozen_manifests, job.grader, now=int(wall_time()))
+    if (require_owner_start and not deriving_successor and not observe_original_only
+            and owner_local_completion is None and not final_grade_only):
+        # A definite absent current-Run Start is pre-effect and does not
+        # consume FIRST. Errors remain fail-closed; the sender still enforces
+        # the same-file Start at reservation and effect boundaries.
+        from ai_commerce.learning.training_owner_local import read_owner_training_started
+        if not read_owner_training_started(
+            config=runtime.path, repository_root=repository_root, launch=launch,
+            enrollment=enrollment, grader=job.grader, manifests=frozen_manifests, grant=job.grant,
+            revalidate_owner=custody, now=lambda: int(wall_time()),
+        ):
+            return Result("WAIT", "TRAINING_NATIVE_START_NOT_OBSERVED", evidence)
     ledger = (TrainingLedger(ledger_path, owner_start_grant_sha256=bytes_digest(job.grant))
               if require_owner_start else TrainingLedger(ledger_path))
     initial = chrome._lifecycle_snapshot()
@@ -19092,24 +19104,30 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             and runtime.chrome_lifecycle != "paused" and chrome.code == "CHROME_OWNED"
         )
         if native_training_ready and training_stage == "FIRST":
-            training_stage = "DONE"  # also on HOLD/UNKNOWN, never retry first
             start_mode = {"require_owner_start": True} if _training_owner_local is not None else {}
             first = _registered_result(lambda: _admit_supervisor_training_first(
                 chrome_context, chrome, _training_first_job, _training_owner_enrollment,
                 run=live_run, repository_root=repository_root, **start_mode,
             ))
-            if (first.status, first.code) == ("UI_TURN_OBSERVED", "TRAINING_NATIVE_USER_OBSERVED"):
-                # The source-owned sender reported its durable, exact USER
-                # witness. Only now may the producer supply a result.
-                if _training_completion._after_original_user(_training_first_job.offers[0].turn.round_id):
-                    training_stage = "AWAITING_GRADE"
-                    training_completion_limit = monotonic() + 3600
+            # Only this exact pre-reservation, read-only negative observation
+            # may keep FIRST open. Ordinary source work continues in the tick.
+            # Every other return, including a possible Send, is terminal for
+            # the first attempt unless its exact USER opens the original slot.
+            if not (_training_owner_local is not None
+                    and (first.status, first.code) == ("WAIT", "TRAINING_NATIVE_START_NOT_OBSERVED")):
+                training_stage = "DONE"
+                if (first.status, first.code) == ("UI_TURN_OBSERVED", "TRAINING_NATIVE_USER_OBSERVED"):
+                    # The source-owned sender reported its durable, exact USER
+                    # witness. Only now may the producer supply a result.
+                    if _training_completion._after_original_user(_training_first_job.offers[0].turn.round_id):
+                        training_stage = "AWAITING_GRADE"
+                        training_completion_limit = monotonic() + 3600
+                    else:
+                        _training_completion._close()
                 else:
                     _training_completion._close()
-            else:
-                _training_completion._close()
-            return SupervisorTickResult(first.status, first.code, first.evidence_type,
-                                        False, chrome_health=chrome.code)
+                return SupervisorTickResult(first.status, first.code, first.evidence_type,
+                                            False, chrome_health=chrome.code)
 
         if native_training_ready and training_stage in ("AWAITING_GRADE", "AWAITING_FINAL"):
             final_grade_only = training_stage == "AWAITING_FINAL"

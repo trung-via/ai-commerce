@@ -19,6 +19,7 @@ from test_wakehub_runtime import (composition, ingress, native_ingress, r3a_ingr
 
 @pytest.mark.parametrize(("supervisor_mode", "version"), [
     (False, 1), (True, 1), ("owner-local", 1), ("owner-local-unconfigured", 1), (False, 2),
+    ("owner-local-delayed-start", 1), ("owner-local-no-start", 1),
 ])
 def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, version, request):
     import subprocess
@@ -537,7 +538,11 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
     attempts = []
     imports = []
     from ai_commerce.learning import training_owner_local as owner_local
-    owner_local_mode = supervisor_mode == "owner-local"
+    owner_local_mode = supervisor_mode in ("owner-local", "owner-local-delayed-start", "owner-local-no-start")
+    delayed_start = supervisor_mode == "owner-local-delayed-start"
+    never_start = supervisor_mode == "owner-local-no-start"
+    start_events = []
+    ordinary_before_start = []
     default_off = supervisor_mode == "owner-local-unconfigured"
 
     final_user = "Sentinel_" + "f" * 32
@@ -646,6 +651,11 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             # Arrives strictly between Supervisor ticks, while holding the
             # same protected launch. No first proof -> slot cannot be armed.
             assert r._SUPERVISOR_TICK_MUTEX in slots
+            if owner_local_mode and not start_events and not attempts:
+                assert ledger.active() is None and completion._read() is None
+                ordinary_before_start.append(True)
+                if delayed_start:
+                    owner_start()
             if attempts == ["case-one"] and samples == []:
                 if owner_local_mode:
                     # No signed file or grade is supplied. The source-owned
@@ -720,20 +730,34 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             from time import time
             # This synthetic owner deliberately Start-authorizes the exact
             # current Run. Loading the source composition alone never starts.
-            ledger.set_paused(True)
+            if not never_start:
+                ledger.set_paused(True)
             fake.setattr(owner_local, "_native_no_delete_supported", lambda: True)
-            assert owner_local.set_owner_training_paused(
-                config=config, repository_root=protected.root,
-                launch=TrainingLaunchBinding(source, instance, sid, scope.account_id, route,
-                                             scope.dot_target_sha256),
-                enrollment=enrolled, grader=authority, manifests=manifests, grant=grant,
-                paused=False, expected_paused=True, revalidate_owner=lambda: None, now=lambda: int(time()),
-            )
+
+            def owner_start():
+                assert not start_events and not attempts and ledger.active() is None
+                assert owner_local.set_owner_training_paused(
+                    config=config, repository_root=protected.root,
+                    launch=TrainingLaunchBinding(source, instance, sid, scope.account_id, route,
+                                                 scope.dot_target_sha256),
+                    enrollment=enrolled, grader=authority, manifests=manifests, grant=grant,
+                    paused=False, expected_paused=True, revalidate_owner=lambda: None, now=lambda: int(time()),
+                )
+                start_events.append(True)
+
+            if not (delayed_start or never_start):
+                owner_start()
         options = (dict(_training_owner_local=r._TrainingOwnerLocalComposition(job, enrolled))
                    if owner_local_mode else {} if default_off else
                    dict(_training_first_job=job, _training_owner_enrollment=enrolled,
                         _training_completion=completion))
-        r.run_supervisor(config, protected.root, max_ticks=10 if owner_local_mode else 5, idle_seconds=1, _deployment=deployment, **options)
+        r.run_supervisor(config, protected.root, max_ticks=12 if delayed_start else 5 if never_start else 10 if owner_local_mode else 5, idle_seconds=1, _deployment=deployment, **options)
+        if never_start:
+            assert not start_events and len(ordinary_before_start) >= 2
+            assert attempts == imports == samples == [] and ledger.active() is None
+            return
+        if delayed_start:
+            assert start_events == [True] and ordinary_before_start == [True]
         if default_off:
             assert attempts == imports == samples == [] and ledger.active() is None
             return
