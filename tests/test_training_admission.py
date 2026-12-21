@@ -10,7 +10,8 @@ import pytest
 
 from ai_commerce.hostops_v3.contract import canonical
 from ai_commerce.learning.training_admission import (
-    TrainingLaunchBinding, TrainingOwnerEnrollment, verify_training_admission,
+    TrainingLaunchBinding, TrainingOwnerEnrollment, prepare_training_admission_body,
+    verify_training_admission,
 )
 from ai_commerce.learning.training_grade import TrainingGradeAuthority
 
@@ -72,7 +73,30 @@ def test_exact_training_owner_grant_is_not_generic_authority(tmp_path):
         sig.unlink()
         return raw
 
-    exact = envelope(grant)
+    proposal = prepare_training_admission_body(
+        enrollment, launch, manifests, authority, issued_at=90, expires_at=200, now=100)
+    assert canonical(proposal) == canonical(grant)
+    # Unsigned proposal is not an admission or a Start, even with valid public pins.
+    with pytest.raises(ValueError, match="TRAINING_ADMISSION_UNVERIFIED"):
+        verify_training_admission(canonical(proposal), enrollment, launch, manifests, authority, now=100)
+    for wrong_launch in (replace(launch, account_id=""), replace(launch, source_sha="not-a-sha"),
+                         replace(launch, launch_instance="stale-instance")):
+        with pytest.raises(ValueError, match="TRAINING_ADMISSION_UNVERIFIED"):
+            prepare_training_admission_body(enrollment, wrong_launch, manifests, authority,
+                                            issued_at=90, expires_at=200, now=100)
+    for wrong_manifests in ((manifests[0], manifests[0]), (manifests[0],), ("invalid", manifests[1])):
+        with pytest.raises(ValueError, match="TRAINING_ADMISSION_UNVERIFIED"):
+            prepare_training_admission_body(enrollment, launch, wrong_manifests, authority,
+                                            issued_at=90, expires_at=200, now=100)
+    for issued, expires in ((101, 200), (90, 100), (0, 3601), (True, 200)):
+        with pytest.raises(ValueError, match="TRAINING_ADMISSION_UNVERIFIED"):
+            prepare_training_admission_body(enrollment, launch, manifests, authority,
+                                            issued_at=issued, expires_at=expires, now=100)
+    with pytest.raises(ValueError, match="TRAINING_ADMISSION_UNVERIFIED"):
+        prepare_training_admission_body(enrollment, launch, manifests,
+                                        replace(authority, allowed_signers_sha256="0" * 64),
+                                        issued_at=90, expires_at=200, now=100)
+    exact = envelope(proposal)
     verify_training_admission(exact, enrollment, launch, manifests, authority, now=100)
     for binding in (replace(launch, account_id="acct-other"),
                     replace(launch, source_sha="a" * 40), replace(launch, route_generation=2),

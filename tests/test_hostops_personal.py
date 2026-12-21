@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "7abff0870aaef81f4a850dc06fd9db259e1ff086")
+        self.assertEqual(workflow, "ab12b5429fe8168fe3542f07cabc0159b122c6b1")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -9405,6 +9405,77 @@ $out | ConvertTo-Json -Compress
             self.assertEqual(self.dispatch()["code"], "PROJECT_A03_BRAIN_SCOPE_CONFIGURED")
         self.assertEqual(self.config.read_bytes(), original[0])
         self.assertEqual(journal.read_bytes(), original[1])
+        self.stop_effect.assert_not_called(); self.launch.assert_not_called()
+
+    def test_training_owner_pin_publication_is_fixed_verified_and_never_starts(self):
+        from base64 import b64encode
+        from ai_commerce.learning import training_owner_local as local, training_verifier_custody as binary
+
+        journal, _ = self.select_project_production_research()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        runtime = self.runtime
+        owner, grader = "training-owner-fixture", "training-grader-hostops-01"
+        def public_policy(identity, material):
+            key = bytes.fromhex("0000000b") + b"ssh-ed25519" + bytes.fromhex("00000020") + bytes([material])*32
+            return identity.encode() + b" ssh-ed25519 " + b64encode(key) + b"\n"
+        files = {self.config.with_name("training-v2-owner.allowed_signers"): public_policy(owner, 1),
+                 self.config.with_name("training-v2-grader.allowed_signers"): public_policy(grader, 2)}
+        names = tuple(files)
+        pins = dict(schema="TrainingOwnerSetupPins.v1", owner_principal=owner,
+                    owner_policy_sha256=hashlib.sha256(files[names[0]]).hexdigest(), grader_principal=grader,
+                    grader_policy_sha256=hashlib.sha256(files[names[1]]).hexdigest(), verifier_sha256="f"*64)
+        self.issue_params = {runtime._TRAINING_OWNER_SETUP_CONFIG: {
+            "repository_id": 1435558901, "owner_id": 301941572, "pins": pins}}
+        self.approval["issue"]["body"] = event("write", self.op, self.issue_params)["issue"]["body"]
+        self.approval["comment"]["id"] += 1
+        self.publish_delta.reset_mock(); self.stop_effect.reset_mock(); self.launch.reset_mock()
+        before = self.config.read_bytes(), journal.read_bytes(), json.loads(self.values["Run"])
+        def read(path, root, sid, limit):
+            self.assertEqual(root, self.workspace)
+            self.assertEqual(sid, self.owner[2]); self.assertEqual(limit, 8192)
+            return files[path]
+        @contextmanager
+        def verifier(path, digest):
+            self.assertEqual(path.name, "ssh-keygen.exe"); self.assertEqual(digest, pins["verifier_sha256"])
+            yield path
+        with (patch.object(local, "_owned_bytes", side_effect=read),
+              patch.object(binary, "_windows_system_directory", return_value=self.config.parent / "System32"),
+              patch.object(binary, "windows_training_verifier_custody", side_effect=verifier)):
+            receipt = self.dispatch()
+            self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "TRAINING_OWNER_SETUP_PINS_CONFIGURED"))
+            self.assertFalse(receipt["wake_sent"]); self.assertFalse(receipt["exact_chat_verified"])
+            self.assertEqual(json.loads(self.config.read_bytes())[runtime._TRAINING_OWNER_SETUP_CONFIG], pins)
+            self.assertEqual(journal.read_bytes(), before[1])
+            actual_run = json.loads(self.values["Run"])
+            self.assertEqual({k:v for k,v in before[2].items() if k != "project_issue_config"},
+                             {k:v for k,v in actual_run.items() if k != "project_issue_config"})
+            config_bytes = self.config.read_bytes()
+            self.publish_delta.assert_called_once()
+            # Identical owner-approved publication must not mutate again.
+            self.approval["comment"]["id"] += 1
+            self.assertEqual(self.dispatch()["code"], "TRAINING_OWNER_SETUP_PINS_CONFIGURED")
+            self.assertEqual(self.config.read_bytes(), config_bytes)
+            # Changed actual bytes are rejected without silently replacing pins.
+            files[names[1]] = public_policy(grader, 1)
+            self.approval["comment"]["id"] += 1
+            self.assertEqual(self.dispatch()["code"], "TRAINING_OWNER_SETUP_PINS_UNVERIFIED")
+            self.assertEqual(self.config.read_bytes(), config_bytes)
+            # A same-owner concurrent config edit after final pin proof cannot
+            # yield a stale successful publication receipt.
+            files[names[1]] = public_policy(grader, 2)
+            actual_proof = runtime._prove_training_owner_setup_files
+            checks = []
+            def drift(*args, **kwargs):
+                value = actual_proof(*args, **kwargs)
+                checks.append(True)
+                if len(checks) == 2:
+                    self.config.write_bytes(config_bytes + b" ")
+                return value
+            self.approval["comment"]["id"] += 1
+            with patch.object(runtime, "_prove_training_owner_setup_files", side_effect=drift):
+                self.assertEqual(self.dispatch()["code"], "LOCAL_CONFIG_CHANGED")
+            self.assertGreaterEqual(len(checks), 2)
+        self.assertFalse((self.config.parent / "training-v2.sqlite3").exists())
         self.stop_effect.assert_not_called(); self.launch.assert_not_called()
 
     def test_live_project_production_research_waits_for_tick_before_registration(self):

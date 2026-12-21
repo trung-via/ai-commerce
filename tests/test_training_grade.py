@@ -20,6 +20,7 @@ from test_wakehub_runtime import (composition, ingress, native_ingress, r3a_ingr
 @pytest.mark.parametrize(("supervisor_mode", "version"), [
     (False, 1), (True, 1), ("owner-local", 1), ("owner-local-unconfigured", 1), (False, 2),
     ("owner-local-delayed-start", 1), ("owner-local-no-start", 1),
+    ("owner-local-delayed-ledger", 1), ("owner-local-setup-flap", 1),
 ])
 def test_native_training_grade_bridge(monkeypatch, tmp_path, supervisor_mode, version, request):
     import subprocess
@@ -486,6 +487,12 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
     config = protected.config
     configured = json.loads(config.read_text())
     configured[r._PROJECT_WAKE]["account_id"] = scope.account_id
+    setup_flap = supervisor_mode == "owner-local-setup-flap"
+    if setup_flap:
+        configured[r._TRAINING_OWNER_SETUP_CONFIG] = dict(schema="TrainingOwnerSetupPins.v1",
+            owner_principal="training-owner-fixture", owner_policy_sha256="1"*64,
+            grader_principal="training-grader-hostops-01", grader_policy_sha256="2"*64,
+            verifier_sha256="3"*64)
     config.write_text(json.dumps(configured))
     runtime = r._read_runtime_config(config, protected.root)
     sid = runtime.principal
@@ -538,8 +545,11 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
     attempts = []
     imports = []
     from ai_commerce.learning import training_owner_local as owner_local
-    owner_local_mode = supervisor_mode in ("owner-local", "owner-local-delayed-start", "owner-local-no-start")
-    delayed_start = supervisor_mode == "owner-local-delayed-start"
+    owner_local_mode = supervisor_mode in ("owner-local", "owner-local-delayed-start", "owner-local-no-start", "owner-local-delayed-ledger")
+    delayed_ledger = supervisor_mode == "owner-local-delayed-ledger"
+    delayed_start = supervisor_mode in ("owner-local-delayed-start", "owner-local-delayed-ledger")
+    flap_attempts, flap_ordinary = [], []
+    ledger_stash = ledger.database.with_name("fixture-ledger-not-yet-installed")
     never_start = supervisor_mode == "owner-local-no-start"
     start_events = []
     ordinary_before_start = []
@@ -614,7 +624,11 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
         assert ledger.record_native_user(**exact, document=doc, user_ref=user_ref)
         attempts.append(request.case_ref)
 
-    def exact_observe(_chrome, _health, received):
+    def exact_observe(_chrome, _health, received, **options):
+        if options:
+            assert options["owner_live_launch"].source_sha == source
+            assert options["owner_live_launch"].launch_instance == instance
+            assert options["owner_live_launch"].account_id == scope.account_id
         assert received.dot_url == args["dot_url"] and received.prior_refs == args["prior_refs"]
         if owner_local_mode and received.scope == final_scope:
             return final_witness, lambda: None, manifests[1]
@@ -648,10 +662,15 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             return chrome
 
         def ordinary(chrome, health):
+            if setup_flap:
+                flap_ordinary.append(True)
             # Arrives strictly between Supervisor ticks, while holding the
             # same protected launch. No first proof -> slot cannot be armed.
             assert r._SUPERVISOR_TICK_MUTEX in slots
             if owner_local_mode and not start_events and not attempts:
+                if delayed_ledger and ledger_stash.exists():
+                    assert not ledger.database.exists()
+                    ledger_stash.rename(ledger.database)
                 assert ledger.active() is None and completion._read() is None
                 ordinary_before_start.append(True)
                 if delayed_start:
@@ -662,7 +681,7 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
                     # branch observes the already witnessed original only.
                     precursor = r._admit_supervisor_training_first(
                         chrome, health, job, enrolled, run=r._decode_unique(protected.deployment["Run"]),
-                        repository_root=protected.root, observe_original_only=True,
+                        repository_root=protected.root, observe_original_only=True, require_owner_start=True,
                     )
                     assert type(precursor) is r._TrainingObservedOriginal
                     assert precursor.witness is witness and precursor.manifest_sha256 == manifests[0]
@@ -705,6 +724,12 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             "HOLD", "CHROME_OWNED", c.runtime.registration.evidence_type,
         ))
         fake.setattr(r, "_run_project_wake", ordinary)
+        if setup_flap:
+            def flap(*args):
+                flap_attempts.append(True)
+                raise r.RuntimeHold("TRAINING_PRIVATE_PILOT_INCOMPLETE" if len(flap_attempts)%2 else
+                                    "TRAINING_PRIVATE_INPUT_UNVERIFIED")
+            fake.setattr(r, "_compose_training_owner_from_protected_pins", flap)
         fake.setattr(r, "_private_identity", lambda *args: sid)
         fake.setattr(r, "_owned_chrome_process", lambda *args: ("generation", 10))
         fake.setattr(r, "_check_project_browser_generation", lambda *args, **kw: 10)
@@ -733,6 +758,9 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
             if not never_start:
                 ledger.set_paused(True)
             fake.setattr(owner_local, "_native_no_delete_supported", lambda: True)
+            from contextlib import nullcontext
+            fake.setattr(owner_local, "windows_training_verifier_custody",
+                         lambda path, digest: nullcontext(path))
 
             def owner_start():
                 assert not start_events and not attempts and ledger.active() is None
@@ -745,13 +773,19 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
                 )
                 start_events.append(True)
 
+            if delayed_ledger:
+                ledger.database.rename(ledger_stash)
             if not (delayed_start or never_start):
                 owner_start()
         options = (dict(_training_owner_local=r._TrainingOwnerLocalComposition(job, enrolled))
-                   if owner_local_mode else {} if default_off else
+                   if owner_local_mode else {} if default_off or setup_flap else
                    dict(_training_first_job=job, _training_owner_enrollment=enrolled,
                         _training_completion=completion))
         r.run_supervisor(config, protected.root, max_ticks=12 if delayed_start else 5 if never_start else 10 if owner_local_mode else 5, idle_seconds=1, _deployment=deployment, **options)
+        if setup_flap:
+            assert len(flap_attempts) >= 3 and len(flap_ordinary) >= 3
+            assert attempts == imports == samples == [] and ledger.active() is None
+            return
         if never_start:
             assert not start_events and len(ordinary_before_start) >= 2
             assert attempts == imports == samples == [] and ledger.active() is None
@@ -767,3 +801,34 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
         assert instances == [instance, instance]
         assert ledger.active() == (None if owner_local_mode else next_round)
         assert completion._read() is None and not completion.publish(exact_grade)
+
+
+def test_owner_training_binding_uses_live_run_and_never_substitutes_account():
+    from types import SimpleNamespace as NS
+
+    from ai_commerce.wakehub_runtime import runner as r
+
+    binding = NS(route_id="decision-project", generation=11)
+    registration = NS(source_sha="a" * 40, project_only=True, binding=binding)
+    runtime = NS(registration=registration, project=NS(account_id="exact-account"),
+                 principal="S-1-5-21-100")
+    custody_reads = []
+    chrome = NS(runtime=runtime, _training_live_run=("b" * 40, "expected-instance"),
+                _operational_custody=lambda: custody_reads.append(True))
+
+    launch = r._owner_training_launch(chrome, "d" * 64)
+    assert launch.source_sha == "b" * 40
+    assert launch.launch_instance == "expected-instance"
+    assert launch.account_id == "exact-account"
+    assert launch.route_generation == 11
+    assert runtime.registration.source_sha == "a" * 40
+    assert custody_reads == [True]
+
+    runtime.project.account_id = None
+    with pytest.raises(r.RuntimeHold, match="TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED"):
+        r._owner_training_launch(chrome, "d" * 64)
+    runtime.project.account_id = "exact-account"
+    chrome._training_live_run = None
+    with pytest.raises(r.RuntimeHold, match="TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED"):
+        r._owner_training_launch(chrome, "d" * 64)
+    assert custody_reads == [True]

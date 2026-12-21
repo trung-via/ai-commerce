@@ -288,7 +288,7 @@ def parse_event(event, mode):
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
         elif operation == _SUPERVISOR_DEPLOY:
-            if params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain"}:
+            if params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain", "training_owner_setup"}:
                 from ai_commerce.wakehub_runtime import runner as runtime
 
                 try:
@@ -1153,6 +1153,7 @@ _SUPERVISOR_OBSERVED = frozenset({
     "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
     "PROJECT_ISSUE_SCOPE_CONFIGURED", "PROJECT_ISSUE_BINDINGS_CONFIGURED",
     "PROJECT_A10_RESEARCH_REGISTERED", "PROJECT_A03_BRAIN_SCOPE_CONFIGURED",
+    "TRAINING_OWNER_SETUP_PINS_CONFIGURED",
 })
 _SUPERVISOR_DEMAND_STANDBY = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
@@ -1202,6 +1203,8 @@ _SUPERVISOR_HOLDS = frozenset({
     "PROJECT_A10_RESEARCH_SOURCE_MISMATCH", "PROJECT_A10_RESEARCH_SCOPE_CONFLICT",
     "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED", "PRODUCTION_RESEARCH_CONFIG_INVALID",
     "A03_BRAIN_OWNER_ROOM_UNPROVEN", "A03_BRAIN_POLICY_INVALID", "A03_BRAIN_POLICY_CONFLICT",
+    "TRAINING_OWNER_SETUP_PINS_INVALID", "TRAINING_OWNER_SETUP_PINS_UNVERIFIED",
+    "TRAINING_OWNER_SETUP_PINS_CONFLICT",
     "A10_RESEARCH_PROMPT_TOO_LARGE", "A10_RESEARCH_PROMPT_UNSAFE",
     "A10_RESEARCH_REQUEST_CONFLICT", "A10_RESEARCH_RECEIPT_TAMPERED",
     "A10_RESEARCH_JOURNAL_TAMPERED", "A10_RESEARCH_SCOPE_MISMATCH",
@@ -4163,6 +4166,15 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
             if (runtime._read_owned_json_snapshot(config, root)[1] != after
                     or runtime._private_identity(config) != owner[2]):
                 deny("LOCAL_CONFIG_CHANGED")
+        if runtime._TRAINING_OWNER_SETUP_CONFIG in params:
+            published = raw.get(runtime._TRAINING_OWNER_SETUP_CONFIG)
+            if published != params[runtime._TRAINING_OWNER_SETUP_CONFIG]["pins"]:
+                deny(failure)
+            runtime._prove_training_owner_setup_files(published, config, root)
+            recheck()
+            if (runtime._read_owned_json_snapshot(config, root)[1] != after
+                    or runtime._private_identity(config) != owner[2]):
+                deny("LOCAL_CONFIG_CHANGED")
         # A bound WRITE must be admitted before the caller can approve that
         # distinct Issue. The same tick fence covers publication and admission.
         # A lost reply reconciles exact existing admissions without replay.
@@ -4193,7 +4205,7 @@ def _deploy_protected_supervisor(event):
     clear_observed = False
     clear_failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"
     research_change = "production_research" in params
-    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain"})
+    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain", "training_owner_setup"})
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
     runtime = None

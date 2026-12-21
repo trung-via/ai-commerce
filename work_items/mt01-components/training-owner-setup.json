@@ -1,0 +1,9 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "training-owner-setup",
+  "sources": ["src/ai_commerce/learning/training_private_plan.py", "src/ai_commerce/learning/training_verifier_custody.py"],
+  "tests": ["tests/test_training_private_plan.py", "tests/test_training_verifier_custody.py"],
+  "acs": ["TRAINING.V2.private-two-round-plan", "TRAINING.V2.exact-verifier-custody"],
+  "consumers": ["src/ai_commerce/learning/training_owner_local.py", "src/ai_commerce/wakehub_runtime/runner.py"],
+  "contracts": []
+}
