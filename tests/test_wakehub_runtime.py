@@ -21724,6 +21724,17 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
             )
             assert len(sent) == 1 and state["click_count"] == 1
             assert len(readback_count) == 2 and task.source_sha == room_source
+            if scenario == "successor":
+                packet_id, = db.execute("SELECT packet_id FROM project_wakes").fetchone()
+                packet = r.Journal._read_continuity_packet(db, packet_id)
+                diagnostic = r._read_project_wake_diagnostic(
+                    rt.journal.path, rt.journal.repository_root, rt.principal, r.time_ns() // 1_000_000,
+                    binding=(packet.decision_id, packet_id, saved.id_for(packet, saved.selection), saved.payload_sha256),
+                )
+                readback = diagnostic["phases"]["READBACK"]
+                assert readback["status"] == "RETURNED"
+                assert set(readback["elapsed_ms"]) == {"T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED"}
+                assert "T08_CLICK_RETURNED" in diagnostic["phases"]["NATIVE_SEND"]["elapsed_ms"]
         if scenario == "lost_document":
             assert saved.user_turn_ref is None
 
@@ -23918,7 +23929,12 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
         assert r._valid_project_wake_diagnostic(diagnostic, now)
         assert observe_return(db, slow, diagnostic)["reason"] == "PROJECT_POST_SEND_PAGE_MISSING"
         assert observe_return(db, slow, dict(diagnostic, reservation_id="0" * 64)) == exact
-        assert observe_return(db, verified, diagnostic)["diagnostic"] == "NOT_OBSERVED"
+        # A mismatched supplied diagnostic cannot leak the slow job's
+        # error. The verified job's own exact archived Send is available.
+        exact_verified = observe_return(db, verified, diagnostic)
+        assert exact_verified["diagnostic"] == "NATIVE_SEND"
+        assert exact_verified["reason"] != "PROJECT_POST_SEND_PAGE_MISSING"
+        assert exact_verified["decision_id"] != exact["decision_id"]
         with monkeypatch.context() as no_recent:
             no_recent.setattr(personal, "_WAKE_RECENT_LIMIT", 0)
             assert observe_return(db, slow, diagnostic)["reason"] == "PROJECT_POST_SEND_PAGE_MISSING"
@@ -23939,6 +23955,13 @@ def test_m00_a10_research_end_to_end_wakehub_ac1_to_ac8(flat05, tmp_path, monkey
     t_slow_done = r._run_project_wake(make_chrome(), owned_health)
     assert t_slow_done.status == "BRAIN_CORRELATED" and t_slow_done.code == "A10_RESEARCH_A03_ACCEPTED"
     assert cdp_state["click_count"] == 3  # Zero second send!
+    readback = r._read_project_wake_diagnostic(
+        config.journal.path, config.journal.repository_root, config.principal, r.time_ns() // 1_000_000,
+        binding=(exact["decision_id"], exact["packet_id"], exact["reservation_id"], saved.payload_sha256),
+    )
+    assert readback["phases"]["READBACK"]["status"] == "RETURNED"
+    assert set(readback["phases"]["READBACK"]["elapsed_ms"]) == {"T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED"}
+    assert "T08_CLICK_RETURNED" in readback["phases"]["NATIVE_SEND"]["elapsed_ms"]
     assert cdp_state["manual_tab"] in cdp_state["context"].pages
     assert cdp_state["manual_tab"].target_id not in cdp_state["closed_targets"]
     assert cdp_state["project_visits"] == []  # Zero Project fallback!

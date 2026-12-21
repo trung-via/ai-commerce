@@ -15595,7 +15595,7 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
 
 def _read_reserved_exact_dot(txn, packet, saved, request, dot_url, *, guard, browser, reply_binding,
                              persist_ref, account_id, a03_expected=None, room_scope=None,
-                             read_current_room=None):
+                             read_current_room=None, diagnostic=None):
     """Reconcile only the persisted target and original document; all effects denied."""
     from asyncio import run
     from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import OwnedDotDocument, open_original_dot_readback
@@ -15630,7 +15630,8 @@ def _read_reserved_exact_dot(txn, packet, saved, request, dot_url, *, guard, bro
             a03_expected=a03_expected, room_scope=room_scope, success_code=_UI_TURN_RECONCILED, persist_ref=pin_ref,
         )
 
-    async def existing():
+    async def existing(note):
+        note("T02_CDP_CONNECT_BEGIN")
         async with open_original_dot_readback(
             generation=browser[1], revalidate=custody, expected=original, prior_refs=saved.prior_refs,
             url=dot_url, target_sha256=saved.dot_target_sha256, message=request.canonical_bytes.decode("ascii"),
@@ -15639,13 +15640,21 @@ def _read_reserved_exact_dot(txn, packet, saved, request, dot_url, *, guard, bro
             read_a10=read_final if a03_expected is None else None,
             read_a03=read_final if a03_expected is not None else None,
         ) as (driver, document):
+            note("T02_CDP_CONNECTED")
             ref = saved.user_turn_ref
             # Even if _DOT_PROVE lost the USER, the typed assistant parser
             # can establish the same original-document USER in two exact reads.
             if a03_expected is not None:
                 return await driver.read_original_a03(document, ref)
             return await driver.read_original_a10(document, ref)
-    return run(existing())
+    if diagnostic is None:
+        return run(existing(lambda _: None))
+    with _project_wake_timing(request.event_key, "READBACK", diagnostic) as (note, finish):
+        outcome = run(existing(note))
+        # This reports the native observation returning, not an accepted USER
+        # or assistant receipt. The typed caller still resolves those.
+        finish("RETURNED")
+        return outcome
 
 
 def _cleanup_committed_exact_a10(txn, packet, sent, request, dot_url, *, guard, browser,
@@ -16427,6 +16436,7 @@ def _reconcile_project_a03_brain(
                 room_scope=room_scope,
                 read_current_room=(lambda: _a03_room_turn_scope(bound.policy, native_chrome, a10_request_sha256=bound.a10_request_sha256))
                 if room_scope is not None else None,
+                diagnostic=_ProjectWakeDiagnostic(txn, request, packet, saved, readback=True),
             )
             if observed.code != _UI_TURN_RECONCILED or observed.assistant_a03_brain is None:
                 return Result("UNKNOWN_EFFECT", observed.code, "LOCAL_PRODUCTION", replayed=True)
@@ -16588,7 +16598,7 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
                 outcome = _read_reserved_exact_dot(
                     txn, packet, saved, request, resolved_dot_url, guard=reconcile_guard, browser=browser,
                     reply_binding=(a10_preview["request_sha256"], request.event_key),
-                    persist_ref=persist_user_turn, account_id=saved.selection.account_id,
+                    persist_ref=persist_user_turn, account_id=saved.selection.account_id, diagnostic=diagnostic,
                 )
                 if (outcome.code != _UI_TURN_RECONCILED
                         or type(outcome.assistant_research) is not cdp_doorbell.DotAssistantObservation
