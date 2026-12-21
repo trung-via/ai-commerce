@@ -2071,7 +2071,8 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     # the package-initializer closure through receipt into the PULSE worker
     # and orchestrator, both covered by reviewed owner registrations.
     expected = (
-        "a03", "a04-pulse-handoff", "b0-3", "b0-4", "b0-s", "b0-s3", "b0-s3b",
+        "a03", "a03-brain-aggregate", "a04-pulse-handoff",
+        "b0-3", "b0-4", "b0-s", "b0-s3", "b0-s3b",
         "b1-3-audio", "b1-3-subtitle", "b3-next-brief", "b3-operations-dashboard",
         "b3-portfolio", "bq-01a", "bq-01b", "bq-02a", "bq-02b", "bq-03a",
         "bq-03b", "bq-04a", "bq-04b", "bq-05a", "bq-05b0", "bq-05b1",
@@ -2079,6 +2080,10 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     )
     assert affected.runnable and not affected.missing_mapping
     assert affected.selected_groups == expected
+    aggregate = by_name["a03-brain-aggregate"]
+    assert orchestrator in aggregate.consumers
+    assert set(affected.affected_paths) & set(
+        (*aggregate.paths, *aggregate.consumers)) == {orchestrator}
     assert {package, receipt, worker, orchestrator} <= set(affected.affected_paths)
     for name in ("b0-3", "b0-4", "b0-s", "b0-s3", "b0-s3b"):
         assert receipt in (*by_name[name].paths, *by_name[name].consumers)
