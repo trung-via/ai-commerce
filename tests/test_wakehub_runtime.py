@@ -14907,7 +14907,7 @@ def synthetic_native_project_browser(monkeypatch, selection, endpoint, post_send
 
 
 def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *,
-                                 prior_refs=("dot-prior-1",), fresh_ref="dot-issue-turn-1"):
+                                 prior_refs=("dot-prior-1",), fresh_ref="dot-issue-turn-1", exact=False):
     sent, effects, connections, reads = [], [], [], []
     doorbell = r.cdp_doorbell
     adapter_time = 0.0
@@ -14918,12 +14918,13 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
         adapter_time += seconds
 
     class FreshPage:
+        target_id = "a" * 32
         url = "about:blank"
         clock = 1900
         text = None
 
         def goto(self, url, *, wait_until, timeout):
-            assert (url, wait_until, timeout) == (dot_url, "domcontentloaded", 60_000)
+            assert (url, wait_until, timeout) == (dot_url, "domcontentloaded", 20_000 if exact else 60_000)
             self.url = url
             effects.append("load")
 
@@ -14938,19 +14939,20 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
             if script in (doorbell._DOT_CHECK, doorbell._DOT_PRE_STAGE_REFS):
                 return list(prior_refs)
             if script == doorbell._DOT_INSERT:
-                assert self.text is None and args["priorRefs"] == expected_prior
+                assert self.text is None and args["priorRefs"] == (tuple(expected_prior) if exact else expected_prior)
                 self.text = args["text"]
                 effects.append("stage")
                 return "DOT_INSERT_STAGED_EXACT"
             if script == doorbell._DOT_DRAFT_PRESENT:
                 return self.text is not None and not sent
             assert script == doorbell._DOT_PROVE and self.text == args["text"]
-            assert args["priorRefs"] == expected_prior
+            assert args["priorRefs"] == (tuple(expected_prior) if exact else expected_prior)
             reads.append(self.url)
             return fresh_ref if sent == [args["text"]] else False
 
         def wait_for_function(self, script, *, arg, timeout, polling):
-            assert (script, arg["text"], timeout, polling) == (doorbell._DOT_NATIVE_BUTTON, self.text, 21_500, 100)
+            assert (script, arg["text"], timeout, polling) == (doorbell._DOT_NATIVE_BUTTON, self.text,
+                                                          20_000 if exact else 21_500, 100)
             return self.evaluate_handle(script, arg)
 
         def evaluate_handle(self, script, args):
@@ -14963,7 +14965,8 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
             return True
 
         def click(self, *, timeout):
-            assert timeout == doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
+            assert doorbell._PROJECT_NATIVE_CLICK_MS == 10_000
+            assert timeout == (1_000 if exact else doorbell._PROJECT_NATIVE_CLICK_MS)
             before_click(page.text)
             sent.append(page.text)
             effects.append("click")
@@ -14975,7 +14978,7 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
         details = dict(type="page", targetId="a" * 32, browserContextId="b" * 32, url=page.url)
         return SimpleNamespace(send=lambda _: {"targetInfo": details}, detach=lambda: None)
 
-    survivor = SimpleNamespace(url="about:blank")
+    survivor = SimpleNamespace(url="about:blank", target_id="c" * 32)
 
     def protocol(method, params=None):
         if method == "Target.getBrowserContexts":
@@ -14993,17 +14996,28 @@ def synthetic_native_dot_browser(monkeypatch, dot_url, endpoint, before_click, *
 
     context = SimpleNamespace(pages=[survivor], new_cdp_session=session)
 
+    def browser_fixture():
+        return SimpleNamespace(contexts=[context], is_connected=lambda: True,
+                               new_browser_cdp_session=lambda: SimpleNamespace(send=protocol, detach=lambda: None))
+
     @contextmanager
     def browser_inventory(observed_endpoint):
         assert observed_endpoint == endpoint
         connections.append(endpoint)
-        yield SimpleNamespace(contexts=[context], is_connected=lambda: True,
-                              new_browser_cdp_session=lambda: SimpleNamespace(send=protocol, detach=lambda: None))
+        yield browser_fixture()
+
+    driver_state = {}
+    if exact:
+        # CI intentionally forbids sockets; use the existing fixture for the
+        # transport seam, never a real asyncio Proactor or browser connection.
+        _install_fake_exact_dot_driver(monkeypatch, browser=browser_fixture(), ctx_id="b" * 32,
+                                       dot_url=dot_url, state=driver_state)
 
     monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
     monkeypatch.setattr(doorbell, "time", SimpleNamespace(monotonic=lambda: adapter_time, sleep=sleep))
     return SimpleNamespace(sent=sent, effects=effects, connections=connections, reads=reads,
-                           page=page, survivor=survivor, context=context, browser=browser_inventory)
+                           page=page, survivor=survivor, context=context, browser=browser_inventory,
+                           driver_state=driver_state)
 
 
 @pytest.mark.parametrize("phase", ["PRE_SEND", "SEND_RESERVED", "UI_TURN_OBSERVED"])
@@ -16781,7 +16795,7 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
             assert records[:-1] == original_rows and json.loads(records[-1][3])["phase"] == "SEND_RESERVED"
             assert records[-1][-1] == message.encode("ascii") and records[-1][0] == decision_id
 
-        native_browser = synthetic_native_dot_browser(monkeypatch, fake_dot_url, f.env.endpoint, before_click)
+        native_browser = synthetic_native_dot_browser(monkeypatch, fake_dot_url, f.env.endpoint, before_click, exact=True)
         monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=native_browser.browser))
         monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "dot_decision_ui", f.dot_ui)
         clears = []
@@ -16790,6 +16804,7 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
             assert held == {r._SUPERVISOR_TICK_MUTEX, "launch"} and (name, value) == ("LaunchPending", False)
             assert s.slot.pending and read_chrome() == requested_raw and read_rows() == original_rows
             assert diagnostic.read_bytes() == historical_diagnostic and not native_browser.connections
+            assert not native_browser.driver_state.get('connect_count', 0)
             clears.append(name)
             s.slot.pending = False
 
@@ -16814,6 +16829,7 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
                                      "outcome": s.slot.owned_history.split()}]
         assert json.dumps(final["retired"][0]["core"], sort_keys=True).encode("ascii") == requested_raw
         assert clears == ["LaunchPending"] and len(launches) == len(s.requests) == 1 and len(histories) == 3
+        assert native_browser.driver_state.get("connect_count") == 1 and not native_browser.connections
         assert native_browser.effects == ["load", "stage", "click"]
         assert native_browser.reads == [fake_dot_url] * 2
         assert native_browser.context.pages == [native_browser.survivor]
@@ -16913,7 +16929,7 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
         assert json.loads(message.splitlines()[1])["decision_id"] == a["decision_id"]
         assert json.loads(read_rows()[-1][3])["phase"] == "SEND_RESERVED"
 
-    native_browser = synthetic_native_dot_browser(monkeypatch, fake_dot_url, f.env.endpoint, before_click)
+    native_browser = synthetic_native_dot_browser(monkeypatch, fake_dot_url, f.env.endpoint, before_click, exact=True)
     monkeypatch.setattr(r.cdp_doorbell, "_PlaywrightInventory", lambda: SimpleNamespace(_browser=native_browser.browser))
     monkeypatch.setattr(r.LocalChromeDoorbellAdapter, "dot_decision_ui", f.dot_ui)
     assert run().code == r._UI_TURN_OBSERVED
@@ -16927,6 +16943,7 @@ def test_protected_project_launch_lifecycle_preserves_frozen_custody(
     assert fresh.phase == "UI_TURN_OBSERVED" and fresh.chat_url is None
     assert fresh.dot_target_sha256 == fake_dot_sha256 and fresh.prior_refs == ("dot-prior-1",)
     assert fresh.turn_ref == "dot-issue-turn-1"
+    assert native_browser.driver_state.get("connect_count") == 1 and not native_browser.connections
     assert native_browser.effects == ["load", "stage", "click"] and native_browser.reads == [fake_dot_url] * 2
     assert native_browser.context.pages == [native_browser.survivor]
     assert journal._chrome_launch_observation(registration, sid) == "JL_CLEAR"
