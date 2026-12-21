@@ -363,6 +363,7 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "29eb3f32238a98d3255d8b2b1b6063f6b8f34cd7"),
     # A03 one-original-request successor executor publication under protected owner CAS.
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "47a40cc46417850cbcbacd7e90f717c2685c40f8"),
+    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "f6395a5b0e65afd8b1b2134b05ab714878704637"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -451,6 +452,7 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "29eb3f32238a98d3255d8b2b1b6063f6b8f34cd7"),
     # A03 one-original-request successor executor publication under protected owner CAS.
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "47a40cc46417850cbcbacd7e90f717c2685c40f8"),
+    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "f6395a5b0e65afd8b1b2134b05ab714878704637"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -8948,17 +8950,24 @@ def _validate_a03_brain_policy_fields(raw: object) -> None:
         raise RuntimeHold("A03_BRAIN_POLICY_INVALID") from None
 
 
-def _a03_protected_policy_reload(prior: dict | None, current: dict | None) -> bool:
+def _a03_protected_policy_reload(prior: dict | None, current: dict | None, *,
+                                 attested_successor_run: tuple | None = None) -> bool:
     if prior is None:
         # A successor can only be published against an already loaded policy.
         return current is None or _A03_SUCCESSOR_EXECUTOR not in current
     if current is None or current == prior:
         return True
-    if (_A03_SUCCESSOR_EXECUTOR in prior or _A03_SUCCESSOR_EXECUTOR not in current
-            or _a03_base_policy(current) != prior):
+    if _A03_SUCCESSOR_EXECUTOR not in current or _a03_base_policy(current) != _a03_base_policy(prior):
         return False
     _validate_a03_brain_policy_fields(current)
-    return True
+    if _A03_SUCCESSOR_EXECUTOR not in prior:
+        return True
+    _validate_a03_brain_policy_fields(prior)
+    before, after = prior[_A03_SUCCESSOR_EXECUTOR], current[_A03_SUCCESSOR_EXECUTOR]
+    return attested_successor_run is not None and all(before[key] == after[key] for key in
+        ("a10_request_sha256", "origin_policy_sha256", "room_anchor_sha256")) and (
+        after["executor_source_sha"], after["executor_source_digest"], after["executor_run_instance"],
+    ) == attested_successor_run
 
 
 @dataclass(frozen=True, repr=False)
@@ -9443,7 +9452,14 @@ def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]
         _require((selection.keys() == {"repository_id", "owner_id", "enable"}
                   and type(selection["enable"]) is bool)
                  or (selection.keys() == {"repository_id", "owner_id", "bind_successor_a10_request_sha256"}
-                     and _chrome_digest(selection["bind_successor_a10_request_sha256"])), code)
+                     and _chrome_digest(selection["bind_successor_a10_request_sha256"]))
+                 or (selection.keys() == {"repository_id", "owner_id", "bind_successor_a10_request_sha256",
+                                         "expected_successor_sha256", "original_m00_reservation_sha256", "assume_product"}
+                     and _chrome_digest(selection["bind_successor_a10_request_sha256"])
+                     and _chrome_digest(selection["expected_successor_sha256"])
+                     and _chrome_digest(selection["original_m00_reservation_sha256"])
+                     and type(selection["assume_product"]) is str
+                     and selection["assume_product"] == "fold-flat-laundry-rack"), code)
     elif kind == _PRODUCTION_RESEARCH_CONFIG:
         _require(selection.keys() == {"repository_id", "owner_id", "request"}
                  and type(selection.get("owner_id")) is int
@@ -12728,7 +12744,10 @@ def _commit_a10_research_result(
     _require(opened is not None, "A10_RESEARCH_SOURCE_UNAVAILABLE")
     owner, cand = opened
     try:
-        owner.accept_a10_research_result(cand.request_sha256, observation=observation)
+        observed, _ = owner.accept_a10_research_result(cand.request_sha256, observation=observation)
+        if observed.get("schema_version") == "A10LateResearchObservedOnly.v1":
+            return Result("RECORD_ONLY", "A10_LATE_M00_OBSERVED_ONLY", _A10_RESEARCH_EVIDENCE,
+                          replayed=replayed)
     except OrchestrationError as exc:
         return Result("UNKNOWN_EFFECT", _safe_code(exc, "A10_RESEARCH_RESULT_CONFLICT"),
                       _A10_RESEARCH_EVIDENCE, replayed=replayed)
@@ -12867,6 +12886,16 @@ def _reconcile_committed_a10_research_reservation(
     preview = _project_wake_preview(db, registration, packet)
     if not _a10_research_packet_matches_current_scope(db, registration, runtime, packet, preview):
         return None
+    if preview.get("job_id") == "a10_a03_e2e_real_01":
+        scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+        opened = ProductionPipelineOrchestrator.open_committed_a10_research(
+            state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+            authorization_ref=scope["authorization_ref"], request_sha256=preview["request_sha256"],
+        )
+        if opened is not None and opened[0].inspect_late_m00_observed_only(
+            preview["request_sha256"], reservation_id=saved.id_for(packet, saved.selection),
+        ):
+            return Result("RECORD_ONLY", "A10_LATE_M00_OBSERVED_ONLY", _A10_RESEARCH_EVIDENCE, replayed=True)
     found = _committed_a10_research_reservation(db, registration, runtime, packet, saved, preview)
     if found is None:
         return None
@@ -13499,6 +13528,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             for frozen, saved, _ in a10_research_reservations(db, through):
                 committed = _reconcile_committed_a10_research_reservation(txn, runtime, frozen, saved)
                 if committed is not None:
+                    if committed.code == "A10_LATE_M00_OBSERVED_ONLY":
+                        continue
                     if committed.code != "A10_RESEARCH_DOWNSTREAM_RESUME_REQUIRED":
                         return committed
                     # Already accepted; never reopen its browser or block independent work.
@@ -16255,7 +16286,9 @@ def _deliver_dot_a10_research_wake(
 
 def _a03_brain_readback_result(readback) -> Result:
     if readback.status == "R2_R3_BRAIN_OUTPUT_VERIFIED":
-        return Result("BRAIN_CORRELATED", readback.status, "LOCAL_PRODUCTION", replayed=True)
+        code = ("A03_HYPOTHESIS_R2_R3_OUTPUT_VERIFIED"
+                if getattr(readback, "selection_provenance", None) == "OWNER_ASSUMPTION" else readback.status)
+        return Result("BRAIN_CORRELATED", code, "LOCAL_PRODUCTION", replayed=True)
     if readback.status in ("STOP", "REFUSED"):
         return Result("BRAIN_CORRELATED", "A03_BRAIN_" + readback.status, "LOCAL_PRODUCTION", replayed=True)
     return Result("HOLD", readback.status, "LOCAL_PRODUCTION", replayed=True)
@@ -17743,14 +17776,29 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
                      and "owner_room" in existing and owner_room_source_sha is None,
                      "A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED")
             previous = existing.get("successor_executor")
-            _require(previous is None or previous == a03_successor, "A03_BRAIN_SUCCESSOR_CONFLICT")
+            expected_previous = selection.get("expected_successor_sha256")
+            # An unchanged successor is only passed here after protected Run
+            # approval recovery or verification of the exact current digest.
+            _require(previous == a03_successor or (
+                        expected_previous is None and previous is None
+                     ) or (
+                        type(previous) is dict and expected_previous is not None
+                        and digest(previous) == expected_previous
+                        and all(previous[key] == a03_successor[key] for key in
+                                ("a10_request_sha256", "origin_policy_sha256", "room_anchor_sha256"))
+                     ), "A03_BRAIN_SUCCESSOR_CONFLICT")
             updated = dict(existing, successor_executor=a03_successor)
             _validate_a03_brain_policy_fields(updated)
-            if previous is not None:
+            if previous == a03_successor:
                 return snapshot, added
-            _, end = _project_json_member(text, start, kind)
-            member = json.dumps({"successor_executor": a03_successor}, sort_keys=True, ensure_ascii=True)[1:-1]
-            payload = (text[:end - 1] + "," + member + text[end - 1:]).encode("utf-8")
+            begin, end = _project_json_member(text, start, kind)
+            if previous is None:
+                member = json.dumps({"successor_executor": a03_successor}, sort_keys=True, ensure_ascii=True)[1:-1]
+                payload = (text[:end - 1] + "," + member + text[end - 1:]).encode("utf-8")
+            else:
+                old_start, old_end = _project_json_member(text, begin, "successor_executor")
+                value = json.dumps(a03_successor, sort_keys=True, ensure_ascii=True)
+                payload = (text[:old_start] + value + text[old_end:]).encode("utf-8")
             expected = dict(raw, **{kind: updated})
             _require(len(payload) <= 131072 and _decode_unique(payload.decode("utf-8-sig")) == expected,
                      "A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED")
@@ -21338,8 +21386,13 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                     prior_grant, prior_ingress, prior_research, prior_a03_policy, prior_training = issue_config_scope
                     _require(prior_training is None or training_setup == prior_training, "LOCAL_CONFIG_CHANGED")
                     # Existing protected Run CAS attests the configuration bytes.
-                    # The native reload may enable or revoke, never silently rebind.
-                    _require(_a03_protected_policy_reload(prior_a03_policy, a03_policy), "LOCAL_CONFIG_CHANGED")
+                    # An exact successor replacement must match this protected native Run.
+                    attested = _decode_unique(raw_run)
+                    _require(_a03_protected_policy_reload(
+                        prior_a03_policy, a03_policy,
+                        attested_successor_run=(attested.get("source_sha"), attested.get("source_digest"),
+                                                attested.get("instance")),
+                    ), "LOCAL_CONFIG_CHANGED")
                     _require(prior_grant is None or prior_grant == grant, "LOCAL_CONFIG_CHANGED")
                     if prior_ingress is not None and canonical_bytes(prior_ingress) != canonical_bytes(ingress):
                         _require(type(prior_ingress) is dict and type(prior_ingress.get("bindings")) is list,

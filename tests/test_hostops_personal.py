@@ -17864,3 +17864,230 @@ class ProtectedSuccessorPublisherTests(TestCase):
             proof["a10_request_sha256"]="e"*64
             successor_personal._require_a03_successor_no_possible_effect(r,project,_A03_SUCC_A10)
         self.assertTrue(checked)
+
+
+def test_owner_assumption_successor_replaces_only_exact_attested_predecessor():
+    candidate = SimpleNamespace(request_sha256=_A03_SUCC_A10, source_sha=_A03_SUCC_SOURCE_OLD)
+    prior = dict(_A03_SUCC_ORIGIN, successor_executor=_A03_SUCC_EXPECTED)
+    successor_run = dict(_A03_SUCC_RUN, source_sha="8"*40, source_digest="9"*64,
+                         instance="bb345678-1234-1234-1234-123456789abc")
+    expected_run = tuple(successor_run[key] for key in ("source_sha", "source_digest", "instance"))
+    old_hash = r.digest(_A03_SUCC_EXPECTED)
+    selected = dict(_A03_SUCC_PARAMS[_A03_SUCC_KIND], expected_successor_sha256=old_hash,
+                    original_m00_reservation_sha256="4"*64, assume_product="fold-flat-laundry-rack")
+    params = {_A03_SUCC_KIND: selected}
+    assert r._project_issue_config_selection(params, "INVALID")[1] == selected
+    for field, value in {"expected_successor_sha256": "bad", "original_m00_reservation_sha256": "bad",
+                         "assume_product": "second-product", "executor_source_sha": "a"*40}.items():
+        with TestCase().assertRaises(r.RuntimeHold):
+            r._project_issue_config_selection({_A03_SUCC_KIND: selected | {field: value}}, "INVALID")
+    with patch.object(ProductionPipelineOrchestrator, "discover_committed_a10_research",
+                      return_value=(candidate,)), patch.object(successor_personal,
+                      "_require_a03_successor_no_possible_effect") as no_effect:
+        project = ProtectedSuccessorPublisherTests().project(prior)
+        for old in (None, "5"*64):
+            with TestCase().assertRaisesRegex(successor_personal.Denied, "A03_BRAIN_SUCCESSOR_CONFLICT"):
+                successor_personal._a03_successor_from_protected_run(r, project, _A03_SUCC_A10,
+                                                                     successor_run, expected_successor=old)
+        no_effect.assert_not_called()
+        after = successor_personal._a03_successor_from_protected_run(
+            r, project, _A03_SUCC_A10, successor_run, expected_successor=old_hash)
+        no_effect.assert_called_once_with(r, project, _A03_SUCC_A10)
+        no_effect.side_effect = successor_personal.Denied("A03_BRAIN_SUCCESSOR_POSSIBLE_EFFECT")
+        with TestCase().assertRaisesRegex(successor_personal.Denied, "A03_BRAIN_SUCCESSOR_POSSIBLE_EFFECT"):
+            successor_personal._a03_successor_from_protected_run(
+                r, project, _A03_SUCC_A10, successor_run, expected_successor=old_hash)
+    updated = dict(prior, successor_executor=after)
+    assert not r._a03_protected_policy_reload(prior, updated)
+    assert not r._a03_protected_policy_reload(prior, updated, attested_successor_run=("stale",)*3)
+    assert r._a03_protected_policy_reload(prior, updated, attested_successor_run=expected_run)
+    raw = {"ui_delivery":{"keep":True}, r._PROJECT_WAKE:{"keep":"project"}, _A03_SUCC_KIND:prior,
+           "other":"kept"}
+    data = b"\xef\xbb\xbf"+json.dumps(raw, indent=2).encode()+b"\r\n"
+    with patch.object(r, "_validate_ui_delivery"), patch.object(r, "_runtime_config_contents"):
+        post, _ = r._project_issue_config_payload(raw, data, params, "2026-12-22T00:00:00Z",
+           config_path=Path("runtime.json"), repository_root=Path("."), a03_successor=after)
+        assert post.startswith(b"\xef\xbb\xbf") and post.endswith(b"\r\n")
+        assert json.loads(post.decode("utf-8-sig")) == dict(raw, **{_A03_SUCC_KIND: updated})
+        replay, _ = r._project_issue_config_payload(dict(raw, **{_A03_SUCC_KIND: updated}), post,
+           params, "2026-12-22T00:00:00Z",
+           config_path=Path("runtime.json"), repository_root=Path("."), a03_successor=after)
+        assert replay == post
+
+
+import pytest
+
+
+@pytest.mark.parametrize("mode", ["first", "ordinary-select", "foreign-outbox", "crash-before-config", "crash-before-settle", "crash-before-dispatch", "unapproved"])
+def test_owner_assumption_protected_publisher_preflight_and_exact_recovery(mode, tmp_path, monkeypatch):
+    """Actual config publisher + Production transaction, with only custody/IO shell fixtures."""
+    from contextlib import nullcontext
+    from ai_commerce.production_orchestration import LocalAuthorization
+    from ai_commerce.production_orchestration.contracts import OrchestrationError, canonical_bytes
+    from ai_commerce.production_orchestration.orchestrator import RESEARCH_REQUIRED_EFFECTS
+    from test_production_orchestration import _m00_mint_verified_research_observation, _m00_synthetic_research_payload
+
+    prod_dir, a10 = tmp_path / "prod", tmp_path / "A10"
+    a10.mkdir()
+    grant = LocalAuthorization(
+        journey_id="real01", cycle_id="real01", job_id="a10_a03_e2e_real_01",
+        source_sha=_A03_SUCC_SOURCE_OLD, authorization_ref="test-owner-scope",
+    )
+    prod = ProductionPipelineOrchestrator(state_dir=prod_dir, source_sha=grant.source_sha,
+                                          local_authorization=grant)
+    request = {"schema_version": "A10ResearchRequest.v1", "job_id": grant.job_id, "source_sha": grant.source_sha,
+               "objective": "Vietnam organic affiliate", "market": "VN", "locale": "vi-VN", "topic": None,
+               "as_of": "2026-12-14T00:00:00Z", "lookback_days": 30,
+               "allowed_effects": sorted(RESEARCH_REQUIRED_EFFECTS)}
+    req, _ = prod.register_a10_research_request(request=request, a10_state_dir=a10,
+                                                authorized_effects=RESEARCH_REQUIRED_EFFECTS)
+    reservation = "4" * 64
+    job = a10 / grant.job_id
+    job.mkdir(exist_ok=True)
+    (job / "research_request.json").write_bytes(canonical_bytes(request)+b"\n")
+    if mode in {"ordinary-select", "crash-before-config"}:
+        obs = _m00_mint_verified_research_observation(
+            monkeypatch, request_sha256=req, payload=_m00_synthetic_research_payload(), reservation_id=reservation,
+        )
+        if mode == "ordinary-select":
+            receipt, retry = prod.accept_a10_research_result(req, observation=obs)
+            assert not retry and receipt["outcome"] == "SELECT"
+
+    config = tmp_path / "runtime-config.json"
+    journal = tmp_path / "wake-journal.sqlite3"
+    journal.write_bytes(b"native custody fixture; opaque to config publisher")
+    prior = dict(_A03_SUCC_ORIGIN, successor_executor=dict(_A03_SUCC_EXPECTED, a10_request_sha256=req))
+    raw = {"ui_delivery": {}, r._PROJECT_WAKE: {"fixture": True},
+           r._PRODUCTION_RESEARCH_CONFIG: {"state_dir": str(prod_dir), "a10_state_dir": str(a10),
+                                          "authorization_ref": grant.authorization_ref},
+           _A03_SUCC_KIND: prior, "unrelated": "preserve"}
+    config.write_bytes(b"\xef\xbb\xbf"+json.dumps(raw, indent=2).encode()+b"\r\n")
+    run = dict(_A03_SUCC_RUN, source_sha="8"*40, source_digest="9"*64,
+               instance="bb345678-1234-1234-1234-123456789abc")
+    protected = {"Run": json.dumps(run, separators=(",", ":"))}
+    sid = "S-1-5-21-111"
+    selection = dict(_A03_SUCC_PARAMS[_A03_SUCC_KIND], bind_successor_a10_request_sha256=req,
+                     expected_successor_sha256=r.digest(prior["successor_executor"]),
+                     original_m00_reservation_sha256=reservation, assume_product="fold-flat-laundry-rack")
+    params = {_A03_SUCC_KIND: selection}
+    proof = {"comment_id": 17, "owner_id": r._HOSTOPS_OWNER_ID}
+    installs = []
+
+    def load(*_args, **_kwargs):
+        return SimpleNamespace(raw=json.loads(config.read_bytes().decode("utf-8-sig")),
+                               registration=SimpleNamespace(project_only=True, evidence_type="GITHUB_AUTHENTICATED"),
+                               project=SimpleNamespace(direct_project=True),
+                               journal=SimpleNamespace(path=journal))
+
+    def delta(_config, root, _owner, selected, approved, **scope):
+        snap = config.read_bytes()
+        p = load()
+        after, added = r._project_issue_config_payload(p.raw, snap, selected, approved,
+                              config_path=config, repository_root=root, **scope)
+        return p, snap, after, added
+
+    def install(_path, _root, _sid, after, authorize, *, authorize_prepare, **_kwargs):
+        authorize_prepare()
+        authorize()
+        config.write_bytes(after)
+        installs.append(after)
+
+    monkeypatch.setattr(successor_personal, "_acquire_supervisor_tick_slot", lambda _: nullcontext())
+    monkeypatch.setattr(r, "_supervisor_deployment_value", protected.get)
+    monkeypatch.setattr(r, "_store_supervisor_deployment_value", protected.__setitem__)
+    monkeypatch.setattr(successor_personal, "_parse_supervisor_intent",
+                        lambda data, **_: json.loads(data))
+    monkeypatch.setattr(r, "_project_issue_run_config_pin",
+                        lambda *_: r.digest([str(config), load().raw]))
+    monkeypatch.setattr(r, "_read_runtime_config", load)
+    monkeypatch.setattr(r, "_read_owned_json_snapshot", lambda *_: (load().raw, config.read_bytes()))
+    monkeypatch.setattr(r, "_private_identity", lambda _: sid)
+    monkeypatch.setattr(r, "_project_issue_config_delta", delta)
+    monkeypatch.setattr(r, "_validate_ui_delivery", lambda *_a, **_k: None)
+    monkeypatch.setattr(r, "_runtime_config_contents", lambda *_a, **_k: None)
+    monkeypatch.setattr(r, "_install_project_file", install)
+    monkeypatch.setattr(r, "_verify_project_issue_bindings", lambda *_a, **_k: None)
+    monkeypatch.setattr(successor_personal, "_require_a03_successor_no_possible_effect", lambda *_: None)
+    monkeypatch.setattr(successor_personal, "_owner_assumption_original",
+                        lambda *_: (prod, ("packet", "decision", "6"*64)))
+    original = config.read_bytes(), protected["Run"], journal.read_bytes()
+
+    def check_live(_run, run_bytes):
+        assert protected["Run"] == run_bytes
+
+    def publish(*, fresh):
+        current = protected["Run"]
+        return successor_personal._publish_project_issue_config(
+            r, tmp_path, ("owner", 1, sid), config, params, proof, "2026-12-22T00:00:00Z",
+            fresh=fresh, run=json.loads(current), raw_run=current, validate_live=check_live,
+        )
+
+    if mode == "foreign-outbox":
+        with prod._database() as db:
+            db.execute("INSERT INTO outbox(key,slot,completed,state) VALUES (?,?,?,?)",
+                       ("foreign-key", prod._base_slot(grant), "{}", "UNKNOWN"))
+    if mode in {"ordinary-select", "foreign-outbox", "unapproved"}:
+        reason = ("PROJECT_ISSUE_APPROVAL_UNVERIFIED" if mode == "unapproved"
+                  else "A10_OWNER_ASSUMPTION_DOWNSTREAM_OCCUPIED")
+        with pytest.raises((successor_personal.Denied, OrchestrationError), match=reason):
+            publish(fresh=(mode != "unapproved"))
+        assert (config.read_bytes(), protected["Run"], journal.read_bytes()) == original and not installs
+        return
+    if mode == "crash-before-config":
+        with monkeypatch.context() as cut:
+            def interrupt(_path, _root, _sid, _after, authorize, *, authorize_prepare, **_kwargs):
+                authorize_prepare()
+                authorize()
+                raise RuntimeError("after-claim-before-config")
+            cut.setattr(r, "_install_project_file", interrupt)
+            with pytest.raises(RuntimeError, match="after-claim-before-config"):
+                publish(fresh=True)
+        assert config.read_bytes() == original[0] and protected["Run"] != original[1] and not installs
+        assert owner_assumption_count(prod) == 1
+        evidence, retry = prod.accept_a10_research_result(req, observation=obs)
+        assert not retry and evidence["schema_version"] == "A10LateResearchObservedOnly.v1"
+        assert prod.inspect_a10_research(req) is None
+        with prod._read_database() as db:
+            key, = db.execute("SELECT key FROM outbox").fetchone()
+        with pytest.raises(OrchestrationError, match="A10_OWNER_ASSUMPTION_AUTHORITY"):
+            prod.dispatch_local(key)
+        assert prod.inspect_a03_brain_request(req) == ("NOT_OBSERVED", None)
+        assert publish(fresh=False) == "PROJECT_A03_BRAIN_SCOPE_CONFIGURED"
+    elif mode == "crash-before-dispatch":
+        with monkeypatch.context() as cut:
+            def interrupt(*_, **_kwargs):
+                raise RuntimeError("after-config-before-dispatch")
+            cut.setattr(prod, "_dispatch_owner_assumption", interrupt)
+            with pytest.raises(RuntimeError, match="after-config-before-dispatch"):
+                publish(fresh=True)
+        assert config.read_bytes() != original[0] and protected["Run"] != original[1] and len(installs) == 1
+        assert owner_assumption_count(prod) == 1
+        assert prod.inspect_a03_brain_request(req) == ("NOT_OBSERVED", None)
+        assert publish(fresh=False) == "PROJECT_A03_BRAIN_SCOPE_CONFIGURED"
+    elif mode == "crash-before-settle":
+        with monkeypatch.context() as cut:
+            def interrupt(*args, **kwargs):
+                install(*args, **kwargs)
+                raise RuntimeError("after-install-before-settle")
+            cut.setattr(r, "_install_project_file", interrupt)
+            with pytest.raises(RuntimeError, match="after-install-before-settle"):
+                publish(fresh=True)
+        assert config.read_bytes() != original[0] and "before" in json.loads(protected["Run"])["project_issue_config"]
+        assert owner_assumption_count(prod) == 1 and len(installs) == 1
+        assert prod.inspect_a03_brain_request(req) == ("NOT_OBSERVED", None)
+        assert publish(fresh=False) == "PROJECT_A03_BRAIN_SCOPE_CONFIGURED"
+    else:
+        assert publish(fresh=True) == "PROJECT_A03_BRAIN_SCOPE_CONFIGURED"
+    assert publish(fresh=False) == "PROJECT_A03_BRAIN_SCOPE_CONFIGURED"
+    assert len(installs) == 1 and owner_assumption_count(prod) == 1
+    assert journal.read_bytes() == original[2]
+    assert prod.inspect_a03_brain_request(req)[0] == "A03_BRAIN_REQUEST_READY"
+    assert prod.inspect_a10_research(req) is None
+
+
+def owner_assumption_count(prod):
+    with prod._read_database() as db:
+        n, = db.execute("SELECT COUNT(*) FROM journal WHERE kind='A10OwnerAssumptionSelected.v1'").fetchone()
+        out, = db.execute("SELECT COUNT(*) FROM outbox").fetchone()
+        assert out == n
+        return n

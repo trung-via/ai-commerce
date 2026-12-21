@@ -1185,6 +1185,7 @@ _SUPERVISOR_CHROME_PROBE_HOLDS = _SUPERVISOR_CHROME_HOLDS | _SUPERVISOR_DESKTOP_
     "ACTIVE_CHROME_OWNED_REQUIRED",
 } | _SUPERVISOR_WINDOWS_PROBE_FAILURES
 _SUPERVISOR_HOLDS = frozenset({
+    "A10_OWNER_ASSUMPTION_ORIGINAL_UNVERIFIED", "A10_OWNER_ASSUMPTION_INTAKE_UNVERIFIED",
     "PROTECTED_HOSTOPS_ONLY", "SOURCE_CUSTODY_UNVERIFIED", "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
     "LOCAL_CONFIG_REQUIRED", "LOCAL_CONFIG_INVALID", "LOCAL_CONFIG_OBSERVE_ONLY_REQUIRED",
     "LOCAL_CONFIG_STALE", "LOCAL_CONFIG_AMBIGUOUS", "LOCAL_CONFIG_USER_ENV_UNAVAILABLE",
@@ -4042,7 +4043,8 @@ def _acquire_supervisor_tick_slot(runtime):
         yield
 
 
-def _a03_successor_from_protected_run(runtime, project, requested_a10, run):
+def _a03_successor_from_protected_run(runtime, project, requested_a10, run, *, expected_successor=None,
+                                      allow_exact_recovery=False):
     """Derive one successor lane from authenticated existing owner/native custody."""
     from ai_commerce.production_orchestration import ProductionPipelineOrchestrator
 
@@ -4077,10 +4079,18 @@ def _a03_successor_from_protected_run(runtime, project, requested_a10, run):
                 "executor_source_sha": run["source_sha"], "executor_source_digest": run["source_digest"],
                 "executor_run_instance": run["instance"], "room_anchor_sha256": anchor.commitment}
     existing = policy.get("successor_executor")
-    if existing is not None:
-        if existing != selected:
+    if existing == selected:
+        if (expected_successor is not None and runtime.digest(existing) != expected_successor
+                and not allow_exact_recovery):
             deny("A03_BRAIN_SUCCESSOR_CONFLICT")
         return selected
+    if existing is not None:
+        if (expected_successor is None or runtime.digest(existing) != expected_successor
+                or any(existing.get(key) != selected[key] for key in
+                       ("origin_policy_sha256", "a10_request_sha256", "room_anchor_sha256"))):
+            deny("A03_BRAIN_SUCCESSOR_CONFLICT")
+    elif expected_successor is not None:
+        deny("A03_BRAIN_SUCCESSOR_CONFLICT")
     _require_a03_successor_no_possible_effect(runtime, project, requested_a10)
     return selected
 
@@ -4137,6 +4147,66 @@ def _require_a03_successor_no_possible_effect(runtime, project, a10_request_sha)
                      else "A03_BRAIN_SUCCESSOR_POSSIBLE_EFFECT")
 
 
+
+
+def _owner_assumption_original(runtime, project, request_sha256, expected_reservation):
+    """Resolve the original occupied M00 reservation; no readback or native mutation."""
+    from ai_commerce.production_orchestration import ProductionPipelineOrchestrator
+
+    failure = "A10_OWNER_ASSUMPTION_ORIGINAL_UNVERIFIED"
+    scope = project.raw.get(runtime._PRODUCTION_RESEARCH_CONFIG)
+    if type(scope) is not dict:
+        deny(failure)
+    journal = project.journal
+    with runtime._private_access(journal.path, journal.repository_root):
+        with journal.path.open("rb") as stream:
+            header = stream.read(20)
+        if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
+            deny(failure)
+        with journal._registered_snapshot(project.registration, project.principal) as (db, execution, decisions, continuity):
+            if db is None or not execution or not decisions or not continuity:
+                deny(failure)
+            schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='project_wakes'").fetchone()
+            if schema is None or schema[0] != runtime._PROJECT_WAKE_TABLE:
+                deny(failure)
+            matches = []
+            for decision_id, packet_id, chat_id, raw in db.execute(
+                    "SELECT decision_id, packet_id, chat_id, record FROM project_wakes"):
+                packet = journal._read_continuity_packet(db, packet_id)
+                if packet is None or packet.decision_id != decision_id:
+                    deny(failure)
+                if not runtime._is_a10_research_project_packet(packet):
+                    continue
+                preview = runtime._project_wake_preview(db, project.registration, packet)
+                if type(preview) is not dict or preview.get("request_sha256") != request_sha256:
+                    continue
+                saved = runtime._ProjectReservation.read(raw, chat_id)
+                if (saved.id_for(packet, saved.selection) != expected_reservation
+                        or saved.phase != "SEND_RESERVED" or saved._withdrawn_scope is not None
+                        or not saved.native_staging or not runtime._chrome_digest(saved.document)
+                        or not runtime._chrome_digest(saved.payload_sha256)
+                        or saved.cdp_target_id is None or saved.cdp_context_id is None
+                        or saved.cdp_frame_id is None or saved.cdp_loader_id is None
+                        or saved.browser is None or saved.turn_ref is not None or saved.chat_url is not None
+                        or saved.dot_target_sha256 != runtime.cdp_doorbell._OWNER_DOT_URL_SHA256
+                        or not runtime._a10_research_packet_matches_current_scope(
+                            db, project.registration, project, packet, preview)):
+                    deny(failure)
+                request = runtime._project_request(db, project.registration, packet, saved, mismatch_code=failure)
+                if runtime.bytes_digest(request.canonical_bytes) != saved.payload_sha256:
+                    deny(failure)
+                matches.append((packet.packet_id, decision_id, runtime.bytes_digest(raw.encode("utf-8"))))
+            if len(matches) != 1:
+                deny(failure)
+    opened = ProductionPipelineOrchestrator.open_committed_a10_research(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], request_sha256=request_sha256,
+    )
+    if opened is None or opened[1].job_id != "a10_a03_e2e_real_01":
+        deny(failure)
+    return opened[0], matches[0]
+
+
 def _publish_project_issue_config(runtime, root, owner, config, params, proof, approved, *, fresh,
                                   run, raw_run, validate_live):
     """Publish and reconcile one exact config delta without changing launch identity."""
@@ -4151,10 +4221,31 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                             if params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("enable") is True else {})
         successor_selected = params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get(
             "bind_successor_a10_request_sha256")
+        expected_successor = params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("expected_successor_sha256")
+        approval = runtime.digest([proof, params])
+        existing_publication = run.get("project_issue_config", {})
+        successor_options = {} if expected_successor is None else {
+            "expected_successor": expected_successor,
+            "allow_exact_recovery": existing_publication.get("approval") == approval,
+        }
         if successor_selected is not None:
             candidate = runtime._read_runtime_config(config, root, registration_only=True)
             room_publication = {"a03_successor": _a03_successor_from_protected_run(
-                runtime, candidate, successor_selected, run)}
+                runtime, candidate, successor_selected, run, **successor_options)}
+            if expected_successor is not None:
+                reservation = params[runtime._PRODUCTION_A03_BRAIN_CONFIG]["original_m00_reservation_sha256"]
+                _require_a03_successor_no_possible_effect(runtime, candidate, successor_selected)
+                prod, assumption_preflight = _owner_assumption_original(runtime, candidate, successor_selected, reservation)
+                selected = room_publication["a03_successor"]
+                native_run_sha = runtime.digest([
+                    selected["executor_source_sha"], selected["executor_source_digest"], selected["executor_run_instance"],
+                ])
+                assumption_binding = {
+                    "approval_sha256": approval, "native_run_sha256": native_run_sha,
+                    "reservation_id": reservation,
+                    "product": params[runtime._PRODUCTION_A03_BRAIN_CONFIG]["assume_product"],
+                }
+                prod._preflight_owner_assumption(successor_selected, **assumption_binding)
         project, before, after, added = runtime._project_issue_config_delta(
             config, root, owner, params, approved, **room_publication)
         journal = project.journal.path
@@ -4171,7 +4262,6 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
         journal_identity = read_journal_identity()
         key = "project_issue_config"
         update = run.get(key, {})
-        approval = runtime.digest([proof, params])
         before_sha, after_sha = runtime.bytes_digest(before), runtime.bytes_digest(after)
 
         def store_run(value):
@@ -4199,6 +4289,26 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                 [str(config), project.raw]):
             deny("LOCAL_CONFIG_CHANGED")
 
+        assumption_completed = None
+
+        def claim_assumption(expected_config):
+            nonlocal assumption_completed
+            def validate_assumption_custody():
+                recheck()
+                exact = runtime._read_runtime_config(config, root, registration_only=True)
+                if (runtime._read_owned_json_snapshot(config, root)[1] != expected_config
+                        or runtime._private_identity(config) != owner[2]):
+                    deny("LOCAL_CONFIG_CHANGED")
+                _require_a03_successor_no_possible_effect(runtime, exact, successor_selected)
+                _, again = _owner_assumption_original(runtime, exact, successor_selected, reservation)
+                if again != assumption_preflight:
+                    deny("A10_OWNER_ASSUMPTION_ORIGINAL_UNVERIFIED")
+            # PENDING only, before publishing an enabling successor. A crash
+            # after this CAS cannot let a late M00 claim the ordinary lane.
+            assumption_completed, _ = prod._record_owner_assumption(
+                successor_selected, revalidate=validate_assumption_custody, **assumption_binding,
+            )
+
         if before != after:
             launch_grant = params.keys() == {"standing_issue"} and run["comment"] == proof["comment_id"]
             if not (fresh or recovering or launch_grant):
@@ -4208,8 +4318,13 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                 runtime._verify_project_issue_bindings(project, added, approved)
                 if successor_selected is not None:
                     exact = runtime._read_runtime_config(config, root, registration_only=True)
-                    if _a03_successor_from_protected_run(runtime, exact, successor_selected, run) != room_publication["a03_successor"]:
+                    if _a03_successor_from_protected_run(runtime, exact, successor_selected, run, **successor_options) != room_publication["a03_successor"]:
                         deny("A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED")
+                    if expected_successor is not None:
+                        exact_prod, preflight_now = _owner_assumption_original(runtime, exact, successor_selected, reservation)
+                        if preflight_now != assumption_preflight:
+                            deny("A10_OWNER_ASSUMPTION_ORIGINAL_UNVERIFIED")
+                        exact_prod._preflight_owner_assumption(successor_selected, **assumption_binding)
                 if research_mode:
                     target_scope = json.loads(after.decode("utf-8-sig"))[runtime._PRODUCTION_RESEARCH_CONFIG]
                     runtime._preflight_project_a10_research(
@@ -4219,6 +4334,8 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                 if not recovering:
                     store_run({"before": before_sha, "after": after_sha, "approval": approval})
                 recheck()
+                if expected_successor is not None:
+                    claim_assumption(before)
 
             runtime._install_project_file(
                 config, root, owner[2], after, authorize,
@@ -4294,6 +4411,60 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
             recheck()
             if runtime._read_owned_json_snapshot(config, root)[1] != after:
                 deny("LOCAL_CONFIG_CHANGED")
+
+        if expected_successor is not None:
+            # One exact owner decision binds this original and refreshes the
+            # existing successor in the same protected config operation.
+            retained = update.get("approval") == approval and "sha256" in update
+            if not (fresh or recovering or retained):
+                deny("PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+            current = runtime._read_runtime_config(config, root, registration_only=True)
+            _require_a03_successor_no_possible_effect(runtime, current, successor_selected)
+            prod, original = _owner_assumption_original(runtime, current, successor_selected, reservation)
+            if original != assumption_preflight:
+                deny("A10_OWNER_ASSUMPTION_ORIGINAL_UNVERIFIED")
+            preexisting_claim = prod._preflight_owner_assumption(successor_selected, **assumption_binding)
+            if recovering or before != after:
+                # New writers can never publish a successor before the durable
+                # Production claim. A mismatched historical/partial image HOLDs.
+                if not preexisting_claim:
+                    deny("A10_OWNER_ASSUMPTION_INTAKE_UNVERIFIED")
+            elif not retained:
+                # When the successor is already current and the config bytes do
+                # not change, retain this distinct approval before claiming.
+                settle_approval()
+                recheck()
+            def validate_assumption():
+                recheck()
+                exact = runtime._read_runtime_config(config, root, registration_only=True)
+                observed = _parse_supervisor_intent(raw_run, require_instance=True)
+                if (observed is None or observed.get("project_issue_config", {}).get("approval") != approval
+                        or runtime._project_issue_run_config_pin(config, root, owner, observed) !=
+                           runtime.digest([str(config), exact.raw])
+                        or exact.raw.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("successor_executor") != selected):
+                    deny("A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED")
+                _require_a03_successor_no_possible_effect(runtime, exact, successor_selected)
+                _, again = _owner_assumption_original(runtime, exact, successor_selected, reservation)
+                if again != original:
+                    deny("A10_OWNER_ASSUMPTION_ORIGINAL_UNVERIFIED")
+
+            if assumption_completed is None:
+                # Reopen exact persisted PENDING/SUCCESS if already claimed;
+                # claim only in the safe no-config-change/authorised branch.
+                assumption_completed, _ = prod._record_owner_assumption(
+                    successor_selected, revalidate=validate_assumption, **assumption_binding,
+                )
+            validate_assumption()
+            dispatched = prod._dispatch_owner_assumption(
+                assumption_completed.spec.idempotency_key,
+                approval_sha256=approval, native_run_sha256=assumption_binding["native_run_sha256"],
+                revalidate=validate_assumption,
+            )
+            if dispatched.status != "SUCCESS":
+                deny("A10_OWNER_ASSUMPTION_INTAKE_UNVERIFIED")
+            if prod.inspect_a03_brain_request(successor_selected)[0] != "A03_BRAIN_REQUEST_READY":
+                deny("A10_OWNER_ASSUMPTION_INTAKE_UNVERIFIED")
+            validate_assumption()
         return runtime._PROJECT_ISSUE_CONFIG_CODES[next(iter(params))]
 
 

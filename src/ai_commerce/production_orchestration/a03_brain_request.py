@@ -38,6 +38,7 @@ class A03CreativeBrainRequest:
     intake_receipt_ref: str
     brief_sha256: str
     brief_bytes: bytes
+    selection_provenance: str | None = None
 
     @classmethod
     def from_intake(
@@ -60,13 +61,19 @@ class A03CreativeBrainRequest:
                 "A03_BRAIN_BRIEF_MISMATCH")
         brief = intake_brief(json.loads(brief_bytes))
         require(canonical_bytes(brief) == brief_bytes, "A03_BRAIN_BRIEF_NONCANONICAL")
+        assumed = spec.stage_id == "A10.OWNER_ASSUMPTION"
+        if assumed:
+            require(spec.provenance.evidence_type == "HUMAN_SUPPLIED"
+                    and brief.get("selection_provenance") == "OWNER_ASSUMPTION"
+                    and brief.get("factual_status") == "UNVERIFIED" and not brief.get("source_refs"),
+                    "A10_OWNER_ASSUMPTION_BRIEF")
         return cls(authorization.source_sha, authorization.journey_id, authorization.cycle_id,
                    authorization.job_id, receipt.sha256, receipt.receipt_ref, receipt.output_sha256,
-                   brief_bytes)
+                   brief_bytes, "OWNER_ASSUMPTION" if assumed else None)
 
     def to_dict(self) -> dict[str, Any]:
         brief = json.loads(self.brief_bytes)
-        return {
+        result = {
             "schema_version": "A03CreativeBrainRequest.v1",
             "source_sha": self.source_sha, "journey_id": self.journey_id, "cycle_id": self.cycle_id,
             "job_id": self.job_id, "attempt": 1, "correlation_id": "a03-intake:" + self.intake_receipt_sha256,
@@ -77,6 +84,12 @@ class A03CreativeBrainRequest:
             "max_response_bytes": self.MAX_RESPONSE_BYTES,
             "bounds": {"concept_count": 2, "max_revisions": 1, "stop_before": "A04"},
         }
+        if self.selection_provenance == "OWNER_ASSUMPTION":
+            require(brief.get("factual_status") == "UNVERIFIED" and not result["evidence_refs"],
+                    "A10_OWNER_ASSUMPTION_BRIEF")
+            result["selection_provenance"] = "OWNER_ASSUMPTION"
+            result["factual_status"] = "UNVERIFIED"
+        return result
 
     @property
     def request_bytes(self) -> bytes:
@@ -113,9 +126,7 @@ def discover_a03_brain_intakes(
         state_dir=state_dir, a10_state_dir=a10_state_dir, authorization_ref=authorization_ref,
         include_accepted=True, request_sha256=a10_request_sha256,
     ):
-        if (cand.source_sha != source_sha or cand.accepted_receipt is None
-                or research_instant(cand.request["as_of"]) < cutoff
-                or cand.accepted_receipt["outcome"] != "SELECT"):
+        if (cand.source_sha != source_sha or research_instant(cand.request["as_of"]) < cutoff):
             continue
         owner = ProductionPipelineOrchestrator(
             state_dir=state_dir, source_sha=source_sha, local_authorization=cand.grant,

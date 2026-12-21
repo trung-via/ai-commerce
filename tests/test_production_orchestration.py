@@ -4752,3 +4752,102 @@ def test_m05_replays_canonical_brief_for_both_valid_m00_receipt_formats(tmp_path
     assert owner.inspect_a10_downstream(req_sha, accepted, obs.assistant_bytes) == (
         "A03_INTAKE_VERIFIED", dispatch.event.receipt.sha256)
 
+
+
+@pytest.mark.parametrize("first", ["assumption", "m00", "failed-claim"])
+def test_real01_owner_assumption_one_slot_and_late_m00_is_only_evidence(tmp_path, monkeypatch, first):
+    from datetime import datetime as ReceiverTime
+    from ai_commerce.production_orchestration.orchestrator import RESEARCH_REQUIRED_EFFECTS
+    from ai_commerce.production_orchestration.a03_brain_request import discover_a03_brain_intakes
+
+    state = tmp_path / "prod"
+    a10 = tmp_path / "a10"
+    a10.mkdir()
+    grant = LocalAuthorization(journey_id="real01", cycle_id="real01", job_id="a10_a03_e2e_real_01",
+                               source_sha="a" * 40, authorization_ref="source-native-test")
+    owner = ProductionPipelineOrchestrator(state_dir=state, source_sha=grant.source_sha, local_authorization=grant)
+    request = {"schema_version": "A10ResearchRequest.v1", "job_id": grant.job_id,
+               "source_sha": grant.source_sha, "objective": "Vietnam affiliate", "market": "VN",
+               "locale": "vi-VN", "as_of": "2026-12-14T00:00:00Z", "lookback_days": 30, "topic": None,
+               "allowed_effects": sorted(RESEARCH_REQUIRED_EFFECTS)}
+    req, _ = owner.register_a10_research_request(
+        request=request, a10_state_dir=a10, authorized_effects=RESEARCH_REQUIRED_EFFECTS,
+    )
+    job = a10 / request["job_id"]
+    job.mkdir(exist_ok=True)
+    (job / "research_request.json").write_bytes(canonical_bytes(request) + b"\n")
+    reservation = "d" * 64
+    args = dict(approval_sha256="b" * 64, native_run_sha256="c" * 64, reservation_id=reservation,
+                product="fold-flat-laundry-rack", revalidate=lambda: None)
+    payload = _m00_synthetic_research_payload()
+    for source in payload["sources"]:
+        source.update(geo="VN", locale="vi-VN")
+    observation = _m00_mint_verified_research_observation(
+        monkeypatch, request_sha256=req, payload=payload, reservation_id=reservation,
+    )
+    if first == "m00":
+        monkeypatch.setattr(owner, "_research_receiver_now",
+                            lambda: ReceiverTime.fromisoformat("2026-12-14T14:00:00+00:00"))
+        receipt, duplicate = owner.accept_a10_research_result(req, observation=observation)
+        assert not duplicate and receipt["outcome"] == "SELECT"
+        with pytest.raises(OrchestrationError, match="A10_OWNER_ASSUMPTION_DOWNSTREAM_OCCUPIED"):
+            owner._record_owner_assumption(req, **args)
+        assert owner.inspect_a10_research(req) == (receipt, observation.assistant_bytes)
+        assert not owner.inspect_late_m00_observed_only(req, reservation_id=reservation)
+        # Prove the exact REAL-01 grant's ordinary M00->M05 outbox still
+        # resumes through the incumbent route, not just other job IDs.
+        ordinary, dispatch = owner.continue_a10_research(req)
+        assert ordinary["reason"] == "A03_BRIEF_CREATED" and dispatch.status == "SUCCESS"
+        recovered, = owner.resume_local()
+        assert recovered.status == "SUCCESS" and recovered.completed == dispatch.completed
+        return
+    if first == "failed-claim":
+        attempts = 0
+        def guard():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                raise OrchestrationError("SOURCE_DRIFT_TEST")
+        with pytest.raises(OrchestrationError, match="SOURCE_DRIFT_TEST"):
+            owner._record_owner_assumption(req, **(args | {"revalidate": guard}))
+        with owner._read_database() as db:
+            assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
+        assert owner.inspect_a03_brain_request(req) == ("WAIT_M00_RECEIPT", None)
+        return
+    complete, repeated = owner._record_owner_assumption(req, **args)
+    assert not repeated and owner._record_owner_assumption(req, **args) == (complete, True)
+    with pytest.raises(OrchestrationError, match="A10_OWNER_ASSUMPTION_CONFLICT"):
+        owner._record_owner_assumption(req, **(args | {"approval_sha256": "f" * 64}))
+    assert owner.inspect_a03_brain_request(req) == ("NOT_OBSERVED", None)
+    assert owner.resume_local() == ()
+    assert complete.spec.provenance.actor_ref == "ai_commerce.hostops_v3.personal:_publish_project_issue_config"
+    with pytest.raises(OrchestrationError, match="A10_OWNER_ASSUMPTION_AUTHORITY"):
+        owner.dispatch_local(complete.spec.idempotency_key)
+    with pytest.raises(OrchestrationError, match="A10_OWNER_ASSUMPTION_AUTHORITY"):
+        owner._dispatch_owner_assumption(
+            complete.spec.idempotency_key, approval_sha256=args["approval_sha256"],
+            native_run_sha256="0"*64, revalidate=lambda: pytest.fail("wrong Run must not invoke guard"),
+        )
+    assert owner._dispatch_owner_assumption(
+        complete.spec.idempotency_key, approval_sha256=args["approval_sha256"],
+        native_run_sha256=args["native_run_sha256"], revalidate=lambda: None,
+    ).status == "SUCCESS"
+    status, task = owner.inspect_a03_brain_request(req)
+    assert status == "A03_BRAIN_REQUEST_READY"
+    assert owner.resume_local() == ()
+    assert task.to_dict()["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert task.to_dict()["factual_status"] == "UNVERIFIED" and not task.to_dict()["evidence_refs"]
+    assert discover_a03_brain_intakes(
+        state_dir=state, a10_state_dir=a10, authorization_ref=grant.authorization_ref, source_sha=grant.source_sha,
+        request_not_before="2026-12-13T00:00:00Z", a10_request_sha256=req,
+    ) == ((req, task),)
+    sentinel, duplicate = owner.accept_a10_research_result(req, observation=observation)
+    assert not duplicate and sentinel == {"schema_version": "A10LateResearchObservedOnly.v1", "outcome": "SELECT"}
+    assert owner.accept_a10_research_result(req, observation=observation) == (sentinel, True)
+    assert owner.inspect_late_m00_observed_only(req, reservation_id=reservation)
+    assert not (job / "research_receipt.json").exists()
+    assert owner.inspect_a10_research(req) is None
+    assert owner.continue_a10_research(req)[0]["reason"] == "A10_OWNER_ASSUMPTION_SELECTED"
+    with owner._read_database() as db:
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM journal WHERE kind='A10LateResearchObservedOnly.v1'").fetchone()[0] == 1
