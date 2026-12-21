@@ -11764,8 +11764,15 @@ def _observe_a10_return(db, runtime: _RuntimeConfig, research: dict, diagnostic:
         reservation_id = saved.id_for(packet, saved.selection)
         result = dict(_a10_return_observation(saved.phase, decision_id=decision_id),
                       packet_id=packet_id, reservation_id=reservation_id)
-        if saved.selection.direct_project and diagnostic is not None and all(diagnostic[k] == v for k, v in zip(
-                _PROJECT_DIAGNOSTIC_BINDING, (decision_id, packet_id, reservation_id, saved.payload_sha256))):
+        binding = (decision_id, packet_id, reservation_id, saved.payload_sha256)
+        if saved.selection.direct_project:
+            if diagnostic is None or _project_wake_diagnostic_key(diagnostic) != binding:
+                diagnostic = _read_project_wake_diagnostic(
+                    runtime.journal.path, runtime.journal.repository_root, runtime.principal,
+                    time_ns() // 1_000_000, binding=binding,
+                )
+        if (saved.selection.direct_project and diagnostic is not None
+                and _project_wake_diagnostic_key(diagnostic) == binding):
             phases = diagnostic["phases"]
             # A later generic readback cannot supply the original send's reason.
             for name in ("NATIVE_SEND", "READBACK"):
@@ -14556,7 +14563,9 @@ def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, sa
 
 _PROJECT_DIAGNOSTIC_NAME = "project-wake-diagnostic.json"
 _PROJECT_DIAGNOSTIC_PRODUCER = "WakeHubProjectDiagnostic.v1"
-_PROJECT_DIAGNOSTIC_LIMIT = 4096
+_PROJECT_DIAGNOSTIC_LIMIT = 16384
+_PROJECT_DIAGNOSTIC_SNAPSHOT_LIMIT = 4096
+_PROJECT_DIAGNOSTIC_RETAINED = 2
 _PROJECT_DIAGNOSTIC_MAX_AGE_MS = 86_400_000
 _PROJECT_DIAGNOSTIC_DURATION_MS = 600_000
 _PROJECT_DIAGNOSTIC_BINDING = ("decision_id", "packet_id", "reservation_id", "payload_sha256")
@@ -14752,7 +14761,64 @@ def _project_wake_diagnostic_log(reason: str) -> None:
         pass  # Optional logging cannot affect delivery or the snapshot.
 
 
-def _read_project_wake_diagnostic(journal_path: Path, root: Path, principal: str, observed_at_ms: int) -> dict | None:
+def _project_wake_diagnostic_key(value: dict) -> tuple:
+    return tuple(value[key] for key in _PROJECT_DIAGNOSTIC_BINDING)
+
+
+def _project_wake_diagnostic_snapshots(value, now: int) -> tuple[dict, ...]:
+    """Extract only fresh, individually validated, uniquely bound projections."""
+    if type(value) is not dict:
+        return ()
+    head = {key: item for key, item in value.items() if key != "recent"}
+    recent = value.get("recent", [])
+    if type(recent) is not list or len(recent) > _PROJECT_DIAGNOSTIC_RETAINED:
+        recent = []
+    results = []
+    seen = set()
+    for entry in (head, *recent):
+        if (_valid_project_wake_diagnostic(entry, now)
+                and len(canonical_bytes(entry)) <= _PROJECT_DIAGNOSTIC_SNAPSHOT_LIMIT):
+            key = _project_wake_diagnostic_key(entry)
+            if key not in seen:
+                seen.add(key)
+                results.append(entry)
+    return tuple(results)
+
+
+def _project_wake_diagnostic_merge(prior, current: dict, now: int, *, readback: bool) -> dict:
+    retained = list(_project_wake_diagnostic_snapshots(prior, now))
+    key = _project_wake_diagnostic_key(current)
+    index = next((i for i, old in enumerate(retained) if _project_wake_diagnostic_key(old) == key), None)
+    head_has_attempt = bool(retained and (
+        retained[0]["agy"] is not None or retained[0]["phases"].keys() - {"READBACK"}
+    ))
+    if readback and retained and (index is not None or head_has_attempt):
+        if index is None:
+            retained.insert(1, current)
+        else:
+            # A readback may have been initialized before a newer observation.
+            # Merge only its own phases, never copy its old SEND projection back.
+            previous = retained[index]
+            phases = dict(previous["phases"])
+            for phase in ("READBACK", "TAB_CLOSE"):
+                entry, known = current["phases"].get(phase), phases.get(phase)
+                terminal = ("UI_TURN_OBSERVED",) if phase == "READBACK" else ("CLOSED",)
+                if entry is not None and (
+                    known is None or (entry["observed_at_ms"] > known["observed_at_ms"]
+                                      and (known["status"] not in terminal or entry["status"] in terminal))
+                ):
+                    phases[phase] = entry
+            retained[index] = dict(previous, phases=phases)
+    else:
+        if index is not None:
+            retained.pop(index)
+        retained.insert(0, current)
+    return dict(retained[0], **({"recent": retained[1:1 + _PROJECT_DIAGNOSTIC_RETAINED]}
+                                if len(retained) > 1 else {}))
+
+
+def _read_project_wake_diagnostic(journal_path: Path, root: Path, principal: str, observed_at_ms: int,
+                                  *, binding: tuple | None = None) -> dict | None:
     path = journal_path.with_name(_PROJECT_DIAGNOSTIC_NAME)
     absent = object()
     try:
@@ -14762,8 +14828,10 @@ def _read_project_wake_diagnostic(journal_path: Path, root: Path, principal: str
                 if value is absent:
                     _project_wake_diagnostic_log("READ_ABSENT")
                     return None
-                if _valid_project_wake_diagnostic(value, observed_at_ms) and _private_identity(path) == owner:
-                    return value
+                if _private_identity(path) == owner:
+                    for snapshot in _project_wake_diagnostic_snapshots(value, observed_at_ms):
+                        if binding is None or _project_wake_diagnostic_key(snapshot) == binding:
+                            return snapshot
                 _project_wake_diagnostic_log("READ_STALE_OR_INVALID")
             else:
                 _project_wake_diagnostic_log("READ_FAILED")
@@ -14785,27 +14853,31 @@ class _ProjectWakeDiagnostic:
             packet.decision_id, packet.packet_id, request.event_key, saved.payload_sha256,
         )))
         self.value = dict(binding, producer=_PROJECT_DIAGNOSTIC_PRODUCER, phases={}, agy=None)
-        self.publish_readback = True
+        self.readback = readback
         if readback:
-            previous = _read_project_wake_diagnostic(self.journal.path, self.journal.repository_root, self.owner,
-                                                     time_ns() // 1_000_000)
+            previous = _read_project_wake_diagnostic(
+                self.journal.path, self.journal.repository_root, self.owner,
+                time_ns() // 1_000_000, binding=_project_wake_diagnostic_key(binding),
+            )
             if previous is not None:
-                if all(previous[key] == expected for key, expected in binding.items()):
-                    self.value = previous
-                elif previous["agy"] is not None or previous["phases"].keys() - {"READBACK"}:
-                    self.publish_readback = False
+                self.value = previous
 
     def _publish(self, now: int) -> None:
-        if not self.publish_readback:
-            return
         path = self.journal.path.with_name(_PROJECT_DIAGNOSTIC_NAME)
-        if not _valid_project_wake_diagnostic(self.value, now):
+        if (not _valid_project_wake_diagnostic(self.value, now)
+                or len(canonical_bytes(self.value)) > _PROJECT_DIAGNOSTIC_SNAPSHOT_LIMIT):
             _project_wake_diagnostic_log("WRITE_INVALID")
             return
         with _private_access(path, self.journal.repository_root,
                              max_bytes=_PROJECT_DIAGNOSTIC_LIMIT) as (owner, files):
             if owner == self.owner:
-                files.write(self.value)
+                try:
+                    prior = files.read(default=None)
+                    if prior is not None and _private_identity(path) != owner:
+                        prior = None
+                except PrivateStateError:
+                    prior = None  # Never infer or retain evidence from an invalid optional file.
+                files.write(_project_wake_diagnostic_merge(prior, self.value, now, readback=self.readback))
             else:
                 _project_wake_diagnostic_log("WRITE_FAILED")
 
@@ -15409,6 +15481,8 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                     if staged == "DOT_INSERT_STAGED_EXACT_REFOCUSED": note("T06_INSERT_REFOCUSED")
                     note("T06_INSERTED")
                     button = await driver.await_native_button(doc, refs)
+                    if button is None:
+                        finish("PROJECT_SEND_READY_TIMEOUT")
                     _require(button is not None, "PROJECT_SEND_READY_TIMEOUT")
                     note("T07_SEND_ENABLED")
                     reserve_attempted = True
@@ -15521,7 +15595,7 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
 
 def _read_reserved_exact_dot(txn, packet, saved, request, dot_url, *, guard, browser, reply_binding,
                              persist_ref, account_id, a03_expected=None, room_scope=None,
-                             read_current_room=None):
+                             read_current_room=None, diagnostic=None):
     """Reconcile only the persisted target and original document; all effects denied."""
     from asyncio import run
     from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import OwnedDotDocument, open_original_dot_readback
@@ -15556,7 +15630,8 @@ def _read_reserved_exact_dot(txn, packet, saved, request, dot_url, *, guard, bro
             a03_expected=a03_expected, room_scope=room_scope, success_code=_UI_TURN_RECONCILED, persist_ref=pin_ref,
         )
 
-    async def existing():
+    async def existing(note):
+        note("T02_CDP_CONNECT_BEGIN")
         async with open_original_dot_readback(
             generation=browser[1], revalidate=custody, expected=original, prior_refs=saved.prior_refs,
             url=dot_url, target_sha256=saved.dot_target_sha256, message=request.canonical_bytes.decode("ascii"),
@@ -15565,13 +15640,21 @@ def _read_reserved_exact_dot(txn, packet, saved, request, dot_url, *, guard, bro
             read_a10=read_final if a03_expected is None else None,
             read_a03=read_final if a03_expected is not None else None,
         ) as (driver, document):
+            note("T02_CDP_CONNECTED")
             ref = saved.user_turn_ref
             # Even if _DOT_PROVE lost the USER, the typed assistant parser
             # can establish the same original-document USER in two exact reads.
             if a03_expected is not None:
                 return await driver.read_original_a03(document, ref)
             return await driver.read_original_a10(document, ref)
-    return run(existing())
+    if diagnostic is None:
+        return run(existing(lambda _: None))
+    with _project_wake_timing(request.event_key, "READBACK", diagnostic) as (note, finish):
+        outcome = run(existing(note))
+        # This reports the native observation returning, not an accepted USER
+        # or assistant receipt. The typed caller still resolves those.
+        finish("RETURNED")
+        return outcome
 
 
 def _cleanup_committed_exact_a10(txn, packet, sent, request, dot_url, *, guard, browser,
@@ -16353,6 +16436,7 @@ def _reconcile_project_a03_brain(
                 room_scope=room_scope,
                 read_current_room=(lambda: _a03_room_turn_scope(bound.policy, native_chrome, a10_request_sha256=bound.a10_request_sha256))
                 if room_scope is not None else None,
+                diagnostic=_ProjectWakeDiagnostic(txn, request, packet, saved, readback=True),
             )
             if observed.code != _UI_TURN_RECONCILED or observed.assistant_a03_brain is None:
                 return Result("UNKNOWN_EFFECT", observed.code, "LOCAL_PRODUCTION", replayed=True)
@@ -16514,7 +16598,7 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
                 outcome = _read_reserved_exact_dot(
                     txn, packet, saved, request, resolved_dot_url, guard=reconcile_guard, browser=browser,
                     reply_binding=(a10_preview["request_sha256"], request.event_key),
-                    persist_ref=persist_user_turn, account_id=saved.selection.account_id,
+                    persist_ref=persist_user_turn, account_id=saved.selection.account_id, diagnostic=diagnostic,
                 )
                 if (outcome.code != _UI_TURN_RECONCILED
                         or type(outcome.assistant_research) is not cdp_doorbell.DotAssistantObservation
