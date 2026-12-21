@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ai_commerce.a04_pulse_handoff.handoff import (
     A04PulseHandoffPacket,
@@ -79,6 +79,10 @@ from .contracts import (
     Provenance, RouteAuthorization, StageSpec, _CANONICAL_CHAT_URL_RE, _text,
     bytes_digest, canonical_bytes, digest, require, validate_local_correlation,
 )
+
+
+if TYPE_CHECKING:
+    from .a03_brain_request import A03CreativeBrainRequest
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -3860,6 +3864,40 @@ class ProductionPipelineOrchestrator:
 
     def inspect_a10_downstream(self, request_sha256: str, receipt: dict, raw: bytes) -> tuple[str, str | None]:
         """Read the original route's committed receipt without recovering or dispatching it."""
+        outcome, proof = self._inspect_a10_downstream_receipt(request_sha256, receipt, raw)
+        return outcome, proof.sha256 if proof is not None else None
+
+    def inspect_a03_brain_request(
+        self, request_sha256: str,
+    ) -> tuple[str, A03CreativeBrainRequest | None]:
+        """Rediscover one exact read-only A03 obligation from original A10 custody.
+
+        The durable SUCCESS/outbox row is the discovery anchor, not a second
+        task ledger. Existing WakeHub owns reservation and all send recovery.
+        """
+        from .a03_brain_request import A03CreativeBrainRequest
+
+        original = self.inspect_a10_research(request_sha256)
+        if original is None:
+            return "WAIT_M00_RECEIPT", None
+        outcome, proof = self._inspect_a10_downstream_receipt(request_sha256, *original)
+        if proof is None:
+            return outcome, None
+        grant = self._grant()
+        artifact = local_path(self._state_dir / "creative" / "briefs" / (proof.output_sha256 + ".json"))
+        require(proof.artifact_ref is not None and local_path(proof.artifact_ref) == artifact,
+                "A03_INTAKE_ARTIFACT_MISMATCH")
+        if artifact.stat().st_size > MAX_A03_BRIEF_BYTES:
+            return "A03_BRAIN_REQUEST_TOO_LARGE", None
+        brief_bytes = read_local(artifact, limit=MAX_A03_BRIEF_BYTES)
+        return "A03_BRAIN_REQUEST_READY", A03CreativeBrainRequest.from_intake(
+            authorization=grant, receipt=proof, brief_bytes=brief_bytes,
+        )
+
+    def _inspect_a10_downstream_receipt(
+        self, request_sha256: str, receipt: dict, raw: bytes,
+    ) -> tuple[str, ProductionStageReceipt | None]:
+        """Reopen the same committed receipt; never dispatch or repair state."""
         grant = self._grant()
         require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
         pair = self._load_committed_a10_research_pair(request_sha256)
@@ -3905,7 +3943,7 @@ class ProductionPipelineOrchestrator:
                                  (row["key"], proof.schema_version)).fetchall()
             require(len(records) == 1 and json.loads(records[0]["body"]) == proof.to_dict(),
                     "DISPATCH_RECEIPT_BINDING")
-            return "A03_INTAKE_VERIFIED", proof.sha256
+            return "A03_INTAKE_VERIFIED", proof
 
     @staticmethod
     def _write_immutable_bytes(path: Path, raw: bytes, *, limit: int) -> None:

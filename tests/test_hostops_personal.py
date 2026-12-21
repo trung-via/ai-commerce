@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "0498aec289cc075cc4090223aec1e3fe32f1b1b7")
+        self.assertEqual(workflow, "7abff0870aaef81f4a850dc06fd9db259e1ff086")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -8944,7 +8944,7 @@ $out | ConvertTo-Json -Compress
         return journal
 
     def publish_issue_config_fixture(self, path, root, sid, payload, authorize, *, authorize_prepare,
-                                     expected_issue_config_predecessor):
+                                     expected_issue_config_predecessor, owner_room_source_sha=None):
         runtime = self.runtime
         self.assertEqual(self.held, {runtime._SUPERVISOR_DEPLOY_MUTEX, runtime._SUPERVISOR_TICK_MUTEX})
         self.assertEqual((path, root, sid), (self.config, self.workspace, self.owner[2]))
@@ -8953,6 +8953,10 @@ $out | ConvertTo-Json -Compress
         predecessor, params, approved = expected_issue_config_predecessor
         self.assertEqual(params, self.issue_params)
         self.assertEqual(approved, self.approval["comment"]["created_at"])
+        if params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("enable") is True:
+            self.assertEqual(owner_room_source_sha, json.loads(self.values["Run"])["source_sha"])
+        else:
+            self.assertIsNone(owner_room_source_sha)
         authorize_prepare()
         authorize()
         self.assertEqual(path.read_bytes(), predecessor)
@@ -9362,6 +9366,46 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_not_called()
         self.launch.assert_not_called()
         return receipt
+
+    def test_a03_room_policy_native_config_route_keeps_existing_supervisor(self):
+        journal, _ = self.select_project_production_research()
+        self.assertEqual(self.dispatch()["code"], "PROJECT_A10_RESEARCH_REGISTERED")
+        runtime = self.runtime
+        anchor = runtime.cdp_doorbell.A03OwnerRoomAnchor(runtime.cdp_doorbell._OWNER_DOT_URL_SHA256,
+            "Sentinel_" + "1" * 32, "2" * 64, "3" * 64)
+        original = self.config.read_bytes(), journal.read_bytes()
+        original_run = json.loads(self.values["Run"])
+        self.issue_params = {runtime._PRODUCTION_A03_BRAIN_CONFIG: {
+            "repository_id": 1435558901, "owner_id": 301941572, "enable": True,
+        }}
+        self.approval["issue"]["body"] = event("write", self.op, self.issue_params)["issue"]["body"]
+        self.approval["comment"]["id"] += 1
+        self.publish_delta.reset_mock()
+        self.stop_effect.reset_mock(); self.launch.reset_mock()
+        with patch.object(runtime, "_a03_owner_room_journal_anchor", return_value=anchor):
+            receipt = self.dispatch()
+        self.assertEqual((receipt["status"], receipt["code"]), ("OBSERVED", "PROJECT_A03_BRAIN_SCOPE_CONFIGURED"))
+        self.assertFalse(receipt["wake_sent"])
+        self.assertFalse(receipt["exact_chat_verified"])
+        policy = json.loads(self.config.read_bytes())[runtime._PRODUCTION_A03_BRAIN_CONFIG]
+        self.assertEqual(policy["owner_room"], asdict(anchor))
+        self.assertEqual(policy["source_sha"], original_run["source_sha"])
+        self.assertEqual(journal.read_bytes(), original[1])
+        current_run = json.loads(self.values["Run"])
+        self.assertEqual({k:v for k,v in original_run.items() if k != "project_issue_config"},
+                         {k:v for k,v in current_run.items() if k != "project_issue_config"})
+        self.publish_delta.assert_called_once()
+        self.stop_effect.assert_not_called()
+        self.launch.assert_not_called()
+        # Revoke by the same protected publication route, without a room rebind or a wake.
+        self.issue_params[runtime._PRODUCTION_A03_BRAIN_CONFIG]["enable"] = False
+        self.approval["issue"]["body"] = event("write", self.op, self.issue_params)["issue"]["body"]
+        self.approval["comment"]["id"] += 1
+        with patch.object(runtime, "_a03_owner_room_journal_anchor", side_effect=AssertionError("no new anchor")):
+            self.assertEqual(self.dispatch()["code"], "PROJECT_A03_BRAIN_SCOPE_CONFIGURED")
+        self.assertEqual(self.config.read_bytes(), original[0])
+        self.assertEqual(journal.read_bytes(), original[1])
+        self.stop_effect.assert_not_called(); self.launch.assert_not_called()
 
     def test_live_project_production_research_waits_for_tick_before_registration(self):
         from ai_commerce.opportunity.bridge import cli

@@ -1,0 +1,27 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "a03-brain-aggregate",
+  "sources": [
+    "src/ai_commerce/creative/brain_aggregate.py",
+    "src/ai_commerce/production_orchestration/a03_brain_acceptance.py",
+    "src/ai_commerce/production_orchestration/a03_brain_request.py",
+    "src/ai_commerce/wakehub_runtime/a03_reader_bootstrap.py"
+  ],
+  "tests": [
+    "tests/test_a03_brain_aggregate.py",
+    "tests/test_a03_brain_dot_observation.py",
+    "tests/test_a03_brain_acceptance.py",
+    "tests/test_a03_brain_request.py"
+  ],
+  "acs": [
+    "CREATIVE.A03.one-witness-separate-logical-r2-r3",
+    "PRODUCTION.A03.brain-request-intake"
+  ],
+  "consumers": [
+    "src/ai_commerce/remote/cdp_doorbell.py",
+    "src/ai_commerce/wakehub_runtime/runner.py",
+    "src/ai_commerce/wakehub_runtime/__main__.py",
+    "src/ai_commerce/production_orchestration/orchestrator.py"
+  ],
+  "contracts": []
+}

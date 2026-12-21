@@ -5969,6 +5969,189 @@ def test_dot_target_url_validation_and_open_tab_resolution(monkeypatch):
     ) == (None, "DOT_TARGET_UNVERIFIED")
 
 
+@pytest.mark.parametrize("room_mode", [False, True, "witness", "commitment"])
+@pytest.mark.parametrize("case", ["ready", "account-drift", "clock-drift", "target-drift",
+                                          "missing", "duplicate", "bad-ref", "revoked"])
+def test_a03_open_dot_owner_account_observation_is_read_only(monkeypatch, case, room_mode):
+    url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", hashlib.sha256(url.encode()).hexdigest())
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    ref = "Sentinel_" + "1" * 32
+    calls, observations = [], []
+    page = SimpleNamespace(url=url, target="1" * 32)
+    def forbidden(*_a, **_k):
+        pytest.fail("read-only account probe must not mutate a tab")
+    def evaluate(script, args=None):
+        calls.append(script)
+        if script == doorbell._DOCUMENT_CLOCK:
+            return 101 if case == "clock-drift" and observations else 100
+        assert script == (doorbell._A03_DOT_OWNER_ROOM_TEXT if room_mode == "commitment" else
+                          doorbell._A03_DOT_OWNER_ROOM if room_mode else doorbell._A03_DOT_OWNER_ACCOUNT)
+        assert args["ownerUserRef"] == ref and args["url"] == url
+        if room_mode == "commitment":
+            assert "text" not in args
+        elif room_mode:
+            assert args["text"] == "đã mở"
+        observations.append(True)
+        if case == "target-drift":
+            page.target = "2" * 32
+        if room_mode == "commitment":
+            return "changed" if case == "account-drift" and len(observations) == 2 else "đã mở"
+        if room_mode:
+            return not (case == "account-drift" and len(observations) == 2)
+        return "other-account" if case == "account-drift" and len(observations) == 2 else "owner-account"
+    page.evaluate, page.goto, page.close = evaluate, forbidden, forbidden
+    pages = [] if case == "missing" else [page]
+    if case == "duplicate":
+        pages.append(SimpleNamespace(url=url, target="3" * 32))
+    def cdp_session(p):
+        return SimpleNamespace(send=lambda _method: {"targetInfo": {"type": "page", "targetId": p.target,
+            "browserContextId": "a" * 32, "url": p.url}}, detach=lambda: None)
+    context = SimpleNamespace(pages=pages, new_cdp_session=cdp_session)
+    browser = SimpleNamespace(contexts=[context])
+    def revalidate():
+        if case == "revoked" and observations:
+            raise ValueError("OWNER_REVOKED")
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
+    binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
+    common = dict(binding=binding, owner_user_ref=ref if case != "bad-ref" else "arbitrary",
+                  revalidate=revalidate, browser=browser)
+    if room_mode == "commitment":
+        observed, code = adapter.observe_open_dot_owner_room_commitment(
+            **common, owner_body_sha256=hashlib.sha256("đã mở".encode()).hexdigest(),
+            native_run_sha256="f" * 64, source_sha="e" * 40,
+        )
+    elif room_mode == "witness":
+        observed, code = adapter.observe_open_dot_owner_room_witness(
+            **common, expected_owner_text="đã mở", native_run_sha256="f" * 64, source_sha="e" * 40,
+        )
+    elif room_mode:
+        observed, code = adapter.observe_open_dot_owner_room(**common, expected_owner_text="đã mở")
+    else:
+        observed, code = adapter.observe_open_dot_owner_account(**common)
+    if case == "ready":
+        if room_mode in ("witness", "commitment"):
+            assert type(observed) is doorbell.A03OwnerRoomWitness
+            assert code == "OWNER_ROOM_WITNESSED" and observed.verified_by_doorbell
+            assert observed.target_sha256 == doorbell._OWNER_DOT_URL_SHA256
+            assert observed.document_sha256 == hashlib.sha256(
+                f"{'a' * 32}:{'1' * 32}:{float(100).hex()}".encode("ascii")
+            ).hexdigest()
+            assert observed.owner_body_sha256 == hashlib.sha256("đã mở".encode()).hexdigest()
+            assert observed.owner_user_ref == ref and observed.native_run_sha256 == "f" * 64
+            assert observed.source_sha == "e" * 40
+            copied = replace(observed)
+            assert copied.commitment == observed.commitment and not copied.verified_by_doorbell
+            for field, alternate in dict(target_sha256="8" * 64, document_sha256="8" * 64,
+                                         native_run_sha256="8" * 64, source_sha="8" * 40,
+                                         owner_user_ref="Sentinel_" + "8" * 32, owner_body_sha256="8" * 64).items():
+                assert replace(observed, **{field: alternate}).commitment != observed.commitment
+                with pytest.raises(ValueError, match="A03_BRAIN_OWNER_ROOM_UNPROVEN"):
+                    replace(observed, **{field: "bad"})
+        else:
+            assert (observed, code) == ((True, "OWNER_ROOM_WITNESSED") if room_mode else ("owner-account", "READY"))
+        assert len(observations) == 2
+        if room_mode == "commitment":
+            for wrong in ("0" * 64, "not-a-digest", None):
+                rejected, why = adapter.observe_open_dot_owner_room_commitment(
+                    **common, owner_body_sha256=wrong,
+                    native_run_sha256="f" * 64, source_sha="e" * 40,
+                )
+                assert rejected is None and why == "A03_BRAIN_OWNER_ROOM_UNPROVEN"
+            assert len(observations) == 4  # malformed digests never reach the DOM
+    else:
+        assert observed is (False if room_mode is True else None) and code not in ("READY", "OWNER_ROOM_WITNESSED")
+        if case in ("missing", "duplicate", "bad-ref"):
+            assert not calls
+
+
+@pytest.mark.parametrize("case", ["ready", "wrong-body", "changed-body", "literal-account", "missing-page",
+                                  "wrong-document", "target-drift", "clock-drift", "route-drift", "revoked",
+                                  "foreign-context", "wrong-binding"])
+def test_a03_owned_room_anchor_reproves_only_exact_owned_destination(monkeypatch, case):
+    url = f"https://chatgpt.com/dots/{'a' * 64}~{'b' * 32}"
+    target_hash = hashlib.sha256(url.encode()).hexdigest()
+    body_hash = hashlib.sha256("đã mở".encode()).hexdigest()
+    monkeypatch.setattr(doorbell, "_OWNER_DOT_URL_SHA256", target_hash)
+    monkeypatch.setattr(doorbell, "_is_windows", lambda: True)
+    ref = "Sentinel_" + "1" * 32
+    adapter = LocalChromeDoorbellAdapter(allow_submit=True, send_only=True)
+    binding = replace(BIND, route_id="decision-project", generation=1,
+                      chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
+    checks = []
+    def forbidden(*args, **kwargs):
+        pytest.fail("read-only room proof must not operate a tab")
+    def page_of(target, clock, read):
+        page = SimpleNamespace(url=url, target=target, clock=clock, goto=forbidden, close=forbidden)
+        def evaluate(script, args=None):
+            if script == doorbell._DOCUMENT_CLOCK:
+                return page.clock
+            assert script == doorbell._A03_DOT_OWNER_ROOM_TEXT and args["ownerUserRef"] == ref
+            assert "text" not in args
+            return read(page)
+        page.evaluate = evaluate
+        return page
+    def cdp_session(page):
+        return SimpleNamespace(send=lambda _: {"targetInfo": {"type": "page", "targetId": page.target,
+            "browserContextId": "a"*32, "url": page.url}}, detach=lambda: None)
+    original = page_of("1"*32, 100, lambda _: "đã mở")
+    context = SimpleNamespace(pages=[original], new_cdp_session=cdp_session)
+    browser = SimpleNamespace(contexts=[context])
+    enroll, code = adapter.observe_open_dot_owner_room_commitment(
+        binding=binding, owner_user_ref=ref, owner_body_sha256=body_hash,
+        native_run_sha256="f"*64, source_sha="e"*40, revalidate=lambda: None, browser=browser,
+    )
+    assert code == "OWNER_ROOM_WITNESSED"
+    anchor = doorbell.A03OwnerRoomAnchor.from_witness(enroll, native_run_sha256="f"*64,
+        source_sha="e"*40, document_sha256=enroll.document_sha256)
+    assert anchor.enrollment_witness_sha256 == enroll.commitment
+    with pytest.raises(ValueError, match="A03_BRAIN_OWNER_ROOM_UNPROVEN"):
+        doorbell.A03OwnerRoomAnchor.from_witness(replace(enroll), native_run_sha256="f"*64,
+            source_sha="e"*40, document_sha256=enroll.document_sha256)
+    for key, value in (("native_run_sha256", "9"*64), ("source_sha", "9"*40), ("document_sha256", "9"*64)):
+        scope = dict(native_run_sha256="f"*64, source_sha="e"*40, document_sha256=enroll.document_sha256)
+        scope[key] = value
+        with pytest.raises(ValueError):
+            doorbell.A03OwnerRoomAnchor.from_witness(enroll, **scope)
+    assert not hasattr(anchor, "account_id")
+    assert replace(anchor, enrollment_witness_sha256="9"*64).commitment != anchor.commitment
+    # Same URL still visible in the old tab, but never used to witness the new one.
+    original.evaluate = forbidden
+    def read_fresh(page):
+        checks.append(True)
+        if case == "target-drift": page.target = "3"*32
+        if case == "clock-drift": page.clock += 1
+        if case == "route-drift": page.url = url + "/wrong"
+        if case == "foreign-context": browser.contexts = [SimpleNamespace(pages=[page])]
+        if case == "literal-account": return None  # actual JS exercises this separately
+        if case == "wrong-body" or (case == "changed-body" and len(checks) > 1): return "wrong"
+        return "đã mở"
+    fresh = page_of("2"*32, 101, read_fresh)
+    if case != "missing-page": context.pages.append(fresh)
+    document = hashlib.sha256(f"{'a'*32}:{'2'*32}:{float(101).hex()}".encode("ascii")).hexdigest()
+    tab = doorbell._FreshProjectTab("a"*32, "2"*32, "0"*64 if case == "wrong-document" else document, fresh, url)
+    def revalidate():
+        if case == "revoked" and checks: raise ValueError("OWNER_REVOKED")
+    observed, code = adapter._observe_owned_dot_owner_room_commitment(
+        binding=replace(binding, generation=0) if case == "wrong-binding" else binding,
+        browser=browser, tab=tab, anchor=anchor, native_run_sha256="d"*64, source_sha="c"*40,
+        revalidate=revalidate,
+    )
+    fresh_scope = dict(native_run_sha256="d"*64, source_sha="c"*40, document_sha256=document)
+    assert not anchor.matches(enroll, **fresh_scope)  # old live witness is not proof of a new document
+    if case == "ready":
+        assert code == "OWNER_ROOM_WITNESSED" and anchor.matches(observed, **fresh_scope)
+        assert len(checks) == 2 and not anchor.matches(replace(observed), **fresh_scope)
+        assert not replace(anchor, owner_body_sha256="0"*64).matches(observed, **fresh_scope)
+        for field in fresh_scope:
+            changed = dict(fresh_scope); changed[field] = "0" * (40 if field == "source_sha" else 64)
+            assert not anchor.matches(observed, **changed)
+    else:
+        assert observed is None and code == "A03_BRAIN_OWNER_ROOM_UNPROVEN"
+        if case in ("wrong-binding", "missing-page", "wrong-document"):
+            assert not checks
+
+
 def _run_dot_real_dom(program, **fixture):
     """Execute production Dot JS scripts against a real tree-structured DOM harness in Node."""
     import json
@@ -7030,6 +7213,49 @@ assertEq(refsFn(args), false, 'inventory cap fails refs closed');
 assertEq(prove(args), false, 'inventory cap fails prove closed');
 dom.messageList.removeChild(overflowGroup);
 
+// W4 observer is strictly read-only and needs the exact historical owner row.
+dom = buildDotTree();
+const historical = '71'.repeat(16);
+const historicalArgs = {...args, ownerUserRef: `Sentinel_${historical}`};
+const historicRow = makeRow({fullId: makeFullId(historical), isSelf: true, textNodes: [txt('đã mở')]});
+const marker = el('div', {'data-account-id':'owner-native-account'});
+dom.messageList.appendChild(historicRow.row);
+const observeOwner = eval(input.ownerAccount);
+const observeRoom = eval(input.ownerRoom);
+const observeRoomText = eval(input.ownerRoomText);
+const roomArgs = {...historicalArgs, text: 'đã mở'};
+assertEq(observeOwner(historicalArgs), null, 'missing account marker fails');
+assertEq(observeRoom(roomArgs), true, 'exact self row and owner text prove room, not login ID');
+assertEq(observeRoomText(historicalArgs), 'đã mở', 'read exact room body for hash-only comparison');
+assertEq(observeRoomText({...historicalArgs, ownerUserRef:'Sentinel_'+'72'.repeat(16)}), null, 'wrong ref fails hash-only proof');
+assertEq(observeRoom({...roomArgs, text:'other'}), false, 'wrong text cannot prove owner room');
+assertEq(observeRoom({...roomArgs, ownerUserRef:'Sentinel_' + '72'.repeat(16)}), false, 'wrong ref fails room proof');
+assertEq(observeRoom({...roomArgs, documentClock: args.documentClock + 1}), false, 'document drift fails room proof');
+historicRow.row.style.opacity = '0';
+assertEq(observeRoom(roomArgs), false, 'hidden owner row fails room proof');
+assertEq(observeRoomText(historicalArgs), null, 'hidden owner row fails hash-only proof');
+historicRow.row.style.opacity = '1';
+body.appendChild(marker);
+assertEq(observeRoom(roomArgs), false, 'available account marker cannot be downgraded');
+assertEq(observeRoomText(historicalArgs), null, 'literal account marker blocks hash-only proof');
+assertEq(observeOwner(historicalArgs), 'owner-native-account', 'exact historical owner and one account');
+assertEq(observeOwner({...historicalArgs, ownerUserRef:'Sentinel_' + '72'.repeat(16)}), null, 'wrong ref fails');
+assertEq(observeOwner({...historicalArgs, documentClock: args.documentClock + 1}), null, 'document drift fails');
+const duplicateMarker = el('div', {'data-account-id':'owner-native-account'});
+body.appendChild(duplicateMarker);
+assertEq(observeOwner(historicalArgs), null, 'duplicate marker fails');
+body.removeChild(duplicateMarker);
+const duplicateHistoric = makeRow({fullId: makeFullId(historical), isSelf:true});
+dom.messageList.appendChild(duplicateHistoric.row);
+assertEq(observeOwner(historicalArgs), null, 'duplicate historical witness fails');
+dom.messageList.removeChild(duplicateHistoric.row);
+dom.messageList.removeChild(historicRow.row);
+const foreignRow = makeRow({fullId:makeFullId(historical), isSelf:false, dotMessage:true});
+dom.messageList.appendChild(foreignRow.row);
+assertEq(observeOwner(historicalArgs), null, 'foreign/assistant historical witness fails');
+body.removeChild(marker);
+assertEq(observeRoom(roomArgs), false, 'foreign/assistant row does not prove room');
+
 // 10. Non-Dot Project / AGY scripts remain strictly isolated from Dot structure & args.
 assertEq(projCheck(args), 'SURFACE_UNPROVEN', 'Project check rejects Dot 2-main non-form DOM');
 assertEq(projProve(args), false, 'Project prove rejects Dot DOM');
@@ -7062,6 +7288,9 @@ location.href = prevUrl;
         nativeButtonCurrent=doorbell._DOT_NATIVE_BUTTON_CURRENT,
         nativeStatus=doorbell._DOT_NATIVE_READY_STATUS,
         prove=doorbell._DOT_PROVE,
+        ownerAccount=doorbell._A03_DOT_OWNER_ACCOUNT,
+        ownerRoom=doorbell._A03_DOT_OWNER_ROOM,
+        ownerRoomText=doorbell._A03_DOT_OWNER_ROOM_TEXT,
         projCheck=doorbell._CHECK,
         projInsert=doorbell._INSERT,
         projReady=doorbell._READY,
@@ -7086,6 +7315,9 @@ location.href = prevUrl;
 @pytest.mark.parametrize("case", [
     "ok", "training-send-ok", "training-send-missing-witness", "training-send-wrong-route",
     "training-send-stale-generation", "training-send-missing-account", "training-send-payload-drift",
+    "a03-send-ok", "a03-send-missing-witness", "a03-send-wrong-route",
+    "a03-send-stale-generation", "a03-send-missing-account", "a03-send-payload-drift",
+    "a03-send-mixed-type", "a03-send-wrong-manifest",
     "ok-refocused", "prior-ref-only", "synthetic-ref", "ambiguous-turn", "ref-drift-between-polls",
     "non-contiguous-polls", "redirect", "login", "draft", "duplicate-prior-refs",
     "drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "invalid-recheck-refs",
@@ -7331,20 +7563,30 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     binding = replace(BIND, chat_url=f"https://chatgpt.com/g/{doorbell._OWNER_PROJECT_ID}/project")
     message = "[AI COMMERCE PROJECT DECISION WAKE]\n{\"decision_id\":\"1\"}\nNotify Dot"
     training = case.startswith("training-send-")
+    a03 = case.startswith("a03-send-")
     outbound = {}
     training_witnesses = []
     if training:
         request, message, _ = _training_dot_fixture()
         outbound = {"training_send": request, "account_id": "acct-owner-1"}
         binding = replace(binding, route_id="decision-project", generation=1)
+    if a03:
+        request = doorbell.A03BrainDotReturn("1" * 64, "2" * 64, "r2-r3:journey-1")
+        message = request.manifest() + "\nExact authorized A03 task fixture"
+        outbound = {"a03_brain_send": request, "account_id": "acct-owner-1"}
+        binding = replace(binding, route_id="decision-project", generation=1)
+    if case == "a03-send-mixed-type":
+        outbound["training_send"] = _training_dot_fixture()[0]
+    if case == "a03-send-wrong-manifest":
+        message = message.replace(request.correlation_id, "other:correlation")
     payload_sha = hashlib.sha256(message.encode("ascii")).hexdigest()
-    if case == "training-send-wrong-route":
+    if case in {"training-send-wrong-route", "a03-send-wrong-route"}:
         binding = replace(binding, route_id="legacy")
-    if case == "training-send-stale-generation":
+    if case in {"training-send-stale-generation", "a03-send-stale-generation"}:
         binding = replace(binding, generation=0)
-    if case == "training-send-missing-account":
+    if case in {"training-send-missing-account", "a03-send-missing-account"}:
         outbound["account_id"] = None
-    if case == "training-send-payload-drift":
+    if case in {"training-send-payload-drift", "a03-send-payload-drift"}:
         payload_sha = "0" * 64
     surfaces = []
     fresh_tabs = []
@@ -7370,6 +7612,12 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         "training-send-stale-generation": "PROJECT_TARGET_UNVERIFIED",
         "training-send-missing-account": "TRAINING_DOT_REQUEST_INVALID",
         "training-send-payload-drift": "PROJECT_PAYLOAD_CHANGED",
+        "a03-send-wrong-route": "A03_BRAIN_DOT_REQUEST_INVALID",
+        "a03-send-stale-generation": "A03_BRAIN_DOT_REQUEST_INVALID",
+        "a03-send-missing-account": "A03_BRAIN_DOT_REQUEST_INVALID",
+        "a03-send-payload-drift": "PROJECT_PAYLOAD_CHANGED",
+        "a03-send-mixed-type": "A03_BRAIN_DOT_REQUEST_INVALID",
+        "a03-send-wrong-manifest": "A03_BRAIN_DOT_REQUEST_INVALID",
     }
     if case in unbound_training:
         assert capture_res == doorbell.LocalUISendResult(unbound_training[case])
@@ -7396,7 +7644,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
     assert fresh_tabs[-1].page is owned_page and fresh_tabs[-1].target_id == owned_target
 
     unavailable = frozenset({surfaces[0].document}) if case == "unavailable-document" else frozenset()
-    if training and case != "training-send-missing-witness":
+    if (training or a03) and not case.endswith("-missing-witness"):
         outbound["on_user_turn_witnessed"] = training_witnesses.append
     send_res = adapter.dot_decision_ui(
         binding=binding, dot_url=fake_dot_url, message=message, revalidate=lambda: None,
@@ -7413,8 +7661,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
                                                         "insert-history-ambiguous-recovers"} else 1)
         assert owned_page.refs_calls == (3 if case in history_recheck_cases else 2)
         assert events.count("before_stage") == 1
-    if case == "training-send-missing-witness":
-        assert send_res == doorbell.LocalUISendResult("TRAINING_DOT_REQUEST_INVALID", staged=False)
+    if case in {"training-send-missing-witness", "a03-send-missing-witness"}:
+        denied = "A03_BRAIN_DOT_REQUEST_INVALID" if a03 else "TRAINING_DOT_REQUEST_INVALID"
+        assert send_res == doorbell.LocalUISendResult(denied, staged=False)
         assert not clicks and not training_witnesses and not owned_page.insert_calls
     elif case == "unavailable-document":
         assert send_res == doorbell.LocalUISendResult("TARGET_PAGE_CHANGED", staged=False)
@@ -7448,7 +7697,7 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert send_res == doorbell.LocalUISendResult("SEND_BLOCKED", staged=False)
         assert not clicks and events.count("before_send") == 1 and "T08_CLICK_CALL" not in send_steps
         assert events.count("sample_send") == 2 and events.count("insert") == 1
-    elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "training-send-ok", "ok-refocused",
+    elif case in ("drifted-prior-refs", "shrunk-prior-refs", "replaced-prior-refs", "ok", "training-send-ok", "a03-send-ok", "ok-refocused",
                    "non-contiguous-polls", "delayed-send", "replacement-send", "insert-history-recovers",
                    "insert-history-ambiguous-recovers"):
         assert events.count("sample_send") == (2 if case == "replacement-send" else 1)
@@ -7458,8 +7707,9 @@ def test_dot_decision_ui_owned_tab_proof_negative_gates_and_manual_tab_preservat
         assert send_res.turn_ref == fresh_ref
         assert send_res.dot_target_sha256 == fake_digest and send_res.document == surfaces[0].document
         assert len(clicks) == 1 and len(click_deadlines) == 1
-        if training:
-            assert training_witnesses == [fresh_ref] and send_res.assistant_training is None
+        if training or a03:
+            assert training_witnesses == [fresh_ref]
+            assert send_res.assistant_training is None and send_res.assistant_a03_brain is None
         assert owned_page.prove_calls == (4 if case == "non-contiguous-polls" else 2)
         assert events.index("before_stage") < events.index("insert") < events.index("before_send")
         expected_prefix = (["T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED"]

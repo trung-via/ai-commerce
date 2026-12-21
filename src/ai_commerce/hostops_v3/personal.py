@@ -288,7 +288,7 @@ def parse_event(event, mode):
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
         elif operation == _SUPERVISOR_DEPLOY:
-            if params.keys() & {"standing_issue", "owner_decision_ingress", "production_research"}:
+            if params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain"}:
                 from ai_commerce.wakehub_runtime import runner as runtime
 
                 try:
@@ -1152,7 +1152,7 @@ _SUPERVISOR_OBSERVED = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED", "SUPERVISOR_REUSED_HEALTH_OBSERVED",
     "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
     "PROJECT_ISSUE_SCOPE_CONFIGURED", "PROJECT_ISSUE_BINDINGS_CONFIGURED",
-    "PROJECT_A10_RESEARCH_REGISTERED",
+    "PROJECT_A10_RESEARCH_REGISTERED", "PROJECT_A03_BRAIN_SCOPE_CONFIGURED",
 })
 _SUPERVISOR_DEMAND_STANDBY = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
@@ -1201,6 +1201,7 @@ _SUPERVISOR_HOLDS = frozenset({
     "PROJECT_CONFIG_CUSTODY_UNVERIFIED",
     "PROJECT_A10_RESEARCH_SOURCE_MISMATCH", "PROJECT_A10_RESEARCH_SCOPE_CONFLICT",
     "PROJECT_A10_RESEARCH_REQUEST_UNVERIFIED", "PRODUCTION_RESEARCH_CONFIG_INVALID",
+    "A03_BRAIN_OWNER_ROOM_UNPROVEN", "A03_BRAIN_POLICY_INVALID", "A03_BRAIN_POLICY_CONFLICT",
     "A10_RESEARCH_PROMPT_TOO_LARGE", "A10_RESEARCH_PROMPT_UNSAFE",
     "A10_RESEARCH_REQUEST_CONFLICT", "A10_RESEARCH_RECEIPT_TAMPERED",
     "A10_RESEARCH_JOURNAL_TAMPERED", "A10_RESEARCH_SCOPE_MISMATCH",
@@ -4048,7 +4049,10 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
         research_mode = runtime._PRODUCTION_RESEARCH_CONFIG in params
         # Deployment checked the approved source. Registration independently
         # binds the canonical request to the live Run when building the grant.
-        project, before, after, added = runtime._project_issue_config_delta(config, root, owner, params, approved)
+        room_publication = ({"owner_room_source_sha": run["source_sha"]}
+                            if params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("enable") is True else {})
+        project, before, after, added = runtime._project_issue_config_delta(
+            config, root, owner, params, approved, **room_publication)
         journal = project.journal.path
 
         def read_journal_identity():
@@ -4111,7 +4115,7 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
             runtime._install_project_file(
                 config, root, owner[2], after, authorize,
                 authorize_prepare=recheck,
-                expected_issue_config_predecessor=(before, params, approved),
+                expected_issue_config_predecessor=(before, params, approved), **room_publication,
             )
 
         def settle_approval():
@@ -4189,7 +4193,7 @@ def _deploy_protected_supervisor(event):
     clear_observed = False
     clear_failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"
     research_change = "production_research" in params
-    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress", "production_research"})
+    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain"})
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
     runtime = None

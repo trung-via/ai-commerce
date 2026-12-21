@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from typing import Callable, Protocol
 from pathlib import Path
 
+from ..creative.brain_aggregate import MAX_RESPONSE_BYTES as _A03_BRAIN_DOT_MAX_BYTES
 from ..wakehub_cdp import authenticated_turn as cdp_turn
 from .conversation_binding import ResolvedBinding, _CHAT, _REPOSITORY, _endpoint
 from .trusted_origin import (
@@ -197,6 +198,7 @@ const projectMatches = () => args.project === false && args.dotTarget === true &
   typeof args.documentClock === 'number' && Number.isFinite(args.documentClock) && args.documentClock > 0;
 const accountMatches = () => {
   const accounts = [...document.querySelectorAll('[data-account-id]')];
+  if (args.a03OwnerRoomMode === true) return !args.account_id && accounts.length === 0;
   if (!args.account_id) {
     if (!accounts.length) return true;
     const vals = accounts.map(a => a.getAttribute('data-account-id'));
@@ -968,6 +970,46 @@ _DOT_SNAPSHOT_BODY = '''
  return args.snapshotRefs ? result.inventory.refs : 'READY';
 '''
 _DOT_CHECK = "(args) => { " + _DOT_GUARD + _DOT_SNAPSHOT_BODY + "}"
+# Read-only W4 owner binding probe. The caller must have independently
+# authenticated the historical owner USER ref before invoking this probe.
+# No prompt, content, DOM mutation, navigation or Send is involved.
+_A03_DOT_OWNER_ACCOUNT = "(args) => { " + _DOT_GUARD + """
+  if (!sameRoute() || !sameDocument() || !projectMatches() || dotSurfaceBlocked(true) ||
+      !DOT_PROJ_REF.test(args.ownerUserRef || '')) return null;
+  const markers = [...document.querySelectorAll('[data-account-id]')];
+  if (markers.length !== 1) return null;
+  const account = markers[0].getAttribute('data-account-id');
+  if (typeof account !== 'string' || !/^[A-Za-z0-9_.:@-]{1,256}$/.test(account)) return null;
+  const inv = dotInventory();
+  if (!inv.ok) return null;
+  const rows = inv.rows.filter(r => r.ref === args.ownerUserRef);
+  if (rows.length !== 1 || !rows[0].isOwner || !visibleRendered(rows[0].row) ||
+      !visibleRendered(rows[0].textEl)) return null;
+  return account;
+}"""
+
+
+# Dot currently exposes an authenticated private-room USER row but no literal
+# login account attribute. This is a separate, explicitly weaker observation:
+# never return a synthetic account ID and never grant Send from this probe.
+_A03_DOT_OWNER_ROOM_BODY = """
+  if (!sameRoute() || !sameDocument() || !projectMatches() || dotSurfaceBlocked(true) ||
+      !DOT_PROJ_REF.test(args.ownerUserRef || '')) return null;
+  // Do not silently downgrade an available literal account identity or ambiguity.
+  if (document.querySelectorAll('[data-account-id]').length) return null;
+  const inv = dotInventory();
+  if (!inv.ok || inv.ambiguous) return null;
+  const rows = inv.rows.filter(r => r.ref === args.ownerUserRef);
+  if (rows.length !== 1 || !rows[0].isOwner || !visibleRendered(rows[0].row) ||
+      !visibleRendered(rows[0].textEl)) return null;
+  const text = dotContainerText(rows[0].textEl);
+  if (typeof text !== 'string' || !text.length || text.length > 16384) return null;
+"""
+_A03_DOT_OWNER_ROOM_TEXT = "(args) => { " + _DOT_GUARD + _A03_DOT_OWNER_ROOM_BODY + "return text;}"
+_A03_DOT_OWNER_ROOM = "(args) => { " + _DOT_GUARD + """
+  const observed = (() => { """ + _A03_DOT_OWNER_ROOM_BODY + """return text;})();
+  return observed !== null && typeof args.text === 'string' && observed === args.text;
+}"""
 
 
 def _dot_insert_body() -> str:
@@ -1556,7 +1598,7 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
      if (!nonPreTextAllowed(textEl, pre)) return {kind: 'INVALID'};
      const rawCode = codeTextStrict(codeRoot);
      if (typeof rawCode !== 'string') return {kind: 'INVALID'};
-     extracted = rawCode.replace(/\r\n/g, '\n').trim();
+     extracted = args.a03BrainReturn === true ? rawCode : rawCode.replace(/\r\n/g, '\n').trim();
    } else {
      const codes = [...textEl.querySelectorAll('code')];
      if (codes.length > 1) return {kind: 'INVALID'};
@@ -1574,10 +1616,15 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
        }
        const rawCode = codeTextStrict(codeEl);
        if (typeof rawCode !== 'string') return {kind: 'INVALID'};
-       extracted = rawCode.replace(/\r\n/g, '\n').trim();
+       extracted = args.a03BrainReturn === true ? rawCode : rawCode.replace(/\r\n/g, '\n').trim();
      } else {
        const rawPlain = dotContainerText(textEl);
        if (typeof rawPlain !== 'string') return {kind: 'INVALID'};
+       if (args.a03BrainReturn === true) {
+         const exactFence = /^```json\r?\n([\s\S]+?)\r?\n```$/.exec(rawPlain.trim());
+         if (!exactFence || exactFence[1].includes('```')) return {kind: 'INVALID'};
+         extracted = exactFence[1];
+       } else {
        let candidateText = rawPlain.replace(/\r\n/g, '\n').trim();
        const fenced = /^```(?:json)?\n([\s\S]+?)\n```$/.exec(candidateText);
        if (fenced) {
@@ -1585,11 +1632,12 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
          candidateText = fenced[1].trim();
        }
        extracted = candidateText;
+       }
      }
    }
    if (!extracted) return {kind: 'EMPTY'};
    if (extracted.length > maxChars) return {kind: 'TOO_LARGE'};
-   if (!extracted.startsWith('{') || !extracted.endsWith('}')) return {kind: 'INVALID'};
+   if (!extracted.trim().startsWith('{') || !extracted.trim().endsWith('}')) return {kind: 'INVALID'};
    return {kind: 'OK', text: extracted};
  };
 
@@ -1891,6 +1939,9 @@ _TRAINING_DOT_V2_MAX = 16 * 1024
 _TRAINING_DOT_V2_ARM_MAX = 4096
 _TRAINING_DOT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ISSUED_TRAINING_DOT_WITNESSES = WeakValueDictionary()
+_ISSUED_A03_BRAIN_DOT_OBSERVATIONS = WeakValueDictionary()
+_ISSUED_A03_OWNER_ROOM_WITNESSES = WeakValueDictionary()
+_A03_BRAIN_DOT_HEADER = "[AI COMMERCE A03 CREATIVE BRAIN WAKE]\n"
 
 _PROJECT_ASSISTANT_DECISION = "(args) => { " + _GUARD + _PROJECT_BUBBLE_CANDIDATES + r"""
  const find = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -2033,6 +2084,58 @@ def parse_a10_research_assistant_response(
         )
     except OpportunityError as exc:
         raise ValueError(exc.code) from None
+
+
+@dataclass(frozen=True, repr=False)
+class A03BrainDotReturn:
+    """Frozen A03 observation identity, not permission to send."""
+
+    request_sha256: str
+    reservation_id: str
+    correlation_id: str
+
+    def __post_init__(self):
+        if (not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+                    for v in (self.request_sha256, self.reservation_id))
+                or type(self.correlation_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}", self.correlation_id) is None):
+            raise ValueError("A03_BRAIN_DOT_REQUEST_INVALID")
+
+    def manifest(self) -> str:
+        return _A03_BRAIN_DOT_HEADER + json.dumps({
+            "schema_version": "A03CreativeBrainRequest.v1",
+            "request_sha256": self.request_sha256, "reservation_id": self.reservation_id,
+            "correlation_id": self.correlation_id,
+        }, sort_keys=True, separators=(",", ":"))
+
+    def matches_request(self, message: str) -> bool:
+        expected = self.manifest()
+        return message == expected or message.startswith(expected + "\n")
+
+
+def _parse_a03_brain_dot_envelope(raw_text: object, expected: A03BrainDotReturn) -> tuple[dict, bytes, str]:
+    """Read only the exact JSON body extracted by the existing fenced-DOM verifier."""
+    if type(raw_text) is not str:
+        raise ValueError("A03_BRAIN_DOT_RESPONSE_INVALID")
+    try:
+        raw = raw_text.encode("utf-8", errors="strict")
+    except UnicodeError:
+        raise ValueError("A03_BRAIN_DOT_RESPONSE_INVALID") from None
+    if len(raw) > _A03_BRAIN_DOT_MAX_BYTES:
+        raise ValueError("A03_BRAIN_DOT_RESPONSE_TOO_LARGE")
+
+    from ai_commerce.creative.brain_aggregate import parse_brain_wire
+    from ai_commerce.creative._validation import CreativeValidationError
+
+    try:
+        data = parse_brain_wire(raw, request_sha256=expected.request_sha256,
+                                reservation_id=expected.reservation_id,
+                                correlation_id=expected.correlation_id)
+    except CreativeValidationError as exc:
+        code = ("A03_BRAIN_DOT_RESPONSE_BINDING_MISMATCH"
+                if str(exc) == "A03 aggregate binding mismatch" else "A03_BRAIN_DOT_RESPONSE_INVALID")
+        raise ValueError(code) from None
+    return data, raw, hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True, repr=False)
@@ -3040,6 +3143,132 @@ class DotTrainingOutcomeWitness:
 
 
 @dataclass(frozen=True, repr=False)
+class A03BrainDotObservation:
+    """Process-local proof of one Mark D DOM response, not a server/model receipt."""
+
+    expected: A03BrainDotReturn
+    assistant_bytes: bytes
+    assistant_sha256: str
+    payload_sha256: str
+    dot_target_sha256: str
+    account_id: str | None
+    document: str
+    observed_document: str
+    turn_ref: str
+    assistant_turn_ref: str
+    direct_reply: bool
+    reply_to_turn_ref: str | None
+    recovered_by_turn_ref: bool
+    room_anchor_sha256: str | None = None
+
+    @property
+    def verified_by_doorbell(self) -> bool:
+        return _ISSUED_A03_BRAIN_DOT_OBSERVATIONS.get(id(self)) is self
+
+
+@dataclass(frozen=True, repr=False)
+class A03OwnerRoomWitness:
+    """Private room evidence only; never a login identity or Send grant.
+
+    The protected caller supplies the independently authenticated original
+    owner USER reference/text and verifies the real Run commitment. A copy
+    of these fields is not process-local witnessed evidence.
+    """
+
+    target_sha256: str
+    document_sha256: str
+    native_run_sha256: str
+    source_sha: str
+    owner_user_ref: str
+    owner_body_sha256: str
+
+    def __post_init__(self) -> None:
+        if (not all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
+                    for value in (self.target_sha256, self.document_sha256,
+                                  self.native_run_sha256, self.owner_body_sha256))
+                or type(self.source_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", self.source_sha) is None
+                or type(self.owner_user_ref) is not str
+                or re.fullmatch(r"Sentinel_[a-f0-9]{32}", self.owner_user_ref) is None):
+            raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
+    @property
+    def commitment(self) -> str:
+        return hashlib.sha256(json.dumps([
+            "a03-owner-room-witness.v1", self.target_sha256, self.document_sha256,
+            self.native_run_sha256, self.source_sha, self.owner_user_ref, self.owner_body_sha256,
+        ], separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+    @property
+    def verified_by_doorbell(self) -> bool:
+        return _ISSUED_A03_OWNER_ROOM_WITNESSES.get(id(self)) is self
+
+
+@dataclass(frozen=True, repr=False)
+class A03OwnerRoomAnchor:
+    """Stored private room identity, distinct from an account or Send authority.
+
+    A protected owner policy must establish the anchor from an authenticated
+    owner grant and real native enrollment witness. Reconstructing these
+    fields alone does not prove that the protected policy authorized Send.
+    Each owned destination document requires a fresh witnessed observation.
+    """
+
+    target_sha256: str
+    owner_user_ref: str
+    owner_body_sha256: str
+    enrollment_witness_sha256: str
+
+    def __post_init__(self) -> None:
+        if (self.target_sha256 != _OWNER_DOT_URL_SHA256
+                or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v)
+                           for v in (self.target_sha256, self.owner_body_sha256, self.enrollment_witness_sha256))
+                or type(self.owner_user_ref) is not str
+                or re.fullmatch(r"Sentinel_[a-f0-9]{32}", self.owner_user_ref) is None):
+            raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
+    @classmethod
+    def from_witness(cls, observed: A03OwnerRoomWitness, *, native_run_sha256: str,
+                     source_sha: str, document_sha256: str) -> "A03OwnerRoomAnchor":
+        if (type(observed) is not A03OwnerRoomWitness or not observed.verified_by_doorbell
+                or (observed.native_run_sha256, observed.source_sha, observed.document_sha256)
+                != (native_run_sha256, source_sha, document_sha256)):
+            raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+        return cls(observed.target_sha256, observed.owner_user_ref, observed.owner_body_sha256,
+                   observed.commitment)
+
+    @property
+    def commitment(self) -> str:
+        return hashlib.sha256(json.dumps([
+            "a03-owner-room-anchor.v1", self.target_sha256, self.owner_user_ref,
+            self.owner_body_sha256, self.enrollment_witness_sha256,
+        ], separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+    def matches(self, observed: A03OwnerRoomWitness, *, native_run_sha256: str,
+                source_sha: str, document_sha256: str) -> bool:
+        """Require the same original USER and fresh exact current native scope."""
+        return (type(observed) is A03OwnerRoomWitness and observed.verified_by_doorbell
+                and (observed.target_sha256, observed.owner_user_ref, observed.owner_body_sha256,
+                     observed.native_run_sha256, observed.source_sha, observed.document_sha256)
+                == (self.target_sha256, self.owner_user_ref, self.owner_body_sha256,
+                    native_run_sha256, source_sha, document_sha256))
+
+
+@dataclass(frozen=True, repr=False)
+class A03RoomTurnScope:
+    """Current protected native Run scope, never provided by a Wake envelope."""
+    anchor: A03OwnerRoomAnchor
+    native_run_sha256: str
+    source_sha: str
+
+    def __post_init__(self):
+        if (type(self.anchor) is not A03OwnerRoomAnchor
+                or type(self.native_run_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", self.native_run_sha256) is None
+                or type(self.source_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", self.source_sha) is None):
+            raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
+
+@dataclass(frozen=True, repr=False)
 class LocalUISendResult:
     code: str
     staged: bool = False  # Project delivery sets this once Send may have been invoked.
@@ -3050,6 +3279,7 @@ class LocalUISendResult:
     dot_target_sha256: str | None = None
     document: str | None = None
     assistant_training: DotTrainingOutcomeWitness | None = None
+    assistant_a03_brain: A03BrainDotObservation | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -4250,6 +4480,240 @@ class LocalChromeDoorbellAdapter:
                 return None, code
             return None, "PROJECT_CDP_UNAVAILABLE"
 
+    def observe_open_dot_owner_account(
+        self,
+        *,
+        binding: ResolvedBinding,
+        owner_user_ref: str,
+        revalidate: Callable[[], None],
+        browser=None,
+    ) -> tuple[str | None, str]:
+        """Read an account marker only with a previously authenticated owner USER witness.
+
+        The calling native owner must establish the historical ref independently
+        and revalidate protected owner/Chrome custody. This observation alone
+        never enrolls an account or grants Send. No tab is opened, selected,
+        closed or navigated. Raw account is private to that caller.
+        """
+        return self._observe_open_dot_owner(
+            binding=binding, owner_user_ref=owner_user_ref, revalidate=revalidate,
+            browser=browser, expected_owner_text=None,
+        )
+
+    def observe_open_dot_owner_room(
+        self, *, binding: ResolvedBinding, owner_user_ref: str, expected_owner_text: str,
+        revalidate: Callable[[], None], browser=None,
+    ) -> tuple[bool, str]:
+        """Observe the exact privately authenticated USER row, not a login ID.
+
+        Intended as evidence for review of a room-bound policy, never activation.
+        No raw identity is fabricated; the existing account verifier remains strict.
+        """
+        if type(expected_owner_text) is not str or not 0 < len(expected_owner_text) <= 8192:
+            return False, "A03_BRAIN_OWNER_ROOM_UNPROVEN"
+        value, code = self._observe_open_dot_owner(
+            binding=binding, owner_user_ref=owner_user_ref, revalidate=revalidate,
+            browser=browser, expected_owner_text=expected_owner_text,
+        )
+        return value is True, "OWNER_ROOM_WITNESSED" if value is True else code
+
+    def observe_open_dot_owner_room_witness(
+        self, *, binding: ResolvedBinding, owner_user_ref: str, expected_owner_text: str,
+        native_run_sha256: str, source_sha: str, revalidate: Callable[[], None], browser=None,
+    ) -> tuple[A03OwnerRoomWitness | None, str]:
+        """Bind actual private room observation to a separately verified native Run.
+
+        The trusted caller must derive the Run/source from protected owner
+        custody and revalidate that same commitment, not from a message or
+        an untrusted callback. This provides no enrollment or send authority.
+        """
+        if (type(expected_owner_text) is not str or not 0 < len(expected_owner_text) <= 8192
+                or type(native_run_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", native_run_sha256) is None
+                or type(source_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None):
+            return None, "A03_BRAIN_OWNER_ROOM_UNPROVEN"
+        value, code = self._observe_open_dot_owner(
+            binding=binding, owner_user_ref=owner_user_ref, revalidate=revalidate, browser=browser,
+            expected_owner_text=expected_owner_text, room_run=(native_run_sha256, source_sha),
+        )
+        return value if type(value) is A03OwnerRoomWitness else None, code
+
+    def observe_open_dot_owner_room_commitment(
+        self, *, binding: ResolvedBinding, owner_user_ref: str, owner_body_sha256: str,
+        native_run_sha256: str, source_sha: str, revalidate: Callable[[], None], browser=None,
+    ) -> tuple[A03OwnerRoomWitness | None, str]:
+        """Read the exact original USER row using only a trusted body commitment.
+
+        The protected native caller independently authenticates the ref and
+        digest. Raw DOM text remains ephemeral in this process; it is not
+        returned, recorded or authority. The witness is bound to this document.
+        """
+        if (type(owner_body_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", owner_body_sha256) is None
+                or type(native_run_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", native_run_sha256) is None
+                or type(source_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None):
+            return None, "A03_BRAIN_OWNER_ROOM_UNPROVEN"
+        value, code = self._observe_open_dot_owner(
+            binding=binding, owner_user_ref=owner_user_ref, revalidate=revalidate, browser=browser,
+            expected_owner_text=None, room_run=(native_run_sha256, source_sha),
+            expected_owner_body_sha256=owner_body_sha256,
+        )
+        return value if type(value) is A03OwnerRoomWitness else None, code
+
+    @staticmethod
+    def _read_a03_room_body_commitment(page, args, guard, expected_sha256: str) -> bool:
+        guard()
+        first = page.evaluate(_A03_DOT_OWNER_ROOM_TEXT, args)
+        guard()
+        second = page.evaluate(_A03_DOT_OWNER_ROOM_TEXT, args)
+        guard()
+        return (type(first) is str and type(second) is str and first == second
+                and 0 < len(first) <= 8192
+                and hashlib.sha256(first.encode("utf-8")).hexdigest() == expected_sha256)
+
+    def _observe_owned_dot_owner_room_commitment(
+        self, *, binding: ResolvedBinding, browser, tab: _FreshProjectTab,
+        anchor: A03OwnerRoomAnchor, native_run_sha256: str, source_sha: str,
+        revalidate: Callable[[], None],
+    ) -> tuple[A03OwnerRoomWitness | None, str]:
+        """Verify the exact held page for a private room policy before effect.
+
+        Unlike enrollment, other same-URL tabs may exist. They neither prove
+        nor replace the reserved page. The caller owns the actual reservation
+        and current Run check; this read neither opens a tab nor grants Send.
+        """
+        failure = "A03_BRAIN_OWNER_ROOM_UNPROVEN"
+        if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
+                or binding.route_id != "decision-project" or type(binding.generation) is not int
+                or binding.generation <= 0 or not _is_windows()
+                or not callable(revalidate) or type(anchor) is not A03OwnerRoomAnchor
+                or type(tab) is not _FreshProjectTab or tab.page is None
+                or type(tab.document) is not str or re.fullmatch(r"[0-9a-f]{64}", tab.document) is None
+                or type(native_run_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", native_run_sha256) is None
+                or type(source_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None):
+            return None, failure
+        try:
+            revalidate()
+            url = tab.expected_url
+            target_sha = _validate_dot_target_url(url, expected_sha256=anchor.target_sha256)
+            if target_sha != _OWNER_DOT_URL_SHA256:
+                return None, failure
+            context, = browser.contexts
+            page = tab.page
+            target = (tab.context_id, tab.target_id, url)
+            if (sum(candidate is page for candidate in context.pages) != 1
+                    or page.url != url or self._cdp_target_info(context, page) != target):
+                return None, failure
+            clock = page.evaluate(_DOCUMENT_CLOCK)
+            if (type(clock) not in (int, float) or not 0 < clock < 2**53
+                    or hashlib.sha256(f"{target[0]}:{target[1]}:{float(clock).hex()}".encode("ascii")).hexdigest()
+                    != tab.document):
+                return None, failure
+
+            def guard():
+                revalidate()
+                contexts = list(browser.contexts)
+                if (len(contexts) != 1 or contexts[0] is not context
+                        or sum(candidate is page for candidate in context.pages) != 1
+                        or page.url != url or self._cdp_target_info(context, page) != target
+                        or page.evaluate(_DOCUMENT_CLOCK) != clock):
+                    raise ValueError("TARGET_PAGE_CHANGED")
+
+            args = {**_ARGS, "url": url, "documentClock": clock, "project": False,
+                    "dotTarget": True, "nativeProjectSend": True, "ownerUserRef": anchor.owner_user_ref}
+            if not self._read_a03_room_body_commitment(page, args, guard, anchor.owner_body_sha256):
+                return None, failure
+            evidence = A03OwnerRoomWitness(target_sha, tab.document, native_run_sha256, source_sha,
+                                           anchor.owner_user_ref, anchor.owner_body_sha256)
+            _ISSUED_A03_OWNER_ROOM_WITNESSES[id(evidence)] = evidence
+            if not anchor.matches(evidence, native_run_sha256=native_run_sha256, source_sha=source_sha,
+                                  document_sha256=tab.document):
+                return None, failure
+            return evidence, "OWNER_ROOM_WITNESSED"
+        except Exception:
+            return None, failure
+
+    def _observe_open_dot_owner(
+        self, *, binding: ResolvedBinding, owner_user_ref: str, revalidate: Callable[[], None],
+        browser, expected_owner_text: str | None, room_run: tuple[str, str] | None = None,
+        expected_owner_body_sha256: str | None = None,
+    ) -> tuple[str | bool | A03OwnerRoomWitness | None, str]:
+        room_mode = expected_owner_text is not None or expected_owner_body_sha256 is not None
+        failure = "A03_BRAIN_OWNER_ROOM_UNPROVEN" if room_mode else "A03_BRAIN_OWNER_ACCOUNT_UNPROVEN"
+        if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
+                or not _is_windows() or not callable(revalidate)
+                or type(owner_user_ref) is not str or re.fullmatch(r"Sentinel_[a-f0-9]{32}", owner_user_ref) is None):
+            return None, failure
+        try:
+            revalidate()
+            connection = (nullcontext(browser) if browser is not None
+                          else self.inventory._browser(binding.cdp_endpoint))
+            with connection as attached:
+                url, code = self.resolve_open_dot_target_url(binding=binding, revalidate=revalidate, browser=attached)
+                if code != "READY":
+                    return None, code
+                context, = attached.contexts
+                matches = [p for p in context.pages if p.url == url]
+                if len(matches) != 1:
+                    return None, "DOT_TARGET_AMBIGUOUS"
+                page, = matches
+                target = self._cdp_target_info(context, page)
+                clock = page.evaluate(_DOCUMENT_CLOCK)
+                if type(clock) not in (int, float) or not 0 < clock < 2**53 or target[2] != url:
+                    return None, "TARGET_PAGE_CHANGED"
+
+                def guard():
+                    revalidate()
+                    contexts = list(attached.contexts)
+                    matched = [p for p in context.pages if p.url == url]
+                    if (len(contexts) != 1 or contexts[0] is not context
+                            or len(matched) != 1 or matched[0] is not page
+                            or self._cdp_target_info(context, page) != target
+                            or page.evaluate(_DOCUMENT_CLOCK) != clock or page.url != url):
+                        raise ValueError("TARGET_PAGE_CHANGED")
+
+                args = {**_ARGS, "url": url, "documentClock": clock, "project": False,
+                        "dotTarget": True, "nativeProjectSend": True, "ownerUserRef": owner_user_ref}
+                probe = _A03_DOT_OWNER_ACCOUNT
+                if expected_owner_body_sha256 is not None:
+                    if not self._read_a03_room_body_commitment(page, args, guard, expected_owner_body_sha256):
+                        return None, failure
+                    body_sha256 = expected_owner_body_sha256
+                else:
+                    if room_mode:
+                        probe = _A03_DOT_OWNER_ROOM
+                        args["text"] = expected_owner_text
+                    guard()
+                    first = page.evaluate(probe, args)
+                    guard()
+                    second = page.evaluate(probe, args)
+                    guard()
+                    if room_mode:
+                        if first is not True or second is not True:
+                            return None, failure
+                        body_sha256 = hashlib.sha256(expected_owner_text.encode("utf-8")).hexdigest()
+                if room_mode:
+                    if room_run is None:
+                        return True, "OWNER_ROOM_WITNESSED"
+                    # Commit the exact observed document, not the original
+                    # manually-open tab as a future send document.
+                    document = hashlib.sha256(
+                        f"{target[0]}:{target[1]}:{float(clock).hex()}".encode("ascii")
+                    ).hexdigest()
+                    evidence = A03OwnerRoomWitness(
+                        hashlib.sha256(url.encode("utf-8")).hexdigest(), document,
+                        room_run[0], room_run[1], owner_user_ref,
+                        body_sha256,
+                    )
+                    _ISSUED_A03_OWNER_ROOM_WITNESSES[id(evidence)] = evidence
+                    return evidence, "OWNER_ROOM_WITNESSED"
+                if (type(first) is not str or first != second
+                        or re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", first) is None):
+                    return None, failure
+                return first, "READY"
+        except Exception:
+            # Do not leak raw browser/DOM/account/URL values via exception text.
+            return None, failure
+
     def resolve_dot_reconcile_url(
         self,
         *,
@@ -4364,11 +4828,14 @@ class LocalChromeDoorbellAdapter:
         revalidate_connected: Callable[[], None] | None = None,
         expected_dot_sha256: str | None = None,
         a10_research_return: tuple[str, str] | None = None,
+        a03_brain_return: A03BrainDotReturn | None = None,
+        a03_brain_send: A03BrainDotReturn | None = None,
         training_return: TrainingDotReturn | None = None,
         training_send: TrainingDotReturn | None = None,
         expected_user_turn_ref: str | None = None,
         on_user_turn_witnessed: Callable[[str], None] | None = None,
         account_id: str | None = None,
+        a03_room_scope: A03RoomTurnScope | None = None,
         _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
         _observed_owned_tab: Callable[[_FreshProjectTab], None] | None = None,
         _attached_browser=None,
@@ -4377,8 +4844,8 @@ class LocalChromeDoorbellAdapter:
         """Deliver Wake/A10, or observe a typed outcome on the exact owner-enrolled Dot URL.
 
         Training return still observes a previously captured exact USER turn.
-        A typed Training send is separate and uses the existing guarded capture
-        and native click on one attached browser. Neither type is a Send grant.
+        Typed A03 and Training sends use the existing guarded capture and
+        native click on one attached browser. A wire identity is not a grant.
         """
         if (type(binding) is not ResolvedBinding or binding.cdp_endpoint != "http://127.0.0.1:9444"
                 or not _is_windows() or not callable(revalidate) or type(observe) is not bool):
@@ -4391,9 +4858,37 @@ class LocalChromeDoorbellAdapter:
             return LocalUISendResult(str(exc))
         is_training = training_return is not None
         is_training_send = training_send is not None
+        is_a03_brain = a03_brain_return is not None
+        is_a03_brain_send = a03_brain_send is not None
+        is_typed_send = is_training_send or is_a03_brain_send
+        room_mode = a03_room_scope is not None
+        if room_mode and (type(a03_room_scope) is not A03RoomTurnScope or account_id is not None
+                          or not (is_a03_brain or is_a03_brain_send)
+                          or a03_room_scope.anchor.target_sha256 != dot_sha256):
+            return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID")
         if type(message) is not str or not message.isascii() or len(message) > 8192:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
-        if is_training:
+        if is_a03_brain:
+            if (type(a03_brain_return) is not A03BrainDotReturn or not observe
+                    or is_training or is_typed_send or a10_research_return is not None
+                    or not a03_brain_return.matches_request(message)
+                    or binding.route_id != "decision-project"
+                    or type(binding.generation) is not int or binding.generation <= 0
+                    or (account_id is None and not room_mode) or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or ((expected_user_turn_ref is None) != (on_user_turn_witnessed is not None))
+                    or _observed_owned_tab is not None):
+                return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID")
+        elif is_a03_brain_send:
+            if (type(a03_brain_send) is not A03BrainDotReturn or observe
+                    or is_training or is_training_send or a10_research_return is not None
+                    or not a03_brain_send.matches_request(message)
+                    or binding.route_id != "decision-project"
+                    or type(binding.generation) is not int or binding.generation <= 0
+                    or (account_id is None and not room_mode) or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or expected_user_turn_ref is not None or _observed_owned_tab is not None
+                    or _attached_browser is None):
+                return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID")
+        elif is_training:
             if (type(training_return) is not TrainingDotReturn or not observe or is_training_send
                     or a10_research_return is not None or not training_return.matches_request(message)
                     or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
@@ -4453,14 +4948,14 @@ class LocalChromeDoorbellAdapter:
             and valid_prior_refs
             and expected_user_turn_ref is None
             and _observed_owned_tab is None
-            and (on_user_turn_witnessed is None or is_a10_research or is_training_send)
+            and (on_user_turn_witnessed is None or is_a10_research or is_typed_send)
             and _attached_browser is not None and _owned_click is not None
         )
         observe_mode = (
             observe and capture is None and before_open is None
             and before_stage is None and before_send is None
             and _owned_click is None and _fresh_tab is None
-            and (is_a10_research or is_training)
+            and (is_a10_research or is_training or is_a03_brain)
             and type(document) is str and re.fullmatch(r"[0-9a-f]{64}", document) is not None
             and valid_prior_refs
             and (expected_user_turn_ref is None or (
@@ -4470,18 +4965,22 @@ class LocalChromeDoorbellAdapter:
                 and expected_user_turn_ref not in prior_refs
             ))
         )
-        if is_training_send and not (
+        if is_typed_send and not (
             (capture_mode and callable(capture) and callable(before_open) and callable(_fresh_tab))
             or (send_mode and callable(before_stage) and callable(before_send)
                 and callable(on_user_turn_witnessed))
         ):
-            return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
+            return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID" if is_a03_brain_send
+                                     else "TRAINING_DOT_REQUEST_INVALID")
         if sum((capture_mode, send_mode, observe_mode)) != 1:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
 
-        response_prefix = "TRAINING_DOT" if is_training else "A10_RESEARCH"
-        reply_binding = ((training_return.request_sha256, training_return.reservation_id)
-                         if is_training else a10_research_return)
+        response_prefix = "TRAINING_DOT" if is_training else ("A03_BRAIN_DOT" if is_a03_brain else "A10_RESEARCH")
+        if is_a03_brain:
+            reply_binding = (a03_brain_return.request_sha256, a03_brain_return.reservation_id)
+        else:
+            reply_binding = ((training_return.request_sha256, training_return.reservation_id)
+                             if is_training else a10_research_return)
 
         args = {
             **_ARGS,
@@ -4494,6 +4993,8 @@ class LocalChromeDoorbellAdapter:
         }
         if account_id is not None:
             args["account_id"] = account_id
+        if room_mode:
+            args["a03OwnerRoomMode"] = True
         possible_send = False
         check_connected = revalidate_connected or revalidate
 
@@ -4577,6 +5078,21 @@ class LocalChromeDoorbellAdapter:
                     ).hexdigest()
                     return commitment, clock
 
+                def prove_room(page, target, doc):
+                    if not room_mode:
+                        return
+                    witness, code = self._observe_owned_dot_owner_room_commitment(
+                        binding=binding, browser=browser,
+                        tab=_FreshProjectTab(*target, doc, page, dot_url),
+                        anchor=a03_room_scope.anchor, native_run_sha256=a03_room_scope.native_run_sha256,
+                        source_sha=a03_room_scope.source_sha, revalidate=revalidate,
+                    )
+                    if (code != "OWNER_ROOM_WITNESSED" or not a03_room_scope.anchor.matches(
+                        witness, native_run_sha256=a03_room_scope.native_run_sha256,
+                        source_sha=a03_room_scope.source_sha, document_sha256=doc,
+                    )):
+                        raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
                 def valid_dot_ref(ref: object) -> bool:
                     return (
                         type(ref) is str
@@ -4599,19 +5115,24 @@ class LocalChromeDoorbellAdapter:
                     wit_doc, wit_clock = dot_witness(obs_page, post_send=post_send, expected_target=obs_target)
                     if (wit_doc, wit_clock) != (obs_doc, obs_clock):
                         raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    prove_room(obs_page, obs_target, obs_doc)
                     read_args = {
                         **args,
                         "documentClock": obs_clock,
                         "expectedRequestSha256": expected_req_sha,
                         "expectedReservationId": expected_res_id,
                         "assistantMaxChars": (training_return.response_max_bytes
-                                              if is_training else _A10_RESEARCH_RESPONSE_MAX_CHARS),
+                                              if is_training else (_A03_BRAIN_DOT_MAX_BYTES if is_a03_brain
+                                                                   else _A10_RESEARCH_RESPONSE_MAX_CHARS)),
                     }
                     if user_ref_pin is not None:
                         read_args["expectedUserRef"] = user_ref_pin
                     if is_training:
                         read_args["trainingReturn"] = True
+                    if is_a03_brain:
+                        read_args["a03BrainReturn"] = True
                     raw = obs_page.evaluate(_DOT_ASSISTANT_RESEARCH, read_args)
+                    prove_room(obs_page, obs_target, obs_doc)
                     if type(raw) is not dict or type(raw.get("status")) is not str:
                         return "PENDING", f"{response_prefix}_RESPONSE_PENDING", None
                     status = raw["status"]
@@ -4666,6 +5187,10 @@ class LocalChromeDoorbellAdapter:
                         if is_training:
                             parsed_result, raw_bytes, raw_sha = _parse_training_dot_outcome(
                                 raw.get("text"), training_return,
+                            )
+                        elif is_a03_brain:
+                            parsed_result, raw_bytes, raw_sha = _parse_a03_brain_dot_envelope(
+                                raw.get("text"), a03_brain_return,
                             )
                         else:
                             parsed_result, raw_bytes, raw_sha = parse_a10_research_assistant_response(
@@ -4778,6 +5303,19 @@ class LocalChromeDoorbellAdapter:
                             success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256, document=document,
                             assistant_training=witness,
                         )
+                    if is_a03_brain:
+                        record("T10_EXACT_USER")
+                        observation = A03BrainDotObservation(
+                            a03_brain_return, raw_bytes1, raw_sha1, reserved_payload_sha256,
+                            dot_sha256, account_id, document, obs_doc, u_ref1, a_ref1,
+                            direct1, reply_to1, recovered_by_turn_ref,
+                            a03_room_scope.anchor.commitment if room_mode else None,
+                        )
+                        _ISSUED_A03_BRAIN_DOT_OBSERVATIONS[id(observation)] = observation
+                        return LocalUISendResult(
+                            success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256,
+                            document=document, assistant_a03_brain=observation,
+                        )
                     obs = DotAssistantObservation(
                         request_sha256=expected_req_sha,
                         reservation_id=expected_res_id,
@@ -4847,11 +5385,11 @@ class LocalChromeDoorbellAdapter:
                     else:
                         # Owned tab disappeared/restarted: inspect the exact frozen Dot route
                         # read-only ONLY if old stable verified USER turn ref was persisted.
-                        if is_training and unreadable_clock:
+                        if (is_training or room_mode) and unreadable_clock:
                             # Cannot tell whether the original document is among the
                             # unreadable tabs. A later read must still prove its exact hash.
                             return LocalUISendResult("PROJECT_CDP_UNAVAILABLE")
-                        if is_training or expected_user_turn_ref is None:
+                        if is_training or room_mode or expected_user_turn_ref is None:
                             return LocalUISendResult("PROJECT_POST_SEND_PAGE_MISSING")
                         if not dot_tabs:
                             return LocalUISendResult("PROJECT_POST_SEND_PAGE_MISSING")
@@ -4994,6 +5532,7 @@ class LocalChromeDoorbellAdapter:
                     check_connected()
                     if dot_witness(page) != (identity, clock):
                         return LocalUISendResult("TARGET_PAGE_CHANGED")
+                    prove_room(page, fresh_target, identity)
                     prior = tuple(sorted(refs))
                     record("T05_COMPOSER_READY")
                     capture(LocalUISurface(identity, clock, prior))
@@ -5010,8 +5549,11 @@ class LocalChromeDoorbellAdapter:
                     (revalidate if effect else check_connected)()
                     if dot_witness(page) != (identity, clock):
                         raise ValueError("TARGET_PAGE_CHANGED")
+                    if effect:
+                        prove_room(page, pinned_target, identity)
 
                 guard()
+                prove_room(page, pinned_target, identity)
                 current_refs = page.evaluate(_DOT_CHECK, {**args, "snapshotRefs": True})
                 if type(current_refs) is str:
                     return map_check_hold(current_refs)
@@ -5095,7 +5637,7 @@ class LocalChromeDoorbellAdapter:
                 before_send()
                 guard(effect=True)
                 if button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
-                    if is_a10_research or is_training_send:
+                    if is_a10_research or is_typed_send:
                         return LocalUISendResult("SEND_BLOCKED")
                     # The reservation is durable, but the click has not been invoked.
                     # A render may replace the handle: sample the same exact draft
@@ -5104,6 +5646,11 @@ class LocalChromeDoorbellAdapter:
                     guard(effect=True)
                     if button is None or button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
                         return LocalUISendResult("SEND_BLOCKED")
+                # Recheck room custody immediately before the possible Send.
+                # Literal account mode retains its existing synchronous button guard.
+                prove_room(page, pinned_target, identity)
+                if room_mode and button.evaluate(_DOT_NATIVE_BUTTON_CURRENT, args) is not True:
+                    return LocalUISendResult("SEND_BLOCKED")
                 record("T08_CLICK_CALL")
                 possible_send = True
                 click_error = None
@@ -5128,6 +5675,7 @@ class LocalChromeDoorbellAdapter:
                     obs_identity, obs_clock = dot_witness(page, post_send=True)
                     if (obs_identity, obs_clock) != (identity, clock):
                         raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    prove_room(page, pinned_target, identity)
                     proof = page.evaluate(_DOT_PROVE, args)
                     if proof == "AMBIGUOUS DOT TURN":
                         raise ValueError("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
@@ -5155,7 +5703,7 @@ class LocalChromeDoorbellAdapter:
                                     success_code=LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,
                                     post_send=True,
                                 )
-                            if is_training_send:
+                            if is_typed_send:
                                 on_user_turn_witnessed(proof)
                             return LocalUISendResult(
                                 LOCAL_UI_OWNER_AUTHORIZED_TURN_OBSERVED,

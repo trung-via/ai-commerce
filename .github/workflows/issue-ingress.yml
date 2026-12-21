@@ -310,7 +310,8 @@ jobs:
               const issueScopeKind = enrollmentOperation === 'deploy_wakehub_supervisor' &&
                 (exactEnrollmentKeys(params, ['standing_issue']) ? 'standing_issue' :
                  exactEnrollmentKeys(params, ['owner_decision_ingress']) ? 'owner_decision_ingress' :
-                 exactEnrollmentKeys(params, ['production_research']) ? 'production_research' : null);
+                 exactEnrollmentKeys(params, ['production_research']) ? 'production_research' :
+                 exactEnrollmentKeys(params, ['production_a03_brain']) ? 'production_a03_brain' : null);
               // Reuse the exact source-owned closed parameter contract. No request
               // bytes become a command, path, environment variable or argument.
               let issueScopeValid = false;
@@ -411,7 +412,8 @@ jobs:
               if (exactEnrollmentKeys(params, ['standing_ef02'])) observedDeploy.push('PROJECT_EF02_SCOPE_CONFIGURED');
               const issueScopeCodes = {standing_issue: 'PROJECT_ISSUE_SCOPE_CONFIGURED',
                 owner_decision_ingress: 'PROJECT_ISSUE_BINDINGS_CONFIGURED',
-                production_research: 'PROJECT_A10_RESEARCH_REGISTERED'};
+                production_research: 'PROJECT_A10_RESEARCH_REGISTERED',
+                production_a03_brain: 'PROJECT_A03_BRAIN_SCOPE_CONFIGURED'};
               const scopeCodeValid = !Object.values(issueScopeCodes).includes(
                 typeof row?.code === 'string' ? row.code.split('+')[0] : '') ||
                 (observed && issueScopeValid && row.code === issueScopeCodes[issueScopeKind]);
