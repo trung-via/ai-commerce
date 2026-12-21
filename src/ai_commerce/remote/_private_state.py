@@ -29,7 +29,8 @@ def _regular(info) -> bool:
 
 
 def _windows_handle(path: Path, flags: int, *, directory: bool = False,
-                    new_file_owner_sid: str | None = None, read_only_share: bool = False):
+                    new_file_owner_sid: str | None = None, read_only_share: bool = False,
+                    rename_stage: bool = False):
     """Open the reparse point itself; deny rename/delete while the handle lives."""
     import ctypes
     from ctypes import wintypes
@@ -51,8 +52,16 @@ def _windows_handle(path: Path, flags: int, *, directory: bool = False,
         access |= 0x00080000
     if read_only_share and (directory or flags != os.O_RDONLY or new_file_owner_sid is not None):
         raise PrivateStateError("PATH_UNSAFE")
+    if (type(rename_stage) is not bool or rename_stage and (
+            directory or read_only_share or not new_file_owner_sid
+            or flags != (os.O_RDWR | os.O_CREAT | os.O_EXCL))):
+        raise PrivateStateError("PATH_UNSAFE")
+    if rename_stage:
+        # DELETE allows FileRenameInfo on this just-created handle. The
+        # share mask below still denies other writers and deleters.
+        access |= 0x00010000
     creation = 1 if flags & os.O_EXCL else 4 if flags & os.O_CREAT else 3
-    handle = create(str(path), access, 1 if read_only_share else 3, None, creation,
+    handle = create(str(path), access, 1 if read_only_share or rename_stage else 3, None, creation,
                     0x00200000 | (0x02000000 if directory else 0), None)
     created_new = bool(flags & os.O_CREAT) and (
         bool(flags & os.O_EXCL) or ctypes.get_last_error() != 183)

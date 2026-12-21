@@ -1,11 +1,15 @@
-"""Prepare and coordinate Training receipt-last publication, without a native sink.
+"""Prepare and coordinate Training receipt-last publication, with dormant native custody.
 
-No package caller supplies a production sink. A future protected owner path
-must establish actual pinned Windows custody; this module cannot provide it.
+No installed caller can activate the Windows sink. Filesystem custody alone
+is not authority to publish or evidence of enrolled grading.
 """
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from enum import Enum
 from hashlib import sha256
+import os
+import re
+from pathlib import Path
+from secrets import token_hex
 from typing import Protocol
 
 from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
@@ -95,12 +99,17 @@ def reconcile_or_publish_training_receipt(
     attempted = False
     try:
         _check(type(publish) is bool)
+        # The legacy/test coordinator cannot activate the concrete Windows sink
+        # from an arbitrary publish flag. A trusted fence-bound caller is not
+        # installed, and readback alone never gains such authority.
+        _check(not publish or not isinstance(sink, _WindowsTrainingPublicationSink))
         round_id, expected, verified_body = _verified_payloads(
             preparation, signed, authority, not_before, inspect_only=not publish,
         )
         names, limits = (*_ARMS, _RECEIPT), (_ARM_LIMIT, _ARM_LIMIT, _MAX_WIRE)
         revalidate()
         with sink.pin_round(round_id) as pinned:
+            _check(not publish or not isinstance(pinned, _WindowsPinnedTrainingRound))
             revalidate()
             current = tuple(pinned.read_exact(name, limit) for name, limit in zip(names, limits, strict=True))
             revalidate()
@@ -109,7 +118,8 @@ def reconcile_or_publish_training_receipt(
                 return result.HOLD
             if current == expected:
                 return result.OBSERVED
-            if any(data is not None for data in current):
+            if (any(data is not None for data in current)
+                    or (type(pinned) is _WindowsPinnedTrainingRound and pinned._prior_stage)):
                 return result.PARTIAL
             if not publish:
                 return result.EMPTY
@@ -130,3 +140,287 @@ def reconcile_or_publish_training_receipt(
             return result.PUBLISHED
     except (Denied, OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
         return result.UNKNOWN if attempted else result.HOLD
+
+
+
+def reconcile_observed_objective_training_receipt(
+    observed, signed: bytes, *, oracle_raw: bytes, sink: _TrainingPublicationSink,
+) -> TrainingPublicationResult:
+    """Compose exact current observation and objective proof, readback only.
+
+    Future protected independent holder calls within the original guard scope.
+    No learner-supplied score, signer callback, reservation, acceptance or
+    publication attempt crosses this interface. It does not establish native
+    grade enrollment or prove a first-publication fence.
+    """
+    from ai_commerce.wakehub_runtime.runner import _TrainingObservationJob, _TrainingObservedOriginal
+    from .training_owner_local import prepare_witnessed_objective_grade
+    from .training_verifier_custody import windows_training_verifier_custody
+
+    hold = TrainingPublicationResult.HOLD
+    try:
+        _check(type(observed) is _TrainingObservedOriginal and callable(observed.revalidate)
+               and type(observed.observation) is _TrainingObservationJob
+               and type(signed) is bytes)
+        request, guard = observed.observation, observed.revalidate
+        scope, authority = request.scope, request.grader
+        guard()
+        _check(_hex(observed.manifest_sha256) and
+               request.pilot.native_manifest(scope.turn.round_id) == observed.manifest_sha256)
+        envelope = decode(signed, _MAX_WIRE)
+        shape(envelope, "body signature_b64")
+        body = envelope["body"]
+        shape(body, "schema grader_principal receipt_id issued_at expires_at binding scores critical_failure")
+        preparation = prepare_witnessed_objective_grade(
+            pilot=request.pilot, witness=observed.witness, scope=scope, authority=authority, oracle_raw=oracle_raw,
+            route_generation=request.route_generation, receipt_id=body["receipt_id"],
+            issued_at=body["issued_at"], expires_at=body["expires_at"],
+        )
+        guard()
+        with windows_training_verifier_custody(authority.ssh_keygen, authority.ssh_keygen_sha256) as pinned:
+            _check(pinned == authority.ssh_keygen)
+            guard()
+            return reconcile_or_publish_training_receipt(
+                preparation, signed, authority=authority, not_before=scope.not_before,
+                sink=sink, revalidate=guard, publish=False,
+            )
+    except (Denied, OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return hold
+
+
+
+def _rename_held_stage_no_replace(handle: int, target: Path) -> None:
+    """Native same-handle rename only. Target was selected under fixed custody."""
+    import ctypes
+    from ctypes import wintypes
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [("flags", wintypes.DWORD), ("root_directory", wintypes.HANDLE),
+                    ("file_name_length", wintypes.DWORD), ("file_name", ctypes.c_uint16 * 1)]
+
+    name = str(target).encode("utf-16-le")
+    size = max(ctypes.sizeof(RenameInfo), RenameInfo.file_name.offset + len(name) + 2)
+    buf = ctypes.create_string_buffer(size)
+    header = RenameInfo.from_buffer(buf)
+    header.flags = 0  # FileRenameInfo ReplaceIfExists=FALSE, never POSIX replace.
+    header.root_directory = None  # absolute exact child of held same directory
+    header.file_name_length = len(name)
+    ctypes.memmove(ctypes.addressof(buf) + RenameInfo.file_name.offset, name, len(name))
+    set_info = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    set_info.restype = wintypes.BOOL
+    if not set_info(handle, 3, buf, size):  # FILE_INFO_BY_HANDLE_CLASS FileRenameInfo
+        raise OSError(ctypes.get_last_error(), "TRAINING_HELD_RENAME_UNVERIFIED")
+
+
+@contextmanager
+def _hold_native_training_promotion(
+    *, config: Path, repository_root: Path, sid: str, round_id: str, name: str,
+    data: bytes, revalidate,
+):
+    """Dormant primitive: no caller is wired to a sign or publication grant.
+
+    Caller must separately own the native grant and durable first-publication
+    fence. Hold the exact stage across the no-replace promotion and retain
+    that same file handle through consumer readback. Any failure after stage
+    creation is preserved; neither the stage nor the destination is removed.
+    """
+    from ai_commerce.remote._private_state import _regular, _windows_handle
+    from ai_commerce.wakehub_runtime.runner import _private_access, _private_identity
+
+    _check(os.name == "nt" and isinstance(config, Path) and config.is_absolute()
+           and config.parts[-3:] == ("AI-Commerce", "WakeHub", "runtime-config.json")
+           and isinstance(repository_root, Path) and repository_root.is_absolute()
+           and type(name) is str and name in (*_ARMS, _RECEIPT) and _hex(round_id)
+           and type(data) is bytes and callable(revalidate))
+    limit = _MAX_WIRE if name == _RECEIPT else _ARM_LIMIT
+    _check(0 < len(data) <= limit)
+    import msvcrt
+
+    directory = config.parent / _HANDOFF / round_id
+    final = directory / name
+    stage = directory / (name + "." + token_hex(16) + ".part")
+    revalidate()
+    with _private_access(final, repository_root) as (owner, _):
+        _check(owner == sid == _private_identity(config))
+        revalidate()
+        handle, close = _windows_handle(
+            stage, os.O_RDWR | os.O_CREAT | os.O_EXCL, new_file_owner_sid=sid, rename_stage=True,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        except BaseException:
+            close(handle)
+            raise
+        try:
+            stream = os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            identity = os.fstat(stream.fileno())
+
+            def same(path):
+                current = path.lstat()
+                _check(_regular(current) and os.path.samestat(identity, current) and _private_identity(path) == sid)
+
+            same(stage)
+            revalidate()
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.seek(0)
+            _check(stream.read(limit + 1) == data)
+            same(stage)
+            revalidate()
+            _rename_held_stage_no_replace(handle, final)
+            same(final)
+            stream.seek(0)
+            _check(stream.read(limit + 1) == data)
+            revalidate()
+            try:
+                def read_held(bound):
+                    _check(type(bound) is int and 0 < bound <= limit)
+                    revalidate()
+                    same(final)
+                    stream.seek(0)
+                    observed = stream.read(bound + 1)
+                    _check(0 < len(observed) <= bound and observed == data)
+                    same(final)
+                    revalidate()
+                    return observed
+
+                yield read_held
+            finally:
+                same(final)
+                revalidate()
+
+
+
+class _WindowsPinnedTrainingRound:
+    """Private, scoped reader/promoter. No file handle is exported or reopened."""
+    def __init__(self, stack, *, config, repository_root, sid, round_id, revalidate, prior_stage):
+        self._stack = stack
+        self._config, self._root, self._sid = config, repository_root, sid
+        self._round_id, self._guard = round_id, revalidate
+        self._dir = config.parent / _HANDOFF / round_id
+        self._readers = {}
+        self._prior_stage = prior_stage
+        self._live = True
+
+    def _bound(self, name):
+        _check(self._live and type(name) is str and name in (*_ARMS, _RECEIPT))
+        self._guard()
+        return _MAX_WIRE if name == _RECEIPT else _ARM_LIMIT
+
+    def read_exact(self, name: str, limit: int) -> bytes | None:
+        _check(type(limit) is int and 0 < limit <= self._bound(name))
+        if name not in self._readers:
+            try:
+                self._readers[name] = self._stack.enter_context(self._hold_existing(name))
+            except FileNotFoundError:
+                # Only the exact open under pinned parents may attest absence.
+                self._guard()
+                return None
+        return self._readers[name](limit)
+
+    @contextmanager
+    def _hold_existing(self, name):
+        import msvcrt
+        from ai_commerce.remote._private_state import _regular, _windows_handle
+        from ai_commerce.wakehub_runtime.runner import _private_identity
+
+        path = self._dir / name
+        handle, close = _windows_handle(path, os.O_RDONLY, read_only_share=True)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            close(handle)
+            raise
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            identity = os.fstat(stream.fileno())
+
+            def same():
+                current = path.lstat()
+                held = os.fstat(stream.fileno())
+                _check(_regular(current) and os.path.samestat(identity, current)
+                       and current.st_size == identity.st_size and _private_identity(path) == self._sid
+                       and os.path.samestat(identity, held)
+                       and (held.st_size, held.st_mtime_ns, held.st_ctime_ns)
+                       == (identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns))
+
+            def read_held(limit):
+                self._guard()
+                same()
+                stream.seek(0)
+                data = stream.read(limit + 1)
+                _check(0 < len(data) <= limit and len(data) == identity.st_size)
+                same()
+                self._guard()
+                return data
+
+            try:
+                same()
+            except FileNotFoundError:
+                # A handle already opened: a disappearing path is not absence.
+                raise ValueError("TRAINING_PUBLICATION_UNVERIFIED") from None
+            try:
+                yield read_held
+            finally:
+                same()
+
+    def promote_held_no_replace(self, name: str, data: bytes) -> None:
+        self._bound(name)
+        _check(not self._prior_stage and name not in self._readers)
+        self._readers[name] = self._stack.enter_context(_hold_native_training_promotion(
+            config=self._config, repository_root=self._root, sid=self._sid,
+            round_id=self._round_id, name=name, data=data, revalidate=self._guard,
+        ))
+
+
+class _WindowsTrainingPublicationSink:
+    """Pin one existing literal private round; never create a directory."""
+    def __init__(self, *, config: Path, repository_root: Path, sid: str, revalidate):
+        _check(os.name == "nt" and isinstance(config, Path) and config.is_absolute()
+               and config.parts[-3:] == ("AI-Commerce", "WakeHub", "runtime-config.json")
+               and isinstance(repository_root, Path) and repository_root.is_absolute()
+               and type(sid) is str and bool(sid) and callable(revalidate))
+        self._config, self._root, self._sid, self._guard = config, repository_root, sid, revalidate
+
+    @contextmanager
+    def pin_round(self, round_id):
+        from ai_commerce.wakehub_runtime.runner import _private_access, _private_identity
+
+        _check(_hex(round_id))
+        self._guard()
+        folder = self._config.parent / _HANDOFF / round_id
+        # Pin every ancestor through the containing folder for the whole readback.
+        with _private_access(folder / _RECEIPT, self._root) as (owner, _):
+            _check(owner == self._sid == _private_identity(self._config))
+            self._guard()
+            prior_stage = False
+            with os.scandir(folder) as entries:
+                for i, entry in enumerate(entries):
+                    _check(i < 32)
+                    if entry.name in (*_ARMS, _RECEIPT):
+                        continue
+                    if any(re.fullmatch(re.escape(name) + r"\.[a-f0-9]{32}\.part", entry.name)
+                           for name in (*_ARMS, _RECEIPT)):
+                        prior_stage = True
+                        continue
+                    raise ValueError("TRAINING_PUBLICATION_UNVERIFIED")
+            with ExitStack() as files:
+                pinned = _WindowsPinnedTrainingRound(
+                    files, config=self._config, repository_root=self._root,
+                    sid=self._sid, round_id=round_id, revalidate=self._guard, prior_stage=prior_stage,
+                )
+                try:
+                    yield pinned
+                finally:
+                    pinned._live = False
+                    self._guard()

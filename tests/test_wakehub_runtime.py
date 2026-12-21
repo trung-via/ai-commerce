@@ -21385,9 +21385,13 @@ def test_a03_settle_pins_original_before_storage_and_never_resends(project_issue
             assert actual.phase == "UI_TURN_OBSERVED" and actual.turn_ref == "fixture-user"
 
 
-@pytest.mark.parametrize("scenario", ["valid", "ambiguous", "preclick", "lost_user_recovered", "lost_document"])
+@pytest.mark.parametrize("scenario", ["valid", "ambiguous", "preclick", "lost_user_recovered", "lost_document", "successor", "successor_old_send"])
 @pytest.mark.parametrize("room_mode", [False, True])
 def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch, tmp_path, scenario, room_mode):
+    successor_mode = scenario.startswith("successor")
+    successor_old_send = scenario == "successor_old_send"
+    if successor_mode and not room_mode:
+        pytest.skip("successor requires protected owner-room mode")
     from ai_commerce.creative.sidecars import CreativeSidecarStore
     from ai_commerce.creative.store import CreativeStore
     from ai_commerce.production_orchestration import a03_brain_acceptance, a03_brain_request
@@ -21415,12 +21419,30 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
         r._PRODUCTION_A03_BRAIN_CONFIG: {"account_id": "fixture-only", "request_not_before": "2026-12-21T00:00:00Z"},
     }
     room_source = "9" * 40
+    a10_sha = "e" * 64
+    executor_source = "8" * 40 if successor_mode else room_source
+    executor_digest = "7" * 64
+    executor_instance = "12345678-abcd-1234-abcd-1234567890ab"
+    executor_pin = [(executor_source, executor_digest, executor_instance)]
     if room_mode:
         assert registration.source_sha != room_source
         anchor = d.A03OwnerRoomAnchor(dot_sha, "Sentinel_" + "1" * 32, "2" * 64, "3" * 64)
         raw[r._PRODUCTION_A03_BRAIN_CONFIG].pop("account_id")
         raw[r._PRODUCTION_A03_BRAIN_CONFIG]["owner_room"] = asdict(anchor)
         raw[r._PRODUCTION_A03_BRAIN_CONFIG]["source_sha"] = room_source
+        if successor_mode:
+            policy = raw[r._PRODUCTION_A03_BRAIN_CONFIG]
+            policy["reader_mode"] = a03_brain_request.A03_OWNER_LOCAL_READER
+            original_policy = dict(policy)
+            policy["successor_executor"] = {
+                "origin_policy_sha256": r.digest(original_policy),
+                "a10_request_sha256": a10_sha,
+                "executor_source_sha": executor_source,
+                "executor_source_digest": executor_digest,
+                "executor_run_instance": executor_instance,
+                "room_anchor_sha256": anchor.commitment,
+            }
+            assert r._a03_base_policy(policy) == original_policy
         def prove_room(self, *, binding, browser, tab, anchor, native_run_sha256, source_sha, revalidate):
             revalidate()
             assert native_run_sha256 == "4" * 64
@@ -21446,10 +21468,16 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
         room_source if room_mode else registration.source_sha, "journey:synthetic", "cycle:synthetic", "job", "a" * 64, "receipt",
         IDENTITY["brief_sha256"], json.dumps({"brief_id": IDENTITY["brief_id"],
                                                "source_refs": list(IDENTITY["authorized_source_refs"])}).encode())
-    a10_sha = "e" * 64
+    found_a10 = [a10_sha]
     def discover(**kwargs):
         assert kwargs["source_sha"] == task.source_sha
-        return ((a10_sha, task),)
+        if successor_mode:
+            assert kwargs["request_not_before"] == original_policy["request_not_before"]
+            assert task.source_sha == room_source != executor_source
+            if (kwargs["authorization_ref"] != "owner-bound"
+                    or kwargs.get("a10_request_sha256") not in (None, found_a10[0])):
+                return ()
+        return ((found_a10[0], task),)
     monkeypatch.setattr(a03_brain_request, "discover_a03_brain_intakes", discover)
     cand = SimpleNamespace(request_sha256=a10_sha, source_sha=task.source_sha,
                            accepted_receipt={"outcome": "SELECT"}, grant=None)
@@ -21482,7 +21510,83 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
         state["click_ready"] = False
 
     run_sha = ["4" * 64]
-    native_source = [room_source]
+    native_source = [executor_source]
+    readback_count = []
+    if successor_mode:
+        from contextlib import asynccontextmanager
+        from ai_commerce.wakehub_cdp import cdp_exact_dot_effect as exact
+
+        doc = exact.OwnedDotDocument("c" * 32, "d" * 32, "a" * 64, "b" * 32, "f" * 32)
+        user = "Sentinel_" + "c" * 32
+        assistant = "Sentinel_" + "d" * 32
+        sent = []
+
+        class FakeDriver:
+            async def create_owned_blank(self, mark):
+                blank = exact.OwnedDotDocument(doc.context_id, doc.target_id, None)
+                mark(blank)
+                return blank
+
+            async def navigate_owned_dot(self, blank):
+                assert blank.target_id == doc.target_id
+                return doc
+
+            async def snapshot_refs(self, given):
+                assert given == doc
+                return ()
+
+            async def insert(self, given, refs):
+                assert given == doc and not refs
+                return "DOT_INSERT_STAGED_EXACT"
+
+            async def await_native_button(self, given, refs):
+                assert given == doc and not refs
+                return object()
+
+            async def revalidate_hit(self, given, button, refs):
+                assert given == doc and button is not None and not refs
+                return object()
+
+            async def click_once(self, given, hit):
+                assert given == doc and hit is not None
+                state["click_count"] += 1
+
+            async def prove_user(self, given, refs):
+                assert given == doc and not refs
+                return user
+
+        @asynccontextmanager
+        async def fake_open_native(**kwargs):
+            assert kwargs["room_scope"].source_sha == native_source[0]
+            assert kwargs["room_scope"].native_run_sha256 == run_sha[0]
+            assert kwargs["room_scope"].anchor == anchor
+            kwargs["revalidate"]()
+            sent.append(kwargs["message"])
+            yield FakeDriver()
+
+        @asynccontextmanager
+        async def fake_open_original(**kwargs):
+            assert kwargs["expected"] == doc
+            assert kwargs["room_scope"].source_sha == executor_source
+            assert kwargs["room_scope"].native_run_sha256 == run_sha[0]
+            kwargs["revalidate"]()
+            readback_count.append(1)
+
+            async def sample(given, *, user_ref, **_):
+                assert given == doc and user_ref == user
+                result = responder(None, sent[0])
+                return dict(result, userRef=user, assistantRef=assistant, directReply=True,
+                            replyToRef=user, authorEvidence="DOT_MESSAGE_MARKED")
+
+            class ReadOnly:
+                async def read_original_a03(self, given, user_ref):
+                    return await kwargs["read_a03"](given, user_ref, sample)
+
+            yield ReadOnly(), doc
+
+        monkeypatch.setattr(exact, "open_native_dot_driver", fake_open_native)
+        monkeypatch.setattr(exact, "open_original_dot_readback", fake_open_original)
+        monkeypatch.setattr(d, "_PROJECT_POLL_SECONDS", 0)
 
     def chrome():
         ch = object.__new__(r._SupervisorChrome)
@@ -21494,20 +21598,70 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
         ch._operational_custody = lambda: None
         ch._operational_run_sha256 = run_sha[0] if room_mode else None
         ch._operational_run_source_sha = native_source[0] if room_mode else None
+        ch._operational_run_executor = executor_pin[0] if successor_mode else None
         ch._route_snapshot = lambda _: (Path("C:/local"), 1, "S-1", None, object(), "desktop")
         return ch
 
     owned = r.Result("ACK", "CHROME_OWNED", "GITHUB_AUTHENTICATED")
-    if room_mode:
+    if successor_mode:
+        original_pin = executor_pin[0]
+        for wrong_source, pin in (
+            (room_source, original_pin),
+            (executor_source, (executor_source, "6" * 64, executor_instance)),
+            (executor_source, (executor_source, executor_digest, "abcdefab-abcd-abcd-abcd-1234567890ab")),
+        ):
+            native_source[0], executor_pin[0] = wrong_source, pin
+            held = r._registered_result(lambda: r._stage_project_a03_brain(chrome()))
+            assert held.code == "A03_BRAIN_SUCCESSOR_EXECUTOR_UNPROVEN", held
+            assert state["click_count"] == 0
+        native_source[0], executor_pin[0] = executor_source, original_pin
+        found_a10[0] = "6" * 64
+        rejected = r._run_project_wake(chrome(), owned)
+        assert rejected.status == "HOLD" and state["click_count"] == 0
+        found_a10[0] = a10_sha
+    elif room_mode:
         native_source[0] = registration.source_sha
         held = r._registered_result(lambda: r._stage_project_a03_brain(chrome()))
         assert held.code == "A03_BRAIN_OWNER_ROOM_UNPROVEN" and state["click_count"] == 0
         native_source[0] = room_source
+    if successor_old_send:
+        protected_successor_policy = raw[r._PRODUCTION_A03_BRAIN_CONFIG]
+        raw[r._PRODUCTION_A03_BRAIN_CONFIG] = original_policy
+        i["save"](cfg, raw)
+        rt = r._read_runtime_config(cfg, i["root"])
+        native_source[0], run_sha[0] = room_source, "1" * 64
     first = r._run_project_wake(chrome(), owned)
+    if scenario == "successor":
+        cfg_scope = raw[r._PRODUCTION_RESEARCH_CONFIG]
+        raw[r._PRODUCTION_RESEARCH_CONFIG] = dict(cfg_scope, authorization_ref="different-owner-scope")
+        i["save"](cfg, raw)
+        rt = r._read_runtime_config(cfg, i["root"])
+        inactive = r._run_project_wake(chrome(), owned)
+        assert inactive.status in ("HOLD", "UNKNOWN_EFFECT") and state["click_count"] == 1
+        assert not readback_count and not (store.root / "brain-turn-by-request").exists()
+        raw[r._PRODUCTION_RESEARCH_CONFIG] = cfg_scope
+        i["save"](cfg, raw)
+        rt = r._read_runtime_config(cfg, i["root"])
+    if successor_old_send:
+        assert first.code == "A03_BRAIN_RESPONSE_PENDING" and state["click_count"] == 1, first
+        raw[r._PRODUCTION_A03_BRAIN_CONFIG] = protected_successor_policy
+        i["save"](cfg, raw)
+        rt = r._read_runtime_config(cfg, i["root"])
+        native_source[0], run_sha[0] = executor_source, "4" * 64
+        pending[0] = False
+        held = r._run_project_wake(chrome(), owned)
+        assert held.status == "UNKNOWN_EFFECT" and held.code == "A03_BRAIN_OWNER_ROOM_RUN_CHANGED", held
+        assert state["click_count"] == 1 and not readback_count and len(sent) == 1
+        assert not (store.root / "brain-turn-by-request").exists()
+        with closing(sqlite3.connect(rt.journal.path)) as db:
+            chat_id, encoded = db.execute("SELECT chat_id,record FROM project_wakes").fetchone()
+            old = r._ProjectReservation.read(encoded, chat_id)
+            assert old.phase == "SEND_RESERVED" and old.a03_native_run_sha256 == "1" * 64
+        return
     assert not state["project_visits"]
     assert state["click_count"] == (0 if scenario == "preclick" else 1), first
-    if scenario in ("valid", "lost_user_recovered"):
-        assert first.code == ("A03_BRAIN_RESPONSE_PENDING" if scenario == "valid" else
+    if scenario in ("valid", "lost_user_recovered", "successor"):
+        assert first.code == ("A03_BRAIN_RESPONSE_PENDING" if scenario in ("valid", "successor") else
                               "PROJECT_USER_TURN_UNVERIFIED"), first
         second = r._run_project_wake(chrome(), owned)
         assert second.status == "UNKNOWN_EFFECT", second
@@ -21529,6 +21683,12 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
             # prior pinned observation. The witness fixture would reject a
             # browser observation on this new Run.
             run_sha[0] = "8" * 64
+            if successor_mode:
+                calls_before = len(readback_count)
+                held = r._run_project_wake(chrome(), owned)
+                assert held.status == "UNKNOWN_EFFECT" and held.code == "A03_BRAIN_OWNER_ROOM_RUN_CHANGED"
+                assert len(readback_count) == calls_before and state["click_count"] == 1
+                run_sha[0] = "4" * 64
         settled = r._run_project_wake(chrome(), owned)
         assert settled.code == "R2_R3_BRAIN_OUTPUT_VERIFIED", settled
         assert len(list((store.root / "brain-production-packages").glob("*.json"))) == 1
@@ -21555,8 +21715,15 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
         if room_mode:
             assert "a03_account_sha256" not in json.loads(saved.record())
         assert saved.phase == {"valid": "UI_TURN_OBSERVED", "lost_user_recovered": "UI_TURN_OBSERVED",
+                               "successor": "UI_TURN_OBSERVED",
                                "ambiguous": "SEND_RESERVED", "lost_document": "SEND_RESERVED",
                                "preclick": "SEND_RESERVED"}[scenario]
+        if successor_mode:
+            assert (saved.cdp_target_id, saved.cdp_context_id, saved.cdp_frame_id, saved.cdp_loader_id) == (
+                doc.target_id, doc.context_id, doc.frame_id, doc.loader_id,
+            )
+            assert len(sent) == 1 and state["click_count"] == 1
+            assert len(readback_count) == 2 and task.source_sha == room_source
         if scenario == "lost_document":
             assert saved.user_turn_ref is None
 
@@ -21628,7 +21795,9 @@ def test_a03_exact_reader_is_witness_bound_and_never_writes(project_issue_ingres
     assert not f.journal.path.with_name(f.journal.path.name + "-wal").exists()
 
 
-@pytest.mark.parametrize("scenario", ["ok", "source", "pending", "owner", "drift", "other_session"])
+@pytest.mark.parametrize("scenario", [
+    "ok", "source", "pending", "owner", "drift", "other_session", "missing_instance", "invalid_instance",
+])
 def test_a03_reader_cli_requires_exact_private_run_and_source_tree(tmp_path, monkeypatch, scenario):
     from ai_commerce.hostops_v3 import personal
 
@@ -21638,37 +21807,45 @@ def test_a03_reader_cli_requires_exact_private_run_and_source_tree(tmp_path, mon
     file.write_text("x = 1", encoding="ascii")
     source_sha = "a" * 40
     manifest = [["ai_commerce/example.py", r.bytes_digest(file.read_bytes())]]
+    sid, desktop = "S-1-5-21-1000", "c" * 64
+    instance = "12345678-abcd-1234-abcd-1234567890ab"
     run = {"source_sha": source_sha, "source_digest": r.bytes_digest(
         json.dumps(manifest, separators=(",", ":")).encode("ascii")),
         "config": str(tmp_path / "AI-Commerce" / "WakeHub" / "runtime-config.json"),
-        "config_digest": "b" * 64, "desktop": "desktop", "session": 1, "nonce": "1" * 32}
+        "config_digest": "b" * 64, "desktop": desktop, "sid": sid, "session": 1,
+        "nonce": "1" * 32, "instance": instance}
+    # Parse the synthetic Run with the real mandatory-instance contract.
+    if scenario == "missing_instance":
+        run.pop("instance")
+    elif scenario == "invalid_instance":
+        run["instance"] = "unverified"
     initial = json.dumps(run)
+    drifted = json.dumps({**run, "instance": "22345678-abcd-1234-abcd-1234567890ab"})
     if scenario == "source":
         file.write_text("x = 2", encoding="ascii")
     monkeypatch.setattr(r, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(r, "_CODE_ROOT", root)
     monkeypatch.setattr(personal, "ROOTS", {"workspace": root})
-    monkeypatch.setattr(personal, "_parse_supervisor_intent", lambda *_a, **_k: run)
     monkeypatch.setattr(r, "_supervisor_active", lambda: True)
     reads = []
 
     def value(name):
         if name == "Run":
             reads.append(name)
-            return initial if scenario != "drift" or len(reads) == 1 else "changed"
+            return initial if scenario != "drift" or len(reads) == 1 else drifted
         if name == "UpgradePending" and scenario == "pending":
             return "pending"
         return None
 
     monkeypatch.setattr(r, "_supervisor_deployment_value", value)
-    monkeypatch.setattr(r, "_supervisor_owner_session", lambda **_: ((tmp_path, 1, "owner"), "desktop"))
-    monkeypatch.setattr(r.chrome_acquisition, "_enrollment_operator", lambda **_: (tmp_path, 2 if scenario == "other_session" else 1, "owner"))
-    monkeypatch.setattr(r, "_supervised_desktop", lambda *_: "desktop")
+    monkeypatch.setattr(r, "_supervisor_owner_session", lambda **_: ((tmp_path, 1, sid), desktop))
+    monkeypatch.setattr(r.chrome_acquisition, "_enrollment_operator", lambda **_: (tmp_path, 2 if scenario == "other_session" else 1, sid))
+    monkeypatch.setattr(r, "_supervised_desktop", lambda *_: desktop)
     monkeypatch.setattr(personal, "_read_supervisor_health",
                         lambda *_a, **_k: {"mode": r._OPERATIONAL_TICK_V1})
     monkeypatch.setattr(r, "_deployment_config", lambda *_: (run["config_digest"], True))
     monkeypatch.setattr(r, "_read_runtime_config", lambda *_: SimpleNamespace(
-        principal="wrong" if scenario == "owner" else "owner", registration=SimpleNamespace(project_only=True)))
+        principal="wrong" if scenario == "owner" else sid, registration=SimpleNamespace(project_only=True)))
     monkeypatch.setattr(r.chrome_acquisition, "_no_links", lambda _: True)
 
     def git(*args):
@@ -21685,9 +21862,18 @@ def test_a03_reader_cli_requires_exact_private_run_and_source_tree(tmp_path, mon
     if scenario == "ok":
         assert r.read_native_a03_request_chunk(**selectors) == {"stub": True}
     else:
-        with pytest.raises(r.RuntimeHold):
+        reason = {
+            "source": "A03_BRAIN_READER_NATIVE_SOURCE_UNVERIFIED",
+            "owner": "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
+            "other_session": "A03_BRAIN_READER_NATIVE_OWNER_UNVERIFIED",
+        }.get(scenario, "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+        with pytest.raises(r.RuntimeHold, match=f"^{reason}$"):
             r.read_native_a03_request_chunk(**selectors)
     assert len(projected) == (1 if scenario in ("ok", "drift") else 0)
+    if projected:
+        assert projected[0]["native_executor"] == (source_sha, run["source_digest"], instance)
+        assert projected[0]["native_run_sha256"] == r.bytes_digest(initial.encode("utf-8"))
+        assert projected[0]["successor_config_attested"] is False
 
 
 def test_a03_source_event_is_typed_and_keeps_identity_across_policy_drift():
@@ -26349,3 +26535,58 @@ def test_m00_exact_virgin_cdp_continuation_existing_owner_scope(flat05, tmp_path
     assert bool(stored.a10_virgin_continuation_sha256) == (scenario == "exact")
     assert stored.delivery_reason == (initial_status, initial_code)
 
+
+
+
+def test_a03_successor_executor_is_one_original_request_and_one_protected_run():
+    from dataclasses import asdict
+    from ai_commerce.production_orchestration.a03_brain_request import A03_OWNER_LOCAL_READER
+
+    anchor = r.cdp_doorbell.A03OwnerRoomAnchor(
+        r.cdp_doorbell._OWNER_DOT_URL_SHA256, "Sentinel_" + "a"*32, "b"*64, "c"*64,
+    )
+    origin = "1"*40
+    current = "2"*40
+    source_digest = "3"*64
+    instance = "12345678-abcd-1234-abcd-1234567890ab"
+    a10_sha = "4"*64
+    base = {"owner_room": asdict(anchor), "source_sha": origin,
+            "request_not_before": "2026-12-01T00:00:00Z", "reader_mode": A03_OWNER_LOCAL_READER}
+    fields = dict(origin_policy_sha256=r.digest(base), a10_request_sha256=a10_sha,
+                  executor_source_sha=current, executor_source_digest=source_digest,
+                  executor_run_instance=instance, room_anchor_sha256=anchor.commitment)
+    raw = dict(base, successor_executor=fields)
+    r._validate_a03_brain_policy_fields(raw)
+    assert r._a03_base_policy(raw) == base
+    assert r._a03_protected_policy_reload(base, raw)
+    assert r._a03_protected_policy_reload(raw, raw)
+    assert not r._a03_protected_policy_reload(None, raw)
+    assert not r._a03_protected_policy_reload(raw, base)
+    assert not r._a03_protected_policy_reload(raw, dict(raw, successor_executor=dict(fields,
+                                                     a10_request_sha256="8"*64)))
+    for change in (dict(origin_policy_sha256="0"*64), dict(room_anchor_sha256="0"*64),
+                   dict(executor_source_sha=origin), dict(executor_run_instance=""), dict(extra=True)):
+        with pytest.raises(r.RuntimeHold, match="A03_BRAIN_POLICY_INVALID"):
+            r._validate_a03_brain_policy_fields(dict(base, successor_executor=fields | change))
+    with pytest.raises(r.RuntimeHold, match="A03_BRAIN_POLICY_INVALID"):
+        r._validate_a03_brain_policy_fields(dict(raw, request_not_before="2026-12-02T00:00:00Z"))
+
+    policy = r._A03BrainStandingPolicy("5"*64, None, base["request_not_before"], origin,
+                                       A03_OWNER_LOCAL_READER, anchor, r._A03SuccessorExecutor(**fields))
+    custody = []
+    chrome = object.__new__(r._SupervisorChrome)
+    chrome._operational_custody = lambda: custody.append(True)
+    chrome._operational_run_sha256 = "9"*64
+    chrome._operational_run_source_sha = current
+    chrome._operational_run_executor = (current, source_digest, instance)
+    scope = r._a03_room_turn_scope(policy, chrome, a10_request_sha256=a10_sha)
+    assert (scope.source_sha, scope.native_run_sha256, scope.anchor) == (current, "9"*64, anchor)
+    assert policy.source_sha == origin
+    assert custody == [True]
+    for other_job, pin in ((None, chrome._operational_run_executor),
+                           ("8"*64, chrome._operational_run_executor),
+                           (a10_sha, (current, "8"*64, instance)),
+                           (a10_sha, (current, source_digest, "fedcba98-abcd-1234-abcd-1234567890ab"))):
+        chrome._operational_run_executor = pin
+        with pytest.raises(r.RuntimeHold, match="A03_BRAIN_SUCCESSOR_EXECUTOR_UNPROVEN"):
+            r._a03_room_turn_scope(policy, chrome, a10_request_sha256=other_job)

@@ -143,8 +143,182 @@ def load_owner_training_inputs(
                                    sha256(raw_plan).hexdigest())
 
 
+@dataclass(frozen=True, repr=False)
+class TrainingUnsignedOwnerProposal:
+    """Exact owner-local bytes. Contains private launch/account data; do not log."""
+
+    body: bytes
+    plan_sha256: str
+    manifests: tuple[str, str]
+
+
+def prepare_owner_training_proposal(
+    *, config: Path, repository_root: Path, launch: TrainingLaunchBinding,
+    revalidate_owner, now,
+) -> TrainingUnsignedOwnerProposal:
+    """Read a verified current launch and fixed plan; never sign, write or Start.
+
+    Only the protected attended owner composition may supply launch/revalidation.
+    This helper cannot establish CDP account, task, Run or operator custody.
+    """
+    from ai_commerce.wakehub_runtime import runner
+    from .training_admission import prepare_training_admission_body
+    from .training_private_plan import private_plan_manifest_digests
+    from .training_verifier_custody import _windows_system_directory
+
+    _check(type(launch) is TrainingLaunchBinding and isinstance(config, Path)
+           and config.is_absolute() and callable(revalidate_owner) and callable(now))
+    revalidate_owner()
+    raw, config_bytes = runner._read_owned_json_snapshot(config, repository_root)
+    runtime = runner._read_runtime_config(config, repository_root, registration_only=True)
+    binding = runtime.registration.binding
+    _check(runtime.raw == raw and runtime.registration.project_only and runtime.path == config
+           and runtime.principal == launch.windows_sid and runtime.project is not None
+           and runtime.project.account_id == launch.account_id
+           and binding.route_id == "decision-project" and binding.generation == launch.route_generation)
+    pins = runner._training_owner_setup_pins(raw.get(runner._TRAINING_OWNER_SETUP_CONFIG))
+    executable = _windows_system_directory() / "OpenSSH" / "ssh-keygen.exe"
+    paths = tuple(config.with_name(name) for name in (
+        "training-v2-pilot.json", "training-v2-owner.allowed_signers", "training-v2-grader.allowed_signers",
+    ))
+    enrollment = TrainingOwnerEnrollment(
+        pins["owner_principal"], paths[1], pins["owner_policy_sha256"], executable,
+        pins["verifier_sha256"], pins["grader_principal"], pins["grader_policy_sha256"],
+    )
+    grader = TrainingGradeAuthority(
+        pins["grader_principal"], paths[2], pins["grader_policy_sha256"], executable, pins["verifier_sha256"],
+    )
+
+    def plan_snapshot():
+        return _owned_bytes(paths[0], repository_root, launch.windows_sid, 32768)
+
+    def reprove():
+        revalidate_owner()
+        _check(runner._read_owned_json_snapshot(config, repository_root) == (raw, config_bytes)
+               and runner._prove_training_owner_setup_files(pins, config, repository_root) == pins)
+        revalidate_owner()
+
+    reprove()
+    plan = plan_snapshot()
+    manifests = private_plan_manifest_digests(plan, launch, grader)
+    stamp = now()
+    _check(type(stamp) is int and stamp > 0)
+    body = canonical(prepare_training_admission_body(
+        enrollment, launch, manifests, grader, issued_at=stamp, expires_at=stamp + 1800, now=stamp,
+    ))
+    reprove()
+    _check(plan_snapshot() == plan)
+    revalidate_owner()
+    return TrainingUnsignedOwnerProposal(body, sha256(plan).hexdigest(), manifests)
+
+
 def _native_no_delete_supported() -> bool:
     return os.name == "nt"
+
+
+def initialize_owner_training_paused(
+    *, config: Path, repository_root: Path, launch: TrainingLaunchBinding,
+    proposal: TrainingUnsignedOwnerProposal, revalidate_owner, now,
+) -> str:
+    """Create the fixed first ledger paused, without a Start, grant, or round.
+
+    Call only under the actual attended owner's protected tick fence. After an
+    ambiguous first create never retry or remove the resulting file implicitly.
+    """
+    from ai_commerce.wakehub_runtime import runner
+
+    _check(type(proposal) is TrainingUnsignedOwnerProposal and type(proposal.body) is bytes
+           and 0 < len(proposal.body) <= 8192 and callable(now)
+           and isinstance(config, Path) and config.is_absolute()
+           and type(launch) is TrainingLaunchBinding and callable(revalidate_owner))
+    if not _native_no_delete_supported():
+        raise ValueError("TRAINING_PRIVATE_LEDGER_NO_DELETE_UNPROVEN")
+    try:
+        body = decode(proposal.body, 8192)
+    except Denied:
+        raise ValueError("TRAINING_PRIVATE_INPUT_UNVERIFIED") from None
+    issued_at, expires_at = body.get("issued_at"), body.get("expires_at")
+
+    def reprove():
+        current = now()
+        _check(type(current) is int and type(issued_at) is int and type(expires_at) is int
+               and 0 < issued_at <= current < expires_at and expires_at - issued_at == 1800)
+        exact = prepare_owner_training_proposal(
+            config=config, repository_root=repository_root, launch=launch,
+            revalidate_owner=revalidate_owner, now=lambda: issued_at,
+        )
+        _check(exact == proposal)
+        revalidate_owner()
+
+    ledger = config.with_name(_LEDGER)
+    sidecars = tuple(ledger.with_name(ledger.name + suffix) for suffix in ("-wal", "-shm", "-journal"))
+
+    def require_absent(*paths):
+        for path in paths:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise ValueError("TRAINING_FIRST_LEDGER_ABSENCE_UNPROVEN") from None
+            raise ValueError("TRAINING_FIRST_LEDGER_ALREADY_PRESENT")
+
+    def paused_image():
+        # Initialize the actual TrainingLedger schema in memory. No SQLite
+        # create/migration call ever runs on the final pathname in this path.
+        with closing(TrainingLedger(Path(":memory:"))._connect()) as db:
+            _check(db.execute("SELECT singleton, paused FROM training_control").fetchall() == [(1, 1)]
+                   and db.execute("SELECT count(*) FROM training_round").fetchone() == (0,)
+                   and db.execute("SELECT count(*) FROM training_native_attempt").fetchone() == (0,)
+                   and db.execute("SELECT count(*) FROM training_resume_witness").fetchone() == (0,)
+                   and db.execute("SELECT count(*) FROM sqlite_master WHERE name='training_owner_start'").fetchone()
+                   == (0,))
+            data = db.serialize()
+            _check(0 < len(data) <= 1024 * 1024)
+            return data
+
+    reprove()
+    require_absent(ledger, *sidecars)
+    image = paused_image()
+    with runner._private_access(ledger, repository_root) as (owner, files):
+        _check(owner == launch.windows_sid)
+        reprove()
+        require_absent(ledger, *sidecars)
+        # The protected Windows file helper uses CREATE_NEW and denies
+        # delete/rename sharing. Never use replace or truncate.
+        try:
+            fd = files.open(ledger.name, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+        except FileExistsError:
+            raise ValueError("TRAINING_FIRST_LEDGER_ALREADY_PRESENT") from None
+        except (OSError, ValueError):
+            # The native helper can fail after creation while provisioning
+            # ownership. A missing return handle isn't a no-effect receipt.
+            raise ValueError("TRAINING_FIRST_LEDGER_UNKNOWN_READBACK") from None
+        try:
+            with os.fdopen(fd, "r+b") as stream:
+                opened = os.fstat(stream.fileno())
+
+                def same_file():
+                    named = ledger.lstat()
+                    _check(runner._regular(named) and os.path.samestat(opened, named)
+                           and runner._private_identity(ledger) == owner)
+
+                same_file()
+                stream.write(image)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.seek(0)
+                _check(stream.read(len(image) + 1) == image)
+                same_file()
+                require_absent(*sidecars)
+                reprove()
+                same_file()
+                require_absent(*sidecars)
+        except (OSError, ValueError, Denied, TypeError):
+            # Leave anything observed in place. Only independent readback
+            # of its exact bytes may resolve this disposition.
+            raise ValueError("TRAINING_FIRST_LEDGER_UNKNOWN_READBACK") from None
+    return sha256(image).hexdigest()
 
 
 @contextmanager
@@ -298,6 +472,132 @@ def read_owner_training_started(
         return started
 
 
+@dataclass(frozen=True, repr=False)
+class TrainingAttendedFirstSetup:
+    """Private result returned to the same trusted attended composition."""
+
+    proposal: TrainingUnsignedOwnerProposal
+    launch: TrainingLaunchBinding
+    paused_ledger_sha256: str
+
+
+def _attended_training_scope(chrome, repository_root: Path, observe_literal_account):
+    """Join native attended identity to the already-protected exact Run.
+
+    The account reader is an existing, source-owned CDP witness operation
+    supplied by the protected caller, never CLI/Issue data or configuration.
+    No browser is opened or selected by this helper.
+    """
+    from ai_commerce.wakehub_runtime import runner
+    from ai_commerce.hostops_v3.security import windows_identity
+
+    _check(type(chrome) is runner._SupervisorChrome and not chrome.hostops
+           and isinstance(repository_root, Path) and repository_root == runner._CODE_ROOT
+           and callable(observe_literal_account))
+    custody = chrome._operational_custody
+    context = chrome.sender.project_context
+    runtime = chrome.runtime
+    _check(custody is not None and type(context) is tuple and len(context) == 2
+           and not chrome.stop())
+    owner, desktop = context
+
+    def local_guard():
+        _check(chrome._operational_custody is custody and chrome.sender.project_context == context
+               and not chrome.stop() and not chrome.hostops and chrome.runtime is runtime)
+        custody()
+        attended = runner.chrome_acquisition._enrollment_operator(attended=True)
+        sid, elevated = windows_identity()
+        _check(attended == owner and sid == owner[2] and elevated is False
+               and runner._supervised_desktop(owner[1], owner[2]) == desktop
+               and runtime.path == owner[0] / "AI-Commerce" / runner._RUNTIME_CONFIG_LOCATIONS[0])
+
+    local_guard()
+    dot = runner.cdp_doorbell._OWNER_DOT_URL_SHA256
+    launch = runner._owner_training_launch(chrome, dot)
+
+    def revalidate():
+        local_guard()
+        _check(runner._owner_training_launch(chrome, dot) == launch)
+        actual = observe_literal_account()
+        _check(type(actual) is str and actual == launch.account_id)
+        local_guard()
+
+    revalidate()
+    return runtime.path, launch, revalidate
+
+
+def prepare_attended_first_training_setup(
+    *, chrome, repository_root: Path, observe_literal_account, now,
+) -> TrainingAttendedFirstSetup:
+    """Prepare only, under explicit attended setup custody; never Start."""
+    config, launch, guard = _attended_training_scope(chrome, repository_root, observe_literal_account)
+    proposal = prepare_owner_training_proposal(
+        config=config, repository_root=repository_root, launch=launch, revalidate_owner=guard, now=now,
+    )
+    paused_digest = initialize_owner_training_paused(
+        config=config, repository_root=repository_root, launch=launch, proposal=proposal,
+        revalidate_owner=guard, now=now,
+    )
+    return TrainingAttendedFirstSetup(proposal, launch, paused_digest)
+
+
+def start_attended_first_training_setup(
+    *, chrome, repository_root: Path, observe_literal_account, setup: TrainingAttendedFirstSetup, now,
+) -> str:
+    """Internal target of a separate, explicit owner Start action, never a tick hook.
+
+    The fixed signed envelope must already be present, signed independently by
+    the owner. This does not sign, save a signature, dispatch, nor accept
+    arbitrary owner authority from args. One CAS max, then readback only.
+    """
+    from ai_commerce.wakehub_runtime import runner
+
+    _check(type(setup) is TrainingAttendedFirstSetup and _hex(setup.paused_ledger_sha256)
+           and type(setup.proposal) is TrainingUnsignedOwnerProposal and callable(now))
+    config, launch, guard = _attended_training_scope(chrome, repository_root, observe_literal_account)
+    _check(launch == setup.launch)
+    loaded = runner._compose_training_owner_from_protected_pins(chrome, repository_root)
+    _check(type(loaded) is runner._TrainingOwnerLocalComposition)
+    signed = decode(loaded.job.grant, _MAX_WIRE)
+    _check(canonical(signed.get("body")) == setup.proposal.body)
+    args = dict(config=config, repository_root=repository_root, launch=launch, enrollment=loaded.enrollment,
+                grader=loaded.job.grader, manifests=setup.proposal.manifests, grant=loaded.job.grant, now=now)
+
+    def readback():
+        return read_owner_training_started(**args, revalidate_owner=guard)
+
+    if readback():
+        return "TRAINING_OWNER_START_ALREADY_OBSERVED"
+
+    def pristine():
+        guard()
+        image = _owned_bytes(config.with_name(_LEDGER), repository_root, launch.windows_sid, 1024 * 1024)
+        _check(sha256(image).hexdigest() == setup.paused_ledger_sha256)
+        guard()
+
+    pristine()
+    try:
+        changed = set_owner_training_paused(
+            **args, paused=False, expected_paused=True, revalidate_owner=pristine,
+        )
+    except ValueError as exc:
+        if str(exc) != "TRAINING_PRIVATE_CONTROL_UNKNOWN_READBACK":
+            raise
+        try:
+            if readback():
+                return "TRAINING_OWNER_START_OBSERVED"
+        except (OSError, ValueError, Denied):
+            pass
+        return "TRAINING_OWNER_START_UNKNOWN_READBACK"
+    try:
+        if readback():
+            return "TRAINING_OWNER_START_OBSERVED"
+    except (OSError, ValueError, Denied):
+        return "TRAINING_OWNER_START_UNKNOWN_READBACK"
+    return ("TRAINING_OWNER_START_UNKNOWN_READBACK" if changed else
+            "TRAINING_OWNER_START_NOT_OBSERVED")
+
+
 def mirror_existing_protected_pause(*, chrome, launch: TrainingLaunchBinding, repository_root: Path) -> bool:
     """Mirror an already owner-authorized exact protected Pause, never unpause."""
     from ai_commerce.wakehub_runtime.runner import (
@@ -342,6 +642,10 @@ def read_owner_training_pause(*, config: Path, repository_root: Path, sid: str, 
             return bool(rows[0][0])
 
 
+class TrainingReceiptReadbackOnly(ValueError):
+    """A seen receipt marker lost an arm or the marker during readback."""
+
+
 def read_owner_training_completion(
     *, config: Path, repository_root: Path, launch: TrainingLaunchBinding,
     offer, enrollment: TrainingOwnerEnrollment, grader: TrainingGradeAuthority,
@@ -371,6 +675,13 @@ def read_owner_training_completion(
         receipt = location / _RECEIPT
         try:
             raw = _owned_bytes(receipt, repository_root, launch.windows_sid, _MAX_WIRE)
+        except FileNotFoundError:
+            # Arms may be safely staged by the existing independent producer;
+            # no complete receipt is available. This never permits publishing.
+            return None
+        except (OSError, ValueError, TypeError):
+            raise ValueError("TRAINING_PRIVATE_INPUT_UNVERIFIED") from None
+        try:
             envelope = decode(raw, _MAX_WIRE)
             shape(envelope, "body signature_b64")
             body = envelope["body"]
@@ -401,8 +712,9 @@ def read_owner_training_completion(
             _receipt_window(body, offer.not_before, resume=False)
             return _TrainingGradeInput(offer.turn.round_id, raw, arm_bytes)
         except FileNotFoundError:
-            # The producer may not have finished an atomic publication.
-            return None
+            # A receipt-last marker was already observed. Missing bytes are
+            # inconsistent custody, not an empty slot or new publish authority.
+            raise TrainingReceiptReadbackOnly("TRAINING_PRIVATE_ARTIFACTS_PARTIAL_READBACK_ONLY") from None
         except (Denied, OSError, TypeError, KeyError, ValueError, RecursionError):
             raise ValueError("TRAINING_PRIVATE_INPUT_UNVERIFIED") from None
 

@@ -832,3 +832,64 @@ def test_owner_training_binding_uses_live_run_and_never_substitutes_account():
     with pytest.raises(r.RuntimeHold, match="TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED"):
         r._owner_training_launch(chrome, "d" * 64)
     assert custody_reads == [True]
+
+
+def test_installed_protected_training_does_not_dispatch_without_enrolled_producer(
+    synthetic_project_activation, monkeypatch,
+):
+    """The actual scheduled composition holds before first reserve/USER."""
+    from contextlib import contextmanager
+    from ai_commerce.wakehub_runtime import runner as r
+
+    native = synthetic_project_activation
+    assert native.activate() == r._PROJECT_ACTIVATED
+    configured = json.loads(native.config.read_bytes())
+    configured[r._PROJECT_WAKE]["account_id"] = "fixture-literal-account"
+    configured[r._TRAINING_OWNER_SETUP_CONFIG] = dict(
+        schema="TrainingOwnerSetupPins.v1", owner_principal="training-owner-fixture", owner_policy_sha256="1"*64,
+        grader_principal="training-grader-hostops-01", grader_policy_sha256="2"*64, verifier_sha256="3"*64,
+    )
+    native.config.write_text(json.dumps(configured))
+    config_pin, _ = r._deployment_config(native.config, native.root, native.owner)
+    live = dict(source_sha="a"*40, source_digest="b"*64, config_digest=config_pin, desktop=native.desktop,
+                session=native.owner[1], sid=native.owner[2], config=str(native.config), nonce="c"*32,
+                comment=23, instance="87654321-1234-abcd-4321-0123456789ab")
+    native.deployment["Run"] = json.dumps(live)
+    slots, statuses, ordinary, composed = set(), [], [], []
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        assert name not in slots
+        slots.add(name)
+        try:
+            yield
+        finally:
+            slots.remove(name)
+    def composition(ctx, root):
+        assert root == native.root and ctx._operational_custody is not None
+        ctx._operational_custody()
+        composed.append(True)
+        # Model verified owner setup (not grader enrollment); never sign
+        # or persist a grant in this no-effect gate fixture.
+        return r._TrainingOwnerLocalComposition(object(), object())
+    actual_tick = r._protected_operational_tick
+    def observed_tick(*args):
+        result = actual_tick(*args)
+        statuses.append(result.code)
+        return result
+    def ordinary_tick(_ctx, health):
+        ordinary.append(health.code)
+        return r.Result("HOLD", "PROJECT_DECISION_WAITING", health.evidence_type)
+    def forbidden(*args, **kwargs):
+        pytest.fail("no eligible producer: first reservation/sender must not run")
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r, "_deployment_health", lambda *a, **k: (lambda *a, **k: None, lambda *a: None))
+    monkeypatch.setattr(r._SupervisorChrome, "run_once", lambda ctx, **kw: r.Result(
+        "HOLD", "CHROME_OWNED", ctx.runtime.registration.evidence_type,
+    ))
+    monkeypatch.setattr(r, "_compose_training_owner_from_protected_pins", composition)
+    monkeypatch.setattr(r, "_admit_supervisor_training_first", forbidden)
+    monkeypatch.setattr(r, "_protected_operational_tick", observed_tick)
+    monkeypatch.setattr(r, "_run_project_wake", ordinary_tick)
+    r.run_supervisor(native.config, native.root, max_ticks=3, idle_seconds=1, _deployment=live)
+    assert composed and statuses.count("TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED") == 1
+    assert ordinary == ["CHROME_OWNED"] * 2 and not slots
