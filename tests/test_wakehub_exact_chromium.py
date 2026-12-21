@@ -45,7 +45,9 @@ button{display:block; margin:10px; padding:12px 24px}</style>
 <script>
 const list = document.querySelector('.message-list');
 const edit = document.querySelector('[contenteditable]');
-const send = document.querySelector('[data-testid="send-button"]');
+let send = document.querySelector('[data-testid="send-button"]');
+window.__fixtureClicks = 0;
+window.__fixtureStaleClicks = 0;
 function owner(ref, text) {
   const id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~' + ref;
   const row = document.createElement('article'); row.className = 'message-row self';
@@ -56,13 +58,39 @@ function owner(ref, text) {
   value.setAttribute('data-dot-selectable-message','true'); value.textContent = text;
   body.append(value); row.append(body); list.append(row);
 }
+function bindSend(btn) {
+  btn.addEventListener('click', event => {
+    if (btn !== send) { window.__fixtureStaleClicks += 1; return; }
+    if (!event.isTrusted || btn.disabled || list.children.length !== 1) return;
+    window.__fixtureClicks += 1;
+    owner('__NEW_REF__', edit.textContent);
+    edit.textContent=''; btn.disabled=true;
+  });
+}
+window.__fixtureReplaceSend = (left, top) => {
+  const prev = send;
+  const next = document.createElement('button');
+  next.type = 'button';
+  next.setAttribute('data-testid', 'send-button');
+  next.textContent = 'Send';
+  next.disabled = !edit.textContent;
+  next.style.marginLeft = left + 'px';
+  next.style.marginTop = top + 'px';
+  prev.replaceWith(next);
+  send = next;
+  bindSend(next);
+  const r = next.getBoundingClientRect();
+  return [r.left + r.width / 2, r.top + r.height / 2];
+};
+window.__fixtureMoveSend = (left, top) => {
+  send.style.marginLeft = left + 'px';
+  send.style.marginTop = top + 'px';
+  const r = send.getBoundingClientRect();
+  return [r.left + r.width / 2, r.top + r.height / 2];
+};
 owner('__OWNER_REF__', '__OWNER_TEXT__');
+bindSend(send);
 edit.addEventListener('input', () => {send.disabled = !edit.textContent;});
-send.addEventListener('click', event => {
-  if (!event.isTrusted || send.disabled || list.children.length !== 1) return;
-  owner('__NEW_REF__', edit.textContent);
-  edit.textContent=''; send.disabled=true;
-});
 </script>
 """.replace("__OWNER_REF__", OWNER_REF).replace("__OWNER_TEXT__", OWNER_TEXT).replace("__NEW_REF__", NEW_REF).encode("ascii")
 
@@ -191,7 +219,23 @@ async def intercept_one_fixture(ws, target_id, ready):
     raise FixtureStop("FIXTURE_INTERCEPT_EVENT_LIMIT")
 
 
-async def effect_proof(connector, ws_url, generation, check_owner, room):
+async def _fixture_eval(connector, ws_url, target_id, expression):
+    async with connector(ws_url, proxy=None, open_timeout=3, close_timeout=1,
+                         max_size=65536, compression=None) as socket:
+        fixture = FixtureCDP(socket)
+        session = (await fixture.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}))["sessionId"]
+        try:
+            reply = await fixture.call("Runtime.evaluate", {
+                "expression": expression, "returnByValue": True, "timeout": 1000,
+            }, session=session)
+            require("exceptionDetails" not in reply and "value" in reply.get("result", {}),
+                    "FIXTURE_DOM_MUTATION_UNVERIFIED")
+            return reply["result"]["value"]
+        finally:
+            await fixture.call("Target.detachFromTarget", {"sessionId": session})
+
+
+async def _effect_case(connector, ws_url, generation, check_owner, room, *, mode):
     owned = []
     state = {"opening": True, "staging": False, "sending": False, "terminal": False}
     expected = (OWNER_REF,)
@@ -221,18 +265,37 @@ async def effect_proof(connector, ws_url, generation, check_owner, room):
         button = await driver.await_native_button(document, expected)
         require(button is not None, "FIXTURE_EFFECT_BUTTON_FAILED")
         state["sending"] = True
-        hit = await driver.revalidate_hit(document, button, expected)
-        require(hit is not None, "FIXTURE_EFFECT_ACTIONABILITY_FAILED")
+        if mode == "replace_then_move":
+            replaced = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureReplaceSend(64, 28)")
+            require(type(replaced) is list and len(replaced) == 2, "FIXTURE_EFFECT_REPLACE_FAILED")
+            hit = await driver.revalidate_hit(document, button, expected)
+            require(hit is not None and hit.button.object_id != button.object_id,
+                    "FIXTURE_EFFECT_ACTIONABILITY_FAILED")
+            moved = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureMoveSend(144, 56)")
+            require(type(moved) is list and len(moved) == 2
+                    and abs(moved[0] - hit.x) > 10 and abs(moved[1] - hit.y) > 10,
+                    "FIXTURE_EFFECT_MOVE_FAILED")
+        elif mode == "replace_prepress":
+            hit = await driver.revalidate_hit(document, button, expected)
+            require(hit is not None, "FIXTURE_EFFECT_ACTIONABILITY_FAILED")
+            replaced = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureReplaceSend(120, 44)")
+            require(type(replaced) is list and len(replaced) == 2
+                    and abs(replaced[0] - hit.x) > 10 and abs(replaced[1] - hit.y) > 10,
+                    "FIXTURE_EFFECT_PREPRESS_REPLACE_FAILED")
+        else:
+            raise FixtureStop("FIXTURE_EFFECT_MODE_INVALID")
         await driver.click_once(document, hit)
         require(await driver.prove_user(document, expected) == NEW_REF
                 and await driver.prove_user(document, expected) == NEW_REF, "FIXTURE_EFFECT_USER_PROOF_FAILED")
+        counts = await _fixture_eval(
+            connector, ws_url, blank.target_id, "[window.__fixtureClicks, window.__fixtureStaleClicks]")
+        require(counts == [1, 0], "FIXTURE_EFFECT_SINGLE_SEND_COUNT_FAILED")
         try:
             await driver.click_once(document, hit)
         except native.ExactTargetError:
             pass
         else:
             raise FixtureStop("FIXTURE_EFFECT_REPEAT_WAS_NOT_REFUSED")
-        print("EXACT_TARGET_SYNTHETIC_TRUSTED_INPUT_PASS")
         # Synthetic terminal callback exercises only the owned-tab close and
         # readback. It is explicitly not a product/Brain acceptance receipt.
         state["terminal"] = True
@@ -240,7 +303,14 @@ async def effect_proof(connector, ws_url, generation, check_owner, room):
         closed = await driver.close_if_exact_owned(document, allow_blank=False, require_no_draft=True, note_step=steps.append)
         require(closed == "CLOSED" and steps == ["T13_CLOSE_CALL", "T14_CLOSE_ACK", "T15_TARGET_ABSENT", "T16_SURVIVOR_OBSERVED"],
                 "FIXTURE_EXACT_CLOSE_PROOF_FAILED")
-        print("EXACT_TARGET_SYNTHETIC_CLOSE_PASS")
+
+
+async def effect_proof(connector, ws_url, generation, check_owner, room):
+    await _effect_case(connector, ws_url, generation, check_owner, room, mode="replace_then_move")
+    print("EXACT_TARGET_SYNTHETIC_TRUSTED_INPUT_PASS")
+    print("EXACT_TARGET_SYNTHETIC_CLOSE_PASS")
+    await _effect_case(connector, ws_url, generation, check_owner, room, mode="replace_prepress")
+    print("EXACT_TARGET_SYNTHETIC_PREPRESS_REPLACE_PASS")
 
 
 async def readiness_negative_proof(connector, ws_url, target, clock, exact, reads, room):

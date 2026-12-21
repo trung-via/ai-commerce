@@ -285,19 +285,25 @@ class NativeDotDriver:
         self._insert_verified = result in ("DOT_INSERT_STAGED_EXACT", "DOT_INSERT_STAGED_EXACT_REFOCUSED")
         return result
 
+    async def _resolve_button(self, doc, prior_refs):
+        row = await self._eval("button", doc, prior_refs, by_value=False)
+        if row.get("type") == "object" and row.get("subtype") == "node":
+            oid = row.get("objectId")
+            _require(type(oid) is str and 0 < len(oid) <= 256, "SEND_BLOCKED")
+            return _Button(oid, doc)
+        _require((row.get("type"), row.get("subtype")) in (("object", "null"), ("undefined", None)),
+                 "SEND_BLOCKED")
+        return None
+
     async def await_native_button(self, doc, prior_refs):
         _require(self._insert_verified and prior_refs == self._prior and self._button is None, "SEND_BLOCKED")
         loop = get_running_loop()
         deadline = loop.time() + (dot._PROJECT_SEND_READY_MS + dot._PROJECT_NATIVE_READY_GRACE_MS)/1000
         for _ in range(225):
-            row = await self._eval("button", doc, prior_refs, by_value=False)
-            if row.get("subtype") == "node":
-                oid = row.get("objectId")
-                _require(type(oid) is str and 0 < len(oid) <= 256, "SEND_BLOCKED")
-                self._button = _Button(oid, doc)
+            button = await self._resolve_button(doc, prior_refs)
+            if button is not None:
+                self._button = button
                 return self._button
-            _require((row.get("type"), row.get("subtype")) in (("object", "null"), ("undefined", None)),
-                     "SEND_BLOCKED")
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
@@ -319,23 +325,44 @@ class NativeDotDriver:
             return None
         return tuple(point)
 
+    async def _hit_or_refresh_once(self, doc, handle, prior_refs):
+        await self.reprove(doc, effect=True)
+        point = await self._hit_xy(doc, handle, prior_refs)
+        if point is not None:
+            return handle, point
+        _require(self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
+        refreshed = await self._resolve_button(doc, prior_refs)
+        if refreshed is None:
+            return None
+        await self.reprove(doc, effect=True)
+        _require(self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
+        point = await self._hit_xy(doc, refreshed, prior_refs)
+        return None if point is None else (refreshed, point)
+
     async def revalidate_hit(self, doc, handle, prior_refs):
         _require(not self._click_started and handle is self._button and handle is not None
                  and handle.document is doc and prior_refs == self._prior
                  and self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
-        await self.reprove(doc, effect=True)
-        point = await self._hit_xy(doc, handle, prior_refs)
-        self._hit = None if point is None else _Hit(handle, *point)
+        resolved = await self._hit_or_refresh_once(doc, handle, prior_refs)
+        _require(self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
+        if resolved is None:
+            self._hit = None
+            return None
+        button, point = resolved
+        self._button = button
+        self._hit = _Hit(button, *point)
         return self._hit
 
     async def click_once(self, doc, native_hit):
         _require(not self._click_started and native_hit is self._hit and native_hit is not None
-                 and native_hit.button.document is doc and self._sending(doc.document, self._prior) is True,
+                 and native_hit.button is self._button and native_hit.button.document is doc
+                 and self._sending(doc.document, self._prior) is True,
                  "CDP_DOT_SEND_NOT_RESERVED")
-        await self.reprove(doc, effect=True)
-        point = await self._hit_xy(doc, native_hit.button, self._prior)
-        _require(point == (native_hit.x, native_hit.y) and self._sending(doc.document, self._prior) is True,
-                 "SEND_BLOCKED")
+        self._hit = None
+        resolved = await self._hit_or_refresh_once(doc, native_hit.button, self._prior)
+        _require(resolved is not None and self._sending(doc.document, self._prior) is True, "SEND_BLOCKED")
+        button, point = resolved
+        self._button = button
         self._click_started = True
         common = {"x": point[0], "y": point[1], "button": "left", "clickCount": 1}
         await self._wire.call("Input.dispatchMouseEvent", {"type": "mousePressed", "buttons": 1, **common},
@@ -343,7 +370,7 @@ class NativeDotDriver:
         # No release against changed custody/document and no repeat pair even
         # when the press/release response is missing or suspect.
         await self.reprove(doc, effect=True)
-        _require(await self._hit_xy(doc, native_hit.button, self._prior) == point
+        _require(await self._hit_xy(doc, button, self._prior) == point
                  and self._sending(doc.document, self._prior) is True, "CDP_DOT_RELEASE_UNVERIFIED")
         await self._wire.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **common},
                               session=True)
