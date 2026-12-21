@@ -15,7 +15,7 @@ import stat
 from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
 from .training_admission import TrainingLaunchBinding, TrainingOwnerEnrollment, verify_training_admission
 from .training_grade import (
-    TrainingGradeAuthority, _GRADE_SCHEMA, _MAX_WIRE, _exact_grade_binding, _grade_scores,
+    TrainingGradeAuthority, _GRADE_SCHEMA, _MAX_WIRE, _exact_grade_binding, _grade_receipt_body,
     _hex, _ordered_grade_artifacts, _receipt_window, _verify_grader, native_manifest_sha256,
 )
 from .training_verifier_custody import windows_training_verifier_custody
@@ -34,10 +34,14 @@ def _check(value) -> None:
 
 
 def _exact_round(launch, offer, payload, row) -> dict:
+    from .training_identity import training_identity_fields
+
+    identity = ({"account_id": launch.account_id} if launch.owner_room is None
+                else training_identity_fields(launch.account_id, launch.owner_room))
     return {
         "round_id": offer.turn.round_id, "source_sha": launch.source_sha,
         "request_sha256": offer.turn.request_sha256, "reservation_id": offer.turn.reservation_id,
-        "account_id": launch.account_id, "dot_target_sha256": launch.dot_target_sha256,
+        **identity, "dot_target_sha256": launch.dot_target_sha256,
         "payload_sha256": payload, "document": row.document, "user_turn_ref": row.user_ref,
     }
 
@@ -753,14 +757,10 @@ def _prepare_bound_unsigned_grade(
     *, binding, scope, authority, artifacts, scores, critical_failure, receipt_id, issued_at, expires_at,
 ) -> PreparedUnsignedGrade:
     """Only call after exact witness and arm verification and the applicable assessor path."""
-    _check(type(scores) is tuple and type(critical_failure) is bool and _hex(receipt_id))
-    bounded_scores = list(scores)
-    _grade_scores(bounded_scores)
-    body = {
-        "schema": _GRADE_SCHEMA, "grader_principal": authority.principal,
-        "receipt_id": receipt_id, "issued_at": issued_at, "expires_at": expires_at,
-        "binding": binding, "scores": bounded_scores, "critical_failure": critical_failure,
-    }
+    body = _grade_receipt_body(
+        binding=binding, grader_principal=authority.principal, receipt_id=receipt_id,
+        issued_at=issued_at, expires_at=expires_at, scores=scores, critical_failure=critical_failure,
+    )
     _receipt_window(body, scope.not_before, resume=False)
     return PreparedUnsignedGrade(
         canonical(body), (_HANDOFF, binding["round_id"]),
@@ -798,7 +798,7 @@ def prepare_witnessed_objective_grade(
     manifest = native_manifest_sha256(
         scope.turn, source_sha=scope.source_sha, case_sha256=scope.case_sha256,
         rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
-        dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
+        dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id, owner_room=scope.owner_room,
         route_generation=route_generation, blind_map_sha256=scope.blind_mapping_sha256(),
         not_before=scope.not_before, authority=authority,
     )

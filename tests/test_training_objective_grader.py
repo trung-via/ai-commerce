@@ -135,3 +135,34 @@ def test_ambiguous_oracle_and_unsafe_weight_rejected_even_when_pinned():
         _assess(_answer(), _answer(), {"schema": "unknown"})
     with pytest.raises(ObjectiveGradeRejected):
         _assess(_answer(), _answer(), b" " * 32769)
+
+
+def test_attended_grade_derives_unsigned_receipt_from_exact_ordered_binding():
+    import time
+    from ai_commerce.learning.training_objective_grader import prepare_operator_grade_body
+
+    oracle = canonical(_oracle())
+    arms = (canonical(_answer()), canonical(_answer(causal=["cause-a"])))
+    fields = {"source_sha", "round_id", "case_ref", "case_sha256", "rubric", "rubric_sha256",
+              "blind_mapping_sha256", "request_sha256", "reservation_id", "payload_sha256",
+              "dot_target_sha256", "account_id", "document", "user_turn_ref", "assistant_turn_ref",
+              "assistant_sha256", "artifacts"}
+    binding = dict.fromkeys(fields, "a" * 64)
+    binding.update(case_sha256=_CASE, rubric_sha256=sha256(oracle).hexdigest(),
+                   artifacts=[{"artifact_ref": f"arm-{i}", "sha256": sha256(arm).hexdigest()}
+                              for i, arm in enumerate(arms)])
+    now = int(time.time())
+    raw = canonical(binding)
+    kwargs = dict(binding_raw=raw, ordered_arms=arms, oracle_raw=oracle,
+                  case_sha256=_CASE, rubric_sha256=binding["rubric_sha256"],
+                  grader_principal="training-grader-hostops-01", challenge_sha256="b" * 64,
+                  issued_at=now, expires_at=now + 30, not_before=now)
+    body = json.loads(prepare_operator_grade_body(**kwargs))
+    assert body["scores"] == [100, 87]
+    assert "signature_b64" not in body
+    assert body["receipt_id"] == sha256(canonical(
+        ["TrainingOperatorGradeBinding.v1", "b" * 64, sha256(raw).hexdigest()])).hexdigest()
+    with pytest.raises(ObjectiveGradeRejected):
+        prepare_operator_grade_body(**dict(kwargs, ordered_arms=arms[::-1]))
+    with pytest.raises(ObjectiveGradeRejected):
+        prepare_operator_grade_body(**dict(kwargs, expires_at=now))

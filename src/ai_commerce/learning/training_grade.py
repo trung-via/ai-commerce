@@ -15,14 +15,17 @@ import time
 from ai_commerce.hostops_v3.auth import verify_signature
 from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
 from ai_commerce.remote.cdp_doorbell import (
-    DotTrainingOutcomeWitness, TrainingDotReturn, _parse_training_dot_outcome,
+    DotTrainingOutcomeWitness, TrainingDotReturn, TrainingRoomTurnScope, _parse_training_dot_outcome,
 )
 
+from .training_identity import TrainingOwnerRoomIdentity, training_identity_fields
 from .training_pilot import FinalGrade, Step, TrainingPilot
 
 
 GRADE_NAMESPACE = "training-v2-independent-grade@ai-commerce"
 _GRADE_SCHEMA = "TrainingIndependentGrade.v1"
+_ROOM_GRADE_SCHEMA = "TrainingIndependentRoomGrade.v1"
+ROOM_GRADE_NAMESPACE = "training-v2-independent-room-grade@ai-commerce"
 _MAX_WIRE = 24576
 _MAX_GRADE_SECONDS = 3600
 
@@ -50,10 +53,11 @@ class TrainingGradeScope:
     blind_map_nonce: str
     payload_sha256: str
     dot_target_sha256: str
-    account_id: str
+    account_id: str | None
     document: str
     user_turn_ref: str
     not_before: int
+    owner_room: TrainingOwnerRoomIdentity | None = None
 
     def blind_mapping_sha256(self) -> str:
         """Pre-freeze the ordered arm mapping without disclosing it to the grader."""
@@ -65,8 +69,9 @@ class TrainingGradeScope:
 
 def native_manifest_sha256(
     turn: TrainingDotReturn, *, source_sha: str, case_sha256: str, rubric_sha256: str,
-    payload_sha256: str, dot_target_sha256: str, account_id: str, route_generation: int,
+    payload_sha256: str, dot_target_sha256: str, account_id: str | None, route_generation: int,
     blind_map_sha256: str, not_before: int, authority: TrainingGradeAuthority,
+    owner_room: TrainingOwnerRoomIdentity | None = None,
 ) -> str:
     """Stable before the click: no future document or USER turn is invented."""
     _require(
@@ -75,23 +80,27 @@ def native_manifest_sha256(
             case_sha256, rubric_sha256, payload_sha256, dot_target_sha256, blind_map_sha256,
             authority.allowed_signers_sha256, authority.ssh_keygen_sha256,
         ))
-        and type(account_id) is str and 0 < len(account_id) <= 256 and account_id.isascii()
+        and (owner_room is not None
+             or type(account_id) is str and 0 < len(account_id) <= 256 and account_id.isascii())
         and type(authority.principal) is str and 0 < len(authority.principal) <= 256
         and authority.principal.isascii()
         and type(route_generation) is int and route_generation > 0
         and type(not_before) is int and not_before >= 0
     )
+    identity = account_id if owner_room is None else training_identity_fields(account_id, owner_room)
+    schema = "TrainingNativeAttempt.v1" if owner_room is None else "TrainingNativeRoomAttempt.v1"
     return sha256(canonical([
-        "TrainingNativeAttempt.v1", turn.request_manifest(), source_sha, case_sha256, rubric_sha256,
-        payload_sha256, dot_target_sha256, account_id, route_generation, blind_map_sha256,
+        schema, turn.request_manifest(), source_sha, case_sha256, rubric_sha256,
+        payload_sha256, dot_target_sha256, identity, route_generation, blind_map_sha256,
         not_before, authority.principal, authority.allowed_signers_sha256, authority.ssh_keygen_sha256,
     ])).hexdigest()
 
 
 def native_offer_manifest(
     turn: TrainingDotReturn, *, message: str, source_sha: str, case_sha256: str,
-    rubric_sha256: str, dot_target_sha256: str, account_id: str, route_generation: int,
+    rubric_sha256: str, dot_target_sha256: str, account_id: str | None, route_generation: int,
     baseline_slot: int, blind_map_nonce: str, not_before: int, authority: TrainingGradeAuthority,
+    owner_room: TrainingOwnerRoomIdentity | None = None,
 ) -> tuple[str, str]:
     """Derive exact payload and manifest without verifying a grant or starting a run."""
     if not (type(turn) is TrainingDotReturn and type(message) is str and message.isascii()
@@ -105,7 +114,7 @@ def native_offer_manifest(
         turn, source_sha=source_sha, case_sha256=case_sha256, rubric_sha256=rubric_sha256,
         payload_sha256=payload, dot_target_sha256=dot_target_sha256, account_id=account_id,
         route_generation=route_generation, blind_map_sha256=blind, not_before=not_before,
-        authority=authority,
+        authority=authority, owner_room=owner_room,
     )
     return payload, manifest
 
@@ -141,7 +150,8 @@ def _verify_grader(body, signature, authority):
     with TemporaryDirectory(prefix="training-grade-policy-") as folder:
         snapshot = Path(folder) / "allowed_signers"
         snapshot.write_bytes(signers)
-        verify_signature(body, signature, snapshot, authority.principal, GRADE_NAMESPACE, authority.ssh_keygen)
+        namespace = ROOM_GRADE_NAMESPACE if body["schema"] == _ROOM_GRADE_SCHEMA else GRADE_NAMESPACE
+        verify_signature(body, signature, snapshot, authority.principal, namespace, authority.ssh_keygen)
 
 
 def _receipt_window(body, not_before, *, resume):
@@ -161,6 +171,16 @@ def _exact_grade_binding(pilot, witness, scope, authority):
                  scope.case_sha256, scope.rubric_sha256, scope.document,
                  scope.payload_sha256, scope.dot_target_sha256, scope.blind_map_nonce,
              )))
+    room = witness.training_room_scope
+    if scope.owner_room is None:
+        _require(room is None)
+        identity = {"account_id": scope.account_id}
+    else:
+        _require(type(room) is TrainingRoomTurnScope and room.source_sha == scope.source_sha
+                 and scope.account_id is None and witness.account_id is None
+                 and scope.owner_room == TrainingOwnerRoomIdentity(room.native_run_sha256, room.anchor.commitment)
+                 and room.anchor.target_sha256 == scope.dot_target_sha256)
+        identity = training_identity_fields(scope.account_id, scope.owner_room)
     request = pilot.request_for_round(scope.turn.round_id)
     _require(request is not None and witness.expected == scope.turn
              and (witness.payload_sha256, witness.dot_target_sha256, witness.account_id,
@@ -181,7 +201,7 @@ def _exact_grade_binding(pilot, witness, scope, authority):
         "blind_mapping_sha256": scope.blind_mapping_sha256(),
         "request_sha256": scope.turn.request_sha256, "reservation_id": scope.turn.reservation_id,
         "payload_sha256": scope.payload_sha256, "dot_target_sha256": scope.dot_target_sha256,
-        "account_id": scope.account_id, "document": scope.document,
+        **identity, "document": scope.document,
         "user_turn_ref": scope.user_turn_ref, "assistant_turn_ref": witness.assistant_turn_ref,
         "assistant_sha256": output_sha256,
         "artifacts": [{"artifact_ref": ref, "sha256": artifact_sha}
@@ -211,7 +231,8 @@ def _grade_for(pilot, raw, witness, scope, authority, *, resume):
     _require(raw == canonical(envelope))
     body = envelope["body"]
     shape(body, "schema grader_principal receipt_id issued_at expires_at binding scores critical_failure")
-    _require(body["schema"] == _GRADE_SCHEMA and body["grader_principal"] == authority.principal
+    schema = _GRADE_SCHEMA if scope.owner_room is None else _ROOM_GRADE_SCHEMA
+    _require(body["schema"] == schema and body["grader_principal"] == authority.principal
              and _hex(body["receipt_id"]) and type(body["critical_failure"]) is bool)
     _receipt_window(body, scope.not_before, resume=resume)
     _require(body["binding"] == binding)
@@ -223,7 +244,8 @@ def _grade_for(pilot, raw, witness, scope, authority, *, resume):
     # Scores are a bounded pilot-routing input. No claim of better decisions,
     # generalization, or promotion can be made by this acceptance seam.
     ledger_grade_id = sha256(canonical([
-        GRADE_NAMESPACE, authority.allowed_signers_sha256, body,
+        GRADE_NAMESPACE if scope.owner_room is None else ROOM_GRADE_NAMESPACE,
+        authority.allowed_signers_sha256, body,
     ])).hexdigest()
     return FinalGrade(binding["round_id"], binding["rubric"], ledger_grade_id,
                       scores[scope.baseline_slot], scores[1 - scope.baseline_slot], body["critical_failure"])
@@ -283,7 +305,7 @@ def resume_supervisor_training_successor(
             rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
             dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
             route_generation=route_generation, blind_map_sha256=scope.blind_mapping_sha256(),
-            not_before=scope.not_before, authority=authority,
+            not_before=scope.not_before, authority=authority, owner_room=scope.owner_room,
         )
         _require(original_manifest != successor_manifest_sha256)
         grade = _supervisor_grade_for(
@@ -299,3 +321,17 @@ def resume_supervisor_training_successor(
         original_manifest_sha256=original_manifest,
         native_origin=(scope.document, scope.user_turn_ref),
     )
+
+
+def _grade_receipt_body(
+    *, binding, grader_principal, receipt_id, issued_at, expires_at, scores, critical_failure,
+):
+    _require(type(scores) is tuple and type(critical_failure) is bool and _hex(receipt_id))
+    bounded_scores = list(scores)
+    _grade_scores(bounded_scores)
+    return {
+        "schema": _ROOM_GRADE_SCHEMA if "owner_room" in binding else _GRADE_SCHEMA,
+        "grader_principal": grader_principal,
+        "receipt_id": receipt_id, "issued_at": issued_at, "expires_at": expires_at,
+        "binding": binding, "scores": bounded_scores, "critical_failure": critical_failure,
+    }

@@ -8,7 +8,7 @@ def _held():
 
 def send_first_reserved_training(*, ledger, request, offer, manifest, payload,
                                  dot, url, binding, account_id, inventory, guard,
-                                 revalidate_grant) -> None:
+                                 revalidate_grant, training_room_scope=None) -> None:
     """The one native attempt belonging to a *freshly* reserved original caller.
 
     Reconciliation never uses this method. Even in the presence of a second
@@ -90,6 +90,7 @@ def send_first_reserved_training(*, ledger, request, offer, manifest, payload,
             binding=binding, dot_url=url, message=offer.message, revalidate=guard,
             reserved_payload_sha256=payload, expected_dot_sha256=dot,
             training_send=offer.turn, account_id=account_id, _attached_browser=browser,
+            **({"training_room_scope": training_room_scope} if training_room_scope is not None else {}),
         )
         opening = adapter.dot_decision_ui(**common, capture=capture.append,
                                           before_open=before_open, _fresh_tab=receive_tab)

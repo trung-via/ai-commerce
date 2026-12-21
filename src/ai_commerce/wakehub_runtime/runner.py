@@ -20687,6 +20687,9 @@ class _TrainingFirstSendJob:
     grader: object
     dot_url: str
     grant: bytes
+    room_scope: cdp_doorbell.TrainingRoomTurnScope | None = None
+    room_operator: object | None = None
+    room_loaded: object | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -20695,11 +20698,16 @@ class _TrainingOwnerLocalComposition:
 
     job: _TrainingFirstSendJob
     enrollment: "TrainingOwnerEnrollment"
+    room_launch: object | None = None
+    room_loaded: object | None = None
+    room_operator: object | None = None
 
 
-def _owner_training_launch(chrome: _SupervisorChrome, dot: str):
-    """Training has no identity fallback to a room, OS SID, or registration SHA."""
+def _owner_training_launch(chrome: _SupervisorChrome, dot: str, *, room_scope=None):
+    """Use verified literal or explicitly selected protected HT room, never a fallback."""
     from ai_commerce.learning.training_admission import TrainingLaunchBinding
+
+    from ai_commerce.learning.training_identity import TrainingOwnerRoomIdentity
 
     runtime = chrome.runtime
     selection = runtime.project
@@ -20707,13 +20715,27 @@ def _owner_training_launch(chrome: _SupervisorChrome, dot: str):
     custody = chrome._operational_custody
     _require(custody is not None and live is not None and selection is not None
              and runtime.registration.project_only
-             and runtime.registration.binding.route_id == "decision-project"
-             and type(selection.account_id) is str
-             and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", selection.account_id),
+             and runtime.registration.binding.route_id == "decision-project",
              "TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED")
+    if room_scope is None:
+        _require(type(selection.account_id) is str
+                 and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", selection.account_id),
+                 "TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED")
+        room = None
+    else:
+        custody()
+        policy = _read_a03_brain_standing_policy(runtime)
+        _require(type(room_scope) is cdp_doorbell.TrainingRoomTurnScope
+                 and selection.account_id is None
+                 and policy is not None and policy.owner_room == room_scope.anchor
+                 and room_scope.anchor.target_sha256 == dot
+                 and room_scope.source_sha == live[0] == chrome._operational_run_source_sha
+                 and room_scope.native_run_sha256 == chrome._operational_run_sha256,
+                 "TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED")
+        room = TrainingOwnerRoomIdentity(room_scope.native_run_sha256, room_scope.anchor.commitment)
     custody()
     return TrainingLaunchBinding(live[0], live[1], runtime.principal, selection.account_id,
-                                 runtime.registration.binding.generation, dot)
+                                 runtime.registration.binding.generation, dot, room)
 
 
 def _compose_training_owner_from_protected_pins(chrome: _SupervisorChrome, repository_root: Path):
@@ -20730,7 +20752,16 @@ def _compose_training_owner_from_protected_pins(chrome: _SupervisorChrome, repos
     url, error = _read_dot_target_env()
     _require(error is None and url is not None, "TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED")
     dot = cdp_doorbell._validate_dot_target_url(url, expected_sha256=cdp_doorbell._OWNER_DOT_URL_SHA256)
-    launch = _owner_training_launch(chrome, dot)
+    room_scope = None
+    if (runtime.project is not None and runtime.project.account_id is None
+            and _PRODUCTION_A03_BRAIN_CONFIG in runtime.raw):
+        evidence = _read_a03_brain_standing_policy(runtime)
+        if evidence is not None and evidence.owner_room is not None:
+            room_scope = cdp_doorbell.TrainingRoomTurnScope(
+                evidence.owner_room, chrome._operational_run_sha256, chrome._operational_run_source_sha,
+            )
+    room_kwargs = {"room_scope": room_scope} if room_scope is not None else {}
+    launch = _owner_training_launch(chrome, dot, **room_kwargs)
     custody = chrome._operational_custody
     _require(custody is not None, "TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED")
     executable = _windows_system_directory() / "OpenSSH" / "ssh-keygen.exe"
@@ -20752,9 +20783,24 @@ def _compose_training_owner_from_protected_pins(chrome: _SupervisorChrome, repos
                                      offer.baseline_slot, offer.blind_map_nonce, offer.not_before)
                    for offer in plan.offers)
     custody()
-    _require(_owner_training_launch(chrome, dot) == launch, "TRAINING_PRIVATE_INPUT_UNVERIFIED")
+    _require(_owner_training_launch(chrome, dot, **room_kwargs) == launch, "TRAINING_PRIVATE_INPUT_UNVERIFIED")
+    job = _TrainingFirstSendJob(plan.pilot_id, plan.rounds, offers, grader, url, loaded.grant, room_scope)
+    if room_scope is None:
+        return _TrainingOwnerLocalComposition(job, enrollment)
+    from ai_commerce.learning.training_operator_owner import observe_incumbent_signed_start
+    from ai_commerce.learning.training_objective_grader import _rubric
+    from ai_commerce.learning.training_owner_local import _owned_bytes
+    for index, offer in enumerate(offers, 1):
+        _require(offer.turn.outcome_version == 2, "TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED")
+        oracle = _owned_bytes(runtime.path.with_name(f"training-v2-oracle-{index}.json"),
+                              repository_root, launch.windows_sid, 32768)
+        _rubric(oracle, offer.case_sha256, offer.rubric_sha256)
+    operator = observe_incumbent_signed_start(chrome, room_scope, launch, loaded, allow_start=True)
+    if operator is None:
+        return None
     return _TrainingOwnerLocalComposition(
-        _TrainingFirstSendJob(plan.pilot_id, plan.rounds, offers, grader, url, loaded.grant), enrollment)
+        replace(job, room_operator=operator, room_loaded=loaded), enrollment, launch, loaded, operator,
+    )
 
 
 def _admit_supervisor_training_first(
@@ -20802,7 +20848,9 @@ def _admit_supervisor_training_first(
         job.dot_url, expected_sha256=cdp_doorbell._OWNER_DOT_URL_SHA256,
     )
     binding = replace(registration.binding, chat_url=job.dot_url)
-    launch = (_owner_training_launch(chrome, dot) if require_owner_start else
+    room_kwargs = {"room_scope": job.room_scope} if job.room_scope is not None else {}
+    _require(not room_kwargs or require_owner_start, "TRAINING_ADMISSION_UNVERIFIED")
+    launch = (_owner_training_launch(chrome, dot, **room_kwargs) if require_owner_start else
               TrainingLaunchBinding(registration.source_sha, run.get("instance"),
                                     runtime.principal, selection.account_id, binding.generation, dot))
     _require(binding.route_id == "decision-project", "TRAINING_ADMISSION_UNVERIFIED")
@@ -20839,7 +20887,7 @@ def _admit_supervisor_training_first(
             payload, manifest = native_offer_manifest(
                 offer.turn, message=offer.message, source_sha=launch.source_sha,
                 case_sha256=offer.case_sha256, rubric_sha256=offer.rubric_sha256,
-                dot_target_sha256=dot, account_id=launch.account_id,
+                dot_target_sha256=dot, account_id=launch.account_id, owner_room=launch.owner_room,
                 route_generation=launch.route_generation, baseline_slot=offer.baseline_slot,
                 blind_map_nonce=offer.blind_map_nonce, not_before=offer.not_before, authority=job.grader,
             )
@@ -20853,6 +20901,15 @@ def _admit_supervisor_training_first(
 
     def revalidate_grant():
         if require_owner_start:
+            if room_kwargs:
+                from ai_commerce.learning.training_operator_owner import observe_incumbent_signed_start
+                from ai_commerce.learning.training_operator_protocol import VerifiedOperatorStart
+                _require(type(job.room_operator) is VerifiedOperatorStart
+                         and job.room_operator.scope.launch == launch
+                         and observe_incumbent_signed_start(
+                             chrome, job.room_scope, launch, job.room_loaded, allow_start=False,
+                         ) == job.room_operator,
+                         "TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED")
             from ai_commerce.learning.training_owner_local import _verify_current_admission
             _verify_current_admission(job.grant, enrollment, launch, frozen_manifests,
                                       job.grader, now=lambda: int(wall_time()))
@@ -20936,6 +20993,7 @@ def _admit_supervisor_training_first(
                 payload=payloads[sending], dot=dot, url=job.dot_url, binding=binding, account_id=launch.account_id,
                 inventory=observer.inventory, guard=guard,
                 revalidate_grant=revalidate_grant,
+                **({"training_room_scope": job.room_scope} if room_kwargs else {}),
             )
 
         pilot = TrainingPilot(ledger, pilot_id=job.pilot_id, rounds=job.rounds, send=dispatch)
@@ -20956,7 +21014,7 @@ def _admit_supervisor_training_first(
             original_scope = TrainingGradeScope(
                 original.turn, launch.source_sha, original.rubric_sha256, original.case_sha256,
                 original.baseline_slot, original.blind_map_nonce, payloads[reading], dot,
-                launch.account_id, row.document, row.user_ref, original.not_before,
+                launch.account_id, row.document, row.user_ref, original.not_before, launch.owner_room,
             )
             readback = _TrainingObservationJob(pilot, original_scope, job.grader, job.dot_url,
                                                original.message, launch.route_generation, row.prior_refs)
@@ -20967,7 +21025,7 @@ def _admit_supervisor_training_first(
                     launch.route_generation, row.prior_refs, original_grade.grade, original_grade.artifacts,
                 )
             protected_scope = {"owner_live_launch": launch} if require_owner_start else {}
-            observed = _observe_supervisor_training_grade(chrome, health, readback, **protected_scope)
+            observed = _observe_supervisor_training_grade(chrome, health, readback, **protected_scope, **room_kwargs)
             if type(observed) is Result:
                 return observed
             witness, read_guard, observed_manifest = observed
@@ -21053,7 +21111,7 @@ _TRAINING_READBACK_TRANSIENT = frozenset({
 
 
 def _observe_supervisor_training_grade(
-    chrome: _SupervisorChrome, health: Result, job: _TrainingObservationJob, *, owner_live_launch=None,
+    chrome: _SupervisorChrome, health: Result, job: _TrainingObservationJob, *, owner_live_launch=None, room_scope=None,
 ) -> Result | tuple:
     from ai_commerce.learning.training_grade import (
         TrainingGradeAuthority, TrainingGradeScope, native_manifest_sha256,
@@ -21076,15 +21134,18 @@ def _observe_supervisor_training_grade(
     )
     scope = job.scope
     source_sha = registration.source_sha
+    room_kwargs = {"room_scope": room_scope} if room_scope is not None else {}
+    _require(not room_kwargs or owner_live_launch is not None, "TRAINING_RETURN_SCOPE_UNVERIFIED")
     if owner_live_launch is not None:
         dot = cdp_doorbell._validate_dot_target_url(
             job.dot_url, expected_sha256=cdp_doorbell._OWNER_DOT_URL_SHA256,
         )
-        _require(_owner_training_launch(chrome, dot) == owner_live_launch,
+        _require(_owner_training_launch(chrome, dot, **room_kwargs) == owner_live_launch,
                  "TRAINING_RETURN_CUSTODY_UNVERIFIED")
         source_sha = owner_live_launch.source_sha
     _require(
         scope.source_sha == source_sha and scope.account_id == selection.account_id
+        and scope.owner_room == (owner_live_launch.owner_room if owner_live_launch is not None else None)
         and type(scope.turn) is cdp_doorbell.TrainingDotReturn
         and type(job.message) is str and job.message.isascii() and 0 < len(job.message) <= 8192
         and scope.turn.matches_request(job.message)
@@ -21096,6 +21157,7 @@ def _observe_supervisor_training_grade(
         rubric_sha256=scope.rubric_sha256, payload_sha256=scope.payload_sha256,
         dot_target_sha256=scope.dot_target_sha256, account_id=scope.account_id,
         route_generation=job.route_generation, blind_map_sha256=scope.blind_mapping_sha256(),
+        owner_room=scope.owner_room,
         not_before=scope.not_before, authority=job.grader,
     )
 
@@ -21121,6 +21183,9 @@ def _observe_supervisor_training_grade(
                  and sender.project_context == project_context,
                  "TRAINING_RETURN_CUSTODY_UNVERIFIED")
         custody()
+        if room_kwargs:
+            _require(_owner_training_launch(chrome, dot, **room_kwargs) == owner_live_launch,
+                     "TRAINING_RETURN_CUSTODY_UNVERIFIED")
         require_original_manifest()
         live = chrome._lifecycle_snapshot()
         _require(live[0] == "OWNED" and not live[2]
@@ -21138,6 +21203,7 @@ def _observe_supervisor_training_grade(
         prior_refs=job.prior_refs, reserved_payload_sha256=scope.payload_sha256,
         expected_dot_sha256=scope.dot_target_sha256, training_return=scope.turn,
         expected_user_turn_ref=scope.user_turn_ref, account_id=scope.account_id,
+        **({"training_room_scope": room_scope} if room_kwargs else {}),
     )
     # The adapter also translates exceptions into result codes. Recheck the
     # same operational custody before treating any observation as a transient.
@@ -21508,12 +21574,13 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
             try:
                 composition = _compose_training_owner_from_protected_pins(chrome_context, repository_root)
                 if composition is not None:
-                    # A verified owner grant and public signer files do not
-                    # prove an independent enrolled producer is available.
-                    # The installed config route has no such capability.
-                    # Preserve explicit protected external completion routes,
-                    # but do not reserve or send a new USER on this route.
-                    raise RuntimeHold("TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED")
+                    if composition.room_operator is None:
+                        # No effect from legacy account pins alone.
+                        raise RuntimeHold("TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED")
+                    _training_owner_local = composition
+                    _training_first_job = composition.job
+                    _training_owner_enrollment = composition.enrollment
+                    _training_completion = _TrainingCompletionSlot()
             except (RuntimeHold, PrivateStateError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
                 code = _safe_code(exc, "TRAINING_OWNER_SETUP_UNVERIFIED")
                 if code not in {"TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED", "TRAINING_PRIVATE_PILOT_INCOMPLETE",
@@ -21572,7 +21639,43 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 _training_completion._close()
             elif training_successor_due is None or now >= training_successor_due:
                 original = _training_completion._read()
-                if original is None and _training_owner_local is not None:
+                room_receipt_observed = False
+                if (original is None and _training_owner_local is not None
+                        and _training_owner_local.room_operator is not None):
+                    from ai_commerce.learning.training_operator_owner import feed_incumbent_room_grade
+                    def operator_feed():
+                        observed = _admit_supervisor_training_first(
+                            chrome_context, chrome, _training_first_job, _training_owner_enrollment,
+                            run=live_run, repository_root=repository_root, final_grade_only=final_grade_only,
+                            require_owner_start=True, observe_original_only=True,
+                        )
+                        if type(observed) is Result:
+                            return observed
+                        state = feed_incumbent_room_grade(
+                            chrome_context, _training_first_job.room_scope, _training_owner_local.room_launch,
+                            _training_owner_local.room_loaded, _training_owner_local.room_operator,
+                            observed, final=final_grade_only,
+                        )
+                        return Result("HOLD" if state == "HOLD" else "WAIT",
+                                      {"HOLD":"TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED",
+                                       "WAIT":"TRAINING_PRIVATE_ARTIFACTS_WAIT",
+                                       "READY":"TRAINING_OPERATOR_RECEIPT_OBSERVED"}[state],
+                                      runtime.registration.evidence_type)
+                    produced = _registered_result(operator_feed)
+                    room_receipt_observed = produced.code == "TRAINING_OPERATOR_RECEIPT_OBSERVED"
+                    if not room_receipt_observed:
+                        if produced.status != "WAIT":
+                            training_stage = "DONE"
+                            _training_completion._close()
+                        if produced.code != "TRAINING_PRIVATE_ARTIFACTS_WAIT":
+                            return SupervisorTickResult(produced.status, produced.code, produced.evidence_type,
+                                                        False, chrome_health=chrome.code)
+                        # Let ordinary work progress between grade polling ticks.
+                        original = None
+                if (original is None and _training_owner_local is not None
+                        and (_training_owner_local.room_operator is None or room_receipt_observed)):
+                    # Room receipts cross only this exact broker, never the
+                    # legacy external receipt reader on missing/early grades.
                     feed = _registered_result(lambda: _admit_supervisor_training_first(
                         chrome_context, chrome, _training_first_job, _training_owner_enrollment,
                         run=live_run, repository_root=repository_root,

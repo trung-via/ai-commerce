@@ -893,3 +893,107 @@ def test_installed_protected_training_does_not_dispatch_without_enrolled_produce
     r.run_supervisor(native.config, native.root, max_ticks=3, idle_seconds=1, _deployment=live)
     assert composed and statuses.count("TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED") == 1
     assert ordinary == ["CHROME_OWNED"] * 2 and not slots
+
+
+def test_installed_room_tick_runs_two_receipts_then_stops(synthetic_project_activation, monkeypatch):
+    """Real protected tick scheduling; browser, ACL and signer are synthetic boundaries."""
+    from contextlib import contextmanager
+    from ai_commerce.learning import training_operator_owner as operator
+    from ai_commerce.wakehub_runtime import runner as r
+
+    native = synthetic_project_activation
+    assert native.activate() == r._PROJECT_ACTIVATED
+    raw = json.loads(native.config.read_bytes())
+    raw[r._TRAINING_OWNER_SETUP_CONFIG] = dict(
+        schema="TrainingOwnerSetupPins.v1", owner_principal="training-owner-fixture", owner_policy_sha256="1"*64,
+        grader_principal="training-grader-hostops-01", grader_policy_sha256="2"*64, verifier_sha256="3"*64,
+    )
+    native.config.write_text(json.dumps(raw))
+    config_pin, _ = r._deployment_config(native.config, native.root, native.owner)
+    live = dict(source_sha="a"*40, source_digest="b"*64, config_digest=config_pin, desktop=native.desktop,
+                session=native.owner[1], sid=native.owner[2], config=str(native.config), nonce="c"*32,
+                comment=23, instance="87654321-1234-abcd-4321-0123456789ab")
+    native.deployment["Run"] = json.dumps(live)
+    room = doorbell.TrainingRoomTurnScope(
+        doorbell.A03OwnerRoomAnchor(doorbell._OWNER_DOT_URL_SHA256, "Sentinel_"+"1"*32,"2"*64,"3"*64),
+        "4"*64,"a"*40,
+    )
+    def offer(i):
+        turn = doorbell.TrainingDotReturn(str(i)*64,"5"*64,str(i)*64,("6"*64,"7"*64),2)
+        return r._TrainingRoundOffer(turn, "fixture", str(i)*64,"9"*64,0,"8"*64,1)
+    seen, slots, available, waiting = [], set(), set(), set()
+    pinned = object()
+    job = r._TrainingFirstSendJob("pilot",(),(offer(1),offer(2)),object(),"exact room",
+                                 b"synthetic never signed",room, pinned, object())
+    comp = r._TrainingOwnerLocalComposition(job,object(),object(),job.room_loaded,pinned)
+    evidence = "GITHUB_AUTHENTICATED"
+
+    @contextmanager
+    def slot(name=r._SUPERVISOR_MUTEX):
+        assert name not in slots
+        slots.add(name)
+        try:
+            yield
+        finally:
+            slots.remove(name)
+
+    def preload(ctx, root):
+        assert root == native.root and ctx._operational_custody is not None
+        ctx._operational_custody()
+        seen.append("start-custody")
+        return comp
+
+    def ingress(ctx, health, actual_job, enrol, **opts):
+        assert r._SUPERVISOR_TICK_MUTEX in slots and actual_job is job and opts.get("require_owner_start")
+        final = bool(opts.get("final_grade_only"))
+        n = 2 if final else 1
+        if opts.get("observe_original_only"):
+            seen.append(f"witness-{n}")
+            return r._TrainingObservedOriginal(n, None, "a"*64, lambda:None)
+        if (completion_slot := opts.get("owner_local_completion")) is not None:
+            assert n in available, "Room must not invoke the legacy completion read before its receipt"
+            seen.append(f"readback-{n}")
+            assert completion_slot.publish(r._TrainingGradeInput(str(n)*64,b"grade",(b"a",b"b")))
+            return r.Result("WAIT","TRAINING_PRIVATE_ARTIFACTS_READY",evidence)
+        if "original_grade" not in opts:
+            seen.append("user-1")
+            return r.Result("UI_TURN_OBSERVED","TRAINING_NATIVE_USER_OBSERVED",evidence)
+        seen.append(f"grade-{n}")
+        if final:
+            return r.Result("GRADE_ACCEPTED","TRAINING_FINAL_GRADE_ACCEPTED",evidence)
+        seen.append("user-2")
+        return r.Result("UI_TURN_OBSERVED","TRAINING_NATIVE_USER_OBSERVED",evidence)
+
+    def feed(*args, final):
+        assert r._SUPERVISOR_TICK_MUTEX in slots and args[-1].observation == (2 if final else 1)
+        assert args[4] is pinned
+        n = 2 if final else 1
+        assert n not in available
+        if n not in waiting:
+            waiting.add(n)
+            seen.append(f"wait-{n}")
+            return "WAIT"
+        available.add(n)
+        seen.append(f"receipt-last-{n}")
+        return "READY"
+
+    def ordinary(*args):
+        seen.append("ordinary")
+        return r.Result("HOLD","PROJECT_DECISION_WAITING",evidence)
+
+    monkeypatch.setattr(r, "_supervisor_slot", slot)
+    monkeypatch.setattr(r, "_deployment_health", lambda *a, **k: (lambda *a, **k: None, lambda *a: None))
+    monkeypatch.setattr(r._SupervisorChrome, "run_once", lambda ctx, **kw: r.Result("HOLD","CHROME_OWNED",evidence))
+    monkeypatch.setattr(r, "_compose_training_owner_from_protected_pins", preload)
+    monkeypatch.setattr(r, "_admit_supervisor_training_first", ingress)
+    monkeypatch.setattr(operator, "feed_incumbent_room_grade", feed)
+    monkeypatch.setattr(r, "_run_project_wake", ordinary)
+    r.run_supervisor(native.config, native.root, max_ticks=10, idle_seconds=1, _deployment=live)
+    assert seen[:17] == [
+        "start-custody", "user-1", "witness-1", "wait-1", "ordinary",
+        "witness-1", "receipt-last-1", "readback-1", "grade-1", "user-2",
+        "witness-2", "wait-2", "ordinary",
+        "witness-2", "receipt-last-2", "readback-2", "grade-2",
+    ]
+    assert seen[17:] and set(seen[17:]) == {"ordinary"}
+    assert not slots

@@ -14,7 +14,7 @@ from typing import Protocol
 
 from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
 from .training_grade import (
-    TrainingGradeAuthority, _GRADE_SCHEMA, _MAX_WIRE, _hex, _receipt_window, _verify_grader,
+    TrainingGradeAuthority, _GRADE_SCHEMA, _ROOM_GRADE_SCHEMA, _MAX_WIRE, _hex, _receipt_window, _verify_grader,
 )
 from .training_owner_local import (
     PreparedObjectiveTraining, PreparedUnsignedGrade, _ARM_LIMIT, _ARMS, _HANDOFF, _RECEIPT,
@@ -68,7 +68,8 @@ def _verified_payloads(preparation, signed, authority, not_before, *, inspect_on
     body = envelope["body"]
     shape(body, "schema grader_principal receipt_id issued_at expires_at binding scores critical_failure")
     _check(signed == canonical(envelope) and canonical(body) == plan.unsigned_body
-           and body["schema"] == _GRADE_SCHEMA and body["grader_principal"] == authority.principal)
+           and body["schema"] == (_ROOM_GRADE_SCHEMA if "owner_room" in body["binding"] else _GRADE_SCHEMA)
+           and body["grader_principal"] == authority.principal)
     round_id = body["binding"]["round_id"]
     _check(_hex(round_id) and plan.relative_directory == (_HANDOFF, round_id)
            and plan.receipt_filename == _RECEIPT)
@@ -424,3 +425,116 @@ class _WindowsTrainingPublicationSink:
                 finally:
                     pinned._live = False
                     self._guard()
+
+
+def publish_protected_operator_grade(chrome, observed, signed, *, oracle_raw: bytes,
+                                    operator, reobserve_operator, repository_root: Path
+                                    ) -> TrainingPublicationResult:
+    """One protected native promotion after live operator+original witness.
+
+    The installed incumbent reobserves the exact Run and held signed READY and
+    START from their exclusive role slots. This verifies producer credentials
+    and custody, not foreign process liveness or privilege. The protected
+    caller cannot substitute a publish bit for the original witness.
+    """
+    from ai_commerce.wakehub_runtime import runner
+    from .training_grade import _exact_grade_binding
+    from .training_operator_protocol import VerifiedOperatorStart, challenge_body
+    from .training_owner_local import _owner_ledger, prepare_witnessed_objective_grade
+    from .training_verifier_custody import windows_training_verifier_custody
+    from .training_v2 import TrainingLedger
+    import time
+
+    result = TrainingPublicationResult
+    attempted = False
+    try:
+        _check(type(chrome) is runner._SupervisorChrome and type(observed) is runner._TrainingObservedOriginal
+               and type(observed.observation) is runner._TrainingObservationJob
+               and type(operator) is VerifiedOperatorStart and callable(reobserve_operator)
+               and type(signed) is bytes and repository_root == runner._CODE_ROOT
+               and chrome._operational_custody is not None
+               and chrome._operational_run_sha256 == operator.scope.run_sha256)
+        custody = chrome._operational_custody
+        request = observed.observation
+        grade_scope, authority = request.scope, request.grader
+        launch, config = operator.scope.launch, chrome.runtime.path
+        round_id = grade_scope.turn.round_id
+        ledger = request.pilot._ledger
+        _check(type(ledger) is TrainingLedger and ledger.database == config.with_name("training-v2.sqlite3")
+               and ledger._owner_start_grant_sha256 == operator.scope.grant_sha256
+               and _hex(observed.manifest_sha256) and observed.manifest_sha256 in operator.scope.manifests
+               and request.pilot.native_manifest(round_id) == observed.manifest_sha256)
+
+        def guard():
+            _check(custody is chrome._operational_custody and
+                   chrome._operational_run_sha256 == operator.scope.run_sha256
+                   and runner._owner_training_launch(
+                       chrome, grade_scope.dot_target_sha256,
+                       **({"room_scope": observed.witness.training_room_scope}
+                          if launch.owner_room is not None else {}),
+                   ) == launch
+                   and operator.challenge_sha256 == sha256(canonical(
+                       challenge_body(operator.scope, int(time.time())))).hexdigest())
+            custody()
+            observed.revalidate()
+            _check(reobserve_operator() == operator)
+            custody()
+
+        guard()
+        binding_raw = canonical(_exact_grade_binding(request.pilot, observed.witness, grade_scope, authority))
+        receipt_id = sha256(canonical(["TrainingOperatorGradeBinding.v1", operator.challenge_sha256,
+                                       sha256(binding_raw).hexdigest()])).hexdigest()
+        body = decode(signed, _MAX_WIRE)["body"]
+        _check(body["receipt_id"] == receipt_id)
+        prepared = prepare_witnessed_objective_grade(
+            pilot=request.pilot, witness=observed.witness, scope=grade_scope, authority=authority,
+            oracle_raw=oracle_raw, route_generation=request.route_generation, receipt_id=receipt_id,
+            issued_at=body["issued_at"], expires_at=body["expires_at"],
+        )
+        names, limits = (*_ARMS, _RECEIPT), (_ARM_LIMIT, _ARM_LIMIT, _MAX_WIRE)
+        with windows_training_verifier_custody(authority.ssh_keygen, authority.ssh_keygen_sha256) as exe:
+            _check(exe == authority.ssh_keygen)
+            guard()
+            target, expected, _ = _verified_payloads(prepared, signed, authority, grade_scope.not_before,
+                                                      inspect_only=True)
+            _check(target == round_id)
+            with _owner_ledger(config, repository_root, launch.windows_sid, mutation=True) as (_, same_ledger):
+                def held_guard():
+                    guard()
+                    same_ledger()
+
+                sink = _WindowsTrainingPublicationSink(config=config, repository_root=repository_root,
+                                                       sid=launch.windows_sid, revalidate=held_guard)
+                with sink.pin_round(round_id) as pinned:
+                    held_guard()
+                    current = tuple(pinned.read_exact(name, limit) for name, limit in zip(names, limits, strict=True))
+                    if any(data is not None and data != wanted for data, wanted in zip(current, expected, strict=True)):
+                        return result.HOLD
+                    if current == expected:
+                        return result.OBSERVED
+                    if any(data is not None for data in current) or pinned._prior_stage:
+                        return result.PARTIAL
+                    _receipt_window(body, grade_scope.not_before, resume=False)
+                    held_guard()
+                    # First possibly effective durable CAS; never permit after
+                    # ambiguous or prior outcome, even if no files are visible yet.
+                    attempted = True
+                    if not ledger.fence_first_grade_publication(
+                            round_id=round_id, manifest_sha256=observed.manifest_sha256,
+                            document=grade_scope.document, user_ref=grade_scope.user_turn_ref,
+                            original_witness_sha256=observed.witness.assistant_sha256,
+                            signed_receipt_sha256=sha256(signed).hexdigest()):
+                        return result.UNKNOWN
+                    for name, limit, content in zip(names, limits, expected, strict=True):
+                        held_guard()
+                        _receipt_window(body, grade_scope.not_before, resume=False)
+                        if name == _RECEIPT:
+                            _check(tuple(pinned.read_exact(arm, _ARM_LIMIT) for arm in _ARMS) == expected[:2])
+                        pinned.promote_held_no_replace(name, content)
+                        _check(pinned.read_exact(name, limit) == content)
+                    held_guard()
+                    _check(tuple(pinned.read_exact(name, limit)
+                                 for name, limit in zip(names, limits, strict=True)) == expected)
+                    return result.PUBLISHED
+    except (Denied, OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return result.UNKNOWN if attempted else result.HOLD

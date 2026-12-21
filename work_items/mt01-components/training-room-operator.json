@@ -1,0 +1,26 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "training-room-operator",
+  "sources": [
+    "src/ai_commerce/learning/training_identity.py",
+    "src/ai_commerce/learning/training_operator_exchange.py",
+    "src/ai_commerce/learning/training_operator_grader.py",
+    "src/ai_commerce/learning/training_operator_grader_role.py",
+    "src/ai_commerce/learning/training_operator_native.py",
+    "src/ai_commerce/learning/training_operator_owner.py",
+    "src/ai_commerce/learning/training_operator_protocol.py",
+    "src/ai_commerce/wakehub_runtime/training_grader_bootstrap.py",
+    "src/ai_commerce/wakehub_runtime/training_owner_bootstrap.py"
+  ],
+  "tests": ["tests/test_training_operator_protocol.py", "tests/test_training_room_mode.py"],
+  "acs": ["TRAINING.V2.room-signed-independent-two-round-operator", "TRAINING.V2.immutable-native-role-custody"],
+  "consumers": [
+    "src/ai_commerce/learning/training_admission.py",
+    "src/ai_commerce/learning/training_grade.py",
+    "src/ai_commerce/learning/training_owner_local.py",
+    "src/ai_commerce/learning/training_publication.py",
+    "src/ai_commerce/remote/cdp_doorbell.py",
+    "src/ai_commerce/wakehub_runtime/runner.py"
+  ],
+  "contracts": []
+}
