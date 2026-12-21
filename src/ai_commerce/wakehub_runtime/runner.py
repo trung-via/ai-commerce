@@ -94,9 +94,15 @@ _A10_RESEARCH_EVIDENCE = "LOCAL_PRODUCTION"
 _A10_RESEARCH_CONSUMER = "a10"
 _A10_RESEARCH_SLOT = "research"
 _A10_RESEARCH_OBLIGATION = "A10_RESEARCH"
+_A03_BRAIN_OBLIGATION = "A03_BRAIN_CREATIVE"
+_A03_BRAIN_SOURCE = "a03-brain-creative"
+_A03_BRAIN_PROOF = "a03-brain-creative.v1"
+_A03_BRAIN_SOURCE_ACCEPTED = "A03_BRAIN_SOURCE_ACCEPTED"
+_A03_BRAIN_LINEAGE = "A03_BRAIN_BOUND"
 _A10_RESEARCH_LINEAGE = "A10_RESEARCH_BOUND"
 _A10_RESEARCH_PROVENANCE = "LOCAL_PRODUCTION_A10_RESEARCH"
 _PRODUCTION_RESEARCH_CONFIG = "production_research"
+_PRODUCTION_A03_BRAIN_CONFIG = "production_a03_brain"
 _PRODUCTION_RESEARCH_AUTH_REF = "owner:301941572:a10-research-v1"
 _A10_RESEARCH_GUIDANCE = (
     "A10 M00 Market Research (Brain-owned): use your actually available Web Research to read primary sources "
@@ -350,6 +356,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
     # P3 retirement HOLD reports a fixed diagnostic without new effects.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5fb0431b1ae846794876c6d59b4ce6b003ec499c"),
+    # A03 owner-room policy binds the protected Run source independently.
+    ("7abff0870aaef81f4a850dc06fd9db259e1ff086", "987ab64066cbbca02f2316e5c39703c94fda1394"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -432,11 +440,14 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
     # P3 retirement HOLD reports a fixed diagnostic without new effects.
     ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5fb0431b1ae846794876c6d59b4ce6b003ec499c"),
+    # A03 owner-room policy binds the protected Run source independently.
+    ("7abff0870aaef81f4a850dc06fd9db259e1ff086", "987ab64066cbbca02f2316e5c39703c94fda1394"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
     "owner_decision_ingress": "PROJECT_ISSUE_BINDINGS_CONFIGURED",
     _PRODUCTION_RESEARCH_CONFIG: "PROJECT_A10_RESEARCH_REGISTERED",
+    _PRODUCTION_A03_BRAIN_CONFIG: "PROJECT_A03_BRAIN_SCOPE_CONFIGURED",
 }
 _HOSTOPS_PROBE = "wakehub_supervisor_task_probe"
 _HOSTOPS_SNAPSHOT = "wakehub_operational_snapshot"
@@ -611,6 +622,9 @@ class Event:
         if self.event_id.startswith("pulse-wait-brain-v1:"):
             _require(re.fullmatch(r"pulse-wait-brain-v1:[0-9a-f]{64}", self.event_id) is not None
                      and self.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE, "EVENT_INVALID")
+        elif self.event_id.startswith("a03-brain-creative-v1:"):
+            _require(re.fullmatch(r"a03-brain-creative-v1:[0-9a-f]{64}", self.event_id) is not None
+                     and self.attempt == 1 and self.evidence_type == "LOCAL_PRODUCTION", "EVENT_INVALID")
         elif self.event_id.startswith("a10-research-v1:"):
             _require(re.fullmatch(r"a10-research-v1:[0-9a-f]{64}", self.event_id) is not None
                      and self.evidence_type == _A10_RESEARCH_EVIDENCE, "EVENT_INVALID")
@@ -631,7 +645,7 @@ def _github_id(value: object) -> bool:
 
 @dataclass(frozen=True)
 class SourceIdentity:
-    kind: Literal["ef02-completion", "github-issue-created", "github-workflow-completed", "pulse-wait-brain", "a10-research"]
+    kind: Literal["ef02-completion", "github-issue-created", "github-workflow-completed", "pulse-wait-brain", "a10-research", "a03-brain-creative"]
     repository: str
     object_id: int | str  # GitHub run/Issue ID, or full 64-hex request_sha256 for local production sources
     attempt: int | None = None
@@ -642,10 +656,10 @@ class SourceIdentity:
                  and self.repository == self.repository.lower()
                  and _REPOSITORY.fullmatch(self.repository) is not None
                  and not {".", ".."}.intersection(self.repository.split("/")), "SOURCE_IDENTITY_INVALID")
-        if self.kind in (_PULSE_WAIT_BRAIN, _A10_RESEARCH):
+        if self.kind in (_PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE):
             _require(self.repository == REPOSITORY and type(self.object_id) is str
                      and _chrome_digest(self.object_id) and _github_id(self.attempt)
-                     and (self.kind != _A10_RESEARCH or self.attempt == 1)
+                     and (self.kind not in (_A10_RESEARCH, _A03_BRAIN_SOURCE) or self.attempt == 1)
                      and self.repository_id is None, "SOURCE_IDENTITY_INVALID")
             return
         _require(_github_id(self.object_id), "SOURCE_IDENTITY_INVALID")
@@ -737,6 +751,12 @@ class SourceEvent:
                      and self.payload.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
                      and self.payload.attempt == self.identity.attempt
                      and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
+        elif self.identity.kind == _A03_BRAIN_SOURCE:
+            _require(type(self.payload) is Event
+                     and self.payload.event_id == "a03-brain-creative-v1:" + self.identity.key
+                     and self.payload.evidence_type == "LOCAL_PRODUCTION"
+                     and self.payload.attempt == self.identity.attempt
+                     and self.payload.payload_sha256 == self.payload_sha256, "SOURCE_EVENT_INVALID")
         elif self.identity.kind == _A10_RESEARCH:
             _require(type(self.payload) is Event
                      and self.payload.event_id == "a10-research-v1:" + self.identity.key
@@ -775,12 +795,12 @@ class ExecutionRequest:
 class ExecutionAlias:
     """Typed external selector. Parent selectors can label several actions."""
     kind: Literal["github_issue", "ef02_batch", "ef02_action", "ef02_attempt",
-                  "github_run", "github_run_attempt", "pulse_review", "a10_research"]
+                  "github_run", "github_run_attempt", "pulse_review", "a10_research", "a03_brain"]
     parts: tuple[str | int, ...]
 
     def __post_init__(self) -> None:
         sizes = {"github_issue": 2, "ef02_batch": 2, "ef02_action": 3, "ef02_attempt": 4,
-                 "github_run": 2, "github_run_attempt": 3, "pulse_review": 2, "a10_research": 2}
+                 "github_run": 2, "github_run_attempt": 3, "pulse_review": 2, "a10_research": 2, "a03_brain": 2}
         _require(type(self.kind) is str and type(self.parts) is tuple
                  and len(self.parts) == sizes.get(self.kind), "EXECUTION_ALIAS_INVALID")
         if self.kind == "github_issue":
@@ -790,7 +810,7 @@ class ExecutionAlias:
         _require(type(repository) is str and len(repository) <= 201
                  and repository == repository.lower() and _REPOSITORY.fullmatch(repository) is not None
                  and not {".", ".."}.intersection(repository.split("/")), "EXECUTION_ALIAS_INVALID")
-        if self.kind in ("pulse_review", "a10_research"):
+        if self.kind in ("pulse_review", "a10_research", "a03_brain"):
             _require(repository == REPOSITORY and len(ids) == 1 and type(ids[0]) is str
                      and _chrome_digest(ids[0]), "EXECUTION_ALIAS_INVALID")
             return
@@ -820,7 +840,7 @@ class ExecutionLineage:
     alias: ExecutionAlias
     code: Literal["OWNER_REQUEST_PRODUCER_UNAVAILABLE", "EXECUTION_ALIAS_CONFLICT",
                   "ATTEMPT_ACTIVATION_UNVERIFIED", "OWNER_ISSUE_REQUEST_BOUND",
-                  "WORKFLOW_COMPLETION_BOUND", "PULSE_REVIEW_BOUND", "A10_RESEARCH_BOUND"]
+                  "WORKFLOW_COMPLETION_BOUND", "PULSE_REVIEW_BOUND", "A10_RESEARCH_BOUND", "A03_BRAIN_BOUND"]
     execution_id: str | None = None
     attempt_number: int | None = None
     parents: tuple[ExecutionAlias, ...] = ()
@@ -852,6 +872,7 @@ class DecisionCoverage:
             _WORKFLOW_COMPLETED: "github_run_attempt",
             _PULSE_WAIT_BRAIN: "pulse_review",
             _A10_RESEARCH: "a10_research",
+            _A03_BRAIN_SOURCE: "a03_brain",
         }.get(self.identity.kind)
         _require(type(self.identity) is SourceIdentity and type(self.selector) is ExecutionAlias
                  and self.selector.kind == expected_selector
@@ -3808,6 +3829,10 @@ def _execution_aliases(identity: SourceIdentity, source_event: dict) -> tuple[Ex
     if identity.kind == _PULSE_WAIT_BRAIN:
         _validate_pulse_wait_brain_proof(source_event)
         return (ExecutionAlias("pulse_review", (identity.repository, identity.object_id)),)
+    if identity.kind == _A03_BRAIN_SOURCE:
+        _validate_a03_brain_source_proof(source_event)
+        _require(identity.object_id == source_event["request_sha256"], "A03_BRAIN_SOURCE_INVALID")
+        return (ExecutionAlias("a03_brain", (identity.repository, identity.object_id)),)
     if identity.kind == _A10_RESEARCH:
         _validate_a10_research_proof(source_event)
         return (ExecutionAlias("a10_research", (identity.repository, identity.object_id)),)
@@ -4433,6 +4458,19 @@ def _validate_records(data: dict, registration: Registration) -> None:
                              and record["evidence"] == {},
                              "JOURNAL_INVALID")
                     continue
+                if saved.event_id.startswith("a03-brain-creative-v1:"):
+                    _require(registration.project_only and key in by_event, "JOURNAL_INVALID")
+                    identity = by_event[key]
+                    _require(identity.kind == _A03_BRAIN_SOURCE
+                             and saved.event_id == "a03-brain-creative-v1:" + identity.key
+                             and identity.attempt == saved.attempt
+                             and saved.evidence_type == "LOCAL_PRODUCTION"
+                             and record["status"] == "PENDING"
+                             and record["history"] == ["PENDING"]
+                             and record["code"] == _A03_BRAIN_SOURCE_ACCEPTED
+                             and record["evidence"] == {},
+                             "JOURNAL_INVALID")
+                    continue
                 if saved.event_id.startswith("a10-research-v1:"):
                     _require(registration.project_only and key in by_event, "JOURNAL_INVALID")
                     identity = by_event[key]
@@ -4556,6 +4594,17 @@ class _SQLiteTransaction:
                      and verified["attempt"] == event.payload.attempt
                      and event.payload.evidence_type == _PULSE_WAIT_BRAIN_EVIDENCE
                      and event.payload.event_id == "pulse-wait-brain-v1:" + identity.key
+                     and digest(verified) == event.payload_sha256,
+                     "SOURCE_PROOF_MISSING")
+        elif identity.kind == _A03_BRAIN_SOURCE:
+            _require(self.registration.project_only and type(verified) is dict, "SOURCE_PROOF_MISSING")
+            _validate_a03_brain_source_proof(verified, code="SOURCE_PROOF_MISSING")
+            _require((verified["repository"], verified["request_sha256"])
+                     == (identity.repository, identity.object_id)
+                     and verified["source_sha"] == event.payload.source_sha
+                     and event.payload.attempt == identity.attempt == 1
+                     and event.payload.evidence_type == "LOCAL_PRODUCTION"
+                     and event.payload.event_id == "a03-brain-creative-v1:" + identity.key
                      and digest(verified) == event.payload_sha256,
                      "SOURCE_PROOF_MISSING")
         elif identity.kind == _A10_RESEARCH:
@@ -4986,6 +5035,23 @@ class Journal:
                 lineage = ExecutionLineage(alias, _PULSE_REVIEW_LINEAGE, execution_id)
             coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
             return (DecisionSourceEvidence(coverage, lineage, custody),)
+        if stored.kind == _A03_BRAIN_SOURCE:
+            alias, = aliases
+            if selector not in (None, alias):
+                return ()
+            expected_request = _a03_brain_execution_request(stored)
+            req_row = db.execute("SELECT execution_id, contract FROM execution_requests WHERE request_key=?",
+                                 (expected_request.key,)).fetchone()
+            if req_row is None:
+                lineage = ExecutionLineage(alias, "OWNER_REQUEST_PRODUCER_UNAVAILABLE")
+            else:
+                execution_id, saved_contract = req_row
+                _require(_execution_id(execution_id)
+                         and saved_contract == cls._execution_contract(expected_request),
+                         "EXECUTION_LINEAGE_INVALID")
+                lineage = ExecutionLineage(alias, _A03_BRAIN_LINEAGE, execution_id)
+            coverage = DecisionCoverage(stored, event_key, alias, record["event"]["payload_sha256"])
+            return (DecisionSourceEvidence(coverage, lineage, custody),)
         if stored.kind == _A10_RESEARCH:
             alias, = aliases
             if selector not in (None, alias):
@@ -5091,6 +5157,23 @@ class Journal:
                          and digest(source) == event.payload_sha256
                          and history == ["PENDING"]
                          and record["code"] == _PULSE_WAIT_BRAIN_ACCEPTED
+                         and record["evidence"] == {},
+                         "EXECUTION_LINEAGE_INVALID")
+            elif identity.kind == _A03_BRAIN_SOURCE:
+                event = Event(**raw)
+                _validate_a03_brain_source_proof(source)
+                _require(registration.project_only
+                         and stored == identity
+                         and event.key(registration) == row[1]
+                         and event.evidence_type == "LOCAL_PRODUCTION"
+                         and event.event_id == "a03-brain-creative-v1:" + stored.key
+                         and event.attempt == stored.attempt == 1
+                         and event.source_sha == source["source_sha"]
+                         and (source["repository"], source["request_sha256"])
+                         == (stored.repository, stored.object_id)
+                         and digest(source) == event.payload_sha256
+                         and history == ["PENDING"]
+                         and record["code"] == _A03_BRAIN_SOURCE_ACCEPTED
                          and record["evidence"] == {},
                          "EXECUTION_LINEAGE_INVALID")
             elif identity.kind == _A10_RESEARCH:
@@ -5598,7 +5681,7 @@ class Journal:
             _require(evidence[0].custody not in ("EFFECT_RESERVED", "UNKNOWN"),
                      "DECISION_SOURCE_CUSTODY_UNRESOLVED")
         for coverage in demand.coverage:
-            if coverage.identity.kind not in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH):
+            if coverage.identity.kind not in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE):
                 continue
             try:
                 evidence = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
@@ -5989,7 +6072,11 @@ class Journal:
                     and execution.consumer == _A10_RESEARCH_CONSUMER
                     and execution.operation_slot == _A10_RESEARCH_SLOT
                     and len(demand.coverage) == 1
-                    and demand.coverage[0].identity.kind == _A10_RESEARCH)):
+                    and demand.coverage[0].identity.kind == _A10_RESEARCH)
+                or (demand.obligation == _A03_BRAIN_OBLIGATION
+                    and demand.consumer == execution.consumer == "a03"
+                    and execution.operation_slot == "creative-r2-r3" and len(demand.coverage) == 1
+                    and demand.coverage[0].identity.kind == _A03_BRAIN_SOURCE)):
             gaps.remove("OWNER_REQUEST_PRODUCER_UNAVAILABLE")
         if plan is None:
             gaps.add("DECISION_PLAN_UNAVAILABLE")
@@ -6032,7 +6119,7 @@ class Journal:
                             evidence_for=None):
         covered = set(demand.coverage)
         for coverage in demand.coverage:
-            if coverage.identity.kind in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH):
+            if coverage.identity.kind in (_WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE):
                 item, = (cls._decision_evidence(db, coverage.identity, registration, selector=coverage.selector)
                          if evidence_for is None else evidence_for(coverage.identity, coverage.selector))
                 _require(item.coverage == coverage and item.lineage.execution_id == demand.execution_id,
@@ -8786,6 +8873,177 @@ def _launch_agy(runtime: _RuntimeConfig, config: dict, request: DoorbellRequest 
     return outcome(code)
 
 
+def _validate_a03_brain_policy_fields(raw: object) -> None:
+    from ai_commerce.opportunity.core.models import research_instant
+
+    from ai_commerce.production_orchestration.a03_brain_request import A03_OWNER_LOCAL_READER
+
+    _require(type(raw) is dict and type(raw.get("request_not_before")) is str
+             and ("reader_mode" not in raw or raw["reader_mode"] == A03_OWNER_LOCAL_READER),
+             "A03_BRAIN_POLICY_INVALID")
+    identity_keys = raw.keys() - {"request_not_before", "reader_mode"}
+    _require(identity_keys in ({"account_id"}, {"owner_room", "source_sha"}), "A03_BRAIN_POLICY_INVALID")
+    if "owner_room" in raw:
+        room = raw["owner_room"]
+        _require(_hostops_sha(raw["source_sha"]) and type(room) is dict and room.keys() == {
+            "target_sha256", "owner_user_ref", "owner_body_sha256", "enrollment_witness_sha256",
+        }, "A03_BRAIN_POLICY_INVALID")
+        try:
+            cdp_doorbell.A03OwnerRoomAnchor(**room)
+        except (TypeError, ValueError):
+            raise RuntimeHold("A03_BRAIN_POLICY_INVALID") from None
+    else:
+        _require(type(raw["account_id"]) is str
+                 and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", raw["account_id"]) is not None,
+                 "A03_BRAIN_POLICY_INVALID")
+    try:
+        research_instant(raw["request_not_before"])
+    except (ValueError, TypeError, OverflowError):
+        raise RuntimeHold("A03_BRAIN_POLICY_INVALID") from None
+
+
+@dataclass(frozen=True, repr=False)
+class _A03BrainStandingPolicy:
+    scope_sha256: str
+    account_id: str | None
+    request_not_before: str
+    source_sha: str
+    reader_mode: str | None = None
+    owner_room: cdp_doorbell.A03OwnerRoomAnchor | None = None
+
+    @property
+    def room_anchor_sha256(self) -> str | None:
+        return None if self.owner_room is None else self.owner_room.commitment
+
+
+def _a03_room_turn_scope(policy: _A03BrainStandingPolicy, chrome) -> cdp_doorbell.A03RoomTurnScope | None:
+    if policy.owner_room is None:
+        return None
+    _require(policy.account_id is None and type(chrome) is _SupervisorChrome
+             and chrome._operational_custody is not None
+             and _chrome_digest(chrome._operational_run_sha256)
+             and chrome._operational_run_source_sha == policy.source_sha,
+             "A03_BRAIN_OWNER_ROOM_UNPROVEN")
+    chrome._operational_custody()
+    return cdp_doorbell.A03RoomTurnScope(policy.owner_room, chrome._operational_run_sha256,
+                                        policy.source_sha)
+
+
+def _a03_owner_identity(policy: _A03BrainStandingPolicy) -> dict:
+    if policy.owner_room is not None:
+        _require(policy.account_id is None, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+        return {"room_anchor_sha256": policy.owner_room.commitment}
+    _require(type(policy.account_id) is str
+             and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", policy.account_id) is not None,
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    return {"account_id": policy.account_id}
+
+
+def _read_a03_brain_standing_policy(runtime: _RuntimeConfig) -> _A03BrainStandingPolicy | None:
+    """Read the native owner's existing protected config, never fields from a Wake."""
+    _require(type(runtime) is _RuntimeConfig, "A03_BRAIN_POLICY_INVALID")
+    if _PRODUCTION_A03_BRAIN_CONFIG not in runtime.raw:
+        return None
+    _revalidate_owned(_snapshots((runtime.path, runtime.raw)), runtime.journal.repository_root,
+                      runtime.path, runtime.principal)
+    registration, _, _ = _runtime_config_contents(runtime.raw, registration_only=False)
+    _require(registration == runtime.registration and registration.project_only
+             and registration.evidence_type == "GITHUB_AUTHENTICATED"
+             and runtime.project.direct_project,
+             "A03_BRAIN_POLICY_INVALID")
+    policy = runtime.raw[_PRODUCTION_A03_BRAIN_CONFIG]
+    a10_scope = _project_a10_research_scope(registration, runtime.raw[_PRODUCTION_RESEARCH_CONFIG])
+    scope_sha256 = digest(["a03-brain-wake-standing.v1", registration.marker, a10_scope,
+                           cdp_doorbell._OWNER_DOT_URL_SHA256, policy])
+    return _A03BrainStandingPolicy(
+        scope_sha256, policy.get("account_id"), policy["request_not_before"],
+        policy.get("source_sha", registration.source_sha), policy.get("reader_mode"),
+        cdp_doorbell.A03OwnerRoomAnchor(**policy["owner_room"]) if "owner_room" in policy else None,
+    )
+
+
+def _validate_a03_brain_source_proof(proof: object, *, code: str = "A03_BRAIN_SOURCE_INVALID") -> None:
+    hashes = {"request_sha256", "a10_request_sha256", "scope_sha256", "intake_sha256", "brief_sha256"}
+    _require(type(proof) is dict and proof.keys() == hashes | {"schema", "repository", "source_sha"}
+             and proof["schema"] == _A03_BRAIN_PROOF and proof["repository"] == REPOSITORY
+             and _hostops_sha(proof["source_sha"]) and all(_chrome_digest(proof[k]) for k in hashes),
+             code)
+
+
+def _build_a03_brain_source_event(a10_request_sha256, task, policy: _A03BrainStandingPolicy):
+    """Freeze a typed local A03 identity without putting private bytes into a source event.
+
+    Caller must have reopened the accepted intake from protected scope, rather
+    than using a Wake or model supplied object. The source identity excludes
+    policy/attempt: policy drift cannot re-key an existing eligible intake.
+    """
+    from ai_commerce.production_orchestration.a03_brain_request import A03CreativeBrainRequest
+
+    _require(type(task) is A03CreativeBrainRequest and type(policy) is _A03BrainStandingPolicy
+             and task.source_sha == policy.source_sha, "A03_BRAIN_SOURCE_INVALID")
+    proof = {
+        "schema": _A03_BRAIN_PROOF, "repository": REPOSITORY, "source_sha": task.source_sha,
+        "request_sha256": task.request_sha256, "a10_request_sha256": a10_request_sha256,
+        "scope_sha256": policy.scope_sha256, "intake_sha256": task.intake_receipt_sha256,
+        "brief_sha256": task.brief_sha256,
+    }
+    _validate_a03_brain_source_proof(proof)
+    identity = SourceIdentity(_A03_BRAIN_SOURCE, REPOSITORY, task.request_sha256, 1, None)
+    proof_sha = digest(proof)
+    event = Event("a03-brain-creative-v1:" + identity.key, task.source_sha, 1, proof_sha, "LOCAL_PRODUCTION")
+    return SourceEvent(identity, proof_sha, event), proof
+
+
+def _a03_brain_execution_request(identity: SourceIdentity) -> ExecutionRequest:
+    _require(type(identity) is SourceIdentity and identity.kind == _A03_BRAIN_SOURCE,
+             "EXECUTION_REQUEST_INVALID")
+    key = f"a03-brain:{identity.object_id}"
+    return ExecutionRequest(key, key, "a03", "creative-r2-r3")
+
+
+def _revalidate_a03_brain_source_event(selected: SourceEvent, proof: dict, a10_request_sha256, task,
+                                       policy: _A03BrainStandingPolicy) -> None:
+    _validate_a03_brain_source_proof(proof)
+    event_live, proof_live = _build_a03_brain_source_event(a10_request_sha256, task, policy)
+    _require(type(selected) is SourceEvent and (selected, proof) == (event_live, proof_live),
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+
+
+def _discover_registered_a03_brain_intakes(runtime: _RuntimeConfig):
+    """Reuse verified A10 roots and source; no new job, grant or native Send."""
+    from ai_commerce.production_orchestration.a03_brain_request import (
+        discover_a03_brain_intakes, render_a03_brain_dot_carrier,
+    )
+
+    from ai_commerce.production_orchestration.contracts import OrchestrationError
+
+    policy = _read_a03_brain_standing_policy(runtime)
+    if policy is None:
+        return None, (), ()
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    candidates = discover_a03_brain_intakes(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], source_sha=policy.source_sha,
+        request_not_before=policy.request_not_before,
+    )
+    # Any future real reservation is also a 64-hex digest. A length preflight
+    # with a fixed dummy digest cannot authorize a reservation or transport.
+    ready, oversized = [], []
+    for source_digest, task in candidates:
+        try:
+            if policy.reader_mode is not None:
+                render_a03_brain_dot_carrier(task, "0" * 64, exact_read_ref=("0" * 64, "0" * 64))
+            else:
+                render_a03_brain_dot_carrier(task, "0" * 64)
+        except OrchestrationError as exc:
+            if str(exc) != "A03_BRAIN_REQUEST_TOO_LARGE":
+                raise
+            oversized.append(source_digest)
+        else:
+            ready.append((source_digest, task))
+    return policy, tuple(ready), tuple(oversized)
+
+
 def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[Registration, str, list]:
     required = {"schema", "registration", "journal"}
     # Reject inline credentials and self-declared native authority.
@@ -8868,11 +9126,19 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
         _require(type(ar_auth) is str and 0 < len(ar_auth) <= 512 and ar_auth == ar_auth.strip()
                  and not any(ord(c) < 32 for c in ar_auth),
                  "PRODUCTION_RESEARCH_CONFIG_INVALID")
+    if _PRODUCTION_A03_BRAIN_CONFIG in config:
+        # The protected direct Project lane uses the native Playwright doorbell
+        # regardless of retained legacy AGY config metadata. A03 has its own
+        # explicit standing policy; do not change another lane's transport.
+        _require(project_only and _PRODUCTION_RESEARCH_CONFIG in config and _PROJECT_WAKE in config
+                 and selected.direct_project, "A03_BRAIN_POLICY_INVALID")
+        _validate_a03_brain_policy_fields(config[_PRODUCTION_A03_BRAIN_CONFIG])
     if project_only:
         fields = required | {"chrome_config", "ui_delivery", _PROJECT_WAKE}
         _require(
             fields <= config.keys() <= fields | {
                 "chrome_lifecycle", "owner_decision_ingress", _PRODUCTION_REVIEW_CONFIG, _PRODUCTION_RESEARCH_CONFIG,
+                _PRODUCTION_A03_BRAIN_CONFIG,
             },
             "PROJECT_ONLY_CONFIG_INVALID",
         )
@@ -9063,6 +9329,12 @@ def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]
         _require(all(binding.body_sha256 is not None
                      and max(binding.issue_number, binding.identity.object_id) <= 2**53 - 1
                      for binding in bindings.values()), code)
+    elif kind == _PRODUCTION_A03_BRAIN_CONFIG:
+        # Owner approval selects only enable/revoke. Private owner-room identity
+        # is derived from existing native custody, never public Issue fields.
+        _require(selection.keys() == {"repository_id", "owner_id", "enable"}
+                 and type(selection["owner_id"]) is int and selection["owner_id"] == _HOSTOPS_OWNER_ID
+                 and type(selection["enable"]) is bool, code)
     elif kind == _PRODUCTION_RESEARCH_CONFIG:
         _require(selection.keys() == {"repository_id", "owner_id", "request"}
                  and type(selection.get("owner_id")) is int
@@ -9327,6 +9599,8 @@ class _SupervisorChrome:
     demand_health: Result | None = None
     hostops: bool = False
     _operational_custody: Callable[[], None] | None = field(default=None, init=False, repr=False)
+    _operational_run_sha256: str | None = field(default=None, init=False, repr=False)
+    _operational_run_source_sha: str | None = field(default=None, init=False, repr=False)
 
     def _lifecycle_snapshot(self, **options) -> tuple:
         if self.hostops:
@@ -9822,7 +10096,7 @@ def _project_packet(txn: _SQLiteTransaction, demand: DecisionDemand) -> Continui
     try:
         journal._check_decision_source_custody(db, registration, demand, evidence_for=evidence_for)
         for coverage in demand.coverage:
-            if coverage.identity.kind in (_ISSUE, _WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH) and any(
+            if coverage.identity.kind in (_ISSUE, _WORKFLOW_COMPLETED, _PULSE_WAIT_BRAIN, _A10_RESEARCH, _A03_BRAIN_SOURCE) and any(
                     item.custody in ("EFFECT_RESERVED", "UNKNOWN")
                     for item in evidence_for(coverage.identity, coverage.selector)):
                 return None
@@ -9857,6 +10131,10 @@ class _ProjectReservation:
     delivery_reason: tuple[str, str] | None = None
     dot_target_sha256: str | None = None
     user_turn_ref: str | None = None
+    a03_observation_sha256: str | None = None
+    a03_account_sha256: str | None = None
+    a03_room_anchor_sha256: str | None = None
+    a03_native_run_sha256: str | None = None
 
     def __post_init__(self) -> None:
         _require(type(self.selection) is ProjectSelection and type(self.opening) is bool
@@ -9887,6 +10165,25 @@ class _ProjectReservation:
                 and self.user_turn_ref not in self.prior_refs,
                 "PROJECT_RESERVATION_INVALID",
             )
+        _require((self.a03_room_anchor_sha256 is None) == (self.a03_native_run_sha256 is None),
+                 "PROJECT_RESERVATION_INVALID")
+        if self.a03_room_anchor_sha256 is None:
+            _require((self.a03_observation_sha256 is None) == (self.a03_account_sha256 is None),
+                     "PROJECT_RESERVATION_INVALID")
+        else:
+            _require(_chrome_digest(self.a03_room_anchor_sha256) and _chrome_digest(self.a03_native_run_sha256)
+                     and self.a03_account_sha256 is None
+                     and self.dot_target_sha256 is not None
+                     and (not final or self.a03_observation_sha256 is not None),
+                     "PROJECT_RESERVATION_INVALID")
+        if self.a03_observation_sha256 is not None:
+            _require(_chrome_digest(self.a03_observation_sha256)
+                     and (self.a03_room_anchor_sha256 is not None or _chrome_digest(self.a03_account_sha256))
+                     and self.dot_target_sha256 is not None
+                     and self.delivery_reason is None
+                     and ((self.phase == "SEND_RESERVED" and self.user_turn_ref is not None)
+                          or (final and self.turn_ref is not None)),
+                     "PROJECT_RESERVATION_INVALID")
         if self.dot_target_sha256 is not None:
             _require(_chrome_digest(self.dot_target_sha256)
                      and self.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
@@ -9947,6 +10244,12 @@ class _ProjectReservation:
             del fields["dot_target_sha256"]
         if self.user_turn_ref is None:
             del fields["user_turn_ref"]
+        if self.a03_observation_sha256 is None:
+            del fields["a03_observation_sha256"]
+        if self.a03_account_sha256 is None:
+            del fields["a03_account_sha256"]
+        if self.a03_room_anchor_sha256 is None:
+            del fields["a03_room_anchor_sha256"], fields["a03_native_run_sha256"]
         fields["selection"] = self.selection.identity()
         if withdrawn is not None:
             fields["selection"].update(zip(("theme_account_id", "theme_chrome_config_sha256"), withdrawn))
@@ -10003,6 +10306,8 @@ def _frozen_project_notification_kind(demand: DecisionDemand, packet: Continuity
         return "production" if source == _PULSE_WAIT_BRAIN and _is_pulse_project_packet(packet) else None
     if demand.obligation == _A10_RESEARCH_OBLIGATION:
         return "production" if source == _A10_RESEARCH and _is_a10_research_project_packet(packet) else None
+    if demand.obligation == _A03_BRAIN_OBLIGATION:
+        return "production" if source == _A03_BRAIN_SOURCE and _is_a03_brain_project_packet(packet) else None
     expected = {_PROJECT_EF02_OBLIGATION: _EF02, _PROJECT_ISSUE_OBLIGATION: _ISSUE,
                 _HOSTOPS_ISSUE_OBLIGATION: _ISSUE, _WORKFLOW_COMPLETED_OBLIGATION: _WORKFLOW_COMPLETED}
     return "generic" if expected.get(demand.obligation) == source else None
@@ -11381,6 +11686,15 @@ def _check_a10_research_prompt_bounds(proof: dict) -> None:
         )
 
 
+def _is_a03_brain_project_packet(packet: ContinuityPacket) -> bool:
+    try:
+        context = _decode_unique(packet.context)
+        return (context.get("decision", {}).get("obligation") == _A03_BRAIN_OBLIGATION
+                and context.get("execution", {}).get("consumer") == "a03")
+    except Exception:
+        return False
+
+
 def _is_a10_research_project_packet(packet: ContinuityPacket) -> bool:
     try:
         context = _decode_unique(packet.context)
@@ -11409,6 +11723,331 @@ def _admit_project_a10_research(txn: _SQLiteTransaction, event: SourceEvent, sco
             "DECISION_NEEDED",
         )
         journal._record_decision_demand(db, registration, demand)
+
+
+def _admit_project_a03_brain_source(
+    txn: _SQLiteTransaction, data: dict, registration: Registration, *,
+    a10_request_sha256: str, task, policy: _A03BrainStandingPolicy,
+) -> DecisionDemand:
+    """Admit verified intake to the existing continuity journal, never the browser.
+
+    The caller owns the same Supervisor lock, rechecks the protected policy
+    before entering and must supply the reopened owner intake, not prompt data.
+    """
+    _require(txn.registration == registration and registration.project_only
+             and (policy.owner_room is not None or registration.source_sha == policy.source_sha),
+             "A03_BRAIN_SOURCE_INVALID")
+    event, proof = _build_a03_brain_source_event(a10_request_sha256, task, policy)
+    identity, payload = event.identity, event.payload
+    key, encoded = payload.key(registration), asdict(payload)
+    pin = (key, asdict(identity))
+    if identity.key in data["source_identities"]:
+        _require(data["source_identities"][identity.key] == pin
+                 and data["events"].get(key, {}).get("event") == encoded,
+                 "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    else:
+        _require(key not in data["events"], "EVENT_IDENTITY_DRIFT")
+        data["events"][key] = {"event": encoded, "status": "PENDING",
+                               "code": _A03_BRAIN_SOURCE_ACCEPTED, "history": ["PENDING"], "evidence": {}}
+        data["source_identities"][identity.key] = pin
+    if txn.stage_execution_source(data, event, proof):
+        txn.write(data)
+    request = _a03_brain_execution_request(identity)
+    selector, = _execution_aliases(identity, proof)
+    coverage = DecisionCoverage(identity, key, selector, event.payload_sha256)
+    with txn.execution_write(decisions=True) as db:
+        execution_id = txn.journal._admit_execution(db, request)
+        demand = DecisionDemand(execution_id, request.consumer, _A03_BRAIN_OBLIGATION,
+                                f"{policy.scope_sha256}:{identity.object_id}", (coverage,), "DECISION_NEEDED")
+        txn.journal._record_decision_demand(db, registration, demand)
+    return demand
+
+
+def _reopen_project_a03_brain_demand(txn: _SQLiteTransaction, runtime: _RuntimeConfig,
+                                      demand: DecisionDemand):
+    return _read_project_a03_brain_demand(txn.connection, txn.journal, txn.registration, runtime, demand)
+
+
+def _read_project_a03_brain_demand(db, journal: Journal, registration: Registration,
+                                  runtime: _RuntimeConfig, demand: DecisionDemand):
+    """Read-only exact counterpart to admission; never recreate or re-key the task."""
+    from ai_commerce.production_orchestration.a03_brain_request import discover_a03_brain_intakes
+
+    policy = _read_a03_brain_standing_policy(runtime)
+    _require(policy is not None and registration == runtime.registration
+             and demand.classification == "DECISION_NEEDED"
+             and demand.obligation == _A03_BRAIN_OBLIGATION and demand.consumer == "a03"
+             and len(demand.coverage) == 1, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    coverage, = demand.coverage
+    identity = coverage.identity
+    _require(identity.kind == _A03_BRAIN_SOURCE
+             and demand.revision == f"{policy.scope_sha256}:{identity.object_id}",
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    _require(journal._read_decision_demand(db, demand.decision_id) == demand
+             and journal._read_execution_request(db, demand.execution_id) == _a03_brain_execution_request(identity),
+             "A03_BRAIN_SOURCE_INVALID")
+    raw = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                     (identity.key,)).fetchone()
+    _require(raw is not None, "A03_BRAIN_SOURCE_INVALID")
+    _, event_key, record, aliases = journal._read_execution_source(db, identity, registration, raw[0])
+    _require(event_key == coverage.event_key and aliases == (coverage.selector,)
+             and record["event"]["payload_sha256"] == coverage.payload_sha256,
+             "A03_BRAIN_SOURCE_INVALID")
+    proof = _decode_unique(raw[0])
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    matches = discover_a03_brain_intakes(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], source_sha=policy.source_sha,
+        request_not_before=policy.request_not_before, a10_request_sha256=proof["a10_request_sha256"],
+    )
+    _require(len(matches) == 1, "A03_BRAIN_INTAKE_REQUIRED")
+    a10_sha, task = matches[0]
+    _revalidate_a03_brain_source_event(
+        SourceEvent(identity, coverage.payload_sha256, Event(**record["event"])),
+        proof, a10_sha, task, policy,
+    )
+    return policy, a10_sha, task
+
+
+@dataclass(frozen=True, repr=False)
+class _A03BrainWakePayload:
+    expected: cdp_doorbell.A03BrainDotReturn
+    canonical_bytes: bytes
+    policy: _A03BrainStandingPolicy
+
+    @property
+    def payload_sha256(self) -> str:
+        return bytes_digest(self.canonical_bytes)
+
+
+def _project_a03_brain_request(txn: _SQLiteTransaction, runtime: _RuntimeConfig,
+                               packet: ContinuityPacket, saved: _ProjectReservation | None = None
+                               ) -> _A03BrainWakePayload:
+    """Render the private typed request from current owner evidence, not a generic preview."""
+    from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
+
+    journal, db, registration = txn.journal, txn.connection, txn.registration
+    selection = runtime.project
+    _require(selection is not None and selection.direct_project and registration == runtime.registration,
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    demand = journal._read_decision_demand(db, packet.decision_id)
+    _require(demand is not None and demand.execution_id == packet.execution_id
+             and journal._current_decision_revision(db, demand.obligation_key) == demand.decision_id,
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    if saved is None:
+        _require(_project_packet(txn, demand) == packet, "A03_BRAIN_SOURCE_INVALID")
+    else:
+        _require(saved.selection == selection and saved._withdrawn_scope is None
+                 and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+                 and saved.chat_url is None
+                 and journal._read_continuity_packet(db, packet.packet_id) == packet,
+                 "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+        row = db.execute("SELECT record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+                         (demand.decision_id, packet.packet_id)).fetchone()
+        _require(row is not None and row[0] == saved.record(), "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    policy, _, task = _reopen_project_a03_brain_demand(txn, runtime, demand)
+    reservation_id = _ProjectReservation.id_for(packet, selection)
+    expected = cdp_doorbell.A03BrainDotReturn(task.request_sha256, reservation_id, task.to_dict()["correlation_id"])
+    wire = render_a03_brain_dot_carrier(
+        task, reservation_id, exact_read_ref=(packet.decision_id, packet.packet_id) if policy.reader_mode else None,
+    )
+    result = _A03BrainWakePayload(expected, wire, policy)
+    if saved is not None:
+        _require(saved.payload_sha256 == result.payload_sha256, "PROJECT_PAYLOAD_CHANGED")
+        _require(saved.a03_room_anchor_sha256 == policy.room_anchor_sha256,
+                 "PROJECT_RESERVATION_SCOPE_CHANGED")
+    return result
+
+
+def _read_a03_request_chunk(runtime: _RuntimeConfig, *, decision_id: str, packet_id: str,
+                            request_sha256: str, reservation_id: str, source_sha: str,
+                            user_turn_ref: str, chunk: int, native_run_sha256: str | None = None) -> dict:
+    """Read only one exact, witnessed, reference-mode request from protected owner custody."""
+    from base64 import b64encode
+    from ai_commerce.production_orchestration.a03_brain_request import (
+        A03_OWNER_LOCAL_READER, A03_READER_CHUNK_BYTES, render_a03_brain_dot_carrier,
+    )
+
+    _require(all(_chrome_digest(value) for value in (decision_id, packet_id, request_sha256, reservation_id))
+             and _hostops_sha(source_sha) and type(chunk) is int and 0 <= chunk < 128
+             and type(user_turn_ref) is str and cdp_doorbell._UI_TURN_REF.fullmatch(user_turn_ref) is not None
+             and cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(user_turn_ref) is None,
+             "A03_BRAIN_READER_REFERENCE_INVALID")
+    journal, registration = runtime.journal, runtime.registration
+    # This existing reader uses SQLite mode=ro. Only the journal's normal
+    # rollback-journal mode is accepted so the read creates no WAL sidecars.
+    with _private_access(journal.path, journal.repository_root):
+        with journal.path.open("rb") as stream:
+            header = stream.read(20)
+        _require(header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x01\x01",
+                 "A03_BRAIN_READER_JOURNAL_MODE_UNVERIFIED")
+        with journal._registered_snapshot(registration, runtime.principal) as (db, execution, decisions, continuity):
+            _require(db is not None and execution and decisions and continuity,
+                     "A03_BRAIN_READER_RESERVATION_REQUIRED")
+            packet = journal._read_continuity_packet(db, packet_id)
+            demand = journal._read_decision_demand(db, decision_id)
+            _require(packet is not None and demand is not None and packet.decision_id == decision_id
+                     and packet.execution_id == demand.execution_id and _is_a03_brain_project_packet(packet)
+                     and journal._current_decision_revision(db, demand.obligation_key) == decision_id,
+                     "A03_BRAIN_READER_REFERENCE_INVALID")
+            saved_row = db.execute(
+                "SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+                (decision_id, packet_id),
+            ).fetchone()
+            _require(saved_row is not None, "A03_BRAIN_READER_RESERVATION_REQUIRED")
+            saved = _ProjectReservation.read(saved_row[1], saved_row[0])
+            _require(saved.phase == "SEND_RESERVED" and saved.native_staging and saved.selection == runtime.project
+                     and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+                     and saved.user_turn_ref == user_turn_ref and saved.delivery_reason is None
+                     and saved.a03_observation_sha256 is None
+                     and _ProjectReservation.id_for(packet, saved.selection) == reservation_id,
+                     "A03_BRAIN_READER_ORIGINAL_USER_REQUIRED")
+            journal._check_decision_source_custody(db, registration, demand)
+            # The accepted A10/A03 reader also opens the existing Production
+            # journal read-only. Refuse WAL mode before it could create a shim.
+            production_db = Path(runtime.raw[_PRODUCTION_RESEARCH_CONFIG]["state_dir"]) / "production.sqlite"
+            with _private_access(production_db, journal.repository_root):
+                with production_db.open("rb") as stream:
+                    header = stream.read(20)
+                _require(header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x01\x01",
+                         "A03_BRAIN_READER_JOURNAL_MODE_UNVERIFIED")
+                policy, _, task = _read_project_a03_brain_demand(db, journal, registration, runtime, demand)
+            _require(policy.reader_mode == A03_OWNER_LOCAL_READER and policy.source_sha == source_sha
+                     and task.request_sha256 == request_sha256
+                     and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256
+                     and (policy.owner_room is None or (
+                         _chrome_digest(native_run_sha256) and saved.a03_native_run_sha256 == native_run_sha256
+                     )), "A03_BRAIN_READER_SCOPE_CHANGED")
+            wire = render_a03_brain_dot_carrier(task, reservation_id, exact_read_ref=(decision_id, packet_id))
+            reference = _decode_unique(wire.splitlines()[-1].decode("ascii"))
+            _require(reference.get("schema_version") == A03_OWNER_LOCAL_READER
+                     and bytes_digest(wire) == saved.payload_sha256,
+                     "A03_BRAIN_READER_SCOPE_CHANGED")
+            raw = task.request_bytes
+            _require(bytes_digest(raw) == request_sha256
+                     and reference["request_bytes_count"] == len(raw), "A03_BRAIN_READER_BYTES_CHANGED")
+            begin = chunk * A03_READER_CHUNK_BYTES
+            _require(begin < len(raw), "A03_BRAIN_READER_CHUNK_INVALID")
+            end = min(begin + A03_READER_CHUNK_BYTES, len(raw))
+            data = raw[begin:end]
+            _require(_read_a03_brain_standing_policy(runtime) == policy, "A03_BRAIN_READER_SCOPE_CHANGED")
+            # No general path, source token, account ID or local DB content.
+            return {"schema_version": A03_OWNER_LOCAL_READER, "source_sha": source_sha,
+                    "request_sha256": request_sha256, "reservation_id": reservation_id,
+                    "decision_id": decision_id, "packet_id": packet_id,
+                    "brief_sha256": task.brief_sha256, "total_bytes": len(raw),
+                    "chunk": chunk, "offset": begin, "next_chunk": None if end == len(raw) else chunk + 1,
+                    "chunk_sha256": bytes_digest(data), "bytes_base64": b64encode(data).decode("ascii")}
+
+
+def read_native_a03_request_chunk(*, bootstrap_proof: dict, **selectors) -> dict:
+    """Private Windows owner-CLI entry: no supplied paths or control-plane mutation."""
+    from ai_commerce.hostops_v3 import personal
+
+    _require(os.name == "nt", "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+    raw_run = _supervisor_deployment_value("Run")
+    run = personal._parse_supervisor_intent(raw_run, require_instance=True)
+    _require(run is not None and run["source_sha"] == selectors["source_sha"]
+             and bootstrap_proof == {key: run[key] for key in ("source_sha", "source_digest")}
+             and _supervisor_active()
+             and _supervisor_deployment_value("StartPending") is None
+             and _supervisor_deployment_value("UpgradePending") is None,
+             "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+    owner, _ = _supervisor_owner_session(project_run=run)
+    # Do not expose private request bytes via a GitHub/CI runner using
+    # the same Windows SID. Require the actual existing owner logon.
+    _require(chrome_acquisition._enrollment_operator(attended=False, protocol_only=True) == owner
+             and _supervised_desktop(owner[1], owner[2]) == run["desktop"],
+             "A03_BRAIN_READER_NATIVE_OWNER_UNVERIFIED")
+    executable = Path(sys._base_executable).with_name("pythonw.exe")
+    health = personal._read_supervisor_health(
+        sys.modules[__name__], {key: run[key] for key in ("source_sha", "source_digest", "config_digest",
+                                                        "desktop", "session", "nonce")},
+        executable, owner, require_fresh=False,
+    )
+    _require(health is not None and health.get("mode") == _OPERATIONAL_TICK_V1,
+             "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+    path = owner[0] / "AI-Commerce" / _RUNTIME_CONFIG_LOCATIONS[0]
+    _require(path == Path(run["config"]), "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+    # Reuse the owner checkout Git reader and protected Run config pins.
+    _require(personal.ROOTS["workspace"] == _CODE_ROOT
+             and personal._git("rev-parse", "HEAD").strip() == run["source_sha"]
+             and personal._git("config", "--get", "remote.origin.url").strip() in personal.TRUSTED_ORIGIN_URLS
+             and not personal._git("status", "--porcelain=v1", "--untracked-files=all", "--", "src").strip(),
+             "A03_BRAIN_READER_NATIVE_SOURCE_UNVERIFIED")
+    # Match the actual protected bootstrap's entire Python source manifest;
+    # don't accept a dirty/hidden-index local reader merely because HEAD matches.
+    entries = personal._git("ls-files", "-v", "-z", "--", "src").rstrip("\x00").split("\x00")
+    _require(0 < len(entries) <= 4096 and all(e.startswith("H src/") for e in entries),
+             "A03_BRAIN_READER_NATIVE_SOURCE_UNVERIFIED")
+    src = _CODE_ROOT / "src"
+    expected = {e[2:] for e in entries if e.startswith("H src/ai_commerce/") and e.endswith(".py")}
+    paths = tuple((src / "ai_commerce").rglob("*.py"))
+    _require({p.relative_to(_CODE_ROOT).as_posix() for p in paths} == expected
+             and all(chrome_acquisition._no_links(p) for p in paths),
+             "A03_BRAIN_READER_NATIVE_SOURCE_UNVERIFIED")
+    manifest = sorted([p.relative_to(src).as_posix(), bytes_digest(p.read_bytes())] for p in paths)
+    _require(bytes_digest(json.dumps(manifest, separators=(",", ":")).encode("ascii")) == run["source_digest"],
+             "A03_BRAIN_READER_NATIVE_SOURCE_UNVERIFIED")
+    if run.get("project_issue_config") is not None:
+        _project_issue_run_config_pin(path, _CODE_ROOT, owner, run)
+    else:
+        _require(_deployment_config(path, _CODE_ROOT, owner)[0] == run["config_digest"],
+                 "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+    runtime = _read_runtime_config(path, _CODE_ROOT)
+    _require(runtime.principal == owner[2] and runtime.registration.project_only,
+             "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
+    result = _read_a03_request_chunk(runtime, **selectors, native_run_sha256=bytes_digest(raw_run.encode("utf-8")))
+    _require(_supervisor_deployment_value("Run") == raw_run
+             and _supervisor_deployment_value("StartPending") is None
+             and _supervisor_deployment_value("UpgradePending") is None,
+             "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+    return result
+
+
+def _a03_virgin_reservation(saved: _ProjectReservation) -> bool:
+    return (saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging
+            and saved.document is None and saved.browser is None and not saved.prior_refs
+            and saved.delivery_reason is None and saved.user_turn_ref is None
+            and saved.a03_observation_sha256 is None
+            and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256)
+
+
+def _stage_project_a03_brain(chrome: _SupervisorChrome) -> Result:
+    """Stage only owner-admitted A03 intakes. This path never reserves or sends."""
+    runtime = chrome.runtime
+    journal, registration = runtime.journal, runtime.registration
+    waiting = Result("HOLD", "PROJECT_DECISION_WAITING", registration.evidence_type)
+    if _PRODUCTION_A03_BRAIN_CONFIG not in runtime.raw or not journal.path.exists():
+        return waiting
+    _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+    initial_policy, ready, oversized = _discover_registered_a03_brain_intakes(runtime)
+    if initial_policy is None:
+        return waiting
+    room_scope = _a03_room_turn_scope(initial_policy, chrome)
+    if ready:
+        initial = {sha: task for sha, task in ready}
+        _require(len(initial) == len(ready), "A03_BRAIN_SOURCE_INVALID")
+        with journal.locked(registration, execution_owner=runtime.principal) as (txn, data):
+            _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+            live_policy, live_ready, _ = _discover_registered_a03_brain_intakes(runtime)
+            live = {sha: task for sha, task in live_ready}
+            _require(live_policy == initial_policy and len(live) == len(live_ready)
+                     and _a03_room_turn_scope(initial_policy, chrome) == room_scope,
+                     "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+            # A new intake is left for the next scan; no stale one is admitted.
+            _require(all(live.get(sha) == task for sha, task in initial.items()),
+                     "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+            for sha, task in ready:
+                _require(not chrome.stop(), "SUPERVISOR_STOPPED")
+                if room_scope is not None:
+                    _require(_a03_room_turn_scope(initial_policy, chrome) == room_scope,
+                             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+                _admit_project_a03_brain_source(txn, data, registration,
+                                               a10_request_sha256=sha, task=task, policy=live_policy)
+    if oversized:
+        return Result("HOLD", "A03_BRAIN_REQUEST_TOO_LARGE", "LOCAL_PRODUCTION")
+    return waiting
 
 
 def _stage_project_a10_research(chrome: _SupervisorChrome) -> Result:
@@ -12444,6 +13083,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
     pulse_configured = registration.project_only and _PRODUCTION_REVIEW_CONFIG in runtime.raw
     a10_research_configured = registration.project_only and _PRODUCTION_RESEARCH_CONFIG in runtime.raw
+    a03_configured = registration.project_only and _PRODUCTION_A03_BRAIN_CONFIG in runtime.raw
     protected = isinstance(chrome, _SupervisorChrome) and chrome._operational_custody is not None
     fresh_tab_custody = protected and registration.project_only and selection.direct_project and not chrome.hostops
 
@@ -12518,6 +13158,23 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 demand, preview, _ = validated
                 yield frozen, saved, demand, preview
 
+    def a03_reservations(db, through):
+        rows = db.execute(
+            "SELECT w.decision_id, w.packet_id, w.chat_id, w.record "
+            "FROM project_wakes w JOIN decision_demands d USING(decision_id) "
+            "WHERE (? IS NULL OR d.rowid > ?) "
+            "AND CASE WHEN json_valid(d.contract) THEN json_extract(d.contract, '$.obligation') END = ? "
+            "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END IN "
+            "('PRE_SEND','SEND_RESERVED') ORDER BY w.rowid", (through, through, _A03_BRAIN_OBLIGATION),
+        )
+        for decision_id, packet_id, chat_id, raw in rows:
+            saved = _ProjectReservation.read(raw, chat_id)
+            frozen = Journal._read_continuity_packet(db, packet_id)
+            _require(frozen is not None and frozen.decision_id == decision_id
+                     and _is_a03_brain_project_packet(frozen), "PROJECT_RESERVATION_INVALID")
+            if saved.selection == selection and saved._withdrawn_scope is None:
+                yield frozen, saved
+
     try:
         if registration.project_only and _STANDING_EF02 in runtime.raw.get("ui_delivery", {}):
             waiting = _registered_result(lambda: _stage_project_ef02(chrome, checked, current_source))
@@ -12531,6 +13188,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             a10_wait = _registered_result(lambda: _stage_project_a10_research(chrome))
             if waiting.code == "PROJECT_DECISION_WAITING" and a10_wait.code != "PROJECT_DECISION_WAITING":
                 waiting = a10_wait
+        if a03_configured:
+            a03_wait = _registered_result(lambda: _stage_project_a03_brain(chrome))
+            if waiting.code == "PROJECT_DECISION_WAITING" and a03_wait.code != "PROJECT_DECISION_WAITING":
+                waiting = a03_wait
         first_failure = waiting if registration.project_only and not _normal_source_wait(waiting, health) else None
         if not journal.path.exists():
             return waiting
@@ -12558,7 +13219,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                         ) is not None
                         for frozen, saved, preview in a10_research_reservations(db, through)
                     )
-                    if not has_pulse_work and not has_a10_work:
+                    has_a03_work = a03_configured and has_wakes and any(
+                        saved.a03_observation_sha256 is not None or health.code == "CHROME_OWNED"
+                        for _, saved in a03_reservations(db, through)
+                    )
+                    if not has_pulse_work and not has_a10_work and not has_a03_work:
                         return waiting
                 else:
                     idle = waiting
@@ -12617,7 +13282,22 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 prior.decision_id != demand.decision_id and has_wakes and _project_launch_completed(txn, prior)
                 for prior in attempted.get(demand.obligation_key, ())))
 
+        a03_source_hold = None
+
         def source_eligible(demand: DecisionDemand, *, allow_resolve: bool = True) -> bool:
+            nonlocal a03_source_hold
+            if demand.obligation == _A03_BRAIN_OBLIGATION:
+                # No cold launch/rebind/restart for A03. Other obligations retain existing policy.
+                if not (a03_configured and fresh_tab_custody and health.code == "CHROME_OWNED"
+                        and not launch and cutover is None):
+                    return False
+                try:
+                    _reopen_project_a03_brain_demand(txn, runtime, demand)
+                    return True
+                except Exception as exc:
+                    a03_source_hold = a03_source_hold or Result(
+                        "HOLD", _safe_code(exc, "A03_BRAIN_SOURCE_SCOPE_CHANGED"), "LOCAL_PRODUCTION")
+                    return False
             return ((demand.obligation not in (_PULSE_REVIEW_OBLIGATION, _A10_RESEARCH_OBLIGATION) or fresh_tab_custody)
                     and _current_project_issue_demand(txn, runtime, demand, checked_issues)
                     and _current_project_ef02_demand(
@@ -12663,12 +13343,38 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 if health.code == "CHROME_OWNED":
                     a10_reconcile.append((frozen, saved))
 
+        a03_reconcile = []
+        a03_virgin = []
+        a03_pending = None
+        if a03_configured and has_wakes:
+            for frozen, saved in a03_reservations(db, through):
+                if saved.phase == "SEND_RESERVED" and saved.a03_observation_sha256 is not None:
+                    try:
+                        settled = _a03_brain_readback_result(
+                            _resume_pinned_project_a03_brain_turn(txn, runtime, frozen, saved, native_chrome=chrome))
+                    except Exception as exc:
+                        settled = Result("UNKNOWN_EFFECT", _safe_code(exc, "A03_BRAIN_RETURN_UNVERIFIED"),
+                                         "LOCAL_PRODUCTION", replayed=True)
+                    if settled.status == "BRAIN_CORRELATED":
+                        return settled
+                    a03_pending = a03_pending or settled
+                elif saved.phase == "SEND_RESERVED":
+                    if fresh_tab_custody and health.code == "CHROME_OWNED":
+                        a03_reconcile.append((frozen, saved))
+                elif _a03_virgin_reservation(saved):
+                    demand = journal._read_decision_demand(db, frozen.decision_id)
+                    if launch_eligible(demand) and source_eligible(demand):
+                        a03_virgin.append((frozen, saved, demand))
+                else:
+                    a03_pending = a03_pending or _unresolved_project_wake_result(saved, "LOCAL_PRODUCTION")
+
         dot_env_checked = False
         dot_env_url: str | None = None
         dot_env_hold: str | None = None
         dot_hold: Result | None = None
         dot_demands: dict[str, DecisionDemand] = {}
         dot_a10_demands: dict[str, DecisionDemand] = {}
+        dot_a03_demands: dict[str, DecisionDemand] = {}
         has_dot_candidate = False
 
         def read_dot_env() -> tuple[str | None, str | None]:
@@ -12678,6 +13384,15 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 dot_env_url, dot_env_hold = _read_dot_target_env()
             return dot_env_url, dot_env_hold
 
+        for frozen, saved, demand in a03_virgin[:1]:
+            env_url, env_hold = read_dot_env()
+            if env_hold is None:
+                has_dot_candidate = True
+                dot_a03_demands[frozen.decision_id] = demand
+                eligible.append((frozen, saved))
+            else:
+                a03_pending = a03_pending or Result("HOLD", env_hold, "LOCAL_PRODUCTION")
+
         for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
                                                        project_only=registration.project_only):
             demand = journal._read_decision_demand(db, decision_id)
@@ -12686,6 +13401,18 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             packet = _project_packet(txn, demand)
             if packet is None or not source_eligible(demand):
                 continue
+            if demand.obligation == _A03_BRAIN_OBLIGATION:
+                if (has_dot_candidate or not _is_a03_brain_project_packet(packet)
+                        or _frozen_project_notification_kind(demand, packet) != "production"):
+                    continue
+                env_url, env_hold = read_dot_env()
+                if env_hold is not None:
+                    a03_pending = a03_pending or Result("HOLD", env_hold, "LOCAL_PRODUCTION")
+                    continue
+                has_dot_candidate = True
+                dot_a03_demands[packet.decision_id] = demand
+                eligible.append((packet, None))
+                break
             if _is_dot_generic_project_wake(
                 registration, selection, demand, packet, None, fresh_tab_custody=fresh_tab_custody,
             ):
@@ -12738,7 +13465,9 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 continue
             eligible.append((packet, None))
             break
-        if not eligible and not pulse_reconcile and not a10_reconcile:
+        if not eligible and not pulse_reconcile and not a10_reconcile and not a03_reconcile:
+            if a03_pending is not None or a03_source_hold is not None:
+                return a03_pending or a03_source_hold
             if a10_downstream_pending is not None:
                 return a10_downstream_pending
             if dot_hold is not None:
@@ -12768,7 +13497,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 options["attribution"] = {"decision_id": demand.decision_id, "obligation_key": demand.obligation_key}
             health = chrome.demand(txn, data, preflight, **options)
         if health.code != "CHROME_OWNED":
-            return a10_downstream_pending or first_failure or health
+            return a10_downstream_pending or a03_pending or first_failure or health
 
         def check_launch() -> None:
             _require(data["chrome"]["launch"] is None and not chrome_acquisition._clean_launch_pending(), _LAUNCH_UNKNOWN)
@@ -12783,7 +13512,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
         _require(process == data["chrome"]["process"], "CHROME_OBSERVATION_CHANGED")
         browser = (digest([data["chrome"]["scope"], initial[5]]), process, created)
         native_created = (_check_project_browser_generation(initial, created)
-                          if registration.project_only and (eligible or pulse_reconcile or a10_reconcile) else None)
+                          if registration.project_only and (eligible or pulse_reconcile or a10_reconcile or a03_reconcile) else None)
 
         def check_generation() -> None:
             _check_project_browser_generation(initial, created, native_created=native_created)
@@ -12839,6 +13568,13 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if pulse_reconcile_outcome is None:
                 pulse_reconcile_outcome = reconciled
 
+        for frozen, saved in a03_reconcile:
+            reconciled = _reconcile_project_a03_brain(txn, adapter, runtime, frozen, saved, guard,
+                                                      native_chrome=chrome)
+            if reconciled.status == "BRAIN_CORRELATED":
+                return reconciled
+            a03_pending = a03_pending or reconciled
+
         for index, (packet, saved) in enumerate(eligible):
             # A pinned document remains in its original custody, including on a temporary hold.
             unavailable = frozenset(document for decision_id, document in documents.items()
@@ -12846,6 +13582,23 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             # Project preflight revalidates before connecting on every delivery.
             if index and not registration.project_only:
                 guard()
+            if packet.decision_id in dot_a03_demands:
+                outcome, admitted = _deliver_dot_a10_research_wake(
+                    txn, adapter, selection, packet, dot_a03_demands[packet.decision_id], guard,
+                    browser, has_wakes, unavailable, dot_url=dot_env_url, runtime=runtime,
+                    resume_a03_pre_send=saved, native_chrome=chrome, **options,
+                )
+                if admitted:
+                    if outcome.status in ("HOLD", "UNKNOWN_EFFECT"):
+                        _record_project_delivery_reason(txn, packet, selection, outcome, pre_send_only=True)
+                    return outcome
+                if outcome.status == "HOLD" and (
+                        outcome.code in _DOT_PRE_ADMISSION_HOLDS or outcome.code == "A03_BRAIN_OWNER_ROOM_UNPROVEN"):
+                    a03_pending = a03_pending or outcome
+                    continue
+                return outcome
+            if _is_a03_brain_project_packet(packet):
+                continue  # Typed A03 can never fall through to generic or legacy delivery.
             if saved is None and packet.decision_id in dot_demands:
                 outcome, admitted = _deliver_dot_wake(
                     txn, adapter, selection, packet, dot_demands[packet.decision_id], guard,
@@ -12893,6 +13646,8 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             else:
                 documents.pop(packet.decision_id, None)
 
+        if a03_pending is not None or a03_source_hold is not None:
+            return a03_pending or a03_source_hold
         if not eligible and pulse_reconcile_outcome is not None:
             return pulse_reconcile_outcome
         if dot_hold is not None:
@@ -12921,6 +13676,42 @@ def _record_project_delivery_reason(txn, packet, selection, outcome, *, pre_send
                    (updated.record(), *key, row[1]))
 
 
+def _verify_a03_reservation_observation_transition(packet: ContinuityPacket, prior: _ProjectReservation | None,
+                                                   saved: _ProjectReservation) -> None:
+    """The existing journal can pin one original answer, only after a witnessed USER turn."""
+    anchor = saved.a03_room_anchor_sha256
+    if prior is not None:
+        _require(prior.a03_room_anchor_sha256 == anchor
+                 and prior.a03_native_run_sha256 == saved.a03_native_run_sha256,
+                 "PROJECT_RESERVATION_INVALID")
+    if anchor is not None:
+        _require(_is_a03_brain_project_packet(packet)
+                 and (prior is not None or _a03_virgin_reservation(saved)),
+                 "PROJECT_RESERVATION_INVALID")
+    original = None if prior is None else prior.a03_observation_sha256
+    current = saved.a03_observation_sha256
+    if original is None and current is None:
+        return
+    ctx = _decode_unique(packet.context)
+    _require(ctx.get("decision", {}).get("obligation") == _A03_BRAIN_OBLIGATION
+             and ctx.get("execution", {}).get("consumer") == "a03"
+             and prior is not None and current is not None,
+             "PROJECT_RESERVATION_INVALID")
+    _require(prior.selection == saved.selection and prior.payload_sha256 == saved.payload_sha256
+             and prior.dot_target_sha256 == saved.dot_target_sha256 and prior.document == saved.document
+             and prior.prior_refs == saved.prior_refs and prior.browser == saved.browser
+             and prior.opening == saved.opening and prior.native_staging == saved.native_staging,
+             "PROJECT_RESERVATION_INVALID")
+    _require((original is None and prior.phase == saved.phase == "SEND_RESERVED"
+              and prior.user_turn_ref is not None and prior.user_turn_ref == saved.user_turn_ref)
+             or (original == current and prior.a03_account_sha256 == saved.a03_account_sha256 and (
+                 (prior.phase == saved.phase and prior.user_turn_ref == saved.user_turn_ref
+                  and prior.turn_ref == saved.turn_ref)
+                 or (prior.phase == "SEND_RESERVED" and saved.phase == "UI_TURN_OBSERVED"
+                     and prior.user_turn_ref == saved.turn_ref))),
+             "PROJECT_RESERVATION_INVALID")
+
+
 def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation, *,
                         start: bool = False, create_table: bool = False) -> None:
     chat_id = saved.selection.chat_id(saved.chat_url)
@@ -12929,6 +13720,7 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
                  and saved.chat_url is None and chat_id is None, "PROJECT_RESERVATION_INVALID")
     with txn.execution_write(continuity=start) as db:
         if start:
+            _verify_a03_reservation_observation_transition(packet, None, saved)
             txn.journal._save_continuity_packet(db, packet)
             if create_table:
                 db.execute(_PROJECT_WAKE_TABLE)
@@ -12942,6 +13734,7 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
             _require(existing is not None, "PROJECT_RESERVATION_INVALID")
             prior = _ProjectReservation.read(existing[1], existing[0])
             _require(prior.dot_target_sha256 == saved.dot_target_sha256, "PROJECT_RESERVATION_INVALID")
+            _verify_a03_reservation_observation_transition(packet, prior, saved)
             if prior.user_turn_ref is not None:
                 if saved.phase == "UI_TURN_OBSERVED":
                     _require(saved.user_turn_ref is None and saved.turn_ref == prior.user_turn_ref,
@@ -12955,10 +13748,161 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
                     "SELECT 1 FROM project_wakes WHERE chat_id=? AND decision_id<>?", (chat_id, packet.decision_id)
                 ).fetchone() is None, "PROJECT_TARGET_NOT_FRESH")
             changed = db.execute("UPDATE project_wakes SET chat_id=?, record=? WHERE decision_id=? AND packet_id=? "
-                                 "AND (chat_id IS NULL OR chat_id=?)",
-                                 (chat_id, saved.record(), packet.decision_id, packet.packet_id, chat_id))
+                                 "AND (chat_id IS NULL OR chat_id=?) AND record=?",
+                                 (chat_id, saved.record(), packet.decision_id, packet.packet_id, chat_id, existing[1]))
             _require(changed.rowcount == 1, "PROJECT_RESERVATION_INVALID")
 
+
+def _read_pinned_a03_turn(txn: _SQLiteTransaction, packet: ContinuityPacket) -> _ProjectReservation:
+    row = txn.connection.execute(
+        "SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+        (packet.decision_id, packet.packet_id),
+    ).fetchone()
+    _require(row is not None, "PROJECT_RESERVATION_INVALID")
+    saved = _ProjectReservation.read(row[1], row[0])
+    _require(saved.a03_observation_sha256 is not None, "A03_BRAIN_OBSERVATION_NOT_PINNED")
+    _verify_a03_reservation_observation_transition(packet, saved, saved)
+    return saved
+
+
+def _persist_a03_original_before_projection(
+    txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
+    owner: ProductionPipelineOrchestrator, a10_request_sha256: str, *,
+    expected: cdp_doorbell.A03BrainDotReturn,
+    observed: cdp_doorbell.A03BrainDotObservation, account_id: str | None = None,
+    room_anchor_sha256: str | None = None,
+) -> _ProjectReservation:
+    """Keep native Wake journal and owner sidecars separate; no Send or R2/R3."""
+    from ai_commerce.production_orchestration.a03_brain_acceptance import capture_a03_brain_turn
+
+    ctx = _decode_unique(packet.context)
+    _require(ctx.get("decision", {}).get("obligation") == _A03_BRAIN_OBLIGATION
+             and ctx.get("execution", {}).get("consumer") == "a03"
+             and txn.registration.project_only
+             and saved.a03_room_anchor_sha256 == room_anchor_sha256
+             and ((room_anchor_sha256 is None and type(account_id) is str
+                   and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", account_id) is not None)
+                  or (_chrome_digest(room_anchor_sha256) and account_id is None))
+             and saved.phase == "SEND_RESERVED" and saved.user_turn_ref is not None
+             and type(expected) is cdp_doorbell.A03BrainDotReturn
+             and expected.reservation_id == _ProjectReservation.id_for(packet, saved.selection),
+             "PROJECT_RESERVATION_INVALID")
+    current = txn.connection.execute(
+        "SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+        (packet.decision_id, packet.packet_id),
+    ).fetchone()
+    _require(current is not None and _ProjectReservation.read(current[1], current[0]) == saved,
+             "PROJECT_RESERVATION_INVALID")
+    original_sha = capture_a03_brain_turn(
+        owner, a10_request_sha256, expected=expected, witness=observed, document=saved.document,
+        payload_sha256=saved.payload_sha256, destination_sha256=saved.dot_target_sha256,
+        user_turn_ref=saved.user_turn_ref,
+        **({"account_id": account_id} if room_anchor_sha256 is None else
+           {"room_anchor_sha256": room_anchor_sha256}),
+    )
+    updated = replace(saved, a03_observation_sha256=original_sha,
+                      a03_account_sha256=None if account_id is None else bytes_digest(account_id.encode("utf-8")))
+    _write_project_wake(txn, packet, updated)
+    readback = _read_pinned_a03_turn(txn, packet)
+    _require(readback == updated, "PROJECT_RESERVATION_INVALID")
+    return readback
+
+
+def _settle_project_a03_brain_turn(
+    txn: _SQLiteTransaction, runtime: _RuntimeConfig, packet: ContinuityPacket,
+    saved: _ProjectReservation, *, observation: cdp_doorbell.A03BrainDotObservation | None = None,
+    revalidate_room: Callable[[], None] | None = None,
+):
+    """Commit exactly one original reply; resume pinned storage without a browser."""
+    from ai_commerce.production_orchestration.a03_brain_acceptance import (
+        A03BrainOwnerReadback, resume_a03_brain_turn, record_a04_brain_readiness,
+    )
+
+    _require(saved.phase == "SEND_RESERVED" and saved.user_turn_ref is not None,
+             "A03_BRAIN_RESERVED_TURN_REQUIRED")
+    bound = _project_a03_brain_request(txn, runtime, packet, saved)
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    demand = txn.journal._read_decision_demand(txn.connection, packet.decision_id)
+    policy, a10_sha, task = _reopen_project_a03_brain_demand(txn, runtime, demand)
+    _require(policy == bound.policy and task.request_sha256 == bound.expected.request_sha256,
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    candidates = ProductionPipelineOrchestrator.discover_committed_a10_research(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], include_accepted=True, request_sha256=a10_sha,
+    )
+    candidates = tuple(c for c in candidates if c.request_sha256 == a10_sha and c.source_sha == policy.source_sha
+                       and c.accepted_receipt is not None and c.accepted_receipt["outcome"] == "SELECT")
+    _require(len(candidates) == 1, "A03_BRAIN_INTAKE_REQUIRED")
+    owner = ProductionPipelineOrchestrator(state_dir=scope["state_dir"], source_sha=policy.source_sha,
+                                          local_authorization=candidates[0].grant)
+    _require(owner.inspect_a03_brain_request(a10_sha) == ("A03_BRAIN_REQUEST_READY", task),
+             "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+
+    if saved.a03_room_anchor_sha256 is not None:
+        _require(callable(revalidate_room), "A03_BRAIN_OWNER_ROOM_UNPROVEN")
+        revalidate_room()
+    identity = _a03_owner_identity(policy)
+    _require(saved.a03_room_anchor_sha256 == policy.room_anchor_sha256, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    if saved.a03_observation_sha256 is None:
+        _require(type(observation) is cdp_doorbell.A03BrainDotObservation and saved.delivery_reason is None,
+                 "A03_BRAIN_RESERVED_TURN_REQUIRED")
+        saved = _persist_a03_original_before_projection(
+            txn, packet, saved, owner, a10_sha, expected=bound.expected,
+            observed=observation, **identity,
+        )
+    else:
+        _require(observation is None, "A03_BRAIN_ORIGINAL_ALREADY_PINNED")
+        _require(_read_pinned_a03_turn(txn, packet) == saved, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    expected_account = None if policy.account_id is None else bytes_digest(policy.account_id.encode("utf-8"))
+    _require(saved.a03_account_sha256 == expected_account, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    if revalidate_room is not None:
+        revalidate_room()
+    readback = resume_a03_brain_turn(
+        owner, a10_sha, expected=bound.expected, observation_sha256=saved.a03_observation_sha256,
+        payload_sha256=saved.payload_sha256, destination_sha256=saved.dot_target_sha256,
+        document=saved.document, user_turn_ref=saved.user_turn_ref, **identity,
+    )
+    _require(type(readback) is A03BrainOwnerReadback and readback.observation_sha256 == saved.a03_observation_sha256
+             and _chrome_digest(readback.r2_sha256), "A03_BRAIN_OWNER_READBACK_REQUIRED")
+    if readback.status == "R3_OUTPUT_INVALID_R2_RETAINED":
+        return readback
+    if readback.status == "R2_R3_BRAIN_OUTPUT_VERIFIED":
+        _require(_chrome_digest(readback.r3_sha256) and _chrome_digest(readback.package_sha256),
+                 "A03_BRAIN_OWNER_READBACK_REQUIRED")
+        if revalidate_room is not None:
+            revalidate_room()
+        readback = record_a04_brain_readiness(
+            owner, a10_sha, readback, expected=bound.expected,
+            observation_sha256=saved.a03_observation_sha256, payload_sha256=saved.payload_sha256,
+            destination_sha256=saved.dot_target_sha256,
+            document=saved.document, user_turn_ref=saved.user_turn_ref, **identity,
+        )
+    else:
+        _require(readback.status in ("STOP", "REFUSED") and readback.r3_sha256 is None
+                 and readback.package_sha256 is None, "A03_BRAIN_OWNER_READBACK_REQUIRED")
+    if revalidate_room is not None:
+        revalidate_room()
+    _write_project_wake(txn, packet, replace(saved, phase="UI_TURN_OBSERVED", turn_ref=saved.user_turn_ref,
+                                            user_turn_ref=None))
+    return readback
+
+
+def _resume_pinned_project_a03_brain_turn(
+    txn: _SQLiteTransaction, runtime: _RuntimeConfig, packet: ContinuityPacket,
+    saved: _ProjectReservation, *, native_chrome: _SupervisorChrome | None,
+):
+    """Restore owner storage only; never require or recover a browser document."""
+    _require(saved.a03_observation_sha256 is not None, "A03_BRAIN_OBSERVATION_NOT_PINNED")
+    if saved.a03_room_anchor_sha256 is None:
+        return _settle_project_a03_brain_turn(txn, runtime, packet, saved)
+    bound = _project_a03_brain_request(txn, runtime, packet, saved)
+    current_room_scope = _a03_room_turn_scope(bound.policy, native_chrome)
+
+    def revalidate_room():
+        _require(_a03_room_turn_scope(bound.policy, native_chrome) == current_room_scope,
+                 "A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
+    return _settle_project_a03_brain_turn(txn, runtime, packet, saved, revalidate_room=revalidate_room)
 
 def _project_wake_preview(db, registration: Registration, packet: ContinuityPacket) -> dict | None:
     context = _decode_unique(packet.context)
@@ -12979,6 +13923,8 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
             continue
         if identity.kind == _ISSUE and context["decision"]["obligation"] != _PROJECT_ISSUE_OBLIGATION:
             continue  # Keep Issue coverage out of existing EF02 preview commitments.
+        if identity.kind == _A03_BRAIN_SOURCE:
+            continue  # Typed A03 is not a generic GitHub/EF02 preview.
         stored = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
                             (identity.key,)).fetchone()
         _require(stored is not None, "DECISION_SOURCE_UNVERIFIED")
@@ -13057,6 +14003,8 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
 
 def _project_request(db, registration: Registration, packet: ContinuityPacket,
                      saved: _ProjectReservation, *, mismatch_code: str = "PROJECT_PAYLOAD_CHANGED") -> _ProjectDoorbell:
+    _require(_decode_unique(packet.context).get("decision", {}).get("obligation") != _A03_BRAIN_OBLIGATION,
+             "A03_BRAIN_TYPED_REQUEST_REQUIRED")
     url = (saved.chat_url if saved.payload_sha256 is None and saved.chat_url is not None
            else saved.selection.project_url)
     binding = replace(registration.binding, chat_url=url)
@@ -13103,6 +14051,10 @@ def _project_request(db, registration: Registration, packet: ContinuityPacket,
 
 def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation,
                            observed: cdp_doorbell.LocalUISendResult) -> None:
+    _require(saved.a03_observation_sha256 is None
+             and (packet is None or _decode_unique(packet.context).get("decision", {}).get("obligation")
+                  != _A03_BRAIN_OBLIGATION),
+             "A03_BRAIN_TYPED_COMPLETION_REQUIRED")
     if saved.dot_target_sha256 is not None:
         if _is_a10_research_project_packet(packet):
             obs = observed.assistant_research
@@ -14107,27 +15059,43 @@ def _deliver_dot_a10_research_wake(
     runtime: _RuntimeConfig | None,
     guard_connected: Callable[[], None] | None = None,
     close_guard: Callable[[], bool] | None = None,
+    resume_a03_pre_send: _ProjectReservation | None = None,
+    native_chrome: _SupervisorChrome | None = None,
 ) -> tuple[Result, bool]:
-    evidence = _A10_RESEARCH_EVIDENCE
+    is_a03 = demand.obligation == _A03_BRAIN_OBLIGATION
+    evidence = "LOCAL_PRODUCTION" if is_a03 else _A10_RESEARCH_EVIDENCE
     _require(
         txn.registration.project_only
         and selection.direct_project
         and close_guard is not None
         and not _is_pulse_project_packet(packet)
-        and _is_a10_research_project_packet(packet)
-        and _frozen_project_notification_kind(demand, packet) == "production",
+        and ((is_a03 and runtime is not None and _is_a03_brain_project_packet(packet))
+             or (not is_a03 and _is_a10_research_project_packet(packet)
+                 and _frozen_project_notification_kind(demand, packet) == "production")),
         "PROJECT_RESERVATION_INVALID",
     )
-    a10_preview = _project_wake_preview(txn.connection, txn.registration, packet)
-    _require(a10_preview is not None and a10_preview.get("provenance") == _A10_RESEARCH_PROVENANCE,
-             "A10_RESEARCH_EVIDENCE_INSUFFICIENT")
-    if not _a10_research_packet_matches_current_scope(
-        txn.connection, txn.registration, runtime, packet, a10_preview,
-    ):
-        return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence), False
+    _require(resume_a03_pre_send is None or (is_a03 and _a03_virgin_reservation(resume_a03_pre_send)),
+             "PROJECT_RESERVATION_INVALID")
+    a03_bound = _project_a03_brain_request(txn, runtime, packet, resume_a03_pre_send) if is_a03 else None
+    a10_preview = None if is_a03 else _project_wake_preview(txn.connection, txn.registration, packet)
+    if not is_a03:
+        _require(a10_preview is not None and a10_preview.get("provenance") == _A10_RESEARCH_PROVENANCE,
+                 "A10_RESEARCH_EVIDENCE_INSUFFICIENT")
+        if not _a10_research_packet_matches_current_scope(
+            txn.connection, txn.registration, runtime, packet, a10_preview,
+        ):
+            return Result("HOLD", "PROJECT_RESERVATION_SCOPE_CHANGED", evidence), False
+    account_id = a03_bound.policy.account_id if is_a03 else selection.account_id
+    try:
+        room_scope = _a03_room_turn_scope(a03_bound.policy, native_chrome) if is_a03 else None
+    except (RuntimeHold, ValueError) as exc:
+        return Result("HOLD", _safe_code(exc, "A03_BRAIN_OWNER_ROOM_UNPROVEN"), evidence), False
+    typed_send = {"a03_brain_send": a03_bound.expected} if is_a03 else {}
+    if room_scope is not None:
+        typed_send["a03_room_scope"] = room_scope
 
-    saved: _ProjectReservation | None = None
-    admitted = False
+    saved: _ProjectReservation | None = resume_a03_pre_send
+    admitted = saved is not None
     diagnostic: _ProjectWakeDiagnostic | None = None
     fresh_tab: cdp_doorbell._FreshProjectTab | None = None
     attached_browser = None
@@ -14164,10 +15132,17 @@ def _deliver_dot_a10_research_wake(
         fresh_tab = tab
 
     def check_cutover() -> None:
-        _require(
-            _a10_research_packet_matches_current_scope(txn.connection, txn.registration, runtime, packet, a10_preview),
-            "PROJECT_RESERVATION_SCOPE_CHANGED",
-        )
+        if is_a03:
+            if room_scope is not None:
+                _require(_a03_room_turn_scope(a03_bound.policy, native_chrome) == room_scope,
+                         "A03_BRAIN_OWNER_ROOM_UNPROVEN")
+            _require(_project_a03_brain_request(txn, runtime, packet, saved) == a03_bound,
+                     "PROJECT_RESERVATION_SCOPE_CHANGED")
+        else:
+            _require(
+                _a10_research_packet_matches_current_scope(txn.connection, txn.registration, runtime, packet, a10_preview),
+                "PROJECT_RESERVATION_SCOPE_CHANGED",
+            )
         cur_env_url, cur_env_hold = _read_dot_target_env()
         _require(cur_env_hold is None, cur_env_hold or "DOT_TARGET_INVALID")
         if cur_env_url is not None and dot_url is not None and cur_env_url != dot_url:
@@ -14228,11 +15203,17 @@ def _deliver_dot_a10_research_wake(
                 dot_url = resolved_url
 
             try:
-                request = _ProjectDoorbell.compact_for_packet(
-                    replace(txn.registration.binding, chat_url=selection.project_url),
-                    selection, _ProjectReservation.id_for(packet, selection), packet,
-                    continuation=a10_preview, dot_target_sha256=dot_sha256,
-                )
+                if is_a03:
+                    request = _ProjectDoorbell(
+                        replace(txn.registration.binding, chat_url=selection.project_url),
+                        selection, a03_bound.expected.reservation_id, a03_bound.canonical_bytes,
+                    )
+                else:
+                    request = _ProjectDoorbell.compact_for_packet(
+                        replace(txn.registration.binding, chat_url=selection.project_url),
+                        selection, _ProjectReservation.id_for(packet, selection), packet,
+                        continuation=a10_preview, dot_target_sha256=dot_sha256,
+                    )
             except RuntimeHold as exc:
                 return Result("HOLD", _safe_code(exc, "A10_RESEARCH_EVIDENCE_INSUFFICIENT"), evidence), False
 
@@ -14240,9 +15221,14 @@ def _deliver_dot_a10_research_wake(
                 selection, "PRE_SEND",
                 payload_sha256=bytes_digest(request.canonical_bytes),
                 dot_target_sha256=dot_sha256,
+                a03_room_anchor_sha256=None if room_scope is None else room_scope.anchor.commitment,
+                a03_native_run_sha256=None if room_scope is None else room_scope.native_run_sha256,
             )
-            _write_project_wake(txn, packet, initial_saved, start=True, create_table=not has_wakes)
-            saved = initial_saved
+            if saved is None:
+                _write_project_wake(txn, packet, initial_saved, start=True, create_table=not has_wakes)
+                saved = initial_saved
+            else:
+                _require(saved == initial_saved, "PROJECT_RESERVATION_INVALID")
             admitted = True
             _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
             diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
@@ -14284,7 +15270,8 @@ def _deliver_dot_a10_research_wake(
                         reserved_payload_sha256=saved.payload_sha256,
                         note_step=note_step,
                         expected_dot_sha256=dot_sha256,
-                        account_id=selection.account_id,
+                        account_id=account_id,
+                        **typed_send,
                         _fresh_tab=capture_fresh_tab,
                         _attached_browser=attached_browser,
                     )
@@ -14333,12 +15320,24 @@ def _deliver_dot_a10_research_wake(
                         reserved_payload_sha256=saved.payload_sha256,
                         note_step=note_step,
                         expected_dot_sha256=dot_sha256,
-                        a10_research_return=(a10_preview["request_sha256"], request.event_key),
+                        **(typed_send if is_a03 else
+                           {"a10_research_return": (a10_preview["request_sha256"], request.event_key)}),
                         on_user_turn_witnessed=on_user_turn_witnessed,
-                        account_id=selection.account_id,
+                        account_id=account_id,
                         _attached_browser=attached_browser,
                         _owned_click=(fresh_tab, record_click),
                     )
+                    if is_a03:
+                        if saved.phase == "SEND_RESERVED" and saved.user_turn_ref is not None:
+                            # USER witness is already journaled; next tick observes only this exact turn.
+                            finish("UI_TURN_OBSERVED" if outcome.code == _UI_TURN_OBSERVED else "RETURNED")
+                            return Result("HOLD", "A03_BRAIN_RESPONSE_PENDING", evidence), True
+                        if saved.phase == "SEND_RESERVED" and not click_invoked and not outcome.staged:
+                            update(phase="PRE_SEND")
+                        finish("RETURNED")
+                        return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
+                                      outcome.code if outcome.code != _UI_TURN_OBSERVED else
+                                      "A03_BRAIN_RESERVED_TURN_REQUIRED", evidence), True
                     if (outcome.code == _UI_TURN_OBSERVED
                             and type(outcome.assistant_research) is cdp_doorbell.DotAssistantObservation
                             and outcome.assistant_research.verified_by_doorbell
@@ -14376,7 +15375,8 @@ def _deliver_dot_a10_research_wake(
                 return Result("UNKNOWN_EFFECT" if saved.phase == "SEND_RESERVED" else "HOLD",
                               outcome.code, evidence), True
             finally:
-                close_ready = not click_invoked or a10_close_allowed
+                close_ready = ((not click_invoked and saved.phase != "SEND_RESERVED") if is_a03
+                               else not click_invoked or a10_close_allowed)
                 if fresh_tab is not None and attached_browser is not None and close_ready:
                     with suppress(Exception):
                         with timing("TAB_CLOSE") as (note_step, finish):
@@ -14393,6 +15393,95 @@ def _deliver_dot_a10_research_wake(
                    _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence),
             admitted,
         )
+
+
+def _a03_brain_readback_result(readback) -> Result:
+    if readback.status == "R2_R3_BRAIN_OUTPUT_VERIFIED":
+        return Result("BRAIN_CORRELATED", readback.status, "LOCAL_PRODUCTION", replayed=True)
+    if readback.status in ("STOP", "REFUSED"):
+        return Result("BRAIN_CORRELATED", "A03_BRAIN_" + readback.status, "LOCAL_PRODUCTION", replayed=True)
+    return Result("HOLD", readback.status, "LOCAL_PRODUCTION", replayed=True)
+
+
+def _reconcile_project_a03_brain(
+    txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter, runtime: _RuntimeConfig,
+    packet: ContinuityPacket, saved: _ProjectReservation, guard: Callable[[], None], *,
+    native_chrome: _SupervisorChrome | None = None,
+) -> Result:
+    """Observe the originally reserved turn, or resume its pinned local storage. Never Send."""
+    try:
+        bound = _project_a03_brain_request(txn, runtime, packet, saved)
+        _require(saved.phase == "SEND_RESERVED" and saved.native_staging and _chrome_digest(saved.document),
+                 "A03_BRAIN_RESERVED_TURN_REQUIRED")
+        # Pinned resume verifies current Run and policy only; it does not
+        # reopen a browser or infer a replacement original turn.
+        room_scope = _a03_room_turn_scope(bound.policy, native_chrome)
+        def revalidate_room():
+            _require(_a03_room_turn_scope(bound.policy, native_chrome) == room_scope,
+                     "A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
+        room_custody = {"revalidate_room": revalidate_room} if room_scope is not None else {}
+        if saved.a03_observation_sha256 is not None:
+            return _a03_brain_readback_result(
+                _resume_pinned_project_a03_brain_turn(txn, runtime, packet, saved, native_chrome=native_chrome))
+        if room_scope is not None:
+            _require(room_scope.native_run_sha256 == saved.a03_native_run_sha256,
+                     "A03_BRAIN_OWNER_ROOM_RUN_CHANGED")
+        env_url, env_hold = _read_dot_target_env()
+        _require(env_hold is None, env_hold or "DOT_TARGET_INVALID")
+        dot_url = env_url
+        binding = replace(txn.registration.binding, chat_url=saved.selection.project_url)
+
+        def observe_guard():
+            guard()
+            if room_scope is not None:
+                revalidate_room()
+            _require(_project_a03_brain_request(txn, runtime, packet, saved) == bound,
+                     "PROJECT_RESERVATION_SCOPE_CHANGED")
+            current_url, hold = _read_dot_target_env()
+            _require(hold is None, hold or "DOT_TARGET_INVALID")
+            _require((current_url is None or dot_url is None or current_url == dot_url)
+                     and (env_url is None or current_url == env_url), "DOT_TARGET_DIGEST_MISMATCH")
+
+        def persist_user_ref(ref):
+            nonlocal saved
+            if saved.user_turn_ref is None:
+                updated = replace(saved, user_turn_ref=ref)
+                _write_project_wake(txn, packet, updated)
+                saved = updated
+            else:
+                _require(saved.user_turn_ref == ref, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+
+        # No known ref: adapter is allowed to inspect ONLY the exact original
+        # document and must stably witness a new exact USER ref before return.
+        observe_guard()
+        with adapter.inventory._browser(binding.cdp_endpoint) as attached:
+            if dot_url is None:
+                dot_url, code = adapter.resolve_dot_reconcile_url(
+                    binding=binding, revalidate=observe_guard, browser=attached,
+                    expected_sha256=saved.dot_target_sha256, document=saved.document,
+                )
+                _require(code == "READY" and dot_url is not None, code)
+            cdp_doorbell._validate_dot_target_url(dot_url, expected_sha256=saved.dot_target_sha256)
+            observed = adapter.dot_decision_ui(
+                binding=binding, dot_url=dot_url, message=bound.canonical_bytes.decode("ascii"),
+                revalidate=observe_guard, document=saved.document, observe=True,
+                prior_refs=saved.prior_refs, reserved_payload_sha256=saved.payload_sha256,
+                expected_dot_sha256=saved.dot_target_sha256, a03_brain_return=bound.expected,
+                expected_user_turn_ref=saved.user_turn_ref, account_id=bound.policy.account_id,
+                **({"a03_room_scope": room_scope} if room_scope is not None else {}),
+                **({"on_user_turn_witnessed": persist_user_ref} if saved.user_turn_ref is None else {}),
+                _attached_browser=attached,
+            )
+            if observed.code != _UI_TURN_RECONCILED or observed.assistant_a03_brain is None:
+                return Result("UNKNOWN_EFFECT", observed.code, "LOCAL_PRODUCTION", replayed=True)
+            observe_guard()
+            return _a03_brain_readback_result(_settle_project_a03_brain_turn(
+                txn, runtime, packet, saved, observation=observed.assistant_a03_brain, **room_custody,
+            ))
+    except Exception as exc:
+        return Result("UNKNOWN_EFFECT", _safe_code(exc, "A03_BRAIN_RETURN_UNVERIFIED"),
+                      "LOCAL_PRODUCTION", replayed=True)
 
 
 def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter,
@@ -14915,7 +16004,8 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
                           authorize: Callable[[], None], *,
                           authorize_prepare: Callable[[], None] | None = None,
                           expected_standing_ef02_predecessor: bytes | None = None,
-                          expected_issue_config_predecessor: tuple[bytes, dict, str] | None = None) -> None:
+                          expected_issue_config_predecessor: tuple[bytes, dict, str] | None = None,
+                          owner_room_source_sha: str | None = None) -> None:
     """Publish a new Project config or one exact fenced Project delta."""
     _require(expected_standing_ef02_predecessor is None or expected_issue_config_predecessor is None,
              "LOCAL_CONFIG_CHANGED")
@@ -14973,6 +16063,7 @@ def _install_project_file(path: Path, root: Path, principal: str, payload: bytes
                     _require(snapshot == before, "LOCAL_CONFIG_CHANGED")
                     expected, _ = _project_issue_config_payload(
                         old, snapshot, params, approved, config_path=path, repository_root=root,
+                        owner_room_source_sha=owner_room_source_sha,
                     )
                     _require(payload == expected and payload != snapshot, "LOCAL_CONFIG_CHANGED")
                 if os.name == "nt":
@@ -15231,6 +16322,140 @@ def _project_json_member(text: str, start: int, name: str) -> tuple[int, int]:
         if key == name:
             return start, end
         position = text.index(",", end) + 1
+
+
+def _remove_project_json_member(text: str, name: str) -> str:
+    """Remove precisely one top-level member; leave all other bytes untouched."""
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"\s*")
+    position = text.index("{") + 1
+    previous_comma = None
+    while True:
+        key_start = whitespace.match(text, position).end()
+        key, end = decoder.raw_decode(text, key_start)
+        colon = text.index(":", end)
+        value_start = whitespace.match(text, colon + 1).end()
+        _, value_end = decoder.raw_decode(text, value_start)
+        next_token = whitespace.match(text, value_end).end()
+        _require(text[next_token] in ",}", "LOCAL_CONFIG_CHANGED")
+        if key == name:
+            if text[next_token] == ",":
+                return text[:key_start] + text[next_token + 1:]
+            if previous_comma is not None:
+                return text[:previous_comma] + text[value_end:]
+            return text[:key_start] + text[value_end:]
+        _require(text[next_token] == ",", "LOCAL_CONFIG_CHANGED")
+        previous_comma = next_token
+        position = next_token + 1
+
+
+def _a03_owner_room_journal_anchor(runtime: _RuntimeConfig) -> cdp_doorbell.A03OwnerRoomAnchor:
+    """Reuse the newest authentic completed generic Dot USER in the owner journal.
+
+    Called under the existing protected configuration-publication transaction,
+    not from public Issue fields. Its commitment is enrollment provenance only;
+    the actual fresh owned page must reprove the exact ref and body before Send.
+    """
+    code = "A03_BRAIN_OWNER_ROOM_UNPROVEN"
+    _require(type(runtime) is _RuntimeConfig and runtime.registration.project_only
+             and runtime.registration.evidence_type == "GITHUB_AUTHENTICATED"
+             and runtime.project is not None and runtime.project.direct_project, code)
+    _revalidate_owned(_snapshots((runtime.path, runtime.raw)), runtime.journal.repository_root,
+                      runtime.path, runtime.principal)
+    with runtime.journal._registered_snapshot(runtime.registration, runtime.principal) as (db, execution, decisions, continuity):
+        _require(db is not None and execution and decisions and continuity
+                 and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_wakes'").fetchone(), code)
+        rows = db.execute(
+            "SELECT decision_id, packet_id, chat_id, record FROM project_wakes "
+            "WHERE json_valid(record) AND json_extract(record, '$.phase') = 'UI_TURN_OBSERVED' "
+            "AND json_extract(record, '$.dot_target_sha256') = ? ORDER BY rowid DESC LIMIT 64",
+            (cdp_doorbell._OWNER_DOT_URL_SHA256,),
+        )
+        for decision_id, packet_id, chat_id, record in rows:
+            saved = _ProjectReservation.read(record, chat_id)
+            if (saved.selection != runtime.project or saved.browser is None or not saved.opening
+                    or not saved.native_staging or saved.delivery_reason is not None
+                    or not re.fullmatch(r"Sentinel_[a-f0-9]{32}", saved.turn_ref or "")):
+                continue
+            packet = runtime.journal._read_continuity_packet(db, packet_id)
+            demand = runtime.journal._read_decision_demand(db, decision_id)
+            _require(packet is not None and packet.decision_id == decision_id and demand is not None, code)
+            if _frozen_project_notification_kind(demand, packet) != "generic":
+                continue
+            # Reconstruct from authentic frozen source, binding and reservation;
+            # never trust a hash supplied by a new GitHub Issue or a model.
+            original = _project_request(db, runtime.registration, packet, saved, mismatch_code=code)
+            _require(bytes_digest(original.canonical_bytes) == saved.payload_sha256, code)
+            provenance = digest(["a03-owner-room-journal-anchor.v1", decision_id, packet_id,
+                                 saved.record(), saved.payload_sha256])
+            anchor = cdp_doorbell.A03OwnerRoomAnchor(saved.dot_target_sha256, saved.turn_ref,
+                                                    saved.payload_sha256, provenance)
+            _revalidate_owned(_snapshots((runtime.path, runtime.raw)), runtime.journal.repository_root,
+                              runtime.path, runtime.principal)
+            return anchor
+    raise RuntimeHold(code)
+
+
+def _project_a03_policy_payload(raw: dict, snapshot: bytes, *, enable: bool,
+                                approved_at: str, observed_account: str | None = None,
+                                room_anchor: cdp_doorbell.A03OwnerRoomAnchor | None = None,
+                                owner_room_source_sha: str | None = None) -> bytes:
+    """Pure W4 owner config delta; an account string is not native authority.
+
+    Native protected publication must establish the private account observation
+    and approval independently and pass them here, then use the existing Run CAS.
+    Never accept a public Issue/model account value. No effect is performed here.
+    Revocation never consumes a historical witness or modifies the journal.
+    """
+    from ai_commerce.production_orchestration.a03_brain_request import A03_OWNER_LOCAL_READER
+    from ai_commerce.opportunity.core.models import research_instant
+
+    code = "A03_BRAIN_POLICY_INVALID"
+    _require(type(enable) is bool and type(approved_at) is str and type(raw) is dict
+             and type(snapshot) is bytes and len(snapshot) <= 131072, code)
+    try:
+        _require(_continuity_json(_decode_unique(snapshot.decode("utf-8-sig"))) == _continuity_json(raw), code)
+        research_instant(approved_at)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise RuntimeHold(code) from None
+    registration, _, _ = _runtime_config_contents(raw, registration_only=True)
+    _require(registration.project_only and _PRODUCTION_RESEARCH_CONFIG in raw
+             and _PROJECT_WAKE in raw, code)
+    existing = raw.get(_PRODUCTION_A03_BRAIN_CONFIG)
+    if existing is not None:
+        _validate_a03_brain_policy_fields(existing)
+    text = snapshot.decode("utf-8")
+    target = dict(raw)
+    if enable:
+        _require((room_anchor is None) != (observed_account is None), code)
+        if room_anchor is None:
+            identity = {"account_id": observed_account}
+        else:
+            _require(type(room_anchor) is cdp_doorbell.A03OwnerRoomAnchor
+                     and _hostops_sha(owner_room_source_sha), code)
+            identity = {"owner_room": asdict(room_anchor), "source_sha": owner_room_source_sha}
+        policy = dict(identity, request_not_before=approved_at, reader_mode=A03_OWNER_LOCAL_READER)
+        _validate_a03_brain_policy_fields(policy)
+        if existing is not None:
+            # A repeated enable must not advance the cutoff or silently rebind
+            # either account or room. Publication reuses the existing anchor.
+            _require({k: v for k, v in existing.items() if k not in {"request_not_before", "reader_mode"}} == identity
+                     and existing.get("reader_mode") == A03_OWNER_LOCAL_READER,
+                     "A03_BRAIN_POLICY_CONFLICT")
+            return snapshot
+        target[_PRODUCTION_A03_BRAIN_CONFIG] = policy
+        end = len(text.rstrip())
+        member = json.dumps({_PRODUCTION_A03_BRAIN_CONFIG: policy}, sort_keys=True, ensure_ascii=True)[1:-1]
+        payload = (text[:end - 1] + "," + member + text[end - 1:]).encode("utf-8")
+    else:
+        _require(observed_account is None and room_anchor is None, code)
+        if existing is None:
+            return snapshot
+        target.pop(_PRODUCTION_A03_BRAIN_CONFIG)
+        payload = _remove_project_json_member(text, _PRODUCTION_A03_BRAIN_CONFIG).encode("utf-8")
+    _require(len(payload) <= 131072 and _continuity_json(_decode_unique(payload.decode("utf-8-sig"))) == _continuity_json(target), code)
+    _runtime_config_contents(target, registration_only=True)
+    return payload
 
 
 def _norm_resolved(path: Path) -> Path:
@@ -15529,7 +16754,8 @@ def _register_project_a10_research_request(
 
 def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
                                   approved: str, *, config_path: Path | None = None,
-                                  repository_root: Path | None = None) -> tuple[bytes, tuple[_OwnerDecisionBinding, ...]]:
+                                  repository_root: Path | None = None,
+                                  owner_room_source_sha: str | None = None) -> tuple[bytes, tuple[_OwnerDecisionBinding, ...]]:
     kind, selection = _project_issue_config_selection(params, "INVALID_PARAMETERS")
     consent = raw["ui_delivery"]
     _require(_PROJECT_WAKE in raw, "PROJECT_ISSUE_EXISTING_PROJECT_REQUIRED")
@@ -15546,6 +16772,21 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
         _validate_ui_delivery(dict(consent, standing_issue=scope), project_only=True)
         _, end = _project_json_member(text, start, "ui_delivery")
         tail = json.dumps({kind: scope}, sort_keys=True)[1:-1]
+    elif kind == _PRODUCTION_A03_BRAIN_CONFIG:
+        _require(config_path is not None and repository_root is not None, "LOCAL_CONFIG_INVALID")
+        if not selection["enable"]:
+            return _project_a03_policy_payload(raw, snapshot, enable=False, approved_at=approved), added
+        existing = raw.get(kind)
+        if existing is not None:
+            _validate_a03_brain_policy_fields(existing)
+            _require("owner_room" in existing, "A03_BRAIN_POLICY_CONFLICT")
+            anchor = cdp_doorbell.A03OwnerRoomAnchor(**existing["owner_room"])
+        else:
+            runtime = _read_runtime_config(config_path, repository_root, registration_only=True)
+            _require(_continuity_json(raw) == _continuity_json(runtime.raw), "LOCAL_CONFIG_CHANGED")
+            anchor = _a03_owner_room_journal_anchor(runtime)
+        return _project_a03_policy_payload(raw, snapshot, enable=True, approved_at=approved,
+                                           room_anchor=anchor, owner_room_source_sha=owner_room_source_sha), added
     elif kind == _PRODUCTION_RESEARCH_CONFIG:
         _require(config_path is not None and repository_root is not None, "LOCAL_CONFIG_INVALID")
         _validate_production_research_request_bounds(selection["request"])
@@ -15600,7 +16841,7 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
 
 
 def _project_issue_config_delta(config: Path, root: Path, owner: tuple[Path, int, str], params: dict,
-                                approved: str,
+                                approved: str, *, owner_room_source_sha: str | None = None,
                                 ) -> tuple[_RuntimeConfig, bytes, bytes, tuple[_OwnerDecisionBinding, ...]]:
     raw, snapshot = _read_owned_json_snapshot(config, root)
     runtime = _read_runtime_config(config, root, registration_only=True)
@@ -15612,6 +16853,7 @@ def _project_issue_config_delta(config: Path, root: Path, owner: tuple[Path, int
     _require(_continuity_json(raw) == _continuity_json(runtime.raw), "LOCAL_CONFIG_CHANGED")
     payload, added = _project_issue_config_payload(
         raw, snapshot, params, approved, config_path=config, repository_root=root,
+        owner_room_source_sha=owner_room_source_sha,
     )
     return runtime, snapshot, payload, added
 
@@ -15749,6 +16991,11 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
             for decision_id, packet_id, chat_id, record in db.execute(
                     "SELECT decision_id, packet_id, chat_id, record FROM project_wakes"):
                 saved = _ProjectReservation.read(record, chat_id)
+                if saved.a03_observation_sha256 is not None:
+                    pinned_packet = journal._read_continuity_packet(db, packet_id)
+                    _require(pinned_packet is not None and pinned_packet.decision_id == decision_id,
+                             "PROJECT_RESERVATION_INVALID")
+                    _verify_a03_reservation_observation_transition(pinned_packet, saved, saved)
                 if saved.phase == "UI_TURN_OBSERVED" or (
                         saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging):
                     continue
@@ -19000,8 +20247,13 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 grant = runtime.raw["ui_delivery"].get(_STANDING_ISSUE)
                 ingress = runtime.raw.get("owner_decision_ingress")
                 research = runtime.raw.get(_PRODUCTION_RESEARCH_CONFIG)
+                a03_policy = runtime.raw.get(_PRODUCTION_A03_BRAIN_CONFIG)
                 if issue_config_seen and issue_config_scope is not None:
-                    prior_grant, prior_ingress, prior_research = issue_config_scope
+                    prior_grant, prior_ingress, prior_research, prior_a03_policy = issue_config_scope
+                    # Existing protected Run CAS attests the configuration bytes.
+                    # The native reload may enable or revoke, never silently rebind.
+                    _require(prior_a03_policy is None or a03_policy is None or a03_policy == prior_a03_policy,
+                             "LOCAL_CONFIG_CHANGED")
                     _require(prior_grant is None or prior_grant == grant, "LOCAL_CONFIG_CHANGED")
                     if prior_ingress is not None and canonical_bytes(prior_ingress) != canonical_bytes(ingress):
                         _require(type(prior_ingress) is dict and type(prior_ingress.get("bindings")) is list,
@@ -19020,7 +20272,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                         except RuntimeHold:
                             raise RuntimeHold("LOCAL_CONFIG_CHANGED") from None
                         _require(research == expected_research, "LOCAL_CONFIG_CHANGED")
-                issue_config_scope = grant, ingress, research
+                issue_config_scope = grant, ingress, research, a03_policy
             if runtime.registration.project_only:
                 chrome_context.sender.project_context = (owner, _deployment["desktop"])
             else:
@@ -19079,7 +20331,11 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                                 "CHROME_ENROLLMENT_DRIFT")
 
                         chrome_context._operational_custody = operational_custody
+                        chrome_context._operational_run_sha256 = bytes_digest(operational_run.encode("utf-8"))
+                        chrome_context._operational_run_source_sha = live_run["source_sha"]
                         operational_scope.callback(setattr, chrome_context, "_operational_custody", None)
+                        operational_scope.callback(setattr, chrome_context, "_operational_run_sha256", None)
+                        operational_scope.callback(setattr, chrome_context, "_operational_run_source_sha", None)
 
         def chrome_tick() -> Result:
             nonlocal chrome_context

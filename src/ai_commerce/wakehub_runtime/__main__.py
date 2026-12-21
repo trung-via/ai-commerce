@@ -7,7 +7,7 @@ import sys
 
 from .runner import (
     Result, RuntimeHold, _CODE_ROOT, _PROJECT_AGY_PROCEDURE, _resolve_runtime_config, diagnostic, register_local_chat,
-    run_native_source_only, run_read_only, run_supervisor,
+    run_native_source_only, run_read_only, run_supervisor, read_native_a03_request_chunk,
 )
 
 
@@ -117,7 +117,30 @@ def main(argv: list[str] | None = None) -> int:
                                   "for supervise --observe-only. Defaults to the local process "
                                   "or Windows User setting AI_COMMERCE_WAKEHUB_CONFIG, then the WakeHub directories "
                                   "under the owner's LOCALAPPDATA/AI-Commerce.")
+    a03_read = sub.add_parser("read-a03-request", help="Private owner-only read of a witnessed A03 reference.")
+    for name in ("decision-id", "packet-id", "request-sha256", "reservation-id", "source-sha", "user-turn-ref"):
+        a03_read.add_argument("--" + name, required=True)
+    a03_read.add_argument("--chunk", type=int, required=True)
     args = parser.parse_args(argv)
+    if args.command == "read-a03-request":
+        try:
+            proof = globals().get("_A03_READER_BOOTSTRAP")
+            if (type(proof) is not dict or proof.keys() != {"source_sha", "source_digest"}
+                    or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode):
+                raise RuntimeHold("A03_BRAIN_READER_BOOTSTRAP_UNVERIFIED")
+            print(json.dumps(read_native_a03_request_chunk(
+                bootstrap_proof=proof, decision_id=args.decision_id, packet_id=args.packet_id, request_sha256=args.request_sha256,
+                reservation_id=args.reservation_id, source_sha=args.source_sha,
+                user_turn_ref=args.user_turn_ref, chunk=args.chunk,
+            ), sort_keys=True))
+            return 0
+        except Exception as exc:
+            # Do not expose paths, owner account or request bytes in failures.
+            code = str(exc)
+            if not isinstance(exc, RuntimeHold) or not code.startswith("A03_BRAIN_READER_"):
+                code = "A03_BRAIN_READER_UNVERIFIED"
+            print(json.dumps({"status": "HOLD", "code": code}, sort_keys=True))
+            return 2
     if args.command == "project-agy-procedure":
         output = getattr(sys.stdout, "buffer", None)
         if output is None:
