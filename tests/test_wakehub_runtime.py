@@ -21795,7 +21795,9 @@ def test_a03_exact_reader_is_witness_bound_and_never_writes(project_issue_ingres
     assert not f.journal.path.with_name(f.journal.path.name + "-wal").exists()
 
 
-@pytest.mark.parametrize("scenario", ["ok", "source", "pending", "owner", "drift", "other_session"])
+@pytest.mark.parametrize("scenario", [
+    "ok", "source", "pending", "owner", "drift", "other_session", "missing_instance", "invalid_instance",
+])
 def test_a03_reader_cli_requires_exact_private_run_and_source_tree(tmp_path, monkeypatch, scenario):
     from ai_commerce.hostops_v3 import personal
 
@@ -21805,37 +21807,45 @@ def test_a03_reader_cli_requires_exact_private_run_and_source_tree(tmp_path, mon
     file.write_text("x = 1", encoding="ascii")
     source_sha = "a" * 40
     manifest = [["ai_commerce/example.py", r.bytes_digest(file.read_bytes())]]
+    sid, desktop = "S-1-5-21-1000", "c" * 64
+    instance = "12345678-abcd-1234-abcd-1234567890ab"
     run = {"source_sha": source_sha, "source_digest": r.bytes_digest(
         json.dumps(manifest, separators=(",", ":")).encode("ascii")),
         "config": str(tmp_path / "AI-Commerce" / "WakeHub" / "runtime-config.json"),
-        "config_digest": "b" * 64, "desktop": "desktop", "session": 1, "nonce": "1" * 32}
+        "config_digest": "b" * 64, "desktop": desktop, "sid": sid, "session": 1,
+        "nonce": "1" * 32, "instance": instance}
+    # Parse the synthetic Run with the real mandatory-instance contract.
+    if scenario == "missing_instance":
+        run.pop("instance")
+    elif scenario == "invalid_instance":
+        run["instance"] = "unverified"
     initial = json.dumps(run)
+    drifted = json.dumps({**run, "instance": "22345678-abcd-1234-abcd-1234567890ab"})
     if scenario == "source":
         file.write_text("x = 2", encoding="ascii")
     monkeypatch.setattr(r, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(r, "_CODE_ROOT", root)
     monkeypatch.setattr(personal, "ROOTS", {"workspace": root})
-    monkeypatch.setattr(personal, "_parse_supervisor_intent", lambda *_a, **_k: run)
     monkeypatch.setattr(r, "_supervisor_active", lambda: True)
     reads = []
 
     def value(name):
         if name == "Run":
             reads.append(name)
-            return initial if scenario != "drift" or len(reads) == 1 else "changed"
+            return initial if scenario != "drift" or len(reads) == 1 else drifted
         if name == "UpgradePending" and scenario == "pending":
             return "pending"
         return None
 
     monkeypatch.setattr(r, "_supervisor_deployment_value", value)
-    monkeypatch.setattr(r, "_supervisor_owner_session", lambda **_: ((tmp_path, 1, "owner"), "desktop"))
-    monkeypatch.setattr(r.chrome_acquisition, "_enrollment_operator", lambda **_: (tmp_path, 2 if scenario == "other_session" else 1, "owner"))
-    monkeypatch.setattr(r, "_supervised_desktop", lambda *_: "desktop")
+    monkeypatch.setattr(r, "_supervisor_owner_session", lambda **_: ((tmp_path, 1, sid), desktop))
+    monkeypatch.setattr(r.chrome_acquisition, "_enrollment_operator", lambda **_: (tmp_path, 2 if scenario == "other_session" else 1, sid))
+    monkeypatch.setattr(r, "_supervised_desktop", lambda *_: desktop)
     monkeypatch.setattr(personal, "_read_supervisor_health",
                         lambda *_a, **_k: {"mode": r._OPERATIONAL_TICK_V1})
     monkeypatch.setattr(r, "_deployment_config", lambda *_: (run["config_digest"], True))
     monkeypatch.setattr(r, "_read_runtime_config", lambda *_: SimpleNamespace(
-        principal="wrong" if scenario == "owner" else "owner", registration=SimpleNamespace(project_only=True)))
+        principal="wrong" if scenario == "owner" else sid, registration=SimpleNamespace(project_only=True)))
     monkeypatch.setattr(r.chrome_acquisition, "_no_links", lambda _: True)
 
     def git(*args):
@@ -21852,9 +21862,18 @@ def test_a03_reader_cli_requires_exact_private_run_and_source_tree(tmp_path, mon
     if scenario == "ok":
         assert r.read_native_a03_request_chunk(**selectors) == {"stub": True}
     else:
-        with pytest.raises(r.RuntimeHold):
+        reason = {
+            "source": "A03_BRAIN_READER_NATIVE_SOURCE_UNVERIFIED",
+            "owner": "WINDOWS_OWNER_CONTEXT_UNVERIFIED",
+            "other_session": "A03_BRAIN_READER_NATIVE_OWNER_UNVERIFIED",
+        }.get(scenario, "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
+        with pytest.raises(r.RuntimeHold, match=f"^{reason}$"):
             r.read_native_a03_request_chunk(**selectors)
     assert len(projected) == (1 if scenario in ("ok", "drift") else 0)
+    if projected:
+        assert projected[0]["native_executor"] == (source_sha, run["source_digest"], instance)
+        assert projected[0]["native_run_sha256"] == r.bytes_digest(initial.encode("utf-8"))
+        assert projected[0]["successor_config_attested"] is False
 
 
 def test_a03_source_event_is_typed_and_keeps_identity_across_policy_drift():
