@@ -25839,3 +25839,105 @@ def test_a03_owner_room_policy_is_exclusive_and_reserved_once():
                          (other, None, virgin)):
         with pytest.raises(r.RuntimeHold, match="PROJECT_RESERVATION_INVALID"):
             r._verify_a03_reservation_observation_transition(p, old, new)
+
+
+@pytest.mark.parametrize("scenario", ["revoke", "rebind", "unattested", "unrelated"])
+def test_live_project_a03_policy_reload_preserves_run_and_observation_pin(
+    synthetic_project_activation, monkeypatch, scenario,
+):
+    f = synthetic_project_activation
+    assert f.activate() == r._PROJECT_ACTIVATED
+    raw = json.loads(f.config.read_bytes())
+    raw[r._PRODUCTION_RESEARCH_CONFIG] = r._derive_production_research_scope(raw, f.config, f.root)
+    f.config.write_bytes(json.dumps(raw).encode())
+    launch_pin, _ = r._deployment_config(f.config, f.root, f.owner)
+    launch = dict(
+        source_sha=f.registration.source_sha, source_digest="a" * 64, config_digest=launch_pin,
+        desktop=f.desktop, session=f.owner[1], sid=f.owner[2], config=str(f.config),
+        nonce="b" * 32, comment=23, instance="8c7770e8-3c62-4163-9c9f-d75621d3ca52",
+    )
+    f.deployment["Run"] = json.dumps(launch)
+    current = r._read_runtime_config(f.config, f.root)
+    with current.journal.locked(current.registration):
+        pass
+    anchor = r.cdp_doorbell.A03OwnerRoomAnchor(
+        r.cdp_doorbell._OWNER_DOT_URL_SHA256, "Sentinel_" + "1" * 32, "2" * 64, "3" * 64,
+    )
+    monkeypatch.setattr(r, "_a03_owner_room_journal_anchor", lambda _runtime: anchor)
+    monkeypatch.setattr(r._SupervisorChrome, "run_once", lambda *_a, **_k: r.Result(
+        "HOLD", "CHROME_ABSENT", "SOURCE_ONLY"))
+    monkeypatch.setattr(r, "_deployment_health", lambda _deployment: (lambda _code: None, lambda *_: None))
+    monkeypatch.setattr(r, "_supervisor_slot", lambda *_: nullcontext())
+    _, pin_before = r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True,
+                                           project_issue_projection=True)
+    _, full_before = r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True)
+
+    observed = []
+
+    def inspect_tick(chrome, _health):
+        assert chrome._operational_run_source_sha == launch["source_sha"]
+        observed.append(chrome.runtime.raw.get(r._PRODUCTION_A03_BRAIN_CONFIG))
+        return r.Result("HOLD", "PROJECT_DECISION_WAITING", "SOURCE_ONLY")
+
+    monkeypatch.setattr(r, "_run_project_wake", inspect_tick)
+    clock = 0
+    approved = "2026-12-14T00:00:01Z"
+
+    def set_run(encoded, params):
+        f.deployment["Run"] = json.dumps(dict(launch, project_issue_config={
+            "sha256": r.bytes_digest(encoded),
+            "digest": r.digest([str(f.config), json.loads(encoded)]),
+            "approval": digest([params, approved, clock]),
+        }))
+
+    def publish_policy(enable):
+        params = {r._PRODUCTION_A03_BRAIN_CONFIG: {
+            "enable": enable, "repository_id": r._HOSTOPS_REPOSITORY_ID, "owner_id": r._HOSTOPS_OWNER_ID,
+        }}
+        kw = {"owner_room_source_sha": launch["source_sha"]} if enable else {}
+        project, old, target, added = r._project_issue_config_delta(
+            f.config, f.root, f.owner, params, approved, **kw,
+        )
+        assert added == ()
+        r._install_project_file(
+            f.config, f.root, project.principal, target,
+            lambda: r._verify_project_issue_bindings(project, added, approved),
+            expected_issue_config_predecessor=(old, params, approved), **kw,
+        )
+        set_run(target, params)
+        assert r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True,
+                                      project_issue_projection=True)[1] == pin_before
+        assert (r._observe_only_config(f.config, f.root, f.owner, lambda: False, protected=True)[1]
+                == full_before) is not enable
+
+    def wait(_seconds):
+        nonlocal clock
+        clock += 1
+        if clock == 1:
+            publish_policy(True)
+        elif clock == 2:
+            if scenario == "revoke":
+                publish_policy(False)
+            else:
+                current_raw = json.loads(f.config.read_bytes())
+                if scenario == "unrelated":
+                    current_raw["chrome_lifecycle"] = "paused"
+                else:
+                    current_raw[r._PRODUCTION_A03_BRAIN_CONFIG]["owner_room"]["owner_body_sha256"] = "4" * 64
+                encoded = json.dumps(current_raw).encode()
+                f.config.write_bytes(encoded)
+                if scenario != "unattested":
+                    set_run(encoded, {"fixture_mutation": scenario})
+        return False
+
+    monkeypatch.setattr(r, "monotonic", lambda: clock)
+    monkeypatch.setattr(r, "StopEvent", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    result = r.run_supervisor(f.config, f.root, _deployment=launch, max_ticks=5, idle_seconds=1)
+    assert observed[0] is None
+    assert observed[1]["owner_room"] == asdict(anchor)
+    if scenario == "revoke":
+        assert len(observed) >= 3 and all(value is None for value in observed[2:])
+        assert result.code != "LOCAL_CONFIG_CHANGED"
+    else:
+        assert len(observed) == 2
+        assert result.code == "LOCAL_CONFIG_CHANGED"

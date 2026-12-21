@@ -19032,6 +19032,7 @@ def _observe_only_config(config_path: Path, repository_root: Path, owner: tuple[
         raw = dict(raw, ui_delivery={key: value for key, value in consent.items() if key != _STANDING_ISSUE})
         raw.pop("owner_decision_ingress", None)
         raw.pop(_PRODUCTION_RESEARCH_CONFIG, None)
+        raw.pop(_PRODUCTION_A03_BRAIN_CONFIG, None)
     pins = [str(config_path), raw, chrome.config, registrations]
     if protected and (runtime.registration.project_only or runtime.direct and runtime.targets
                       or runtime.project is not None and not standing):
