@@ -189,8 +189,10 @@ def test_grade_publication_legacy_or_no_user_never_vends_claim(tmp_path, opt_in,
     assert ledger.grade_publication_commitment(scope["round_id"]) is None
 
 
-def test_first_grade_publication_one_winner_under_sqlite_contention(tmp_path):
+def test_first_grade_publication_at_most_one_winner_under_sqlite_contention(tmp_path):
+    import json
     import sqlite3
+    from hashlib import sha256
     from threading import Barrier
     ledger, grant, scope = _publication_round(tmp_path)
     contenders = Barrier(8)
@@ -202,11 +204,43 @@ def test_first_grade_publication_one_winner_under_sqlite_contention(tmp_path):
             return clone.fence_first_grade_publication(**scope)
         except sqlite3.OperationalError as exc:
             assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
-            return False  # protected caller cannot retry an uncertain attempt
+            return None  # Busy is not a lost claim and cannot justify a retry.
 
     with ThreadPoolExecutor(8) as pool:
-        assert sum(pool.map(claim, range(8))) == 1
-    assert ledger.grade_publication_commitment(scope["round_id"]) is not None
+        outcomes = list(pool.map(claim, range(8)))
+    winners = outcomes.count(True)
+    assert winners <= 1
+    commitment = ledger.grade_publication_commitment(scope["round_id"])
+    if winners:
+        expected = sha256(json.dumps(("TrainingFirstGradePublication.v1", grant, *scope.values()),
+                                       separators=(",", ":")).encode()).hexdigest()
+        assert commitment == expected
+    else:
+        assert commitment is None
+        # With timeout=0 even COMMIT may be busy. Reject rejections without
+        # either a committed winner or a real SQLite lock error in every caller.
+        assert all(outcome is None for outcome in outcomes)
+
+
+@pytest.mark.parametrize("lock", ["writer", "reader"])
+def test_first_grade_publication_busy_cannot_vend_or_leave_claim(tmp_path, lock):
+    import sqlite3
+    from contextlib import closing
+    ledger, _, scope = _publication_round(tmp_path)
+    with closing(sqlite3.connect(ledger.database, isolation_level=None, timeout=0)) as blocker:
+        assert blocker.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        if lock == "writer":
+            blocker.execute("BEGIN IMMEDIATE")
+        else:
+            blocker.execute("BEGIN")
+            assert blocker.execute("SELECT round_id FROM training_round").fetchone() == (scope["round_id"],)
+        # A reserved writer blocks BEGIN IMMEDIATE. A shared reader allows
+        # BEGIN and the UPDATE, but blocks the exclusive COMMIT lock.
+        with pytest.raises(sqlite3.OperationalError) as busy:
+            ledger.fence_first_grade_publication(**scope)
+        assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        blocker.rollback()
+    assert ledger.grade_publication_commitment(scope["round_id"]) is None
 
 
 def test_grade_publication_readback_never_creates_and_claim_needs_existing_db(tmp_path):
