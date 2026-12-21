@@ -40,7 +40,7 @@ class ExactDotReads:
     def __init__(self, target: _DotTargetRead, *,
                  context_id: str, target_id: str, url: str,
                  expected_dot_sha256: str, document: str,
-                 revalidate):
+                 revalidate, room_note=None):
         self._identity = (context_id, target_id, url)
         if (any(type(value) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", value)
                 for value in self._identity[:2])
@@ -52,6 +52,16 @@ class ExactDotReads:
         self._sha = doorbell._validate_dot_target_url(url, expected_sha256=expected_dot_sha256)
         self._document = document
         self._revalidate = revalidate
+        self._room_note = room_note if callable(room_note) else None
+
+    def _room_failed(self, code: str) -> bool:
+        step = "T05_ROOM_" + code
+        if self._room_note is not None and step in doorbell._A03_ROOM_DIAGNOSTIC_STEPS:
+            try:
+                self._room_note(step)
+            except Exception:
+                pass  # Diagnostic failures cannot affect proof or eligibility.
+        return False
 
     async def _guard(self) -> float:
         self._revalidate()
@@ -111,18 +121,31 @@ class ExactDotReads:
         """Match only protected room evidence; do not return text or mint a witness."""
         if (type(scope) is not doorbell.A03RoomTurnScope or not callable(revalidate_room)
                 or scope.anchor.target_sha256 != self._sha):
-            return False
+            return self._room_failed("SCOPE_CHANGED")
         try:
             async def read():
                 if revalidate_room() != scope:
                     raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
-                value = await self._read("owner_room_text", {"ownerUserRef": scope.anchor.owner_user_ref})
+                value = await self._read("owner_room_text", {
+                    "ownerUserRef": scope.anchor.owner_user_ref,
+                    "a03RoomDiagnostic": self._room_note is not None,
+                })
                 if revalidate_room() != scope:
                     raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
                 return value
             first, second = await read(), await read()
-            return (type(first) is str and type(second) is str and first == second
-                    and 0 < len(first) <= 8192
-                    and sha256(first.encode("utf-8")).hexdigest() == scope.anchor.owner_body_sha256)
-        except (ValueError, UnicodeError):
-            return False
+            if type(first) is dict and type(second) is dict and first == second and set(first) == {"roomFailure"}:
+                code = first["roomFailure"]
+                if type(code) is str and code in doorbell._A03_ROOM_PROBE_FAILURES:
+                    return self._room_failed(code)
+            if first != second:
+                return self._room_failed("SAMPLES_CHANGED")
+            if type(first) is not str or type(second) is not str or not 0 < len(first) <= 8192:
+                return self._room_failed("UNVERIFIED")
+            if sha256(first.encode("utf-8")).hexdigest() != scope.anchor.owner_body_sha256:
+                return self._room_failed("BODY_HASH")
+            return True
+        except (ValueError, UnicodeError) as exc:
+            code = str(exc)
+            return self._room_failed("DOCUMENT" if code == "TARGET_PAGE_CHANGED" else
+                                     "SCOPE_CHANGED" if code == "A03_BRAIN_OWNER_ROOM_UNPROVEN" else "UNVERIFIED")

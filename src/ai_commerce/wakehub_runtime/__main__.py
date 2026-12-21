@@ -8,6 +8,7 @@ import sys
 from .runner import (
     Result, RuntimeHold, _CODE_ROOT, _PROJECT_AGY_PROCEDURE, _resolve_runtime_config, diagnostic, register_local_chat,
     run_native_source_only, run_read_only, run_supervisor, read_native_a03_request_chunk,
+    inspect_native_a03_retained_presend,
 )
 
 
@@ -121,7 +122,35 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("decision-id", "packet-id", "request-sha256", "reservation-id", "source-sha", "user-turn-ref"):
         a03_read.add_argument("--" + name, required=True)
     a03_read.add_argument("--chunk", type=int, required=True)
+    a03_inspect = sub.add_parser("inspect-a03-presend", help="Private read-only diagnosis of one exact retained A03 row.")
+    for name in ("decision-id", "packet-id", "request-sha256", "reservation-id"):
+        a03_inspect.add_argument("--" + name, required=True)
     args = parser.parse_args(argv)
+    if args.command == "inspect-a03-presend":
+        try:
+            proof = globals().get("_A03_READER_BOOTSTRAP")
+            if (type(proof) is not dict or proof.keys() != {"source_sha", "source_digest"}
+                    or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode):
+                raise RuntimeHold("A03_PRESEND_BOOTSTRAP_UNVERIFIED")
+            observed = inspect_native_a03_retained_presend(
+                bootstrap_proof=proof, decision_id=args.decision_id, packet_id=args.packet_id,
+                request_sha256=args.request_sha256, reservation_id=args.reservation_id,
+            )
+            print(json.dumps(observed, sort_keys=True))
+            return 0 if observed["status"] == "OBSERVED" else 2
+        except Exception as exc:
+            code = str(exc)
+            if not isinstance(exc, RuntimeHold) or code not in (
+                "A03_PRESEND_BOOTSTRAP_UNVERIFIED", "A03_PRESEND_JOURNAL_MODE_UNVERIFIED",
+                "A03_PRESEND_RETAINED_ROW_UNVERIFIED", "A03_PRESEND_TARGET_UNVERIFIED",
+                "A03_PRESEND_CHROME_UNVERIFIED", "A03_PRESEND_CUSTODY_CHANGED",
+                "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED", "A03_BRAIN_READER_NATIVE_SOURCE_UNVERIFIED",
+                "A03_BRAIN_READER_NATIVE_OWNER_UNVERIFIED",
+            ):
+                code = "A03_PRESEND_UNVERIFIED"
+            print(json.dumps({"schema_version": "A03RetainedPreSendObservation.v1",
+                              "status": "HOLD", "code": code, "continuation_authorized": False}, sort_keys=True))
+            return 2
     if args.command == "read-a03-request":
         try:
             proof = globals().get("_A03_READER_BOOTSTRAP")

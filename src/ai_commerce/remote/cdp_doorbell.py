@@ -992,23 +992,36 @@ _A03_DOT_OWNER_ACCOUNT = "(args) => { " + _DOT_GUARD + """
 # Dot currently exposes an authenticated private-room USER row but no literal
 # login account attribute. This is a separate, explicitly weaker observation:
 # never return a synthetic account ID and never grant Send from this probe.
+_A03_ROOM_PROBE_FAILURES = (
+    "ROUTE", "DOCUMENT", "SURFACE", "PROBE_INVALID", "ACCOUNT_MARKER",
+    "INVENTORY", "ANCHOR_NOT_VISIBLE", "ANCHOR_ROLE", "ANCHOR_TEXT",
+)
+_A03_ROOM_DIAGNOSTIC_STEPS = tuple("T05_ROOM_" + code for code in (
+    *_A03_ROOM_PROBE_FAILURES, "BODY_HASH", "SAMPLES_CHANGED", "SCOPE_CHANGED", "UNVERIFIED",
+))
 _A03_DOT_OWNER_ROOM_BODY = """
-  if (!sameRoute() || !sameDocument() || !projectMatches() || dotSurfaceBlocked(true) ||
-      !DOT_PROJ_REF.test(args.ownerUserRef || '')) return null;
+  const roomFailure = code => args.a03RoomDiagnostic === true ? {roomFailure: code} : null;
+  if (!sameRoute()) return roomFailure('ROUTE');
+  if (!sameDocument()) return roomFailure('DOCUMENT');
+  if (!projectMatches()) return roomFailure('ROUTE');
+  if (dotSurfaceBlocked(true)) return roomFailure('SURFACE');
+  if (!DOT_PROJ_REF.test(args.ownerUserRef || '')) return roomFailure('PROBE_INVALID');
   // Do not silently downgrade an available literal account identity or ambiguity.
-  if (document.querySelectorAll('[data-account-id]').length) return null;
+  if (document.querySelectorAll('[data-account-id]').length) return roomFailure('ACCOUNT_MARKER');
   const inv = dotInventory();
-  if (!inv.ok || inv.ambiguous) return null;
+  if (!inv.ok || inv.ambiguous) return roomFailure('INVENTORY');
   const rows = inv.rows.filter(r => r.ref === args.ownerUserRef);
-  if (rows.length !== 1 || !rows[0].isOwner || !visibleRendered(rows[0].row) ||
-      !visibleRendered(rows[0].textEl)) return null;
+  if (rows.length === 0) return roomFailure('ANCHOR_NOT_VISIBLE');
+  if (rows.length !== 1 || !rows[0].isOwner) return roomFailure('ANCHOR_ROLE');
+  if (!visibleRendered(rows[0].row) || !visibleRendered(rows[0].textEl))
+    return roomFailure('ANCHOR_NOT_VISIBLE');
   const text = dotContainerText(rows[0].textEl);
-  if (typeof text !== 'string' || !text.length || text.length > 16384) return null;
+  if (typeof text !== 'string' || !text.length || text.length > 16384) return roomFailure('ANCHOR_TEXT');
 """
 _A03_DOT_OWNER_ROOM_TEXT = "(args) => { " + _DOT_GUARD + _A03_DOT_OWNER_ROOM_BODY + "return text;}"
 _A03_DOT_OWNER_ROOM = "(args) => { " + _DOT_GUARD + """
   const observed = (() => { """ + _A03_DOT_OWNER_ROOM_BODY + """return text;})();
-  return observed !== null && typeof args.text === 'string' && observed === args.text;
+  return typeof observed === 'string' && typeof args.text === 'string' && observed === args.text;
 }"""
 
 

@@ -12117,8 +12117,9 @@ def _read_a03_request_chunk(runtime: _RuntimeConfig, *, decision_id: str, packet
                     "chunk_sha256": bytes_digest(data), "bytes_base64": b64encode(data).decode("ascii")}
 
 
-def read_native_a03_request_chunk(*, bootstrap_proof: dict, **selectors) -> dict:
-    """Private Windows owner-CLI entry: no supplied paths or control-plane mutation."""
+@contextmanager
+def _native_a03_owner_reader(bootstrap_proof: dict):
+    """Shared read-only Windows owner, current Run and exact source boundary."""
     from ai_commerce.hostops_v3 import personal
 
     _require(os.name == "nt", "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
@@ -12173,17 +12174,227 @@ def read_native_a03_request_chunk(*, bootstrap_proof: dict, **selectors) -> dict
     runtime = _read_runtime_config(path, _CODE_ROOT)
     _require(runtime.principal == owner[2] and runtime.registration.project_only,
              "WINDOWS_OWNER_CONTEXT_UNVERIFIED")
-    result = _read_a03_request_chunk(
-        runtime, **selectors, native_run_sha256=bytes_digest(raw_run.encode("utf-8")),
-        native_executor=(run["source_sha"], run["source_digest"], run["instance"]),
-        successor_config_attested=run.get("project_issue_config") is not None,
-    )
-    _require(_supervisor_deployment_value("Run") == raw_run
-             and _supervisor_deployment_value("StartPending") is None
-             and _supervisor_deployment_value("UpgradePending") is None,
-             "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
-    return result
+    def pin():
+        _require(_supervisor_deployment_value("Run") == raw_run
+                 and _supervisor_deployment_value("StartPending") is None
+                 and _supervisor_deployment_value("UpgradePending") is None,
+                 "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
 
+    yield runtime, run, owner, bytes_digest(raw_run.encode("utf-8")), pin
+    pin()
+
+
+def read_native_a03_request_chunk(*, bootstrap_proof: dict, **selectors) -> dict:
+    """Private Windows owner-CLI entry: no supplied paths or control-plane mutation."""
+    with _native_a03_owner_reader(bootstrap_proof) as (runtime, run, _, run_sha256, _pin):
+        return _read_a03_request_chunk(
+            runtime, **selectors, native_run_sha256=run_sha256,
+            native_executor=(run["source_sha"], run["source_digest"], run["instance"]),
+            successor_config_attested=run.get("project_issue_config") is not None,
+        )
+
+
+_A03_PRESEND_SCHEMA = "A03RetainedPreSendObservation.v1"
+_A03_PRESEND_EXACT_FAILURE = ("HOLD", "A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
+
+@contextmanager
+def _a03_reader_rollback_db(path: Path, root: Path):
+    """No WAL open from a supposedly read-only private observer."""
+    with _private_access(path, root):
+        with path.open("rb") as stream:
+            header = stream.read(20)
+        _require(header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x01\x01",
+                 "A03_PRESEND_JOURNAL_MODE_UNVERIFIED")
+        yield
+
+
+def _is_exact_retained_a03_presend(runtime, saved) -> bool:
+    return (saved.selection == runtime.project
+            and saved.phase == "PRE_SEND" and saved.delivery_reason == _A03_PRESEND_EXACT_FAILURE
+            and saved.opening and not saved.native_staging and not saved.prior_refs
+            and saved.turn_ref is None and saved.user_turn_ref is None and saved.a03_observation_sha256 is None
+            and saved._withdrawn_scope is None and saved.a10_virgin_continuation_sha256 is None
+            and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+            and saved.browser is not None and _chrome_digest(saved.document)
+            and all((saved.cdp_target_id, saved.cdp_context_id, saved.cdp_frame_id, saved.cdp_loader_id))
+            and _chrome_digest(saved.a03_native_run_sha256) and _chrome_digest(saved.a03_room_anchor_sha256))
+
+
+def _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved):
+    """Verify retained source ownership and original bytes; this never arms the row."""
+    from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
+
+    failure = "A03_PRESEND_RETAINED_ROW_UNVERIFIED"
+    _require(_is_exact_retained_a03_presend(runtime, saved) and _is_a03_brain_project_packet(packet)
+             and runtime.journal._current_decision_revision(db, demand.obligation_key) == packet.decision_id,
+             failure)
+    journal = runtime.journal
+    journal._check_decision_source_custody(db, runtime.registration, demand)
+    production_db = Path(runtime.raw[_PRODUCTION_RESEARCH_CONFIG]["state_dir"]) / "production.sqlite"
+    with _a03_reader_rollback_db(production_db, journal.repository_root):
+        policy, _, task = _read_project_a03_brain_demand(db, journal, runtime.registration, runtime, demand)
+        _require(policy.owner_room is not None and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256,
+                 failure)
+        wire = render_a03_brain_dot_carrier(
+            task, _ProjectReservation.id_for(packet, saved.selection),
+            exact_read_ref=(packet.decision_id, packet.packet_id) if policy.reader_mode else None,
+        )
+        _require(bytes_digest(wire) == saved.payload_sha256, failure)
+    return policy, task, wire
+
+
+def _read_exact_retained_a03(runtime, *, decision_id, packet_id, request_sha256, reservation_id):
+    failure = "A03_PRESEND_RETAINED_ROW_UNVERIFIED"
+    _require(all(_chrome_digest(val) for val in (decision_id, packet_id, request_sha256, reservation_id)), failure)
+    journal, registration = runtime.journal, runtime.registration
+    root = journal.repository_root
+    with _a03_reader_rollback_db(journal.path, root), journal._registered_snapshot(
+        registration, runtime.principal,
+    ) as (db, execution, decisions, continuity):
+        _require(db is not None and execution and decisions and continuity, failure)
+        tables = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND"
+                                 " name IN ('project_wakes','chrome_lifecycle')"))
+        _require(tables == {"project_wakes": _PROJECT_WAKE_TABLE, "chrome_lifecycle": _CHROME_TABLE}, failure)
+        packet = journal._read_continuity_packet(db, packet_id)
+        demand = journal._read_decision_demand(db, decision_id)
+        _require(packet is not None and demand is not None and packet.decision_id == decision_id
+                 and packet.execution_id == demand.execution_id and _is_a03_brain_project_packet(packet)
+                 and journal._current_decision_revision(db, demand.obligation_key) == decision_id, failure)
+        original = db.execute("SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+                              (decision_id, packet_id)).fetchone()
+        _require(original is not None, failure)
+        saved = _ProjectReservation.read(original[1], original[0])
+        _require(saved.record() == original[1]
+                 and _ProjectReservation.id_for(packet, saved.selection) == reservation_id, failure)
+        _require(_is_exact_retained_a03_presend(runtime, saved), failure)
+        chrome_row = db.execute("SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()
+        _require(chrome_row is not None, failure)
+        chrome_record = _decode_unique(chrome_row[0])
+        _validate_chrome(chrome_record)
+        _require(chrome_record["launch"] is None and chrome_record["process"] == saved.browser[1], failure)
+        policy, task, wire = _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved)
+        _require(task.request_sha256 == request_sha256, failure)
+        return saved, policy, wire, chrome_record["scope"]
+
+
+async def _observe_exact_retained_a03(saved, policy, wire, dot_url, *, generation_guard,
+                                      observer_source, observer_run_sha256):
+    """Use the existing readback-only driver; register no effect callbacks."""
+    from asyncio import timeout
+    from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import OwnedDotDocument, open_original_dot_readback
+
+    original = OwnedDotDocument(saved.cdp_context_id, saved.cdp_target_id, saved.document,
+                                saved.cdp_frame_id, saved.cdp_loader_id)
+    # This scope records who observes now. The original Run stays immutable in saved.
+    observed_scope = cdp_doorbell.A03RoomTurnScope(policy.owner_room, observer_run_sha256, observer_source)
+    failure = []
+    exact_document = False
+
+    def room_scope():
+        generation_guard()
+        return observed_scope
+
+    try:
+        async with timeout(15):
+            async with open_original_dot_readback(
+                generation=saved.browser[1], revalidate=generation_guard, expected=original, prior_refs=(),
+                url=dot_url, target_sha256=saved.dot_target_sha256, message=wire.decode("ascii"),
+                payload_sha256=saved.payload_sha256, room_scope=observed_scope, revalidate_room=room_scope,
+                room_note=lambda step: failure.append(step) if not failure else None,
+            ) as (driver, document):
+                exact_document = document == original
+                _require(exact_document, "TARGET_PAGE_CHANGED")
+                first = await driver.snapshot_refs(document)
+                second = await driver.snapshot_refs(document)
+                if type(first) is tuple and type(second) is tuple and first == second:
+                    return "A03_PRESEND_EXACT_ROOM_AND_EMPTY_COMPOSER", True
+                if type(first) is str and first == second and first in (
+                    "DRAFT_PRESENT", "GENERATION_ACTIVE", "OUTBOUND_ALREADY_PRESENT",
+                    "SURFACE_UNPROVEN", "PROJECT_AUTH_SURFACE", "ACCOUNT_UNPROVEN", "TARGET_PAGE_CHANGED",
+                ):
+                    return "A03_PRESEND_" + first, exact_document and first != "TARGET_PAGE_CHANGED"
+                return "A03_PRESEND_INVENTORY_UNVERIFIED", exact_document
+    except Exception as exc:
+        code = str(exc)
+        if len(failure) == 1 and failure[0] in cdp_doorbell._A03_ROOM_DIAGNOSTIC_STEPS:
+            # Don't conflate a browser/document drift with a confirmed exact DOM failure.
+            if code == "A03_BRAIN_OWNER_ROOM_UNPROVEN":
+                room_step = failure[0].removeprefix("T05_")
+                return "A03_PRESEND_" + room_step, exact_document and room_step not in (
+                    "ROOM_DOCUMENT", "ROOM_ROUTE", "ROOM_SCOPE_CHANGED", "ROOM_SAMPLES_CHANGED", "ROOM_UNVERIFIED",
+                )
+        if code in ("TARGET_PAGE_CHANGED", "PROJECT_POST_SEND_DOCUMENT_CHANGED", "CDP_TOP_DOCUMENT_UNVERIFIED",
+                    "CDP_DOCUMENT_CLOCK_UNVERIFIED"):
+            return "A03_PRESEND_DOCUMENT_UNVERIFIED", False
+        if code in ("CDP_TARGET_UNVERIFIED", "CDP_TARGET_DETACHED"):
+            return "A03_PRESEND_TARGET_UNVERIFIED", False
+        return "A03_PRESEND_CDP_UNVERIFIED", False
+
+
+def inspect_native_a03_retained_presend(*, bootstrap_proof: dict, **selectors) -> dict:
+    """One owner-local observation of the retained original; never continuation authority."""
+    from asyncio import run as run_async
+
+    with _native_a03_owner_reader(bootstrap_proof) as (runtime, run, owner, run_sha256, pin):
+        pin()
+        retained = _read_exact_retained_a03(runtime, **selectors)
+        saved, policy, wire, journal_browser_scope = retained
+        chrome = _compose_supervisor_chrome(runtime, lambda: False, project_local=owner[0])
+        sender = chrome.sender
+        context = (owner, run["desktop"])
+        sender.project_context = context
+        dot_url, dot_hold = _read_dot_target_env()
+        _require(dot_url is not None and dot_hold is None, "A03_PRESEND_TARGET_UNVERIFIED")
+        env = sender.environment
+        snapshot = sender.lifecycle_snapshot()
+        _require(snapshot[0] == "OWNED" and not snapshot[2] and sender._matches_owner(snapshot, *context),
+                 "A03_PRESEND_CHROME_UNVERIFIED")
+        state, owned = sender._owner_snapshot()
+        _require(state == "OWNED", "A03_PRESEND_CHROME_UNVERIFIED")
+        current_scope = _chrome_scope(owner[0], owner[2], env)
+        process, created = _owned_chrome_process(owned[4], owned[5])
+        _require(current_scope == journal_browser_scope
+                 and (digest([current_scope, owned[5]]), process, created) == saved.browser,
+                 "A03_PRESEND_CHROME_UNVERIFIED")
+        native_created = _check_project_browser_generation(owned, created)
+
+        def guard():
+            pin()
+            _require(sender.project_context == context and _read_dot_target_env() == (dot_url, None)
+                     and not chrome_acquisition._clean_launch_pending()
+                     and not chrome_acquisition._clean_pending(chrome_acquisition._CLEAN_TASK_PENDING)
+                     and _supervisor_deployment_value(_PROJECT_SETUP_START) is None,
+                     "A03_PRESEND_CHROME_UNVERIFIED")
+            _check_project_browser_generation(owned, created, native_created=native_created)
+            return process
+
+        def finish_guard():
+            guard()
+            current = sender.lifecycle_snapshot()
+            state_now, owned_now = sender._owner_snapshot()
+            _require(current[0] == "OWNED" and not current[2] and sender._matches_owner(current, *context)
+                     and sender._same_lifecycle(snapshot, current)
+                     and state_now == "OWNED" and _same_project_browser(owned, owned_now)
+                     and chrome_acquisition._enrollment_operator(attended=False, protocol_only=True) == owner
+                     and _supervised_desktop(owner[1], owner[2]) == run["desktop"]
+                     and _read_exact_retained_a03(runtime, **selectors) == retained,
+                     "A03_PRESEND_CUSTODY_CHANGED")
+            _revalidate_owned(_snapshots((runtime.path, runtime.raw), (env.config_path, chrome.config)),
+                              runtime.journal.repository_root, runtime.path, runtime.principal)
+            guard()
+
+        guard()
+        code, exact_document = run_async(_observe_exact_retained_a03(
+            saved, policy, wire, dot_url, generation_guard=guard, observer_source=run["source_sha"],
+            observer_run_sha256=run_sha256,
+        ))
+        finish_guard()
+        return {"schema_version": _A03_PRESEND_SCHEMA, "status": "OBSERVED" if
+                code == "A03_PRESEND_EXACT_ROOM_AND_EMPTY_COMPOSER" else "HOLD", "code": code,
+                "exact_document": exact_document,
+                "original_run_matches_current": saved.a03_native_run_sha256 == run_sha256,
+                "continuation_authorized": False}
 
 def _a03_virgin_reservation(saved: _ProjectReservation) -> bool:
     return (saved.phase == "PRE_SEND" and not saved.opening and not saved.native_staging
@@ -14225,15 +14436,17 @@ def _settle_project_a03_brain_turn(
     policy, a10_sha, task = _reopen_project_a03_brain_demand(txn, runtime, demand)
     _require(policy == bound.policy and task.request_sha256 == bound.expected.request_sha256,
              "A03_BRAIN_SOURCE_SCOPE_CHANGED")
-    candidates = ProductionPipelineOrchestrator.discover_committed_a10_research(
+    # The original committed grant is common to both intake origins. Its
+    # owner verifier below checks the immutable assumption claim/outbox
+    # or the ordinary accepted SELECT; late M00 evidence is not acceptance.
+    opened = ProductionPipelineOrchestrator.open_committed_a10_research(
         state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
-        authorization_ref=scope["authorization_ref"], include_accepted=True, request_sha256=a10_sha,
+        authorization_ref=scope["authorization_ref"], request_sha256=a10_sha,
     )
-    candidates = tuple(c for c in candidates if c.request_sha256 == a10_sha and c.source_sha == policy.source_sha
-                       and c.accepted_receipt is not None and c.accepted_receipt["outcome"] == "SELECT")
-    _require(len(candidates) == 1, "A03_BRAIN_INTAKE_REQUIRED")
-    owner = ProductionPipelineOrchestrator(state_dir=scope["state_dir"], source_sha=policy.source_sha,
-                                          local_authorization=candidates[0].grant)
+    _require(opened is not None, "A03_BRAIN_INTAKE_REQUIRED")
+    owner, candidate = opened
+    _require(candidate.request_sha256 == a10_sha and candidate.source_sha == policy.source_sha,
+             "A03_BRAIN_INTAKE_REQUIRED")
     _require(owner.inspect_a03_brain_request(a10_sha) == ("A03_BRAIN_REQUEST_READY", task),
              "A03_BRAIN_SOURCE_SCOPE_CHANGED")
 
@@ -14601,7 +14814,7 @@ _PROJECT_WAKE_STEPS = (
     *_PROJECT_PRE_OPEN_STEPS,
     "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
-    "T05_COMPOSER_READY", "T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED",
+    *cdp_doorbell._A03_ROOM_DIAGNOSTIC_STEPS, "T05_COMPOSER_READY", "T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED",
     *cdp_doorbell._DOT_INSERT_FAILURE_STEPS.values(),
     "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
     "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
@@ -14699,6 +14912,10 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or not all(duration(ms) for ms in entry["elapsed_ms"].values())):
             return False
         steps = entry["elapsed_ms"]
+        room_steps = steps.keys() & set(cdp_doorbell._A03_ROOM_DIAGNOSTIC_STEPS)
+        if room_steps and (phase != "PREFLIGHT" or entry["status"] != "HOLD"
+                           or len(room_steps) != 1 or "T05_COMPOSER_READY" in steps):
+            return False
         # The Dot inventory recheck occurs before staging; its diagnostic
         # cannot coexist with insert, click, or USER witness timing.
         if entry["status"] in cdp_doorbell._DOT_RECHECK_INVENTORY_HOLDS and steps:
@@ -14928,7 +15145,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         yield record, finish
     finally:
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
-                         if ms is not None or (not step.startswith(("T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
+                         if ms is not None or (not step.startswith(("T05_ROOM_", "T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
                                                and step not in _PROJECT_CLICK_FAILURE_STEPS
                                                and step not in _PROJECT_PRE_OPEN_STEPS
                                                and step not in _PROJECT_TAB_CLOSE_STEPS
@@ -15430,6 +15647,7 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                             payload_sha256=saved.payload_sha256, opening=opening, staging=staging, sending=sending,
                             cleanup=cleanup, account_id=account_id, room_scope=room_scope,
                             revalidate_room=read_current_room, read_a10=read_a10 if a10_preview is not None else None,
+                            room_note=note if room_scope is not None and diagnostic is not None else None,
                         ))
                         note("T02_CDP_CONNECTED")
                         update(opening=True, browser=browser)
@@ -18154,9 +18372,16 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                     _require(demand.classification == "DECISION_NEEDED" and packet.checkpoint == checkpoint
                              and (decision["obligation"], decision["revision"], decision["coverage_sha256"])
                              == (demand.obligation, demand.revision, demand_sha), "PROJECT_RESERVATION_INVALID")
-                request = _project_request(db, registration, packet, saved, mismatch_code="PROJECT_RESERVATION_INVALID")
-                _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
-                         "PROJECT_RESERVATION_INVALID")
+                if _is_a03_brain_project_packet(packet):
+                    # Both scopes remain frozen. The custody check is executed
+                    # by the protected new source, not by the old Supervisor.
+                    # Only this specific pre-stage HOLD can use typed readback.
+                    _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved)
+                else:
+                    request = _project_request(db, registration, packet, saved,
+                                               mismatch_code="PROJECT_RESERVATION_INVALID")
+                    _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes),
+                             "PROJECT_RESERVATION_INVALID")
                 if frozen and not frozen_custody_verified:
                     _require(frozen_send_custody(), "SUPERVISOR_DELIVERY_UNRESOLVED")
                     frozen_custody_verified = True

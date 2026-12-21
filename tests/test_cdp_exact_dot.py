@@ -40,9 +40,9 @@ class ExactDotReadsTests(unittest.IsolatedAsyncioTestCase):
         use_test_url.start()
         self.addCleanup(use_test_url.stop)
 
-    def reads(self, target, *, guard=lambda: None):
+    def reads(self, target, *, guard=lambda: None, room_note=None):
         return ExactDotReads(target, context_id=ID[0], target_id=ID[1], url=URL,
-                             expected_dot_sha256=DIGEST, document=DOC, revalidate=guard)
+                             expected_dot_sha256=DIGEST, document=DOC, revalidate=guard, room_note=room_note)
 
     def room(self):
         anchor = doorbell.A03OwnerRoomAnchor(DIGEST, "Sentinel_"+"0"*32,
@@ -100,6 +100,31 @@ class ExactDotReadsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "A03_BRAIN_OWNER_ROOM_UNPROVEN"):
             await self.reads(_Target([])).snapshot_refs("exact", room_scope=scope,
                                 account_id="literal_account", revalidate_room=lambda: scope)
+
+    async def test_room_diagnostic_only_allows_fixed_failure_steps_and_never_proves(self):
+        scope = self.room()
+        for values, verdict in (
+            ([{"roomFailure": "ACCOUNT_MARKER"}] * 2, "ACCOUNT_MARKER"),
+            ([{"roomFailure": "ANCHOR_NOT_VISIBLE"}] * 2, "ANCHOR_NOT_VISIBLE"),
+            ([{"roomFailure": "private-data"}] * 2, "UNVERIFIED"),
+            (["unexpected private body"] * 2, "BODY_HASH"),
+            (["first private body", "second private body"], "SAMPLES_CHANGED"),
+        ):
+            with self.subTest(verdict=verdict):
+                observed = []
+                target = _Target(values)
+                self.assertFalse(await self.reads(target, room_note=observed.append)
+                                 .prove_room(scope, lambda: scope))
+                self.assertEqual(observed, ["T05_ROOM_" + verdict])
+                self.assertTrue(all(args["a03RoomDiagnostic"] is True for _, args in target.operations))
+        observed = []
+        target = _Target(["đã mở", "đã mở"])
+        self.assertTrue(await self.reads(target, room_note=observed.append).prove_room(scope, lambda: scope))
+        self.assertEqual(observed, [])
+        target = _Target(["đã mở"])
+        target.after_read = lambda: setattr(target, "clock", CLOCK + 1)
+        self.assertFalse(await self.reads(target, room_note=observed.append).prove_room(scope, lambda: scope))
+        self.assertEqual(observed, ["T05_ROOM_DOCUMENT"])
 
     async def test_script_operation_not_supplied_by_caller_and_data_json_encoded(self):
         with self.assertRaisesRegex(ValueError, "CDP_DOT_READ_INVALID"):

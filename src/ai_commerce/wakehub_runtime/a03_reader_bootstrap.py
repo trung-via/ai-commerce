@@ -12,7 +12,7 @@ def main() -> int:
     # Like the installed Supervisor bootstrap, import only the exact pinned
     # Python source bytes, not files from user PYTHONPATH or stale .pyc.
     try:
-        if (len(sys.argv) < 2 or sys.argv[1] != "read-a03-request"
+        if (len(sys.argv) < 2 or sys.argv[1] not in ("read-a03-request", "inspect-a03-presend")
                 or os.name != "nt" or not sys.flags.isolated or not sys.flags.no_site
                 or not sys.dont_write_bytecode
                 or any(os.environ.get(k) for k in ("CI", "GITHUB_ACTIONS", "GITHUB_RUN_ID", "GITHUB_EVENT_PATH"))
