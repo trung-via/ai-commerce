@@ -88,6 +88,28 @@ def native_manifest_sha256(
     ])).hexdigest()
 
 
+def native_offer_manifest(
+    turn: TrainingDotReturn, *, message: str, source_sha: str, case_sha256: str,
+    rubric_sha256: str, dot_target_sha256: str, account_id: str, route_generation: int,
+    baseline_slot: int, blind_map_nonce: str, not_before: int, authority: TrainingGradeAuthority,
+) -> tuple[str, str]:
+    """Derive exact payload and manifest without verifying a grant or starting a run."""
+    if not (type(turn) is TrainingDotReturn and type(message) is str and message.isascii()
+            and 0 < len(message) <= 8192 and turn.matches_request(message)
+            and type(baseline_slot) is int and baseline_slot in (0, 1) and _hex(blind_map_nonce)):
+        raise ValueError("TRAINING_ADMISSION_UNVERIFIED")
+    payload = sha256(message.encode("ascii")).hexdigest()
+    blind = sha256(canonical(["TrainingBlindArmMapping.v1", turn.round_id, list(turn.artifact_refs),
+                              baseline_slot, blind_map_nonce])).hexdigest()
+    manifest = native_manifest_sha256(
+        turn, source_sha=source_sha, case_sha256=case_sha256, rubric_sha256=rubric_sha256,
+        payload_sha256=payload, dot_target_sha256=dot_target_sha256, account_id=account_id,
+        route_generation=route_generation, blind_map_sha256=blind, not_before=not_before,
+        authority=authority,
+    )
+    return payload, manifest
+
+
 def _require(condition):
     if not condition:
         raise ValueError("TRAINING_GRADE_REJECTED")

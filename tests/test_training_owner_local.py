@@ -1,5 +1,6 @@
 """Owner-local artifact and control adapters, portable offline tests only."""
 import base64
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import os
@@ -17,6 +18,14 @@ from ai_commerce.learning.training_grade import TrainingGradeAuthority, GRADE_NA
 from ai_commerce.learning.training_v2 import TrainingLedger
 from ai_commerce.remote.cdp_doorbell import TrainingDotReturn
 from ai_commerce.wakehub_runtime import runner as r
+
+
+@pytest.fixture(autouse=True)
+def offline_verifier_custody(monkeypatch):
+    @contextmanager
+    def custody(path, digest):
+        yield path
+    monkeypatch.setattr(local, "windows_training_verifier_custody", custody)
 
 
 @pytest.fixture()
@@ -592,7 +601,9 @@ def owner_start_control(tmp_path, monkeypatch):
         if (raw, bindings) not in ((grant, launch), (other, next_launch)) or supplied != manifests or now != 100:
             raise ValueError("TRAINING_ADMISSION_UNVERIFIED")
     monkeypatch.setattr(local, "verify_training_admission", verify)
-    common = dict(config=config, repository_root=repo, launch=launch, enrollment=None, grader=None,
+    binary = tmp_path / "synthetic-verifier"
+    pins = TrainingOwnerEnrollment("test", binary, "a" * 64, binary, "b" * 64, "grader", "c" * 64)
+    common = dict(config=config, repository_root=repo, launch=launch, enrollment=pins, grader=None,
                   manifests=manifests, grant=grant, revalidate_owner=lambda: None, now=lambda: 100)
     protected = TrainingLedger(ledger.database, owner_start_grant_sha256=hashlib.sha256(grant).hexdigest())
     return locals()
@@ -678,3 +689,69 @@ def test_owner_start_provenance_guards_successor_and_final_click(owner_start_con
                                   native_manifest_sha256=second, original_manifest_sha256=first,
                                   native_origin=tuple(origin.values())) is None
     assert protected.native_manifest("4" * 64) is None
+
+
+@pytest.mark.parametrize("mode", ["absent", "missing-policy", "changed", "exact"])
+def test_fixed_training_loader_custody(mode, tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    config = tmp_path / "runtime-config.json"
+    owner = tmp_path / "training-v2-owner.allowed_signers"
+    grader_policy = tmp_path / "training-v2-grader.allowed_signers"
+    verifier = Path("/fixture/OpenSSH/ssh-keygen")
+    events = []
+    pin = lambda raw: hashlib.sha256(raw).hexdigest()
+    files = {
+        "training-v2-pilot.json": b"pilot",
+        owner.name: b"owner",
+        grader_policy.name: b"grader",
+        "training-v2-owner-admission.json": b"admission",
+    }
+    if mode == "absent":
+        del files["training-v2-pilot.json"]
+    if mode == "missing-policy":
+        del files[owner.name]
+    def read(path, root, sid, limit):
+        assert root == tmp_path and sid == "fixture-sid"
+        try:
+            return files[path.name]
+        except KeyError:
+            raise FileNotFoundError from None
+    monkeypatch.setattr(local, "_owned_bytes", read)
+    monkeypatch.setitem(sys.modules, "ai_commerce.learning.training_private_plan", SimpleNamespace(
+        parse_training_private_plan=lambda raw: ("plan", raw),
+        private_plan_manifest_digests=lambda raw, *args: ("1"*64, "2"*64),
+    ))
+    @contextmanager
+    def custody(path, digest):
+        events.append("open")
+        try:
+            yield path
+        finally:
+            events.append("close")
+    def verify(grant, *args, **kwargs):
+        assert grant == b"admission" and events == ["open"]
+        events.append("verified")
+        if mode == "changed":
+            files[grader_policy.name] = b"changed during check"
+    monkeypatch.setattr(local, "windows_training_verifier_custody", custody)
+    monkeypatch.setattr(local, "verify_training_admission", verify)
+    launch = TrainingLaunchBinding("a"*40, "test", "fixture-sid", "account", 7, "b"*64)
+    enrollment = TrainingOwnerEnrollment("human", owner, pin(b"owner"), verifier, "c"*64,
+                                         "training-grader-hostops-01", pin(b"grader"))
+    grader = TrainingGradeAuthority("training-grader-hostops-01", grader_policy, pin(b"grader"),
+                                   verifier, "c"*64)
+    args = dict(config=config, repository_root=tmp_path, launch=launch, enrollment=enrollment,
+                grader=grader, revalidate_owner=lambda: None, now=lambda: 10)
+    if mode == "absent":
+        assert local.load_owner_training_inputs(**args) is None and events == []
+    elif mode in ("missing-policy", "changed"):
+        with pytest.raises(ValueError, match="TRAINING_PRIVATE_"):
+            local.load_owner_training_inputs(**args)
+        assert not events if mode == "missing-policy" else events == ["open", "verified", "close"]
+    else:
+        inputs = local.load_owner_training_inputs(**args)
+        assert inputs.grant == b"admission" and inputs.manifests == ("1"*64, "2"*64)
+        assert inputs.plan_sha256 == pin(b"pilot") and events == ["open", "verified", "close"]
+    assert not (tmp_path / local._LEDGER).exists()

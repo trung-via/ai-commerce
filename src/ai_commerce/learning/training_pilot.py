@@ -63,6 +63,21 @@ class Step(Enum):
     GRADE_ACCEPTED = "GRADE_ACCEPTED"
 
 
+def frozen_training_requests(pilot_id: str, rounds: tuple[Round, Round]) -> tuple[Request, Request]:
+    """Pure existing V1 pilot identity, without a ledger or reservation."""
+    _check_refs(pilot_id)
+    if (type(rounds) is not tuple or len(rounds) != 2
+            or any(type(item) is not Round for item in rounds)
+            or rounds[0].label == rounds[1].label
+            or rounds[0].case_ref == rounds[1].case_ref):
+        raise ValueError("pilot requires two distinct frozen cases")
+    scope = _digest([
+        "TrainingPilot.v1", pilot_id,
+        [[r.label, r.variant, r.rubric, r.case_ref, r.min_gain] for r in rounds],
+    ])
+    return tuple(Request(_digest([scope, r.label]), r.case_ref, r.variant, r.rubric) for r in rounds)
+
+
 class TrainingPilot:
     """A frozen pilot of exactly two rounds, with one possible send each.
 
@@ -75,23 +90,10 @@ class TrainingPilot:
         self, ledger: TrainingLedger, *, pilot_id: str,
         rounds: tuple[Round, Round], send: Sender,
     ):
-        _check_refs(pilot_id)
-        if (type(rounds) is not tuple or len(rounds) != 2
-                or any(type(item) is not Round for item in rounds)
-                or rounds[0].label == rounds[1].label
-                or rounds[0].case_ref == rounds[1].case_ref):
-            raise ValueError("pilot requires two distinct frozen cases")
+        self._requests = frozen_training_requests(pilot_id, rounds)
         self._ledger = ledger
         self._send = send
         self._rounds = rounds
-        scope = _digest([
-            "TrainingPilot.v1", pilot_id,
-            [[r.label, r.variant, r.rubric, r.case_ref, r.min_gain] for r in rounds],
-        ])
-        self._requests = tuple(
-            Request(_digest([scope, r.label]), r.case_ref, r.variant, r.rubric)
-            for r in rounds
-        )
 
     @property
     def first_request(self) -> Request:

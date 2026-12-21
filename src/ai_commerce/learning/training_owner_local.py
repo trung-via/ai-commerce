@@ -18,6 +18,7 @@ from .training_grade import (
     TrainingGradeAuthority, _GRADE_SCHEMA, _MAX_WIRE, _exact_grade_binding, _grade_scores,
     _hex, _ordered_grade_artifacts, _receipt_window, _verify_grader, native_manifest_sha256,
 )
+from .training_verifier_custody import windows_training_verifier_custody
 from .training_v2 import TrainingLedger, _has_owner_start
 
 _LEDGER = "training-v2.sqlite3"
@@ -71,6 +72,75 @@ def _owned_bytes(path: Path, repository_root: Path, sid: str, limit: int) -> byt
                    and (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
                    == (after.st_size, after.st_mtime_ns, after.st_ctime_ns))
         return data
+
+
+@dataclass(frozen=True, repr=False)
+class TrainingOwnerLocalInputs:
+    """Private validated inputs, never an enrollment or permission to Start."""
+    plan: object
+    enrollment: TrainingOwnerEnrollment
+    grader: TrainingGradeAuthority
+    grant: bytes
+    manifests: tuple[str, str]
+    plan_sha256: str
+
+
+def load_owner_training_inputs(
+    *, config: Path, repository_root: Path, launch: TrainingLaunchBinding,
+    enrollment: TrainingOwnerEnrollment, grader: TrainingGradeAuthority,
+    revalidate_owner, now,
+) -> TrainingOwnerLocalInputs | None:
+    """Read fixed existing private records and verify exact two-manifest grant."""
+    _check(type(launch) is TrainingLaunchBinding and isinstance(config, Path)
+           and config.is_absolute() and callable(revalidate_owner) and callable(now))
+    names = ("training-v2-pilot.json", "training-v2-owner.allowed_signers",
+             "training-v2-grader.allowed_signers", "training-v2-owner-admission.json")
+    paths = tuple(config.parent / name for name in names)
+    limits = (32768, 8192, 8192, _MAX_WIRE)
+
+    def read(path, limit):
+        return _owned_bytes(path, repository_root, launch.windows_sid, limit)
+
+    revalidate_owner()
+    try:
+        raw_plan = read(paths[0], limits[0])
+    except FileNotFoundError:
+        revalidate_owner()
+        return None
+
+    _check(type(enrollment) is TrainingOwnerEnrollment and type(grader) is TrainingGradeAuthority
+           and enrollment.public_signer == paths[1] and grader.allowed_signers == paths[2]
+           and enrollment.independent_grader_principal == grader.principal == "training-grader-hostops-01"
+           and grader.allowed_signers_sha256 == enrollment.independent_grader_policy_sha256
+           and grader.ssh_keygen == enrollment.ssh_keygen
+           and grader.ssh_keygen_sha256 == enrollment.ssh_keygen_sha256)
+
+    def snapshots():
+        try:
+            return tuple(read(path, limit) for path, limit in zip(paths, limits, strict=True))
+        except FileNotFoundError:
+            raise ValueError("TRAINING_PRIVATE_PILOT_INCOMPLETE") from None
+
+    from .training_private_plan import parse_training_private_plan, private_plan_manifest_digests
+
+    revalidate_owner()
+    observed = snapshots()
+    _check(observed[0] == raw_plan and sha256(observed[1]).hexdigest() == enrollment.public_signer_sha256
+           and sha256(observed[2]).hexdigest() == grader.allowed_signers_sha256)
+    plan = parse_training_private_plan(raw_plan)
+    manifests = private_plan_manifest_digests(raw_plan, launch, grader)
+    with windows_training_verifier_custody(enrollment.ssh_keygen, enrollment.ssh_keygen_sha256) as pinned:
+        _check(pinned == enrollment.ssh_keygen)
+        revalidate_owner()
+        _check(snapshots() == observed)
+        verify_training_admission(observed[3], enrollment, launch, manifests, grader, now=now())
+        revalidate_owner()
+        _check(snapshots() == observed)
+    revalidate_owner()
+    _check(snapshots() == observed)
+    revalidate_owner()
+    return TrainingOwnerLocalInputs(plan, enrollment, grader, observed[3], manifests,
+                                   sha256(raw_plan).hexdigest())
 
 
 def _native_no_delete_supported() -> bool:
@@ -163,6 +233,20 @@ def _set_pinned_pause(*, config, repository_root, sid, paused, expected_paused, 
             raise
 
 
+def _verify_current_admission(grant, enrollment, launch, manifests, grader, *, now):
+    _check(type(enrollment) is TrainingOwnerEnrollment)
+    with windows_training_verifier_custody(enrollment.ssh_keygen, enrollment.ssh_keygen_sha256) as pinned:
+        _check(pinned == enrollment.ssh_keygen)
+        verify_training_admission(grant, enrollment, launch, manifests, grader, now=now())
+
+
+def _verify_current_grade(body, signature, authority):
+    _check(type(authority) is TrainingGradeAuthority)
+    with windows_training_verifier_custody(authority.ssh_keygen, authority.ssh_keygen_sha256) as pinned:
+        _check(pinned == authority.ssh_keygen)
+        _verify_grader(body, signature, authority)
+
+
 def set_owner_training_paused(
     *, config: Path, repository_root: Path, launch: TrainingLaunchBinding,
     enrollment: TrainingOwnerEnrollment, grader: TrainingGradeAuthority,
@@ -176,7 +260,7 @@ def set_owner_training_paused(
 
     def revalidate():
         revalidate_owner()
-        verify_training_admission(grant, enrollment, launch, manifests, grader, now=now())
+        _verify_current_admission(grant, enrollment, launch, manifests, grader, now=now)
 
     return _set_pinned_pause(config=config, repository_root=repository_root,
                              sid=launch.windows_sid, paused=paused, expected_paused=expected_paused,
@@ -209,7 +293,7 @@ def read_owner_training_started(
             raise ValueError("TRAINING_PRIVATE_START_READ_UNVERIFIED") from None
         same_file()
         revalidate_owner()
-        verify_training_admission(grant, enrollment, launch, manifests, grader, now=now())
+        _verify_current_admission(grant, enrollment, launch, manifests, grader, now=now)
         same_file()
         return started
 
@@ -274,7 +358,7 @@ def read_owner_training_completion(
            and type(offer.message) is str and offer.message.isascii() and 0 < len(offer.message) <= 8192
            and offer.turn.matches_request(offer.message))
     revalidate_owner()
-    verify_training_admission(grant, enrollment, launch, manifests, grader, now=now())
+    _verify_current_admission(grant, enrollment, launch, manifests, grader, now=now)
     with _owner_ledger(config, repository_root, launch.windows_sid) as (ledger, same_file):
         same_file()
         row = ledger.native_custody(offer.turn.round_id)
@@ -303,7 +387,7 @@ def read_owner_training_completion(
                 shape(artifact, "artifact_ref sha256")
                 _check(artifact["artifact_ref"] == ref and _hex(artifact["sha256"]))
             _receipt_window(body, offer.not_before, resume=False)
-            _verify_grader(body, envelope["signature_b64"], grader)
+            _verify_current_grade(body, envelope["signature_b64"], grader)
             arm_bytes = tuple(_owned_bytes(location / name, repository_root, launch.windows_sid, _ARM_LIMIT)
                               for name in _ARMS)
             _check(tuple(sha256(data).hexdigest() for data in arm_bytes)
@@ -313,7 +397,7 @@ def read_owner_training_completion(
             _check(ledger.native_custody(offer.turn.round_id) == row
                    and _owned_bytes(receipt, repository_root, launch.windows_sid, _MAX_WIRE) == raw)
             same_file()
-            verify_training_admission(grant, enrollment, launch, manifests, grader, now=now())
+            _verify_current_admission(grant, enrollment, launch, manifests, grader, now=now)
             _receipt_window(body, offer.not_before, resume=False)
             return _TrainingGradeInput(offer.turn.round_id, raw, arm_bytes)
         except FileNotFoundError:

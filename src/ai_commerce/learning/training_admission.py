@@ -39,14 +39,21 @@ class TrainingLaunchBinding:
     dot_target_sha256: str
 
 
-def verify_training_admission(
-    raw: bytes, enrollment: TrainingOwnerEnrollment, launch: TrainingLaunchBinding,
-    manifests: tuple[str, str], grader: TrainingGradeAuthority, *, now: int,
-) -> None:
-    """Check exact grant and dependencies; no reserve, token minting, or effects."""
+def prepare_training_admission_body(
+    enrollment: TrainingOwnerEnrollment, launch: TrainingLaunchBinding,
+    manifests: tuple[str, str], grader: TrainingGradeAuthority, *,
+    issued_at: int, expires_at: int, now: int,
+) -> dict:
+    """Create an unsigned proposal from protected caller-supplied bindings.
+
+    This is not a grant or a Start. It performs no file access, signing,
+    enrollment, native operation, or mutation. Only a separately authenticated
+    owner may sign this exact body, and the usual verifier still checks the
+    enrolled public pins and actual signature before any effect.
+    """
     try:
         if not (
-            type(raw) is bytes and type(enrollment) is TrainingOwnerEnrollment
+            type(enrollment) is TrainingOwnerEnrollment
             and type(launch) is TrainingLaunchBinding and type(grader) is TrainingGradeAuthority
             and grader.principal == enrollment.independent_grader_principal
             and grader.allowed_signers_sha256 == enrollment.independent_grader_policy_sha256
@@ -65,29 +72,47 @@ def verify_training_admission(
             and re.fullmatch(r"training-owner-[a-z0-9-]{1,48}", enrollment.owner_principal)
             and type(enrollment.independent_grader_principal) is str
             and re.fullmatch(r"training-grader-[a-z0-9-]{1,48}", enrollment.independent_grader_principal)
+            and _hex(enrollment.public_signer_sha256)
             and _hex(enrollment.independent_grader_policy_sha256)
             and enrollment.public_signer_sha256 != enrollment.independent_grader_policy_sha256
         ):
             raise ValueError
-        envelope = decode(raw, 24576)
-        shape(envelope, "body signature_b64")
-        body = envelope["body"]
-        shape(body, "schema owner_principal issued_at expires_at binding")
-        if not (
-            raw == canonical(envelope) and body["schema"] == _SCHEMA
-            and body["owner_principal"] == enrollment.owner_principal
-            and type(now) is int and type(body["issued_at"]) is int and type(body["expires_at"]) is int
-            and 0 <= body["issued_at"] <= now < body["expires_at"]
-            and body["expires_at"] - body["issued_at"] <= 3600
-            and canonical(body["binding"]) == canonical({
+        if not (type(now) is int and type(issued_at) is int and type(expires_at) is int
+                and 0 <= issued_at <= now < expires_at and expires_at - issued_at <= 3600):
+            raise ValueError
+        return {
+            "schema": _SCHEMA, "owner_principal": enrollment.owner_principal,
+            "issued_at": issued_at, "expires_at": expires_at,
+            "binding": {
                 "source_sha": launch.source_sha, "launch_instance": launch.launch_instance,
                 "windows_sid": launch.windows_sid, "account_id": launch.account_id,
                 "route_id": "decision-project", "route_generation": launch.route_generation,
                 "dot_target_sha256": launch.dot_target_sha256, "manifests": list(manifests),
                 "grader_principal": enrollment.independent_grader_principal,
                 "grader_policy_sha256": enrollment.independent_grader_policy_sha256,
-            })
-        ):
+            },
+        }
+    except (ValueError, TypeError, KeyError):
+        raise ValueError("TRAINING_ADMISSION_UNVERIFIED") from None
+
+
+def verify_training_admission(
+    raw: bytes, enrollment: TrainingOwnerEnrollment, launch: TrainingLaunchBinding,
+    manifests: tuple[str, str], grader: TrainingGradeAuthority, *, now: int,
+) -> None:
+    """Check exact grant and dependencies; no reserve, token minting, or effects."""
+    try:
+        if type(raw) is not bytes:
+            raise ValueError
+        envelope = decode(raw, 24576)
+        shape(envelope, "body signature_b64")
+        body = envelope["body"]
+        shape(body, "schema owner_principal issued_at expires_at binding")
+        expected = prepare_training_admission_body(
+            enrollment, launch, manifests, grader, issued_at=body["issued_at"],
+            expires_at=body["expires_at"], now=now,
+        )
+        if raw != canonical(envelope) or canonical(body) != canonical(expected):
             raise ValueError
         public = _pinned_file(enrollment.public_signer, enrollment.public_signer_sha256, 8192)
         grader_public = _pinned_file(grader.allowed_signers, grader.allowed_signers_sha256, 8192)
