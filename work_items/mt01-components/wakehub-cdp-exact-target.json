@@ -1,0 +1,29 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "wakehub-cdp-exact-target",
+  "sources": [
+    "src/ai_commerce/wakehub_cdp/cdp_exact_target.py",
+    "src/ai_commerce/wakehub_cdp/cdp_exact_dot.py",
+    "src/ai_commerce/wakehub_cdp/cdp_exact_dot_effect.py"
+  ],
+  "tests": [
+    "tests/test_cdp_exact_target.py",
+    "tests/test_cdp_exact_dot.py",
+    "tests/test_cdp_exact_dot_effect.py",
+    "tests/test_wakehub_exact_dot_runner.py",
+    "tests/test_wakehub_cdp_target_pins.py",
+    "tests/test_wakehub_exact_chromium.py"
+  ],
+  "acs": [
+    "WAKEHUB.cdp-exact-target-transport",
+    "WAKEHUB.cdp-exact-dot-readonly",
+    "WAKEHUB.cdp-exact-dot-native-single-send",
+    "WAKEHUB.cdp-exact-dot-journal-reconciliation",
+    "WAKEHUB.cdp-exact-chromium-disposable-control"
+  ],
+  "consumers": [
+    "src/ai_commerce/wakehub_runtime/runner.py",
+    "src/ai_commerce/remote/cdp_doorbell.py"
+  ],
+  "contracts": []
+}

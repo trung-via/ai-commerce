@@ -10170,6 +10170,11 @@ class _ProjectReservation:
     a03_account_sha256: str | None = None
     a03_room_anchor_sha256: str | None = None
     a03_native_run_sha256: str | None = None
+    a10_virgin_continuation_sha256: str | None = None
+    cdp_target_id: str | None = None
+    cdp_context_id: str | None = None
+    cdp_frame_id: str | None = None
+    cdp_loader_id: str | None = None
 
     def __post_init__(self) -> None:
         _require(type(self.selection) is ProjectSelection and type(self.opening) is bool
@@ -10180,6 +10185,27 @@ class _ProjectReservation:
                      and type(self.browser) is tuple and len(self.browser) == 3
                      and _chrome_digest(self.browser[0]) and _chrome_digest(self.browser[1])
                      and type(self.browser[2]) is int and self.browser[2] > 0,
+                     "PROJECT_RESERVATION_INVALID")
+        pair = (self.cdp_target_id, self.cdp_context_id)
+        if any(value is not None for value in pair):
+            _require(all(type(value) is str and re.fullmatch(r"[A-Fa-f0-9]{32}", value)
+                         for value in pair)
+                     and self.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+                     and self._withdrawn_scope is None
+                     and (self.opening or self.document is not None)
+                     and self.browser is not None,
+                     "PROJECT_RESERVATION_INVALID")
+        frame = (self.cdp_frame_id, self.cdp_loader_id)
+        if any(value is not None for value in frame):
+            _require(all(type(value) is str and re.fullmatch(r"[0-9A-Fa-f]{32}", value)
+                         for value in frame)
+                     and self.cdp_target_id is not None and self.cdp_context_id is not None
+                     and _chrome_digest(self.document),
+                     "PROJECT_RESERVATION_INVALID")
+        if self.a10_virgin_continuation_sha256 is not None:
+            _require(_chrome_digest(self.a10_virgin_continuation_sha256)
+                     and self.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+                     and self.payload_sha256 is not None and self._withdrawn_scope is None,
                      "PROJECT_RESERVATION_INVALID")
         final = self.phase == "UI_TURN_OBSERVED"
         if self.delivery_reason is not None:
@@ -10285,6 +10311,12 @@ class _ProjectReservation:
             del fields["a03_account_sha256"]
         if self.a03_room_anchor_sha256 is None:
             del fields["a03_room_anchor_sha256"], fields["a03_native_run_sha256"]
+        if self.a10_virgin_continuation_sha256 is None:
+            del fields["a10_virgin_continuation_sha256"]
+        if self.cdp_target_id is None:
+            del fields["cdp_target_id"], fields["cdp_context_id"]
+        if self.cdp_frame_id is None:
+            del fields["cdp_frame_id"], fields["cdp_loader_id"]
         fields["selection"] = self.selection.identity()
         if withdrawn is not None:
             fields["selection"].update(zip(("theme_account_id", "theme_chrome_config_sha256"), withdrawn))
@@ -12765,6 +12797,7 @@ def _reconcile_committed_a10_research_reservation(
             chat_url=corr["chat_url"],
             turn_ref=corr["turn_ref"],
             user_turn_ref=None,
+            delivery_reason=None if saved.a10_virgin_continuation_sha256 else saved.delivery_reason,
         ),
     )
     return Result("BRAIN_CORRELATED", code, _A10_RESEARCH_EVIDENCE, replayed=True)
@@ -13258,7 +13291,12 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                         saved.a03_observation_sha256 is not None or health.code == "CHROME_OWNED"
                         for _, saved in a03_reservations(db, through)
                     )
-                    if not has_pulse_work and not has_a10_work and not has_a03_work:
+                    has_a10_virgin = (
+                        a10_research_configured and has_wakes and fresh_tab_custody
+                        and health.code == "CHROME_OWNED"
+                        and _a10_virgin_candidate(db, registration, runtime, selection, through) is not None
+                    )
+                    if not has_pulse_work and not has_a10_work and not has_a03_work and not has_a10_virgin:
                         return waiting
                 else:
                     idle = waiting
@@ -13427,6 +13465,20 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 eligible.append((frozen, saved))
             else:
                 a03_pending = a03_pending or Result("HOLD", env_hold, "LOCAL_PRODUCTION")
+
+        a10_virgin = None
+        if (not has_dot_candidate and a10_research_configured and has_wakes and fresh_tab_custody
+                and health.code == "CHROME_OWNED" and not launch and cutover is None):
+            env_url, env_hold = read_dot_env()
+            if env_hold is None and env_url is not None:
+                candidate = _a10_virgin_candidate(db, registration, runtime, selection, through)
+                if candidate is not None:
+                    packet, saved, demand = candidate
+                    if source_eligible(demand, allow_resolve=False):
+                        a10_virgin = candidate
+                        has_dot_candidate = True
+                        dot_a10_demands[packet.decision_id] = demand
+                        eligible.append((packet, saved))
 
         for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
                                                        project_only=registration.project_only):
@@ -13605,7 +13657,7 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
 
         for frozen, saved in a03_reconcile:
             reconciled = _reconcile_project_a03_brain(txn, adapter, runtime, frozen, saved, guard,
-                                                      native_chrome=chrome)
+                                                      native_chrome=chrome, browser=browser)
             if reconciled.status == "BRAIN_CORRELATED":
                 return reconciled
             a03_pending = a03_pending or reconciled
@@ -13647,6 +13699,15 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                     if dot_hold is None:
                         dot_hold = outcome
                     continue
+                return outcome
+            if (a10_virgin is not None and saved is not None
+                    and (packet, saved) == a10_virgin[:2]):
+                outcome, admitted = _deliver_dot_a10_research_wake(
+                    txn, adapter, selection, packet, a10_virgin[2], guard,
+                    browser, has_wakes, unavailable, dot_url=dot_env_url, runtime=runtime,
+                    resume_a10_virgin_cdp=saved, **options,
+                )
+                # The exact virgin recovery must not fall through to generic delivery.
                 return outcome
             if saved is None and packet.decision_id in dot_a10_demands:
                 outcome, admitted = _deliver_dot_a10_research_wake(
@@ -13747,6 +13808,44 @@ def _verify_a03_reservation_observation_transition(packet: ContinuityPacket, pri
              "PROJECT_RESERVATION_INVALID")
 
 
+def _verify_project_wake_cdp_target_transition(
+    prior: _ProjectReservation | None, saved: _ProjectReservation,
+) -> None:
+    """Pin one exact created target/context pair before blank-document observation."""
+    current = (saved.cdp_target_id, saved.cdp_context_id)
+    previous = (None, None) if prior is None else (prior.cdp_target_id, prior.cdp_context_id)
+    frame = (saved.cdp_frame_id, saved.cdp_loader_id)
+    old_frame = (None, None) if prior is None else (prior.cdp_frame_id, prior.cdp_loader_id)
+    if current == previous:
+        if old_frame != (None, None):
+            _require(frame == old_frame and saved.document == prior.document,
+                     "PROJECT_RESERVATION_INVALID")
+        elif frame != (None, None) or (prior is not None and all(previous)
+                                        and prior.document is None and saved.document is not None):
+            _require(prior is not None and all(previous) and all(frame)
+                     and prior.phase == saved.phase == "PRE_SEND" and prior.opening and saved.opening
+                     and prior.document is None and _chrome_digest(saved.document)
+                     and not prior.native_staging and not saved.native_staging
+                     and not prior.prior_refs and not saved.prior_refs
+                     and prior.turn_ref is None and saved.turn_ref is None
+                     and prior.user_turn_ref is None and saved.user_turn_ref is None
+                     and replace(saved, document=None, cdp_frame_id=None, cdp_loader_id=None) == prior,
+                     "PROJECT_RESERVATION_INVALID")
+        return
+    _require(prior is not None and previous == (None, None) and all(current)
+             and prior.phase == saved.phase == "PRE_SEND"
+             and prior.opening and saved.opening and prior.document is None and saved.document is None
+             and not prior.native_staging and not saved.native_staging
+             and not prior.prior_refs and not saved.prior_refs
+             and prior.turn_ref is None and saved.turn_ref is None
+             and prior.user_turn_ref is None and saved.user_turn_ref is None
+             and prior._withdrawn_scope is None and saved._withdrawn_scope is None
+             and prior.browser == saved.browser and prior.browser is not None
+             and prior.payload_sha256 == saved.payload_sha256 and prior.selection == saved.selection
+             and replace(saved, cdp_target_id=None, cdp_context_id=None) == prior,
+             "PROJECT_RESERVATION_INVALID")
+
+
 def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved: _ProjectReservation, *,
                         start: bool = False, create_table: bool = False) -> None:
     chat_id = saved.selection.chat_id(saved.chat_url)
@@ -13755,6 +13854,8 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
                  and saved.chat_url is None and chat_id is None, "PROJECT_RESERVATION_INVALID")
     with txn.execution_write(continuity=start) as db:
         if start:
+            _require(saved.a10_virgin_continuation_sha256 is None, "PROJECT_RESERVATION_INVALID")
+            _verify_project_wake_cdp_target_transition(None, saved)
             _verify_a03_reservation_observation_transition(packet, None, saved)
             txn.journal._save_continuity_packet(db, packet)
             if create_table:
@@ -13769,6 +13870,9 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
             _require(existing is not None, "PROJECT_RESERVATION_INVALID")
             prior = _ProjectReservation.read(existing[1], existing[0])
             _require(prior.dot_target_sha256 == saved.dot_target_sha256, "PROJECT_RESERVATION_INVALID")
+            _require(prior.a10_virgin_continuation_sha256 == saved.a10_virgin_continuation_sha256,
+                     "PROJECT_RESERVATION_INVALID")
+            _verify_project_wake_cdp_target_transition(prior, saved)
             _verify_a03_reservation_observation_transition(packet, prior, saved)
             if prior.user_turn_ref is not None:
                 if saved.phase == "UI_TURN_OBSERVED":
@@ -13786,6 +13890,136 @@ def _write_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, saved
                                  "AND (chat_id IS NULL OR chat_id=?) AND record=?",
                                  (chat_id, saved.record(), packet.decision_id, packet.packet_id, chat_id, existing[1]))
             _require(changed.rowcount == 1, "PROJECT_RESERVATION_INVALID")
+
+
+def _a10_virgin_cdp_hold(saved: _ProjectReservation) -> bool:
+    """A previously bound Dot reservation with no possible browser send effect."""
+    return (
+        saved.phase == "PRE_SEND"
+        and saved.delivery_reason == ("HOLD", "PROJECT_CDP_UNAVAILABLE")
+        and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+        and _chrome_digest(saved.payload_sha256)
+        and saved.a10_virgin_continuation_sha256 is None
+        and saved.cdp_target_id is None and saved.cdp_context_id is None
+        and saved.cdp_frame_id is None and saved.cdp_loader_id is None
+        and saved._withdrawn_scope is None and not saved.opening and not saved.native_staging
+        and saved.chat_url is None and saved.document is None and saved.browser is None
+        and not saved.prior_refs and saved.turn_ref is None and saved.user_turn_ref is None
+        and saved.a03_observation_sha256 is None and saved.a03_account_sha256 is None
+        and saved.a03_room_anchor_sha256 is None and saved.a03_native_run_sha256 is None
+    )
+
+
+def _latest_scope_a10_registration(runtime: _RuntimeConfig) -> str | None:
+    """Select only the latest immutable registration under this owner scope."""
+    from ai_commerce.analytics.files import local_path as analytics_local_path
+
+    scope = runtime.raw.get(_PRODUCTION_RESEARCH_CONFIG)
+    if type(scope) is not dict:
+        return None
+    try:
+        owner = ProductionPipelineOrchestrator(state_dir=scope["state_dir"])
+        with owner._read_database() as source:
+            registered, accepted = owner._validate_a10_research_journal_rows(source)
+            rows = source.execute(
+                "SELECT key FROM journal WHERE kind=? ORDER BY seq DESC",
+                ("A10ResearchRequestRegistered.v1",),
+            )
+            for (key,) in rows:
+                reg = registered.get(key)
+                if (reg is not None and reg["authorization_ref"] == scope["authorization_ref"]
+                        and analytics_local_path(reg["a10_state_dir"]) == analytics_local_path(scope["a10_state_dir"])):
+                    return key if key not in accepted else None
+    except (OrchestrationError, sqlite3.DatabaseError, OSError, KeyError, ValueError):
+        return None
+    return None
+
+
+def _a10_virgin_candidate(db, registration, runtime, selection, through):
+    """Return at most one newest, unaccepted, exact owner-scoped virgin Dot reservation."""
+    key = _latest_scope_a10_registration(runtime)
+    if key is None or not registration.project_only or not selection.direct_project:
+        return None
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    revision = f"{_project_a10_research_scope(registration, scope)}:{key}"
+    rows = db.execute(
+        "SELECT d.decision_id,w.packet_id,w.chat_id,w.record FROM decision_demands d "
+        "JOIN project_wakes w USING(decision_id) WHERE (? IS NULL OR d.rowid > ?) "
+        "AND json_extract(d.contract,'$.obligation')=? AND json_extract(d.contract,'$.revision')=?",
+        (through, through, _A10_RESEARCH_OBLIGATION, revision),
+    ).fetchmany(2)
+    if len(rows) != 1:
+        return None
+    decision_id, packet_id, chat_id, raw = rows[0]
+    saved = _ProjectReservation.read(raw, chat_id)
+    if saved.selection != selection or not _a10_virgin_cdp_hold(saved):
+        return None
+    packet = Journal._read_continuity_packet(db, packet_id)
+    if packet is None or packet.decision_id != decision_id or not _is_a10_research_project_packet(packet):
+        return None
+    demand = Journal._read_decision_demand(db, decision_id)
+    if (demand is None or demand.revision != revision
+            or Journal._current_decision_revision(db, demand.obligation_key) != demand.decision_id
+            or _frozen_project_notification_kind(demand, packet) != "production"):
+        return None
+    preview = _project_wake_preview(db, registration, packet)
+    if not _a10_research_packet_matches_current_scope(db, registration, runtime, packet, preview):
+        return None
+    return packet, saved, demand
+
+
+def _consume_a10_virgin_cdp_continuation(
+    txn: _SQLiteTransaction, runtime: _RuntimeConfig, packet: ContinuityPacket,
+    demand: DecisionDemand, original: _ProjectReservation, request: _ProjectDoorbell,
+    *, expected_scope: tuple[str, ...],
+) -> _ProjectReservation:
+    """CAS an already owner-authorized attempt before any CDP attachment.
+
+    The protected caller supplies a verified exact scope from owner authority,
+    never from the Wake payload alone. No native scheduling is enabled here.
+    """
+    registration = txn.registration
+    preview = _project_wake_preview(txn.connection, registration, packet)
+    decision = Journal._read_decision_demand(txn.connection, packet.decision_id)
+    _require(registration.project_only and original.selection.direct_project
+             and preview is not None
+             and _latest_scope_a10_registration(runtime) == preview["request_sha256"]
+             and _decode_unique(packet.context).get("registration_sha256") == digest(asdict(registration))
+             and _current_project_a10_research_demand(txn, runtime, demand)
+             and _a10_virgin_cdp_hold(original)
+             and decision == demand and _is_a10_research_project_packet(packet)
+             and _frozen_project_notification_kind(demand, packet) == "production"
+             and Journal._current_decision_revision(txn.connection, demand.obligation_key) == demand.decision_id
+             and _project_packet(txn, demand) == packet
+             and preview is not None
+             and _a10_research_packet_matches_current_scope(txn.connection, registration, runtime, packet, preview),
+             "PROJECT_RESERVATION_SCOPE_CHANGED")
+    demand_row = txn.connection.execute("SELECT rowid FROM decision_demands WHERE decision_id=?",
+                                        (packet.decision_id,)).fetchone()
+    through = _saved_standing_cursor(txn.connection).get("clear", {}).get("through")
+    _require(demand_row is not None and (through is None or demand_row[0] > through)
+             and request.selection == original.selection
+             and request.event_key == _ProjectReservation.id_for(packet, original.selection)
+             and request.binding == replace(registration.binding, chat_url=original.selection.project_url)
+             and bytes_digest(request.canonical_bytes) == original.payload_sha256,
+             "PROJECT_RESERVATION_SCOPE_CHANGED")
+    scope = (preview["job_id"], preview["request_sha256"], preview["source_sha"],
+             packet.decision_id, packet.packet_id, request.event_key, original.payload_sha256,
+             original.dot_target_sha256, digest(asdict(registration)))
+    _require(type(expected_scope) is tuple and expected_scope == scope, "PROJECT_RESERVATION_SCOPE_CHANGED")
+    updated = replace(original, a10_virgin_continuation_sha256=digest([
+        "A10VirginCDPContinuation.v1", list(original.delivery_reason), *scope,
+    ]))
+    # Keep the original HOLD reason and all custody flags until the previously
+    # untouched send lane can advance them using its normal protected writes.
+    with txn.execution_write() as db:
+        result = db.execute(
+            "UPDATE project_wakes SET record=? WHERE decision_id=? AND packet_id=? "
+            "AND chat_id IS NULL AND record=?",
+            (updated.record(), packet.decision_id, packet.packet_id, original.record()),
+        )
+        _require(result.rowcount == 1, "PROJECT_RESERVATION_INVALID")
+    return updated
 
 
 def _read_pinned_a03_turn(txn: _SQLiteTransaction, packet: ContinuityPacket) -> _ProjectReservation:
@@ -14128,7 +14362,8 @@ def _complete_project_wake(txn: _SQLiteTransaction, packet: ContinuityPacket, sa
             )
             _write_project_wake(
                 txn, packet,
-                replace(saved, phase="UI_TURN_OBSERVED", turn_ref=observed.turn_ref, user_turn_ref=None),
+                replace(saved, phase="UI_TURN_OBSERVED", turn_ref=observed.turn_ref, user_turn_ref=None,
+                        delivery_reason=None if saved.a10_virgin_continuation_sha256 else saved.delivery_reason),
             )
             return
         _require(
@@ -14834,6 +15069,434 @@ def _deliver_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbellA
                       _safe_code(exc, "PROJECT_SEND_UNVERIFIED"), evidence, replayed=replayed)
 
 
+async def _exact_dot_sample_result(sample, document, user_ref, *, saved, reply_binding,
+                                   account_id, a03_expected=None, room_scope=None,
+                                   success_code=_UI_TURN_OBSERVED, persist_ref=None):
+    """Use the legacy exact sample parser/issuer, not a second acceptance path."""
+    from asyncio import sleep
+    sample_args = dict(request_sha=reply_binding[0], reservation_id=reply_binding[1])
+    prefix = "A03_BRAIN_DOT" if a03_expected is not None else "A10_RESEARCH"
+    if a03_expected is not None:
+        sample_args["a03_max"] = cdp_doorbell._A03_BRAIN_DOT_MAX_BYTES
+
+    async def one(pin):
+        raw = await sample(document, user_ref=pin, **sample_args)
+        return cdp_doorbell._parse_dot_final_sample(
+            raw, prior_refs=saved.prior_refs, user_ref_pin=pin, response_prefix=prefix,
+            reply_binding=reply_binding, a03_brain_return=a03_expected,
+        )
+
+    _require(user_ref is not None or (success_code == _UI_TURN_RECONCILED and callable(persist_ref)),
+             "PROJECT_USER_TURN_UNVERIFIED")
+    kind, first, seen = await one(user_ref)
+    pin = user_ref or seen
+    if pin is None or (user_ref is not None and seen != user_ref):
+        return cdp_doorbell.LocalUISendResult(first if type(first) is str and _valid_result_code(first)
+                                             else prefix + "_RESPONSE_PENDING", staged=True,
+                                             turn_ref=user_ref)
+    await sleep(cdp_doorbell._PROJECT_POLL_SECONDS)
+    kind2, second, seen2 = await one(pin)
+    if user_ref is None and seen2 == pin:
+        # Only two matching original-document samples can establish a lost USER.
+        persist_ref(pin)
+        user_ref = pin
+    if kind != "COMPLETE" or kind2 != "COMPLETE" or seen2 != pin:
+        detail = second if kind2 == "TERMINAL" else first
+        return cdp_doorbell.LocalUISendResult(
+            detail if type(detail) is str and _valid_result_code(detail) else prefix + "_RESPONSE_PENDING",
+            staged=True, turn_ref=user_ref)
+    _require(user_ref == pin and first == second, prefix + "_RESPONSE_UNSTABLE")
+    return cdp_doorbell._issue_dot_final_observation(
+        first, second, reply_binding=reply_binding, reserved_payload_sha256=saved.payload_sha256,
+        dot_sha256=saved.dot_target_sha256, account_id=account_id, document=saved.document,
+        obs_doc=document.document, recovered_by_turn_ref=False, success_code=success_code,
+        possible_send=True, a03_brain_return=a03_expected,
+        room_anchor_sha256=None if room_scope is None else room_scope.anchor.commitment,
+    )
+
+def _exact_dot_saved(txn, packet):
+    row = txn.connection.execute(
+        "SELECT chat_id, record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+        (packet.decision_id, packet.packet_id),
+    ).fetchone()
+    _require(row is not None, "PROJECT_RESERVATION_INVALID")
+    return _ProjectReservation.read(row[1], row[0])
+
+
+async def _exact_dot_original_user(driver, document, saved):
+    from asyncio import sleep, timeout
+    candidate = previous = None
+    async with timeout(cdp_doorbell._PROJECT_USER_OBSERVE_SECONDS):
+        while True:
+            raw = await driver.prove_user(document, saved.prior_refs)
+            if raw == "AMBIGUOUS DOT TURN":
+                raise RuntimeHold("PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+            if (type(raw) is str and cdp_doorbell._UI_TURN_REF.fullmatch(raw)
+                    and not cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(raw) and raw not in saved.prior_refs):
+                _require(candidate is None or candidate == raw, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+                candidate = raw
+                if raw == previous:
+                    return raw
+                previous = raw
+            else:
+                previous = None
+            await sleep(cdp_doorbell._PROJECT_POLL_SECONDS)
+
+
+def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, dot_url, *,
+                             guard, guard_connected, close_guard, evidence, account_id=None,
+                             a10_preview=None, runtime=None, a03_expected=None, room_scope=None,
+                             read_current_room=None, diagnostic=None):
+    """Route an otherwise eligible fresh explicit owner Dot through exact CDP."""
+    from asyncio import CancelledError, get_running_loop, run, sleep, timeout
+    from contextlib import AsyncExitStack
+    from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import open_native_dot_driver
+
+    _require(saved.phase == "PRE_SEND" and not saved.opening and saved.document is None
+             and saved.cdp_target_id is None and saved.cdp_context_id is None
+             and saved.cdp_frame_id is None and saved.cdp_loader_id is None
+             and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+             and saved.payload_sha256 == bytes_digest(request.canonical_bytes),
+             "PROJECT_RESERVATION_INVALID")
+    initial = saved
+    possible_click = reserve_attempted = False
+    terminal = None
+    preflight_cleanup = False
+    definite_no_insert = False
+    evidence_code = "PROJECT_CDP_UNAVAILABLE"
+
+    def latest():
+        current = _exact_dot_saved(txn, packet)
+        _require((current.selection, current.payload_sha256, current.dot_target_sha256)
+                 == (initial.selection, initial.payload_sha256, initial.dot_target_sha256),
+                 "PROJECT_RESERVATION_SCOPE_CHANGED")
+        return current
+
+    def update(**changes):
+        nonlocal saved
+        _require(latest() == saved, "PROJECT_RESERVATION_SCOPE_CHANGED")
+        updated = replace(saved, **changes)
+        _write_project_wake(txn, packet, updated)
+        saved = updated
+
+    def guarded():
+        (guard_connected or guard)()
+        env_url, hold = _read_dot_target_env()
+        _require(hold is None and env_url == dot_url, hold or "DOT_TARGET_DIGEST_MISMATCH")
+        _require(latest() == saved, "PROJECT_RESERVATION_SCOPE_CHANGED")
+        return browser[1]
+
+    def opening():
+        return guarded() == browser[1] and saved.phase == "PRE_SEND" and saved.opening and saved.browser == browser
+
+    def staging(doc, refs):
+        return (opening() and saved.native_staging and (saved.document, saved.prior_refs) == (doc, refs))
+
+    def sending(doc, refs):
+        return (guarded() == browser[1] and saved.phase == "SEND_RESERVED" and saved.opening
+                and saved.browser == browser and saved.native_staging
+                and (saved.document, saved.prior_refs) == (doc, refs))
+
+    def cleanup(doc):
+        if not close_guard() or guarded() != browser[1] or saved.document != doc:
+            return False
+        if preflight_cleanup:
+            return (saved.phase == "PRE_SEND" and (not saved.native_staging or definite_no_insert)
+                    and not reserve_attempted and not possible_click)
+        return (saved.phase == "UI_TURN_OBSERVED" and a03_expected is None and terminal is not None
+                and terminal.status in ("BRAIN_CORRELATED", "UI_TURN_OBSERVED"))
+
+    def remember_owned(token):
+        _require(opening() and token.document is None and saved.cdp_target_id is None
+                 and saved.cdp_context_id is None, "TARGET_PAGE_CHANGED")
+        update(cdp_target_id=token.target_id, cdp_context_id=token.context_id)
+
+    async def read_a10(document, user_ref, sample):
+        return await _exact_dot_sample_result(
+            sample, document, user_ref, saved=saved,
+            reply_binding=(a10_preview["request_sha256"], request.event_key), account_id=account_id,
+        )
+
+    async def deliver():
+        nonlocal possible_click, reserve_attempted, terminal, saved, evidence_code, preflight_cleanup, definite_no_insert
+        doc = driver = None
+        async with AsyncExitStack() as connection:
+            try:
+                with _project_wake_timing(request.event_key, "PREFLIGHT", diagnostic) as (note, finish):
+                    try:
+                        guard()
+                        note("T02_CDP_CONNECT_BEGIN")
+                        driver = await connection.enter_async_context(open_native_dot_driver(
+                            generation=browser[1], revalidate=guarded, url=dot_url,
+                            target_sha256=saved.dot_target_sha256, message=request.canonical_bytes.decode("ascii"),
+                            payload_sha256=saved.payload_sha256, opening=opening, staging=staging, sending=sending,
+                            cleanup=cleanup, account_id=account_id, room_scope=room_scope,
+                            revalidate_room=read_current_room, read_a10=read_a10 if a10_preview is not None else None,
+                        ))
+                        note("T02_CDP_CONNECTED")
+                        update(opening=True, browser=browser)
+                        note("T03_OPENING_RESERVED")
+                        _require(opening(), "PROJECT_RESERVATION_SCOPE_CHANGED")
+                        note("T03_PRE_OPEN_GUARD_OK")
+                        blank = await driver.create_owned_blank(remember_owned)
+                        note("T03_FRESH_TAB")
+                        note("T04_NAVIGATION_BEGIN")
+                        doc = await driver.navigate_owned_dot(blank)
+                        note("T04_NAVIGATION_RETURNED")
+                        _require((doc.target_id, doc.context_id) == (saved.cdp_target_id, saved.cdp_context_id)
+                                 and _chrome_digest(doc.document) and doc.document not in documents, "TARGET_PAGE_CHANGED")
+                        update(document=doc.document, cdp_frame_id=doc.frame_id, cdp_loader_id=doc.loader_id)
+                        try:
+                            async with timeout(cdp_doorbell._PROJECT_READY_SECONDS):
+                                first = await driver.snapshot_refs(doc)
+                                while first == "SURFACE_UNPROVEN":
+                                    await sleep(cdp_doorbell._PROJECT_POLL_SECONDS)
+                                    first = await driver.snapshot_refs(doc)
+                        except TimeoutError:
+                            raise RuntimeHold("PROJECT_SURFACE_UNVERIFIED") from None
+                        second = await driver.snapshot_refs(doc)
+                        for sample in (first, second):
+                            _require(type(sample) is tuple and len(sample) <= 8192
+                                     and all(type(ref) is str and cdp_doorbell._UI_TURN_REF.fullmatch(ref)
+                                             and not cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(ref) for ref in sample)
+                                     and len(set(sample)) == len(sample),
+                                     sample if type(sample) is str and _valid_result_code(sample)
+                                     else "DOT_INVENTORY_PREFLIGHT_INVALID")
+                        refs = tuple(sorted(set(first).union(second)))
+                        _require(len(refs) <= 8192, "DOT_INVENTORY_RECHECK_INVALID")
+                        note("T05_COMPOSER_READY")
+                        finish("READY")
+                    except Exception as exc:
+                        code = _safe_code(exc, "PROJECT_CDP_UNAVAILABLE")
+                        finish(code if code in _PROJECT_PREFLIGHT_HOLDS else "HOLD")
+                        raise
+                with _project_wake_timing(request.event_key, "NATIVE_SEND", diagnostic) as (note, finish):
+                    update(native_staging=True, prior_refs=refs)
+                    note("T06_INSERT_CALL")
+                    staged = await driver.insert(doc, refs)
+                    if staged in cdp_doorbell._DOT_INSERT_FAILURE_CODES:
+                        definite_no_insert = staged == "DOT_INSERT_COMMAND_REJECTED"
+                        note(cdp_doorbell._DOT_INSERT_FAILURE_STEPS[staged]); finish(staged)
+                    _require(staged in ("DOT_INSERT_STAGED_EXACT", "DOT_INSERT_STAGED_EXACT_REFOCUSED"),
+                             staged if type(staged) is str and staged in cdp_doorbell._DOT_INSERT_FAILURE_CODES
+                             else "DOT_INSERT_COMMAND_UNKNOWN")
+                    if staged == "DOT_INSERT_STAGED_EXACT_REFOCUSED": note("T06_INSERT_REFOCUSED")
+                    note("T06_INSERTED")
+                    button = await driver.await_native_button(doc, refs)
+                    _require(button is not None, "PROJECT_SEND_READY_TIMEOUT")
+                    note("T07_SEND_ENABLED")
+                    reserve_attempted = True
+                    update(phase="SEND_RESERVED")
+                    hit = await driver.revalidate_hit(doc, button, refs)
+                    if hit is None: finish("SEND_BLOCKED")
+                    _require(hit is not None, "SEND_BLOCKED")
+                    possible_click = True
+                    note("T08_CLICK_CALL")
+                    user_deadline = get_running_loop().time() + cdp_doorbell._PROJECT_USER_OBSERVE_SECONDS
+                    evidence_code = "PROJECT_USER_TURN_UNVERIFIED"
+                    try:
+                        await driver.click_once(doc, hit)
+                        note("T08_CLICK_RETURNED")
+                    except Exception as exc:
+                        # The exact attached session may still be usable to observe, not resend.
+                        if isinstance(exc, TimeoutError) or str(exc) in ("CDP_WRITE_TIMEOUT", "CDP_RESPONSE_TIMEOUT"):
+                            evidence_code = "PROJECT_NATIVE_CLICK_TIMEOUT"
+                            note("T08_CLICK_TIMEOUT")
+                        else:
+                            evidence_code = "PROJECT_NATIVE_CLICK_ERROR"
+                            note("T08_CLICK_ERROR")
+                        finish(evidence_code)
+                    remaining = user_deadline - get_running_loop().time()
+                    _require(remaining > 0, evidence_code)
+                    async with timeout(remaining):
+                        ref = await _exact_dot_original_user(driver, doc, saved)
+                    note("T10_EXACT_USER")
+                    if a03_expected is not None or a10_preview is not None:
+                        update(user_turn_ref=ref)
+                    if a03_expected is not None:
+                        terminal = Result("HOLD", "A03_BRAIN_RESPONSE_PENDING", evidence)
+                    elif a10_preview is not None:
+                        evidence_code = "A10_RESEARCH_RESPONSE_UNPROVEN"
+                        observed = await driver.read_original_a10(doc, ref)
+                        _require(observed.code == _UI_TURN_OBSERVED
+                                 and type(observed.assistant_research) is cdp_doorbell.DotAssistantObservation
+                                 and observed.assistant_research.verified_by_doorbell,
+                                 observed.code if _valid_result_code(observed.code) else evidence_code)
+                        terminal = _commit_a10_research_result(
+                            txn, runtime, packet, saved, a10_preview, request.event_key, observed, replayed=False,
+                        )
+                        saved = latest()
+                    else:
+                        observed = cdp_doorbell.LocalUISendResult(_UI_TURN_OBSERVED, staged=True, turn_ref=ref,
+                                                                dot_target_sha256=saved.dot_target_sha256,
+                                                                document=saved.document)
+                        _complete_project_wake(txn, packet, saved, observed)
+                        saved = latest()
+                        terminal = Result("UI_TURN_OBSERVED", observed.code, evidence)
+                    if terminal.status in ("UI_TURN_OBSERVED", "BRAIN_CORRELATED"):
+                        note("T12_UI_FINISHED"); finish("UI_TURN_OBSERVED")
+                    else:
+                        finish("RETURNED")
+                if cleanup(doc.document):
+                    if a03_expected is None and a10_preview is None:
+                        remaining = user_deadline - get_running_loop().time()
+                        if remaining > 0:
+                            await sleep(remaining)
+                    with _project_wake_timing(request.event_key, "TAB_CLOSE", diagnostic) as (note, finish):
+                        try:
+                            finish(await driver.close_if_exact_owned(doc, allow_blank=False,
+                                    require_no_draft=True, note_step=note))
+                        except Exception:
+                            finish("CLOSE_UNKNOWN")
+                return terminal
+            finally:
+                # A created, exact, draft-free document is the only safe pre-send
+                # cleanup. Unknown create/navigation/staging never selects a tab.
+                if (doc is not None and driver is not None and not possible_click and not reserve_attempted
+                        and saved.phase == "PRE_SEND" and (not saved.native_staging or definite_no_insert)
+                        and saved.document == doc.document):
+                    preflight_cleanup = True
+                    with suppress(Exception):
+                        if cleanup(doc.document):
+                            with _project_wake_timing(request.event_key, "TAB_CLOSE", diagnostic) as (note, finish):
+                                try:
+                                    finish(await driver.close_if_exact_owned(doc, allow_blank=False,
+                                            require_no_draft=True, note_step=note))
+                                except Exception:
+                                    finish("CLOSE_UNKNOWN")
+                elif (doc is not None and driver is not None and not possible_click
+                      and saved.document == doc.document and saved.native_staging):
+                    # No cleanup permission for staged or reserved uncertainty.
+                    # Report only the observed draft; never clear it.
+                    with suppress(Exception):
+                        with _project_wake_timing(request.event_key, "TAB_CLOSE", diagnostic) as (_, finish):
+                            draft = await driver.draft_present(doc)
+                            finish("WAIT_DRAFT" if draft is True else "WAIT_USER_RECEIPT")
+
+    try:
+        return run(deliver()), True
+    except (Exception, CancelledError) as exc:
+        # Hard stop: exact durable phase is primary. Never revert SEND_RESERVED.
+        try:
+            persisted = latest()
+        except Exception:
+            # A write may have committed even when its caller did not receive
+            # an acknowledgement. A failed reload cannot prove no click.
+            return Result("UNKNOWN_EFFECT" if possible_click or reserve_attempted else "HOLD",
+                          "PROJECT_RESERVATION_RELOAD_UNVERIFIED", evidence), True
+        if terminal is not None and (persisted.phase == "UI_TURN_OBSERVED"
+                                     or (a03_expected is not None and persisted.user_turn_ref is not None)):
+            return terminal, True
+        code = (evidence_code if possible_click and evidence_code in _PROJECT_NATIVE_CLICK_FAILURES
+                else _safe_code(exc, evidence_code))
+        return Result("UNKNOWN_EFFECT" if possible_click or persisted.phase == "SEND_RESERVED" else "HOLD",
+                      code, evidence), True
+
+
+def _read_reserved_exact_dot(txn, packet, saved, request, dot_url, *, guard, browser, reply_binding,
+                             persist_ref, account_id, a03_expected=None, room_scope=None,
+                             read_current_room=None):
+    """Reconcile only the persisted target and original document; all effects denied."""
+    from asyncio import run
+    from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import OwnedDotDocument, open_original_dot_readback
+
+    _require(dot_url is not None and browser is not None and browser == saved.browser
+             and saved.phase == "SEND_RESERVED" and _chrome_digest(saved.document)
+             and saved.cdp_target_id is not None and saved.cdp_context_id is not None
+             and saved.payload_sha256 == bytes_digest(request.canonical_bytes), "TARGET_PAGE_CHANGED")
+    original = OwnedDotDocument(saved.cdp_context_id, saved.cdp_target_id, saved.document,
+                                saved.cdp_frame_id, saved.cdp_loader_id)
+
+    current_saved = saved
+
+    def custody():
+        guard()
+        _require(_exact_dot_saved(txn, packet) == current_saved, "TARGET_PAGE_CHANGED")
+        return browser[1]
+
+    def pin_ref(ref):
+        nonlocal current_saved
+        custody()
+        _require(current_saved.user_turn_ref in (None, ref), "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+        if current_saved.user_turn_ref is None:
+            persist_ref(ref)
+            expected = replace(current_saved, user_turn_ref=ref)
+            _require(_exact_dot_saved(txn, packet) == expected, "TARGET_PAGE_CHANGED")
+            current_saved = expected
+
+    async def read_final(document, user_ref, sample):
+        return await _exact_dot_sample_result(
+            sample, document, user_ref, saved=saved, reply_binding=reply_binding, account_id=account_id,
+            a03_expected=a03_expected, room_scope=room_scope, success_code=_UI_TURN_RECONCILED, persist_ref=pin_ref,
+        )
+
+    async def existing():
+        async with open_original_dot_readback(
+            generation=browser[1], revalidate=custody, expected=original, prior_refs=saved.prior_refs,
+            url=dot_url, target_sha256=saved.dot_target_sha256, message=request.canonical_bytes.decode("ascii"),
+            payload_sha256=saved.payload_sha256, account_id=account_id, room_scope=room_scope,
+            revalidate_room=read_current_room,
+            read_a10=read_final if a03_expected is None else None,
+            read_a03=read_final if a03_expected is not None else None,
+        ) as (driver, document):
+            ref = saved.user_turn_ref
+            # Even if _DOT_PROVE lost the USER, the typed assistant parser
+            # can establish the same original-document USER in two exact reads.
+            if a03_expected is not None:
+                return await driver.read_original_a03(document, ref)
+            return await driver.read_original_a10(document, ref)
+    return run(existing())
+
+
+def _cleanup_committed_exact_a10(txn, packet, sent, request, dot_url, *, guard, browser,
+                                 close_guard, committed, diagnostic=None):
+    """Best-effort one exact close after durable A10 settlement; never Send."""
+    from asyncio import CancelledError, run
+    from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import OwnedDotDocument, open_original_dot_readback
+
+    if (type(committed) is not Result or committed.status != "BRAIN_CORRELATED"
+            or close_guard is None or dot_url is None or browser is None or sent.browser != browser
+            or sent.phase != "SEND_RESERVED" or sent._withdrawn_scope is not None
+            or sent.dot_target_sha256 != cdp_doorbell._OWNER_DOT_URL_SHA256
+            or sent.payload_sha256 != bytes_digest(request.canonical_bytes)
+            or sent.cdp_target_id is None or sent.cdp_context_id is None
+            or sent.cdp_frame_id is None or sent.cdp_loader_id is None
+            or not _chrome_digest(sent.document) or sent.user_turn_ref is None):
+        return
+    expected = replace(sent, phase="UI_TURN_OBSERVED", turn_ref=sent.user_turn_ref, user_turn_ref=None,
+                       delivery_reason=None if sent.a10_virgin_continuation_sha256 else sent.delivery_reason)
+
+    def custody():
+        guard()
+        current_url, hold = _read_dot_target_env()
+        _require(hold is None and current_url == dot_url and close_guard() is True
+                 and _exact_dot_saved(txn, packet) == expected, "CDP_DOT_CLOSE_UNVERIFIED")
+        return browser[1]
+
+    def terminal_cleanup(document):
+        return document == sent.document and custody() == browser[1]
+
+    async def close():
+        custody()
+        original = OwnedDotDocument(sent.cdp_context_id, sent.cdp_target_id, sent.document,
+                                    sent.cdp_frame_id, sent.cdp_loader_id)
+        async with open_original_dot_readback(
+            generation=browser[1], revalidate=custody, expected=original, prior_refs=sent.prior_refs,
+            url=dot_url, target_sha256=sent.dot_target_sha256, message=request.canonical_bytes.decode("ascii"),
+            payload_sha256=sent.payload_sha256, account_id=sent.selection.account_id,
+            terminal_cleanup=terminal_cleanup,
+        ) as (driver, document):
+            with _project_wake_timing(request.event_key, "TAB_CLOSE", diagnostic) as (note, finish):
+                status = await driver.close_if_exact_owned(
+                    document, allow_blank=False, require_no_draft=True, note_step=note,
+                )
+                finish(status)
+
+    # Cleanup must never mask a commit or be retried on an ambiguous close.
+    with suppress(Exception, CancelledError):
+        run(close())
+
+
 def _deliver_dot_wake(
     txn: _SQLiteTransaction,
     adapter: LocalChromeDoorbellAdapter,
@@ -14859,6 +15522,7 @@ def _deliver_dot_wake(
         and _frozen_project_notification_kind(demand, packet) == "generic",
         "PROJECT_RESERVATION_INVALID",
     )
+    explicit_dot = dot_url is not None
     saved: _ProjectReservation | None = None
     admitted = False
     diagnostic: _ProjectWakeDiagnostic | None = None
@@ -14945,6 +15609,12 @@ def _deliver_dot_wake(
             _write_project_wake(txn, packet, initial_saved, start=True, create_table=not has_wakes)
             saved = initial_saved
             admitted = True
+            if explicit_dot:
+                return _deliver_fresh_exact_dot(
+                    txn, packet, saved, request, browser, documents, dot_url, guard=guard,
+                    guard_connected=guard_connected, close_guard=close_guard, evidence=evidence,
+                    account_id=selection.account_id, diagnostic=_ProjectWakeDiagnostic(txn, request, packet, saved),
+                )
             diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
 
             def timing(phase: str):
@@ -15095,6 +15765,7 @@ def _deliver_dot_a10_research_wake(
     guard_connected: Callable[[], None] | None = None,
     close_guard: Callable[[], bool] | None = None,
     resume_a03_pre_send: _ProjectReservation | None = None,
+    resume_a10_virgin_cdp: _ProjectReservation | None = None,
     native_chrome: _SupervisorChrome | None = None,
 ) -> tuple[Result, bool]:
     is_a03 = demand.obligation == _A03_BRAIN_OBLIGATION
@@ -15129,7 +15800,12 @@ def _deliver_dot_a10_research_wake(
     if room_scope is not None:
         typed_send["a03_room_scope"] = room_scope
 
-    saved: _ProjectReservation | None = resume_a03_pre_send
+    _require(resume_a10_virgin_cdp is None or (
+        not is_a03 and resume_a03_pre_send is None and dot_url is not None
+        and _a10_virgin_cdp_hold(resume_a10_virgin_cdp)
+    ), "PROJECT_RESERVATION_INVALID")
+    saved: _ProjectReservation | None = (resume_a10_virgin_cdp
+                                         if resume_a10_virgin_cdp is not None else resume_a03_pre_send)
     admitted = saved is not None
     diagnostic: _ProjectWakeDiagnostic | None = None
     fresh_tab: cdp_doorbell._FreshProjectTab | None = None
@@ -15178,6 +15854,13 @@ def _deliver_dot_a10_research_wake(
                 _a10_research_packet_matches_current_scope(txn.connection, txn.registration, runtime, packet, a10_preview),
                 "PROJECT_RESERVATION_SCOPE_CHANGED",
             )
+        if resume_a10_virgin_cdp is not None:
+            current = _exact_dot_saved(txn, packet)
+            terminal_same = (current.phase == "UI_TURN_OBSERVED"
+                             and current.a10_virgin_continuation_sha256 is not None
+                             and current.payload_sha256 == resume_a10_virgin_cdp.payload_sha256)
+            _require(terminal_same or _latest_scope_a10_registration(runtime) == a10_preview["request_sha256"],
+                     "PROJECT_RESERVATION_SCOPE_CHANGED")
         cur_env_url, cur_env_hold = _read_dot_target_env()
         _require(cur_env_hold is None, cur_env_hold or "DOT_TARGET_INVALID")
         if cur_env_url is not None and dot_url is not None and cur_env_url != dot_url:
@@ -15259,13 +15942,58 @@ def _deliver_dot_a10_research_wake(
                 a03_room_anchor_sha256=None if room_scope is None else room_scope.anchor.commitment,
                 a03_native_run_sha256=None if room_scope is None else room_scope.native_run_sha256,
             )
-            if saved is None:
+            if resume_a10_virgin_cdp is not None:
+                _require(saved == resume_a10_virgin_cdp
+                         and replace(saved, delivery_reason=None) == initial_saved,
+                         "PROJECT_RESERVATION_INVALID")
+                check_dot_a10_guard()
+                # Verify the pinned dependency without attaching. An absent
+                # capability must not spend the one original virgin attempt.
+                from ai_commerce.wakehub_cdp.cdp_exact_target import _approved_connect
+                _approved_connect()
+                expected_scope = (
+                    a10_preview["job_id"], a10_preview["request_sha256"], a10_preview["source_sha"],
+                    packet.decision_id, packet.packet_id, request.event_key, saved.payload_sha256,
+                    saved.dot_target_sha256, digest(asdict(txn.registration)),
+                )
+                saved = _consume_a10_virgin_cdp_continuation(
+                    txn, runtime, packet, demand, saved, request, expected_scope=expected_scope,
+                )
+            elif saved is None:
                 _write_project_wake(txn, packet, initial_saved, start=True, create_table=not has_wakes)
                 saved = initial_saved
             else:
                 _require(saved == initial_saved, "PROJECT_RESERVATION_INVALID")
             admitted = True
             _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
+            if env_pinned and resume_a03_pre_send is None:
+                def exact_connected():
+                    nonlocal saved
+                    (guard_connected or guard)()
+                    # Outer cutover guard must observe the same authoritative row
+                    # advanced by the inner exact-target transaction; it cannot
+                    # keep the initial PRE_SEND snapshot as a false veto.
+                    current = _exact_dot_saved(txn, packet)
+                    _require((current.selection, current.payload_sha256, current.dot_target_sha256,
+                              current.a03_room_anchor_sha256, current.a03_native_run_sha256,
+                              current.a10_virgin_continuation_sha256)
+                             == (saved.selection, saved.payload_sha256, saved.dot_target_sha256,
+                                 saved.a03_room_anchor_sha256, saved.a03_native_run_sha256,
+                                 saved.a10_virgin_continuation_sha256), "PROJECT_RESERVATION_SCOPE_CHANGED")
+                    saved = current
+                    check_cutover()
+
+                def current_room():
+                    return _a03_room_turn_scope(a03_bound.policy, native_chrome)
+
+                return _deliver_fresh_exact_dot(
+                    txn, packet, saved, request, browser, documents, dot_url,
+                    guard=check_dot_a10_guard, guard_connected=exact_connected, close_guard=close_guard,
+                    evidence=evidence, account_id=account_id, a10_preview=a10_preview, runtime=runtime,
+                    a03_expected=None if a03_bound is None else a03_bound.expected, room_scope=room_scope,
+                    read_current_room=current_room if room_scope is not None else None,
+                    diagnostic=_ProjectWakeDiagnostic(txn, request, packet, saved),
+                )
             diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
 
             def timing(phase: str):
@@ -15442,6 +16170,7 @@ def _reconcile_project_a03_brain(
     txn: _SQLiteTransaction, adapter: LocalChromeDoorbellAdapter, runtime: _RuntimeConfig,
     packet: ContinuityPacket, saved: _ProjectReservation, guard: Callable[[], None], *,
     native_chrome: _SupervisorChrome | None = None,
+    browser: tuple[str, str, int] | None = None,
 ) -> Result:
     """Observe the originally reserved turn, or resume its pinned local storage. Never Send."""
     try:
@@ -15486,6 +16215,23 @@ def _reconcile_project_a03_brain(
                 saved = updated
             else:
                 _require(saved.user_turn_ref == ref, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+
+        if saved.cdp_target_id is not None:
+            request = _ProjectDoorbell(binding, saved.selection, bound.expected.reservation_id, bound.canonical_bytes)
+            observed = _read_reserved_exact_dot(
+                txn, packet, saved, request, dot_url, guard=observe_guard, browser=browser,
+                reply_binding=(bound.expected.request_sha256, bound.expected.reservation_id),
+                persist_ref=persist_user_ref, account_id=bound.policy.account_id, a03_expected=bound.expected,
+                room_scope=room_scope,
+                read_current_room=(lambda: _a03_room_turn_scope(bound.policy, native_chrome))
+                if room_scope is not None else None,
+            )
+            if observed.code != _UI_TURN_RECONCILED or observed.assistant_a03_brain is None:
+                return Result("UNKNOWN_EFFECT", observed.code, "LOCAL_PRODUCTION", replayed=True)
+            observe_guard()
+            return _a03_brain_readback_result(_settle_project_a03_brain_turn(
+                txn, runtime, packet, saved, observation=observed.assistant_a03_brain, **room_custody,
+            ))
 
         # No known ref: adapter is allowed to inspect ONLY the exact original
         # document and must stably witness a new exact USER ref before return.
@@ -15564,6 +16310,15 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
             )
             committed = _reconcile_committed_a10_research_reservation(txn, runtime, packet, saved)
             if committed is not None:
+                if committed.status == "BRAIN_CORRELATED" and saved.cdp_target_id is not None:
+                    with suppress(Exception):
+                        exact_url, hold = _read_dot_target_env()
+                        if hold is None and exact_url is not None:
+                            original_request = _project_request(txn.connection, txn.registration, packet, saved)
+                            _cleanup_committed_exact_a10(
+                                txn, packet, saved, original_request, exact_url, guard=guard, browser=browser,
+                                close_guard=close_guard, committed=committed, diagnostic=diagnostic,
+                            )
                 return committed
             pulse_preview = None
         else:
@@ -15626,6 +16381,26 @@ def _reconcile_project_wake(txn: _SQLiteTransaction, adapter: LocalChromeDoorbel
                     saved = updated
                 else:
                     _require(saved.user_turn_ref == ref, "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS")
+
+            if saved.cdp_target_id is not None:
+                outcome = _read_reserved_exact_dot(
+                    txn, packet, saved, request, resolved_dot_url, guard=reconcile_guard, browser=browser,
+                    reply_binding=(a10_preview["request_sha256"], request.event_key),
+                    persist_ref=persist_user_turn, account_id=saved.selection.account_id,
+                )
+                if (outcome.code != _UI_TURN_RECONCILED
+                        or type(outcome.assistant_research) is not cdp_doorbell.DotAssistantObservation
+                        or not outcome.assistant_research.verified_by_doorbell):
+                    return Result("UNKNOWN_EFFECT", outcome.code, evidence, replayed=True)
+                reconcile_guard()
+                committed = _commit_a10_research_result(
+                    txn, runtime, packet, saved, a10_preview, request.event_key, outcome, replayed=True,
+                )
+                _cleanup_committed_exact_a10(
+                    txn, packet, saved, request, resolved_dot_url, guard=reconcile_guard, browser=browser,
+                    close_guard=close_guard, committed=committed, diagnostic=diagnostic,
+                )
+                return committed
 
             with ExitStack() as connection:
                 attached_browser = None

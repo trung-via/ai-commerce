@@ -3384,6 +3384,144 @@ def _validate_dot_target_url(url: object, *, expected_sha256: str | None = None)
     return actual
 
 
+def _parse_dot_final_sample(raw, *, prior_refs, user_ref_pin, response_prefix, reply_binding,
+                            training_return=None, a03_brain_return=None):
+    """Shared parsing of an exact native DOM sample; this alone grants no provenance."""
+    is_training = training_return is not None
+    is_a03_brain = a03_brain_return is not None
+    expected_req_sha, expected_res_id = reply_binding
+
+    def valid_dot_ref(ref):
+        return (type(ref) is str and _UI_TURN_REF.fullmatch(ref) is not None
+                and _LOCAL_UI_TURN_REF.fullmatch(ref) is None and ref not in prior_refs)
+
+    if type(raw) is not dict or type(raw.get("status")) is not str:
+        return "PENDING", f"{response_prefix}_RESPONSE_PENDING", None
+    status = raw["status"]
+    raw_user_ref = raw.get("userRef")
+    seen_user_ref = (
+        raw_user_ref
+        if valid_dot_ref(raw_user_ref) and (user_ref_pin is None or raw_user_ref == user_ref_pin)
+        else None
+    )
+    if status in ("STREAMING", "NO_ASSISTANT_TURN"):
+        return "PENDING", f"{response_prefix}_RESPONSE_PENDING", seen_user_ref
+    if status == "PINNED_USER_NOT_MOUNTED" and is_training and user_ref_pin is not None:
+        return "PENDING", "TRAINING_DOT_USER_NOT_MOUNTED", None
+    if status == "NO_USER_TURN":
+        return "TERMINAL", "PROJECT_USER_TURN_UNVERIFIED", None
+    if status == "AMBIGUOUS_USER_TURN":
+        return "TERMINAL", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", None
+    if status == "HISTORY_REORDERED":
+        return "TERMINAL", f"{response_prefix}_HISTORY_REORDERED", seen_user_ref
+    if status == "RESPONSE_ERROR":
+        return "TERMINAL", f"{response_prefix}_RESPONSE_ERROR", seen_user_ref
+    if status == "AMBIGUOUS_ASSISTANT_TURN":
+        return "TERMINAL", f"{response_prefix}_RESPONSE_CONFLICT", seen_user_ref
+    if status == "RESPONSE_TOO_LARGE":
+        return "TERMINAL", f"{response_prefix}_RESPONSE_TOO_LARGE", seen_user_ref
+    if status == "RESPONSE_INVALID":
+        return "TERMINAL", f"{response_prefix}_RESPONSE_INVALID", seen_user_ref
+    if status == "AUTHOR_UNVERIFIED":
+        return "TERMINAL", f"{response_prefix}_AUTHOR_UNVERIFIED", seen_user_ref
+    if status == "REPLY_UNBOUND":
+        return "TERMINAL", f"{response_prefix}_REPLY_UNBOUND", seen_user_ref
+    if status == "FINALITY_UNVERIFIED":
+        return "TERMINAL", f"{response_prefix}_FINALITY_UNVERIFIED", seen_user_ref
+    if status == "INTERVENING_USER_TURN":
+        return "TERMINAL", f"{response_prefix}_INTERVENING_USER_TURN", seen_user_ref
+    if status in ("TARGET_PAGE_CHANGED", "ACCOUNT_UNPROVEN", "PROJECT_AUTH_SURFACE"):
+        return "TERMINAL", status, seen_user_ref
+    if status != "COMPLETE":
+        return "TERMINAL", "PROJECT_SURFACE_UNVERIFIED", seen_user_ref
+    asst_ref = raw.get("assistantRef")
+    direct_reply = raw.get("directReply")
+    reply_to_ref = raw.get("replyToRef")
+    author_ev = raw.get("authorEvidence")
+    if (seen_user_ref is None
+            or not valid_dot_ref(asst_ref)
+            or asst_ref == seen_user_ref
+            or type(direct_reply) is not bool
+            or (reply_to_ref != seen_user_ref if direct_reply else reply_to_ref is not None)
+            or author_ev != "DOT_MESSAGE_MARKED"):
+        return "TERMINAL", f"{response_prefix}_RESPONSE_UNPROVEN", seen_user_ref
+    try:
+        if is_training:
+            parsed_result, raw_bytes, raw_sha = _parse_training_dot_outcome(
+                raw.get("text"), training_return,
+            )
+        elif is_a03_brain:
+            parsed_result, raw_bytes, raw_sha = _parse_a03_brain_dot_envelope(
+                raw.get("text"), a03_brain_return,
+            )
+        else:
+            parsed_result, raw_bytes, raw_sha = parse_a10_research_assistant_response(
+                raw.get("text"),
+                expected_request_sha256=expected_req_sha,
+                expected_reservation_id=expected_res_id,
+            )
+    except ValueError as exc:
+        return "TERMINAL", str(exc), seen_user_ref
+    return "COMPLETE", (
+        seen_user_ref, asst_ref, direct_reply, reply_to_ref, author_ev,
+        parsed_result, raw_bytes, raw_sha,
+    ), seen_user_ref
+
+
+def _issue_dot_final_observation(detail1, detail2, *, reply_binding, reserved_payload_sha256,
+                                 dot_sha256, account_id, document, obs_doc,
+                                 recovered_by_turn_ref, success_code, possible_send,
+                                 a03_brain_return=None, room_anchor_sha256=None):
+    """Internal issuer; callers must prove native identity and two stable exact samples."""
+    if detail1 != detail2:
+        raise ValueError("PROJECT_SURFACE_UNVERIFIED")
+    u_ref1, a_ref1, direct1, reply_to1, author1, parsed1, raw_bytes1, raw_sha1 = detail1
+    expected_req_sha, expected_res_id = reply_binding
+    is_a03_brain = a03_brain_return is not None
+    if is_a03_brain:
+        observation = A03BrainDotObservation(
+            a03_brain_return, raw_bytes1, raw_sha1, reserved_payload_sha256,
+            dot_sha256, account_id, document, obs_doc, u_ref1, a_ref1,
+            direct1, reply_to1, recovered_by_turn_ref,
+            room_anchor_sha256,
+        )
+        _ISSUED_A03_BRAIN_DOT_OBSERVATIONS[id(observation)] = observation
+        return LocalUISendResult(
+            success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256,
+            document=document, assistant_a03_brain=observation,
+        )
+    obs = DotAssistantObservation(
+        request_sha256=expected_req_sha,
+        reservation_id=expected_res_id,
+        decision=None,
+        rationale=None,
+        assistant_bytes=raw_bytes1,
+        assistant_sha256=raw_sha1,
+        document=document,
+        chat_url=None,
+        turn_ref=u_ref1,
+        _token=_ASSISTANT_OBSERVATION_TOKEN,
+        kind="A10_RESEARCH",
+        research_result=parsed1,
+        dot_target_sha256=dot_sha256,
+        observed_document=obs_doc,
+        assistant_turn_ref=a_ref1,
+        direct_reply=direct1,
+        reply_to_turn_ref=reply_to1,
+        author_evidence=author1,
+        recovered_by_turn_ref=recovered_by_turn_ref,
+    )
+    return LocalUISendResult(
+        success_code,
+        staged=possible_send,
+        turn_ref=u_ref1,
+        chat_url=None,
+        assistant_research=obs,
+        dot_target_sha256=dot_sha256,
+        document=document,
+    )
+
+
 class LocalChromeDoorbellAdapter:
     """UI-only exact-chat doorbell, explicitly opt-in, without semantic authority."""
 
@@ -5133,80 +5271,17 @@ class LocalChromeDoorbellAdapter:
                         read_args["a03BrainReturn"] = True
                     raw = obs_page.evaluate(_DOT_ASSISTANT_RESEARCH, read_args)
                     prove_room(obs_page, obs_target, obs_doc)
-                    if type(raw) is not dict or type(raw.get("status")) is not str:
-                        return "PENDING", f"{response_prefix}_RESPONSE_PENDING", None
-                    status = raw["status"]
-                    raw_user_ref = raw.get("userRef")
-                    seen_user_ref = (
-                        raw_user_ref
-                        if valid_dot_ref(raw_user_ref) and (user_ref_pin is None or raw_user_ref == user_ref_pin)
-                        else None
+                    parsed_sample = _parse_dot_final_sample(
+                        raw, prior_refs=prior_refs, user_ref_pin=user_ref_pin,
+                        response_prefix=response_prefix, reply_binding=reply_binding,
+                        training_return=training_return if is_training else None,
+                        a03_brain_return=a03_brain_return if is_a03_brain else None,
                     )
-                    if status in ("STREAMING", "NO_ASSISTANT_TURN"):
-                        return "PENDING", f"{response_prefix}_RESPONSE_PENDING", seen_user_ref
-                    if status == "PINNED_USER_NOT_MOUNTED" and is_training and user_ref_pin is not None:
-                        return "PENDING", "TRAINING_DOT_USER_NOT_MOUNTED", None
-                    if status == "NO_USER_TURN":
-                        return "TERMINAL", "PROJECT_USER_TURN_UNVERIFIED", None
-                    if status == "AMBIGUOUS_USER_TURN":
-                        return "TERMINAL", "PROJECT_SERVER_ASSOCIATION_AMBIGUOUS", None
-                    if status == "HISTORY_REORDERED":
-                        return "TERMINAL", f"{response_prefix}_HISTORY_REORDERED", seen_user_ref
-                    if status == "RESPONSE_ERROR":
-                        return "TERMINAL", f"{response_prefix}_RESPONSE_ERROR", seen_user_ref
-                    if status == "AMBIGUOUS_ASSISTANT_TURN":
-                        return "TERMINAL", f"{response_prefix}_RESPONSE_CONFLICT", seen_user_ref
-                    if status == "RESPONSE_TOO_LARGE":
-                        return "TERMINAL", f"{response_prefix}_RESPONSE_TOO_LARGE", seen_user_ref
-                    if status == "RESPONSE_INVALID":
-                        return "TERMINAL", f"{response_prefix}_RESPONSE_INVALID", seen_user_ref
-                    if status == "AUTHOR_UNVERIFIED":
-                        return "TERMINAL", f"{response_prefix}_AUTHOR_UNVERIFIED", seen_user_ref
-                    if status == "REPLY_UNBOUND":
-                        return "TERMINAL", f"{response_prefix}_REPLY_UNBOUND", seen_user_ref
-                    if status == "FINALITY_UNVERIFIED":
-                        return "TERMINAL", f"{response_prefix}_FINALITY_UNVERIFIED", seen_user_ref
-                    if status == "INTERVENING_USER_TURN":
-                        return "TERMINAL", f"{response_prefix}_INTERVENING_USER_TURN", seen_user_ref
-                    if status in ("TARGET_PAGE_CHANGED", "ACCOUNT_UNPROVEN", "PROJECT_AUTH_SURFACE"):
-                        return "TERMINAL", status, seen_user_ref
-                    if status != "COMPLETE":
-                        return "TERMINAL", "PROJECT_SURFACE_UNVERIFIED", seen_user_ref
-                    asst_ref = raw.get("assistantRef")
-                    direct_reply = raw.get("directReply")
-                    reply_to_ref = raw.get("replyToRef")
-                    author_ev = raw.get("authorEvidence")
-                    if (seen_user_ref is None
-                            or not valid_dot_ref(asst_ref)
-                            or asst_ref == seen_user_ref
-                            or type(direct_reply) is not bool
-                            or (reply_to_ref != seen_user_ref if direct_reply else reply_to_ref is not None)
-                            or author_ev != "DOT_MESSAGE_MARKED"):
-                        return "TERMINAL", f"{response_prefix}_RESPONSE_UNPROVEN", seen_user_ref
-                    try:
-                        if is_training:
-                            parsed_result, raw_bytes, raw_sha = _parse_training_dot_outcome(
-                                raw.get("text"), training_return,
-                            )
-                        elif is_a03_brain:
-                            parsed_result, raw_bytes, raw_sha = _parse_a03_brain_dot_envelope(
-                                raw.get("text"), a03_brain_return,
-                            )
-                        else:
-                            parsed_result, raw_bytes, raw_sha = parse_a10_research_assistant_response(
-                                raw.get("text"),
-                                expected_request_sha256=expected_req_sha,
-                                expected_reservation_id=expected_res_id,
-                            )
-                    except ValueError as exc:
-                        return "TERMINAL", str(exc), seen_user_ref
-                    revalidate()
-                    if dot_witness(obs_page, post_send=post_send, expected_target=obs_target) != (obs_doc, obs_clock):
-                        raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
-                    return "COMPLETE", (
-                        seen_user_ref, asst_ref, direct_reply, reply_to_ref, author_ev,
-                        parsed_result, raw_bytes, raw_sha,
-                    ), seen_user_ref
+                    if parsed_sample[0] == "COMPLETE":
+                        revalidate()
+                        if dot_witness(obs_page, post_send=post_send, expected_target=obs_target) != (obs_doc, obs_clock):
+                            raise ValueError("PROJECT_POST_SEND_DOCUMENT_CHANGED")
+                    return parsed_sample
 
                 def read_stable_dot_final_json(
                     obs_page,
@@ -5303,49 +5378,15 @@ class LocalChromeDoorbellAdapter:
                             success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256, document=document,
                             assistant_training=witness,
                         )
-                    if is_a03_brain:
-                        record("T10_EXACT_USER")
-                        observation = A03BrainDotObservation(
-                            a03_brain_return, raw_bytes1, raw_sha1, reserved_payload_sha256,
-                            dot_sha256, account_id, document, obs_doc, u_ref1, a_ref1,
-                            direct1, reply_to1, recovered_by_turn_ref,
-                            a03_room_scope.anchor.commitment if room_mode else None,
-                        )
-                        _ISSUED_A03_BRAIN_DOT_OBSERVATIONS[id(observation)] = observation
-                        return LocalUISendResult(
-                            success_code, turn_ref=u_ref1, dot_target_sha256=dot_sha256,
-                            document=document, assistant_a03_brain=observation,
-                        )
-                    obs = DotAssistantObservation(
-                        request_sha256=expected_req_sha,
-                        reservation_id=expected_res_id,
-                        decision=None,
-                        rationale=None,
-                        assistant_bytes=raw_bytes1,
-                        assistant_sha256=raw_sha1,
-                        document=document,
-                        chat_url=None,
-                        turn_ref=u_ref1,
-                        _token=_ASSISTANT_OBSERVATION_TOKEN,
-                        kind="A10_RESEARCH",
-                        research_result=parsed1,
-                        dot_target_sha256=dot_sha256,
-                        observed_document=obs_doc,
-                        assistant_turn_ref=a_ref1,
-                        direct_reply=direct1,
-                        reply_to_turn_ref=reply_to1,
-                        author_evidence=author1,
-                        recovered_by_turn_ref=recovered_by_turn_ref,
-                    )
                     record("T10_EXACT_USER")
-                    return LocalUISendResult(
-                        success_code,
-                        staged=possible_send,
-                        turn_ref=u_ref1,
-                        chat_url=None,
-                        assistant_research=obs,
-                        dot_target_sha256=dot_sha256,
-                        document=document,
+                    return _issue_dot_final_observation(
+                        detail1, detail2, reply_binding=reply_binding,
+                        reserved_payload_sha256=reserved_payload_sha256,
+                        dot_sha256=dot_sha256, account_id=account_id, document=document,
+                        obs_doc=obs_doc, recovered_by_turn_ref=recovered_by_turn_ref,
+                        success_code=success_code, possible_send=possible_send,
+                        a03_brain_return=a03_brain_return if is_a03_brain else None,
+                        room_anchor_sha256=a03_room_scope.anchor.commitment if room_mode else None,
                     )
 
                 if observe_mode:
