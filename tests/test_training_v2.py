@@ -132,3 +132,110 @@ def test_native_legacy_migration_does_not_invent_custody(tmp_path):
     assert snapshot.manifest_sha256 == "a" * 64
     assert (snapshot.document, snapshot.user_ref, snapshot.fence) == (None, None, 0)
     assert not ledger.fence_native_open(round_id="1", manifest_sha256="a" * 64)
+
+
+def _publication_round(tmp_path, *, opt_in=True, witnessed=True):
+    import sqlite3
+    from contextlib import closing
+    from ai_commerce.learning.training_owner_local import _record_start
+
+    path = tmp_path / "publication.sqlite"
+    grant = "a" * 64
+    ledger = TrainingLedger(path, owner_start_grant_sha256=grant)
+    ledger.set_paused(False)
+    with closing(sqlite3.connect(path)) as db, db:
+        _record_start(db, grant)
+    scope = dict(round_id="round-1", manifest_sha256="b" * 64)
+    assert ledger.reserve(
+        round_id=scope["round_id"], variant="creative", rubric="r1",
+        native_manifest_sha256=scope["manifest_sha256"], prepare_grade_publication=opt_in,
+    )
+    assert ledger.fence_native_open(**scope)
+    assert ledger.fence_native_stage(**scope, document="c" * 64, prior_refs=("prior",))
+    scope["document"] = "c" * 64
+    assert ledger.fence_native_click(**scope)
+    if witnessed:
+        assert ledger.record_native_user(**scope, user_ref="new")
+    return ledger, grant, dict(**scope, user_ref="new", original_witness_sha256="d" * 64,
+                               signed_receipt_sha256="e" * 64)
+
+
+def test_first_grade_publication_is_exact_and_permanently_consumed(tmp_path):
+    import json
+    from hashlib import sha256
+    ledger, grant, scope = _publication_round(tmp_path)
+    assert ledger.grade_publication_commitment(scope["round_id"]) is None
+    for key, wrong in (("round_id", "round-2"), ("manifest_sha256", "1" * 64),
+                       ("document", "2" * 64), ("user_ref", "other")):
+        assert not ledger.fence_first_grade_publication(**(scope | {key: wrong}))
+    assert not TrainingLedger(ledger.database, owner_start_grant_sha256="f" * 64
+                              ).fence_first_grade_publication(**scope)
+    assert ledger.fence_first_grade_publication(**scope)
+    # Synthetic process death/partial/unknown: no success completion is written.
+    reopened = TrainingLedger(ledger.database, owner_start_grant_sha256=grant)
+    commitment = sha256(json.dumps(("TrainingFirstGradePublication.v1", grant, *scope.values()),
+                                   separators=(",", ":")).encode()).hexdigest()
+    assert reopened.grade_publication_commitment(scope["round_id"]) == commitment
+    assert not reopened.fence_first_grade_publication(**scope)
+    for key in ("signed_receipt_sha256", "original_witness_sha256"):
+        assert not reopened.fence_first_grade_publication(**(scope | {key: "0" * 64}))
+    assert reopened.grade_publication_commitment(scope["round_id"]) == commitment
+
+
+@pytest.mark.parametrize("opt_in,witnessed", [(False, True), (True, False)])
+def test_grade_publication_legacy_or_no_user_never_vends_claim(tmp_path, opt_in, witnessed):
+    ledger, _, scope = _publication_round(tmp_path, opt_in=opt_in, witnessed=witnessed)
+    assert not ledger.fence_first_grade_publication(**scope)
+    assert ledger.grade_publication_commitment(scope["round_id"]) is None
+
+
+def test_first_grade_publication_one_winner_under_sqlite_contention(tmp_path):
+    import sqlite3
+    from threading import Barrier
+    ledger, grant, scope = _publication_round(tmp_path)
+    contenders = Barrier(8)
+
+    def claim(_):
+        clone = TrainingLedger(ledger.database, owner_start_grant_sha256=grant)
+        contenders.wait(timeout=10)
+        try:
+            return clone.fence_first_grade_publication(**scope)
+        except sqlite3.OperationalError as exc:
+            assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            return False  # protected caller cannot retry an uncertain attempt
+
+    with ThreadPoolExecutor(8) as pool:
+        assert sum(pool.map(claim, range(8))) == 1
+    assert ledger.grade_publication_commitment(scope["round_id"]) is not None
+
+
+def test_grade_publication_readback_never_creates_and_claim_needs_existing_db(tmp_path):
+    import sqlite3
+
+    ledger = TrainingLedger(tmp_path / "missing.sqlite", owner_start_grant_sha256="a" * 64)
+    assert ledger.grade_publication_commitment("round-1") is None
+    with pytest.raises(sqlite3.OperationalError):
+        ledger.fence_first_grade_publication(
+            round_id="round-1", manifest_sha256="b" * 64, document="c" * 64, user_ref="new",
+            original_witness_sha256="d" * 64, signed_receipt_sha256="e" * 64,
+        )
+    assert not ledger.database.exists()
+
+
+
+def test_first_grade_publication_cannot_transfer_to_replacement_start(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from ai_commerce.learning.training_owner_local import _record_start
+
+    ledger, _, scope = _publication_round(tmp_path)
+    replacement = "f" * 64
+    ledger.set_paused(True)
+    assert not ledger.fence_first_grade_publication(**scope)
+    ledger.set_paused(False)
+    assert not ledger.fence_first_grade_publication(**scope)  # Pause invalidated Start.
+    with closing(sqlite3.connect(ledger.database)) as db, db:
+        _record_start(db, replacement)
+    other = TrainingLedger(ledger.database, owner_start_grant_sha256=replacement)
+    assert not other.fence_first_grade_publication(**scope)
+    assert other.grade_publication_commitment(scope["round_id"]) is None

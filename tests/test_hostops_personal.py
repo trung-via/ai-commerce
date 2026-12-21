@@ -17722,3 +17722,145 @@ def test_retirement_receipt_discloses_only_fixed_pre_stop_custody_reasons():
         assert receipt["status"] == "HOLD" and receipt["code"] == expected
         assert receipt["wake_sent"] is False and receipt["exact_chat_verified"] is False
         assert "private" not in str(receipt)
+
+
+
+# Existing HostOps owner suite: exact additive A03 successor publication.
+import json
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from ai_commerce.hostops_v3 import personal as successor_personal
+from ai_commerce.production_orchestration import ProductionPipelineOrchestrator
+from ai_commerce.wakehub_runtime import runner as r
+
+
+_A03_SUCC_A10 = "a" * 64
+_A03_SUCC_SOURCE_OLD = "1" * 40
+_A03_SUCC_SOURCE_NEW = "2" * 40
+_A03_SUCC_RUN = {"source_sha": _A03_SUCC_SOURCE_NEW, "source_digest": "3" * 64, "instance": "12345678-1234-1234-1234-123456789abc"}
+_A03_SUCC_KIND = r._PRODUCTION_A03_BRAIN_CONFIG
+_A03_SUCC_ANCHOR = r.cdp_doorbell.A03OwnerRoomAnchor(r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+             "Sentinel_"+"b"*32, "c"*64, "d"*64)
+from dataclasses import asdict
+from ai_commerce.production_orchestration.a03_brain_request import A03_OWNER_LOCAL_READER
+_A03_SUCC_ORIGIN = {"owner_room": asdict(_A03_SUCC_ANCHOR), "source_sha": _A03_SUCC_SOURCE_OLD, "request_not_before": "2026-12-20T00:00:00Z",
+          "reader_mode": A03_OWNER_LOCAL_READER}
+_A03_SUCC_PARAMS = {_A03_SUCC_KIND: {"repository_id": r._HOSTOPS_REPOSITORY_ID, "owner_id": r._HOSTOPS_OWNER_ID,
+                 "bind_successor_a10_request_sha256": _A03_SUCC_A10}}
+_A03_SUCC_A10_SCOPE = {"state_dir": "prod", "a10_state_dir": "a10", "authorization_ref": "protected-ref"}
+_A03_SUCC_EXPECTED = {"origin_policy_sha256": r.digest(_A03_SUCC_ORIGIN), "a10_request_sha256": _A03_SUCC_A10,
+            "executor_source_sha": _A03_SUCC_SOURCE_NEW, "executor_source_digest": _A03_SUCC_RUN["source_digest"],
+            "executor_run_instance": _A03_SUCC_RUN["instance"], "room_anchor_sha256": _A03_SUCC_ANCHOR.commitment}
+
+
+class ProtectedSuccessorPublisherTests(TestCase):
+    def project(self, policy=_A03_SUCC_ORIGIN):
+        return SimpleNamespace(raw={_A03_SUCC_KIND: policy,r._PRODUCTION_RESEARCH_CONFIG:_A03_SUCC_A10_SCOPE},
+            registration=SimpleNamespace(project_only=True,evidence_type="GITHUB_AUTHENTICATED"),
+            project=SimpleNamespace(direct_project=True))
+
+    def test_public_selector_closed_and_cannot_supply_grant_or_run(self):
+        self.assertEqual(r._project_issue_config_selection(_A03_SUCC_PARAMS, "INVALID"), (_A03_SUCC_KIND, _A03_SUCC_PARAMS[_A03_SUCC_KIND]))
+        for extra in ({"enable": True}, {"executor_run_instance": _A03_SUCC_RUN["instance"]}, {"origin_policy_sha256": "1"*64},
+                      {"owner_id": True}, {"bind_successor_a10_request_sha256":"a"*63}):
+            with self.subTest(extra=extra), self.assertRaises(r.RuntimeHold):
+                r._project_issue_config_selection({_A03_SUCC_KIND: dict(_A03_SUCC_PARAMS[_A03_SUCC_KIND], **extra)}, "INVALID")
+
+    def test_derive_only_from_protected_source_and_exact_registered_a10(self):
+        candidate = SimpleNamespace(request_sha256=_A03_SUCC_A10, source_sha=_A03_SUCC_SOURCE_OLD)
+        with patch.object(ProductionPipelineOrchestrator,"discover_committed_a10_research",
+                          return_value=(candidate,)) as discover, \
+             patch.object(successor_personal,"_require_a03_successor_no_possible_effect") as unused:
+            self.assertEqual(successor_personal._a03_successor_from_protected_run(r,self.project(),_A03_SUCC_A10,_A03_SUCC_RUN),_A03_SUCC_EXPECTED)
+            discover.assert_called_once_with(**_A03_SUCC_A10_SCOPE, include_accepted=True, request_sha256=_A03_SUCC_A10)
+            unused.assert_called_once()
+            with self.assertRaises(successor_personal.Denied):
+                successor_personal._a03_successor_from_protected_run(r,self.project(),_A03_SUCC_A10,dict(_A03_SUCC_RUN,source_sha=_A03_SUCC_SOURCE_OLD))
+            with self.assertRaises(successor_personal.Denied):
+                successor_personal._a03_successor_from_protected_run(r,self.project(),"9"*64,_A03_SUCC_RUN)
+
+    def test_installed_exact_successor_is_idempotent_different_runtime_fails_closed(self):
+        candidate = SimpleNamespace(request_sha256=_A03_SUCC_A10, source_sha=_A03_SUCC_SOURCE_OLD)
+        installed = dict(_A03_SUCC_ORIGIN,successor_executor=_A03_SUCC_EXPECTED)
+        with patch.object(ProductionPipelineOrchestrator,"discover_committed_a10_research",
+                          return_value=(candidate,)), \
+             patch.object(successor_personal,"_require_a03_successor_no_possible_effect") as no_effect:
+            self.assertEqual(successor_personal._a03_successor_from_protected_run(r,self.project(installed),_A03_SUCC_A10,_A03_SUCC_RUN),_A03_SUCC_EXPECTED)
+            no_effect.assert_not_called()
+            with self.assertRaisesRegex(successor_personal.Denied,"A03_BRAIN_SUCCESSOR_CONFLICT"):
+                successor_personal._a03_successor_from_protected_run(r,self.project(installed),_A03_SUCC_A10,
+                                      dict(_A03_SUCC_RUN,instance="bb345678-1234-1234-1234-123456789abc"))
+
+    def test_additive_config_json_delta_does_not_rewrite_surrounding_bytes(self):
+        from pathlib import Path
+        path = Path("runtime.json")
+        raw = {"ui_delivery":{"keep":True},r._PROJECT_WAKE:{"keep":"project"},_A03_SUCC_KIND:_A03_SUCC_ORIGIN,
+               "other":"kept"}
+        before = b"\xef\xbb\xbf"+json.dumps(raw,indent=2).encode()+b"\r\n"
+        # This pure regression isolates guarded member insertion from unrelated
+        # existing runtime/registration parsing (validated on real publication).
+        with patch.object(r,"_validate_ui_delivery"), patch.object(r,"_runtime_config_contents"):
+            after,_=r._project_issue_config_payload(raw,before,_A03_SUCC_PARAMS,"2026-12-22T00:00:00Z",
+                config_path=path,repository_root=Path("."),a03_successor=_A03_SUCC_EXPECTED)
+            self.assertEqual(json.loads(after.decode("utf-8-sig")),dict(raw,**{_A03_SUCC_KIND:dict(_A03_SUCC_ORIGIN,successor_executor=_A03_SUCC_EXPECTED)}))
+            text=after.decode("utf-8")
+            self.assertEqual(r._remove_project_json_member(text,"other").count("executor_run_instance"),1)
+            self.assertTrue(after.startswith(b"\xef\xbb\xbf") and after.endswith(b"\r\n"))
+            same,_=r._project_issue_config_payload(json.loads(after.decode("utf-8-sig")),after,_A03_SUCC_PARAMS,
+                 "2026-12-25T00:00:00Z",config_path=path,repository_root=Path("."),a03_successor=_A03_SUCC_EXPECTED)
+            self.assertEqual(same, after)
+            with self.assertRaises(r.RuntimeHold):
+                r._project_issue_config_payload(raw,before,_A03_SUCC_PARAMS,"2026-12-22T00:00:00Z",
+                                                config_path=path,repository_root=Path("."))
+
+    def test_possible_effect_probe_is_read_only_and_exact_job_bound(self):
+        from io import BytesIO
+        old_ref = "f"*64
+        proof = {"schema":r._A03_BRAIN_PROOF,"repository":r.REPOSITORY,"source_sha":_A03_SUCC_SOURCE_OLD,
+                 "request_sha256":old_ref,"a10_request_sha256":_A03_SUCC_A10,"scope_sha256":"a"*64,
+                 "intake_sha256":"b"*64,"brief_sha256":"c"*64}
+        coverage = SimpleNamespace(identity=SimpleNamespace(kind=r._A03_BRAIN_SOURCE,
+                   object_id=old_ref,key="record"),event_key="event",selector="selector",payload_sha256="digest")
+        demand = SimpleNamespace(execution_id="execution",coverage=(coverage,))
+        checked = []
+        class DB:
+            def execute(self, command, params=()):
+                checked.append(command)
+                assert command.startswith("SELECT ")
+                if "sqlite_master" in command:
+                    return SimpleNamespace(fetchone=lambda:(r._PROJECT_WAKE_TABLE,))
+                if "project_wakes" in command:
+                    return iter([("decision","packet",None,"saved")])
+                return SimpleNamespace(fetchone=lambda:(json.dumps(proof),))
+        class Journal:
+            repository_root="fixed-root"
+            path=SimpleNamespace(open=lambda *_:BytesIO(b"SQLite format 3\x00\x00\x00\x01\x01"))
+            @contextmanager
+            def _registered_snapshot(self,*_):
+                yield DB(),True,True,True
+            def _read_continuity_packet(self,db,_):
+                return SimpleNamespace(decision_id="decision",execution_id="execution")
+            def _read_decision_demand(self,db,_):
+                return demand
+            def _read_execution_source(self,*_):
+                return None,"event",{"event":{"payload_sha256":"digest"}},("selector",)
+        @contextmanager
+        def private(*_):
+            yield
+        project=self.project()
+        project.journal=Journal();project.principal="owner"
+        state=SimpleNamespace(cdp_target_id=None,cdp_context_id=None)
+        with patch.object(r,"_private_access",private), patch.object(r,"_is_a03_brain_project_packet",return_value=True), \
+             patch.object(r._ProjectReservation,"read",return_value=state), \
+             patch.object(r,"_a03_virgin_reservation",return_value=False) as virgin:
+            with self.assertRaisesRegex(successor_personal.Denied,"A03_BRAIN_SUCCESSOR_POSSIBLE_EFFECT"):
+                successor_personal._require_a03_successor_no_possible_effect(r,project,_A03_SUCC_A10)
+            virgin.return_value=True
+            with self.assertRaisesRegex(successor_personal.Denied,"A03_BRAIN_SUCCESSOR_RESERVATION_EXISTS"):
+                successor_personal._require_a03_successor_no_possible_effect(r,project,_A03_SUCC_A10)
+            proof["a10_request_sha256"]="e"*64
+            successor_personal._require_a03_successor_no_possible_effect(r,project,_A03_SUCC_A10)
+        self.assertTrue(checked)

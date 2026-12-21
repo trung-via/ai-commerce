@@ -142,7 +142,8 @@ def test_only_signed_exact_original_and_real_ordered_bytes_can_enter_slot(owner_
     assert x["ledger"].fence_native_click(**kwargs, document=x["doc"])
     assert read() is None  # fenced click alone not a successful send
     assert x["ledger"].record_native_user(**kwargs, document=x["doc"], user_ref=x["user"])
-    assert read() is None  # receipt observed before its arms: no handoff
+    with pytest.raises(local.TrainingReceiptReadbackOnly, match="^TRAINING_PRIVATE_ARTIFACTS_PARTIAL_READBACK_ONLY$"):
+        read()  # receipt observed before arms: preserve evidence as readback only
     paths[1].write_bytes(x["b"])
     paths[2].write_bytes(x["a"])
     with pytest.raises(ValueError, match="TRAINING_PRIVATE_INPUT_UNVERIFIED"):
@@ -406,8 +407,8 @@ def test_real_validator_first_feed_then_final_grade_and_no_third(owner_local, mo
     assert len(sent) == 2 and ledger.active() is None
 
 
-@pytest.mark.parametrize("outcome_version", [1, 2])
-def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeypatch, outcome_version):
+@pytest.mark.parametrize(("outcome_version", "idx"), [(1, 0), (2, 0), (2, 1)])
+def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeypatch, outcome_version, idx):
     import json
     from types import SimpleNamespace
     from ai_commerce.learning.training_grade import TrainingGradeScope
@@ -449,7 +450,7 @@ def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeyp
         arms = (canonical(answer), canonical({**answer, "minimality": []}))
     digest = tuple(hashlib.sha256(v).hexdigest() for v in arms)
 
-    idx, request = 0, pilot._requests[0]
+    request = pilot._requests[idx]
     turn = TrainingDotReturn("a" * 64, "b" * 64, request.round_id, ("c" * 64, "d" * 64),
                              outcome_version=outcome_version)
     payload = {"schema_version": "TrainingDotOutcome.v1", "request_sha256": turn.request_sha256,
@@ -549,6 +550,51 @@ def test_private_unsigned_preflight_is_exact_and_does_not_sign(tmp_path, monkeyp
     if outcome_version == 2:
         assert body["critical_failure"] is False
         assert "correct" not in repr(witness.outcome)
+        from ai_commerce.learning import training_publication as pub
+        from ai_commerce.learning import training_verifier_custody as verifier
+
+        # Fixture-only verification, no real keys or signatures are generated.
+        # Recompute actual objective from the real V2 witness above, and use
+        # one strictly read-only in-memory port for each frozen request.
+        signature = "synthetic verifier assertion only"
+        signed = canonical({"body": body, "signature_b64": signature})
+        @contextmanager
+        def custody(path, expected):
+            assert (path, expected) == (authority.ssh_keygen, authority.ssh_keygen_sha256)
+            yield path
+        def verify(seen, proof, pinned):
+            assert (seen, proof, pinned) == (body, signature, authority)
+        monkeypatch.setattr(verifier, "windows_training_verifier_custody", custody)
+        monkeypatch.setattr(pub, "_verify_grader", verify)
+        ports = []
+        contents = {}
+        class ReadOnlyFixture:
+            @contextmanager
+            def pin_round(self, round_id):
+                ports.append(round_id)
+                assert round_id == request.round_id
+                yield self
+            def read_exact(self, name, limit):
+                return contents.get(name)
+            def promote_held_no_replace(self, *args):
+                raise AssertionError("same-manifest readback must never publish")
+        original = r._TrainingObservedOriginal(
+            r._TrainingObservationJob(pilot, scope, authority, url, message, launch.route_generation, (prev,)),
+            witness, manifest, lambda: None,
+        )
+        fixture = ReadOnlyFixture()
+        def readback(carrier=original, wire=signed):
+            return pub.reconcile_observed_objective_training_receipt(carrier, wire, oracle_raw=oracle, sink=fixture)
+        assert readback() is pub.TrainingPublicationResult.EMPTY
+        contents[pub._ARMS[0]] = arms[0]
+        assert readback() is pub.TrainingPublicationResult.PARTIAL
+        contents.update({pub._ARMS[1]: arms[1], pub._RECEIPT: signed})
+        assert readback() is pub.TrainingPublicationResult.OBSERVED
+        assert readback() is pub.TrainingPublicationResult.OBSERVED
+        assert readback(replace(original, manifest_sha256="0"*64)) is pub.TrainingPublicationResult.HOLD
+        assert readback(wire=canonical({"body": body | {"scores": [0, 0]}, "signature_b64": signature})) \
+            is pub.TrainingPublicationResult.HOLD
+        assert ports == [request.round_id] * 4
         with pytest.raises(ValueError):
             local.prepare_witnessed_objective_grade(**objective, oracle_raw=oracle + b" ")
         changed_oracle = json.loads(oracle)
@@ -755,3 +801,346 @@ def test_fixed_training_loader_custody(mode, tmp_path, monkeypatch):
         assert inputs.grant == b"admission" and inputs.manifests == ("1"*64, "2"*64)
         assert inputs.plan_sha256 == pin(b"pilot") and events == ["open", "verified", "close"]
     assert not (tmp_path / local._LEDGER).exists()
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_missing_after_seen_marker_is_readback_only_in_both_completion_lanes(tmp_path, monkeypatch, final):
+    from types import SimpleNamespace as NS
+
+    launch = TrainingLaunchBinding(
+        "a"*40, "12345678-aaaa-bbbb-cccc-1234567890ab", "S-1-5-21-11-22-33-1000",
+        "fixture-literal-account", 7, "b"*64,
+    )
+    config = tmp_path / "runtime-config.json"
+    manifests = ("c"*64, "d"*64)
+    turn = TrainingDotReturn("1"*64, "2"*64, ("4" if final else "3")*64, ("5"*64, "6"*64))
+    offer = r._TrainingRoundOffer(turn, turn.request_manifest(), "e"*64, "f"*64, 0, "7"*64, int(time.time())-10)
+    arms = (b"fixture arm A", b"fixture arm B")
+    row = NS(manifest_sha256=manifests[int(final)], fence=3, document="8"*64, user_ref="Sentinel_"+"9"*32)
+    held = []
+    @contextmanager
+    def exact_ledger(cfg, root, sid):
+        assert (cfg, root, sid) == (config, tmp_path, launch.windows_sid)
+        yield NS(native_custody=lambda round_id: row if round_id == turn.round_id else None), lambda: held.append(True)
+    monkeypatch.setattr(local, "_owner_ledger", exact_ledger)
+    monkeypatch.setattr(local, "_verify_current_admission", lambda *a, **k: None)
+    monkeypatch.setattr(local, "_verify_current_grade", lambda *a, **k: None)
+    grade = TrainingGradeAuthority("training-grader-fixture", tmp_path/"policy", "a"*64,
+                                   tmp_path/"verifier", "b"*64)
+    current = int(time.time())
+    body = dict(schema="TrainingIndependentGrade.v1", grader_principal=grade.principal, receipt_id="8"*64,
+                issued_at=current, expires_at=current+30, scores=[87, 96], critical_failure=False,
+                binding=local._exact_round(launch, offer, hashlib.sha256(offer.message.encode()).hexdigest(), row))
+    body["binding"]["artifacts"] = [
+        dict(artifact_ref=ref, sha256=hashlib.sha256(value).hexdigest())
+        for ref, value in zip(turn.artifact_refs, arms, strict=True)
+    ]
+    receipt = canonical({"body": body, "signature_b64": "fixture-only"})
+    nodes = {local._ARMS[0]: arms[0]}
+    def read(path, root, sid, limit):
+        assert root == tmp_path and sid == launch.windows_sid
+        assert path.parent == tmp_path/local._HANDOFF/turn.round_id
+        if path.name not in nodes:
+            raise FileNotFoundError
+        return nodes[path.name]
+    monkeypatch.setattr(local, "_owned_bytes", read)
+    def run():
+        return local.read_owner_training_completion(
+            config=config, repository_root=tmp_path, launch=launch, offer=offer, enrollment=None,
+            grader=grade, manifests=manifests, grant=b"fixture", revalidate_owner=lambda: None,
+            now=lambda: current, final=final,
+        )
+    assert run() is None  # arms alone are not a receipt; stage remains read-only
+    nodes[local._RECEIPT] = receipt
+    with pytest.raises(local.TrainingReceiptReadbackOnly, match="^TRAINING_PRIVATE_ARTIFACTS_PARTIAL_READBACK_ONLY$"):
+        run()
+    nodes[local._ARMS[1]] = arms[1]
+    assert run() == r._TrainingGradeInput(turn.round_id, receipt, arms)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", ["exact", "account", "plan drift", "Run drift", "pins drift", "config drift"])
+def test_unsigned_owner_proposal_is_read_only_current_run_and_exact_plan(mode, tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    from test_training_private_plan import frozen_plan
+    from ai_commerce.learning import training_verifier_custody as verifier
+    from ai_commerce.learning.training_private_plan import private_plan_manifest_digests
+
+    config = tmp_path / "runtime-config.json"
+    launch = TrainingLaunchBinding(
+        "a" * 40, "12345678-aaaa-bbbb-cccc-1234567890ab",
+        "S-1-5-21-11-22-33-1000", "owner-account", 7, "b" * 64,
+    )
+    pins = {
+        "schema": "TrainingOwnerSetupPins.v1", "owner_principal": "training-owner-fixture",
+        "owner_policy_sha256": "c" * 64, "grader_principal": "training-grader-hostops-01",
+        "grader_policy_sha256": "d" * 64, "verifier_sha256": "e" * 64,
+    }
+    config_key = r._TRAINING_OWNER_SETUP_CONFIG
+    raw = {config_key: pins}
+    config_bytes = canonical(raw)
+    project = NS(account_id="mismatch" if mode == "account" else launch.account_id)
+    binding = NS(route_id="decision-project", generation=launch.route_generation)
+    runtime = NS(raw=raw, path=config, principal=launch.windows_sid, project=project,
+                 registration=NS(project_only=True, binding=binding))
+    plan = canonical(frozen_plan())
+    state = dict(proofs=0, reads=[])
+    def guard():
+        if mode == "Run drift" and state["reads"]:
+            raise ValueError("TEST_RUN_DRIFT")
+    def verify_pins(actual, path, root):
+        assert actual == pins and path == config and root == tmp_path
+        state["proofs"] += 1
+        if mode == "pins drift" and state["proofs"] == 2:
+            raise ValueError("TEST_PINS_DRIFT")
+        return pins
+    def read_config(*args):
+        assert args == (config, tmp_path)
+        return raw, b"drift" if mode == "config drift" and state["reads"] else config_bytes
+    def read_private(path, root, sid, limit):
+        assert (path, root, sid, limit) == (
+            tmp_path / "training-v2-pilot.json", tmp_path, launch.windows_sid, 32768,
+        )
+        state["reads"].append(path)
+        return plan + b" " if mode == "plan drift" and len(state["reads"]) > 1 else plan
+    monkeypatch.setattr(r, "_read_owned_json_snapshot", read_config)
+    monkeypatch.setattr(r, "_read_runtime_config", lambda *a, **k: runtime)
+    monkeypatch.setattr(r, "_prove_training_owner_setup_files", verify_pins)
+    monkeypatch.setattr(verifier, "_windows_system_directory", lambda: tmp_path)
+    monkeypatch.setattr(local, "_owned_bytes", read_private)
+    def prohibited(*args, **kwargs):
+        pytest.fail("no signed file, verifier execution, Start or journal in proposal")
+    monkeypatch.setattr(local, "verify_training_admission", prohibited)
+    monkeypatch.setattr(local, "_owner_ledger", prohibited)
+    kwargs = dict(config=config, repository_root=tmp_path, launch=launch,
+                  revalidate_owner=guard, now=lambda: 13000)
+    if mode == "exact":
+        proposal = local.prepare_owner_training_proposal(**kwargs)
+        body = local.decode(proposal.body, 8192)
+        grader = TrainingGradeAuthority(
+            pins["grader_principal"], tmp_path / "training-v2-grader.allowed_signers",
+            pins["grader_policy_sha256"], tmp_path / "OpenSSH" / "ssh-keygen.exe", pins["verifier_sha256"],
+        )
+        assert proposal.body == canonical(body)
+        assert proposal.manifests == private_plan_manifest_digests(plan, launch, grader)
+        assert body["binding"]["manifests"] == list(proposal.manifests) and len(proposal.manifests) == 2
+        assert body["binding"]["account_id"] == launch.account_id and body["binding"]["launch_instance"] == launch.launch_instance
+        assert body["expires_at"] - body["issued_at"] == 1800
+        assert "signature_b64" not in body and state["proofs"] == len(state["reads"]) == 2
+    else:
+        with pytest.raises(ValueError, match="TRAINING_PRIVATE_INPUT_UNVERIFIED|TEST_RUN_DRIFT|TEST_PINS_DRIFT"):
+            local.prepare_owner_training_proposal(**kwargs)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", ["ready", "native required", "existing", "sidecar", "ambiguous absence",
+                                  "expired", "grant/plan mismatch", "race exists", "owner open failure",
+                                  "post-write custody drift"])
+def test_first_ledger_initialize_is_paused_only_exclusive(mode, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    launch = TrainingLaunchBinding(
+        "a" * 40, "12345678-aaaa-bbbb-cccc-1234567890ab",
+        "S-1-5-21-11-22-33-1000", "account", 7, "b" * 64,
+    )
+    cfg = tmp_path / "runtime-config.json"
+    ledger = tmp_path / local._LEDGER
+    proposal = local.TrainingUnsignedOwnerProposal(
+        canonical({"issued_at": 1000, "expires_at": 2800}), "c" * 64, ("d" * 64, "e" * 64))
+    events = []
+    monkeypatch.setattr(local, "_native_no_delete_supported", lambda: mode != "native required")
+    monkeypatch.setattr(r, "_private_identity", lambda path: launch.windows_sid)
+    def verify(**kwargs):
+        assert kwargs["config"] == cfg and kwargs["launch"] == launch and kwargs["now"]() == 1000
+        events.append("proved")
+        if mode == "post-write custody drift" and ledger.exists():
+            raise ValueError("TEST_CUSTODY_CHANGED")
+        return replace(proposal, plan_sha256="0" * 64) if mode == "grant/plan mismatch" else proposal
+    monkeypatch.setattr(local, "prepare_owner_training_proposal", verify)
+    if mode == "existing":
+        ledger.write_bytes(b"unexamined existing")
+    if mode == "sidecar":
+        ledger.with_name(ledger.name + "-wal").write_bytes(b"unexamined sidecar")
+    if mode == "ambiguous absence":
+        old_lstat = Path.lstat
+        def uncertain(path, *a, **k):
+            if path == ledger:
+                raise PermissionError("fixture ambiguous")
+            return old_lstat(path, *a, **k)
+        with monkeypatch.context() as temp:
+            temp.setattr(Path, "lstat", uncertain)
+            with pytest.raises(ValueError, match="^TRAINING_FIRST_LEDGER_ABSENCE_UNPROVEN$"):
+                local.initialize_owner_training_paused(
+                    config=cfg, repository_root=tmp_path, launch=launch, proposal=proposal,
+                    revalidate_owner=lambda: None, now=lambda: 1200,
+                )
+        assert not ledger.exists()
+        return
+    def open_exact(name, flags):
+        assert name == ledger.name and flags == os.O_RDWR | os.O_CREAT | os.O_EXCL
+        events.append("create")
+        if mode == "race exists":
+            ledger.write_bytes(b"concurrent winner")
+        fd = os.open(ledger, flags, 0o600)
+        if mode == "owner open failure":
+            os.close(fd)
+            raise OSError("post-create failure")
+        return fd
+    @contextmanager
+    def held(path, root):
+        assert (path, root) == (ledger, tmp_path)
+        yield launch.windows_sid, SimpleNamespace(open=open_exact)
+    monkeypatch.setattr(r, "_private_access", held)
+    call = lambda: local.initialize_owner_training_paused(
+        config=cfg, repository_root=tmp_path, launch=launch, proposal=proposal,
+        revalidate_owner=lambda: None, now=lambda: 2800 if mode == "expired" else 1200,
+    )
+    if mode == "ready":
+        digest = call()
+        assert digest == hashlib.sha256(ledger.read_bytes()).hexdigest()
+        assert events == ["proved", "proved", "create", "proved"]
+        with sqlite3.connect(ledger.absolute().as_uri() + "?mode=ro", uri=True) as db:
+            assert db.execute("SELECT singleton, paused FROM training_control").fetchall() == [(1, 1)]
+            assert db.execute("SELECT count(*) FROM training_round").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM training_native_attempt").fetchone() == (0,)
+            assert db.execute("SELECT name FROM sqlite_master WHERE name='training_owner_start'").fetchone() is None
+        with pytest.raises(ValueError, match="^TRAINING_FIRST_LEDGER_ALREADY_PRESENT$"):
+            call()
+    else:
+        code = {
+            "native required": "TRAINING_PRIVATE_LEDGER_NO_DELETE_UNPROVEN",
+            "existing": "TRAINING_FIRST_LEDGER_ALREADY_PRESENT",
+            "sidecar": "TRAINING_FIRST_LEDGER_ALREADY_PRESENT",
+            "expired": "TRAINING_PRIVATE_INPUT_UNVERIFIED",
+            "grant/plan mismatch": "TRAINING_PRIVATE_INPUT_UNVERIFIED",
+            "race exists": "TRAINING_FIRST_LEDGER_ALREADY_PRESENT",
+            "owner open failure": "TRAINING_FIRST_LEDGER_UNKNOWN_READBACK",
+            "post-write custody drift": "TRAINING_FIRST_LEDGER_UNKNOWN_READBACK",
+        }[mode]
+        with pytest.raises(ValueError, match="^" + code + "$"):
+            call()
+        if mode == "existing":
+            assert ledger.read_bytes() == b"unexamined existing" and "create" not in events
+        elif mode == "race exists":
+            assert ledger.read_bytes() == b"concurrent winner" and events.count("create") == 1
+        elif mode == "owner open failure":
+            assert ledger.read_bytes() == b"" and events.count("create") == 1
+        elif mode == "post-write custody drift":
+            assert ledger.read_bytes().startswith(b"SQLite format 3") and events.count("create") == 1
+        else:
+            assert not ledger.exists() and "create" not in events
+
+
+@pytest.mark.parametrize("mode", ["prepare", "read-before-write", "start", "owner denied", "account denied",
+                                  "run drift", "wrong signed body", "not pristine",
+                                  "ambiguous confirmed", "ambiguous absent", "after success missing"])
+def test_attended_start_source_integration_one_cas_and_reconciliation(mode, tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    from ai_commerce.hostops_v3 import security
+
+    class Chrome:
+        pass
+
+    class Composition:
+        pass
+
+    sid = "S-1-5-21-11-22-33-1000"
+    owner = (tmp_path, 9, sid)
+    cfg = tmp_path / "AI-Commerce" / r._RUNTIME_CONFIG_LOCATIONS[0]
+    launch = TrainingLaunchBinding(
+        "a" * 40, "12345678-aaaa-bbbb-cccc-1234567890ab", sid, "actual-account", 7,
+        r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+    )
+    expected = local.TrainingUnsignedOwnerProposal(canonical({"private": "fixture"}),
+                                                   "a" * 64, ("b" * 64, "c" * 64))
+    clean = b"initial paused-only database bytes"
+    digest = hashlib.sha256(clean).hexdigest()
+    setup = local.TrainingAttendedFirstSetup(
+        expected, replace(launch, launch_instance="old") if mode == "run drift" else launch, digest,
+    )
+    events = []
+    chrome = Chrome()
+    chrome._operational_custody = lambda: None
+    chrome.hostops = False
+    chrome.runtime = NS(path=cfg)
+    chrome.sender = NS(project_context=(owner, "exact-desktop"))
+    chrome.stop = lambda: False
+
+    def attended(*, attended):
+        assert attended is True
+        return (tmp_path, 10, sid) if mode == "owner denied" else owner
+    monkeypatch.setattr(r, "_SupervisorChrome", Chrome)
+    monkeypatch.setattr(r, "_CODE_ROOT", tmp_path)
+    monkeypatch.setattr(r, "_TrainingOwnerLocalComposition", Composition)
+    monkeypatch.setattr(r, "_owner_training_launch", lambda obj, dot: launch)
+    monkeypatch.setattr(r, "_supervised_desktop", lambda *_: "exact-desktop")
+    monkeypatch.setattr(r.chrome_acquisition, "_enrollment_operator", attended)
+    monkeypatch.setattr(security, "windows_identity", lambda: (sid, False))
+
+    def propose(**kwargs):
+        kwargs["revalidate_owner"]()
+        events.append("proposal")
+        return expected
+    def initialize(**kwargs):
+        kwargs["revalidate_owner"]()
+        assert kwargs["proposal"] == expected
+        events.append("initialize-paused")
+        return digest
+    monkeypatch.setattr(local, "prepare_owner_training_proposal", propose)
+    monkeypatch.setattr(local, "initialize_owner_training_paused", initialize)
+
+    composition = Composition()
+    envelope = {"body": {"private": "wrong" if mode == "wrong signed body" else "fixture"}, "signature_b64": "separate"}
+    composition.job = NS(grant=canonical(envelope), grader=object())
+    composition.enrollment = object()
+    def compose(*args):
+        events.append("private-grant-verified")
+        return composition
+    monkeypatch.setattr(r, "_compose_training_owner_from_protected_pins", compose)
+
+    def owned_bytes(path, root, who, limit):
+        assert (path, root, who, limit) == (cfg.with_name(local._LEDGER), tmp_path, sid, 1024 * 1024)
+        events.append("pristine-ledger-read")
+        return b"changed ledger" if mode == "not pristine" else clean
+    monkeypatch.setattr(local, "_owned_bytes", owned_bytes)
+
+    def readback(**kwargs):
+        kwargs["revalidate_owner"]()
+        assert kwargs["grant"] == composition.job.grant and kwargs["manifests"] == expected.manifests
+        events.append("readback")
+        return mode == "read-before-write" or ("CAS" in events and mode in ("start", "ambiguous confirmed"))
+    monkeypatch.setattr(local, "read_owner_training_started", readback)
+
+    def cas(**kwargs):
+        assert kwargs["paused"] is False and kwargs["expected_paused"] is True
+        kwargs["revalidate_owner"]()
+        events.append("CAS")
+        if mode.startswith("ambiguous"):
+            raise ValueError("TRAINING_PRIVATE_CONTROL_UNKNOWN_READBACK")
+        return True
+    monkeypatch.setattr(local, "set_owner_training_paused", cas)
+
+    kwargs = dict(chrome=chrome, repository_root=tmp_path, now=lambda: 10,
+                  observe_literal_account=lambda: "bad" if mode == "account denied" else launch.account_id)
+    if mode == "prepare":
+        assert local.prepare_attended_first_training_setup(**kwargs) == setup
+        assert events == ["proposal", "initialize-paused"]
+    elif mode in ("owner denied", "account denied", "run drift", "wrong signed body", "not pristine"):
+        with pytest.raises(ValueError, match="^TRAINING_PRIVATE_INPUT_UNVERIFIED$"):
+            local.start_attended_first_training_setup(**kwargs, setup=setup)
+        assert "CAS" not in events
+        if mode in ("owner denied", "account denied", "run drift"):
+            assert events == []
+    else:
+        result = local.start_attended_first_training_setup(**kwargs, setup=setup)
+        assert result == {
+            "read-before-write": "TRAINING_OWNER_START_ALREADY_OBSERVED",
+            "start": "TRAINING_OWNER_START_OBSERVED",
+            "ambiguous confirmed": "TRAINING_OWNER_START_OBSERVED",
+            "ambiguous absent": "TRAINING_OWNER_START_UNKNOWN_READBACK",
+            "after success missing": "TRAINING_OWNER_START_UNKNOWN_READBACK",
+        }[mode]
+        if mode == "read-before-write":
+            assert events == ["private-grant-verified", "readback"]
+        else:
+            assert events.count("CAS") == 1 and events[-1] == "readback"
+    assert list(tmp_path.iterdir()) == []

@@ -4042,6 +4042,101 @@ def _acquire_supervisor_tick_slot(runtime):
         yield
 
 
+def _a03_successor_from_protected_run(runtime, project, requested_a10, run):
+    """Derive one successor lane from authenticated existing owner/native custody."""
+    from ai_commerce.production_orchestration import ProductionPipelineOrchestrator
+
+    failure = "A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED"
+    key = runtime._PRODUCTION_A03_BRAIN_CONFIG
+    policy = project.raw.get(key)
+    if (type(policy) is not dict or not project.registration.project_only
+            or project.registration.evidence_type != "GITHUB_AUTHENTICATED"
+            or project.project is None or not project.project.direct_project
+            or not runtime._chrome_digest(requested_a10)
+            or type(run) is not dict or not runtime._hostops_sha(run.get("source_sha"))
+            or not runtime._chrome_digest(run.get("source_digest"))
+            or type(run.get("instance")) is not str or not _SUPERVISOR_INSTANCE.fullmatch(run["instance"])):
+        deny(failure)
+    runtime._validate_a03_brain_policy_fields(policy)
+    origin = {k: v for k, v in policy.items() if k != "successor_executor"}
+    if ("owner_room" not in origin or not runtime._hostops_sha(origin.get("source_sha"))
+            or run["source_sha"] == origin["source_sha"]):
+        deny(failure)
+    anchor = runtime.cdp_doorbell.A03OwnerRoomAnchor(**origin["owner_room"])
+    scope = project.raw.get(runtime._PRODUCTION_RESEARCH_CONFIG)
+    if type(scope) is not dict:
+        deny(failure)
+    matches = ProductionPipelineOrchestrator.discover_committed_a10_research(
+        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+        authorization_ref=scope["authorization_ref"], include_accepted=True, request_sha256=requested_a10,
+    )
+    if (len(matches) != 1 or matches[0].request_sha256 != requested_a10
+            or matches[0].source_sha != origin["source_sha"]):
+        deny(failure)
+    selected = {"origin_policy_sha256": runtime.digest(origin), "a10_request_sha256": requested_a10,
+                "executor_source_sha": run["source_sha"], "executor_source_digest": run["source_digest"],
+                "executor_run_instance": run["instance"], "room_anchor_sha256": anchor.commitment}
+    existing = policy.get("successor_executor")
+    if existing is not None:
+        if existing != selected:
+            deny("A03_BRAIN_SUCCESSOR_CONFLICT")
+        return selected
+    _require_a03_successor_no_possible_effect(runtime, project, requested_a10)
+    return selected
+
+
+def _require_a03_successor_no_possible_effect(runtime, project, a10_request_sha):
+    """Read the existing protected journal; unrelated proven reservations do not block."""
+    journal = project.journal
+    failure = "A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED"
+    # Match the existing rollback-journal reader; never create WAL sidecars.
+    with runtime._private_access(journal.path, journal.repository_root):
+        with journal.path.open("rb") as stream:
+            header = stream.read(20)
+        if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
+            deny(failure)
+        with journal._registered_snapshot(project.registration, project.principal) as (db, execution, decisions, continuity):
+            if db is None or not execution or not decisions or not continuity:
+                deny(failure)
+            schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='project_wakes'").fetchone()
+            if schema is None:
+                return
+            if schema[0] != runtime._PROJECT_WAKE_TABLE:
+                deny(failure)
+            rows = db.execute("SELECT decision_id, packet_id, chat_id, record FROM project_wakes")
+            for decision_id, packet_id, chat_id, reservation_record in rows:
+                packet = journal._read_continuity_packet(db, packet_id)
+                if packet is None or packet.decision_id != decision_id:
+                    deny(failure)
+                if not runtime._is_a03_brain_project_packet(packet):
+                    continue
+                demand = journal._read_decision_demand(db, decision_id)
+                if (demand is None or demand.execution_id != packet.execution_id or len(demand.coverage) != 1
+                        or demand.coverage[0].identity.kind != runtime._A03_BRAIN_SOURCE):
+                    deny(failure)
+                source = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                                    (demand.coverage[0].identity.key,)).fetchone()
+                if source is None:
+                    deny(failure)
+                coverage, = demand.coverage
+                _, event_key, record, aliases = journal._read_execution_source(
+                    db, coverage.identity, project.registration, source[0])
+                proof = runtime._decode_unique(source[0])
+                runtime._validate_a03_brain_source_proof(proof)
+                if (proof["request_sha256"] != coverage.identity.object_id
+                        or event_key != coverage.event_key or aliases != (coverage.selector,)
+                        or record["event"]["payload_sha256"] != coverage.payload_sha256):
+                    deny(failure)
+                if proof["a10_request_sha256"] != a10_request_sha:
+                    continue
+                # The old native Run already owns this exact reservation. A
+                # virgin row still isn't a transferable executor reservation.
+                saved = runtime._ProjectReservation.read(reservation_record, chat_id)
+                deny("A03_BRAIN_SUCCESSOR_RESERVATION_EXISTS" if runtime._a03_virgin_reservation(saved)
+                     and saved.cdp_target_id is None and saved.cdp_context_id is None
+                     else "A03_BRAIN_SUCCESSOR_POSSIBLE_EFFECT")
+
+
 def _publish_project_issue_config(runtime, root, owner, config, params, proof, approved, *, fresh,
                                   run, raw_run, validate_live):
     """Publish and reconcile one exact config delta without changing launch identity."""
@@ -4054,6 +4149,12 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
         # binds the canonical request to the live Run when building the grant.
         room_publication = ({"owner_room_source_sha": run["source_sha"]}
                             if params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("enable") is True else {})
+        successor_selected = params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get(
+            "bind_successor_a10_request_sha256")
+        if successor_selected is not None:
+            candidate = runtime._read_runtime_config(config, root, registration_only=True)
+            room_publication = {"a03_successor": _a03_successor_from_protected_run(
+                runtime, candidate, successor_selected, run)}
         project, before, after, added = runtime._project_issue_config_delta(
             config, root, owner, params, approved, **room_publication)
         journal = project.journal.path
@@ -4105,6 +4206,10 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
 
             def authorize():
                 runtime._verify_project_issue_bindings(project, added, approved)
+                if successor_selected is not None:
+                    exact = runtime._read_runtime_config(config, root, registration_only=True)
+                    if _a03_successor_from_protected_run(runtime, exact, successor_selected, run) != room_publication["a03_successor"]:
+                        deny("A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED")
                 if research_mode:
                     target_scope = json.loads(after.decode("utf-8-sig"))[runtime._PRODUCTION_RESEARCH_CONFIG]
                     runtime._preflight_project_a10_research(

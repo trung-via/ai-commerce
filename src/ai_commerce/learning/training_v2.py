@@ -5,6 +5,7 @@ a database or rereading a reservation must never dispatch it again.
 """
 from contextlib import closing
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import re
 from pathlib import Path
@@ -16,6 +17,8 @@ _NATIVE_COLUMNS = {
     "prior_refs_json": "TEXT",
     "user_ref": "TEXT",
     "fence": "INTEGER NOT NULL DEFAULT 0",
+    # NULL is legacy/external-only; a virgin slot is pinned to the exact Start.
+    "publication_sha256": "TEXT",
 }
 
 
@@ -74,7 +77,8 @@ class TrainingLedger:
                     document TEXT,
                     prior_refs_json TEXT,
                     user_ref TEXT,
-                    fence INTEGER NOT NULL DEFAULT 0
+                    fence INTEGER NOT NULL DEFAULT 0,
+                    publication_sha256 TEXT
                 );
                 CREATE TABLE IF NOT EXISTS training_resume_witness(
                     grade_id TEXT PRIMARY KEY,
@@ -105,6 +109,7 @@ class TrainingLedger:
     def reserve(
         self, *, round_id: str, variant: str, rubric: str,
         native_manifest_sha256: str | None = None,
+        prepare_grade_publication: bool = False,
     ) -> bool:
         """Explicit first start only; commit the native binding before dispatch.
 
@@ -112,11 +117,14 @@ class TrainingLedger:
         """
         _check_refs(round_id, variant, rubric)
         _check_native_manifest(native_manifest_sha256)
+        if type(prepare_grade_publication) is not bool:
+            raise ValueError("invalid Training publication opt-in")
         with closing(self._connect()) as db, db:
             if native_manifest_sha256 is not None:
                 db.execute("BEGIN IMMEDIATE")
             return self._reserve(
                 db, (round_id, variant, rubric), first=True, manifest=native_manifest_sha256,
+                prepare_grade_publication=prepare_grade_publication,
             )
 
     def native_manifest(self, round_id: str) -> str | None:
@@ -150,7 +158,7 @@ class TrainingLedger:
             return None
         uri = self.database.absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as db:
-            if not _NATIVE_COLUMNS.keys() <= self._native_columns(db):
+            if not (_NATIVE_COLUMNS.keys() - {"publication_sha256"}) <= self._native_columns(db):
                 return None
             row = db.execute(
                 "SELECT manifest_sha256, document, prior_refs_json, user_ref, fence "
@@ -246,12 +254,71 @@ class TrainingLedger:
             return db.execute("UPDATE training_native_attempt SET user_ref = ? WHERE round_id = ?",
                               (user_ref, round_id)).rowcount == 1
 
+    def fence_first_grade_publication(
+        self, *, round_id: str, manifest_sha256: str, document: str, user_ref: str,
+        original_witness_sha256: str, signed_receipt_sha256: str,
+    ) -> bool:
+        """Latch before the first promotion. No authority or replay comes from this row.
+
+        Only an already-authorized independent producer, within the fresh verified
+        original/receipt scope and after pinned empty-slot readback, may call.
+        A successful return belongs only to this invocation, never to a restart.
+        An ambiguous transaction outcome must also be treated as readback only.
+        """
+        _check_refs(round_id)
+        _check_native_ref(user_ref)
+        for digest in (manifest_sha256, document, original_witness_sha256, signed_receipt_sha256):
+            _check_digest(digest)
+        grant = self._owner_start_grant_sha256
+        if grant is None:
+            return False
+        commitment = sha256(json.dumps(
+            ("TrainingFirstGradePublication.v1", grant, round_id, manifest_sha256, document,
+             user_ref, original_witness_sha256, signed_receipt_sha256),
+            separators=(",", ":"),
+        ).encode("ascii")).hexdigest()
+        uri = self.database.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level="IMMEDIATE")) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            if ("publication_sha256" not in self._native_columns(db)
+                    or not _has_owner_start(db, grant)):
+                return False
+            return db.execute(
+                "UPDATE training_native_attempt SET publication_sha256 = ? "
+                "WHERE round_id = ? AND manifest_sha256 = ? AND document = ? AND user_ref = ? "
+                "AND fence = 3 AND prior_refs_json IS NOT NULL AND publication_sha256 = ? "
+                "AND EXISTS (SELECT 1 FROM training_round WHERE round_id = ? AND grade_id IS NULL)",
+                (commitment, round_id, manifest_sha256, document, user_ref, f"virgin:{grant}", round_id),
+            ).rowcount == 1
+
+    def grade_publication_commitment(self, round_id: str) -> str | None:
+        """Read the existing latch (not a permit); absence is not a publish decision."""
+        _check_refs(round_id)
+        if not self.database.exists():
+            return None
+        uri = self.database.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+            if "publication_sha256" not in self._native_columns(db):
+                return None
+            row = db.execute(
+                "SELECT publication_sha256 FROM training_native_attempt WHERE round_id = ?", (round_id,),
+            ).fetchone()
+            if row is None or row[0] is None:
+                return None
+            if type(row[0]) is str and row[0].startswith("virgin:"):
+                _check_digest(row[0][len("virgin:"):])
+                return None
+            _check_digest(row[0])
+            return row[0]
+
     def resume_after(
         self, *, grade_id: str, successor: tuple[str, str, str],
         resume_witness: str | None = None,
         native_manifest_sha256: str | None = None,
         original_manifest_sha256: str | None = None,
         native_origin: tuple[str, str] | None = None,
+        prepare_grade_publication: bool = False,
     ) -> str | None:
         """On explicit readiness/resume, advance from the exact latest grade.
 
@@ -259,6 +326,8 @@ class TrainingLedger:
         that reservation is newer and this call cannot schedule another.
         """
         _check_refs(grade_id)
+        if type(prepare_grade_publication) is not bool:
+            raise ValueError("invalid Training publication opt-in")
         _check_candidate(successor)
         _check_native_manifest(native_manifest_sha256)
         _check_native_manifest(original_manifest_sha256)
@@ -297,12 +366,18 @@ class TrainingLedger:
             ).fetchone()
             if witness != (None if resume_witness is None else (resume_witness,)):
                 return None
-            return successor[0] if self._reserve(db, successor, manifest=native_manifest_sha256) else None
+            return successor[0] if self._reserve(
+                db, successor, manifest=native_manifest_sha256,
+                prepare_grade_publication=prepare_grade_publication,
+            ) else None
 
     def _reserve(
         self, db, candidate: tuple[str, str, str], *, first: bool = False, manifest: str | None = None,
+        prepare_grade_publication: bool = False,
     ) -> bool:
         if self._owner_start_grant_sha256 is not None and (manifest is None or not self._start_allows_native(db)):
+            return False
+        if prepare_grade_publication and (manifest is None or self._owner_start_grant_sha256 is None):
             return False
         round_id, variant, rubric = candidate
         if manifest is not None and db.execute(
@@ -325,8 +400,9 @@ class TrainingLedger:
         if cursor.rowcount != 1:
             return False
         if manifest is not None:
-            db.execute("INSERT INTO training_native_attempt(round_id, manifest_sha256) VALUES (?, ?)",
-                       (round_id, manifest))
+            db.execute("INSERT INTO training_native_attempt(round_id, manifest_sha256, publication_sha256) "
+                       "VALUES (?, ?, ?)", (round_id, manifest, f"virgin:{self._owner_start_grant_sha256}"
+                                            if prepare_grade_publication else None))
         return True
 
     def accept_grade(
