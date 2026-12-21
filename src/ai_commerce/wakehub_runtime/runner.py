@@ -12077,12 +12077,7 @@ def _read_a03_request_chunk(runtime: _RuntimeConfig, *, decision_id: str, packet
             journal._check_decision_source_custody(db, registration, demand)
             # The accepted A10/A03 reader also opens the existing Production
             # journal read-only. Refuse WAL mode before it could create a shim.
-            production_db = Path(runtime.raw[_PRODUCTION_RESEARCH_CONFIG]["state_dir"]) / "production.sqlite"
-            with _private_access(production_db, journal.repository_root):
-                with production_db.open("rb") as stream:
-                    header = stream.read(20)
-                _require(header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x01\x01",
-                         "A03_BRAIN_READER_JOURNAL_MODE_UNVERIFIED")
+            with _a03_production_rollback_db(runtime):
                 policy, a10_sha, task = _read_project_a03_brain_demand(db, journal, registration, runtime, demand)
             if policy.successor_executor is not None:
                 _require(successor_config_attested is True, "A03_BRAIN_READER_NATIVE_RUN_UNVERIFIED")
@@ -12209,6 +12204,112 @@ def _a03_reader_rollback_db(path: Path, root: Path):
         yield
 
 
+
+# Production is an existing owner-write store, not a confidential WakeHub handoff.
+# FILE_GENERIC_READ | FILE_GENERIC_EXECUTE (mapped, no generic or write bits).
+_A03_PRODUCTION_READ_ACE = 0x1200A9
+_A03_PRODUCTION_ACL_HOLD = "A03_BRAIN_READER_PRODUCTION_ACL_UNVERIFIED"
+_A03_PRODUCTION_ROLLBACK_HOLD = "A03_BRAIN_READER_PRODUCTION_ROLLBACK_UNVERIFIED"
+_A03_PRODUCTION_PATH_HOLD = "A03_BRAIN_READER_PRODUCTION_PATH_UNVERIFIED"
+
+
+def _validate_a03_production_read_acl(owner, aces, principal) -> None:
+    trusted = {principal, "S-1-5-18", "S-1-5-32-544", "S-1-3-4"}
+    _require(type(principal) is str and re.fullmatch(r"S-1-[0-9]+(?:-[0-9]+)+", principal)
+             and owner == principal and type(aces) in (tuple, list) and 0 < len(aces) <= 128,
+             _A03_PRODUCTION_ACL_HOLD)
+    owner_allow = False
+    for ace in aces:
+        _require(type(ace) is tuple and len(ace) == 4, _A03_PRODUCTION_ACL_HOLD)
+        kind, flags, mask, sid = ace
+        _require(type(kind) is int and kind in (0, 1) and type(flags) is int and 0 <= flags <= 0x1F
+                 and type(mask) is int and 0 <= mask <= 0xFFFFFFFF
+                 and type(sid) is str and re.fullmatch(r"S-1-[0-9]+(?:-[0-9]+)+", sid),
+                 _A03_PRODUCTION_ACL_HOLD)
+        if kind == 0:
+            # A foreign inherited template with write/delete/ACL rights is
+            # rejected too, including INHERIT_ONLY on the containing directory.
+            _require(sid in trusted or mask & ~_A03_PRODUCTION_READ_ACE == 0, _A03_PRODUCTION_ACL_HOLD)
+            owner_allow |= sid == principal and not flags & 8 and bool(mask & 0x20000)
+    _require(owner_allow, _A03_PRODUCTION_ACL_HOLD)
+
+
+@contextmanager
+def _a03_production_rollback_db(runtime):
+    """Keep the existing Production DB read-only; don't impose WakeHub DACL shape."""
+    from ai_commerce.opportunity.signals.files import ledger_path
+    from ai_commerce.opportunity.core.models import OpportunityError
+
+    root = runtime.journal.repository_root
+    path = Path(runtime.raw[_PRODUCTION_RESEARCH_CONFIG]["state_dir"]) / "production.sqlite"
+    _private_path(path, root)
+
+    def checked_path():
+        try:
+            _require(ledger_path(path, create=False) == path, _A03_PRODUCTION_PATH_HOLD)
+        except (OSError, OpportunityError):
+            raise RuntimeHold(_A03_PRODUCTION_PATH_HOLD) from None
+
+    def check_rollback(stream):
+        stream.seek(0)
+        header = stream.read(20)
+        _require(header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x01\x01",
+                 _A03_PRODUCTION_ROLLBACK_HOLD)
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                path.with_name(path.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            raise RuntimeHold(_A03_PRODUCTION_ROLLBACK_HOLD)
+
+    with ExitStack() as held:
+        checked_path()
+        if os.name == "nt":
+            from ai_commerce.hostops_v3.security import windows_identity
+            from ai_commerce.wakehub.native_journal import NativeDenied, WindowsPathCustody
+
+            _require(windows_identity()[0] == runtime.principal, _A03_PRODUCTION_ACL_HOLD)
+
+            def registered_acl():
+                try:
+                    values = tuple(WindowsPathCustody._descriptor(str(item)) for item in (path.parent, path))
+                except (OSError, NativeDenied):
+                    raise RuntimeHold(_A03_PRODUCTION_ACL_HOLD) from None
+                for owner, aces in values:
+                    _validate_a03_production_read_acl(owner, aces, runtime.principal)
+                return values
+
+            try:
+                for part in reversed(path.parents):
+                    handle, close = _windows_handle(part, 0, directory=True)
+                    held.callback(close, handle)
+                # Deny DB writes/replacement for the bounded header+SQLite read.
+                handle, close = _windows_handle(path, os.O_RDONLY, read_only_share=True)
+                held.callback(close, handle)
+            except (OSError, PrivateStateError):
+                raise RuntimeHold(_A03_PRODUCTION_PATH_HOLD) from None
+            checked_path()
+            acl = registered_acl()
+        else:
+            held.enter_context(_private_access(path, root))
+            registered_acl = lambda: None
+            acl = None
+
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            _require(_regular(before) and os.path.samestat(before, path.lstat()), _A03_PRODUCTION_PATH_HOLD)
+            check_rollback(stream)
+            yield
+            after = os.fstat(stream.fileno())
+            _require(os.path.samestat(before, after) and os.path.samestat(after, path.lstat())
+                     and (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                     == (after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                     _A03_PRODUCTION_PATH_HOLD)
+            checked_path()
+            check_rollback(stream)
+            _require(registered_acl() == acl, _A03_PRODUCTION_ACL_HOLD)
+
+
 def _is_exact_retained_a03_presend(runtime, saved) -> bool:
     return (saved.selection == runtime.project
             and saved.phase == "PRE_SEND" and saved.delivery_reason == _A03_PRESEND_EXACT_FAILURE
@@ -12231,8 +12332,7 @@ def _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved):
              failure)
     journal = runtime.journal
     journal._check_decision_source_custody(db, runtime.registration, demand)
-    production_db = Path(runtime.raw[_PRODUCTION_RESEARCH_CONFIG]["state_dir"]) / "production.sqlite"
-    with _a03_reader_rollback_db(production_db, journal.repository_root):
+    with _a03_production_rollback_db(runtime):
         policy, _, task = _read_project_a03_brain_demand(db, journal, runtime.registration, runtime, demand)
         _require(policy.owner_room is not None and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256,
                  failure)

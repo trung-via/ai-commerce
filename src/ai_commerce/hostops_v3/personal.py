@@ -3826,7 +3826,9 @@ def _supervisor_retirement_custody(runtime, root, owner, prior, pid, config, *, 
         code = str(exc) if isinstance(exc, runtime.RuntimeHold) else None
         if project is not None and code in runtime._PROJECT_ACTIVATION_HOLDS | {
                 "DECISION_OPERATION_CUSTODY_UNRESOLVED", "PROJECT_RESERVATION_INVALID",
-                "SUPERVISOR_DELIVERY_UNRESOLVED",
+                "SUPERVISOR_DELIVERY_UNRESOLVED", "A03_PRESEND_RETAINED_ROW_UNVERIFIED",
+                "A03_BRAIN_READER_PRODUCTION_ACL_UNVERIFIED", "A03_BRAIN_READER_PRODUCTION_ROLLBACK_UNVERIFIED",
+                "A03_BRAIN_READER_PRODUCTION_PATH_UNVERIFIED",
         }:
             print(f"SUPERVISOR_PROJECT_CUSTODY {code}", file=sys.stderr)
         return code if code in _SUPERVISOR_RETIREMENT_HOLDS else "SUPERVISOR_RETIREMENT_CUSTODY_UNVERIFIED"

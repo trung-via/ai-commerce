@@ -270,7 +270,7 @@ def offline(request, composition_worker_diagnostics):
     sys.audit("socket.__new__", None, socket.AF_INET, socket.SOCK_STREAM, 0)
 
 
-def _set_windows_fixture_custody(path, principal, *, group_access=0):
+def _set_windows_fixture_custody(path, principal, *, group_access=0, group_sid="BU"):
     """Give a newly created fixture object an explicit owner and private DACL."""
     import ctypes
     from ctypes import wintypes
@@ -288,7 +288,7 @@ def _set_windows_fixture_custody(path, principal, *, group_access=0):
     kernel.LocalFree.restype = ctypes.c_void_p
     descriptor = ctypes.c_void_p()
     inherit = "OICI" if path.is_dir() else ""
-    group = f"(A;{inherit};{group_access:#x};;;BU)" if group_access else ""
+    group = f"(A;{inherit};{group_access:#x};;;{group_sid})" if group_access else ""
     assert convert(f"O:{principal}D:P(A;{inherit};FA;;;{principal}){group}", 1,
                    ctypes.byref(descriptor), None), "fixture security descriptor failed"
     try:
@@ -21557,6 +21557,8 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
 
     f = project_issue_ingress
     prod, a10 = tmp_path / "production", tmp_path / "a10"
+    prod.mkdir(mode=0o700)
+    _a03_fixture_production_acl(prod, f.owner)
     a10.mkdir()
     grant = LocalAuthorization(journey_id="real01", cycle_id="real01", job_id="a10_a03_e2e_real_01",
                                source_sha=f.registration.source_sha, authorization_ref="source-native-test")
@@ -22056,6 +22058,86 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
             assert saved.user_turn_ref is None
 
 
+_A03_FIXTURE_FOREIGN_READER = "S-1-5-21-101-102-103-104"
+
+
+def _a03_fixture_production_acl(path, owner, *, foreign_mask=0x1200A9):
+    if os.name == "nt":
+        _set_windows_fixture_custody(path, owner, group_access=foreign_mask,
+                                     group_sid=_A03_FIXTURE_FOREIGN_READER)
+
+
+def test_a03_production_acl_accepts_only_exact_owner_and_read_only_foreign_aces():
+    principal = "S-1-5-21-200-201-202-203"
+    foreign = _A03_FIXTURE_FOREIGN_READER
+    own = (0, 0, 0x1F01FF, principal)
+    safe = (0, 0x10, 0x1200A9, foreign)
+    r._validate_a03_production_read_acl(principal, [own, safe], principal)
+    denied = []
+    for bad_right in (0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000,
+                      0x01000000, 0x02000000, 0x10000000, 0x20000000, 0x40000000, 0x80000000):
+        denied.append([own, (0, 0x10, safe[2] | bad_right, foreign)])
+    denied.extend(([own, (0, 8, 2, foreign)], [own, (5, 0, 1, foreign)], [own, (0, 32, 1, foreign)],
+                   [own, (0, 0, 1, "unknown")], [safe], [(0, 8, own[2], principal)], []))
+    for aces in denied:
+        with pytest.raises(r.RuntimeHold, match=r._A03_PRODUCTION_ACL_HOLD):
+            r._validate_a03_production_read_acl(principal, aces, principal)
+    with pytest.raises(r.RuntimeHold, match=r._A03_PRODUCTION_ACL_HOLD):
+        r._validate_a03_production_read_acl(foreign, [own, safe], principal)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires a real Windows held file and inherited DACL")
+@pytest.mark.parametrize("mode", [
+    "readable", "parent-write", "file-write", "wal", "wal-sidecar", "shm", "journal", "owner-writer-active",
+])
+def test_a03_production_readonly_real_windows_handle_and_inherited_acl(tmp_path, mode):
+    from ai_commerce.hostops_v3.security import windows_identity
+    from ai_commerce.remote.local_completion_handoff import _private_identity
+    from ai_commerce.wakehub.native_journal import WindowsPathCustody
+
+    principal = windows_identity()[0]
+    prod, root = tmp_path / "production", tmp_path / "checkout"
+    prod.mkdir()
+    root.mkdir()
+    _a03_fixture_production_acl(prod, principal, foreign_mask=0x1200AB if mode == "parent-write" else 0x1200A9)
+    path = prod / "production.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        if mode == "wal":
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("CREATE TABLE proof (value INTEGER)")
+        db.execute("INSERT INTO proof VALUES (7)")
+        db.commit()
+    if mode == "file-write":
+        _a03_fixture_production_acl(path, principal, foreign_mask=0x1200AB)
+    if mode in ("wal-sidecar", "shm", "journal"):
+        suffix = "wal" if mode == "wal-sidecar" else mode
+        path.with_name(path.name + "-" + suffix).write_bytes(b"local synthetic sidecar")
+    runtime = SimpleNamespace(principal=principal, journal=SimpleNamespace(repository_root=root),
+                              raw={r._PRODUCTION_RESEARCH_CONFIG: {"state_dir": str(prod)}})
+    before = {file.name: file.read_bytes() for file in prod.iterdir()}
+    assert WindowsPathCustody._descriptor(str(path))[0] == principal
+    if mode == "readable":
+        assert (0, 0x10, 0x1200A9, _A03_FIXTURE_FOREIGN_READER) in WindowsPathCustody._descriptor(str(path))[1]
+        with pytest.raises(r.HandoffBlocked, match="HANDOFF_PERMISSIONS_INVALID"):
+            _private_identity(prod)
+        with pytest.raises(r.HandoffBlocked, match="HANDOFF_PERMISSIONS_INVALID"):
+            _private_identity(path)
+        with r._a03_production_rollback_db(runtime), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT value FROM proof").fetchall() == [(7,)]
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                db.execute("UPDATE proof SET value=8")
+    elif mode == "owner-writer-active":
+        with path.open("r+b"), pytest.raises(r.RuntimeHold, match=r._A03_PRODUCTION_PATH_HOLD):
+            with r._a03_production_rollback_db(runtime):
+                pytest.fail("observer must not take over an existing writer")
+    else:
+        failure = r._A03_PRODUCTION_ACL_HOLD if mode.endswith("-write") else r._A03_PRODUCTION_ROLLBACK_HOLD
+        with pytest.raises(r.RuntimeHold, match=failure):
+            with r._a03_production_rollback_db(runtime):
+                pytest.fail("unsafe Production reached verifier")
+    assert before == {file.name: file.read_bytes() for file in prod.iterdir()}
+
+
 def test_a03_exact_reader_is_witness_bound_and_never_writes(project_issue_ingress, monkeypatch, tmp_path):
     from base64 import b64decode
     from ai_commerce.production_orchestration import a03_brain_request as request
@@ -22071,7 +22153,8 @@ def test_a03_exact_reader_is_witness_bound_and_never_writes(project_issue_ingres
     policy = r._A03BrainStandingPolicy("d" * 64, "fixture-only", "2026-12-21T00:00:00Z",
                                        task.source_sha, request.A03_OWNER_LOCAL_READER)
     prod = tmp_path / "fixture-owner"
-    prod.mkdir()
+    prod.mkdir(mode=0o700)
+    _a03_fixture_production_acl(prod, f.owner)
     with closing(sqlite3.connect(prod / "production.sqlite")) as db:
         db.execute("CREATE TABLE fixture(x INTEGER)")
     runtime = SimpleNamespace(registration=f.registration, project=selection, journal=f.journal, principal=f.owner,
