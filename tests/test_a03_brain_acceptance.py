@@ -15,7 +15,7 @@ from test_a03_brain_aggregate import IDENTITY, IDS, make, wire
 @pytest.fixture
 def staged(monkeypatch, tmp_path):
     store = CreativeSidecarStore(CreativeStore(tmp_path))
-    task = SimpleNamespace(request_sha256=IDS["request_sha256"],
+    task = SimpleNamespace(request_sha256=IDS["request_sha256"], selection_provenance=None,
                            brief_sha256=IDENTITY["brief_sha256"], intake_receipt_sha256="f" * 64,
                            to_dict=lambda: {"correlation_id": IDS["correlation_id"],
                                             "brief_id": IDENTITY["brief_id"],
@@ -164,3 +164,28 @@ def test_room_mode_rejects_nonoriginal_or_wrong_witness(staged, mint_args, overr
     with pytest.raises(OrchestrationError, match="RESERVED_TURN"):
         accept(mint(make(), room_anchor=mode["room_anchor_sha256"], **mint_args), **(mode | override))
     assert not (store.root / "brain-turn-by-request").exists()
+
+
+
+def test_a03_owner_assumption_receipts_are_not_market_evidence(staged, monkeypatch):
+    from ai_commerce.wakehub_runtime import runner as runtime
+
+    store, mint, accept, resume = staged
+    _, task = m._store(None, None)
+    monkeypatch.setattr(task, "selection_provenance", "OWNER_ASSUMPTION")
+    old_task = task.to_dict()
+    monkeypatch.setattr(task, "to_dict", lambda: old_task | {"evidence_refs": []})
+    response = make()
+    for candidate in response["r2"]["explore"]:
+        candidate["source_refs"] = []
+    response["r3"]["evidence_refs"] = []
+    result = accept(mint(response))
+    assert result.selection_provenance == "OWNER_ASSUMPTION"
+    assert runtime._a03_brain_readback_result(result).code == "A03_HYPOTHESIS_R2_R3_OUTPUT_VERIFIED"
+    assert result == resume()
+    for name, key in (("brain-r2-results", result.r2_sha256), ("brain-r3-results", result.r3_sha256),
+                      ("brain-production-packages", result.package_sha256)):
+        raw = store._read(name, key)
+        assert raw["selection_provenance"] == "OWNER_ASSUMPTION" and raw["factual_status"] == "UNVERIFIED"
+    status, inspected = resume.inspect()
+    assert status == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED" and inspected == result

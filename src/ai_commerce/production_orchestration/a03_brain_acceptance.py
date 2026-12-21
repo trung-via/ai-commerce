@@ -27,6 +27,7 @@ class A03BrainOwnerReadback:
     package_sha256: str | None = None
     a04_readiness: str | None = None
     a04_readiness_sha256: str | None = None
+    selection_provenance: str | None = None
 
 
 def _store(owner, a10_request_sha256):
@@ -86,9 +87,11 @@ def _resume(store, task, expected, observation_sha, custody, identity, *, persis
     raw = doc["raw_response_utf8"].encode("utf-8")
     require(bytes_digest(raw) == doc["response_sha256"], "A03_BRAIN_OBSERVATION_MISMATCH")
     inputs = _keys(task, expected)
+    provenance = ({"selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED"}
+                  if task.selection_provenance == "OWNER_ASSUMPTION" else {})
     r2 = parse_aggregate_r2(raw, **inputs)
     r2_sha = persist(store, "brain-r2-results", {
-        "schema_version": "A03BrainR2Readback.v1",
+        "schema_version": "A03BrainR2Readback.v1", **provenance,
         "scope": "BRAIN_WITNESSED", "request_sha256": task.request_sha256,
         "intake_receipt_sha256": task.intake_receipt_sha256,
         "observation_sha256": observation_sha, "response_sha256": r2.original_sha256,
@@ -108,19 +111,20 @@ def _resume(store, task, expected, observation_sha, custody, identity, *, persis
     except CreativeValidationError:
         return A03BrainOwnerReadback("R3_OUTPUT_INVALID_R2_RETAINED", observation_sha, r2_sha)
     package_sha = persist(store, "brain-production-packages", {
-        "schema_version": "A03BrainProductionPackage.v1", "request_sha256": task.request_sha256,
+        "schema_version": "A03BrainProductionPackage.v1", **provenance, "request_sha256": task.request_sha256,
         "r2_receipt_sha256": r2_sha, "observation_sha256": observation_sha,
         "selected_pin": selected.to_dict(), "spec": package.to_dict(),
         "evidence_refs": list(evidence), "hypotheses": list(hypotheses),
         "media": "NOT_GENERATED", "media_qa": "UNVERIFIED", "a04_readiness": "UNVERIFIED",
     })
     r3_sha = persist(store, "brain-r3-results", {
-        "schema_version": "A03BrainR3Readback.v1", "request_sha256": task.request_sha256,
+        "schema_version": "A03BrainR3Readback.v1", **provenance, "request_sha256": task.request_sha256,
         "observation_sha256": observation_sha, "r2_receipt_sha256": r2_sha,
         "logical_r3_sha256": section_sha, "package_sha256": package_sha,
         "model": "UNKNOWN", "effort": "UNKNOWN", "token_usage": None, "cost": None,
     })
-    return A03BrainOwnerReadback("R2_R3_BRAIN_OUTPUT_VERIFIED", observation_sha, r2_sha, r3_sha, package_sha)
+    return A03BrainOwnerReadback("R2_R3_BRAIN_OUTPUT_VERIFIED", observation_sha, r2_sha, r3_sha, package_sha,
+                                 selection_provenance=task.selection_provenance)
 
 
 def capture_a03_brain_turn(
@@ -212,8 +216,10 @@ def record_a04_brain_readiness(owner, a10_request_sha256, result: A03BrainOwnerR
     require(status == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED" and checked == result,
             "A03_BRAIN_PACKAGE_READBACK_REQUIRED")
     store, task = _store(owner, a10_request_sha256)
+    provenance = ({"selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED"}
+                  if task.selection_provenance == "OWNER_ASSUMPTION" else {})
     digest = _write_read(store, "brain-a04-readiness", {
-        "schema_version": "A03BrainA04Readiness.v1", "request_sha256": task.request_sha256,
+        "schema_version": "A03BrainA04Readiness.v1", "request_sha256": task.request_sha256, **provenance,
         "observation_sha256": result.observation_sha256, "r2_sha256": result.r2_sha256,
         "r3_sha256": result.r3_sha256, "package_sha256": result.package_sha256,
         "status": status, "a04_invoked": False,

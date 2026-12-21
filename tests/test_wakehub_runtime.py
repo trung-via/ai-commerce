@@ -26014,7 +26014,8 @@ def test_a10_m00_dot_research_return_full_acceptance_and_rejections(flat05, tmp_
     store = CreativeStore(prod_dir / "creative")
 
     # 1. Missing/wrong Dot target holds fresh A10 unreserved with ZERO Project fallback, while independent PULSE progresses on Project!
-    register_a10("dot-acc-held-first", "cyc-held-1", "Discover held desk tray")
+    real01_job = "a10_a03_e2e_real_01"
+    register_a10(real01_job, "cyc-held-1", "Discover held desk tray")
     monkeypatch.setattr(r, "_dot_target_user_env", lambda: other_dot_url)
     hold_mis = r._run_project_wake(make_chrome(), owned_health)
     assert hold_mis == r.Result("HOLD", "DOT_TARGET_DIGEST_MISMATCH", r._A10_RESEARCH_EVIDENCE)
@@ -26040,7 +26041,7 @@ def test_a10_m00_dot_research_return_full_acceptance_and_rejections(flat05, tmp_
     monkeypatch.setattr(r, "_dot_target_user_env", lambda: fake_dot_url)
 
     # 2. Fresh A10 -> >45s pending on Dot -> generic Dot (45s) & PULSE both dispatch while pending -> later tick completes!
-    plan["dot-acc-held-first"] = "PENDING"
+    plan[real01_job] = "PENDING"
     t0 = cdp_clock[0]
     clicks_before = cdp_state["click_count"]
     pend = r._run_project_wake(make_chrome(), owned_health)
@@ -26058,6 +26059,30 @@ def test_a10_m00_dot_research_return_full_acceptance_and_rejections(flat05, tmp_
     assert slow_saved.phase == "SEND_RESERVED" and slow_saved.dot_target_sha256 == fake_dot_sha
     assert slow_saved.user_turn_ref == slow_tab.user_ref
     assert fake_dot_url not in slow_raw
+    # Protected assumption preflight must consume the exact canonical original.
+    active = make_chrome().runtime
+    with closing(sqlite3.connect(journal_path)) as db:
+        packet_id, = db.execute("SELECT packet_id FROM project_wakes WHERE decision_id=?", (slow_did,)).fetchone()
+        slow_packet = active.journal._read_continuity_packet(db, packet_id)
+        original_preview = r._project_wake_preview(db, registration, slow_packet)
+    original_reservation = slow_saved.id_for(slow_packet, slow_saved.selection)
+    opened, seen_original = personal._owner_assumption_original(
+        r, active, original_preview["request_sha256"], original_reservation,
+    )
+    assert opened._grant().job_id == real01_job
+    assert seen_original == (packet_id, slow_did, r.bytes_digest(slow_raw.encode("utf-8")))
+    # Same reservation identities with missing frame/loader or changed canonical
+    # payload fail closed without consulting the browser or replacing evidence.
+    for bad in (replace(slow_saved, cdp_frame_id=None, cdp_loader_id=None),
+                replace(slow_saved, payload_sha256="0"*64)):
+        with closing(sqlite3.connect(journal_path)) as db, db:
+            db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (bad.record(), slow_did))
+        try:
+            with pytest.raises((personal.Denied, r.RuntimeHold), match="A10_OWNER_ASSUMPTION_ORIGINAL_UNVERIFIED"):
+                personal._owner_assumption_original(r, active, original_preview["request_sha256"], original_reservation)
+        finally:
+            with closing(sqlite3.connect(journal_path)) as db, db:
+                db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (slow_raw, slow_did))
     # HostOps snapshot & _verify_project_journal validate cleanly on Dot A10 SEND_RESERVED with user_turn_ref!
     now_ms = r.time_ns() // 1_000_000
     j_snap = personal._wake_observe_journal(
@@ -26081,7 +26106,7 @@ def test_a10_m00_dot_research_return_full_acceptance_and_rejections(flat05, tmp_
     assert pulse2.status == "BRAIN_CORRELATED" and pulse2.evidence_type == r._PULSE_WAIT_BRAIN_EVIDENCE
 
     # Now Mark D completes >45s later -> read-only reconcile commits SELECT + real A03, closes ONLY slow_tab!
-    plan["dot-acc-held-first"] = "SELECT"
+    plan[real01_job] = "SELECT"
     clicks_pre_done = cdp_state["click_count"]
     done1 = r._run_project_wake(make_chrome(), owned_health)
     assert (done1.status, done1.code) == ("BRAIN_CORRELATED", "A10_RESEARCH_A03_ACCEPTED")
@@ -26089,7 +26114,7 @@ def test_a10_m00_dot_research_return_full_acceptance_and_rejections(flat05, tmp_
     assert slow_tab.target_id in cdp_state["closed_targets"]
     assert cdp_state["manual_tab"] in cdp_state["context"].pages
     assert cdp_state["manual_tab"].target_id not in cdp_state["closed_targets"]
-    b1 = json.loads((a10_dir / "dot-acc-held-first" / "brief.json").read_bytes())
+    b1 = json.loads((a10_dir / real01_job / "brief.json").read_bytes())
     assert store.load_brief(brief_digest(b1)) == b1
 
     # 3. Nonselect terminals (NO_SUITABLE_OPPORTUNITY & INSUFFICIENT_EVIDENCE) consume once WITHOUT A03!
