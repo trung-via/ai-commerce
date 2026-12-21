@@ -332,8 +332,14 @@ def test_manifest_uses_real_registered_source_owners_and_test_closure():
     # MT-01 selects only the owner, its immediate/two-hop consumers and the
     # explicitly registered onboarding owners. Deeper transitive imports are
     # reported for review; they must not balloon the mandatory CI test set.
+    # The protected HostOps successor imports production orchestration, and
+    # ef02-wake owns chrome_acquisition, which imports HostOps personal.
+    wake_owner = next(group for group in groups if group.name == "ef02-wake")
+    assert "src/ai_commerce/remote/chrome_acquisition.py" in (
+        set(plan.affected_paths) & set(wake_owner.paths)
+    )
     expected_groups = {
-        "production-orchestration", "a03", "a04", "a10", "cli",
+        "production-orchestration", "a03", "a04", "a10", "cli", "ef02-wake",
     }
     assert set(plan.selected_groups) == expected_groups
     assert any(w.startswith("DEFERRED_TRANSITIVE_IMPORT_PATHS:") for w in plan.inventory_warnings)
