@@ -3009,8 +3009,58 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             latest.record_phase("PREFLIGHT", "READY", {"T05_COMPOSER_READY": 12})
             old_readback = r._ProjectWakeDiagnostic(txn, request, packet, saved, readback=True)
             old_readback.record_phase("READBACK", "RETURNED", {})
+            exact = r._read_project_wake_diagnostic(
+                txn.journal.path, txn.journal.repository_root, owner, now,
+                binding=(packet.decision_id, packet.packet_id, request.event_key, saved.payload_sha256),
+            )
+        self.assertEqual(exact, old_readback.value)
+        self.assertIn("NATIVE_SEND", exact["phases"])
+        self.assertEqual(exact["phases"]["READBACK"]["status"], "RETURNED")
+        retained_bytes = path.read_bytes()
+        with patch.object(r, "_private_identity", return_value=owner), \
+             patch.object(r, "time_ns", return_value=now * 10**6), \
+             patch.object(r._Transaction, "write", side_effect=OSError("optional telemetry")):
+            old_readback.record_phase("TAB_CLOSE", "WAIT_USER_RECEIPT", {})
+        self.assertEqual(path.read_bytes(), retained_bytes)
         collected = hostops._validate_wakehub_operational_snapshot(self.collect(owner))
         self.assertEqual(collected["wakehub_snapshot"]["journal"]["project_diagnostic"], latest.value)
+
+    def test_optional_wake_diagnostic_archive_is_bounded_and_fresh(self):
+        now = 2 * r._PROJECT_DIAGNOSTIC_MAX_AGE_MS
+        def sample(mark, at=now):
+            return {
+                **dict.fromkeys(r._PROJECT_DIAGNOSTIC_BINDING, mark * 64),
+                "producer": r._PROJECT_DIAGNOSTIC_PRODUCER,
+                "phases": {"PREFLIGHT": {"observed_at_ms": at, "status": "HOLD", "elapsed_ms": {}}},
+                "agy": None,
+            }
+
+        value = sample("1")
+        for mark in "234":
+            value = r._project_wake_diagnostic_merge(value, sample(mark), now, readback=False)
+        self.assertEqual(r._project_wake_diagnostic_snapshots(value, now),
+                         (sample("4"), sample("3"), sample("2")))
+        value = r._project_wake_diagnostic_merge(value, sample("2"), now, readback=True)
+        self.assertEqual(r._project_wake_diagnostic_snapshots(value, now),
+                         (sample("4"), sample("3"), sample("2")))
+        stale = sample("1", now - r._PROJECT_DIAGNOSTIC_MAX_AGE_MS - 1)
+        self.assertEqual(r._project_wake_diagnostic_snapshots(
+            dict(sample("4"), recent=[stale, sample("4")]), now), (sample("4"),))
+        self.assertEqual(r._project_wake_diagnostic_snapshots(
+            dict(sample("4"), recent=[{"unknown": True}, sample("3")]), now),
+            (sample("4"), sample("3")))
+        self.assertEqual(r._project_wake_diagnostic_snapshots(
+            dict(sample("4"), recent=[sample("3")] * 3), now), (sample("4"),))
+
+        def phase(status, at, **timings):
+            return {"observed_at_ms": at, "status": status, "elapsed_ms": timings}
+
+        latest = dict(sample("4"), phases={"NATIVE_SEND": phase("RETURNED", now, T08_CLICK_RETURNED=9),
+            "READBACK": phase("UI_TURN_OBSERVED", now - 2, T12_UI_FINISHED=7)})
+        old = dict(sample("4"), phases={"NATIVE_SEND": phase("EXCEPTION", now - 5, T06_INSERTED=3),
+            "READBACK": phase("RETURNED", now - 1)})
+        merged = r._project_wake_diagnostic_merge(dict(latest, recent=[sample("3")]), old, now, readback=True)
+        self.assertEqual(r._project_wake_diagnostic_snapshots(merged, now), (latest, sample("3")))
 
     def test_wal_without_sidecars_is_not_opened_or_repaired(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
