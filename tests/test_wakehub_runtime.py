@@ -270,7 +270,7 @@ def offline(request, composition_worker_diagnostics):
     sys.audit("socket.__new__", None, socket.AF_INET, socket.SOCK_STREAM, 0)
 
 
-def _set_windows_fixture_custody(path, principal, *, group_access=0, group_sid="BU"):
+def _set_windows_fixture_custody(path, principal, *, group_access=0, group_sid="BU", owner_only=False):
     """Give a newly created fixture object an explicit owner and private DACL."""
     import ctypes
     from ctypes import wintypes
@@ -289,10 +289,11 @@ def _set_windows_fixture_custody(path, principal, *, group_access=0, group_sid="
     descriptor = ctypes.c_void_p()
     inherit = "OICI" if path.is_dir() else ""
     group = f"(A;{inherit};{group_access:#x};;;{group_sid})" if group_access else ""
-    assert convert(f"O:{principal}D:P(A;{inherit};FA;;;{principal}){group}", 1,
+    sddl = f"O:{principal}" if owner_only else f"O:{principal}D:P(A;{inherit};FA;;;{principal}){group}"
+    assert convert(sddl, 1,
                    ctypes.byref(descriptor), None), "fixture security descriptor failed"
     try:
-        assert apply(str(path), 0x80000005, descriptor), "fixture ACL provisioning failed"
+        assert apply(str(path), 1 if owner_only else 0x80000005, descriptor), "fixture ACL provisioning failed"
     finally:
         kernel.LocalFree(descriptor)
 
@@ -21570,6 +21571,7 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
     a10_sha, _ = owner.register_a10_research_request(
         request=request, a10_state_dir=a10, authorized_effects=RESEARCH_REQUIRED_EFFECTS,
     )
+    _pin_a03_fixture_database_owner(prod / "production.sqlite", f.owner)
     job = a10 / grant.job_id
     job.mkdir(exist_ok=True)
     (job / "research_request.json").write_bytes(r.canonical_bytes(request) + b"\n")
@@ -22067,6 +22069,17 @@ def _a03_fixture_production_acl(path, owner, *, foreign_mask=0x1200A9):
                                      group_sid=_A03_FIXTURE_FOREIGN_READER)
 
 
+def _pin_a03_fixture_database_owner(path, principal):
+    if os.name == "nt":
+        from ai_commerce.wakehub.native_journal import WindowsPathCustody
+
+        old_aces = WindowsPathCustody._descriptor(str(path))[1]
+        # Elevated Windows can assign BUILTIN Administrators as creation
+        # owner independently of inherited ACEs. Change only the fixture owner.
+        _set_windows_fixture_custody(path, principal, owner_only=True)
+        assert WindowsPathCustody._descriptor(str(path)) == (principal, old_aces)
+
+
 def test_a03_production_acl_accepts_only_exact_owner_and_read_only_foreign_aces():
     principal = "S-1-5-21-200-201-202-203"
     foreign = _A03_FIXTURE_FOREIGN_READER
@@ -22109,6 +22122,8 @@ def test_a03_production_readonly_real_windows_handle_and_inherited_acl(tmp_path,
         db.commit()
     if mode == "file-write":
         _a03_fixture_production_acl(path, principal, foreign_mask=0x1200AB)
+    else:
+        _pin_a03_fixture_database_owner(path, principal)
     if mode in ("wal-sidecar", "shm", "journal"):
         suffix = "wal" if mode == "wal-sidecar" else mode
         path.with_name(path.name + "-" + suffix).write_bytes(b"local synthetic sidecar")
@@ -22157,6 +22172,7 @@ def test_a03_exact_reader_is_witness_bound_and_never_writes(project_issue_ingres
     _a03_fixture_production_acl(prod, f.owner)
     with closing(sqlite3.connect(prod / "production.sqlite")) as db:
         db.execute("CREATE TABLE fixture(x INTEGER)")
+    _pin_a03_fixture_database_owner(prod / "production.sqlite", f.owner)
     runtime = SimpleNamespace(registration=f.registration, project=selection, journal=f.journal, principal=f.owner,
                               raw={r._PRODUCTION_RESEARCH_CONFIG: {
                                   "state_dir": str(prod), "a10_state_dir": "fixture-a10",
