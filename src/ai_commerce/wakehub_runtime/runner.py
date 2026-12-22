@@ -77,6 +77,7 @@ _WORKFLOW_COMPLETED_CONSUMER = "github-workflow-completion"
 _WORKFLOW_COMPLETED_SLOT = "notify"
 _WORKFLOW_COMPLETED_LINEAGE = "WORKFLOW_COMPLETION_BOUND"
 _WORKFLOW_COMPLETED_PROVENANCE = "GITHUB_AUTHENTICATED_WORKFLOW_COMPLETION"
+_WORKFLOW_WAKE_WIRE_V2 = "ac.workflow-wake.v2"
 _PULSE_WAIT_BRAIN = "pulse-wait-brain"
 _PULSE_WAIT_BRAIN_PROOF = "pulse-wait-brain.v1"
 _PULSE_WAIT_BRAIN_ACCEPTED = "PULSE_WAIT_BRAIN_SOURCE_ACCEPTED"
@@ -1321,6 +1322,7 @@ class GitHubEventSource:
         self.project_request_fingerprint: str | None = None
         self.project_report: dict | None = None
         self.workflow_completion_record_only = False
+        self.workflow_completion_live_dependency = None
         self.project_diagnostic: str | None = None
         self.project_issue_lifecycle: _ProjectIssueLifecycle | None = None
         self._authorized_issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] = {}
@@ -1436,9 +1438,100 @@ class GitHubEventSource:
                    if conclusions.get(name) == "success"]
         return markers[0] if len(markers) == 1 else None
 
+    def _gha02_linked_ci(self, root: str, token: str, title: str) -> dict | None:
+        match = _GHA02_CI_TITLE.fullmatch(title)
+        if match is None:
+            return None
+        run_id, attempt, head = int(match[1]), int(match[2]), match[3]
+        row = self.reader.read_json(f"{root}/actions/runs/{run_id}/attempts/{attempt}", token)
+        proof = _extract_workflow_completed_proof(row, self.standing["repository_id"])
+        if (proof is not None and proof["workflow_path"] == _GHA02_CI_PATH
+                and proof["event"] == "pull_request"
+                and (proof["run_id"], proof["run_attempt"], proof["head_sha"]) == (run_id, attempt, head)):
+            return proof
+        return None
+
+    def _gha02_merged_pr(self, root: str, token: str, head: str, number: int | None) -> bool:
+        prs = self.reader.read_json(f"{root}/commits/{head}/pulls?per_page=100", token)
+        if not isinstance(prs, list) or len(prs) >= 100:
+            return False
+        if any(not isinstance(pr, dict) or not isinstance(pr.get("head"), dict)
+               or not isinstance(pr.get("base"), dict) for pr in prs):
+            return False
+        # The gate considers all associated same-head PRs, not only main.
+        exact = [pr for pr in prs if pr["head"].get("sha") == head]
+        if len(exact) != 1:
+            return False
+        pr = exact[0]
+        # The commit-associated endpoint may omit open PRs once a commit is on main.
+        # Check one bounded complete open inventory before suppressing a gate Wake.
+        open_prs = self.reader.read_json(f"{root}/pulls?state=open&per_page=100", token)
+        if not isinstance(open_prs, list) or len(open_prs) >= 100:
+            return False
+        numbers = set()
+        for item in open_prs:
+            if (not isinstance(item, dict) or not _github_id(item.get("number"))
+                    or item["number"] in numbers or item.get("state") != "open"
+                    or not isinstance(item.get("head"), dict)
+                    or not re.fullmatch(r"[0-9a-f]{40}", str(item["head"].get("sha")))
+                    or item["head"]["sha"] == head):
+                return False
+            numbers.add(item["number"])
+        return bool(_github_id(pr.get("number")) and (number is None or number == pr["number"])
+                    and pr["base"].get("ref") == "main"
+                    and pr.get("state") == "closed"
+                    and isinstance(pr.get("merged_at"), str) and pr["merged_at"]
+                    and re.fullmatch(r"[0-9a-f]{40}", str(pr.get("merge_commit_sha")))
+                    and all(isinstance(pr[side].get("repo"), dict)
+                            and pr[side]["repo"].get("full_name") == REPOSITORY
+                            and pr[side]["repo"].get("id") == self.standing["repository_id"]
+                            for side in ("head", "base")))
+
+    def _closed_ef02_workflow_completion(self, root: str, proof: dict, row: dict) -> bool:
+        """Prove every exact candidate already handled by the existing source owner."""
+        scope = self.standing
+        title = row.get("display_title")
+        if not (proof["workflow_path"] == ".github/workflows/issue-ingress.yml"
+                and proof["workflow_id"] == scope["workflow_id"]
+                and proof["event"] == "issues" and proof["conclusion"] == "success"
+                and isinstance(title, str) and title.startswith(scope["title_prefix"])
+                and self.reader.read_budget.remaining >= 6):
+            return False
+        # Isolate source state; use authenticated registrar and shared bounded read budget.
+        source = copy(self)
+        source._authorized_issue_snapshots = {}
+        _, _, _, path, repository = source._standing_workflow(project_ingress=True)
+        registrar, reader = source._project_registrar(root, proof["run_id"])
+        resolved = registrar.resolve_standing(
+            reader=reader, repository_root=source.repository_root, scope=scope,
+            repository=repository, workflow_path=path, run_id=proof["run_id"],
+            attempt=proof["run_attempt"])
+        if resolved is None:
+            return False
+        target, event, report, artifact_id, artifact_digest = resolved
+        source._authenticate(target, event, report, artifact_id=artifact_id, artifact_digest=artifact_digest)
+        if (event["source_sha"] != proof["head_sha"] or event["run_id"] != proof["run_id"]
+                or event["run_attempt"] != proof["run_attempt"]
+                or report.get("receipt_status_untrusted") not in (None, False)):
+            return False
+        actions = event["actions"]
+        details = {item["action_id"]: item for item in report["actions"]}
+        if not actions or len(details) != len(actions) or len(report["actions"]) != len(actions):
+            return False
+        for action in actions:
+            detail = details.get(action["action_id"])
+            if (action["status"] not in _PROJECT_EF02_CANDIDATES or not isinstance(detail, dict)
+                    or detail.get("reused_verified") is True
+                    or detail.get("receipt_status_untrusted") not in (None, False)
+                    or self.reader.read_budget.remaining < 2
+                    or source.project_candidate_obligation(event, action) != "RECORD_ONLY"):
+                return False
+        return True
+
     def _gha02_completion_disposition(self, root: str, token: str, proof: dict,
                                       listed_row: dict, exact_row: dict, runs: list,
-                                      admitted_runs: set[tuple[int, int]], cutover_ts: float) -> str:
+                                      admitted_runs: set[tuple[int, int]], cutover_ts: float,
+                                      live_runs: set[tuple[int, int]] = frozenset()) -> str:
         """Wake by default. Retain durable RECORD_ONLY only for proven overlap/no-op."""
         wake = "DECISION_NEEDED"
         if proof["conclusion"] != "success":
@@ -1446,16 +1539,33 @@ class GitHubEventSource:
         path, event = proof["workflow_path"], proof["event"]
         title = exact_row.get("display_title")
         errors = (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError, KeyError)
-        if (path == _GHA02_GATE_PATH and event == "workflow_run"
-                and isinstance(title, str) and title == listed_row.get("display_title")
-                and _GHA02_CI_TITLE.fullmatch(title)):
+        if path == _GHA02_GATE_PATH:
+            marker = None
+            linked = None
             try:
-                if self._gha02_gate_outcome(root, token, proof) == "NOOP":
-                    return "RECORD_ONLY"
+                if isinstance(title, str) and title == listed_row.get("display_title"):
+                    marker = self._gha02_gate_outcome(root, token, proof)
+                    if event == "workflow_run" and _GHA02_CI_TITLE.fullmatch(title):
+                        if marker == "NOOP":
+                            return "RECORD_ONLY"
+                        linked = self._gha02_linked_ci(root, token, title)
+                        if (marker == "DECISION" and linked is not None
+                                and linked["conclusion"] == "success"
+                                and self._gha02_merged_pr(root, token, linked["head_sha"], None)):
+                            return "RECORD_ONLY"
             except errors:
                 pass
+            prefix = proof["event_title"].rsplit(" | ", 1)[0]
+            upstream = (" | upstream CI " + (linked["conclusion"].upper() if linked else "UNVERIFIED")
+                        if event == "workflow_run" else "")
+            proof["event_title"] = f"{prefix} | GATE {marker or 'UNVERIFIED'}{upstream}"
             return wake
         if path != _GHA02_CI_PATH or event != "pull_request":
+            try:
+                if self._closed_ef02_workflow_completion(root, proof, exact_row):
+                    return "RECORD_ONLY"
+            except errors + (ProvenanceError, TriggerBlocked):
+                pass
             return wake
 
         # A successful CI can be represented by its already-admitted exact CI gate,
@@ -1468,7 +1578,6 @@ class GitHubEventSource:
             candidate = _extract_workflow_completed_proof(row, proof["repository_id"])
             if (candidate is None or candidate["workflow_path"] != _GHA02_GATE_PATH
                     or candidate["conclusion"] != "success"
-                    or (candidate["run_id"], candidate["run_attempt"]) not in admitted_runs
                     or _timestamp(candidate["created_at"]) < cutover_ts):
                 return False
             label = row.get("display_title")
@@ -1502,27 +1611,16 @@ class GitHubEventSource:
                     continue
                 outcome = self._gha02_gate_outcome(root, token, checked_proof)
                 if row["display_title"] == ci_title and outcome == "DECISION":
-                    return "RECORD_ONLY"
+                    pair = (candidate["run_id"], candidate["run_attempt"])
+                    if pair in live_runs:
+                        self.workflow_completion_live_dependency = pair
+                        return "RECORD_ONLY"
+                    if self._gha02_merged_pr(root, token, proof["head_sha"], None):
+                        return "RECORD_ONLY"
                 if candidate["event"] != "pull_request_review" or outcome != "MERGED":
                     continue
                 match = _GHA02_PR_TITLE.fullmatch(row["display_title"])
-                # GitHub may omit pull_requests from CI metadata. Prove the unique
-                # associated same-repo PR/head on main before using a review merge.
-                prs = self.reader.read_json(
-                    f"{root}/commits/{proof['head_sha']}/pulls?per_page=100", token)
-                if not isinstance(prs, list) or len(prs) >= 100:
-                    continue
-                exact = [pr for pr in prs if isinstance(pr, dict)
-                         and isinstance(pr.get("head"), dict) and isinstance(pr.get("base"), dict)
-                         and pr["head"].get("sha") == proof["head_sha"]
-                         and pr["base"].get("ref") == "main"]
-                if len(exact) != 1:
-                    continue
-                pr = exact[0]
-                if (pr.get("number") == int(match[1]) and pr.get("state") == "closed"
-                        and isinstance(pr.get("merged_at"), str) and pr["merged_at"]
-                        and (pr["head"].get("repo") or {}).get("full_name") == REPOSITORY
-                        and (pr["base"].get("repo") or {}).get("full_name") == REPOSITORY):
+                if self._gha02_merged_pr(root, token, proof["head_sha"], int(match[1])):
                     return "RECORD_ONLY"
         except errors:
             pass
@@ -1536,9 +1634,11 @@ class GitHubEventSource:
             pass
         return wake
 
-    def next_workflow_completion(self, cursor: dict, admitted_runs: set[tuple[int, int]]) -> SourceEvent | None:
+    def next_workflow_completion(self, cursor: dict, admitted_runs: set[tuple[int, int]],
+                                 live_runs: set[tuple[int, int]] = frozenset()) -> SourceEvent | None:
         self.verified_event = None
         self.workflow_completion_record_only = False
+        self.workflow_completion_live_dependency = None
         self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
         self.project_issue_lifecycle = None
         self._authorized_issue_snapshots.clear()
@@ -1609,7 +1709,7 @@ class GitHubEventSource:
                     self.project_diagnostic = "WORKFLOW_COMPLETION_BEFORE_CUTOVER"
                     continue
                 disposition = self._gha02_completion_disposition(
-                    root, token, attempt_proof, row, attempt_row, runs, admitted_runs, cutover_ts)
+                    root, token, attempt_proof, row, attempt_row, runs, admitted_runs, cutover_ts, live_runs)
                 if disposition == "DEFER":
                     continue
                 self.project_diagnostic = None
@@ -3545,6 +3645,16 @@ def _extension_tables(schemas: dict) -> tuple[bool, bool, bool, bool]:
     return execution, decisions, continuity, owner_decisions
 
 
+def _workflow_wake_v2_locator(value: object) -> tuple[str, int, int, str]:
+    """Validate a locator only; the caller still needs authenticated source and authority."""
+    _require(type(value) is dict
+             and value.keys() == {"schema", "repository", "run_id", "attempt", "packet_id"}
+             and value["schema"] == _WORKFLOW_WAKE_WIRE_V2 and value["repository"] == REPOSITORY
+             and all(_github_id(value[k]) and value[k] <= 2**53 - 1 for k in ("run_id", "attempt"))
+             and _chrome_digest(value["packet_id"]), "WORKFLOW_WAKE_LOCATOR_INVALID")
+    return value["repository"], value["run_id"], value["attempt"], value["packet_id"]
+
+
 def _continuity_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
@@ -3622,7 +3732,8 @@ def _validate_workflow_completed_proof(proof: object, *, code: str = "EXECUTION_
     }
     _require(
         type(proof) is dict
-        and proof.keys() in (fields, fields | {"event_title"})
+        and fields <= proof.keys() <= fields | {"event_title", "wire_format"}
+        and ("wire_format" not in proof or proof["wire_format"] == _WORKFLOW_WAKE_WIRE_V2)
         and ("event_title" not in proof or (
             type(proof["event_title"]) is str
             and _WORKFLOW_TITLE_RE.fullmatch(proof["event_title"]) is not None
@@ -3679,11 +3790,22 @@ def _extract_workflow_completed_proof(row: object, repository_id: int) -> dict |
     return proof
 
 
+def _freeze_new_workflow_wake(event: SourceEvent, proof: dict) -> tuple[SourceEvent, dict]:
+    """Select the new wire at fresh immutable source admission, never at delivery."""
+    _validate_workflow_completed_proof(proof, code="EVENT_IDENTITY_DRIFT")
+    _require(event.identity.kind == _WORKFLOW_COMPLETED and "wire_format" not in proof
+             and digest(proof) == event.payload_sha256, "EVENT_IDENTITY_DRIFT")
+    stored = dict(proof, wire_format=_WORKFLOW_WAKE_WIRE_V2)
+    payload = replace(event.payload, payload_sha256=digest(stored))
+    return SourceEvent(event.identity, payload.payload_sha256, payload), stored
+
+
 def _same_workflow_completion(listed: dict, attempt: dict | None) -> bool:
     # The list and attempt endpoints can assign different creation times.
     # Both callers check their own cutoff and keep the exact attempt intact.
     # A mutable display title must not gate an otherwise exact completion.
-    ignored = {"created_at", "event_title"}
+    # wire_format is a local immutable rendering choice, never a provider fact.
+    ignored = {"created_at", "event_title", "wire_format"}
     return attempt is not None and listed.keys() - ignored == attempt.keys() - ignored and all(
         listed[key] == attempt[key] for key in listed if key not in ignored)
 
@@ -5469,7 +5591,7 @@ class Journal:
             demand = cls._read_decision_demand(db, decision_id)
             if demand.classification == "DECISION_NEEDED":
                 return decision_id
-            if (demand.classification == "RECORD_ONLY" and demand.obligation == _PROJECT_EF02_OBLIGATION
+            if (demand.classification == "RECORD_ONLY" and demand.obligation in (_PROJECT_EF02_OBLIGATION, _WORKFLOW_COMPLETED_OBLIGATION)
                     and demand.revision.endswith(":resolved")):
                 return None
         return None
@@ -7865,8 +7987,23 @@ class _ProjectDoorbell:
     canonical_bytes: bytes
 
     @classmethod
+    def _workflow_v2_carrier(cls, binding, selection, reservation_id, packet, continuation):
+        _require(continuation.get("provenance") == _WORKFLOW_COMPLETED_PROVENANCE
+                 and continuation.get("wire_format") == _WORKFLOW_WAKE_WIRE_V2
+                 and _chrome_digest(reservation_id), "PROJECT_DOORBELL_INVALID")
+        checked = cls._compact_continuation(continuation)
+        wire = {"schema": _WORKFLOW_WAKE_WIRE_V2, "repository": checked["repository"],
+                "run_id": checked["run_id"], "attempt": checked["run_attempt"], "packet_id": packet.packet_id}
+        _workflow_wake_v2_locator(wire)
+        title = continuation.get("event_title") or "GitHub workflow completion (verify exact attempt)"
+        return cls(binding, selection, reservation_id,
+                   ("[AI COMMERCE PROJECT DECISION WAKE]\n" + _continuity_json(wire) + "\n" + title).encode("ascii"))
+
+    @classmethod
     def for_packet(cls, binding: ResolvedBinding, selection: ProjectSelection, reservation_id: str,
                    packet: ContinuityPacket, *, continuation: dict | None = None) -> _ProjectDoorbell:
+        if continuation is not None and "wire_format" in continuation:
+            return cls._workflow_v2_carrier(binding, selection, reservation_id, packet, continuation)
         context = json.loads(packet.context)
         manifest = {
             "execution_id": packet.execution_id, "decision_id": packet.decision_id,
@@ -7934,6 +8071,9 @@ class _ProjectDoorbell:
                            packet: ContinuityPacket, *, continuation: dict | None = None,
                            dot_target_sha256: str | None = None,
                            legacy_dot_a10_guidance: bool = False) -> _ProjectDoorbell:
+        if continuation is not None and "wire_format" in continuation:
+            _require(dot_target_sha256 is None and not legacy_dot_a10_guidance, "PROJECT_DOORBELL_INVALID")
+            return cls._workflow_v2_carrier(binding, selection, reservation_id, packet, continuation)
         manifest = {
             "execution_id": packet.execution_id, "decision_id": packet.decision_id,
             "checkpoint": packet.checkpoint, "packet_id": packet.packet_id,
@@ -8122,7 +8262,8 @@ class _ProjectDoorbell:
             }
         if provenance == _WORKFLOW_COMPLETED_PROVENANCE:
             required = common | {"run_ref", "workflow_id", "workflow_path", "head_sha", "conclusion"}
-            _require(preview.keys() in (required, required | {"event_title"})
+            _require(required <= preview.keys() <= required | {"event_title", "wire_format"}
+                     and ("wire_format" not in preview or preview["wire_format"] == _WORKFLOW_WAKE_WIRE_V2)
                      and ("event_title" not in preview or (
                          type(preview["event_title"]) is str
                          and _WORKFLOW_TITLE_RE.fullmatch(preview["event_title"]) is not None
@@ -10779,6 +10920,36 @@ def _admit_project_ef02(txn: _SQLiteTransaction, source: GitHubEventSource, even
             journal._record_decision_demand(db, registration, demand)
 
 
+def _live_workflow_completion_demands(db, registration: Registration, scope: dict) -> set[tuple[int, int]]:
+    """Only genuinely eligible unreserved generic work can substitute for another wake."""
+    result = set()
+    through = _saved_standing_cursor(db).get("clear", {}).get("through")
+    has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
+    for index, (did,) in enumerate(_unreserved_project_demands(
+            db, has_wakes, through=through, project_only=True)):
+        if index >= 32:
+            break  # fail open for further work, no unbounded evidence scan
+        demand = Journal._read_decision_demand(db, did)
+        if (demand is None or demand.obligation != _WORKFLOW_COMPLETED_OBLIGATION
+                or demand.consumer != _WORKFLOW_COMPLETED_CONSUMER
+                or demand.classification != "DECISION_NEEDED" or len(demand.coverage) != 1
+                or Journal._current_decision_revision(db, demand.obligation_key) != did):
+            continue
+        coverage, = demand.coverage
+        identity = coverage.identity
+        if (identity.kind != _WORKFLOW_COMPLETED or identity.repository != REPOSITORY
+                or identity.repository_id != scope["repository_id"]
+                or demand.revision != f"{_project_workflow_completion_scope(registration, scope)}:{identity.key}"):
+            continue
+        try:
+            Journal._verify_decision_coverage(db, registration, demand)
+            Journal._check_decision_source_custody(db, registration, demand)
+        except RuntimeHold:
+            continue
+        result.add((identity.object_id, identity.attempt))
+    return result
+
+
 def _project_workflow_completions_progress(
     db, registration: Registration, scope: dict, *, execution: bool, decisions: bool,
 ) -> tuple[set[tuple[int, int]], list[SourceIdentity]]:
@@ -10860,10 +11031,11 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
         saved = _saved_standing_cursor(db)
         admitted_runs, incomplete_generic = _project_workflow_completions_progress(
             db, registration, scope, execution=execution, decisions=decisions)
+        live_runs = _live_workflow_completion_demands(db, registration, scope) if decisions else set()
     start = _standing_cursor_for_scope(saved, pin)
     cursor = dict(start)
     try:
-        selected = source.next_workflow_completion(cursor, admitted_runs)
+        selected = source.next_workflow_completion(cursor, admitted_runs, live_runs)
         if selected is None and source.project_diagnostic is not None:
             waiting = replace(waiting, code=source.project_diagnostic)
     except (RegistrationBlocked, TriggerBlocked, ProvenanceError, GitHubReadBlocked) as exc:
@@ -10891,12 +11063,16 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                     _require(prior_row is not None, "EVENT_IDENTITY_DRIFT")
                     prior = _decode_unique(prior_row[0])
                     _validate_workflow_completed_proof(prior, code="EVENT_IDENTITY_DRIFT")
-                    _require({k: v for k, v in prior.items() if k != "event_title"}
-                             == {k: v for k, v in verified.items() if k != "event_title"},
+                    presentation = {"event_title", "wire_format"}
+                    _require({k: v for k, v in prior.items() if k not in presentation}
+                             == {k: v for k, v in verified.items() if k not in presentation},
                              "EVENT_IDENTITY_DRIFT")
                     verified = prior
                     event = replace(event, payload_sha256=digest(prior))
                     selected = SourceEvent(identity, event.payload_sha256, event)
+                else:
+                    selected, verified = _freeze_new_workflow_wake(selected, verified)
+                    event = selected.payload
                 key = event.key(registration)
                 encoded = asdict(event)
                 pin_source = (key, asdict(identity))
@@ -10913,7 +11089,10 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                 if txn.stage_execution_source(data, selected, verified):
                     txn.write(data)
                 _admit_project_workflow_completion(
-                    txn, selected, scope, record_only=source.workflow_completion_record_only)
+                    txn, selected, scope, record_only=(source.workflow_completion_record_only
+                        and (source.workflow_completion_live_dependency is None
+                             or source.workflow_completion_live_dependency in _live_workflow_completion_demands(
+                                 txn.connection, registration, scope))))
         if incomplete_generic:
             for identity in incomplete_generic:
                 if selected is not None and identity == selected.identity:
@@ -13709,7 +13888,48 @@ def _current_project_ef02_demand(
 ) -> bool:
     if (demand.obligation == _WORKFLOW_COMPLETED_OBLIGATION
             or any(coverage.identity.kind == _WORKFLOW_COMPLETED for coverage in demand.coverage)):
-        return _current_project_workflow_completion_demand(txn, runtime, demand)
+        if (not _current_project_workflow_completion_demand(txn, runtime, demand)
+                or Journal._current_decision_revision(txn.connection, demand.obligation_key) != demand.decision_id):
+            return False
+        through = _saved_standing_cursor(txn.connection).get("clear", {}).get("through")
+        if through is not None:
+            rowid = txn.connection.execute("SELECT rowid FROM decision_demands WHERE decision_id=?",
+                                           (demand.decision_id,)).fetchone()
+            if rowid is None or rowid[0] <= through:
+                return False
+        if not allow_resolve or not _project_ef02_can_resolve(txn, demand):
+            return True
+        # Never touch a frozen reservation or an already planned/accepted decision.
+        coverage, = demand.coverage
+        raw = txn.connection.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                                     (coverage.identity.key,)).fetchone()
+        proof = _decode_unique(raw[0])
+        if (proof["workflow_path"] != ".github/workflows/issue-ingress.yml"
+                or proof["event"] != "issues" or proof["conclusion"] != "success"
+                or not proof.get("event_title", "").startswith(
+                    runtime.raw["ui_delivery"][_STANDING_EF02]["title_prefix"])):
+            return True
+        if demand.decision_id not in checked:
+            checked[demand.decision_id] = "DECISION_NEEDED"
+            try:
+                reader = source()
+                root, token, _ = reader._standing_repository()
+                row = reader.reader.read_json(
+                    f"{root}/actions/runs/{proof['run_id']}/attempts/{proof['run_attempt']}", token)
+                exact = _extract_workflow_completed_proof(row, proof["repository_id"])
+                if (_same_workflow_completion(proof, exact)
+                        and reader._closed_ef02_workflow_completion(root, exact, row)):
+                    checked[demand.decision_id] = "RECORD_ONLY"
+            except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, ProvenanceError, TriggerBlocked,
+                    OSError, ValueError, TypeError, KeyError):
+                pass
+        if checked[demand.decision_id] == "RECORD_ONLY":
+            with txn.execution_write(decisions=True) as db:
+                txn.journal._record_decision_demand(
+                    db, txn.registration, replace(demand, revision=demand.revision + ":resolved",
+                                                   classification="RECORD_ONLY"))
+            return False
+        return True
     if demand.obligation != _PROJECT_EF02_OBLIGATION:
         return True
     if len(demand.coverage) != 1:
@@ -15094,6 +15314,7 @@ def _project_wake_preview(db, registration: Registration, packet: ContinuityPack
                 "conclusion": proof["conclusion"],
                 "provenance": _WORKFLOW_COMPLETED_PROVENANCE,
                 **({"event_title": proof["event_title"]} if "event_title" in proof else {}),
+                **({"wire_format": proof["wire_format"]} if "wire_format" in proof else {}),
             }
         if identity.kind == _ISSUE:
             _require(proof.get("execution_id") == packet.execution_id and proof["hostops"] is None,

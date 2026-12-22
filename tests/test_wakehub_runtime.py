@@ -19492,6 +19492,7 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
     calls: list[str] = []
     jobs: dict[tuple[int, int], dict] = {}
     associated_prs: dict[str, list] = {}
+    open_prs: list[dict] = []
 
     def add_run(row: dict, *, page: int = 1, attempt_row: dict | Exception | None = None):
         pages.setdefault(page, []).append(row)
@@ -19523,6 +19524,8 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
         if url == f"{api}/actions/workflows/brain-pass-auto-merge.yml/runs?per_page=30":
             return {"workflow_runs": [row for rows in pages.values() for row in rows
                                       if row["path"] == r._GHA02_GATE_PATH][:30]}
+        if url == f"{api}/pulls?state=open&per_page=100":
+            return open_prs
         match = re.fullmatch(re.escape(api) + r"/commits/([0-9a-f]{40})/pulls\?per_page=100", url)
         if match is not None:
             return associated_prs.get(match[1], [])
@@ -19537,7 +19540,7 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
 
     delivery_seq = [0]
 
-    def deliver_next():
+    def deliver_next(*, unknown=False):
         current = reopen()
         sent = []
         with current.journal.locked(current.registration, execution_owner=current.principal) as (txn, _):
@@ -19566,6 +19569,8 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
                     if kwargs.get("before_stage") is not None:
                         kwargs["before_stage"]()
                     kwargs["before_send"]()
+                    if unknown:
+                        return r.cdp_doorbell.LocalUISendResult("PROJECT_USER_TURN_UNVERIFIED", staged=True)
                     return r.cdp_doorbell.LocalUISendResult(
                         r._UI_TURN_OBSERVED, staged=True, chat_url=chat_url,
                         turn_ref=r.cdp_doorbell._local_project_turn_ref(doc, chat_url, kwargs["reserved_payload_sha256"]),
@@ -19583,7 +19588,7 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
     return SimpleNamespace(
         runtime=runtime, raw=raw, path=path, selection=selection, registration=registration,
         pages=pages, attempts=attempts, calls=calls, add_run=add_run, reopen=reopen,
-        jobs=jobs, associated_prs=associated_prs,
+        jobs=jobs, associated_prs=associated_prs, open_prs=open_prs,
         tick=tick, deliver_next=deliver_next, api=api, repo=repo, i=i,
     )
 
@@ -19670,22 +19675,19 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
         header, payload_json, guidance = message.split("\n", 2)
         assert header == "[AI COMMERCE PROJECT DECISION WAKE]"
         manifest = json.loads(payload_json)
-        cont = manifest["continuation"]
-        assert cont.keys() == {
-            "repository", "run_id", "run_attempt", "workflow_id", "workflow_path",
-            "head_sha", "conclusion", "provenance", "next_action",
-        }
-        assert cont["repository"] == r.REPOSITORY
-        assert cont["provenance"] == r._WORKFLOW_COMPLETED_PROVENANCE
-        assert cont["next_action"] == "REVIEW"
-        assert "@" not in cont["workflow_path"]
-        original = next(row for _, row in eligible_specs if row["id"] == cont["run_id"])
-        expected_status = {"success": "SUCCESS", "failure": "FAILED"}.get(
-            cont["conclusion"], cont["conclusion"].upper())
+        identity, = (coverage.identity for coverage in demand.coverage)
+        assert manifest == {"schema": "ac.workflow-wake.v2", "repository": r.REPOSITORY,
+                            "run_id": identity.object_id, "attempt": identity.attempt, "packet_id": packet.packet_id}
+        assert payload_json == r._continuity_json(manifest)
+        assert r._workflow_wake_v2_locator(manifest) == (
+            r.REPOSITORY, identity.object_id, identity.attempt, packet.packet_id)
+        original = next(row for _, row in eligible_specs if row["id"] == manifest["run_id"])
+        conclusion = original["conclusion"]
+        path = r._normalize_workflow_path(original["path"])
+        expected_status = {"success": "SUCCESS", "failure": "FAILED"}.get(conclusion, conclusion.upper())
         assert guidance == f"{original['display_title']} | {expected_status}"
-        assert "Verify the exact GitHub workflow" not in message
-        assert manifest["authority"] == "PENDING_AUTHORITY"
-        delivered_runs.append((cont["run_id"], cont["run_attempt"], cont["workflow_path"], cont["conclusion"]))
+        assert len(message) < 400
+        delivered_runs.append((manifest["run_id"], manifest["attempt"], path, conclusion))
 
     assert delivered_runs == [
         (901, 1, ".github/workflows/ef02-batch.yml", "success"),
@@ -19748,7 +19750,7 @@ def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_ski
                 journal._check_decision_source_custody(db, registration, demand, evidence_for=fake_ev)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy", [False, True, "title-v1"])
 def test_semantic_workflow_title_is_frozen_across_recovery_and_old_payloads(
     project_workflow_completion_ingress, monkeypatch, legacy,
 ):
@@ -19768,6 +19770,8 @@ def test_semantic_workflow_title_is_frozen_across_recovery_and_old_payloads(
     # Freeze an admitted source before its demand, including pre-upgrade V1 proof.
     with monkeypatch.context() as patch:
         if legacy:
+            patch.setattr(r, "_freeze_new_workflow_wake", lambda event, proof: (event, proof))
+        if legacy is True:
             patch.setattr(r, "_extract_workflow_completed_proof", old_extract)
         patch.setattr(r, "_admit_project_workflow_completion",
                       lambda *a, **k: (_ for _ in ()).throw(SimulatedWakeHubCrash()))
@@ -19782,8 +19786,13 @@ def test_semantic_workflow_title_is_frozen_across_recovery_and_old_payloads(
     expected = ("Verify the exact GitHub workflow run and attempt, and recover the original work and current state. "
                 "Act only if a remaining authorized obligation requires work; otherwise report complete or pending "
                 "without gratuitous GitHub writes. This wake is a notification only and grants no authority."
-                if legacy else "BAO-R01 #2296 exact | SUCCESS")
+                if legacy is True else "BAO-R01 #2296 exact | SUCCESS")
     assert message.split("\n", 2)[2] == expected
+    public = json.loads(message.split("\n", 2)[1])
+    if legacy:
+        assert "schema" not in public and public["continuation"]["run_attempt"] == 1
+    else:
+        assert public["schema"] == "ac.workflow-wake.v2" and public["attempt"] == 1
     with closing(sqlite3.connect(f.runtime.journal.path)) as db:
         assert db.execute("SELECT source_event FROM execution_source_events").fetchone() == (frozen,)
         raw, chat_id = db.execute(
@@ -19793,6 +19802,18 @@ def test_semantic_workflow_title_is_frozen_across_recovery_and_old_payloads(
         assert rebuilt.canonical_bytes == message.encode("ascii")
         assert r.bytes_digest(rebuilt.canonical_bytes) == saved.payload_sha256
     assert f.tick().code == "PROJECT_DECISION_WAITING"
+
+
+def test_workflow_wake_v2_locator_is_closed_and_keeps_attempt_distinct():
+    wire = dict(schema="ac.workflow-wake.v2", repository=r.REPOSITORY, run_id=91234567,
+                attempt=1, packet_id="a" * 64)
+    assert r._workflow_wake_v2_locator(wire)[1:3] == (91234567, 1)
+    assert r._workflow_wake_v2_locator(dict(wire, attempt=2))[1:3] == (91234567, 2)
+    for mutation in ({"run_id": True}, {"attempt": 0}, {"attempt": 2**53}, {"packet_id": "A"*64},
+                     {"repository": "other/repo"}, {"schema": "A03CreativeBrainRequest.v1"},
+                     {"authority": "APPROVED"}, {"provenance": "GITHUB_AUTHENTICATED_WORKFLOW_COMPLETION"}):
+        with pytest.raises(r.RuntimeHold, match="WORKFLOW_WAKE_LOCATOR_INVALID"):
+            r._workflow_wake_v2_locator(wire | mutation)
 
 
 @pytest.mark.parametrize("title", [None, "", "https://example.invalid/private", "](unsafe)",
@@ -20812,6 +20833,7 @@ def test_verify_project_journal_frozen_direct_pre_send_opening_and_invariants(
     ("merged_then_noop", 1), ("exact_ci_gate", 1), ("unrelated_merge", 2),
     ("missing_marker", 2), ("failed_gate", 2), ("failed_ci", 1),
     ("no_gate", 1), ("wrong_ci_attempt", 2), ("mismatched_gate_title", 2),
+    ("ambiguous_other_base", 2), ("ambiguous_ci_gate", 1), ("omitted_open_pr", 2),
 ])
 def test_gha02_existing_discovery_admission_counts(project_workflow_completion_ingress, mode, expected):
     """Actual source discovery -> exact attempt -> durable demand, not pre-seeded demands."""
@@ -20838,13 +20860,22 @@ def test_gha02_existing_discovery_admission_counts(project_workflow_completion_i
 
     if mode in ("merged_then_noop", "failed_ci"):
         gate(302, "workflow_run", f"GHA-02 CI 300/1 {head}", "WakeHub verified empty CI gate")
-    if mode in ("merged_then_noop", "unrelated_merge"):
-        gate(301, "pull_request_review", f"GHA-02 PR 2241 {head if mode == 'merged_then_noop' else 'b' * 40}",
-             "WakeHub verified PR merged")
+    if mode in ("merged_then_noop", "unrelated_merge", "ambiguous_other_base", "omitted_open_pr"):
+        actual_head = "b" * 40 if mode == "unrelated_merge" else head
+        gate(301, "pull_request_review", f"GHA-02 PR 2241 {actual_head}", "WakeHub verified PR merged")
+    if mode in ("merged_then_noop", "unrelated_merge", "ambiguous_other_base", "ambiguous_ci_gate", "omitted_open_pr"):
         f.associated_prs[head] = [{"number": 2241, "state": "closed", "merged_at": "2026-12-09T01:00:01Z",
-            "head": {"sha": head, "repo": {"full_name": r.REPOSITORY}},
-            "base": {"ref": "main", "repo": {"full_name": r.REPOSITORY}}}]
-    if mode in ("exact_ci_gate", "missing_marker", "failed_gate", "wrong_ci_attempt", "mismatched_gate_title"):
+            "merge_commit_sha": "d" * 40,
+            "head": {"sha": head, "repo": {"full_name": r.REPOSITORY, "id": r._HOSTOPS_REPOSITORY_ID}},
+            "base": {"ref": "main", "repo": {"full_name": r.REPOSITORY, "id": r._HOSTOPS_REPOSITORY_ID}}}]
+    if mode in ("ambiguous_other_base", "ambiguous_ci_gate", "omitted_open_pr"):
+        other = json.loads(json.dumps(f.associated_prs[head][0]))
+        other.update(number=2242, state="open", merged_at=None, merge_commit_sha=None)
+        other["base"]["ref"] = "other-base"
+        f.open_prs.append(other)
+        if mode != "omitted_open_pr":
+            f.associated_prs[head].append(other)
+    if mode in ("exact_ci_gate", "missing_marker", "failed_gate", "wrong_ci_attempt", "mismatched_gate_title", "ambiguous_ci_gate"):
         gate(302, "workflow_run", f"GHA-02 CI 300/1 {head}",
              None if mode == "missing_marker" else "WakeHub decision available",
              "failure" if mode == "failed_gate" else "success")
@@ -20856,6 +20887,9 @@ def test_gha02_existing_discovery_admission_counts(project_workflow_completion_i
         demands = [json.loads(value) for value, in db.execute("SELECT contract FROM decision_demands")]
         assert len(demands) == len(f.pages[1])
         assert sum(d["classification"] == "DECISION_NEEDED" for d in demands) == expected
+        proofs = [json.loads(value) for value, in db.execute("SELECT source_event FROM execution_source_events")]
+        if mode == "exact_ci_gate":
+            assert any(p["event_title"].endswith("GATE DECISION | upstream CI SUCCESS") for p in proofs)
         if mode == "merged_then_noop":
             assert [d["classification"] for d in demands] == ["RECORD_ONLY", "DECISION_NEEDED", "RECORD_ONLY"]
     for _ in range(expected):
@@ -20864,6 +20898,158 @@ def test_gha02_existing_discovery_admission_counts(project_workflow_completion_i
         f.tick()
     with closing(sqlite3.connect(f.runtime.journal.path)) as db:
         assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (expected,)
+
+
+@pytest.mark.parametrize("state", ["CLEARED", "UNKNOWN", "UI_ONLY"])
+def test_gha02_original_ci_not_hidden_by_nonlive_gate(project_workflow_completion_ingress, state):
+    f = project_workflow_completion_ingress
+    head = "a" * 40
+    gate = f.add_run(_workflow_completion_run(302, path=r._GHA02_GATE_PATH, event="workflow_run",
+                    display_title=f"GHA-02 CI 300/1 {head}"))
+    f.jobs[(302, 1)] = {"total_count": 1, "jobs": [{
+        "name": "merge-brain-pass", "run_id": 302, "run_attempt": 1,
+        "head_sha": gate["head_sha"], "status": "completed", "conclusion": "success",
+        "steps": [{"name": r._GHA02_GATE_STEP, "conclusion": "success"},
+                  {"name": "WakeHub decision available", "conclusion": "success"}]}]}
+    # Direct classifier check: an admitted gate with no still-deliverable proof
+    # cannot substitute for the upstream event. Actual fixture admission tests
+    # above separately prove the live equivalent can suppress the overlap.
+    f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (1,)
+    if state == "UI_ONLY":
+        assert f.deliver_next()[2].status == "UI_TURN_OBSERVED"
+    elif state == "UNKNOWN":
+        assert f.deliver_next(unknown=True)[2].status == "UNKNOWN_EFFECT"
+    else:
+        current = f.reopen()
+        with current.journal.locked(current.registration, execution_owner=current.principal) as (txn, _):
+            txn.write_standing_cursor({"scope": "e" * 64, "page": 1, "offset": 0}, clear_approval=1001)
+    f.add_run(_workflow_completion_run(300, path=r._GHA02_CI_PATH, event="pull_request", head_sha=head))
+    for _ in range(3):
+        f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        demands = [json.loads(value) for value, in db.execute("SELECT contract FROM decision_demands")]
+        assert sum(d["classification"] == "DECISION_NEEDED" for d in demands) == 2
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("all_candidates", True), ("mixed_failure", False), ("unresolved", False),
+    ("wrong_attempt", False), ("reused", False), ("untrusted", False), ("no_artifact", False),
+])
+def test_gha02_late_ef02_closure_requires_authenticated_all_actions(mode, expected):
+    from unittest.mock import Mock
+    # Isolate only provider IO. The source-owned exact artifact verifier and
+    # candidate ancestry/PR verifier are the existing independently tested seams.
+    source = object.__new__(r.GitHubEventSource)
+    source.standing = {"workflow_id": 405242924, "title_prefix": "[EF02]", "repository_id": r._HOSTOPS_REPOSITORY_ID}
+    source.repository_root = Path(".")
+    source.reader = SimpleNamespace(read_budget=SimpleNamespace(remaining=16))
+    row = _workflow_completion_run(400, workflow_id=405242924,
+                                    path=".github/workflows/issue-ingress.yml",
+                                    event="issues", display_title="[EF02] exact candidate")
+    proof = r._extract_workflow_completed_proof(row, source.standing["repository_id"])
+    event = {"source_sha": proof["head_sha"], "run_id": 400,
+             "run_attempt": 2 if mode == "wrong_attempt" else 1,
+             "actions": [{"action_id": "one", "status": "CANDIDATE_READY"},
+                         {"action_id": "two", "status": "EXECUTOR_FAILED" if mode == "mixed_failure" else "CANDIDATE_READY"}]}
+    report = {"actions": [{"action_id": "one", "reused_verified": mode == "reused"},
+                          {"action_id": "two", "receipt_status_untrusted": mode == "untrusted"}]}
+    target = object()
+    registrar = SimpleNamespace(resolve_standing=Mock(return_value=(
+        None if mode == "no_artifact" else (target, event, report, 555, "a" * 64))))
+    source._standing_workflow = Mock(return_value=("root", "token", "workflow", proof["workflow_path"], {}))
+    source._project_registrar = Mock(return_value=(registrar, source.reader))
+    source._authenticate = Mock()
+    source.project_candidate_obligation = Mock(side_effect=lambda completion, action:
+        "DECISION_NEEDED" if mode == "unresolved" and action["action_id"] == "two" else "RECORD_ONLY")
+    assert source._closed_ef02_workflow_completion("root", proof, row) is expected
+    registrar.resolve_standing.assert_called_once()
+    assert registrar.resolve_standing.call_args.kwargs["run_id"] == 400
+    assert registrar.resolve_standing.call_args.kwargs["attempt"] == 1
+    if mode != "no_artifact":
+        source._authenticate.assert_called_once_with(target, event, report, artifact_id=555, artifact_digest="a" * 64)
+    if expected:
+        assert source.project_candidate_obligation.call_count == 2
+
+
+@pytest.mark.parametrize("statuses,expected", [
+    (("CANDIDATE_READY",), True),
+    (("CANDIDATE_READY", "CANDIDATE_READY"), True),
+    (("CANDIDATE_READY", "EXECUTION_UNKNOWN"), False),
+])
+def test_gha02_late_ef02_actual_registrar_and_candidate_ancestry(project_ef02_ingress, statuses, expected):
+    # Reuse existing exact request/result ZIP, artifact SHA, independent D5
+    # authority and real candidate commit evidence; only GitHub transport is fake.
+    f = project_ef02_ingress
+    selected = f.add(19, "a" * 40, statuses=statuses)
+    selected.run["conclusion"] = "success"
+    for candidate in selected.candidates.values():
+        candidate.compare.update(status="ahead", behind_by=0, merge_base_commit={"sha": candidate.sha})
+    source = r._compose_standing_ef02_source(f.reopen())
+    proof = r._extract_workflow_completed_proof(selected.run, source.standing["repository_id"])
+    before = len(f.calls)
+    assert source._closed_ef02_workflow_completion(f.api, proof, selected.run) is expected
+    assert len(f.calls) - before <= 16
+    if expected:
+        for candidate in selected.candidates.values():
+            assert f.api + f"/git/commits/{candidate.sha}" in f.calls
+            assert f.api + f"/compare/{candidate.sha}...main?per_page=1" in f.calls
+
+
+@pytest.mark.parametrize("state", ["PENDING", "CLEARED", "PRE_SEND", "UNKNOWN", "UI_ONLY"])
+def test_gha02_existing_generic_ef02_stale_resolution_preserves_journal(
+        project_workflow_completion_ingress, monkeypatch, state):
+    f = project_workflow_completion_ingress
+    scope = f.raw["ui_delivery"][r._STANDING_EF02]
+    f.add_run(_workflow_completion_run(400, path=".github/workflows/issue-ingress.yml",
+                    workflow_id=scope["workflow_id"], event="issues", display_title=scope["title_prefix"] + "candidate"))
+    # First observation cannot establish closure. Later original source proof
+    # is independently verified in the real artifact/ancestry test above.
+    monkeypatch.setattr(r.GitHubEventSource, "_closed_ef02_workflow_completion", lambda *args: False)
+    f.tick()
+    if state == "UNKNOWN":
+        assert f.deliver_next(unknown=True)[2].status == "UNKNOWN_EFFECT"
+    elif state == "UI_ONLY":
+        assert f.deliver_next()[2].status == "UI_TURN_OBSERVED"
+    current = f.reopen()
+    with current.journal.locked(current.registration, execution_owner=current.principal) as (txn, _):
+        db = txn.connection
+        did, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        demand = current.journal._read_decision_demand(db, did)
+        if state == "CLEARED":
+            txn.write_standing_cursor({"scope": "e" * 64, "page": 1, "offset": 0}, clear_approval=1001)
+        elif state == "PRE_SEND":
+            packet = r._project_packet(txn, demand)
+            preview = r._project_wake_preview(db, current.registration, packet)
+            doorbell = r._ProjectDoorbell.compact_for_packet(
+                replace(current.registration.binding, chat_url=f.selection.project_url),
+                f.selection, r._ProjectReservation.id_for(packet, f.selection), packet, continuation=preview)
+            saved = r._ProjectReservation(f.selection, "PRE_SEND",
+                                          payload_sha256=r.bytes_digest(doorbell.canonical_bytes))
+            r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+        def before():
+            tables = ("source_identities", "execution_source_events", "decision_demands", "project_wakes")
+            return {t: db.execute(f"SELECT * FROM {t}").fetchall()
+                    for t in tables if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone()}
+        snapshot = before()
+        checks = []
+        monkeypatch.setattr(r.GitHubEventSource, "_closed_ef02_workflow_completion",
+                            lambda *args: checks.append(1) or True)
+        source = r._compose_standing_ef02_source(current)
+        eligible = r._current_project_ef02_demand(txn, current, demand, {}, lambda: source)
+        after = before()
+        if state == "PENDING":
+            assert not eligible and checks == [1]
+            assert len(after["decision_demands"]) == 2
+            assert after["decision_demands"][0] == snapshot["decision_demands"][0]
+            assert after["source_identities"] == snapshot["source_identities"]
+            assert after["execution_source_events"] == snapshot["execution_source_events"]
+            assert "project_wakes" not in after
+            assert current.journal._current_decision_revision(db, demand.obligation_key) is None
+            assert r._project_packet(txn, demand) is None
+        else:
+            assert not checks and after == snapshot
 
 
 def test_gha02_fresh_ci_defers_without_blocking_unrelated_work_and_expires(
