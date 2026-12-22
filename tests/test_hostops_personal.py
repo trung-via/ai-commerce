@@ -10568,6 +10568,71 @@ $out | ConvertTo-Json -Compress
         project = runtime._read_runtime_config(self.config, self.workspace, registration_only=True)
         return project, legacy, params
 
+    def _exercise_active_project_queue_clear_tick_contention(self, *, timeout=False, drift=False):
+        runtime = self.runtime
+        project, _, _ = self.stage_approved_project_queue_clear(replacement=False)
+        self.publish_health(mode=runtime._OPERATIONAL_TICK_V1)
+        slot = runtime._supervisor_slot.side_effect
+        tick_attempts = 0
+        clock = hostops.time.monotonic
+        offset = 0
+
+        @contextmanager
+        def busy_tick(name):
+            nonlocal tick_attempts
+            if name == runtime._SUPERVISOR_TICK_MUTEX:
+                tick_attempts += 1
+                if tick_attempts == 1 or timeout:
+                    raise runtime.RuntimeHold("SUPERVISOR_ACTIVE")
+                if drift == "run":
+                    # A different Run must not inherit the queued clear approval.
+                    replacement = json.loads(self.values["Run"])
+                    replacement["nonce"] = "f" * 32
+                    self.values["Run"] = json.dumps(replacement)
+                elif drift == "health":
+                    self.publish_health(pid=124, created=999, mode=runtime._OPERATIONAL_TICK_V1)
+                elif drift == "config":
+                    self.config.write_bytes(self.config.read_bytes() + b" ")
+            with slot(name):
+                yield
+
+        def sleep(seconds):
+            nonlocal offset
+            self.assertEqual(seconds, .25)
+            offset += 121 if timeout else seconds
+
+        runtime._supervisor_slot.side_effect = busy_tick
+        with patch.object(hostops.time, "monotonic", side_effect=lambda: clock() + offset), \
+                patch.object(hostops.time, "sleep", side_effect=sleep):
+            receipt = self.dispatch()
+        self.assertEqual(tick_attempts, 1 if timeout else 2)
+        self.stop.assert_not_called()
+        self.launch.assert_not_called()
+        self.publish_delta.assert_not_called()
+        with closing(sqlite3.connect(project.journal.path)) as db:
+            return receipt["code"], runtime._saved_standing_cursor(db)
+
+    def test_active_project_queue_clear_waits_for_busy_tick_then_sets_watermark(self):
+        code, cursor = self._exercise_active_project_queue_clear_tick_contention()
+        self.assertEqual(code, "PROJECT_EF02_SCOPE_CONFIGURED")
+        self.assertEqual(cursor["clear"], {"through": 35, "approval_comment_id": 1001})
+
+    def test_active_project_queue_clear_busy_timeout_leaves_watermark_untouched(self):
+        code, cursor = self._exercise_active_project_queue_clear_tick_contention(timeout=True)
+        self.assertEqual((code, cursor), ("SUPERVISOR_OPERATIONAL_TICK_ACTIVE", {}))
+
+    def test_active_project_queue_clear_after_wait_denies_run_drift(self):
+        code, cursor = self._exercise_active_project_queue_clear_tick_contention(drift="run")
+        self.assertEqual((code, cursor), ("PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED", {}))
+
+    def test_active_project_queue_clear_after_wait_denies_health_drift(self):
+        code, cursor = self._exercise_active_project_queue_clear_tick_contention(drift="health")
+        self.assertEqual((code, cursor), ("PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED", {}))
+
+    def test_active_project_queue_clear_after_wait_denies_config_drift(self):
+        code, cursor = self._exercise_active_project_queue_clear_tick_contention(drift="config")
+        self.assertEqual((code, cursor), ("LOCAL_CONFIG_CHANGED", {}))
+
     def test_current_project_queue_clear_requires_a_persisted_marker(self):
         runtime = self.runtime
         project, _, params = self.stage_approved_project_queue_clear(replacement=False)

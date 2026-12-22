@@ -365,6 +365,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "47a40cc46417850cbcbacd7e90f717c2685c40f8"),
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "f6395a5b0e65afd8b1b2134b05ab714878704637"),
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "b76390df80e4421c4ab4a722f323b70f3934ec38"),
+    # Active backlog clear waits for the existing tick slot, with fresh custody recheck.
+    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "3172f7bf040efcb840e7847573540034b3e49435"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -455,6 +457,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "47a40cc46417850cbcbacd7e90f717c2685c40f8"),
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "f6395a5b0e65afd8b1b2134b05ab714878704637"),
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "b76390df80e4421c4ab4a722f323b70f3934ec38"),
+    # Active backlog clear waits for the existing tick slot, with fresh custody recheck.
+    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "3172f7bf040efcb840e7847573540034b3e49435"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",

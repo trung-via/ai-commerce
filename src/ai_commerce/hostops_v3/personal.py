@@ -4826,14 +4826,21 @@ def _deploy_protected_supervisor(event):
                 if not prove_process(intent, instance, health["pid"]):
                     return code
                 if clear_pending and not historical and not clear_observed:
-                    with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
-                        if (latest.get("mode") != runtime._OPERATIONAL_TICK_V1 or task() != instance
+                    apply = fresh and pending is None and upgrade is None and approval > intent.get("comment", 0)
+                    slot = (_acquire_supervisor_tick_slot(runtime) if apply
+                            else runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX))
+                    with slot:
+                        current = (_read_supervisor_health(runtime, expected, executable, health_owner)
+                                   if apply else latest)
+                        if (current is None or current.get("mode") != runtime._OPERATIONAL_TICK_V1
+                                or current["health"] in _SUPERVISOR_DESKTOP_HOLDS
+                                or (current["pid"], current["created"]) != (latest["pid"], latest["created"])
+                                or task() != instance
                                 or read("Run") != raw_run or read("StartPending") != pending
                                 or read("UpgradePending") != raw_upgrade
-                                or not prove_process(intent, instance, health["pid"])):
+                                or not prove_process(intent, instance, current["pid"])):
                             deny(clear_failure)
-                        clear_backlog(apply=(fresh and pending is None and upgrade is None
-                                             and approval > intent.get("comment", 0)))
+                        clear_backlog(apply=apply)
                 if pending is not None or upgrade is not None:
                     if not _complete_supervisor_start(runtime, intent, instance, pending, upgrade=raw_upgrade):
                         return code
