@@ -243,9 +243,10 @@ class NativeDotDriver:
             _require(await self._reads(document).prove_room(self._room, self._room_current),
                      "A03_BRAIN_OWNER_ROOM_UNPROVEN")
 
-    async def snapshot_refs(self, doc):
+    async def snapshot_refs(self, doc, *, surface_details=False):
         return await self._reads(doc).snapshot_refs(self._message, account_id=self._account,
-                                                  room_scope=self._room, revalidate_room=self._room_current)
+                                                  room_scope=self._room, revalidate_room=self._room_current,
+                                                  surface_details=surface_details)
 
     def _args(self, clock, prior):
         _require(_refs(prior), "DOT_INVENTORY_RECHECK_INVALID")

@@ -21530,6 +21530,26 @@ def test_a03_retained_observer_brackets_current_run_and_historical_row(monkeypat
     assert observed == [True] and readonly_calls == ["read", "read"] and len(auth_calls) > 2
 
 
+def test_dot_surface_diagnostic_is_bounded_and_only_preflight_hold():
+    now = 1000
+    record = dict(dict.fromkeys(r._PROJECT_DIAGNOSTIC_BINDING, "a" * 64),
+                  producer=r._PROJECT_DIAGNOSTIC_PRODUCER, agy=None)
+    step = "T04_DOT_SURFACE_INVENTORY_BODY"
+    timing = {"observed_at_ms": now, "status": "PROJECT_SURFACE_UNVERIFIED",
+              "elapsed_ms": {"T04_NAVIGATION_RETURNED": 1, step: 3}}
+    assert r._valid_project_wake_diagnostic(record | {"phases": {"PREFLIGHT": timing}}, now)
+    for invalid in (
+            timing | {"status": "READY"},
+            timing | {"elapsed_ms": {step: 3}},
+            timing | {"elapsed_ms": {"T04_NAVIGATION_RETURNED": 5, step: 3}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T05_COMPOSER_READY": 4}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T04_DOT_SURFACE_THREAD": 4}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T04_DOT_SURFACE_private": 4}},
+    ):
+        assert not r._valid_project_wake_diagnostic(record | {"phases": {"PREFLIGHT": invalid}}, now)
+    assert not r._valid_project_wake_diagnostic(record | {"phases": {"NATIVE_SEND": timing}}, now)
+
+
 def test_a03_room_diagnostic_keeps_only_one_fixed_preflight_failure():
     binding = dict.fromkeys(r._PROJECT_DIAGNOSTIC_BINDING, "a" * 64)
     now = 1000
@@ -21852,7 +21872,7 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
                 assert blank.target_id == doc.target_id
                 return doc
 
-            async def snapshot_refs(self, given):
+            async def snapshot_refs(self, given, *, surface_details=False):
                 assert given == doc
                 return ()
 
@@ -23560,9 +23580,10 @@ def _install_fake_exact_dot_driver(monkeypatch, *, browser, ctx_id, dot_url, sta
                     "dotTarget": True, "project": False, "nativeProjectSend": True,
                     "priorRefs": self.prior, **kwargs}
 
-        async def snapshot_refs(self, doc):
+        async def snapshot_refs(self, doc, *, surface_details=False):
             self._check(doc)
-            value = self.page.evaluate(r.cdp_doorbell._DOT_CHECK, self._args(snapshotRefs=True))
+            value = self.page.evaluate(r.cdp_doorbell._DOT_CHECK, self._args(
+                snapshotRefs=True, snapshotSurfaceDetails=surface_details))
             return tuple(value) if type(value) is list else value
 
         async def insert(self, doc, refs):

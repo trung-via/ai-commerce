@@ -6725,6 +6725,7 @@ body.replaceChildren(dom.outerMain);
 const dupThread = el('main', {class: 'thread-pane', 'data-codex-composer-reference-drop-target': ''});
 dom.outerMain.appendChild(dupThread);
 assertEq(check(args), 'SURFACE_UNPROVEN', 'ambiguous inner thread-pane main rejected');
+assertEq(check({...args, snapshotSurfaceDetails:true}), 'DOT_SURFACE_THREAD', 'closed thread diagnosis only');
 dom.outerMain.removeChild(dupThread);
 
 dom.threadMain.removeAttribute('data-codex-composer-reference-drop-target');
@@ -6743,6 +6744,7 @@ const foreignSend = el('button', {'data-testid': 'send-button'});
 foreignSend.disabled = true;
 dom.markedRoot.appendChild(foreignSend);
 assertEq(check(args), 'SURFACE_UNPROVEN', 'two Send controls in the marked composer are still rejected');
+assertEq(check({...args, snapshotSurfaceDetails:true}), 'DOT_SURFACE_SEND_CONTROL', 'closed send-control diagnosis only');
 dom.markedRoot.removeChild(foreignSend);
 dom.threadMain.appendChild(foreignSend);
 assertEq(check(args), 'READY', 'Send outside the marked composer is not a target');
