@@ -76,6 +76,8 @@ class ExactDotReadsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(target.operations[0][1]["snapshotSurfaceDetails"], True)
         self.assertEqual(await self.reads(_Target([code])).snapshot_refs("exact"),
                          "PROJECT_SURFACE_UNVERIFIED")
+        self.assertEqual(await self.reads(_Target(["DRAFT_PRESENT"])).snapshot_refs("exact", surface_details=True),
+                         "DRAFT_PRESENT")
         for raw in ("DOT_SURFACE_PRIVATE_TEXT", "private DOM data"):
             self.assertEqual(await self.reads(_Target([raw])).snapshot_refs("exact", surface_details=True),
                              "PROJECT_SURFACE_UNVERIFIED")

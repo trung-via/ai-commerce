@@ -155,9 +155,14 @@ const DOT_EDITOR_SEL = 'div[contenteditable="true"][role="textbox"][aria-multili
 const DOT_EXTRA_STOP_SEL = '[data-testid="stop-generating-button"], [data-testid="stop-streaming-button"], ' +
   'button[aria-label="Stop generating" i], button[aria-label="Stop streaming" i], ' +
   'button[aria-label="D\\u1eebng t\\u1ea1o"], button[aria-label="D\\u1eebng t\\u1ea1o ph\\u1ea3n h\\u1ed3i"]';
-const DOT_NON_USER_SEL = '[data-message-author-role]:not([data-message-author-role="user"]), ' +
-  '[data-turn]:not([data-turn="user"]), [data-author-role]:not([data-author-role="user"]), ' +
-  '[data-author]:not([data-author="user"]), [data-role="assistant"], [data-role="system"], [data-role="tool"]';
+const DOT_AUTHOR_ATTRS = [
+  'data-message-author-role', 'data-turn', 'data-author-role', 'data-author', 'data-sender-role',
+];
+const DOT_AUTHOR_SCOPE_SEL = '[data-dot-message], [data-user-message-bubble], ' +
+  '[data-message-author-role], [data-turn], [data-author-role], [data-author], [data-sender-role], [data-role]';
+const DOT_OWNER_LIKE_ROLES = new Set(['user', 'owner', 'human', 'self', 'me', 'member', 'author']);
+const DOT_OTHER_NON_USER_ROLES = new Set(['system', 'tool']);
+const DOT_DECORATION_CONTROL_SEL = 'button.reply-reference.reply-chain-reference, .attachment-image-card';
 const DOT_FULL_ID = /^[0-9a-f]{32}~[0-9a-f]{32}~CalpicoMessage~(Sentinel_[0-9a-f]{32})$/;
 const DOT_PROJ_REF = /^Sentinel_[0-9a-f]{32}$/;
 const DOT_MAX_TURN_NODES = 4096;
@@ -262,11 +267,22 @@ const unobstructed = (el, requireHit = true) => {
   const style = getComputedStyle(el);
   if (!style || style.visibility !== 'visible' || style.display === 'none' ||
       style.pointerEvents === 'none' || style.contentVisibility === 'hidden' || !opaqueEnough(el)) return false;
-  if (!requireHit) return true;
   const rect = el.getBoundingClientRect();
   if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  if (!requireHit) return true;
   const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
   return !!hit && el.contains(hit);
+};
+const editorCenterHit = (box, allowOffViewport = false) => {
+  const rect = box.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const hit = document.elementFromPoint(cx, cy);
+  if (hit) return box.contains(hit);
+  if (!allowOffViewport) return false;
+  const vw = document.documentElement?.clientWidth || 0;
+  const vh = document.documentElement?.clientHeight || 0;
+  return vw > 0 && vh > 0 && (cx < 0 || cy < 0 || cx >= vw || cy >= vh);
 };
 const sendBlock = button => {
   if (button.disabled || button.getAttribute('aria-disabled') === 'true') return 'SEND_BUTTON_DISABLED';
@@ -274,8 +290,9 @@ const sendBlock = button => {
   return null;
 };
 const sendEnabled = button => sendBlock(button) === null;
-const editableComposer = (box, requireHit = true) => box.isContentEditable &&
-  !box.closest('[aria-readonly="true"], [readonly]') && unobstructed(box, requireHit);
+const editableComposer = (box, requireHit = true, allowOffViewport = false) => box.isContentEditable &&
+  !box.closest('[aria-readonly="true"], [readonly]') && unobstructed(box, false) &&
+  (!requireHit || editorCenterHit(box, allowOffViewport));
 const plainDraft = (node, inLink = false, depth = 0) => {
   if (depth > 8) return null;
   if (node.nodeType === 3) return node.textContent;
@@ -446,15 +463,161 @@ const hasAncestorInside = (el, root, sel) => {
   }
   return false;
 };
-const hasDotMessage = (row, list) =>
-  row.matches('[data-dot-message]') ||
-  hasAncestorInside(row, list, '[data-dot-message]') ||
-  !!row.querySelector('[data-dot-message]');
-const hasNonUserAuthor = (row, list) =>
-  row.matches(DOT_NON_USER_SEL) ||
-  hasAncestorInside(row, list, DOT_NON_USER_SEL) ||
-  !!row.querySelector(DOT_NON_USER_SEL);
-const dotInventory = (thread = dotThread()) => {
+const classifyRowAuthor = (row, list) => {
+  const isSelf = row.matches('.self');
+  const selfAncestor = hasAncestorInside(row, list, '.self');
+  let dotMsg = false;
+  let anyDotMsg = false;
+  let userEvidence = false;
+  let positiveAssistantRole = false;
+  let anyAssistantRole = false;
+  let otherNonUserRole = false;
+  let unknownAuthor = false;
+  const checkNode = (node, inRowScope, inDecoration) => {
+    if (node.getAttribute('data-dot-message') !== null) {
+      anyDotMsg = true;
+      if (!inDecoration) dotMsg = true;
+    }
+    if (node.getAttribute('data-user-message-bubble') !== null) {
+      userEvidence = true;
+    }
+    for (const attr of DOT_AUTHOR_ATTRS) {
+      const raw = node.getAttribute(attr);
+      if (raw === null) continue;
+      const norm = raw.trim().toLowerCase();
+      if (norm === 'user') userEvidence = true;
+      else if (norm === 'assistant') {
+        anyAssistantRole = true;
+        if (!inDecoration) positiveAssistantRole = true;
+      } else if (DOT_OTHER_NON_USER_ROLES.has(norm)) otherNonUserRole = true;
+      else unknownAuthor = true;
+    }
+    const roleRaw = node.getAttribute('data-role');
+    if (roleRaw !== null) {
+      const norm = roleRaw.trim().toLowerCase();
+      if (norm === 'user') userEvidence = true;
+      else if (norm === 'assistant') {
+        anyAssistantRole = true;
+        if (!inDecoration) positiveAssistantRole = true;
+      } else if (DOT_OTHER_NON_USER_ROLES.has(norm)) otherNonUserRole = true;
+      else if (inRowScope || norm === '' || DOT_OWNER_LIKE_ROLES.has(norm)) unknownAuthor = true;
+    }
+  };
+  checkNode(row, true, false);
+  for (let p = row.parentElement; p && p !== list && list.contains(p); p = p.parentElement) {
+    checkNode(p, true, false);
+  }
+  for (const node of row.querySelectorAll(DOT_AUTHOR_SCOPE_SEL)) {
+    const inDeco = node.matches(DOT_DECORATION_CONTROL_SEL) || !!node.closest(DOT_DECORATION_CONTROL_SEL);
+    const inRowScope = node.matches('.message-body');
+    checkNode(node, inRowScope, inDeco);
+  }
+  const positiveAssistant = (dotMsg || positiveAssistantRole) && !userEvidence && !selfAncestor &&
+    !otherNonUserRole && !unknownAuthor;
+  return {
+    isSelf, selfAncestor, dotMsg, anyDotMsg, userEvidence,
+    positiveAssistantRole, anyAssistantRole, otherNonUserRole, unknownAuthor,
+    positiveAssistant,
+  };
+};
+const isStrayUserOrUnknownAuthorNode = node => {
+  if (node.getAttribute('data-user-message-bubble') !== null) return true;
+  for (const attr of DOT_AUTHOR_ATTRS) {
+    const raw = node.getAttribute(attr);
+    if (raw === null) continue;
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'user' || (!DOT_OTHER_NON_USER_ROLES.has(norm) && norm !== 'assistant')) return true;
+  }
+  const roleRaw = node.getAttribute('data-role');
+  if (roleRaw !== null) {
+    const norm = roleRaw.trim().toLowerCase();
+    if (DOT_OWNER_LIKE_ROLES.has(norm)) return true;
+  }
+  return false;
+};
+const dotCanonicalRowBody = (row, fullId) => {
+  const rowBodies = [...row.querySelectorAll('.message-body')];
+  const markedBodies = [...row.querySelectorAll('.message-body[data-message-id]')];
+  if (rowBodies.length !== 1 || markedBodies.length !== 1 || rowBodies[0] !== markedBodies[0]) return null;
+  const body = markedBodies[0];
+  if (body.getAttribute('data-turn-id') !== null || body.getAttribute('data-message-id') !== fullId) return null;
+  return body;
+};
+const dotCanonicalSelfText = (row, body) => {
+  const bodyTexts = [...body.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
+  const rowTexts = [...row.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
+  if (bodyTexts.length !== 1 || rowTexts.length !== 1 || bodyTexts[0] !== rowTexts[0]) return null;
+  const textEl = bodyTexts[0];
+  if (row.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]') ||
+      textEl.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]')) {
+    return null;
+  }
+  return textEl;
+};
+const dotCanonicalRow = (row, list, requirePositiveAssistant = false) => {
+  if (!row || !list || !row.matches('article.message-row') || row.closest('.message-body') ||
+      !list.contains(row) ||
+      (row.parentElement && row.parentElement.closest('article.message-row')) ||
+      row.querySelector('article.message-row')) return null;
+  if (row.getAttribute('data-turn-id') !== null) return null;
+  const fullId = row.getAttribute('data-message-id');
+  const match = typeof fullId === 'string' ? DOT_FULL_ID.exec(fullId) : null;
+  if (!match || !DOT_PROJ_REF.test(match[1])) return null;
+  const author = classifyRowAuthor(row, list);
+  const isSelf = author.isSelf;
+  if (isSelf && (author.anyDotMsg || author.anyAssistantRole || author.otherNonUserRole || author.unknownAuthor)) {
+    return null;
+  }
+  if (!isSelf && (author.selfAncestor || author.userEvidence || author.unknownAuthor ||
+      (requirePositiveAssistant && !author.positiveAssistant))) {
+    return null;
+  }
+  const body = dotCanonicalRowBody(row, fullId);
+  if (!body) return null;
+  let textEl = null;
+  if (isSelf) {
+    textEl = dotCanonicalSelfText(row, body);
+    if (!textEl) return null;
+  } else if ([...row.querySelectorAll('.message-text[data-dot-selectable-message="true"]')]
+      .some(mt => !body.contains(mt))) {
+    return null;
+  }
+  return {row, body, textEl, fullId, ref: match[1], isOwner: isSelf, author};
+};
+const isCanonicalReplyNavigation = (el, owner) => {
+  if (!owner || !el.matches('button.reply-reference.reply-chain-reference[type="button"]') ||
+      el.getAttribute('data-turn-id') !== null) return false;
+  if (el.closest('article.message-row') !== owner.row ||
+      owner.body.contains(el) || el.contains(owner.body) ||
+      el.querySelector('[data-message-id],[data-turn-id],article.message-row,.message-body,.message-text[data-dot-selectable-message="true"]')) {
+    return false;
+  }
+  const refId = el.getAttribute('data-message-id');
+  if (!DOT_FULL_ID.test(refId || '')) return false;
+  return refId !== owner.fullId &&
+    refId.split('~', 2).join('~') === owner.fullId.split('~', 2).join('~');
+};
+const isOwnedHistoryImageControl = (el, owner) => {
+  if (!owner || el.getAttribute('data-turn-id') !== null) return false;
+  const surface = el.parentElement;
+  const attachments = surface && surface.parentElement;
+  if (el.closest('article.message-row') !== owner.row ||
+      el.getAttribute('data-message-id') !== owner.fullId ||
+      !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
+        el.getAttribute('data-attachment-id') || '') ||
+      !surface || !surface.matches('div.message-surface') ||
+      !attachments || !attachments.matches('div.attachment-list') ||
+      attachments.parentElement !== owner.body ||
+      el.querySelector('[data-message-id],[data-turn-id],article.message-row,.message-body,.message-text[data-dot-selectable-message="true"]')) {
+    return false;
+  }
+  const loaded = el.matches('button.attachment-image-card.attachment-image-trigger[type="button"]') &&
+    el.getAttribute('data-action') === 'open-image' && el.getAttribute('data-message-image') === 'original';
+  const loading = el.matches('div.attachment-image-card.attachment-image-loading[role="img"][aria-busy="true"]') &&
+    el.getAttribute('data-action') === null && el.getAttribute('data-message-image') === null;
+  return loaded || loading;
+};
+const dotInventory = (thread = dotThread(), allowAssistantDecorations = false) => {
   const invalid = reason => ({ok: false, ambiguous: false, reason});
   const list = dotHistoryList(thread);
   if (!list) return invalid('HISTORY_LIST');
@@ -470,10 +633,57 @@ const dotInventory = (thread = dotThread()) => {
   const knownBodies = new Set();
   const seenFullIds = new Set();
   const seenRefs = new Set();
+  const positiveAssistantRows = new Set();
+  const decoratedAssistantRows = new Set();
   const rows = [];
   const refs = [];
   let duplicateRef = false;
+  let invalidRowId = false;
+  let invalidBody = false;
   for (const row of allRowNodes) {
+    const author = classifyRowAuthor(row, list);
+    const isSelf = author.isSelf;
+    if (isSelf && (author.anyDotMsg || author.anyAssistantRole || author.otherNonUserRole || author.unknownAuthor)) {
+      return invalid('AUTHOR');
+    }
+    if (!isSelf && (author.selfAncestor || author.userEvidence || author.unknownAuthor)) {
+      return invalid('AUTHOR');
+    }
+    if (allowAssistantDecorations && !isSelf) {
+      if (!author.positiveAssistant) return invalid('AUTHOR');
+      positiveAssistantRows.add(row);
+      const rawRowTurnId = row.getAttribute('data-turn-id');
+      const rawRowMsgId = row.getAttribute('data-message-id');
+      if (rawRowTurnId !== null) {
+        invalidRowId = true;
+        continue;
+      }
+      if (rawRowMsgId === null) {
+        decoratedAssistantRows.add(row);
+        continue;
+      }
+      const match = DOT_FULL_ID.exec(rawRowMsgId);
+      if (!match || !DOT_PROJ_REF.test(match[1])) {
+        invalidRowId = true;
+        continue;
+      }
+      const fullId = rawRowMsgId;
+      const ref = match[1];
+      const body = dotCanonicalRowBody(row, fullId);
+      if (!body) {
+        if (seenFullIds.has(fullId) || seenRefs.has(ref)) duplicateRef = true;
+        invalidBody = true;
+        continue;
+      }
+      if (seenFullIds.has(fullId) || seenRefs.has(ref)) duplicateRef = true;
+      seenFullIds.add(fullId);
+      seenRefs.add(ref);
+      knownIdNodes.add(row);
+      knownIdNodes.add(body);
+      knownBodies.add(body);
+      rows.push({row, body, textEl: null, fullId, ref, isOwner: false, author});
+      continue;
+    }
     if (row.getAttribute('data-turn-id') !== null) return invalid('ROW_ID');
     const fullId = row.getAttribute('data-message-id');
     if (typeof fullId !== 'string') return invalid('ROW_ID');
@@ -481,119 +691,140 @@ const dotInventory = (thread = dotThread()) => {
     if (!match) return invalid('ROW_ID');
     const ref = match[1];
     if (!DOT_PROJ_REF.test(ref)) return invalid('ROW_ID');
-    const rowBodies = [...row.querySelectorAll('.message-body')];
-    const markedBodies = [...row.querySelectorAll('.message-body[data-message-id]')];
-    if (rowBodies.length !== 1 || markedBodies.length !== 1 || rowBodies[0] !== markedBodies[0]) {
-      return invalid('BODY');
-    }
-    const body = markedBodies[0];
-    if (body.getAttribute('data-turn-id') !== null || body.getAttribute('data-message-id') !== fullId) {
-      return invalid('BODY');
-    }
+    const body = dotCanonicalRowBody(row, fullId);
+    if (!body) return invalid('BODY');
     if (seenFullIds.has(fullId) || seenRefs.has(ref)) duplicateRef = true;
     seenFullIds.add(fullId);
     seenRefs.add(ref);
     knownIdNodes.add(row);
     knownIdNodes.add(body);
     knownBodies.add(body);
-    const isSelf = row.matches('.self');
-    const dotMsg = hasDotMessage(row, list);
-    const nonUser = hasNonUserAuthor(row, list);
-    if (isSelf && (dotMsg || nonUser)) return invalid('AUTHOR');
-    if (!isSelf && (row.matches('[data-message-author-role="user"], [data-turn="user"]') ||
-        hasAncestorInside(row, list, '[data-message-author-role="user"], [data-turn="user"]') ||
-        !!row.querySelector('[data-message-author-role="user"], [data-turn="user"]'))) {
-      return invalid('AUTHOR');
-    }
     let textEl = null;
     if (isSelf) {
-      const bodyTexts = [...body.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
-      const rowTexts = [...row.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
-      if (bodyTexts.length !== 1 || rowTexts.length !== 1 || bodyTexts[0] !== rowTexts[0]) {
-        return invalid('TEXT_SCOPE');
-      }
-      textEl = bodyTexts[0];
-      if (row.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]') ||
-          textEl.closest('form,textarea,input,[contenteditable],[role="textbox"],nav,header,button,[role="toolbar"]')) {
-        return invalid('TEXT_SCOPE');
-      }
+      textEl = dotCanonicalSelfText(row, body);
+      if (!textEl) return invalid('TEXT_SCOPE');
     }
-    rows.push({row, body, textEl, fullId, ref, isOwner: isSelf});
-    refs.push(ref);
+    rows.push({row, body, textEl, fullId, ref, isOwner: isSelf, author});
+  }
+  const byRow = new Map(rows.map(r => [r.row, r]));
+  for (const selfRow of document.querySelectorAll('.message-row.self')) {
+    if (!byRow.has(selfRow)) return invalid('ROW_SCOPE');
+  }
+  for (const node of thread.querySelectorAll(DOT_AUTHOR_SCOPE_SEL)) {
+    if (!isStrayUserOrUnknownAuthorNode(node)) continue;
+    const owner = byRow.get(node.closest('article.message-row'));
+    if (!owner || !owner.isOwner) return invalid('AUTHOR');
+  }
+  const userRoomPrefixes = new Set(
+    rows.filter(r => r.isOwner).map(r => r.fullId.split('~', 2).join('~'))
+  );
+  const allRoomPrefixes = new Set(rows.map(r => r.fullId.split('~', 2).join('~')));
+  let hasForeignAssistantRoom = false;
+  for (const r of rows) {
+    const prefix = r.fullId.split('~', 2).join('~');
+    if (r.isOwner || !allowAssistantDecorations) {
+      refs.push(r.ref);
+    } else {
+      const sameRoom = userRoomPrefixes.size > 0
+        ? userRoomPrefixes.has(prefix)
+        : allRoomPrefixes.size === 1;
+      if (sameRoom) refs.push(r.ref);
+      else hasForeignAssistantRoom = true;
+    }
   }
   const allBodyNodes = [...document.querySelectorAll('.message-body')];
   if (allBodyNodes.length > DOT_MAX_ROWS) return invalid('LIMIT');
   for (const body of allBodyNodes) {
-    if (!knownBodies.has(body)) return invalid('BODY');
+    if (knownBodies.has(body)) continue;
+    if (allowAssistantDecorations) {
+      const ownerRow = body.closest('article.message-row');
+      if (ownerRow && decoratedAssistantRows.has(ownerRow) &&
+          body.getAttribute('data-message-id') === null &&
+          body.getAttribute('data-turn-id') === null) continue;
+    }
+    invalidBody = true;
   }
   for (const mt of document.querySelectorAll('.message-text[data-dot-selectable-message="true"]')) {
     const ownerBody = mt.closest('.message-body');
-    if (!ownerBody || !knownBodies.has(ownerBody)) return invalid('TEXT_SCOPE');
+    if (ownerBody && knownBodies.has(ownerBody)) continue;
+    if (allowAssistantDecorations) {
+      const ownerRow = mt.closest('article.message-row');
+      if (ownerRow && decoratedAssistantRows.has(ownerRow)) continue;
+    }
+    return invalid('TEXT_SCOPE');
   }
   // Native reply-chain buttons point to earlier turns (including off-page turns).
   // They render beside the message body, not as independent history rows.
-  const byRow = new Map(rows.map(r => [r.row, r]));
+  const roomPrefixes = userRoomPrefixes.size > 0 ? userRoomPrefixes : allRoomPrefixes;
   const isReplyNavigationRef = el => {
+    const hostRow = el.closest('article.message-row');
+    const owner = byRow.get(hostRow);
+    if (owner) return isCanonicalReplyNavigation(el, owner);
     if (!el.matches('button.reply-reference.reply-chain-reference[type="button"]') ||
         el.getAttribute('data-turn-id') !== null) return false;
-    const owner = byRow.get(el.closest('article.message-row'));
-    if (!owner || owner.body.contains(el) || el.contains(owner.body)) return false;
     const refId = el.getAttribute('data-message-id');
-    return DOT_FULL_ID.test(refId || '') && refId !== owner.fullId &&
-      refId.split('~', 2).join('~') === owner.fullId.split('~', 2).join('~');
+    if (!DOT_FULL_ID.test(refId || '')) return false;
+    if (allowAssistantDecorations && hostRow && decoratedAssistantRows.has(hostRow)) {
+      if (el.closest('.message-body')) return false;
+      return roomPrefixes.size > 0 && roomPrefixes.has(refId.split('~', 2).join('~'));
+    }
+    return false;
   };
   // Native history image cards are presentation controls for their own
   // message, not turns. The live Dot renders both the loaded image button
   // and its loading placeholder with the same full ID as the containing
   // article/body. Accept only those two observed shapes inside the exact
   // attachment-list; never exempt arbitrary descendant IDs or turn aliases.
-  const isOwnedHistoryImageRef = el => {
-    if (el.getAttribute('data-turn-id') !== null) return false;
-    const owner = byRow.get(el.closest('article.message-row'));
-    const surface = el.parentElement;
-    const attachments = surface && surface.parentElement;
-    if (!owner || el.getAttribute('data-message-id') !== owner.fullId ||
-        !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
-          el.getAttribute('data-attachment-id') || '') ||
-        !surface || !surface.matches('div.message-surface') ||
-        !attachments || !attachments.matches('div.attachment-list') ||
-        attachments.parentElement !== owner.body ||
-        el.querySelector('[data-message-id],[data-turn-id],article.message-row,.message-body,.message-text[data-dot-selectable-message="true"]')) return false;
-    const loaded = el.matches('button.attachment-image-card.attachment-image-trigger[type="button"]') &&
-      el.getAttribute('data-action') === 'open-image' && el.getAttribute('data-message-image') === 'original';
-    const loading = el.matches('div.attachment-image-card.attachment-image-loading[role="img"][aria-busy="true"]') &&
-      el.getAttribute('data-action') === null && el.getAttribute('data-message-image') === null;
-    return loaded || loading;
-  };
-  let strayDuplicateRef = false;
-  let hasOutOfScopeId = false;
-  for (const el of allIdNodes) {
-    if (knownIdNodes.has(el) || isReplyNavigationRef(el) || isOwnedHistoryImageRef(el)) continue;
-    hasOutOfScopeId = true;
+  const isOwnedHistoryImageRef = el =>
+    isOwnedHistoryImageControl(el, byRow.get(el.closest('article.message-row')));
+  const collidesKnown = el => {
     for (const attr of ['data-message-id', 'data-turn-id']) {
       const val = el.getAttribute(attr);
       if (typeof val === 'string') {
         const m = DOT_FULL_ID.exec(val);
         const projected = m ? m[1] : val;
-        if (seenFullIds.has(val) || seenRefs.has(val) || seenRefs.has(projected)) {
-          strayDuplicateRef = true;
-        }
+        if (seenFullIds.has(val) || seenRefs.has(val) || seenRefs.has(projected)) return true;
       }
     }
+    return false;
+  };
+  const isAssistantDecorationRef = el => {
+    if (!allowAssistantDecorations || el.getAttribute('data-turn-id') !== null) return false;
+    if (el.matches('article.message-row, .message-body, .message-text')) return false;
+    if (el.querySelector('article.message-row, .message-body, .message-text[data-dot-selectable-message="true"]')) return false;
+    const hostRow = el.closest('article.message-row');
+    if (!hostRow || !positiveAssistantRows.has(hostRow) || collidesKnown(el)) return false;
+    const val = el.getAttribute('data-message-id');
+    if (typeof val !== 'string' || !val.length) return false;
+    const isTurnId = DOT_FULL_ID.test(val) || DOT_PROJ_REF.test(val);
+    if (el.matches('button[type="button"]')) return true;
+    if (!isTurnId && (el.getAttribute('data-attachment-id') !== null || el.matches('span, div, img, figure'))) return true;
+    return false;
+  };
+  let strayDuplicateRef = false;
+  let hasOutOfScopeId = false;
+  for (const el of allIdNodes) {
+    if (knownIdNodes.has(el) || isReplyNavigationRef(el) || isOwnedHistoryImageRef(el) ||
+        isAssistantDecorationRef(el)) continue;
+    hasOutOfScopeId = true;
+    if (collidesKnown(el)) strayDuplicateRef = true;
   }
   if (duplicateRef || strayDuplicateRef) return {ok: false, ambiguous: true};
+  if (invalidRowId || hasForeignAssistantRoom) return invalid('ROW_ID');
+  if (invalidBody) return invalid('BODY');
   if (hasOutOfScopeId) return invalid('STRAY_ID');
   return {ok: true, list, rows, refs};
 };
+const dotUserInventory = (thread = dotThread()) => dotInventory(thread, true);
 const turnRefs = () => {
   if (dotSurfaceBlocked(false)) return false;
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok) return false;
   return [...inv.refs];
 };
-const matches = (inv = dotInventory()) =>
+const matches = (inv = dotUserInventory()) =>
   inv.ok ? inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl)) : [];
-const inspect = (expectText = false, detail = false) => {
+const inspectComposer = (expectText = false, detail = false, allowOffViewport = false) => {
   const surface = reason => detail ? reason : 'SURFACE_UNPROVEN';
   if (!sameDocument()) return detail ? 'DOCUMENT' : 'TARGET_PAGE_CHANGED';
   if (!sameRoute()) return detail ? 'ROUTE' : 'TARGET_PAGE_CHANGED';
@@ -606,8 +837,9 @@ const inspect = (expectText = false, detail = false) => {
   if (surfaceFailure !== null) return surface(surfaceFailure);
   const thread = dotThread();
   if (!thread) return surface('THREAD');
-  const inv = dotInventory(thread);
-  if (!inv.ok) return surface(inv.ambiguous ? 'INVENTORY_AMBIGUOUS' : 'INVENTORY_' + inv.reason);
+  // Use thread + exact unique history region solely to separate composer controls.
+  const list = dotHistoryList(thread);
+  if (!list) return surface('INVENTORY_HISTORY_LIST');
   // The exact Dot and its unique marked composer own the controls. Responsive
   // wrapper, footer and editor decoration are not required for a usable composer.
   const roots = visible(DOT_ROOT_SEL);
@@ -615,7 +847,7 @@ const inspect = (expectText = false, detail = false) => {
   const root = roots[0];
   if (!thread.contains(root) || root === thread || !visibleRendered(root) ||
       visible('[data-codex-composer-root]').some(el => el !== root && thread.contains(el))) return surface('COMPOSER');
-  const region = dotComposerRegion(thread, inv.list, root);
+  const region = dotComposerRegion(thread, list, root);
   if (!region) return surface('COMPOSER');
   const wrap = root.closest(DOT_WRAP_SEL) || root;
   if (!thread.contains(wrap) || wrap === thread || wrap.closest('form')) return surface('COMPOSER');
@@ -628,20 +860,21 @@ const inspect = (expectText = false, detail = false) => {
     .filter(el => el !== box && (wrap.contains(el) || thread.contains(el)));
   if (otherEditables.length) return surface('COMPOSER');
   if (box.getAttribute('aria-disabled') === 'true') return surface('COMPOSER');
-  if (!editableComposer(box, !(expectText && nativeProjectDraft))) return surface('EDITOR_BLOCKED');
+  // Check baseline non-pointer editability/identity before draft classification.
+  if (!editableComposer(box, false)) return surface('EDITOR_BLOCKED');
   const original = box.textContent || '';
   if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
   // Draft controls may be siblings of the marked composer without a wrapper.
   // Scope semantic controls to this thread, excluding its verified history.
   const extraDrafts = [...thread.querySelectorAll(DOT_DRAFT_EDITOR_SEL)]
-    .filter(el => el !== box && !box.contains(el) && !inv.list.contains(el));
+    .filter(el => el !== box && !box.contains(el) && !list.contains(el));
   for (const el of extraDrafts) {
     const val = dotDraftText(el);
     if (val !== '' && !(expectText && wrap.contains(el) && val === args.text)) return 'DRAFT_PRESENT';
   }
   if ([...thread.querySelectorAll('input[type="file"], ' + DOT_DRAFT_CHIP_SEL)].some(
-        el => dotDraftAttachment(el, inv.list))) return 'DRAFT_PRESENT';
-  if (dotComposerMedia(region, inv.list)) return 'DRAFT_PRESENT';
+        el => dotDraftAttachment(el, list))) return 'DRAFT_PRESENT';
+  if (dotComposerMedia(region, list)) return 'DRAFT_PRESENT';
   const buttons = visible(sendSel).filter(button => root.contains(button) && visibleRendered(button));
   if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : surface('SEND_CONTROL');
   if (!expectText && buttons.length) {
@@ -649,7 +882,19 @@ const inspect = (expectText = false, detail = false) => {
     if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return surface('SEND_CONTROL');
     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') return 'DRAFT_PRESENT';
   }
-  return {box, buttons, thread, root, inventory: inv};
+  // Center-hit check runs after draft classification; never bypass genuine occlusion.
+  if (!(expectText && nativeProjectDraft) && !editorCenterHit(box, allowOffViewport)) {
+    return surface('EDITOR_BLOCKED');
+  }
+  return {box, buttons, thread, root, list};
+};
+const inspect = (expectText = false, detail = false, allowOffViewport = false) => {
+  const surface = reason => detail ? reason : 'SURFACE_UNPROVEN';
+  const composer = inspectComposer(expectText, detail, allowOffViewport);
+  if (typeof composer === 'string') return composer;
+  const inv = dotUserInventory(composer.thread);
+  if (!inv.ok) return surface(inv.ambiguous ? 'INVENTORY_AMBIGUOUS' : 'INVENTORY_' + inv.reason);
+  return {...composer, inventory: inv};
 };
 const readyProjectSend = () => {
   const result = inspect(true);
@@ -668,7 +913,7 @@ const dotProve = () => {
       args.priorRefs.some(ref => typeof ref !== 'string' || !DOT_PROJ_REF.test(ref))) {
     return false;
   }
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok) return inv.ambiguous ? 'AMBIGUOUS DOT TURN' : false;
   const matched = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
   if (matched.length > 1) return 'AMBIGUOUS DOT TURN';
@@ -1011,9 +1256,9 @@ _DOT_READY_TIMEOUT_DIAGNOSTIC_STEPS = {
     for code in _DOT_READY_TIMEOUT_DIAGNOSTIC_CODES
 }
 _DOT_SNAPSHOT_BODY = '''
- const result = inspect();
+ const result = inspect(false, false, true);
  if (result === 'SURFACE_UNPROVEN' && args.snapshotSurfaceDetails === true) {
-   const reason = inspect(false, true);
+   const reason = inspect(false, true, true);
    if (typeof reason === 'string' && (
        /^(AUTHORITY|THREAD|BUSY|OVERLAY|INVENTORY_HISTORY_LIST|INVENTORY_LIMIT|INVENTORY_ROW_SCOPE|INVENTORY_ROW_ID|INVENTORY_BODY|INVENTORY_AUTHOR|INVENTORY_TEXT_SCOPE|INVENTORY_STRAY_ID|INVENTORY_AMBIGUOUS|COMPOSER|EDITOR_COUNT|EDITOR_BLOCKED|SEND_CONTROL)$/.test(reason)))
      return 'DOT_SURFACE_' + reason;
@@ -1033,7 +1278,7 @@ _A03_DOT_OWNER_ACCOUNT = "(args) => { " + _DOT_GUARD + """
   if (markers.length !== 1) return null;
   const account = markers[0].getAttribute('data-account-id');
   if (typeof account !== 'string' || !/^[A-Za-z0-9_.:@-]{1,256}$/.test(account)) return null;
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok) return null;
   const rows = inv.rows.filter(r => r.ref === args.ownerUserRef);
   if (rows.length !== 1 || !rows[0].isOwner || !visibleRendered(rows[0].row) ||
@@ -1061,7 +1306,7 @@ _A03_DOT_OWNER_ROOM_BODY = """
   if (!DOT_PROJ_REF.test(args.ownerUserRef || '')) return roomFailure('PROBE_INVALID');
   // Do not silently downgrade an available literal account identity or ambiguity.
   if (document.querySelectorAll('[data-account-id]').length) return roomFailure('ACCOUNT_MARKER');
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok || inv.ambiguous) return roomFailure('INVENTORY');
   const rows = inv.rows.filter(r => r.ref === args.ownerUserRef);
   if (rows.length === 0) return roomFailure('ANCHOR_NOT_VISIBLE');
@@ -1094,7 +1339,7 @@ def _dot_insert_body() -> str:
    }
    return reason === null ? null : 'DOT_INSERT_' + phase + '_' + reason;
  };
- const first = inspect(false, true);
+ const first = inspect(false, true, true);
  const firstStop = stopped('INITIAL', first);
  if (firstStop !== null) return firstStop;
  let box = first.box;
@@ -1349,6 +1594,47 @@ _DOT_NATIVE_BUTTON = "(args) => { " + _DOT_GUARD + _PROJECT_NATIVE_BUTTON_BODY +
 _DOT_NATIVE_BUTTON_CURRENT = "(button, args) => { " + _DOT_GUARD + _PROJECT_NATIVE_BUTTON_BODY + """
  return validatedSend() === button;
 }"""
+_DOT_NATIVE_BUTTON_RELEASE_CURRENT = "(button, args) => { " + _DOT_GUARD + """
+ if (!button || (button.isConnected === false) || !document.documentElement?.contains(button)) return null;
+ const composer = inspectComposer(true);
+ if (typeof composer === 'string') return null;
+ if (composer.buttons.length !== 1 || composer.buttons[0] !== button) return null;
+ if (sendBlock(button) !== null) return null;
+ if (args.a03OwnerRoomMode === true) {
+   if (args.account_id || document.querySelectorAll('[data-account-id]').length !== 0) return null;
+   const ownerRef = args.ownerUserRef;
+   if (typeof ownerRef !== 'string' || !DOT_PROJ_REF.test(ownerRef)) return null;
+   const anchorOccurrences = [...document.querySelectorAll(
+     '[data-message-id*="' + ownerRef + '"], [data-turn-id*="' + ownerRef + '"]'
+   )];
+   if (anchorOccurrences.length > DOT_MAX_TURN_NODES) return null;
+   const candidateRows = anchorOccurrences.filter(el => el.matches('article.message-row.self'));
+   if (candidateRows.length !== 1) return null;
+   const anchor = dotCanonicalRow(candidateRows[0], composer.list, true);
+   if (!anchor || !anchor.isOwner || anchor.ref !== ownerRef) return null;
+   if (!visibleRendered(anchor.row) || !visibleRendered(anchor.textEl)) return null;
+   const validatedHosts = new Map();
+   for (const el of anchorOccurrences) {
+     if (el === anchor.row || el === anchor.body) continue;
+     if (isOwnedHistoryImageControl(el, anchor)) continue;
+     if (el.getAttribute('data-message-id') === anchor.fullId) {
+       const hostRow = el.closest('article.message-row');
+       if (hostRow && hostRow !== anchor.row) {
+         if (!validatedHosts.has(hostRow)) {
+           validatedHosts.set(hostRow, dotCanonicalRow(hostRow, composer.list, true));
+         }
+         const host = validatedHosts.get(hostRow);
+         if (host && host.ref !== anchor.ref && isCanonicalReplyNavigation(el, host)) continue;
+       }
+     }
+     return null;
+   }
+   const anchorText = dotContainerText(anchor.textEl);
+   if (typeof anchorText !== 'string' || !anchorText.length || anchorText.length > 8192) return null;
+   return {ok: true, anchorText};
+ }
+ return {ok: true};
+}"""
 _PROJECT_AGY_ACTION = "(args) => { " + _GUARD + """
  if (!Number.isSafeInteger(args.expires_ms) || Date.now() >= args.expires_ms ||
      !args.project || !args.documentClock) return false;
@@ -1400,7 +1686,6 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
    'data-reply-to-message-id', 'data-reply-to-id', 'data-parent-message-id',
    'data-in-reply-to', 'data-reply-target-id', 'data-quoted-message-id',
  ];
- const DOT_AUTHOR_ATTRS = ['data-message-author-role', 'data-turn', 'data-author-role', 'data-author', 'data-sender-role'];
  const DOT_STATUS_ATTRS = ['data-state', 'data-status', 'data-message-status', 'data-dot-message-status'];
  const DOT_FINAL_OK_STATES = new Set([
    'complete', 'completed', 'finished', 'final', 'done', 'sent', 'delivered', 'finished_successfully',
@@ -1482,26 +1767,6 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
  const threadStreaming = [...inv.list.querySelectorAll(DOT_STREAM_SEL)].some(el =>
    visibleRendered(el) && !el.closest('article.message-row'));
  if (threadStreaming) return {status: 'STREAMING', userRef: userRow.ref};
-
- const hasContradictoryAuthor = row => {
-   const checkNode = node => {
-     for (const attr of DOT_AUTHOR_ATTRS) {
-       const val = node.getAttribute(attr);
-       if (val !== null && val.trim().toLowerCase() !== 'assistant') return true;
-     }
-     const role = node.getAttribute('data-role');
-     if (role !== null && ['user', 'system', 'tool'].includes(role.trim().toLowerCase())) return true;
-     return false;
-   };
-   if (checkNode(row)) return true;
-   for (let p = row.parentElement; p && p !== inv.list && inv.list.contains(p); p = p.parentElement) {
-     if (checkNode(p)) return true;
-   }
-   for (const child of row.querySelectorAll('*')) {
-     if (checkNode(child)) return true;
-   }
-   return false;
- };
 
  const extractReplyAssociation = row => {
    const nodes = [row, ...row.querySelectorAll('*')];
@@ -1733,9 +1998,11 @@ _DOT_ASSISTANT_RESEARCH = "(args) => { " + _DOT_GUARD + r"""
      continue;
    }
    const replyInfo = extractReplyAssociation(entry.row);
-   const isMarkD = hasDotMessage(entry.row, inv.list) &&
-     !hasAncestorInside(entry.row, inv.list, '.self') &&
-     !hasContradictoryAuthor(entry.row);
+   const isMarkD = entry.author.dotMsg &&
+     !entry.author.selfAncestor &&
+     !entry.author.userEvidence &&
+     !entry.author.otherNonUserRole &&
+     !entry.author.unknownAuthor;
    if (!isMarkD) {
      unverifiedNonSelf.push({entry, pos, replyInfo});
      continue;
