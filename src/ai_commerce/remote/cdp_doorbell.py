@@ -963,8 +963,26 @@ _CHECK_BODY = """
  return 'READY';
 """
 _CHECK = "(args) => { " + _GUARD + _CHECK_BODY + "}"
+# Only the existing, fixed inspector predicates may leave the browser. These
+# codes are diagnostic only; the native caller retains the same HOLD behavior.
+_DOT_SURFACE_FAILURES = frozenset({
+    "AUTHORITY", "THREAD", "BUSY", "OVERLAY", "INVENTORY_HISTORY_LIST",
+    "INVENTORY_LIMIT", "INVENTORY_ROW_SCOPE", "INVENTORY_ROW_ID", "INVENTORY_BODY",
+    "INVENTORY_AUTHOR", "INVENTORY_TEXT_SCOPE", "INVENTORY_STRAY_ID",
+    "INVENTORY_AMBIGUOUS", "COMPOSER", "EDITOR_COUNT", "EDITOR_BLOCKED", "SEND_CONTROL",
+})
+_DOT_SURFACE_FAILURE_CODES = frozenset("DOT_SURFACE_" + code for code in _DOT_SURFACE_FAILURES)
+_DOT_SURFACE_FAILURE_STEPS = {
+    code: "T04_" + code for code in _DOT_SURFACE_FAILURE_CODES
+}
 _DOT_SNAPSHOT_BODY = '''
  const result = inspect();
+ if (result === 'SURFACE_UNPROVEN' && args.snapshotSurfaceDetails === true) {
+   const reason = inspect(false, true);
+   if (typeof reason === 'string' && (
+       /^(AUTHORITY|THREAD|BUSY|OVERLAY|INVENTORY_HISTORY_LIST|INVENTORY_LIMIT|INVENTORY_ROW_SCOPE|INVENTORY_ROW_ID|INVENTORY_BODY|INVENTORY_AUTHOR|INVENTORY_TEXT_SCOPE|INVENTORY_STRAY_ID|INVENTORY_AMBIGUOUS|COMPOSER|EDITOR_COUNT|EDITOR_BLOCKED|SEND_CONTROL)$/.test(reason)))
+     return 'DOT_SURFACE_' + reason;
+ }
  if (typeof result === 'string') return result;
  if (matches(result.inventory).length) return 'OUTBOUND_ALREADY_PRESENT';
  return args.snapshotRefs ? result.inventory.refs : 'READY';

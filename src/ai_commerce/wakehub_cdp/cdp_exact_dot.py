@@ -87,11 +87,13 @@ class ExactDotReads:
 
     async def snapshot_refs(self, message: str, *, account_id: str | None = None,
                       room_scope: doorbell.A03RoomTurnScope | None = None,
-                      revalidate_room=None) -> tuple[str, ...] | str:
+                      revalidate_room=None, surface_details: bool = False) -> tuple[str, ...] | str:
         """Return only validated prior refs or a fixed safe diagnostic code."""
         if type(message) is not str or not message.isascii() or not 0 < len(message) <= 8192:
             raise ValueError("PROJECT_DOORBELL_INVALID")
         args = {"text": message, "snapshotRefs": True, "priorRefs": []}
+        if surface_details:
+            args["snapshotSurfaceDetails"] = True
         if room_scope is not None:
             if account_id is not None or not await self.prove_room(room_scope, revalidate_room):
                 raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
@@ -103,6 +105,8 @@ class ExactDotReads:
         refs = await self._read("snapshot_refs", args)
         if room_scope is not None and not await self.prove_room(room_scope, revalidate_room):
             raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+        if (surface_details and type(refs) is str and refs in doorbell._DOT_SURFACE_FAILURE_CODES):
+            return refs
         if type(refs) is str and refs in {
             "SURFACE_UNPROVEN", "ACCOUNT_UNPROVEN", "DRAFT_PRESENT", "GENERATION_ACTIVE",
             "PROJECT_AUTH_SURFACE", "TARGET_PAGE_CHANGED", "OUTBOUND_ALREADY_PRESENT",

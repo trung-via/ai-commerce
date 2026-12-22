@@ -1,5 +1,6 @@
 import hashlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, redirect_stderr
+from io import StringIO
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest import TestCase
@@ -49,8 +50,10 @@ class NativeExactDotRunnerTests(TestCase):
             async def navigate_owned_dot(self, token):
                 assert token is blank
                 return doc
-            async def snapshot_refs(self, token):
-                assert token is doc
+            async def snapshot_refs(self, token, *, surface_details=False):
+                assert token is doc and surface_details
+                if fail == "surface":
+                    return "DOT_SURFACE_INVENTORY_BODY"
                 return ("existing",)
             async def insert(self, token, refs):
                 assert token is doc and cfg["staging"](doc.document,refs)
@@ -104,6 +107,7 @@ class NativeExactDotRunnerTests(TestCase):
              patch.object(runner,"_read_dot_target_env",return_value=(url,None)), \
              patch("ai_commerce.wakehub_cdp.cdp_exact_dot_effect.open_native_dot_driver",driver), \
              patch.object(runner.cdp_doorbell,"_PROJECT_POLL_SECONDS",0), \
+             patch.object(runner.cdp_doorbell,"_PROJECT_READY_SECONDS",.02), \
              patch.object(runner.cdp_doorbell,"_PROJECT_USER_OBSERVE_SECONDS",.05):
             result, admitted = runner._deliver_fresh_exact_dot(
                 txn,packet,state[0],request,browser,frozenset(),url,guard=lambda:None,
@@ -113,6 +117,15 @@ class NativeExactDotRunnerTests(TestCase):
             )
         self.assertTrue(admitted)
         return result,state[0],actions
+
+    def test_surface_detail_stays_pre_send_without_staging_or_click(self):
+        log = StringIO()
+        with redirect_stderr(log):
+            result,saved,actions=self.run_fixture(fail="surface")
+        self.assertIn("T04_DOT_SURFACE_INVENTORY_BODY=", log.getvalue())
+        self.assertNotIn("T04_DOT_SURFACE_THREAD=", log.getvalue())
+        self.assertEqual((result.status,result.code),("HOLD","PROJECT_SURFACE_UNVERIFIED"))
+        self.assertEqual((saved.phase,saved.native_staging,actions),("PRE_SEND",False,["opened","close"]))
 
     def test_generic_only_closes_after_committed(self):
         result,saved,actions=self.run_fixture()

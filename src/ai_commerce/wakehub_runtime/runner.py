@@ -14916,6 +14916,7 @@ _PROJECT_WAKE_STEPS = (
     *_PROJECT_PRE_OPEN_STEPS,
     "T03_FRESH_TAB",
     "T04_NAVIGATION_BEGIN", "T04_NAVIGATION_RETURNED", "FIXED_SETTLE_BEGIN", "FIXED_SETTLE_RETURNED",
+    *cdp_doorbell._DOT_SURFACE_FAILURE_STEPS.values(),
     *cdp_doorbell._A03_ROOM_DIAGNOSTIC_STEPS, "T05_COMPOSER_READY", "T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED",
     *cdp_doorbell._DOT_INSERT_FAILURE_STEPS.values(),
     "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
@@ -15017,6 +15018,12 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
         room_steps = steps.keys() & set(cdp_doorbell._A03_ROOM_DIAGNOSTIC_STEPS)
         if room_steps and (phase != "PREFLIGHT" or entry["status"] != "HOLD"
                            or len(room_steps) != 1 or "T05_COMPOSER_READY" in steps):
+            return False
+        surface_steps = steps.keys() & set(cdp_doorbell._DOT_SURFACE_FAILURE_STEPS.values())
+        if surface_steps and (phase != "PREFLIGHT" or entry["status"] != "PROJECT_SURFACE_UNVERIFIED"
+                              or len(surface_steps) != 1 or "T05_COMPOSER_READY" in steps
+                              or "T04_NAVIGATION_RETURNED" not in steps
+                              or steps[next(iter(surface_steps))] < steps["T04_NAVIGATION_RETURNED"]):
             return False
         # The Dot inventory recheck occurs before staging; its diagnostic
         # cannot coexist with insert, click, or USER witness timing.
@@ -15247,7 +15254,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         yield record, finish
     finally:
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
-                         if ms is not None or (not step.startswith(("T05_ROOM_", "T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
+                         if ms is not None or (not step.startswith(("T04_DOT_SURFACE_", "T05_ROOM_", "T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
                                                and step not in _PROJECT_CLICK_FAILURE_STEPS
                                                and step not in _PROJECT_PRE_OPEN_STEPS
                                                and step not in _PROJECT_TAB_CLOSE_STEPS
@@ -15764,16 +15771,24 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                         _require((doc.target_id, doc.context_id) == (saved.cdp_target_id, saved.cdp_context_id)
                                  and _chrome_digest(doc.document) and doc.document not in documents, "TARGET_PAGE_CHANGED")
                         update(document=doc.document, cdp_frame_id=doc.frame_id, cdp_loader_id=doc.loader_id)
+                        surface_codes = cdp_doorbell._DOT_SURFACE_FAILURE_CODES
+                        last_surface = None
                         try:
                             async with timeout(cdp_doorbell._PROJECT_READY_SECONDS):
-                                first = await driver.snapshot_refs(doc)
-                                while first == "SURFACE_UNPROVEN":
+                                first = await driver.snapshot_refs(doc, surface_details=True)
+                                while type(first) is str and (first == "SURFACE_UNPROVEN" or first in surface_codes):
+                                    last_surface = cdp_doorbell._DOT_SURFACE_FAILURE_STEPS.get(first)
                                     await sleep(cdp_doorbell._PROJECT_POLL_SECONDS)
-                                    first = await driver.snapshot_refs(doc)
+                                    first = await driver.snapshot_refs(doc, surface_details=True)
                         except TimeoutError:
+                            if last_surface is not None:
+                                note(last_surface)
                             raise RuntimeHold("PROJECT_SURFACE_UNVERIFIED") from None
-                        second = await driver.snapshot_refs(doc)
+                        second = await driver.snapshot_refs(doc, surface_details=True)
                         for sample in (first, second):
+                            if type(sample) is str and sample in surface_codes:
+                                note(cdp_doorbell._DOT_SURFACE_FAILURE_STEPS[sample])
+                                raise RuntimeHold("PROJECT_SURFACE_UNVERIFIED")
                             _require(type(sample) is tuple and len(sample) <= 8192
                                      and all(type(ref) is str and cdp_doorbell._UI_TURN_REF.fullmatch(ref)
                                              and not cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(ref) for ref in sample)

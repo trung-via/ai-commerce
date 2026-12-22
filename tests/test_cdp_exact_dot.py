@@ -69,6 +69,17 @@ class ExactDotReadsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.reads(_Target(["private uncategorized DOM data"])).snapshot_refs("exact"),
                          "PROJECT_SURFACE_UNVERIFIED")
 
+    async def test_surface_detail_is_opt_in_and_closed(self):
+        code = "DOT_SURFACE_INVENTORY_BODY"
+        target = _Target([code])
+        self.assertEqual(await self.reads(target).snapshot_refs("exact", surface_details=True), code)
+        self.assertIs(target.operations[0][1]["snapshotSurfaceDetails"], True)
+        self.assertEqual(await self.reads(_Target([code])).snapshot_refs("exact"),
+                         "PROJECT_SURFACE_UNVERIFIED")
+        for raw in ("DOT_SURFACE_PRIVATE_TEXT", "private DOM data"):
+            self.assertEqual(await self.reads(_Target([raw])).snapshot_refs("exact", surface_details=True),
+                             "PROJECT_SURFACE_UNVERIFIED")
+
     async def test_same_url_tab_is_not_original_target(self):
         target = _Target([[]])
         target.identity = (ID[0], "c"*32, URL)
