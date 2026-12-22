@@ -27,6 +27,7 @@ from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import (
 
 FIXTURE_URL = "https://chatgpt.com/dots/" + "1"*64 + "~" + "2"*32
 OWNER_REF = "Sentinel_" + "3"*32
+PRIOR_ASST_REF = "Sentinel_" + "5"*32
 NEW_REF = "Sentinel_" + "4"*32
 OWNER_TEXT = "synthetic owner marker"
 MESSAGE = "synthetic guarded Wake payload"
@@ -48,6 +49,7 @@ const edit = document.querySelector('[contenteditable]');
 let send = document.querySelector('[data-testid="send-button"]');
 window.__fixtureClicks = 0;
 window.__fixtureStaleClicks = 0;
+window.__fixtureMutateOnMousedown = null;
 function owner(ref, text) {
   const id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~' + ref;
   const row = document.createElement('article'); row.className = 'message-row self';
@@ -59,14 +61,108 @@ function owner(ref, text) {
   body.append(value); row.append(body); list.append(row);
 }
 function bindSend(btn) {
+  btn.addEventListener('mousedown', () => {
+    if (window.__fixtureMutateOnMousedown === 'stop') {
+      btn.setAttribute('data-testid', 'stop-button');
+      btn.textContent = 'Stop';
+    } else if (window.__fixtureMutateOnMousedown === 'account_marker') {
+      const m = document.createElement('div');
+      m.setAttribute('data-account-id', 'acct-unexpected-postpress');
+      document.body.append(m);
+    }
+  });
   btn.addEventListener('click', event => {
     if (btn !== send) { window.__fixtureStaleClicks += 1; return; }
-    if (!event.isTrusted || btn.disabled || list.children.length !== 1) return;
+    if (!event.isTrusted || btn.disabled || list.querySelectorAll('article.message-row.self').length !== 1) return;
     window.__fixtureClicks += 1;
     owner('__NEW_REF__', edit.textContent);
     edit.textContent=''; btn.disabled=true;
   });
 }
+window.__fixtureMountCanonicalPriorAssistantWithDecorations = () => {
+  const id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~__PRIOR_ASST_REF__';
+  const asst = document.createElement('article');
+  asst.className = 'message-row';
+  asst.setAttribute('data-message-id', id);
+  asst.setAttribute('data-dot-message', 'true');
+  const replyBtn = document.createElement('button');
+  replyBtn.type = 'button';
+  replyBtn.className = 'reply-reference reply-chain-reference';
+  replyBtn.setAttribute('data-message-id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~__OWNER_REF__');
+  replyBtn.textContent = 'reply';
+  const body = document.createElement('div');
+  body.className = 'message-body';
+  body.setAttribute('data-message-id', id);
+  const value = document.createElement('div');
+  value.className = 'message-text';
+  value.setAttribute('data-dot-selectable-message', 'true');
+  value.textContent = 'prior canonical assistant';
+  const attachList = document.createElement('div');
+  attachList.className = 'attachment-list';
+  const surface = document.createElement('div');
+  surface.className = 'message-surface';
+  const imgBtn = document.createElement('button');
+  imgBtn.type = 'button';
+  imgBtn.className = 'attachment-image-card attachment-image-trigger';
+  imgBtn.setAttribute('data-message-id', id);
+  imgBtn.setAttribute('data-attachment-id', '11111111-2222-3333-4444-555555555555');
+  imgBtn.setAttribute('data-action', 'open-image');
+  imgBtn.setAttribute('data-message-image', 'original');
+  imgBtn.textContent = 'image';
+  surface.append(imgBtn);
+  attachList.append(surface);
+  body.append(value, attachList);
+  asst.append(replyBtn, body);
+  list.append(asst);
+  return true;
+};
+window.__fixtureMountAssistantDecorations = (tall = false) => {
+  const asst = document.createElement('article');
+  asst.className = 'message-row';
+  asst.setAttribute('data-dot-message', '');
+  if (tall) asst.style.minHeight = '1400px';
+  const replyBtn = document.createElement('button');
+  replyBtn.type = 'button';
+  replyBtn.className = 'reply-reference reply-chain-reference';
+  replyBtn.setAttribute('data-message-id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~__OWNER_REF__');
+  replyBtn.textContent = 'reply';
+  const body = document.createElement('div');
+  body.className = 'message-body';
+  const loading = document.createElement('div');
+  loading.setAttribute('data-message-id', 'asst-loading-decoration-1');
+  loading.setAttribute('data-attachment-id', 'opaque-loading');
+  loading.textContent = 'loading image';
+  const imgWrap = document.createElement('div');
+  imgWrap.className = 'assistant-image-wrapper';
+  const imgBtn = document.createElement('button');
+  imgBtn.type = 'button';
+  imgBtn.setAttribute('data-message-id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~Sentinel_99999999999999999999999999999999');
+  imgBtn.textContent = 'synthetic guarded Wake payload';
+  imgWrap.append(imgBtn);
+  body.append(loading, imgWrap);
+  asst.append(replyBtn, body);
+  list.append(asst);
+  return true;
+};
+window.__fixtureSetDraftAndCover = text => {
+  edit.textContent = text;
+  const cover = document.createElement('div');
+  cover.id = 'fixture-cover';
+  const r = edit.getBoundingClientRect();
+  cover.style.position = 'fixed';
+  cover.style.left = r.left + 'px';
+  cover.style.top = r.top + 'px';
+  cover.style.width = r.width + 'px';
+  cover.style.height = r.height + 'px';
+  cover.style.zIndex = '500';
+  document.body.append(cover);
+  return true;
+};
+window.__fixtureClearDraftAndCover = () => {
+  document.getElementById('fixture-cover')?.remove();
+  edit.textContent = '';
+  return true;
+};
 window.__fixtureReplaceSend = (left, top) => {
   const prev = send;
   const next = document.createElement('button');
@@ -92,7 +188,7 @@ owner('__OWNER_REF__', '__OWNER_TEXT__');
 bindSend(send);
 edit.addEventListener('input', () => {send.disabled = !edit.textContent;});
 </script>
-""".replace("__OWNER_REF__", OWNER_REF).replace("__OWNER_TEXT__", OWNER_TEXT).replace("__NEW_REF__", NEW_REF).encode("ascii")
+""".replace("__OWNER_REF__", OWNER_REF).replace("__PRIOR_ASST_REF__", PRIOR_ASST_REF).replace("__OWNER_TEXT__", OWNER_TEXT).replace("__NEW_REF__", NEW_REF).encode("ascii")
 
 
 class FixtureStop(Exception):
@@ -258,6 +354,61 @@ async def _effect_case(connector, ws_url, generation, check_owner, room, *, mode
                 async with asyncio.timeout(5):
                     await ready.wait()
                 document = await driver.navigate_owned_dot(blank)
+        if mode in ("postpress_same_node_stop", "postpress_room_marker_drift"):
+            require(await driver.snapshot_refs(document) == expected, "FIXTURE_POSTPRESS_SNAPSHOT_FAILED")
+            state.update(staging=True, binding=(document.document, expected))
+            require(await driver.insert(document, expected) in (
+                    "DOT_INSERT_STAGED_EXACT", "DOT_INSERT_STAGED_EXACT_REFOCUSED"), "FIXTURE_POSTPRESS_INSERT_FAILED")
+            button = await driver.await_native_button(document, expected)
+            require(button is not None, "FIXTURE_POSTPRESS_BUTTON_FAILED")
+            state["sending"] = True
+            hit = await driver.revalidate_hit(document, button, expected)
+            require(hit is not None, "FIXTURE_POSTPRESS_HIT_FAILED")
+            mutation = "stop" if mode == "postpress_same_node_stop" else "account_marker"
+            armed = await _fixture_eval(
+                connector, ws_url, blank.target_id, f"window.__fixtureMutateOnMousedown = {json.dumps(mutation)}; true")
+            require(armed is True, "FIXTURE_POSTPRESS_ARM_FAILED")
+            try:
+                await driver.click_once(document, hit)
+            except native.ExactTargetError as exc:
+                require(str(exc) == "CDP_DOT_RELEASE_UNVERIFIED", "FIXTURE_POSTPRESS_WRONG_ERROR")
+            else:
+                raise FixtureStop("FIXTURE_POSTPRESS_RELEASE_WAS_NOT_BLOCKED")
+            counts = await _fixture_eval(
+                connector, ws_url, blank.target_id, "[window.__fixtureClicks, window.__fixtureStaleClicks]")
+            require(counts == [0, 0], "FIXTURE_POSTPRESS_CLICK_SHOULD_NOT_FIRE")
+            return
+        if mode == "decorated_below_fold":
+            mounted = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureMountAssistantDecorations(true)")
+            require(mounted is True, "FIXTURE_DECORATION_MOUNT_FAILED")
+            covered = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureSetDraftAndCover('stale automation draft')")
+            require(covered is True, "FIXTURE_DRAFT_COVER_FAILED")
+            require(await driver.snapshot_refs(document, surface_details=True) == "DRAFT_PRESENT",
+                    "FIXTURE_STALE_DRAFT_NOT_CLASSIFIED")
+            cleared = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureClearDraftAndCover()")
+            require(cleared is True, "FIXTURE_DRAFT_CLEAR_FAILED")
+            require(await driver.snapshot_refs(document, surface_details=True) == expected,
+                    "FIXTURE_DECORATED_SNAPSHOT_FAILED")
+            state.update(staging=True, binding=(document.document, expected))
+            require(await driver.insert(document, expected) in (
+                    "DOT_INSERT_STAGED_EXACT", "DOT_INSERT_STAGED_EXACT_REFOCUSED"), "FIXTURE_DECORATED_INSERT_FAILED")
+            button = await driver.await_native_button(document, expected)
+            require(button is not None, "FIXTURE_DECORATED_BUTTON_FAILED")
+            state["sending"] = True
+            hit = await driver.revalidate_hit(document, button, expected)
+            require(hit is not None, "FIXTURE_DECORATED_HIT_FAILED")
+            await driver.click_once(document, hit)
+            require(await driver.prove_user(document, expected) == NEW_REF
+                    and await driver.prove_user(document, expected) == NEW_REF, "FIXTURE_DECORATED_USER_PROOF_FAILED")
+            counts = await _fixture_eval(
+                connector, ws_url, blank.target_id, "[window.__fixtureClicks, window.__fixtureStaleClicks]")
+            require(counts == [1, 0], "FIXTURE_DECORATED_SINGLE_SEND_FAILED")
+            state["terminal"] = True
+            steps = []
+            closed = await driver.close_if_exact_owned(document, allow_blank=False, require_no_draft=True, note_step=steps.append)
+            require(closed == "CLOSED" and steps == ["T13_CLOSE_CALL", "T14_CLOSE_ACK", "T15_TARGET_ABSENT", "T16_SURVIVOR_OBSERVED"],
+                    "FIXTURE_DECORATED_CLOSE_FAILED")
+            return
         require(await driver.snapshot_refs(document) == expected, "FIXTURE_EFFECT_SNAPSHOT_FAILED")
         state.update(staging=True, binding=(document.document, expected))
         require(await driver.insert(document, expected) in (
@@ -311,6 +462,12 @@ async def effect_proof(connector, ws_url, generation, check_owner, room):
     print("EXACT_TARGET_SYNTHETIC_CLOSE_PASS")
     await _effect_case(connector, ws_url, generation, check_owner, room, mode="replace_prepress")
     print("EXACT_TARGET_SYNTHETIC_PREPRESS_REPLACE_PASS")
+    await _effect_case(connector, ws_url, generation, check_owner, room, mode="decorated_below_fold")
+    print("EXACT_TARGET_SYNTHETIC_DECORATED_BELOW_FOLD_PASS")
+    await _effect_case(connector, ws_url, generation, check_owner, room, mode="postpress_same_node_stop")
+    print("EXACT_TARGET_SYNTHETIC_POSTPRESS_SAME_NODE_STOP_PASS")
+    await _effect_case(connector, ws_url, generation, check_owner, room, mode="postpress_room_marker_drift")
+    print("EXACT_TARGET_SYNTHETIC_POSTPRESS_ROOM_MARKER_DRIFT_PASS")
 
 
 async def readiness_negative_proof(connector, ws_url, target, clock, exact, reads, room):
@@ -404,7 +561,7 @@ _TYPED_ROWS = """(args) => {
  const list = document.querySelector('.message-list');
  if (!list || list.children.length < 1) return false;
  while (list.children.length > 1) list.lastElementChild.remove();
- function add(ref, text, isUser, direct) {
+ function add(ref, text, isUser, direct, withDecorations = false) {
    const id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~' + ref;
    const row = document.createElement('article'); row.className = isUser ? 'message-row self' : 'message-row';
    row.setAttribute('data-message-id', id);
@@ -421,11 +578,37 @@ _TYPED_ROWS = """(args) => {
      const pre = document.createElement('pre'); const code = document.createElement('code');
      code.className='language-json'; code.textContent=text; pre.append(code); value.append(pre);
    }
-   body.append(value); row.append(body); list.append(row);
+   body.append(value);
+   if (withDecorations) {
+     const replyBtn = document.createElement('button');
+     replyBtn.type = 'button';
+     replyBtn.className = 'reply-reference reply-chain-reference';
+     replyBtn.setAttribute('data-message-id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~' + args.owner);
+     replyBtn.textContent = 'reply';
+     const attachList = document.createElement('div');
+     attachList.className = 'attachment-list';
+     const surface = document.createElement('div');
+     surface.className = 'message-surface';
+     const imgBtn = document.createElement('button');
+     imgBtn.type = 'button';
+     imgBtn.className = 'attachment-image-card attachment-image-trigger';
+     imgBtn.setAttribute('data-message-id', id);
+     imgBtn.setAttribute('data-attachment-id', '11111111-2222-3333-4444-555555555555');
+     imgBtn.setAttribute('data-action', 'open-image');
+     imgBtn.setAttribute('data-message-image', 'original');
+     imgBtn.textContent = 'image';
+     surface.append(imgBtn);
+     attachList.append(surface);
+     body.append(attachList);
+     row.append(replyBtn);
+   }
+   row.append(body); list.append(row);
  }
+ if (args.priorAsst && !args.reorderPriorAsst) add(args.priorAsst, args.raw, false, false, true);
  add(args.user,args.message,true,false);
+ if (args.reorderPriorAsst) add(args.priorAsst, args.raw, false, false, true);
  if (args.intervening) add(args.intervening,'synthetic unrelated user',true,false);
- add(args.reply,args.raw,false,!args.intervening);
+ if (!args.reorderPriorAsst) add(args.reply,args.raw,false,!args.intervening);
  return true;
 }"""
 
@@ -462,11 +645,28 @@ async def typed_original_proof(connector, ws_url, target, context, generation, c
                          max_size=65536, compression=None) as socket:
         fixture = FixtureCDP(socket)
         session = (await fixture.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        # Snapshot live priorRefs with a canonical prior assistant + persistent legitimate decorations.
+        mounted_prior = await fixture.call("Runtime.evaluate", {
+            "expression": "window.__fixtureMountCanonicalPriorAssistantWithDecorations()",
+            "returnByValue": True, "timeout": 1000,
+        }, session=session)
+        require(mounted_prior.get("result", {}).get("value") is True and "exceptionDetails" not in mounted_prior,
+                "FIXTURE_TYPED_PRIOR_ASST_MOUNT_FAILED")
+        async with native.open_exact_target(target_id=target, browser_context_id=context, expected_url=FIXTURE_URL,
+                                             generation=generation, revalidate=check_owner) as exact_snap:
+            reads_snap = ExactDotReads(exact_snap, context_id=context, target_id=target, url=FIXTURE_URL,
+                                       expected_dot_sha256=FIXTURE_DIGEST, document=expected.document,
+                                       revalidate=check_owner)
+            prior_refs = await reads_snap.snapshot_refs(MESSAGE)
+            require(prior_refs == tuple(sorted((OWNER_REF, PRIOR_ASST_REF))),
+                    "FIXTURE_TYPED_PRIOR_SNAPSHOT_UNION_FAILED")
         for route in ("A10", "A03"):
             message, raw, parse = _typed_fixture(route)
-            for mode in ("valid", "intervening", "tampered_binding"):
+            for mode in ("valid", "intervening", "tampered_binding", "reordered_prior_assistant"):
                 rendered = raw if mode != "tampered_binding" else raw.replace(_TYPED_RESERVATION, "c"*64, 1)
-                args = {"user": NEW_REF, "reply": _TYPED_REPLY, "message": message, "raw": rendered,
+                args = {"owner": OWNER_REF, "priorAsst": PRIOR_ASST_REF,
+                        "reorderPriorAsst": mode == "reordered_prior_assistant",
+                        "user": NEW_REF, "reply": _TYPED_REPLY, "message": message, "raw": rendered,
                         "intervening": _TYPED_INTERVENING if mode == "intervening" else None}
                 reply = await fixture.call("Runtime.evaluate", {
                     "expression": "(" + _TYPED_ROWS + ")(" + json.dumps(args, ensure_ascii=True) + ")",
@@ -490,6 +690,10 @@ async def typed_original_proof(connector, ws_url, target, context, generation, c
                         require(first.get("status") == "INTERVENING_USER_TURN" and "text" not in first,
                                 "FIXTURE_TYPED_INTERVENING_ACCEPTED")
                         return None
+                    if mode == "reordered_prior_assistant":
+                        require(first.get("status") == "HISTORY_REORDERED" and "text" not in first,
+                                "FIXTURE_TYPED_REORDERED_ASSISTANT_ACCEPTED")
+                        return None
                     require(first.get("status") == "COMPLETE" and first.get("assistantRef") == _TYPED_REPLY
                             and first.get("directReply") is True and first.get("replyToRef") == NEW_REF
                             and first.get("authorEvidence") == "DOT_MESSAGE_MARKED",
@@ -508,7 +712,7 @@ async def typed_original_proof(connector, ws_url, target, context, generation, c
                     return digest
 
                 async with open_original_dot_readback(
-                        generation=generation, revalidate=check_owner, expected=expected, prior_refs=(OWNER_REF,),
+                        generation=generation, revalidate=check_owner, expected=expected, prior_refs=prior_refs,
                         url=FIXTURE_URL, target_sha256=FIXTURE_DIGEST, message=message,
                         payload_sha256=hashlib.sha256(message.encode("ascii")).hexdigest(),
                         room_scope=room, revalidate_room=lambda: room,

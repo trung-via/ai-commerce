@@ -63,6 +63,18 @@ _BUTTON_HIT = """function(args) {
     const topmost = document.elementFromPoint(x, y);
     return topmost && (topmost === this || this.contains(topmost)) ? [x,y] : null;
 }""".replace("CHECK", dot._DOT_NATIVE_BUTTON_CURRENT)
+_BUTTON_RELEASE_HIT = """function(args) {
+    if (window !== window.top) return null;
+    const gate = (CHECK)(this, args);
+    if (!gate || gate.ok !== true) return null;
+    const r = this.getBoundingClientRect();
+    const x = r.left + r.width/2, y = r.top + r.height/2;
+    if (!(r.width > 0 && r.height > 0 && x > 0 && y > 0 &&
+          x < document.documentElement.clientWidth && y < document.documentElement.clientHeight)) return null;
+    const topmost = document.elementFromPoint(x, y);
+    if (!topmost || (topmost !== this && !this.contains(topmost))) return null;
+    return typeof gate.anchorText === 'string' ? {point: [x, y], anchorText: gate.anchorText} : [x, y];
+}""".replace("CHECK", dot._DOT_NATIVE_BUTTON_RELEASE_CURRENT)
 
 
 def _encoded(value):
@@ -342,8 +354,45 @@ class NativeDotDriver:
             return None
         return tuple(point)
 
-    async def _hit_or_refresh_once(self, doc, handle, prior_refs):
-        await self.reprove(doc, effect=True)
+    async def _postpress_hit_xy(self, doc, handle, prior_refs):
+        clock = await self._assert_document(doc)
+        context_id = await self._target._fixed_read_context()
+        args = self._args(clock, prior_refs)
+        if self._room is not None:
+            args["ownerUserRef"] = self._room.anchor.owner_user_ref
+        raw = _value(await self._wire.call("Runtime.callFunctionOn", {
+            "objectId": handle.object_id, "functionDeclaration": _BUTTON_RELEASE_HIT,
+            "arguments": [{"value": args}],
+            "returnByValue": True, "throwOnSideEffect": False,
+        }, session=True, fixed_dot=True))
+        _require(await self._target._fixed_read_context() == context_id, "CDP_READ_WORLD_UNVERIFIED")
+        await self._assert_document(doc)
+        if self._room is not None:
+            if (type(raw) is not dict or set(raw) != {"point", "anchorText"}
+                    or type(raw["anchorText"]) is not str
+                    or not 0 < len(raw["anchorText"]) <= 8192):
+                return None
+            try:
+                digest = sha256(raw["anchorText"].encode("utf-8")).hexdigest()
+            except UnicodeError:
+                return None
+            if digest != self._room.anchor.owner_body_sha256:
+                return None
+            point = raw["point"]
+        else:
+            point = raw
+        if (type(point) is not list or len(point) != 2 or
+                any(type(x) not in (float, int) or not math.isfinite(x) or not 0 < x < 100_000 for x in point)):
+            return None
+        return tuple(point)
+
+    async def _hit_or_refresh_once(self, doc, handle, prior_refs, *, reprove_room=True):
+        if reprove_room:
+            await self.reprove(doc, effect=True)
+        else:
+            await self._assert_document(doc)
+            if self._room is not None:
+                _require(self._room_current() == self._room, "A03_BRAIN_OWNER_ROOM_UNPROVEN")
         point = await self._hit_xy(doc, handle, prior_refs)
         if point is not None:
             return handle, point
@@ -351,7 +400,12 @@ class NativeDotDriver:
         refreshed = await self._resolve_button(doc, prior_refs)
         if refreshed is None:
             return None
-        await self.reprove(doc, effect=True)
+        if reprove_room:
+            await self.reprove(doc, effect=True)
+        else:
+            await self._assert_document(doc)
+            if self._room is not None:
+                _require(self._room_current() == self._room, "A03_BRAIN_OWNER_ROOM_UNPROVEN")
         _require(self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
         point = await self._hit_xy(doc, refreshed, prior_refs)
         return None if point is None else (refreshed, point)
@@ -360,7 +414,7 @@ class NativeDotDriver:
         _require(not self._click_started and handle is self._button and handle is not None
                  and handle.document is doc and prior_refs == self._prior
                  and self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
-        resolved = await self._hit_or_refresh_once(doc, handle, prior_refs)
+        resolved = await self._hit_or_refresh_once(doc, handle, prior_refs, reprove_room=False)
         _require(self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
         if resolved is None:
             self._hit = None
@@ -376,7 +430,17 @@ class NativeDotDriver:
                  and self._sending(doc.document, self._prior) is True,
                  "CDP_DOT_SEND_NOT_RESERVED")
         self._hit = None
-        resolved = await self._hit_or_refresh_once(doc, native_hit.button, self._prior)
+        await self._assert_document(doc)
+        _require(self._sending(doc.document, self._prior) is True, "SEND_BLOCKED")
+        # Headed background tabs after cross-origin navigation have no committed
+        # compositor surface until painted, causing Blink to silently drop
+        # Input.dispatchMouseEvent. A discarded 1x1 clip commits the compositor
+        # frame without activating the tab or stealing user focus.
+        await self._wire.call("Page.captureScreenshot", {
+            "format": "png",
+            "clip": {"x": 0, "y": 0, "width": 1, "height": 1, "scale": 1},
+        }, session=True)
+        resolved = await self._hit_or_refresh_once(doc, native_hit.button, self._prior, reprove_room=True)
         _require(resolved is not None and self._sending(doc.document, self._prior) is True, "SEND_BLOCKED")
         button, point = resolved
         self._button = button
@@ -385,10 +449,19 @@ class NativeDotDriver:
         await self._wire.call("Input.dispatchMouseEvent", {"type": "mousePressed", "buttons": 1, **common},
                               session=True)
         # No release against changed custody/document and no repeat pair even
-        # when the press/release response is missing or suspect.
-        await self.reprove(doc, effect=True)
-        _require(await self._hit_xy(doc, button, self._prior) == point
+        # when the press/release response is missing or suspect. Between press
+        # and release, recheck live target/context/frame/loader/document,
+        # shared composer Send semantics + staged payload + live DOM account/room
+        # identity, same handle/hit/coord, and durable reservation/authority
+        # without an unrelated full history scan.
+        self._owner()
+        if self._room is not None:
+            _require(self._room_current() == self._room, "CDP_DOT_RELEASE_UNVERIFIED")
+        _require(await self._postpress_hit_xy(doc, button, self._prior) == point
                  and self._sending(doc.document, self._prior) is True, "CDP_DOT_RELEASE_UNVERIFIED")
+        if self._room is not None:
+            _require(self._room_current() == self._room, "CDP_DOT_RELEASE_UNVERIFIED")
+        self._owner()
         await self._wire.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **common},
                               session=True)
 
