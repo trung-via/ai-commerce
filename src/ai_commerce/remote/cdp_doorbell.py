@@ -998,6 +998,18 @@ _DOT_SURFACE_FAILURE_CODES = frozenset("DOT_SURFACE_" + code for code in _DOT_SU
 _DOT_SURFACE_FAILURE_STEPS = {
     code: "T04_" + code for code in _DOT_SURFACE_FAILURE_CODES
 }
+# A single final, read-only observation after native readiness has timed out.
+# READY means only that the late sample is ready, never permission to Send.
+_DOT_READY_TIMEOUT_DIAGNOSTIC_CODES = _DOT_SURFACE_FAILURE_CODES | frozenset({
+    "READY", "DRAFT_PRESENT", "SURFACE_UNPROVEN", "SEND_BUTTON_ABSENT",
+    "SEND_BUTTON_DISABLED", "SEND_BUTTON_AMBIGUOUS", "SEND_BUTTON_UNPROVEN",
+    "TARGET_PAGE_CHANGED", "ACCOUNT_UNPROVEN", "PROJECT_AUTH_SURFACE",
+    "GENERATION_ACTIVE", "OUTBOUND_ALREADY_PRESENT",
+})
+_DOT_READY_TIMEOUT_DIAGNOSTIC_STEPS = {
+    code: "T07_DOT_READY_TIMEOUT_" + ("LATE_READY" if code == "READY" else code)
+    for code in _DOT_READY_TIMEOUT_DIAGNOSTIC_CODES
+}
 _DOT_SNAPSHOT_BODY = '''
  const result = inspect();
  if (result === 'SURFACE_UNPROVEN' && args.snapshotSurfaceDetails === true) {
@@ -1292,7 +1304,20 @@ _PROJECT_NATIVE_READY_STATUS_BODY = """
  return typeof result === 'string' ? result : 'READY';
 """
 _PROJECT_NATIVE_READY_STATUS = "(args) => { " + _GUARD + _PROJECT_NATIVE_READY_STATUS_BODY + "}"
-_DOT_NATIVE_READY_STATUS = "(args) => { " + _DOT_GUARD + _PROJECT_NATIVE_READY_STATUS_BODY + "}"
+# Legacy callers keep the same status. Only the exact native timeout sample
+# opts into detail from the existing staged-payload inspector.
+_DOT_NATIVE_READY_STATUS = "(args) => { " + _DOT_GUARD + """
+ const result = readyProjectSend();
+ if (result === 'SURFACE_UNPROVEN' && args.nativeReadySurfaceDetails === true) {
+   const reason = inspect(true, true);
+   if (typeof reason === 'string' &&
+       """ + json.dumps(sorted(_DOT_SURFACE_FAILURES)) + """.includes(reason))
+     return 'DOT_SURFACE_' + reason;
+   if (typeof reason !== 'string' && matches(reason.inventory).length)
+     return 'OUTBOUND_ALREADY_PRESENT';
+ }
+ return typeof result === 'string' ? result : 'READY';
+}"""
 _CLICK_BODY = """
  const result=inspect(true);
  if(typeof result === 'string' || matches().length ||

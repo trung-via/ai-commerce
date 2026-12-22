@@ -14919,6 +14919,7 @@ _PROJECT_WAKE_STEPS = (
     *cdp_doorbell._DOT_SURFACE_FAILURE_STEPS.values(),
     *cdp_doorbell._A03_ROOM_DIAGNOSTIC_STEPS, "T05_COMPOSER_READY", "T06_INSERT_CALL", "T06_INSERT_REFOCUSED", "T06_INSERTED",
     *cdp_doorbell._DOT_INSERT_FAILURE_STEPS.values(),
+    *cdp_doorbell._DOT_READY_TIMEOUT_DIAGNOSTIC_STEPS.values(),
     "T07_SEND_ENABLED", "T08_CLICK_CALL", "T08_CLICK_RETURNED",
     "T08_CLICK_TIMEOUT", "T08_CLICK_ELEMENT_DETACHED", "T08_CLICK_ERROR", "T08_CLICK_DISCONNECTED",
     "T08_SEND_DISPATCH_WITNESSED", "T08_ROUTE_REJECT_RAW_URL", "T08_ROUTE_REJECT_PATH", "T08_ROUTE_REJECT_PROJECT",
@@ -15024,6 +15025,15 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                               or len(surface_steps) != 1 or "T05_COMPOSER_READY" in steps
                               or "T04_NAVIGATION_RETURNED" not in steps
                               or steps[next(iter(surface_steps))] < steps["T04_NAVIGATION_RETURNED"]):
+            return False
+        ready_timeout_steps = steps.keys() & set(cdp_doorbell._DOT_READY_TIMEOUT_DIAGNOSTIC_STEPS.values())
+        if ready_timeout_steps and (
+                phase != "NATIVE_SEND" or entry["status"] != "PROJECT_SEND_READY_TIMEOUT"
+                or len(ready_timeout_steps) != 1
+                or "T06_INSERT_CALL" not in steps or "T06_INSERTED" not in steps
+                or steps[next(iter(ready_timeout_steps))] < steps["T06_INSERTED"]
+                or "T07_SEND_ENABLED" in steps
+                or any(step.startswith(("T08", "T09", "T10", "T12")) for step in steps)):
             return False
         # The Dot inventory recheck occurs before staging; its diagnostic
         # cannot coexist with insert, click, or USER witness timing.
@@ -15254,7 +15264,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         yield record, finish
     finally:
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
-                         if ms is not None or (not step.startswith(("T04_DOT_SURFACE_", "T05_ROOM_", "T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
+                         if ms is not None or (not step.startswith(("T04_DOT_SURFACE_", "T05_ROOM_", "T07_DOT_READY_TIMEOUT_", "T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
                                                and step not in _PROJECT_CLICK_FAILURE_STEPS
                                                and step not in _PROJECT_PRE_OPEN_STEPS
                                                and step not in _PROJECT_TAB_CLOSE_STEPS
@@ -15817,6 +15827,9 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                     note("T06_INSERTED")
                     button = await driver.await_native_button(doc, refs)
                     if button is None:
+                        reason = getattr(driver, "native_ready_timeout_code", None)
+                        if type(reason) is str and reason in cdp_doorbell._DOT_READY_TIMEOUT_DIAGNOSTIC_STEPS:
+                            note(cdp_doorbell._DOT_READY_TIMEOUT_DIAGNOSTIC_STEPS[reason])
                         finish("PROJECT_SEND_READY_TIMEOUT")
                     _require(button is not None, "PROJECT_SEND_READY_TIMEOUT")
                     note("T07_SEND_ENABLED")

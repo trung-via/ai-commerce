@@ -68,6 +68,12 @@ class Wire:
                     value={"type":"object","subtype":"node","objectId":self.button_id}
                 else:
                     value={"type":"object","subtype":"null"}
+            elif dot._DOT_NATIVE_READY_STATUS in exp:
+                assert params["throwOnSideEffect"] is False and params["contextId"] == 7
+                assert '"nativeReadySurfaceDetails":true' in exp
+                if self.flags.get("ready_diagnostic_error"):
+                    raise TimeoutError()
+                value={"type":"string","value":self.flags.get("ready_diagnostic")}
             elif dot._DOT_INSERT in exp:
                 assert params["throwOnSideEffect"] is False and "contextId" not in params
                 value={"type":"string","value":self.flags.get("insert_result","DOT_INSERT_STAGED_EXACT")}
@@ -215,6 +221,30 @@ class NativeDotDriverTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await d.close_if_exact_owned(doc,allow_blank=False,require_no_draft=True)
         self.assertEqual([m for m,p,s in w.calls].count("Target.closeTarget"),1)
+
+    async def test_readiness_timeout_one_diagnostic_only_no_click_or_late_ready(self):
+        for supplied, expected, failed in (
+                ("SEND_BUTTON_DISABLED", "SEND_BUTTON_DISABLED", False),
+                ("DOT_SURFACE_INVENTORY_BODY", "DOT_SURFACE_INVENTORY_BODY", False),
+                ("OUTBOUND_ALREADY_PRESENT", "OUTBOUND_ALREADY_PRESENT", False),
+                ("READY", "READY", False),
+                ("private DOM text", None, False),
+                (None, None, False),
+                (None, None, True)):
+            with self.subTest(expected=expected, failed=failed):
+                d,w,doc,refs=await self.prepare({"ready_diagnostic":supplied,
+                                                "ready_diagnostic_error":failed})
+                self.state["send"]=False
+                w.button_id=None
+                with patch.object(dot, "_PROJECT_SEND_READY_MS", 0), \
+                        patch.object(dot, "_PROJECT_NATIVE_READY_GRACE_MS", 0):
+                    self.assertIsNone(await self.stage(d,doc,refs))
+                self.assertEqual(d.native_ready_timeout_code,expected)
+                self.assertEqual(self._button_eval_count(w),1)
+                self.assertEqual(sum(1 for m,p,_ in w.calls if m=="Runtime.evaluate"
+                                     and dot._DOT_NATIVE_READY_STATUS in p["expression"]),1)
+                self.assertEqual(self._mouse_events(w),[])
+                self.assertFalse(self.state["send"])
 
     async def test_insert_failure_never_unlocks_button(self):
         d,w,doc,refs=await self.prepare({"insert_result":"DOT_INSERT_COMMAND_UNKNOWN"})

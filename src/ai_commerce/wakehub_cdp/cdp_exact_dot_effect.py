@@ -128,6 +128,7 @@ class NativeDotDriver:
         self._room_note = room_note
         self._target = self._doc = self._frame = self._button = self._hit = self._prior = None
         self._insert_verified = False
+        self._native_ready_timeout_code = None
         self._read_only = False
         self._create_started = self._nav_started = self._insert_started = self._click_started = self._close_started = False
 
@@ -296,10 +297,15 @@ class NativeDotDriver:
                  "SEND_BLOCKED")
         return None
 
+    @property
+    def native_ready_timeout_code(self):
+        return self._native_ready_timeout_code
+
     async def await_native_button(self, doc, prior_refs):
         _require(self._insert_verified and prior_refs == self._prior and self._button is None, "SEND_BLOCKED")
         loop = get_running_loop()
         deadline = loop.time() + (dot._PROJECT_SEND_READY_MS + dot._PROJECT_NATIVE_READY_GRACE_MS)/1000
+        self._native_ready_timeout_code = None
         for _ in range(225):
             button = await self._resolve_button(doc, prior_refs)
             if button is not None:
@@ -309,6 +315,16 @@ class NativeDotDriver:
             if remaining <= 0:
                 break
             await sleep(min(.1, remaining))
+        # Do not retry readiness or act on a late READY. One bounded fixed
+        # read on the already pinned document may explain the existing HOLD.
+        try:
+            async with timeout_at(loop.time() + _TIMEOUT):
+                reason = await self._eval("native_ready", doc, prior_refs,
+                                          extra={"nativeReadySurfaceDetails": True})
+            if type(reason) is str and reason in dot._DOT_READY_TIMEOUT_DIAGNOSTIC_CODES:
+                self._native_ready_timeout_code = reason
+        except Exception:
+            pass  # Unavailable diagnostic must not change the original timeout disposition.
         return None
 
     async def _hit_xy(self, doc, handle, prior_refs):
