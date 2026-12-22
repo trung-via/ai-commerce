@@ -20514,7 +20514,7 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
 
     workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
     personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
-    assert workflow_sha == "ab12b5429fe8168fe3542f07cabc0159b122c6b1"
+    assert workflow_sha == "6c9daa12eb4753dbd79ded766e8b4d12bf57f402"
     current_pair = (workflow_sha, personal_sha)
     historical_pair = ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
     for allowlist in (
@@ -21591,7 +21591,23 @@ def test_a03_room_diagnostic_keeps_only_one_fixed_preflight_failure():
     )
 
 
-@pytest.mark.parametrize("assumed", [True, False, "retained"])
+def test_a03_observer_rejects_late_and_skips_expired_read(monkeypatch):
+    clock = [0.]
+    monkeypatch.setattr(r.time, "monotonic", lambda: clock[0])
+    seen = []
+
+    def slow_body(*args, deadline):
+        seen.append(deadline)
+        clock[0] = deadline + .1
+        return r._a03_research_observation() | {"intake": "VERIFIED"}
+
+    monkeypatch.setattr(r, "_observe_a03_research_body", slow_body)
+    assert r._observe_a03_research(None, None, None, None, None, deadline=1.) == r._a03_research_observation()
+    assert r._observe_a03_research(None, None, None, None, None, deadline=1.) == r._a03_research_observation()
+    assert seen == [1.]
+
+
+@pytest.mark.parametrize("assumed", [True, False, "retained", "retained_observe"])
 def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_issue_ingress, monkeypatch,
                                                                     tmp_path, assumed):
     from datetime import datetime
@@ -21654,7 +21670,7 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
     anchor = (r.cdp_doorbell.A03OwnerRoomAnchor(
         r.cdp_doorbell._OWNER_DOT_URL_SHA256, "Sentinel_" + "1" * 32, "b" * 64, "c" * 64,
-    ) if assumed == "retained" else None)
+    ) if assumed in ("retained", "retained_observe") else None)
     policy = r._A03BrainStandingPolicy("d" * 64, None if anchor else "fixture-only",
                                        "2026-12-13T00:00:00Z", grant.source_sha,
                                        reader_mode=A03_OWNER_LOCAL_READER, owner_room=anchor)
@@ -21718,6 +21734,96 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                 assert (evidence.get("selection_provenance") == "OWNER_ASSUMPTION") is assumed
                 assert (evidence.get("factual_status") == "UNVERIFIED") is assumed
             assert evidence["a04_invoked"] is False
+    from ai_commerce.hostops_v3 import personal as hostops
+    research_snapshot = r._observe_a10_research(runtime.raw[r._PRODUCTION_RESEARCH_CONFIG], grant.job_id)
+    assert research_snapshot["status"] == ("REGISTERED" if assumed else "RESULT_VERIFIED")
+    before = (f.journal.path.read_bytes(), (prod / "production.sqlite").read_bytes())
+    tables = {"execution_requests", "execution_source_events", "source_identities", "events",
+              "decision_demands", "project_wakes", "continuity_packets"}
+    from contextlib import contextmanager
+    guarded = []
+    @contextmanager
+    def simulated_native_guard(config):
+        assert config is runtime
+        guarded.append(config)
+        yield
+    with monkeypatch.context() as observer:
+        observer.setattr(r, "_a03_production_rollback_db", simulated_native_guard)
+        with f.journal._registered_snapshot(f.registration, f.owner) as (db, *_):
+            rowid, = db.execute("SELECT rowid FROM decision_demands WHERE decision_id=?",
+                                (demand.decision_id,)).fetchone()
+            watermark = {"watermark_verified": True, "clear_through": rowid, "demand_high_watermark": rowid}
+            observed = r._observe_a03_research(db, runtime, research_snapshot, tables, watermark,
+                                               deadline=r.time.monotonic() + 60)
+            public = hostops._wake_a03_public_projection(observed)
+            assert hostops._valid_a03_research_snapshot(public, registered=True), public
+            assert not hostops._valid_a03_research_snapshot(observed, registered=True)
+            assert observed["selection"] == ("OWNER_ASSUMPTION" if assumed else "M00_ROUTE"), observed
+            assert observed["intake"] == "VERIFIED"
+            assert observed["request_sha256"] == task.request_sha256
+            assert observed["phase"] == ("PRE_SEND" if anchor else "UI_TURN_OBSERVED"), observed
+            assert observed["decision_id"] == packet.decision_id and observed["packet_id"] == packet.packet_id
+            assert observed["demand_rowid"] == rowid
+            assert observed["reservation_id"] == bound.expected.reservation_id
+            assert observed["cleared"] == "CLEARED"
+            assert observed["user_turn_observed"] is (anchor is None)
+            assert observed["package"] == ("NOT_PINNED" if anchor else "VERIFIED")
+            if anchor is None:
+                assert observed["package_sha256"] == out.package_sha256
+            assert observed["policy_run_match"] == observed["original_run_match"] == "UNKNOWN"
+            assert r._observe_a03_research(db, runtime, research_snapshot, tables,
+                watermark | {"clear_through": None})["cleared"] == "NOT_CLEARED"
+            assert "fixture-only" not in json.dumps(observed) and grant.authorization_ref not in json.dumps(observed)
+            assert r._observe_a03_research(db, runtime, research_snapshot, tables - {"events"}, watermark)["phase"] == "UNKNOWN"
+            with monkeypatch.context() as bad:
+                bad.setattr(r.ProductionPipelineOrchestrator, "_read_owner_assumption_for_request", lambda *_: None)
+                bad.setattr(r.ProductionPipelineOrchestrator, "inspect_a03_brain_request",
+                            lambda *_: ("WAIT_M00_RECEIPT", None))
+                assert r._observe_a03_research(db, runtime, research_snapshot, tables, watermark) == r._a03_research_observation()
+            with monkeypatch.context() as bad:
+                wrong_origin = replace(task, selection_provenance=None if assumed else "OWNER_ASSUMPTION")
+                bad.setattr(r.ProductionPipelineOrchestrator, "inspect_a03_brain_request",
+                            lambda *_: ("A03_BRAIN_REQUEST_READY", wrong_origin))
+                assert r._observe_a03_research(db, runtime, research_snapshot, tables, watermark) == r._a03_research_observation()
+            # Mutate only a disposable in-memory copy of the fully observed fixture.
+            # Missing reservation vs malformed reservation must not be conflated.
+            with closing(sqlite3.connect(":memory:")) as clone:
+                clone.deserialize(db.serialize())
+                if anchor is None:
+                    wrong_account = replace(actual, a03_account_sha256="f" * 64)
+                    clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                  (wrong_account.record(), demand.decision_id))
+                    rejected = r._observe_a03_research(clone, runtime, research_snapshot, tables, watermark)
+                    assert rejected["phase"] == "UI_TURN_OBSERVED" and rejected["package"] == "UNVERIFIED"
+                    assert rejected["package_sha256"] is None
+                clone.execute("DELETE FROM project_wakes WHERE decision_id=?", (demand.decision_id,))
+                missing_row = r._observe_a03_research(clone, runtime, research_snapshot, tables, watermark)
+                assert missing_row["phase"] == "NO_RESERVATION"
+                assert missing_row["cleared"] == "CLEARED"
+                clone.execute("INSERT INTO project_wakes VALUES (?,?,?,?)",
+                              (demand.decision_id, packet.packet_id, selection.chat_id(saved.chat_url), "{}"))
+                malformed = r._observe_a03_research(clone, runtime, research_snapshot, tables, watermark)
+                assert malformed["phase"] == "UNKNOWN" and malformed["intake"] == "VERIFIED"
+                assert malformed["reservation_id"] is None and malformed["package_sha256"] is None
+            for corrupt in (dict(phase="CLEARED"), dict(package_sha256="a"*64, package="UNKNOWN"),
+                            dict(raw="private"), dict(reservation_id=None), dict(original_run_sha256="a"*64)):
+                assert not hostops._valid_a03_research_snapshot(public | corrupt, registered=True)
+    assert guarded
+    with monkeypatch.context() as denied:
+        @contextmanager
+        def refuse_native_guard(config):
+            assert config is runtime
+            raise r.RuntimeHold(r._A03_PRODUCTION_ACL_HOLD)
+            yield
+        denied.setattr(r, "_a03_production_rollback_db", refuse_native_guard)
+        with f.journal._registered_snapshot(f.registration, f.owner) as (db, *_):
+            assert r._observe_a03_research(db, runtime, research_snapshot, tables, watermark) == r._a03_research_observation()
+    assert before == (f.journal.path.read_bytes(), (prod / "production.sqlite").read_bytes())
+
+    if assumed == "retained_observe":
+        # Dedicated projection case; the original retained case below still
+        # exercises the real private reader and native ACL without a stub.
+        return
     if anchor is not None:
         exact = dict(decision_id=packet.decision_id, packet_id=packet.packet_id,
                      request_sha256=task.request_sha256, reservation_id=bound.expected.reservation_id)

@@ -34,6 +34,54 @@ def offline(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", deny)
 
 
+def test_optional_production_read_deadline_bounds_busy_and_sql_without_changing_default(tmp_path, monkeypatch):
+    from contextlib import closing
+    from ai_commerce.production_orchestration import orchestrator as module
+    path = tmp_path / "production.sqlite"
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA user_version=1")
+        writer.execute("CREATE TABLE fixture(value INTEGER)")
+        writer.execute("INSERT INTO fixture VALUES (1)")
+        writer.commit()
+        clock = [0.]
+        monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+        connect = sqlite3.connect
+        timeouts = []
+
+        def tracked(*args, **kwargs):
+            timeouts.append(kwargs.get("timeout"))
+            return connect(*args, **kwargs)
+
+        monkeypatch.setattr(module.sqlite3, "connect", tracked)
+        ordinary = ProductionPipelineOrchestrator(state_dir=tmp_path)
+        bounded = ProductionPipelineOrchestrator(state_dir=tmp_path, _read_deadline=1.)
+        with ordinary._read_database() as db:
+            assert db.execute("SELECT value FROM fixture").fetchone()[0] == 1
+        assert timeouts[-1] == 5
+        writer.execute("BEGIN EXCLUSIVE")
+        try:
+            with pytest.raises(OrchestrationError, match="JOURNAL_INVALID"):
+                with bounded._read_database() as db:
+                    db.execute("SELECT value FROM fixture").fetchone()
+            assert timeouts[-1] == 0
+        finally:
+            writer.rollback()
+        with bounded._read_database() as db:
+            assert db.execute("SELECT value FROM fixture").fetchone()[0] == 1
+        with pytest.raises(OrchestrationError, match="JOURNAL_READ_DEADLINE"):
+            with bounded._read_database() as db:
+                clock[0] = 2.
+                db.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000) "
+                           "SELECT sum(i) FROM n").fetchone()
+        count = len(timeouts)
+        with pytest.raises(OrchestrationError, match="JOURNAL_READ_DEADLINE"):
+            with bounded._read_database():
+                pytest.fail("expired bounded read opened")
+        assert len(timeouts) == count
+        with ordinary._read_database() as db:
+            assert db.execute("SELECT value FROM fixture").fetchone()[0] == 1
+
+
 def stage(route="a03-creative-brief", key="synthetic-stage-1"):
     if route == "a10-m05-content-brief":
         input_value = propose_opportunities(as_of="2026-10-29T12:00:00Z", manual_idea=SOURCE.decode())[0]

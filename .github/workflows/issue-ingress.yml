@@ -330,7 +330,8 @@ jobs:
                 Number.isSafeInteger(params.reservation_before) && params.reservation_before >= 0;
               const a10Read = snapshot && exactEnrollmentKeys(params, ['a10_job_id']) &&
                 typeof params.a10_job_id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}(?![\s\S])/.test(params.a10_job_id);
-              const paramsValid = read ? (exactEnrollmentKeys(params, []) || reservationPage || a10Read) :
+              const trainingRead = snapshot && exactEnrollmentKeys(params, ['training_setup']) && params.training_setup === true;
+              const paramsValid = read ? (exactEnrollmentKeys(params, []) || reservationPage || a10Read || trainingRead) :
                 sync ? exactEnrollmentKeys(params, ['expected_local_sha','target_sha']) &&
                   enrollmentHex(params.expected_local_sha, 40) && enrollmentHex(params.target_sha, 40) :
                   exactEnrollmentKeys(params, []) || (exactEnrollmentKeys(params, ['standing_ef02']) &&
