@@ -355,3 +355,90 @@ def test_legacy_publish_flag_cannot_promote_through_forwarded_native_round(candi
             yield native_round
 
     assert run(ForwardingSink(), publish=True).name == "HOLD"
+
+
+@pytest.mark.parametrize("mode, expected", [
+    ("fresh", "PUBLISHED"), ("already-pinned", "UNKNOWN"), ("bad-id", "HOLD"),
+    ("crash", "UNKNOWN"),
+])
+def test_operator_native_port_is_fenced_before_any_promotion(candidate, monkeypatch, tmp_path, mode, expected):
+    """Exercise the new call shape, not a Windows/identity/grade authenticity claim."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from ai_commerce.learning import training_grade, training_owner_local, training_verifier_custody
+    from ai_commerce.learning.training_admission import TrainingLaunchBinding
+    from ai_commerce.learning.training_operator_protocol import OperatorChallenge, VerifiedOperatorStart, challenge_body
+    from ai_commerce.learning.training_v2 import TrainingLedger
+    from ai_commerce.wakehub_runtime import runner
+
+    _, old, signature, original, _, _ = candidate
+    now = int(time.time())
+    config = tmp_path / "runtime-config.json"
+    grant = "3" * 64
+    launch = TrainingLaunchBinding("4"*40, "12345678-1234-1234-1234-123456789abc",
+                                   "S-1-5-21-1-1000", "account", 2, "5"*64)
+    scope = OperatorChallenge(launch, "6"*64, "7"*64, "8"*64, ("9"*64, "a"*64), grant,
+                              "S-1-5-21-1-1001", "b"*64, now-1, now+100)
+    op = VerifiedOperatorStart(scope, sha256(canonical(challenge_body(scope, now))).hexdigest(),
+                               "c"*64, "d"*64)
+    binding = old["binding"]
+    digest = sha256(canonical(["TrainingOperatorGradeBinding.v1", op.challenge_sha256,
+                                sha256(canonical(binding)).hexdigest()])).hexdigest()
+    body = old | {"receipt_id": digest if mode != "bad-id" else "f"*64}
+    signed = canonical({"body": body, "signature_b64": signature})
+    prepared = replace(original, prepared=replace(original.prepared, unsigned_body=canonical(body)))
+    authority = TrainingGradeAuthority("training-grader-test", Path("test-policy"), "1"*64,
+                                       Path("test-verifier"), "2"*64)
+    grade_scope = SimpleNamespace(turn=SimpleNamespace(round_id=binding["round_id"]),
+                                  dot_target_sha256=launch.dot_target_sha256, document="e"*64,
+                                  user_turn_ref="original-user", not_before=now-10)
+    ledger = TrainingLedger(config.with_name("training-v2.sqlite3"), owner_start_grant_sha256=grant)
+    pilot = SimpleNamespace(_ledger=ledger, native_manifest=lambda _: scope.manifests[0])
+    witness = SimpleNamespace(assistant_sha256="b"*64)
+    job = runner._TrainingObservationJob(pilot, grade_scope, authority, "private-target", "original", 2, ())
+    observed = runner._TrainingObservedOriginal(job, witness, scope.manifests[0], lambda: None)
+    chrome = object.__new__(runner._SupervisorChrome)
+    chrome.runtime = SimpleNamespace(path=config)
+    chrome._operational_custody = lambda: None
+    chrome._operational_run_sha256 = scope.run_sha256
+    monkeypatch.setattr(runner, "_CODE_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_owner_training_launch", lambda *args: launch)
+    monkeypatch.setattr(training_grade, "_exact_grade_binding", lambda *args: binding)
+    monkeypatch.setattr(training_owner_local, "prepare_witnessed_objective_grade", lambda **kwargs: prepared)
+    monkeypatch.setattr(training_owner_local, "_owner_ledger",
+                        lambda *args, **kwargs: nullcontext((ledger, lambda: None)))
+    monkeypatch.setattr(training_verifier_custody, "windows_training_verifier_custody",
+                        lambda exe, pin: nullcontext(exe))
+    monkeypatch.setattr(p, "_verify_grader", lambda data, sig, auth: None)
+
+    trace = []
+    class Port(OfflinePort):
+        _prior_stage = False
+        def promote_held_no_replace(self, name, data):
+            trace.append(name)
+            super().promote_held_no_replace(name, data)
+
+    port = Port(crash=p._ARMS[0] if mode == "crash" else None)
+    monkeypatch.setattr(p, "_WindowsTrainingPublicationSink", lambda **kwargs: port)
+    def claim(self, **kwargs):
+        assert self is ledger and kwargs["manifest_sha256"] == scope.manifests[0]
+        assert kwargs["original_witness_sha256"] == witness.assistant_sha256
+        assert kwargs["signed_receipt_sha256"] == sha256(signed).hexdigest()
+        trace.append("fence")
+        return mode != "already-pinned"
+    monkeypatch.setattr(TrainingLedger, "fence_first_grade_publication", claim)
+
+    def run():
+        return p.publish_protected_operator_grade(chrome, observed, signed, oracle_raw=b"fixture",
+                     operator=op, reobserve_operator=lambda: op, repository_root=tmp_path).name
+    assert run() == expected
+    if mode == "fresh":
+        assert trace == ["fence", *p._ARMS, p._RECEIPT]
+        assert run() == "OBSERVED"
+        assert trace == ["fence", *p._ARMS, p._RECEIPT]
+    elif mode == "crash":
+        assert trace == ["fence", p._ARMS[0]]
+        assert run() == "PARTIAL"
+        assert trace == ["fence", p._ARMS[0]]
+    else:
+        assert trace == (["fence"] if mode == "already-pinned" else [])

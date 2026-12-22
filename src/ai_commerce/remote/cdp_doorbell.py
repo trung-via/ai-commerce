@@ -3142,12 +3142,13 @@ class DotTrainingOutcomeWitness:
     assistant_sha256: str
     payload_sha256: str
     dot_target_sha256: str
-    account_id: str
+    account_id: str | None
     document: str
     turn_ref: str
     assistant_turn_ref: str
     direct_reply: bool
     reply_to_turn_ref: str | None
+    training_room_scope: "TrainingRoomTurnScope | None" = None
     @property
     def verified_by_doorbell(self) -> bool:
         # Exact process-local object, not a serializable credential. A new
@@ -3279,6 +3280,21 @@ class A03RoomTurnScope:
                 or re.fullmatch(r"[0-9a-f]{64}", self.native_run_sha256) is None
                 or type(self.source_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", self.source_sha) is None):
             raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+
+
+@dataclass(frozen=True, repr=False)
+class TrainingRoomTurnScope:
+    """Protected HT-only native room evidence inputs; not a Send grant."""
+    anchor: A03OwnerRoomAnchor
+    native_run_sha256: str
+    source_sha: str
+
+    def __post_init__(self):
+        if (type(self.anchor) is not A03OwnerRoomAnchor
+                or type(self.native_run_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", self.native_run_sha256) is None
+                or type(self.source_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", self.source_sha) is None):
+            raise ValueError("TRAINING_DOT_REQUEST_INVALID")
 
 
 @dataclass(frozen=True, repr=False)
@@ -4987,6 +5003,7 @@ class LocalChromeDoorbellAdapter:
         on_user_turn_witnessed: Callable[[str], None] | None = None,
         account_id: str | None = None,
         a03_room_scope: A03RoomTurnScope | None = None,
+        training_room_scope: TrainingRoomTurnScope | None = None,
         _fresh_tab: Callable[[_FreshProjectTab], None] | None = None,
         _observed_owned_tab: Callable[[_FreshProjectTab], None] | None = None,
         _attached_browser=None,
@@ -5012,11 +5029,23 @@ class LocalChromeDoorbellAdapter:
         is_a03_brain = a03_brain_return is not None
         is_a03_brain_send = a03_brain_send is not None
         is_typed_send = is_training_send or is_a03_brain_send
-        room_mode = a03_room_scope is not None
-        if room_mode and (type(a03_room_scope) is not A03RoomTurnScope or account_id is not None
+        a03_room_mode = a03_room_scope is not None
+        training_room_mode = training_room_scope is not None
+        if a03_room_mode and (type(a03_room_scope) is not A03RoomTurnScope or account_id is not None
                           or not (is_a03_brain or is_a03_brain_send)
                           or a03_room_scope.anchor.target_sha256 != dot_sha256):
             return LocalUISendResult("A03_BRAIN_DOT_REQUEST_INVALID")
+        if training_room_mode and (
+            type(training_room_scope) is not TrainingRoomTurnScope or a03_room_mode
+            or account_id is not None or not (is_training or is_training_send)
+            or is_a03_brain or is_a03_brain_send
+            or training_room_scope.anchor.target_sha256 != dot_sha256
+            or binding.route_id != "decision-project"
+            or type(binding.generation) is not int or binding.generation <= 0
+        ):
+            return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
+        room_scope = a03_room_scope if a03_room_mode else training_room_scope
+        room_mode = room_scope is not None
         if type(message) is not str or not message.isascii() or len(message) > 8192:
             return LocalUISendResult("PROJECT_DOORBELL_INVALID")
         if is_a03_brain:
@@ -5042,14 +5071,14 @@ class LocalChromeDoorbellAdapter:
         elif is_training:
             if (type(training_return) is not TrainingDotReturn or not observe or is_training_send
                     or a10_research_return is not None or not training_return.matches_request(message)
-                    or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or (account_id is None and not training_room_mode) or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
                     or expected_user_turn_ref is None or on_user_turn_witnessed is not None
                     or _observed_owned_tab is not None):
                 return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
         elif is_training_send:
             if (type(training_send) is not TrainingDotReturn or observe
                     or a10_research_return is not None or not training_send.matches_request(message)
-                    or account_id is None or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
+                    or (account_id is None and not training_room_mode) or expected_dot_sha256 != _OWNER_DOT_URL_SHA256
                     or expected_user_turn_ref is not None or _observed_owned_tab is not None
                     or _attached_browser is None):
                 return LocalUISendResult("TRAINING_DOT_REQUEST_INVALID")
@@ -5235,14 +5264,15 @@ class LocalChromeDoorbellAdapter:
                     witness, code = self._observe_owned_dot_owner_room_commitment(
                         binding=binding, browser=browser,
                         tab=_FreshProjectTab(*target, doc, page, dot_url),
-                        anchor=a03_room_scope.anchor, native_run_sha256=a03_room_scope.native_run_sha256,
-                        source_sha=a03_room_scope.source_sha, revalidate=revalidate,
+                        anchor=room_scope.anchor, native_run_sha256=room_scope.native_run_sha256,
+                        source_sha=room_scope.source_sha, revalidate=revalidate,
                     )
-                    if (code != "OWNER_ROOM_WITNESSED" or not a03_room_scope.anchor.matches(
-                        witness, native_run_sha256=a03_room_scope.native_run_sha256,
-                        source_sha=a03_room_scope.source_sha, document_sha256=doc,
+                    if (code != "OWNER_ROOM_WITNESSED" or not room_scope.anchor.matches(
+                        witness, native_run_sha256=room_scope.native_run_sha256,
+                        source_sha=room_scope.source_sha, document_sha256=doc,
                     )):
-                        raise ValueError("A03_BRAIN_OWNER_ROOM_UNPROVEN")
+                        raise ValueError("TRAINING_OWNER_ROOM_UNPROVEN" if training_room_mode
+                                         else "A03_BRAIN_OWNER_ROOM_UNPROVEN")
 
                 def valid_dot_ref(ref: object) -> bool:
                     return (
@@ -5385,6 +5415,7 @@ class LocalChromeDoorbellAdapter:
                         witness = DotTrainingOutcomeWitness(
                             training_return, parsed1, raw_bytes1, raw_sha1, reserved_payload_sha256,
                             dot_sha256, account_id, document, u_ref1, a_ref1, direct1, reply_to1,
+                            training_room_scope,
                         )
                         _ISSUED_TRAINING_DOT_WITNESSES[id(witness)] = witness
                         return LocalUISendResult(
@@ -5399,7 +5430,7 @@ class LocalChromeDoorbellAdapter:
                         obs_doc=obs_doc, recovered_by_turn_ref=recovered_by_turn_ref,
                         success_code=success_code, possible_send=possible_send,
                         a03_brain_return=a03_brain_return if is_a03_brain else None,
-                        room_anchor_sha256=a03_room_scope.anchor.commitment if room_mode else None,
+                        room_anchor_sha256=a03_room_scope.anchor.commitment if a03_room_mode else None,
                     )
 
                 if observe_mode:

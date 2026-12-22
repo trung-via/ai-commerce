@@ -89,7 +89,7 @@ def private_plan_manifest_digests(
     manifests = tuple(native_offer_manifest(
         offer.turn, message=offer.message, source_sha=launch.source_sha,
         case_sha256=offer.case_sha256, rubric_sha256=offer.rubric_sha256,
-        dot_target_sha256=launch.dot_target_sha256, account_id=launch.account_id,
+        dot_target_sha256=launch.dot_target_sha256, account_id=launch.account_id, owner_room=launch.owner_room,
         route_generation=launch.route_generation, baseline_slot=offer.baseline_slot,
         blind_map_nonce=offer.blind_map_nonce, not_before=offer.not_before, authority=authority,
     )[1] for offer in plan.offers)

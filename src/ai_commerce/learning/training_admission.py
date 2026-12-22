@@ -11,10 +11,13 @@ from tempfile import TemporaryDirectory
 
 from ai_commerce.hostops_v3.auth import verify_signature
 from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
+from .training_identity import TrainingOwnerRoomIdentity, training_identity_fields
 from .training_grade import TrainingGradeAuthority, _hex, _pinned_file
 
 _NAMESPACE = "training-v2-owner-admission@ai-commerce"
 _SCHEMA = "TrainingNativeOwnerAdmission.v1"
+_ROOM_NAMESPACE = "training-v2-owner-room-admission@ai-commerce"
+_ROOM_SCHEMA = "TrainingNativeOwnerAdmissionRoom.v1"
 
 
 @dataclass(frozen=True, repr=False)
@@ -34,9 +37,10 @@ class TrainingLaunchBinding:
     source_sha: str
     launch_instance: str
     windows_sid: str
-    account_id: str
+    account_id: str | None
     route_generation: int
     dot_target_sha256: str
+    owner_room: TrainingOwnerRoomIdentity | None = None
 
 
 def prepare_training_admission_body(
@@ -63,8 +67,6 @@ def prepare_training_admission_body(
             and all(_hex(m) for m in manifests) and manifests[0] != manifests[1]
             and _hex(launch.source_sha, 40) and _hex(launch.dot_target_sha256)
             and type(launch.route_generation) is int and launch.route_generation > 0
-            and type(launch.account_id) is str
-            and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", launch.account_id)
             and type(launch.launch_instance) is str
             and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", launch.launch_instance)
             and type(launch.windows_sid) is str and re.fullmatch(r"S-1-(?:[0-9]+-){1,14}[0-9]+", launch.windows_sid)
@@ -80,12 +82,13 @@ def prepare_training_admission_body(
         if not (type(now) is int and type(issued_at) is int and type(expires_at) is int
                 and 0 <= issued_at <= now < expires_at and expires_at - issued_at <= 3600):
             raise ValueError
+        identity = training_identity_fields(launch.account_id, launch.owner_room)
         return {
-            "schema": _SCHEMA, "owner_principal": enrollment.owner_principal,
+            "schema": _SCHEMA if launch.owner_room is None else _ROOM_SCHEMA, "owner_principal": enrollment.owner_principal,
             "issued_at": issued_at, "expires_at": expires_at,
             "binding": {
                 "source_sha": launch.source_sha, "launch_instance": launch.launch_instance,
-                "windows_sid": launch.windows_sid, "account_id": launch.account_id,
+                "windows_sid": launch.windows_sid, **identity,
                 "route_id": "decision-project", "route_generation": launch.route_generation,
                 "dot_target_sha256": launch.dot_target_sha256, "manifests": list(manifests),
                 "grader_principal": enrollment.independent_grader_principal,
@@ -114,6 +117,7 @@ def verify_training_admission(
         )
         if raw != canonical(envelope) or canonical(body) != canonical(expected):
             raise ValueError
+        namespace = _NAMESPACE if launch.owner_room is None else _ROOM_NAMESPACE
         public = _pinned_file(enrollment.public_signer, enrollment.public_signer_sha256, 8192)
         grader_public = _pinned_file(grader.allowed_signers, grader.allowed_signers_sha256, 8192)
 
@@ -131,6 +135,6 @@ def verify_training_admission(
             frozen_policy = Path(folder) / "allowed_signers"
             frozen_policy.write_bytes(public)
             verify_signature(body, envelope["signature_b64"], frozen_policy,
-                             enrollment.owner_principal, _NAMESPACE, enrollment.ssh_keygen)
+                             enrollment.owner_principal, namespace, enrollment.ssh_keygen)
     except (Denied, ValueError, TypeError, OSError, KeyError):
         raise ValueError("TRAINING_ADMISSION_UNVERIFIED") from None

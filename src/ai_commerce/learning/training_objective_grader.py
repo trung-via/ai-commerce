@@ -145,3 +145,62 @@ def grade_training_artifacts(
     first = _grade_arm(artifacts[0], case_sha256, rubric)
     second = _grade_arm(artifacts[1], case_sha256, rubric)
     return ObjectiveGradeVerdict((first, second))
+
+
+def prepare_operator_grade_body(
+    *, binding_raw: bytes, ordered_arms: tuple[bytes, bytes], oracle_raw: bytes,
+    case_sha256: str, rubric_sha256: str, grader_principal: str,
+    challenge_sha256: str, issued_at: int, expires_at: int, not_before: int, expected_owner_room=None,
+) -> bytes:
+    """Grade one already-authenticated challenge; return only unsigned body bytes.
+
+    The attended operator owns independent challenge/case/rubric pins and the
+    oracle. Its protected session must authenticate the exact Run and order.
+    This pure helper does not authenticate a channel, sign or publish.
+    """
+    from .training_grade import _grade_receipt_body, _receipt_window
+    from .training_identity import training_identity_fields
+
+    _require(type(binding_raw) is bytes and 0 < len(binding_raw) <= 16384
+             and type(challenge_sha256) is str and _SHA.fullmatch(challenge_sha256) is not None
+             and type(grader_principal) is str
+             and re.fullmatch(r"training-grader-[a-z0-9-]{1,48}", grader_principal) is not None
+             and type(ordered_arms) is tuple and len(ordered_arms) == 2
+             and all(type(arm) is bytes and 0 < len(arm) <= _MAX_ARM_BYTES for arm in ordered_arms))
+    binding = _parse(binding_raw, 16384)
+    room_mode = expected_owner_room is not None
+    identity_key = "owner_room" if room_mode else "account_id"
+    _shape(binding, {
+        "source_sha", "round_id", "case_ref", "case_sha256", "rubric", "rubric_sha256",
+        "blind_mapping_sha256", "request_sha256", "reservation_id", "payload_sha256",
+        "dot_target_sha256", identity_key, "document", "user_turn_ref", "assistant_turn_ref",
+        "assistant_sha256", "artifacts",
+    })
+    if room_mode:
+        _require(binding["owner_room"] == training_identity_fields(None, expected_owner_room)["owner_room"])
+    _require(binding_raw == canonical(binding) and binding["case_sha256"] == case_sha256
+             and binding["rubric_sha256"] == rubric_sha256
+             and type(binding["artifacts"]) is list and len(binding["artifacts"]) == 2)
+    refs = []
+    for pin, arm in zip(binding["artifacts"], ordered_arms, strict=True):
+        _shape(pin, {"artifact_ref", "sha256"})
+        _require(type(pin["artifact_ref"]) is str and 0 < len(pin["artifact_ref"]) <= 256
+                 and pin["sha256"] == sha256(arm).hexdigest())
+        refs.append(pin["artifact_ref"])
+    _require(refs[0] != refs[1])
+    verdict = grade_training_artifacts(
+        oracle_raw, ordered_arms, case_sha256=case_sha256, rubric_sha256=rubric_sha256,
+    )
+    receipt_id = sha256(canonical([
+        "TrainingOperatorGradeBinding.v1", challenge_sha256, sha256(binding_raw).hexdigest(),
+    ])).hexdigest()
+    try:
+        body = _grade_receipt_body(
+            binding=binding, grader_principal=grader_principal, receipt_id=receipt_id,
+            issued_at=issued_at, expires_at=expires_at, scores=verdict.scores,
+            critical_failure=verdict.critical_failure,
+        )
+        _receipt_window(body, not_before, resume=False)
+    except ValueError:
+        raise ObjectiveGradeRejected("TRAINING_OBJECTIVE_GRADE_REJECTED") from None
+    return canonical(body)
