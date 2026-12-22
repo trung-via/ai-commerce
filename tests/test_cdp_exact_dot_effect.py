@@ -2,6 +2,7 @@ import hashlib
 import unittest
 from unittest.mock import patch
 from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import NativeDotDriver, dot
+from ai_commerce.wakehub_cdp.cdp_exact_target import ExactTargetError
 
 URL = "https://chatgpt.com/dots/" + "a"*64 + "~" + "b"*32
 DIGEST = hashlib.sha256(URL.encode()).hexdigest()
@@ -13,6 +14,18 @@ class Wire:
         self.calls=[]; self.session=None; self.attaching=None; self.attach_event=None
         self.url=None; self.loader=LOADER_A; self.clock=111.0; self.flags = flags or {}
         self.broken=False; self.closed=False
+        self.button_id = self.flags.get("button_id", "object-1")
+        self.point = list(self.flags.get("point", [4, 5]))
+        self.occluded = bool(self.flags.get("occluded"))
+        self.route_valid = True
+        self.draft_valid = True
+        self.account_valid = True
+        self.on_button_eval = None
+        self.on_hit = None
+        self.on_press = None
+
+    def _dom_ready(self):
+        return self.button_id is not None and self.route_valid and self.draft_valid and self.account_valid
 
     def row(self, target, url):
         return {"targetId":target,"browserContextId":CONTEXT,"url":url,"type":"page"}
@@ -49,7 +62,12 @@ class Wire:
             if exp=="performance.timeOrigin":
                 value={"type":"number","value":self.clock}
             elif dot._DOT_NATIVE_BUTTON in exp:
-                value={"type":"object","subtype":"node","objectId":"object-1"}
+                if self.on_button_eval is not None:
+                    self.on_button_eval(self)
+                if self._dom_ready():
+                    value={"type":"object","subtype":"node","objectId":self.button_id}
+                else:
+                    value={"type":"object","subtype":"null"}
             elif dot._DOT_INSERT in exp:
                 assert params["throwOnSideEffect"] is False and "contextId" not in params
                 value={"type":"string","value":self.flags.get("insert_result","DOT_INSERT_STAGED_EXACT")}
@@ -66,15 +84,23 @@ class Wire:
                 raise AssertionError("unknown fixed synthetic script")
             return {"result":value}
         if method=="Runtime.callFunctionOn":
-            assert params["objectId"]=="object-1"
             assert dot._DOT_NATIVE_BUTTON_CURRENT in params["functionDeclaration"]
-            point = [4,5] if not self.flags.get("occluded") else None
-            return {"result":{"type":"object","value":point}}
+            if self.on_hit is not None:
+                self.on_hit(self, params)
+            if self.flags.get("stale_cdp_error") and params["objectId"] != self.button_id:
+                self.broken = True
+                raise ExactTargetError("CDP_COMMAND_REJECTED")
+            if self._dom_ready() and params["objectId"] == self.button_id and not self.occluded:
+                return {"result":{"type":"object","value":list(self.point)}}
+            return {"result":{"type":"object","subtype":"null"}}
         if method=="Input.dispatchMouseEvent":
-            if self.flags.get("lost_press") and params["type"]=="mousePressed":
-                raise TimeoutError()
-            if self.flags.get("drift_after_press") and params["type"]=="mousePressed":
-                self.clock += 6
+            if params["type"]=="mousePressed":
+                if self.on_press is not None:
+                    self.on_press(self, params)
+                if self.flags.get("lost_press"):
+                    raise TimeoutError()
+                if self.flags.get("drift_after_press"):
+                    self.clock += 6
             return {}
         if method=="Target.closeTarget":
             assert params=={"targetId":NEW};self.closed=True
@@ -197,3 +223,195 @@ class NativeDotDriverTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,"SEND_BLOCKED"):
             await d.await_native_button(doc,refs)
         self.assertFalse(any(m=="Input.dispatchMouseEvent" for m,_,_ in w.calls))
+
+    @staticmethod
+    def _mouse_events(wire):
+        return [(p["type"], (p["x"], p["y"])) for m, p, _ in wire.calls if m == "Input.dispatchMouseEvent"]
+
+    @staticmethod
+    def _button_eval_count(wire):
+        return sum(1 for m, p, _ in wire.calls if m == "Runtime.evaluate" and dot._DOT_NATIVE_BUTTON in p["expression"])
+
+    @staticmethod
+    def _insert_eval_count(wire):
+        return sum(1 for m, p, _ in wire.calls if m == "Runtime.evaluate" and dot._DOT_INSERT in p["expression"])
+
+    async def test_replaced_button_during_reservation_refreshes_once_and_sends_once(self):
+        d, w, doc, refs = await self.prepare({"point": [10, 14]})
+        btn = await self.stage(d, doc, refs)
+        self.assertEqual(btn.object_id, "object-1")
+        self.state["send"] = True
+        w.button_id = "object-2"
+        w.point = [33, 48]
+        hit = await d.revalidate_hit(doc, btn, refs)
+        self.assertIsNotNone(hit)
+        self.assertEqual((hit.button.object_id, hit.x, hit.y), ("object-2", 33, 48))
+        await d.click_once(doc, hit)
+        self.assertEqual(await d.prove_user(doc, refs), "original")
+        self.assertEqual(self._mouse_events(w), [("mousePressed", (33, 48)), ("mouseReleased", (33, 48))])
+        self.assertEqual(self._button_eval_count(w), 2)
+        self.assertEqual(self._insert_eval_count(w), 1)
+        with self.assertRaisesRegex(ValueError, "NOT_RESERVED"):
+            await d.click_once(doc, hit)
+
+    async def test_coordinate_move_between_hit_samples_clicks_once_at_fresh_location(self):
+        d, w, doc, refs = await self.prepare({"point": [12, 18]})
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        hit = await d.revalidate_hit(doc, btn, refs)
+        self.assertEqual((hit.x, hit.y), (12, 18))
+        w.point = [77, 94]
+        await d.click_once(doc, hit)
+        self.assertEqual(await d.prove_user(doc, refs), "original")
+        self.assertEqual(self._mouse_events(w), [("mousePressed", (77, 94)), ("mouseReleased", (77, 94))])
+        self.assertEqual(self._button_eval_count(w), 1)
+        self.assertEqual(self._insert_eval_count(w), 1)
+
+    async def test_replaced_again_prepress_uses_single_bounded_refresh(self):
+        d, w, doc, refs = await self.prepare({"point": [10, 20]})
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        w.button_id = "object-2"
+        w.point = [30, 40]
+        hit = await d.revalidate_hit(doc, btn, refs)
+        self.assertEqual(hit.button.object_id, "object-2")
+        w.button_id = "object-3"
+        w.point = [55, 66]
+        await d.click_once(doc, hit)
+        self.assertEqual(await d.prove_user(doc, refs), "original")
+        self.assertEqual(self._mouse_events(w), [("mousePressed", (55, 66)), ("mouseReleased", (55, 66))])
+        self.assertEqual(self._button_eval_count(w), 3)
+        self.assertEqual(self._insert_eval_count(w), 1)
+        hit_ids = [p["objectId"] for m, p, _ in w.calls if m == "Runtime.callFunctionOn"]
+        self.assertEqual(hit_ids, ["object-1", "object-2", "object-2", "object-3", "object-3"])
+
+    async def test_prepress_second_replacement_stops_after_one_refresh_with_zero_press(self):
+        d, w, doc, refs = await self.prepare({"point": [10, 20]})
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        hit = await d.revalidate_hit(doc, btn, refs)
+        w.button_id = "object-2"
+        w.point = [44, 55]
+
+        def churn_after_refresh(wire, params):
+            if params["objectId"] == "object-2":
+                wire.button_id = "object-3"
+
+        w.on_hit = churn_after_refresh
+        with self.assertRaisesRegex(ValueError, "SEND_BLOCKED"):
+            await d.click_once(doc, hit)
+        self.assertEqual(self._mouse_events(w), [])
+        self.assertEqual(self._button_eval_count(w), 2)
+        with self.assertRaisesRegex(ValueError, "NOT_RESERVED"):
+            await d.click_once(doc, hit)
+
+    async def test_prepress_invalid_control_or_guard_failure_dispatches_zero_press(self):
+        cases = (
+            ("absent", lambda w: setattr(w, "button_id", None)),
+            ("occluded", lambda w: setattr(w, "occluded", True)),
+            ("route_changed", lambda w: setattr(w, "route_valid", False)),
+            ("draft_changed", lambda w: setattr(w, "draft_valid", False)),
+            ("account_changed", lambda w: setattr(w, "account_valid", False)),
+        )
+        for label, mutate in cases:
+            with self.subTest(boundary="revalidate", case=label):
+                self.state = {"open": True, "stage": False, "send": False, "close": False}
+                self.trace = []
+                d, w, doc, refs = await self.prepare()
+                btn = await self.stage(d, doc, refs)
+                self.state["send"] = True
+                mutate(w)
+                self.assertIsNone(await d.revalidate_hit(doc, btn, refs))
+                self.assertEqual(self._mouse_events(w), [])
+            with self.subTest(boundary="click_once", case=label):
+                self.state = {"open": True, "stage": False, "send": False, "close": False}
+                self.trace = []
+                d, w, doc, refs = await self.prepare()
+                btn = await self.stage(d, doc, refs)
+                self.state["send"] = True
+                hit = await d.revalidate_hit(doc, btn, refs)
+                mutate(w)
+                with self.assertRaisesRegex(ValueError, "SEND_BLOCKED"):
+                    await d.click_once(doc, hit)
+                self.assertEqual(self._mouse_events(w), [])
+
+    async def test_prepress_frame_drift_missing_reservation_and_cdp_error_stop_without_press(self):
+        # Frame/loader drift before click_once stops without fallback or press.
+        d, w, doc, refs = await self.prepare()
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        hit = await d.revalidate_hit(doc, btn, refs)
+        w.loader = LOADER_A
+        with self.assertRaisesRegex(ValueError, "TARGET_PAGE_CHANGED"):
+            await d.click_once(doc, hit)
+        self.assertEqual(self._mouse_events(w), [])
+        self.assertEqual(self._button_eval_count(w), 1)
+
+        # Reservation revoked mid-click_once stops before press.
+        self.state = {"open": True, "stage": False, "send": False, "close": False}
+        self.trace = []
+        d, w, doc, refs = await self.prepare()
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        hit = await d.revalidate_hit(doc, btn, refs)
+        w.button_id = "object-2"
+        w.on_hit = lambda _w, _p: self.state.__setitem__("send", False)
+        with self.assertRaisesRegex(ValueError, "SEND_BLOCKED"):
+            await d.click_once(doc, hit)
+        self.assertEqual(self._mouse_events(w), [])
+        self.assertEqual(self._button_eval_count(w), 1)
+
+        # CDP error on stale handle does not fallback to button resolution.
+        self.state = {"open": True, "stage": False, "send": False, "close": False}
+        self.trace = []
+        d, w, doc, refs = await self.prepare({"stale_cdp_error": True})
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        w.button_id = "object-2"
+        with self.assertRaisesRegex(ExactTargetError, "CDP_COMMAND_REJECTED"):
+            await d.revalidate_hit(doc, btn, refs)
+        self.assertTrue(w.broken)
+        self.assertEqual(self._mouse_events(w), [])
+        self.assertEqual(self._button_eval_count(w), 1)
+
+    async def test_postpress_move_replacement_or_revoked_reservation_never_releases_or_retries(self):
+        cases = (
+            ("moved", lambda w, _s: setattr(w, "point", [99, 99])),
+            ("replaced", lambda w, _s: setattr(w, "button_id", "object-9")),
+            ("reservation_lost", lambda _w, s: s.__setitem__("send", False)),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label):
+                self.state = {"open": True, "stage": False, "send": False, "close": False}
+                self.trace = []
+                d, w, doc, refs = await self.prepare({"point": [15, 25]})
+                btn = await self.stage(d, doc, refs)
+                self.state["send"] = True
+                hit = await d.revalidate_hit(doc, btn, refs)
+                w.on_press = lambda wire, _params, m=mutate: m(wire, self.state)
+                with self.assertRaisesRegex(ExactTargetError, "CDP_DOT_RELEASE_UNVERIFIED"):
+                    await d.click_once(doc, hit)
+                self.assertEqual(self._mouse_events(w), [("mousePressed", (15, 25))])
+                self.assertEqual(self._button_eval_count(w), 1)
+                self.assertEqual(self._insert_eval_count(w), 1)
+                with self.assertRaises(ValueError):
+                    await d.click_once(doc, hit)
+                with self.assertRaises(ValueError):
+                    await d.revalidate_hit(doc, btn, refs)
+
+    async def test_old_button_and_foreign_doc_or_refs_cannot_be_reused(self):
+        d, w, doc, refs = await self.prepare({"point": [10, 20]})
+        old_btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        w.button_id = "object-2"
+        w.point = [35, 45]
+        hit = await d.revalidate_hit(doc, old_btn, refs)
+        self.assertEqual(hit.button.object_id, "object-2")
+        with self.assertRaisesRegex(ValueError, "SEND_BLOCKED"):
+            await d.revalidate_hit(doc, old_btn, refs)
+        with self.assertRaisesRegex(ValueError, "SEND_BLOCKED"):
+            await d.revalidate_hit(doc, hit.button, ("other-ref",))
+        other_doc = type(doc)(doc.context_id, doc.target_id, "0" * 64, doc.frame_id, doc.loader_id)
+        with self.assertRaisesRegex(ValueError, "NOT_RESERVED"):
+            await d.click_once(other_doc, hit)
+        self.assertEqual(self._mouse_events(w), [])
