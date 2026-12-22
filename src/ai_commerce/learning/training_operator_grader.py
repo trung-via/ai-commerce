@@ -15,10 +15,10 @@ import time
 
 from ai_commerce.hostops_v3.auth import child_environment
 from ai_commerce.hostops_v3.contract import canonical, decode, shape
-from .training_admission import TrainingOwnerEnrollment
+from .training_admission import TrainingOwnerEnrollment, OWNER_LOCAL_TRUE_FLAT
 from .training_grade import GRADE_NAMESPACE, ROOM_GRADE_NAMESPACE, TrainingGradeAuthority, _pinned_file, _verify_grader
 from .training_objective_grader import prepare_operator_grade_body
-from .training_operator_exchange import hold_directional_slot
+from .training_operator_exchange import hold_directional_slot, hold_operator_slot, _LOCAL_DIRECTORY
 from .training_operator_native import installed_local_grader_sid
 from .training_operator_protocol import (
     OperatorChallenge, GraderProcess, _READY, check, challenge_body, ready_body, verify_operator_start,
@@ -87,7 +87,7 @@ def _decode_request(raw, *, challenge_commitment, index, manifest, case, rubric,
 
 def run_attended_grader(*, scope: OperatorChallenge, process: GraderProcess, owner_session: int,
                        owner: TrainingOwnerEnrollment, grader: TrainingGradeAuthority, pinned_rounds: tuple,
-                       public: Path, private_directory: Path, revalidate, now=time.time):
+                       public: Path, private_directory: Path, revalidate, now=time.time, config=None, repository_root=None):
     """One READY and at most two grades; caller owns installed role/custody.
 
     pinned_rounds is two independently frozen tuples (round_id, case SHA,
@@ -105,10 +105,18 @@ def run_attended_grader(*, scope: OperatorChallenge, process: GraderProcess, own
           and pinned_rounds[0][0] != pinned_rounds[1][0]
           and callable(revalidate) and callable(now))
     attended = _enrollment_operator(attended=True)
-    check(attended[2] == scope.grader_sid == process.sid and attended[1] == process.session
-          and process.session != owner_session and process.elevated is False
-          and private_directory == attended[0] / "AI-Commerce" / "TrainingGrader"
-          and public == private_directory / "training-grader.pub")
+    local = scope.trust_mode == OWNER_LOCAL_TRUE_FLAT
+    check(owner.trust_mode == scope.trust_mode and attended[2] == scope.grader_sid == process.sid
+          and attended[1] == process.session and process.elevated is False)
+    if local:
+        check(process.session == owner_session and isinstance(config, Path)
+              and config == attended[0] / "AI-Commerce" / "WakeHub" / "runtime-config.json"
+              and private_directory.parent == config.parent / _LOCAL_DIRECTORY
+              and public == private_directory / "training-grader.pub")
+    else:
+        check(process.session != owner_session
+              and private_directory == attended[0] / "AI-Commerce" / "TrainingGrader"
+              and public == private_directory / "training-grader.pub")
     commit = sha256(canonical(challenge_body(scope, int(now())))).hexdigest()
 
     def guard():
@@ -119,12 +127,17 @@ def run_attended_grader(*, scope: OperatorChallenge, process: GraderProcess, own
 
     def effect_guard():
         guard()
-        check(installed_local_grader_sid(require_standard=True) == scope.grader_sid)
+        if not local:
+            check(installed_local_grader_sid(require_standard=True) == scope.grader_sid)
         guard()
 
     def exchange(direction, slot):
-        return hold_directional_slot(run_sha256=scope.run_sha256, owner_sid=scope.launch.windows_sid,
-            grader_sid=scope.grader_sid, direction=direction, slot=slot, revalidate=guard)
+        args = dict(run_sha256=scope.run_sha256, owner_sid=scope.launch.windows_sid,
+                    grader_sid=scope.grader_sid, direction=direction, slot=slot, revalidate=guard)
+        if local:
+            return hold_operator_slot(trust_mode=scope.trust_mode, config=config,
+                repository_root=repository_root, role="grader", **args)
+        return hold_directional_slot(**args)
 
     guard()
     with exchange("owner", "challenge") as channel, channel.read(24576) as challenge:

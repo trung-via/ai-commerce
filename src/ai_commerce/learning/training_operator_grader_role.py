@@ -207,3 +207,100 @@ def run_enrolled_grader(*, bootstrap: dict, installed_root: Path, image: Path):
     run_attended_grader(scope=scope, process=current, owner_session=plan["owner_session"], owner=owner, grader=grader,
                        pinned_rounds=tuple(pinned_rounds), public=folder / signer_names[2],
                        private_directory=folder, revalidate=guard)
+
+
+def run_owner_local_grader(*, bootstrap, image):
+    """Same-account, separate exact-source deterministic actor; never OS-isolated."""
+    from ai_commerce.hostops_v3 import personal
+    from ai_commerce.wakehub_runtime import runner
+    from .training_admission import OWNER_LOCAL_TRUE_FLAT
+    from .training_operator_exchange import hold_operator_slot, _LOCAL_DIRECTORY
+    from .training_owner_local import load_owner_training_inputs
+    from .training_objective_grader import _rubric
+
+    check(os.name == "nt" and type(bootstrap) is dict
+          and set(bootstrap) == {"source_sha", "source_digest"})
+    local, session, sid = _enrollment_operator(attended=True)
+    check(windows_identity() == (sid, False))
+    raw_run = runner._supervisor_deployment_value("Run")
+    run = personal._parse_supervisor_intent(raw_run, require_instance=True)
+    check(run is not None and bootstrap == {k:run[k] for k in bootstrap}
+          and run["sid"] == sid and run["session"] == session
+          and image.is_absolute() and image.resolve(strict=True) == image
+          and 0 < image.stat().st_size <= 64*1024*1024)
+    actual_owner, desktop = runner._supervisor_owner_session(project_run=run)
+    check(actual_owner == (local, session, sid) and desktop == run["desktop"])
+    config = local / "AI-Commerce" / runner._RUNTIME_CONFIG_LOCATIONS[0]
+    check(config == Path(run["config"]))
+    root = runner._CODE_ROOT
+    raw, config_bytes = runner._read_owned_json_snapshot(config, root)
+    runtime = runner._read_runtime_config(config,root)
+    check(runtime.path == config and runtime.raw == raw and runtime.principal == sid
+          and runtime.registration.project_only and runtime.project is not None
+          and runtime.project.account_id is None)
+    pins = runner._training_owner_setup_pins(raw[runner._TRAINING_OWNER_SETUP_CONFIG])
+    check(pins.get("trust_mode") == OWNER_LOCAL_TRUE_FLAT)
+    policy = runner._read_a03_brain_standing_policy(runtime)
+    check(policy is not None and policy.owner_room is not None)
+    run_sha = sha256(raw_run.encode("utf-8")).hexdigest()
+    launch = TrainingLaunchBinding(run["source_sha"], run["instance"], sid, None,
+        runtime.registration.binding.generation, runner.cdp_doorbell._OWNER_DOT_URL_SHA256,
+        TrainingOwnerRoomIdentity(run_sha, policy.owner_room.commitment))
+    def guard():
+        check(windows_identity() == (sid,False) and _enrollment_operator(attended=True) == (local,session,sid)
+              and runner._supervisor_deployment_value("Run") == raw_run and runner._supervisor_active()
+              and runner._supervisor_deployment_value("StartPending") is None
+              and runner._supervisor_deployment_value("UpgradePending") is None
+              and runner._supervised_desktop(session,sid) == desktop
+              and runner._read_owned_json_snapshot(config,root) == (raw,config_bytes))
+        if run.get("project_issue_config") is not None:
+            runner._project_issue_run_config_pin(config,root,actual_owner,run)
+        else:
+            check(runner._deployment_config(config,root,actual_owner)[0] == run["config_digest"])
+        check(runner._prove_training_owner_setup_files(pins,config,root) == pins
+              and runner._read_a03_brain_standing_policy(runtime) == policy)
+
+    guard()
+    exe = _windows_system_directory() / "OpenSSH" / "ssh-keygen.exe"
+    owner = TrainingOwnerEnrollment(pins["owner_principal"],config.with_name("training-v2-owner.allowed_signers"),
+        pins["owner_policy_sha256"],exe,pins["verifier_sha256"],pins["grader_principal"],
+        pins["grader_policy_sha256"],OWNER_LOCAL_TRUE_FLAT)
+    grader = TrainingGradeAuthority(pins["grader_principal"],config.with_name("training-v2-grader.allowed_signers"),
+        pins["grader_policy_sha256"],exe,pins["verifier_sha256"])
+    loaded = load_owner_training_inputs(config=config,repository_root=root,launch=launch,
+        enrollment=owner,grader=grader,revalidate_owner=guard,now=lambda:int(time.time()))
+    check(loaded is not None)
+    with hold_operator_slot(trust_mode=OWNER_LOCAL_TRUE_FLAT,config=config,repository_root=root,
+            role="grader",run_sha256=run_sha,owner_sid=sid,grader_sid=sid,
+            direction="owner",slot="challenge",revalidate=guard) as channel:
+        with channel.read(24576) as challenge:
+            check(type(challenge) is bytes)
+            value = decode(challenge,24576)
+            scope = OperatorChallenge(launch,run_sha,loaded.plan_sha256,value["paused_sha256"],
+                loaded.manifests,sha256(loaded.grant).hexdigest(),sid,value["nonce"],
+                value["issued_at"],value["expires_at"],OWNER_LOCAL_TRUE_FLAT)
+            check(challenge == canonical(challenge_body(scope,int(time.time()))))
+    rounds = []
+    for i,offer in enumerate(loaded.plan.offers,1):
+        oracle = _owned_bytes(config.with_name(f"training-v2-oracle-{i}.json"),root,sid,32768)
+        _rubric(oracle,offer.case_sha256,offer.rubric_sha256)
+        rounds.append((offer.turn.round_id,offer.case_sha256,offer.rubric_sha256,oracle))
+    public_policy = _owned_bytes(grader.allowed_signers,root,sid,8192)
+    fields = public_policy.decode("ascii").splitlines()
+    words = fields[0].split() if len(fields)==1 else []
+    check(len(words)==3 and words[:2]==[grader.principal,"ssh-ed25519"]
+          and sha256(public_policy).hexdigest()==grader.allowed_signers_sha256)
+    current = GraderProcess(sid,session,os.getpid(),_self_created_filetime(),
+                            sha256(image.read_bytes()).hexdigest(),False)
+    folder = config.parent / _LOCAL_DIRECTORY
+    guard()
+    # Only the public key form is passed to the grader agent. No owner key
+    # is opened or requested by this process; owner signature remains attended.
+    with TemporaryDirectory(prefix="grader-public-",dir=folder) as scratch:
+        private = Path(scratch)
+        public = private/"training-grader.pub"
+        public.write_bytes((" ".join(words[1:])+"\n").encode("ascii"))
+        guard()
+        run_attended_grader(scope=scope,process=current,owner_session=session,owner=owner,grader=grader,
+            pinned_rounds=tuple(rounds),public=public,private_directory=private,
+            revalidate=guard,config=config,repository_root=root)

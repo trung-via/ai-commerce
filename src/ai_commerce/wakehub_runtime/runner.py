@@ -369,6 +369,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "3172f7bf040efcb840e7847573540034b3e49435"),
     # Existing job-bound READ projects retained A03 custody; no new operation.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "e5c71f17c29d0c14db874ab4b5a5478a6218e5a0"),
+    # Exact owner-approved cleared A03 predecessor bound to one successor revision.
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "3bf8b938618c2881f15b4b7fb4a93ab2492e549f"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -463,6 +465,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "3172f7bf040efcb840e7847573540034b3e49435"),
     # Existing job-bound READ projects retained A03 custody; no new operation.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "e5c71f17c29d0c14db874ab4b5a5478a6218e5a0"),
+    # Exact owner-approved cleared A03 predecessor bound to one successor revision.
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "3bf8b938618c2881f15b4b7fb4a93ab2492e549f"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -8899,6 +8903,35 @@ _A03_SUCCESSOR_EXECUTOR = "successor_executor"
 
 
 @dataclass(frozen=True, repr=False)
+class _A03ClearedPredecessor:
+    request_sha256: str
+    decision_id: str
+    packet_id: str
+    reservation_id: str
+    clear_through: int
+    clear_approval_comment_id: int
+    demand_rowid: int
+    record_sha256: str
+    approval_sha256: str
+    previous_executor_sha256: str
+
+    def __post_init__(self):
+        _require(all(_chrome_digest(value) for value in (
+            self.request_sha256, self.decision_id, self.packet_id, self.reservation_id,
+            self.record_sha256, self.approval_sha256, self.previous_executor_sha256))
+            and type(self.clear_through) is int and type(self.demand_rowid) is int
+            and 0 < self.demand_rowid <= self.clear_through <= 2**53 - 1
+            and _github_id(self.clear_approval_comment_id)
+            and self.clear_approval_comment_id <= 2**53 - 1, "A03_CLEARED_PREDECESSOR_INVALID")
+
+    @property
+    def selector(self):
+        return {k: getattr(self, k) for k in (
+            "request_sha256", "decision_id", "packet_id", "reservation_id",
+            "clear_through", "clear_approval_comment_id")}
+
+
+@dataclass(frozen=True, repr=False)
 class _A03SuccessorExecutor:
     origin_policy_sha256: str
     a10_request_sha256: str
@@ -8906,6 +8939,14 @@ class _A03SuccessorExecutor:
     executor_source_digest: str
     executor_run_instance: str
     room_anchor_sha256: str
+    cleared_predecessor: _A03ClearedPredecessor | None = None
+
+    def __post_init__(self):
+        predecessor = self.cleared_predecessor
+        if type(predecessor) is dict:
+            object.__setattr__(self, "cleared_predecessor", _A03ClearedPredecessor(**predecessor))
+        elif predecessor is not None:
+            _require(type(predecessor) is _A03ClearedPredecessor, "A03_CLEARED_PREDECESSOR_INVALID")
 
     @property
     def runtime_pin(self) -> tuple[str, str, str]:
@@ -8935,7 +8976,8 @@ def _validate_a03_brain_policy_fields(raw: object) -> None:
             anchor = cdp_doorbell.A03OwnerRoomAnchor(**room)
             if _A03_SUCCESSOR_EXECUTOR in raw:
                 fields = raw[_A03_SUCCESSOR_EXECUTOR]
-                _require(type(fields) is dict, "A03_BRAIN_POLICY_INVALID")
+                _require(type(fields) is dict and ("cleared_predecessor" not in fields
+                         or type(fields["cleared_predecessor"]) is dict), "A03_BRAIN_POLICY_INVALID")
                 successor = _A03SuccessorExecutor(**fields)
                 _require(raw.get("reader_mode") == A03_OWNER_LOCAL_READER
                          and all(_chrome_digest(value) for value in (
@@ -8974,6 +9016,12 @@ def _a03_protected_policy_reload(prior: dict | None, current: dict | None, *,
         return True
     _validate_a03_brain_policy_fields(prior)
     before, after = prior[_A03_SUCCESSOR_EXECUTOR], current[_A03_SUCCESSOR_EXECUTOR]
+    old_predecessor, new_predecessor = before.get("cleared_predecessor"), after.get("cleared_predecessor")
+    if old_predecessor is not None:
+        # One decision-scoped authorization cannot transfer to a later Run.
+        return False
+    if new_predecessor is not None and new_predecessor["previous_executor_sha256"] != digest(before):
+        return False
     return attested_successor_run is not None and all(before[key] == after[key] for key in
         ("a10_request_sha256", "origin_policy_sha256", "room_anchor_sha256")) and (
         after["executor_source_sha"], after["executor_source_digest"], after["executor_run_instance"],
@@ -9144,10 +9192,11 @@ def _discover_registered_a03_brain_intakes(runtime: _RuntimeConfig):
 
 def _training_owner_setup_pins(raw: object) -> dict:
     """Only public owner-approved pins; neither public URI nor native authority."""
-    _require(type(raw) is dict and set(raw) == {
-        "schema", "owner_principal", "owner_policy_sha256", "grader_principal",
-        "grader_policy_sha256", "verifier_sha256",
-    } and raw["schema"] == "TrainingOwnerSetupPins.v1"
+    fields = {"schema", "owner_principal", "owner_policy_sha256", "grader_principal",
+              "grader_policy_sha256", "verifier_sha256"}
+    _require(type(raw) is dict and ((set(raw) == fields and raw["schema"] == "TrainingOwnerSetupPins.v1")
+             or (set(raw) == fields | {"trust_mode"} and raw["schema"] == "TrainingOwnerSetupPins.v2"
+                 and raw["trust_mode"] == "OWNER_LOCAL_TRUE_FLAT"))
         and type(raw["owner_principal"]) is str
         and re.fullmatch(r"training-owner-[a-z0-9-]{1,48}", raw["owner_principal"])
         and raw["grader_principal"] == "training-grader-hostops-01"
@@ -9428,6 +9477,17 @@ def _project_review_authority(runtime: _RuntimeConfig, event: SourceEvent, reque
     return _OwnerDecisionAuthority(runtime, binding)
 
 
+def _valid_a03_cleared_selector(value):
+    return (type(value) is dict and value.keys() == {
+        "request_sha256", "decision_id", "packet_id", "reservation_id",
+        "clear_through", "clear_approval_comment_id"}
+        and all(_chrome_digest(value[k]) for k in (
+            "request_sha256", "decision_id", "packet_id", "reservation_id"))
+        and type(value["clear_through"]) is int and 0 < value["clear_through"] <= 2**53 - 1
+        and _github_id(value["clear_approval_comment_id"])
+        and value["clear_approval_comment_id"] <= 2**53 - 1)
+
+
 def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]:
     _require(len(params) == 1, code)
     kind, selection = next(iter(params.items()))
@@ -9463,6 +9523,10 @@ def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]
                   and type(selection["enable"]) is bool)
                  or (selection.keys() == {"repository_id", "owner_id", "bind_successor_a10_request_sha256"}
                      and _chrome_digest(selection["bind_successor_a10_request_sha256"]))
+                 or (selection.keys() == {"repository_id", "owner_id", "bind_successor_a10_request_sha256",
+                                         "continue_cleared_a03"}
+                     and _chrome_digest(selection["bind_successor_a10_request_sha256"])
+                     and _valid_a03_cleared_selector(selection["continue_cleared_a03"]))
                  or (selection.keys() == {"repository_id", "owner_id", "bind_successor_a10_request_sha256",
                                          "expected_successor_sha256", "original_m00_reservation_sha256", "assume_product"}
                      and _chrome_digest(selection["bind_successor_a10_request_sha256"])
@@ -10510,15 +10574,35 @@ def _unresolved_project_wake_result(saved: _ProjectReservation, evidence: str) -
     return Result("UNKNOWN_EFFECT", code, evidence, replayed=True)
 
 
-def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = None, project_only: bool = False):
+def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = None, project_only: bool = False,
+                                cleared_a03_pair=None):
     excluded = (" AND NOT EXISTS (SELECT 1 FROM project_wakes w WHERE w.decision_id=d.decision_id)"
                 if has_wakes else "")
     args = (through, through)
     if has_wakes and project_only:
         # Frozen reservations are quiet, but a successor for the same obligation is still fenced.
         phase = "CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END"
+        exception = ""
+        if cleared_a03_pair is not None:
+            _require(type(cleared_a03_pair) is tuple and len(cleared_a03_pair) == 2
+                     and all(_chrome_digest(item) for item in cleared_a03_pair)
+                     and cleared_a03_pair[0] != cleared_a03_pair[1] and type(through) is int,
+                     "A03_CLEARED_PREDECESSOR_INVALID")
+            # The exact pair is source-proven. Keep a structural SQL defense
+            # against accidentally bypassing a generic or possible-effect row.
+            exception = (" AND NOT COALESCE((prior.decision_id=? AND d.decision_id=? AND prior.rowid<=? "
+                         "AND CASE WHEN json_valid(prior.contract) THEN json_extract(prior.contract,'$.obligation') END=? "
+                         "AND CASE WHEN json_valid(d.contract) THEN json_extract(d.contract,'$.obligation') END=? "
+                         f"AND ({phase})='PRE_SEND' "
+                         "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.native_staging') END=0 "
+                         "AND CASE WHEN json_valid(w.record) THEN json_array_length(w.record,'$.prior_refs') END=0 "
+                         "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.turn_ref') END IS NULL "
+                         "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.user_turn_ref') END IS NULL "
+                         "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.a03_observation_sha256') END IS NULL),0)")
+            args += (*cleared_a03_pair, through, _A03_BRAIN_OBLIGATION, _A03_BRAIN_OBLIGATION)
         excluded += (" AND NOT EXISTS (SELECT 1 FROM decision_demands prior JOIN project_wakes w USING(decision_id) "
-                     f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED')")
+                     f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED'"
+                     + exception + ")")
     return db.execute("SELECT decision_id FROM decision_demands d WHERE (? IS NULL OR d.rowid > ?) AND "
                       "CASE WHEN json_valid(contract) THEN json_extract(contract, '$.classification') END "
                       "IS NOT 'RECORD_ONLY'" + excluded + " ORDER BY rowid", args)
@@ -11806,8 +11890,23 @@ def _observe_a03_research_body(db, runtime, research, tables, watermark, *, dead
                 coverage = DecisionCoverage(identity, event_key, selector, source.payload_sha256)
                 expected = DecisionDemand(execution_id, request.consumer, _A03_BRAIN_OBLIGATION,
                                           f"{policy.scope_sha256}:{identity.object_id}", (coverage,), "DECISION_NEEDED")
-                decisions = db.execute("SELECT rowid, decision_id FROM decision_demands WHERE obligation_key=? LIMIT 2",
-                                       (expected.obligation_key,)).fetchall()
+                continuation = None if policy.successor_executor is None else policy.successor_executor.cleared_predecessor
+                if continuation is not None:
+                    old, expected, found = _a03_cleared_successor_pair(
+                        db, runtime, policy, a10_sha, task, exact_clear=False)
+                    result["predecessor"] = dict(
+                        decision_id=old.decision_id, packet_id=continuation.packet_id,
+                        reservation_id=continuation.reservation_id, demand_rowid=continuation.demand_rowid,
+                        phase="PRE_SEND", cleared="CLEARED", clear_through=continuation.clear_through,
+                        clear_approval_comment_id=continuation.clear_approval_comment_id)
+                    if not found:
+                        result["phase"] = "NOT_OBSERVED"
+                        return result
+                    decisions = db.execute("SELECT rowid, decision_id FROM decision_demands WHERE decision_id=?",
+                                           (expected.decision_id,)).fetchall()
+                else:
+                    decisions = db.execute("SELECT rowid, decision_id FROM decision_demands WHERE obligation_key=? LIMIT 2",
+                                           (expected.obligation_key,)).fetchall()
                 _require(len(decisions) == 1 and decisions[0][1] == expected.decision_id
                          and Journal._read_decision_demand(db, expected.decision_id) == expected,
                          "A03_BRAIN_SOURCE_INVALID")
@@ -12065,9 +12164,141 @@ def _admit_project_a10_research(txn: _SQLiteTransaction, event: SourceEvent, sco
         journal._record_decision_demand(db, registration, demand)
 
 
+def _a03_cleared_predecessor_row(db, runtime, policy, a10_sha, task, selector, *, exact_clear=True):
+    """Read the exact original, never revive or change its reservation."""
+    failure = "A03_CLEARED_PREDECESSOR_UNVERIFIED"
+    _require(_valid_a03_cleared_selector(selector) and policy.owner_room is not None
+             and policy.account_id is None and task.request_sha256 == selector["request_sha256"], failure)
+    cursor = _saved_standing_cursor(db).get("clear")
+    _require(type(cursor) is dict and cursor["through"] >= selector["clear_through"]
+             and (not exact_clear or cursor == {"through": selector["clear_through"],
+                                                 "approval_comment_id": selector["clear_approval_comment_id"]}), failure)
+    source, proof = _build_a03_brain_source_event(a10_sha, task, policy)
+    identity = source.identity
+    old = Journal._read_decision_demand(db, selector["decision_id"])
+    _require(old is not None and old.classification == "DECISION_NEEDED"
+             and old.consumer == "a03" and old.obligation == _A03_BRAIN_OBLIGATION
+             and old.revision == f"{policy.scope_sha256}:{identity.object_id}"
+             and Journal._read_execution_request(db, old.execution_id) == _a03_brain_execution_request(identity), failure)
+    alias, = _execution_aliases(identity, proof)
+    expected_coverage = DecisionCoverage(identity, source.payload.key(runtime.registration),
+                                         alias, source.payload_sha256)
+    _require(old.coverage == (expected_coverage,), failure)
+    evidence = Journal._decision_evidence(db, identity, runtime.registration, selector=alias)
+    _require(len(evidence) == 1 and evidence[0].coverage == expected_coverage
+             and evidence[0].lineage.execution_id == old.execution_id and evidence[0].custody is None
+             and db.execute("SELECT 1 FROM execution_attempts WHERE execution_id=? LIMIT 1",
+                            (old.execution_id,)).fetchone() is None, failure)
+    runtime.journal._check_decision_source_custody(db, runtime.registration, old)
+    row = db.execute("SELECT d.rowid, w.packet_id, w.chat_id, w.record FROM decision_demands d "
+                     "JOIN project_wakes w USING(decision_id) WHERE decision_id=?",
+                     (old.decision_id,)).fetchone()
+    _require(row is not None and 0 < row[0] <= selector["clear_through"] and row[1] == selector["packet_id"], failure)
+    rowid, packet_id, chat_id, raw = row
+    packet = Journal._read_continuity_packet(db, packet_id)
+    _require(packet is not None and packet.decision_id == old.decision_id
+             and packet.execution_id == old.execution_id and _frozen_project_notification_kind(old, packet) == "production"
+             and _is_a03_brain_project_packet(packet)
+             and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(runtime.registration)), failure)
+    saved = _ProjectReservation.read(raw, chat_id)
+    # The durable native path writes before_stage before any composer input,
+    # and SEND_RESERVED before the click. A known early room HOLD may have
+    # only stamped its diagnostic on the otherwise virgin original.
+    no_target = all(value is None for value in (saved.cdp_target_id, saved.cdp_context_id,
+                                                saved.cdp_frame_id, saved.cdp_loader_id))
+    virgin_exact = no_target and _a03_virgin_reservation(saved)
+    early_hold = (saved.delivery_reason == _A03_PRESEND_EXACT_FAILURE and no_target
+                  and _a03_virgin_reservation(replace(saved, delivery_reason=None)))
+    _require(saved.record() == raw and saved.selection == runtime.project
+             and saved._withdrawn_scope is None and saved.a10_virgin_continuation_sha256 is None
+             and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256
+             and _chrome_digest(saved.a03_native_run_sha256) and saved.a03_account_sha256 is None
+             and saved.turn_ref is None and saved.user_turn_ref is None and saved.a03_observation_sha256 is None
+             and saved.phase == "PRE_SEND" and not saved.native_staging and not saved.prior_refs
+             and (virgin_exact or early_hold or _is_exact_retained_a03_presend(runtime, saved))
+             and saved.id_for(packet, saved.selection) == selector["reservation_id"], failure)
+    from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
+    wire = render_a03_brain_dot_carrier(task, selector["reservation_id"],
+                                       exact_read_ref=(old.decision_id, packet_id) if policy.reader_mode else None)
+    _require(bytes_digest(wire) == saved.payload_sha256, failure)
+    return old, rowid, bytes_digest(raw.encode("utf-8"))
+
+
+def _a03_cleared_successor_pair(db, runtime, policy, a10_sha, task, *, exact_clear=True):
+    """The single permitted revision for the same typed task and frozen predecessor."""
+    successor = policy.successor_executor
+    binding = None if successor is None else successor.cleared_predecessor
+    _require(binding is not None and successor.a10_request_sha256 == a10_sha, "A03_CLEARED_PREDECESSOR_INVALID")
+    old, rowid, record_sha = _a03_cleared_predecessor_row(
+        db, runtime, policy, a10_sha, task, binding.selector, exact_clear=exact_clear)
+    _require((rowid, record_sha) == (binding.demand_rowid, binding.record_sha256),
+             "A03_CLEARED_PREDECESSOR_UNVERIFIED")
+    new = replace(old, revision=f"{old.revision}:{digest(['a03-cleared-predecessor.v1', asdict(binding), list(successor.runtime_pin)])}")
+    rows = db.execute("SELECT rowid, decision_id FROM decision_demands WHERE obligation_key=? ORDER BY rowid LIMIT 3",
+                      (old.obligation_key,)).fetchall()
+    _require(rows and rows[0] == (rowid, old.decision_id) and len(rows) <= 2
+             and Journal._owner_revision_head(db, old.obligation_key) is None, "A03_CLEARED_PREDECESSOR_CONFLICT")
+    found = len(rows) == 2
+    if found:
+        _require(rows[1][0] > binding.clear_through and rows[1][1] == new.decision_id
+                 and Journal._read_decision_demand(db, new.decision_id) == new, "A03_CLEARED_PREDECESSOR_CONFLICT")
+    _require(Journal._current_decision_revision(db, old.obligation_key) == (new.decision_id if found else old.decision_id),
+             "A03_CLEARED_PREDECESSOR_CONFLICT")
+    return old, new, found
+
+
+def _a03_cleared_scheduler_pair(db, runtime):
+    """An exact validated exception, never an override of the generic fence."""
+    try:
+        configured = runtime.raw.get(_PRODUCTION_A03_BRAIN_CONFIG, {}).get(_A03_SUCCESSOR_EXECUTOR, {})
+        if configured.get("cleared_predecessor") is None:
+            return None
+        policy = _read_a03_brain_standing_policy(runtime)
+        successor = None if policy is None else policy.successor_executor
+        if successor is None or successor.cleared_predecessor is None:
+            return None
+        a10_sha = successor.a10_request_sha256
+        with _a03_production_rollback_db(runtime):
+            _, task = _a03_cleared_owner_intake(runtime, a10_sha, successor.cleared_predecessor.request_sha256)
+            old, new, found = _a03_cleared_successor_pair(db, runtime, policy, a10_sha, task)
+            if found:
+                return old.decision_id, new.decision_id
+    except (RuntimeHold, OrchestrationError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return None
+    return None
+
+
+def _a03_require_no_owner_return(owner, task):
+    # Capture writes the exact request's immutable observation reference first.
+    # A pinned or orphaned-by-request original must never be superseded.
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+    from ai_commerce.creative.store import CreativeStore
+    from ai_commerce.opportunity.signals.files import local_path
+    store = CreativeSidecarStore(CreativeStore(local_path(owner._state_dir / "creative")))
+    path = local_path(store._path("brain-turn-by-request", task.request_sha256))
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise RuntimeHold("A03_CLEARED_PREDECESSOR_POSSIBLE_EFFECT")
+
+
+def _a03_cleared_owner_intake(runtime, a10_sha, request_sha):
+    scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+    opened = ProductionPipelineOrchestrator.open_committed_a10_research(**scope, request_sha256=a10_sha)
+    _require(opened is not None, "A03_BRAIN_INTAKE_REQUIRED")
+    owner, candidate = opened
+    status, task = owner.inspect_a03_brain_request(a10_sha)
+    _require(candidate.request_sha256 == a10_sha and candidate.job_id == "a10_a03_e2e_real_01"
+             and status == "A03_BRAIN_REQUEST_READY" and task is not None
+             and task.request_sha256 == request_sha and task.selection_provenance == "OWNER_ASSUMPTION"
+             and owner._read_owner_assumption_for_request(a10_sha) is not None, "A03_BRAIN_INTAKE_REQUIRED")
+    return owner, task
+
+
 def _admit_project_a03_brain_source(
     txn: _SQLiteTransaction, data: dict, registration: Registration, *,
-    a10_request_sha256: str, task, policy: _A03BrainStandingPolicy,
+    a10_request_sha256: str, task, policy: _A03BrainStandingPolicy, runtime=None,
 ) -> DecisionDemand:
     """Admit verified intake to the existing continuity journal, never the browser.
 
@@ -12077,6 +12308,18 @@ def _admit_project_a03_brain_source(
     _require(txn.registration == registration and registration.project_only
              and (policy.owner_room is not None or registration.source_sha == policy.source_sha),
              "A03_BRAIN_SOURCE_INVALID")
+    successor = policy.successor_executor
+    if successor is not None and successor.cleared_predecessor is not None:
+        # New demand only, never re-admit/re-key the source or original reservation.
+        _require(runtime is not None, "A03_CLEARED_PREDECESSOR_INVALID")
+        with txn.execution_write(decisions=True) as db:
+            old, new, found = _a03_cleared_successor_pair(db, runtime, policy, a10_request_sha256, task)
+            if not found:
+                owner, reopened = _a03_cleared_owner_intake(runtime, a10_request_sha256, task.request_sha256)
+                _require(reopened == task, "A03_BRAIN_INTAKE_REQUIRED")
+                _a03_require_no_owner_return(owner, task)
+                txn.journal._record_decision_demand(db, registration, new)
+        return new
     event, proof = _build_a03_brain_source_event(a10_request_sha256, task, policy)
     identity, payload = event.identity, event.payload
     key, encoded = payload.key(registration), asdict(payload)
@@ -12120,8 +12363,9 @@ def _read_project_a03_brain_demand(db, journal: Journal, registration: Registrat
              and len(demand.coverage) == 1, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
     coverage, = demand.coverage
     identity = coverage.identity
+    continuation = policy.successor_executor is not None and policy.successor_executor.cleared_predecessor is not None
     _require(identity.kind == _A03_BRAIN_SOURCE
-             and demand.revision == f"{policy.scope_sha256}:{identity.object_id}",
+             and (continuation or demand.revision == f"{policy.scope_sha256}:{identity.object_id}"),
              "A03_BRAIN_SOURCE_SCOPE_CHANGED")
     _require(journal._read_decision_demand(db, demand.decision_id) == demand
              and journal._read_execution_request(db, demand.execution_id) == _a03_brain_execution_request(identity),
@@ -12149,6 +12393,9 @@ def _read_project_a03_brain_demand(db, journal: Journal, registration: Registrat
         SourceEvent(identity, coverage.payload_sha256, Event(**record["event"])),
         proof, a10_sha, task, policy,
     )
+    if continuation:
+        _, successor, found = _a03_cleared_successor_pair(db, runtime, policy, a10_sha, task)
+        _require(found and successor == demand, "A03_CLEARED_PREDECESSOR_CONFLICT")
     return policy, a10_sha, task
 
 
@@ -12711,7 +12958,7 @@ def _stage_project_a03_brain(chrome: _SupervisorChrome) -> Result:
                     _require(_a03_room_turn_scope(initial_policy, chrome, a10_request_sha256=bound_a10) == room_scope,
                              "A03_BRAIN_SOURCE_SCOPE_CHANGED")
                 _admit_project_a03_brain_source(txn, data, registration,
-                                               a10_request_sha256=sha, task=task, policy=live_policy)
+                                               a10_request_sha256=sha, task=task, policy=live_policy, runtime=runtime)
     if oversized:
         return Result("HOLD", "A03_BRAIN_REQUEST_TOO_LARGE", "LOCAL_PRODUCTION")
     return waiting
@@ -13884,8 +14131,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             through = (_saved_standing_cursor(db).get("clear", {}).get("through")
                        if registration.project_only else None)
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
+            a03_pair = _a03_cleared_scheduler_pair(db, runtime) if a03_configured and has_wakes else None
             if _unreserved_project_demands(db, has_wakes, through=through,
-                                           project_only=registration.project_only).fetchone() is None:
+                                           project_only=registration.project_only,
+                                           cleared_a03_pair=a03_pair).fetchone() is None:
                 # Project-only admission consumes the notification slot, even before opening a tab.
                 if registration.project_only:
                     has_pulse_work = pulse_configured and has_wakes and any(
@@ -14095,8 +14344,10 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                         dot_a10_demands[packet.decision_id] = demand
                         eligible.append((packet, saved))
 
+        a03_pair = _a03_cleared_scheduler_pair(db, runtime) if a03_configured and has_wakes else None
         for decision_id, in _unreserved_project_demands(db, has_wakes, through=through,
-                                                       project_only=registration.project_only):
+                                                       project_only=registration.project_only,
+                                                       cleared_a03_pair=a03_pair):
             demand = journal._read_decision_demand(db, decision_id)
             if demand.obligation_key in unresolved or not launch_eligible(demand):
                 continue
@@ -18381,6 +18632,17 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
                      "A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED")
             previous = existing.get("successor_executor")
             expected_previous = selection.get("expected_successor_sha256")
+            predecessor = a03_successor.get("cleared_predecessor")
+            if "continue_cleared_a03" in selection:
+                _require(type(predecessor) is dict and type(previous) is dict
+                         and _A03ClearedPredecessor(**predecessor).selector == selection["continue_cleared_a03"],
+                         "A03_CLEARED_PREDECESSOR_INVALID")
+                expected_previous = predecessor["previous_executor_sha256"]
+                _require(previous == a03_successor or previous.get("cleared_predecessor") is None,
+                         "A03_CLEARED_PREDECESSOR_CONFLICT")
+            else:
+                _require(predecessor is None and (previous is None or previous.get("cleared_predecessor") is None),
+                         "A03_CLEARED_PREDECESSOR_CONFLICT")
             # An unchanged successor is only passed here after protected Run
             # approval recovery or verification of the exact current digest.
             _require(previous == a03_successor or (
@@ -21371,6 +21633,8 @@ def _compose_training_owner_from_protected_pins(chrome: _SupervisorChrome, repos
             room_scope = cdp_doorbell.TrainingRoomTurnScope(
                 evidence.owner_room, chrome._operational_run_sha256, chrome._operational_run_source_sha,
             )
+    _require(pins.get("trust_mode") != "OWNER_LOCAL_TRUE_FLAT" or room_scope is not None,
+             "TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED")
     room_kwargs = {"room_scope": room_scope} if room_scope is not None else {}
     launch = _owner_training_launch(chrome, dot, **room_kwargs)
     custody = chrome._operational_custody
@@ -21379,7 +21643,7 @@ def _compose_training_owner_from_protected_pins(chrome: _SupervisorChrome, repos
     directory = runtime.path.parent
     enrollment = TrainingOwnerEnrollment(pins["owner_principal"], directory / "training-v2-owner.allowed_signers",
         pins["owner_policy_sha256"], executable, pins["verifier_sha256"], pins["grader_principal"],
-        pins["grader_policy_sha256"])
+        pins["grader_policy_sha256"], pins.get("trust_mode", "ISOLATED_ACCOUNT"))
     grader = TrainingGradeAuthority(pins["grader_principal"], directory / "training-v2-grader.allowed_signers",
         pins["grader_policy_sha256"], executable, pins["verifier_sha256"])
     loaded = load_owner_training_inputs(config=runtime.path, repository_root=repository_root,

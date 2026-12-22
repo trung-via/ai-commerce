@@ -21607,7 +21607,7 @@ def test_a03_observer_rejects_late_and_skips_expired_read(monkeypatch):
     assert seen == [1.]
 
 
-@pytest.mark.parametrize("assumed", [True, False, "retained", "retained_observe"])
+@pytest.mark.parametrize("assumed", [True, False, "retained", "retained_observe", "cleared_successor"])
 def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_issue_ingress, monkeypatch,
                                                                     tmp_path, assumed):
     from datetime import datetime
@@ -21670,7 +21670,7 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
     selection = r.ProjectSelection(r.cdp_doorbell._OWNER_PROJECT_ID)
     anchor = (r.cdp_doorbell.A03OwnerRoomAnchor(
         r.cdp_doorbell._OWNER_DOT_URL_SHA256, "Sentinel_" + "1" * 32, "b" * 64, "c" * 64,
-    ) if assumed in ("retained", "retained_observe") else None)
+    ) if assumed in ("retained", "retained_observe", "cleared_successor") else None)
     policy = r._A03BrainStandingPolicy("d" * 64, None if anchor else "fixture-only",
                                        "2026-12-13T00:00:00Z", grant.source_sha,
                                        reader_mode=A03_OWNER_LOCAL_READER, owner_room=anchor)
@@ -21737,6 +21737,217 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
     from ai_commerce.hostops_v3 import personal as hostops
     research_snapshot = r._observe_a10_research(runtime.raw[r._PRODUCTION_RESEARCH_CONFIG], grant.job_id)
     assert research_snapshot["status"] == ("REGISTERED" if assumed else "RESULT_VERIFIED")
+    if assumed == "cleared_successor":
+        from contextlib import nullcontext
+        cursor = {"scope": "e" * 64, "page": 1, "offset": 0}
+        with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
+            txn.write_standing_cursor(cursor, clear_approval=1001)
+            clear = r._saved_standing_cursor(txn.connection)["clear"]
+            selector = dict(request_sha256=task.request_sha256, decision_id=demand.decision_id,
+                            packet_id=packet.packet_id, reservation_id=bound.expected.reservation_id,
+                            clear_through=clear["through"], clear_approval_comment_id=clear["approval_comment_id"])
+            old, rowid, record_sha = r._a03_cleared_predecessor_row(
+                txn.connection, runtime, policy, a10_sha, task, selector)
+            assert old == demand and record_sha == r.bytes_digest(saved.record().encode())
+            for forged in ({"reservation_id": "f" * 64}, {"clear_approval_comment_id": 1000},
+                           {"clear_through": clear["through"] + 1}, {"packet_id": "f" * 64}):
+                with pytest.raises(r.RuntimeHold, match="A03_CLEARED_PREDECESSOR_UNVERIFIED"):
+                    r._a03_cleared_predecessor_row(txn.connection, runtime, policy, a10_sha, task,
+                                                   selector | forged)
+            with closing(sqlite3.connect(":memory:")) as clone:
+                clone.deserialize(txn.connection.serialize())
+                early = replace(saved, opening=False, browser=None, document=None, cdp_target_id=None,
+                                cdp_context_id=None, cdp_frame_id=None, cdp_loader_id=None)
+                clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                              (early.record(), demand.decision_id))
+                assert r._a03_cleared_predecessor_row(clone, runtime, policy, a10_sha, task, selector)[0] == old
+                for changes in ({"native_staging": True},
+                                {"payload_sha256": "f" * 64},
+                                {"phase": "SEND_RESERVED", "native_staging": True, "delivery_reason": None},
+                                {"delivery_reason": ("UNKNOWN_EFFECT", "PROJECT_USER_TURN_UNVERIFIED")}):
+                    other = replace(saved, **changes)
+                    clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                  (other.record(), demand.decision_id))
+                    with pytest.raises(r.RuntimeHold):
+                        r._a03_cleared_predecessor_row(clone, runtime, policy, a10_sha, task, selector)
+            assert r._unreserved_project_demands(txn.connection, True, through=clear["through"],
+                                                 project_only=True).fetchall() == []
+
+        origin = dict(owner_room=asdict(anchor), source_sha=grant.source_sha,
+                      request_not_before=policy.request_not_before, reader_mode=A03_OWNER_LOCAL_READER)
+        old_executor = dict(origin_policy_sha256=r.digest(origin), a10_request_sha256=a10_sha,
+                            executor_source_sha="c" * 40, executor_source_digest="d" * 64,
+                            executor_run_instance="11111111-1111-1111-1111-111111111111",
+                            room_anchor_sha256=anchor.commitment)
+        prior_policy = dict(origin, successor_executor=old_executor)
+        runtime.raw[r._PRODUCTION_A03_BRAIN_CONFIG] = prior_policy
+        policy = replace(policy, successor_executor=r._A03SuccessorExecutor(**old_executor))
+        run = dict(source_sha="e" * 40, source_digest="f" * 64,
+                   instance="22222222-2222-2222-2222-222222222222")
+        with monkeypatch.context() as guard:
+            # Actual SQLite/sidecar reads and owner approval binding; only the
+            # unrelated fixture ACL guard is synthetic (native ACL tests remain separate).
+            guard.setattr(r, "_a03_production_rollback_db", lambda _: nullcontext())
+            guard.setattr(r, "_a03_reader_rollback_db", lambda *_: nullcontext())
+            for wrong_selector, wrong_comment in ((selector | {"clear_approval_comment_id": 1000}, 1002),
+                                                   (selector, 1001)):
+                with pytest.raises((r.RuntimeHold, hostops.Denied)):
+                    hostops._a03_successor_from_protected_run(
+                        r, runtime, a10_sha, run, cleared_selector=wrong_selector,
+                        approval_sha256="9"*64, approval_comment_id=wrong_comment)
+            # A reference left by any old owner-side return blocks a new attempt.
+            owner_ref = CreativeSidecarStore(CreativeStore(prod / "creative"))._path(
+                "brain-turn-by-request", task.request_sha256)
+            owner_ref.parent.mkdir(parents=True, exist_ok=True)
+            owner_ref.write_bytes(b"synthetic retained return reference")
+            with pytest.raises(r.RuntimeHold, match="A03_CLEARED_PREDECESSOR_POSSIBLE_EFFECT"):
+                hostops._a03_successor_from_protected_run(
+                    r, runtime, a10_sha, run, cleared_selector=selector,
+                    approval_sha256="9"*64, approval_comment_id=1002)
+            owner_ref.unlink()
+            selected = hostops._a03_successor_from_protected_run(
+                r, runtime, a10_sha, run, cleared_selector=selector,
+                approval_sha256="9"*64, approval_comment_id=1002)
+            assert selected["cleared_predecessor"]["previous_executor_sha256"] == r.digest(old_executor)
+            assert selected["cleared_predecessor"]["record_sha256"] == record_sha
+            params = {r._PRODUCTION_A03_BRAIN_CONFIG: dict(
+                repository_id=r._HOSTOPS_REPOSITORY_ID, owner_id=r._HOSTOPS_OWNER_ID,
+                bind_successor_a10_request_sha256=a10_sha, continue_cleared_a03=selector)}
+            assert r._project_issue_config_selection(params, "INVALID_PARAMETERS")[1]["continue_cleared_a03"] == selector
+            current_policy = dict(origin, successor_executor=selected)
+            assert r._a03_protected_policy_reload(prior_policy, current_policy,
+                attested_successor_run=(run["source_sha"], run["source_digest"], run["instance"]))
+            assert not r._a03_protected_policy_reload(prior_policy, current_policy, attested_successor_run=None)
+            runtime.raw[r._PRODUCTION_A03_BRAIN_CONFIG] = current_policy
+            policy = replace(policy, successor_executor=r._A03SuccessorExecutor(**selected))
+            for forged_run, forged_approval, forged_comment in (
+                    (run, "8"*64, 1003),
+                    (dict(run, instance="33333333-3333-3333-3333-333333333333"), "9"*64, 1002)):
+                with pytest.raises(hostops.Denied, match="A03_CLEARED_PREDECESSOR_CONFLICT"):
+                    hostops._a03_successor_from_protected_run(
+                        r, runtime, a10_sha, forged_run, cleared_selector=selector,
+                        approval_sha256=forged_approval, approval_comment_id=forged_comment, allow_exact_recovery=True)
+
+            production_before = (prod / "production.sqlite").read_bytes()
+            with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+                old, new, found = r._a03_cleared_successor_pair(txn.connection, runtime, policy, a10_sha, task)
+                assert not found and old == demand
+                # Existing source/execution and old frozen packet/reservation stay untouched.
+                for _ in range(2):
+                    assert r._admit_project_a03_brain_source(txn, data, f.registration,
+                        a10_request_sha256=a10_sha, task=task, policy=policy, runtime=runtime) == new
+                assert new.execution_id == old.execution_id and new.coverage == old.coverage
+                assert new.obligation_key == old.obligation_key and new.decision_id != old.decision_id
+                assert len(new.revision) <= 256
+                assert txn.connection.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (2,)
+                assert txn.connection.execute("SELECT COUNT(*) FROM execution_requests").fetchone() == (1,)
+                assert txn.connection.execute("SELECT COUNT(*) FROM execution_source_events").fetchone() == (1,)
+                assert txn.connection.execute("SELECT record FROM project_wakes WHERE decision_id=?",
+                                               (old.decision_id,)).fetchone() == (saved.record(),)
+                assert r._project_packet(txn, old) is None
+                new_packet = r._project_packet(txn, new)
+                assert new_packet is not None and new_packet.packet_id != packet.packet_id
+                successor_bound = r._project_a03_brain_request(txn, runtime, new_packet)
+                assert successor_bound.expected.reservation_id != bound.expected.reservation_id
+                assert successor_bound.expected.request_sha256 == bound.expected.request_sha256
+                assert r._unreserved_project_demands(txn.connection, True, through=clear["through"],
+                                                     project_only=True).fetchall() == []
+                pair = r._a03_cleared_scheduler_pair(txn.connection, runtime)
+                assert pair == (old.decision_id, new.decision_id)
+                assert r._unreserved_project_demands(txn.connection, True, through=clear["through"],
+                    project_only=True, cleared_a03_pair=pair).fetchall() == [(new.decision_id,)]
+                with closing(sqlite3.connect(":memory:")) as clone:
+                    clone.deserialize(txn.connection.serialize())
+                    clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                  (replace(saved, native_staging=True).record(), old.decision_id))
+                    assert r._unreserved_project_demands(clone, True, through=clear["through"],
+                        project_only=True, cleared_a03_pair=pair).fetchall() == []
+                    # The SQL exception also refuses an unrelated generic
+                    # obligation even if a mistaken pair is supplied.
+                    generic_old, generic_new, generic_key = "1"*64, "2"*64, "3"*64
+                    contract = json.dumps({"classification": "DECISION_NEEDED", "obligation": r._PROJECT_EF02_OBLIGATION})
+                    clone.execute("INSERT INTO decision_demands VALUES (?,?,?)", (generic_old, generic_key, contract))
+                    generic_through, = clone.execute("SELECT rowid FROM decision_demands WHERE decision_id=?",
+                                                     (generic_old,)).fetchone()
+                    clone.execute("INSERT INTO project_wakes VALUES (?,?,?,?)",
+                                  (generic_old, "4"*64, None, saved.record()))
+                    clone.execute("INSERT INTO decision_demands VALUES (?,?,?)", (generic_new, generic_key, contract))
+                    assert (generic_new,) not in r._unreserved_project_demands(
+                        clone, True, through=generic_through, project_only=True,
+                        cleared_a03_pair=(generic_old, generic_new)).fetchall()
+            tables = {"execution_requests", "execution_source_events", "source_identities", "events",
+                      "decision_demands", "project_wakes", "continuity_packets"}
+            with f.journal._registered_snapshot(f.registration, f.owner) as (db, *_):
+                high, = db.execute("SELECT MAX(rowid) FROM decision_demands").fetchone()
+                watermark = {"watermark_verified": True, "clear_through": clear["through"],
+                             "clear_approval_comment_id": clear["approval_comment_id"], "demand_high_watermark": high}
+                observed = r._observe_a03_research(db, runtime, research_snapshot, tables, watermark)
+                assert observed["phase"] == "NO_RESERVATION" and observed["decision_id"] == new.decision_id
+                assert observed["predecessor"]["decision_id"] == old.decision_id
+                assert observed["predecessor"]["reservation_id"] == selector["reservation_id"]
+                assert hostops._valid_a03_research_snapshot(hostops._wake_a03_public_projection(observed), registered=True)
+            with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
+                virgin = r._ProjectReservation(
+                    selection, "PRE_SEND", payload_sha256=successor_bound.payload_sha256,
+                    dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+                    a03_room_anchor_sha256=anchor.commitment, a03_native_run_sha256="a"*64)
+                r._write_project_wake(txn, new_packet, virgin, start=True)
+                assert r._admit_project_a03_brain_source(txn, data, f.registration,
+                    a10_request_sha256=a10_sha, task=task, policy=policy, runtime=runtime) == new
+                assert r._unreserved_project_demands(txn.connection, True, through=clear["through"],
+                    project_only=True, cleared_a03_pair=pair).fetchall() == []
+                # Exercise the new reservation's actual immutable R2/R3 readback
+                # with an explicitly synthetic original owner-room observation.
+                current = virgin
+                user_ref = "Sentinel_" + "6"*32
+                for transition in (
+                    {"opening": True, "browser": browser},
+                    {"cdp_target_id": "7"*32, "cdp_context_id": "8"*32},
+                    {"document": "9"*64, "cdp_frame_id": "9"*32, "cdp_loader_id": "a"*32},
+                    {"native_staging": True}, {"phase": "SEND_RESERVED"},
+                    {"user_turn_ref": user_ref},
+                ):
+                    current = replace(current, **transition)
+                    r._write_project_wake(txn, new_packet, current)
+                payload = make()
+                payload.update(request_sha256=successor_bound.expected.request_sha256,
+                               reservation_id=successor_bound.expected.reservation_id,
+                               correlation_id=successor_bound.expected.correlation_id)
+                for concept in payload["r2"]["explore"]:
+                    concept["source_refs"] = []
+                payload["r3"]["evidence_refs"] = []
+                raw = wire(payload)
+                witness = r.cdp_doorbell.A03BrainDotObservation(
+                    successor_bound.expected, raw, r.bytes_digest(raw), current.payload_sha256,
+                    current.dot_target_sha256, None, current.document, current.document,
+                    user_ref, "Sentinel_" + "7"*32, True, user_ref, False, anchor.commitment)
+                monkeypatch.setitem(r.cdp_doorbell._ISSUED_A03_BRAIN_DOT_OBSERVATIONS, id(witness), witness)
+                package = r._settle_project_a03_brain_turn(txn, runtime, new_packet, current,
+                                                          observation=witness, revalidate_room=lambda: None)
+                assert package.status == "R2_R3_BRAIN_OUTPUT_VERIFIED"
+                assert package.a04_readiness == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED"
+                assert r._read_pinned_a03_turn(txn, new_packet).phase == "UI_TURN_OBSERVED"
+                # A later Human clear remains authoritative, even with the old binding.
+                txn.write_standing_cursor(cursor, clear_approval=1004)
+                latest = r._saved_standing_cursor(txn.connection)["clear"]
+                assert latest["through"] > clear["through"]
+                assert r._a03_cleared_scheduler_pair(txn.connection, runtime) is None
+                with pytest.raises(r.RuntimeHold, match="A03_CLEARED_PREDECESSOR_UNVERIFIED"):
+                    r._admit_project_a03_brain_source(txn, data, f.registration,
+                        a10_request_sha256=a10_sha, task=task, policy=policy, runtime=runtime)
+                assert txn.connection.execute("SELECT COUNT(*) FROM decision_demands").fetchone() == (2,)
+                assert txn.connection.execute("SELECT record FROM project_wakes WHERE decision_id=?",
+                                               (old.decision_id,)).fetchone() == (saved.record(),)
+            with f.journal._registered_snapshot(f.registration, f.owner) as (db, *_):
+                watermark = {"watermark_verified": True, "clear_through": latest["through"],
+                             "clear_approval_comment_id": latest["approval_comment_id"],
+                             "demand_high_watermark": latest["through"]}
+                final = r._observe_a03_research(db, runtime, research_snapshot, tables, watermark)
+                assert final["predecessor"]["decision_id"] == old.decision_id
+                assert final["phase"] == "UI_TURN_OBSERVED" and final["package"] == "VERIFIED"
+                assert final["package_sha256"] == package.package_sha256 and final["cleared"] == "CLEARED"
+            assert (prod / "production.sqlite").read_bytes() == production_before
+        return
     before = (f.journal.path.read_bytes(), (prod / "production.sqlite").read_bytes())
     tables = {"execution_requests", "execution_source_events", "source_identities", "events",
               "decision_demands", "project_wakes", "continuity_packets"}
@@ -22646,6 +22857,41 @@ def test_a03_owner_policy_payload_preserves_existing_config_and_revokes(flat05, 
                                        repository_root=i["root"], owner_room_source_sha="9" * 40)
     params[r._PRODUCTION_A03_BRAIN_CONFIG]["enable"] = False
     assert r._project_issue_config_payload(room, enabled_room, params, later, config_path=i["config_path"], repository_root=i["root"]) == (raw, ())
+    origin = room[r._PRODUCTION_A03_BRAIN_CONFIG]
+    old_executor = dict(origin_policy_sha256=r.digest(origin), a10_request_sha256="1"*64,
+                        executor_source_sha="b"*40, executor_source_digest="2"*64,
+                        executor_run_instance="22222222-2222-2222-2222-222222222222",
+                        room_anchor_sha256=anchor.commitment)
+    old_params = {r._PRODUCTION_A03_BRAIN_CONFIG: dict(
+        repository_id=r._HOSTOPS_REPOSITORY_ID, owner_id=r._HOSTOPS_OWNER_ID,
+        bind_successor_a10_request_sha256="1"*64)}
+    old_bytes, _ = r._project_issue_config_payload(room, enabled_room, old_params, later,
+        config_path=i["config_path"], repository_root=i["root"], a03_successor=old_executor)
+    old_raw = json.loads(old_bytes.decode("utf-8-sig"))
+    selector = dict(request_sha256="3"*64, decision_id="4"*64, packet_id="5"*64,
+                    reservation_id="6"*64, clear_through=8, clear_approval_comment_id=100)
+    next_binding = dict(selector, demand_rowid=7, record_sha256="7"*64, approval_sha256="8"*64,
+                        previous_executor_sha256=r.digest(old_executor))
+    new_executor = dict(old_executor, executor_source_sha="c"*40, executor_source_digest="9"*64,
+                        executor_run_instance="33333333-3333-3333-3333-333333333333",
+                        cleared_predecessor=next_binding)
+    new_params = {r._PRODUCTION_A03_BRAIN_CONFIG: dict(
+        old_params[r._PRODUCTION_A03_BRAIN_CONFIG], continue_cleared_a03=selector)}
+    new_bytes, _ = r._project_issue_config_payload(old_raw, old_bytes, new_params, later,
+        config_path=i["config_path"], repository_root=i["root"], a03_successor=new_executor)
+    new_raw = json.loads(new_bytes.decode("utf-8-sig"))
+    assert new_raw == dict(old_raw, **{r._PRODUCTION_A03_BRAIN_CONFIG: dict(origin, successor_executor=new_executor)})
+    assert new_bytes.startswith(bom)
+    assert r._project_issue_config_payload(new_raw, new_bytes, new_params, later,
+        config_path=i["config_path"], repository_root=i["root"], a03_successor=new_executor) == (new_bytes, ())
+    for invalid in (dict(new_executor, cleared_predecessor=dict(next_binding, reservation_id="a"*64)),
+                    dict(new_executor, cleared_predecessor=dict(next_binding, previous_executor_sha256="a"*64))):
+        with pytest.raises(r.RuntimeHold):
+            r._project_issue_config_payload(old_raw, old_bytes, new_params, later,
+                config_path=i["config_path"], repository_root=i["root"], a03_successor=invalid)
+    with pytest.raises(r.RuntimeHold):
+        r._project_issue_config_payload(new_raw, new_bytes, old_params, later,
+            config_path=i["config_path"], repository_root=i["root"], a03_successor=old_executor)
     assert not Path(base["journal"]).exists()
 
 

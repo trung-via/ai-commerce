@@ -382,6 +382,9 @@ class _DirectionalSlot:
             check((held.st_size, held.st_mtime_ns, held.st_ctime_ns) ==
                   (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns))
 
+    def _stage_handle(self, stage):
+        return _new_stage(stage, writer=self._writer, reader=self._reader)
+
     def publish_new(self, data):
         """Writer only, stage and rename no replace, never clean up ambiguity."""
         from .training_publication import _rename_held_stage_no_replace
@@ -395,7 +398,7 @@ class _DirectionalSlot:
                 check(index < 24 and entry.name != self._final.name
                       and not entry.name.startswith(self._final.name + "."))
         stage = self._final.with_name(self._final.name + "." + token_hex(16) + ".part")
-        handle, close = _new_stage(stage, writer=self._writer, reader=self._reader)
+        handle, close = self._stage_handle(stage)
         with _stream(handle, close, write=True) as stream:
             opened = os.fstat(stream.fileno())
             self._same(stage, opened, stream, handle)
@@ -411,3 +414,72 @@ class _DirectionalSlot:
             check(stream.read(len(data) + 1) == data)
         self._guard()
         return sha256(data).hexdigest()
+
+
+# Owner-local storage deliberately does not claim directional account isolation.
+# Fixed names, exact current owner custody and the same native no-replace
+# publication primitive protect against accidental/stale writes. A process
+# with the owner's SID can access both logical roles outside this protocol.
+_LOCAL_DIRECTORY = "training-v2-operator"
+
+
+class _OwnerLocalSlot(_DirectionalSlot):
+    def __init__(self, final, owner, token, guard, *, may_publish):
+        super().__init__(final, owner, owner, token, guard)
+        check(type(may_publish) is bool)
+        self._may_publish = may_publish
+
+    def publish_new(self, data):
+        check(self._may_publish)  # logical role guard, not OS isolation
+        return super().publish_new(data)
+
+    def _same(self, path, opened, stream, handle):
+        from ai_commerce.wakehub_runtime.runner import _private_identity
+        self._guard()
+        named, held = path.lstat(), os.fstat(stream.fileno())
+        check(_regular(named) and _regular(held)
+              and os.path.samestat(opened, named) and os.path.samestat(opened, held)
+              and _private_identity(path) == self._writer)
+
+    def _stage_handle(self, stage):
+        return _windows_handle(stage, os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                               new_file_owner_sid=self._writer, rename_stage=True)
+
+
+@contextmanager
+def hold_operator_slot(*, trust_mode, config, repository_root, role, run_sha256,
+                       owner_sid, grader_sid, direction, slot, revalidate):
+    """One protected mode-selection boundary; never choose mode from a wire record."""
+    from pathlib import Path
+    from .training_admission import ISOLATED_ACCOUNT, OWNER_LOCAL_TRUE_FLAT
+    from ai_commerce.wakehub_runtime.runner import _private_access, _private_identity
+    if trust_mode == ISOLATED_ACCOUNT:
+        with hold_directional_slot(run_sha256=run_sha256, owner_sid=owner_sid,
+                                   grader_sid=grader_sid, direction=direction, slot=slot,
+                                   revalidate=revalidate) as exchange:
+            yield exchange
+        return
+    check(trust_mode == OWNER_LOCAL_TRUE_FLAT and os.name == "nt"
+          and hx(run_sha256) and owner_sid == grader_sid and _SID.fullmatch(owner_sid)
+          and role in ("owner", "grader") and (direction, slot) in _NAMES
+          and isinstance(config, Path) and config.is_absolute()
+          and config.parts[-3:] == ("AI-Commerce", "WakeHub", "runtime-config.json")
+          and isinstance(repository_root, Path) and repository_root.is_absolute()
+          and callable(revalidate))
+    path = config.parent / _LOCAL_DIRECTORY / _NAMES[(direction, slot)]
+    token = (owner_sid, False)
+    def guard():
+        revalidate()
+        check(windows_identity() == token and _private_identity(config) == owner_sid
+              and _private_identity(path.parent) == owner_sid
+              and path.parent.resolve(strict=True) == path.parent)
+        revalidate()
+    with _private_access(path, repository_root) as (owner, _):
+        check(owner == owner_sid)
+        guard()
+        exchange = _OwnerLocalSlot(path, owner_sid, token, guard, may_publish=direction == role)
+        try:
+            yield exchange
+            guard()
+        finally:
+            exchange._closed = True

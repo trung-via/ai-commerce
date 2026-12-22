@@ -16,10 +16,10 @@ from secrets import token_hex
 import time
 
 from ai_commerce.hostops_v3.contract import canonical, decode
-from ai_commerce.learning.training_admission import TrainingLaunchBinding, TrainingOwnerEnrollment
+from ai_commerce.learning.training_admission import (TrainingLaunchBinding, TrainingOwnerEnrollment, ISOLATED_ACCOUNT, OWNER_LOCAL_TRUE_FLAT)
 from ai_commerce.learning.training_grade import TrainingGradeAuthority
-from ai_commerce.learning.training_operator_exchange import hold_directional_slot, provision_fixed_pilot_directories
-from ai_commerce.learning.training_operator_native import installed_local_grader_sid
+from ai_commerce.learning.training_operator_exchange import (hold_directional_slot, provision_fixed_pilot_directories, hold_operator_slot, _LOCAL_DIRECTORY)
+from ai_commerce.learning.training_operator_native import installed_local_grader_sid, hold_grader_process
 from ai_commerce.learning.training_operator_protocol import (
     OperatorChallenge, GraderProcess, challenge_body, check, ready_body, start_body, verify_operator_start,
     _READY, _verify,
@@ -127,25 +127,40 @@ def _current_attended_owner(bootstrap):
     guard()
 
 
-def _scope_from_pinned_bytes(data, launch, run_sha, now):
+def _scope_from_pinned_bytes(data, launch, run_sha, now, trust_mode=ISOLATED_ACCOUNT):
     values = decode(data, _MAX)
     scope = OperatorChallenge(launch, run_sha, values["plan_sha256"], values["paused_sha256"],
                               tuple(values["manifests"]), values["grant_sha256"], values["grader_sid"],
-                              values["nonce"], values["issued_at"], values["expires_at"])
+                              values["nonce"], values["issued_at"], values["expires_at"], trust_mode)
     check(data == canonical(challenge_body(scope, now)))
     return scope
 
 
+def _grader_sid(launch, trust_mode):
+    if trust_mode == OWNER_LOCAL_TRUE_FLAT:
+        check(launch.owner_room is not None)
+        return launch.windows_sid
+    check(trust_mode == ISOLATED_ACCOUNT)
+    return installed_local_grader_sid(require_standard=True)
+
+
+def _owner_slot(config, trust_mode, **kwargs):
+    if trust_mode == ISOLATED_ACCOUNT:
+        return hold_directional_slot(**kwargs)
+    return hold_operator_slot(trust_mode=trust_mode, config=config,
+        repository_root=runner._CODE_ROOT, role="owner", **kwargs)
+
+
 def _stage_owner_room_challenge(launch, loaded, *, now, revalidate, prepare_paused,
-                                enrollment_material=None):
+                                enrollment_material=None, config=None, trust_mode=ISOLATED_ACCOUNT):
     """One fixed pilot: exact signed grant first, immutable challenge last."""
     check(launch.owner_room is not None)
-    room, grader_sid = launch.owner_room, installed_local_grader_sid(require_standard=True)
+    room, grader_sid = launch.owner_room, _grader_sid(launch, trust_mode)
     args = dict(run_sha256=room.native_run_sha256, owner_sid=launch.windows_sid,
                 grader_sid=grader_sid, revalidate=revalidate)
     with ExitStack() as held:
         def slot(direction, name):
-            return held.enter_context(hold_directional_slot(direction=direction, slot=name, **args))
+            return held.enter_context(_owner_slot(config, trust_mode, direction=direction, slot=name, **args))
         grant_slot, challenge_slot = slot("owner", "admission"), slot("owner", "challenge")
         enrollment_slot = slot("owner", "enrollment") if enrollment_material is not None else None
         future = (grant_slot, challenge_slot, slot("owner", "start"), slot("grader", "ready"),
@@ -167,10 +182,10 @@ def _stage_owner_room_challenge(launch, loaded, *, now, revalidate, prepare_paus
         paused = prepare_paused()  # already guarded by exact independently signed admission
         scope = OperatorChallenge(launch, room.native_run_sha256, loaded.plan_sha256, paused,
                                   loaded.manifests, sha256(loaded.grant).hexdigest(),
-                                  grader_sid, token_hex(32), when, deadline)
+                                  grader_sid, token_hex(32), when, deadline, trust_mode)
         raw = canonical(challenge_body(scope, now()))
         revalidate()
-        check(installed_local_grader_sid(require_standard=True)==grader_sid)
+        check(_grader_sid(launch, trust_mode)==grader_sid)
         grant_slot.publish_new(loaded.grant)
         extra = ()
         if enrollment_slot is not None:
@@ -317,7 +332,7 @@ def attended_owner_command(bootstrap, action: str, *, release_files=None) -> byt
         exe = _windows_system_directory() / "OpenSSH" / "ssh-keygen.exe"
         owner = TrainingOwnerEnrollment(pins["owner_principal"], config.with_name("training-v2-owner.allowed_signers"),
             pins["owner_policy_sha256"], exe, pins["verifier_sha256"], pins["grader_principal"],
-            pins["grader_policy_sha256"])
+            pins["grader_policy_sha256"], pins.get("trust_mode", ISOLATED_ACCOUNT))
         grader = TrainingGradeAuthority(pins["grader_principal"], config.with_name("training-v2-grader.allowed_signers"),
                                         pins["grader_policy_sha256"], exe, pins["verifier_sha256"])
         loaded = load_owner_training_inputs(config=config, repository_root=runner._CODE_ROOT, launch=launch,
@@ -342,6 +357,18 @@ def attended_owner_command(bootstrap, action: str, *, release_files=None) -> byt
                 check(exact == loaded)
                 native_guard()
 
+            if owner.trust_mode == OWNER_LOCAL_TRUE_FLAT:
+                from ai_commerce.remote.chrome_acquisition import _create_wakehub_private_directory
+                # Prove immutable public policy and rubric before creating the virgin directory.
+                from .training_objective_grader import _rubric
+                check(runner._prove_training_owner_setup_files(pins,config,runner._CODE_ROOT) == pins)
+                for i, offer in enumerate(loaded.plan.offers,1):
+                    oracle = _owned_bytes(config.with_name(f"training-v2-oracle-{i}.json"),
+                                          runner._CODE_ROOT,launch.windows_sid,32768)
+                    _rubric(oracle,offer.case_sha256,offer.rubric_sha256)
+                verified_guard()
+                _create_wakehub_private_directory(config.parent/_LOCAL_DIRECTORY, launch.windows_sid, verified_guard)
+
             def prepare_paused():
                 _prepare_owner_receipt_directories(config,launch,loaded,verified_guard)
                 return initialize_owner_training_paused(
@@ -351,9 +378,10 @@ def attended_owner_command(bootstrap, action: str, *, release_files=None) -> byt
 
             paused, challenge = _stage_owner_room_challenge(
                 launch, loaded, now=now, revalidate=verified_guard, prepare_paused=prepare_paused,
-                enrollment_material=lambda grader_sid: _public_grader_enrollment(
-                    bootstrap, launch, loaded, owner_session=owner_session, grader_sid=grader_sid, config=config,
-                ),
+                config=config, trust_mode=owner.trust_mode,
+                enrollment_material=None if owner.trust_mode == OWNER_LOCAL_TRUE_FLAT else (
+                    lambda grader_sid: _public_grader_enrollment(bootstrap, launch, loaded,
+                        owner_session=owner_session, grader_sid=grader_sid, config=config)),
             )
             return canonical({"status":"PAUSED", "paused_sha256":paused,
                               "challenge_sha256":challenge}) + b"\n"
@@ -362,14 +390,14 @@ def attended_owner_command(bootstrap, action: str, *, release_files=None) -> byt
             return _owned_bytes(config.with_name(name), runner._CODE_ROOT, launch.windows_sid, limit)
 
         check(launch.owner_room is not None)
-        args = dict(run_sha256=run_sha, owner_sid=launch.windows_sid, grader_sid=installed_local_grader_sid(),
+        args = dict(run_sha256=run_sha, owner_sid=launch.windows_sid, grader_sid=_grader_sid(launch,owner.trust_mode),
                     revalidate=native_guard)
         with ExitStack() as held:
             def slot(direction, name):
-                return held.enter_context(hold_directional_slot(direction=direction, slot=name, **args))
+                return held.enter_context(_owner_slot(config, owner.trust_mode, direction=direction, slot=name, **args))
             challenge_slot = slot("owner", "challenge")
             raw = held.enter_context(challenge_slot.read(_MAX))
-            scope = _scope_from_pinned_bytes(raw, launch, run_sha, now())
+            scope = _scope_from_pinned_bytes(raw, launch, run_sha, now(), owner.trust_mode)
             check(scope.plan_sha256 == loaded.plan_sha256 and scope.manifests == loaded.manifests
                   and scope.grant_sha256 == sha256(loaded.grant).hexdigest()
                   and scope.grader_sid == args["grader_sid"])
@@ -407,7 +435,7 @@ def attended_owner_command(bootstrap, action: str, *, release_files=None) -> byt
                   owner=owner, grader=grader, observed_grader=process, owner_session=owner_session,
                   revalidate=guard, now=now).scope == scope)
             guard()
-            check(installed_local_grader_sid(require_standard=True)==scope.grader_sid)
+            check(_grader_sid(launch,owner.trust_mode)==scope.grader_sid)
             slot("owner", "start").publish_new(start)
             native_guard()
             return canonical({"status":"OWNER_START_STAGED", "start_sha256":sha256(start).hexdigest()})
@@ -424,24 +452,25 @@ def observe_incumbent_signed_start(chrome, room_scope, launch, loaded, *, allow_
     owner_session = context[0][1]
     config = chrome.runtime.path
     now = lambda: int(time.time())
-    grader_sid = installed_local_grader_sid(require_standard=True)
+    trust_mode = loaded.enrollment.trust_mode
+    grader_sid = _grader_sid(launch, trust_mode)
 
     def revalidate():
         check(chrome._operational_custody is custody and chrome.sender.project_context == context
-              and not chrome.stop() and installed_local_grader_sid() == grader_sid
+              and not chrome.stop() and _grader_sid(launch, trust_mode) == grader_sid
               and runner._owner_training_launch(chrome, launch.dot_target_sha256, room_scope=room_scope) == launch)
         custody()
 
     args = dict(run_sha256=run, owner_sid=launch.windows_sid, grader_sid=grader_sid, revalidate=revalidate)
     with ExitStack() as held:
         def read(direction, name):
-            slot = held.enter_context(hold_directional_slot(direction=direction, slot=name, **args))
+            slot = held.enter_context(_owner_slot(config, trust_mode, direction=direction, slot=name, **args))
             return held.enter_context(slot.read(_MAX))
         raw, grant = read("owner", "challenge"), read("owner", "admission")
         ready, start = read("grader", "ready"), read("owner", "start")
         if None in (raw, grant, ready, start):
             return None
-        scope = _scope_from_pinned_bytes(raw, launch, run, now())
+        scope = _scope_from_pinned_bytes(raw, launch, run, now(), trust_mode)
         check(grant == loaded.grant and scope.plan_sha256 == loaded.plan_sha256
               and scope.manifests == loaded.manifests and scope.grader_sid == grader_sid)
         process_claim = GraderProcess(**decode(ready, _MAX)["body"]["process"], elevated=False)
@@ -457,9 +486,19 @@ def observe_incumbent_signed_start(chrome, room_scope, launch, loaded, *, allow_
         if not allow_start:
             return None
 
+        # Real process proof before first CAS only. Signed provenance can
+        # survive the grader exiting normally after its second response.
+        if trust_mode == OWNER_LOCAL_TRUE_FLAT:
+            image = Path(sys._base_executable).with_name("python.exe")
+            process_guard = held.enter_context(hold_grader_process(process_claim, image=image,
+                owner_sid=launch.windows_sid, owner_session=owner_session, owner_local=True))
+        else:
+            process_guard = lambda: None
+
         def pristine_paused():
+            process_guard()
             revalidate()
-            check(installed_local_grader_sid(require_standard=True)==grader_sid)
+            check(_grader_sid(launch, trust_mode)==grader_sid)
             paused = _owned_bytes(config.with_name("training-v2.sqlite3"), runner._CODE_ROOT,
                                   launch.windows_sid, 1024 * 1024)
             check(sha256(paused).hexdigest() == scope.paused_sha256)
@@ -516,14 +555,14 @@ def feed_incumbent_room_grade(chrome, room_scope, launch, loaded, operator, obse
 
     args = dict(run_sha256=operator.scope.run_sha256, owner_sid=launch.windows_sid,
                 grader_sid=operator.scope.grader_sid, revalidate=guard)
-    with hold_directional_slot(direction="owner", slot=f"request-{index}", **args) as channel:
+    with _owner_slot(chrome.runtime.path, operator.scope.trust_mode, direction="owner", slot=f"request-{index}", **args) as channel:
         with channel.read(65536) as prior:
             check(prior is None or prior == request)
         if prior is None:
             channel.publish_new(request)
         with channel.read(65536) as current:
             check(current == request)
-    with hold_directional_slot(direction="grader", slot=f"response-{index}", **args) as channel:
+    with _owner_slot(chrome.runtime.path, operator.scope.trust_mode, direction="grader", slot=f"response-{index}", **args) as channel:
         with channel.read(_MAX) as signed:
             if signed is None:
                 return "WAIT"

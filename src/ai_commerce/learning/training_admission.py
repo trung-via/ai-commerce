@@ -18,6 +18,9 @@ _NAMESPACE = "training-v2-owner-admission@ai-commerce"
 _SCHEMA = "TrainingNativeOwnerAdmission.v1"
 _ROOM_NAMESPACE = "training-v2-owner-room-admission@ai-commerce"
 _ROOM_SCHEMA = "TrainingNativeOwnerAdmissionRoom.v1"
+OWNER_LOCAL_TRUE_FLAT = "OWNER_LOCAL_TRUE_FLAT"
+ISOLATED_ACCOUNT = "ISOLATED_ACCOUNT"
+_LOCAL_ROOM_SCHEMA = "TrainingNativeOwnerAdmissionRoom.v2"
 
 
 @dataclass(frozen=True, repr=False)
@@ -29,6 +32,7 @@ class TrainingOwnerEnrollment:
     ssh_keygen_sha256: str
     independent_grader_principal: str
     independent_grader_policy_sha256: str
+    trust_mode: str = ISOLATED_ACCOUNT
 
 
 @dataclass(frozen=True, repr=False)
@@ -83,10 +87,15 @@ def prepare_training_admission_body(
                 and 0 <= issued_at <= now < expires_at and expires_at - issued_at <= 3600):
             raise ValueError
         identity = training_identity_fields(launch.account_id, launch.owner_room)
+        if enrollment.trust_mode not in (ISOLATED_ACCOUNT, OWNER_LOCAL_TRUE_FLAT) or (
+                enrollment.trust_mode == OWNER_LOCAL_TRUE_FLAT and launch.owner_room is None):
+            raise ValueError
+        local = enrollment.trust_mode == OWNER_LOCAL_TRUE_FLAT
         return {
-            "schema": _SCHEMA if launch.owner_room is None else _ROOM_SCHEMA, "owner_principal": enrollment.owner_principal,
+            "schema": _LOCAL_ROOM_SCHEMA if local else (_SCHEMA if launch.owner_room is None else _ROOM_SCHEMA), "owner_principal": enrollment.owner_principal,
             "issued_at": issued_at, "expires_at": expires_at,
             "binding": {
+                **({"trust_mode": OWNER_LOCAL_TRUE_FLAT} if local else {}),
                 "source_sha": launch.source_sha, "launch_instance": launch.launch_instance,
                 "windows_sid": launch.windows_sid, **identity,
                 "route_id": "decision-project", "route_generation": launch.route_generation,

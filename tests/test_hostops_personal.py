@@ -3657,6 +3657,14 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             "OBSERVED", pins="PRESENT_VALID", public_policies="VERIFIED", grader_account="STANDARD_VERIFIED"))
         self.assertNotIn(pins["owner_policy_sha256"], json.dumps(result))
         self.assertNotIn(self.SECRET, json.dumps(result))
+        raw[self.runtime._TRAINING_OWNER_SETUP_CONFIG] = dict(pins,schema="TrainingOwnerSetupPins.v2",
+            trust_mode="OWNER_LOCAL_TRUE_FLAT")
+        result, policies, account = collect()
+        account.assert_not_called()
+        self.assertEqual(result, hostops._wake_training_setup_status(
+            "OBSERVED", pins="PRESENT_VALID", public_policies="VERIFIED", grader_account="OWNER_LOCAL_NO_OS_ISOLATION"))
+        self.assertTrue(hostops._valid_wake_training_setup(result))
+        self.assertFalse(hostops._valid_wake_training_setup(dict(result,pins="ABSENT",public_policies="NOT_APPLICABLE")))
         run["source_sha"] = "f" * 40
         raw_run = json.dumps(run)
         result, policies, account = collect()
@@ -9693,6 +9701,12 @@ $out | ConvertTo-Json -Compress
         self.stop_effect.assert_not_called(); self.launch.assert_not_called()
 
     def test_training_owner_pin_publication_is_fixed_verified_and_never_starts(self):
+        self._test_training_owner_pin_publication(False)
+
+    def test_training_owner_local_pin_publication_is_fixed_verified_and_never_starts(self):
+        self._test_training_owner_pin_publication(True)
+
+    def _test_training_owner_pin_publication(self,flat):
         from base64 import b64encode
         from ai_commerce.learning import training_owner_local as local, training_verifier_custody as binary
 
@@ -9709,6 +9723,8 @@ $out | ConvertTo-Json -Compress
         pins = dict(schema="TrainingOwnerSetupPins.v1", owner_principal=owner,
                     owner_policy_sha256=hashlib.sha256(files[names[0]]).hexdigest(), grader_principal=grader,
                     grader_policy_sha256=hashlib.sha256(files[names[1]]).hexdigest(), verifier_sha256="f"*64)
+        if flat:
+            pins.update(schema="TrainingOwnerSetupPins.v2",trust_mode="OWNER_LOCAL_TRUE_FLAT")
         self.issue_params = {runtime._TRAINING_OWNER_SETUP_CONFIG: {
             "repository_id": 1435558901, "owner_id": 301941572, "pins": pins}}
         self.approval["issue"]["body"] = event("write", self.op, self.issue_params)["issue"]["body"]

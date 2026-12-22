@@ -182,7 +182,10 @@ def test_protected_owner_composition_has_no_start_and_no_account_fallback(tmp_pa
         r._compose_training_owner_from_protected_pins(chrome, tmp_path)
     assert calls.count("read") == 1
     runtime.project.account_id = "acct-test"
-    for malformed in (pins | {"path": "not-authorized"}, pins | {"grader_principal": "training-grader-other"},
+    flat = pins | {"schema":"TrainingOwnerSetupPins.v2","trust_mode":"OWNER_LOCAL_TRUE_FLAT"}
+    assert r._training_owner_setup_pins(flat) == flat
+    for malformed in (flat | {"trust_mode":"ISOLATED_ACCOUNT"}, flat | {"schema":"TrainingOwnerSetupPins.v1"},
+                      pins | {"schema":"TrainingOwnerSetupPins.v2"}, pins | {"path": "not-authorized"}, pins | {"grader_principal": "training-grader-other"},
                       pins | {"grader_policy_sha256": pins["owner_policy_sha256"]}):
         with pytest.raises(r.RuntimeHold, match="TRAINING_OWNER_SETUP_PINS_INVALID"):
             r._training_owner_setup_pins(malformed)
