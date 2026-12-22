@@ -59,7 +59,13 @@ class NativeExactDotRunnerTests(TestCase):
                 assert token is doc and cfg["staging"](doc.document,refs)
                 return "DOT_INSERT_STAGED_EXACT"
             async def await_native_button(self, token, refs):
+                if isinstance(fail, str) and fail.startswith("ready:"):
+                    self.native_ready_timeout_code=fail.removeprefix("ready:")
+                    return None
                 return object()
+            async def draft_present(self, token):
+                assert token is doc
+                return True
             async def revalidate_hit(self, token, button, refs):
                 assert token is doc and cfg["sending"](doc.document,refs)
                 return None if fail=="hit" else object()
@@ -126,6 +132,27 @@ class NativeExactDotRunnerTests(TestCase):
         self.assertNotIn("T04_DOT_SURFACE_THREAD=", log.getvalue())
         self.assertEqual((result.status,result.code),("HOLD","PROJECT_SURFACE_UNVERIFIED"))
         self.assertEqual((saved.phase,saved.native_staging,actions),("PRE_SEND",False,["opened","close"]))
+
+    def test_ready_timeout_diagnostic_preserves_pre_send_staging_and_no_click(self):
+        for lane in ("generic", "A10", "A03"):
+            for detail, emitted in (
+                    ("SEND_BUTTON_DISABLED", "SEND_BUTTON_DISABLED"),
+                    ("DOT_SURFACE_INVENTORY_BODY", "DOT_SURFACE_INVENTORY_BODY"),
+                    ("READY", "LATE_READY"),
+                    ("private text", None)):
+                with self.subTest(lane=lane, detail=detail):
+                    log=StringIO()
+                    with redirect_stderr(log):
+                        result,saved,actions=self.run_fixture(lane=lane,fail="ready:"+detail)
+                    self.assertEqual((result.status,result.code),("HOLD","PROJECT_SEND_READY_TIMEOUT"))
+                    self.assertEqual((saved.phase,saved.native_staging,actions),("PRE_SEND",True,["opened"]))
+                    self.assertIn("T07_SEND_ENABLED=UNKNOWN",log.getvalue())
+                    self.assertIn("T08_CLICK_CALL=UNKNOWN",log.getvalue())
+                    self.assertNotIn("private text",log.getvalue())
+                    if emitted is None:
+                        self.assertNotIn("T07_DOT_READY_TIMEOUT_",log.getvalue())
+                    else:
+                        self.assertIn("T07_DOT_READY_TIMEOUT_"+emitted+"=",log.getvalue())
 
     def test_generic_only_closes_after_committed(self):
         result,saved,actions=self.run_fixture()

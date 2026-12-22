@@ -6917,6 +6917,7 @@ dom.messageList.removeChild(dupPriorRow.row);
 assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'insert succeeds on clean non-empty dot thread');
 assertEq(ready(args), true, 'ready succeeds when prior refs match standbyRefs');
 assertEq(nativeStatus(args), 'READY', 'native status ready');
+assertEq(nativeStatus({...args,nativeReadySurfaceDetails:true}), 'READY', 'late ready status is observable');
 assertEq(nativeButton(args) === dom.sendBtn, true, 'native button selected');
 assertEq(nativeButtonCurrent(dom.sendBtn, args), true, 'native button current');
 
@@ -6942,6 +6943,7 @@ dom.composerWrap.setAttribute('class', 'composer-wrap');
 // Send button disabled / occluded / missing / ambiguous after staging.
 dom.sendBtn.disabled = true;
 assertEq(nativeStatus(args), 'SEND_BUTTON_DISABLED', 'disabled send button after staging');
+assertEq(nativeStatus({...args,nativeReadySurfaceDetails:true}), 'SEND_BUTTON_DISABLED', 'detail preserves disabled reason');
 dom.sendBtn.disabled = false;
 
 hitOverride.set(dom.sendBtn, blocker);
@@ -6957,6 +6959,19 @@ dom.footer.removeChild(extraBtn);
 dom.footer.removeChild(dom.sendBtn);
 assertEq(nativeStatus(args), 'SEND_BUTTON_ABSENT', 'missing send button after staging');
 dom.footer.appendChild(dom.sendBtn);
+
+// Detail isolates the observed reason without modifying staged bytes or legacy status.
+const strayReady = el('span', {'data-message-id': makeFullId('f9'.repeat(16))});
+dom.messageList.appendChild(strayReady);
+assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'legacy failure remains generic');
+assertEq(nativeStatus({...args,nativeReadySurfaceDetails:true}), 'DOT_SURFACE_INVENTORY_STRAY_ID', 'readiness detail exposes bounded inventory predicate');
+assertEq(nativeButton(args), null, 'detailed inventory status does not unlock Send');
+dom.messageList.removeChild(strayReady);
+dom.messageList.appendChild(dupPriorRow.row);
+assertEq(nativeStatus(args), 'SURFACE_UNPROVEN', 'legacy readiness duplicate stays generic');
+assertEq(nativeStatus({...args,nativeReadySurfaceDetails:true}), 'OUTBOUND_ALREADY_PRESENT', 'detailed late duplicate remains blocked');
+assertEq(nativeButton(args), null, 'late duplicate status does not unlock Send');
+dom.messageList.removeChild(dupPriorRow.row);
 
 // Concurrent history drift before click invalidates readiness.
 const concurrentRow = makeRow({fullId: makeFullId('0a'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt('late assistant')]});

@@ -21550,6 +21550,32 @@ def test_dot_surface_diagnostic_is_bounded_and_only_preflight_hold():
     assert not r._valid_project_wake_diagnostic(record | {"phases": {"NATIVE_SEND": timing}}, now)
 
 
+def test_native_ready_timeout_diagnostic_only_after_staging_before_send():
+    now = 1000
+    record = dict(dict.fromkeys(r._PROJECT_DIAGNOSTIC_BINDING, "a" * 64),
+                  producer=r._PROJECT_DIAGNOSTIC_PRODUCER, agy=None)
+    detail = "T07_DOT_READY_TIMEOUT_DOT_SURFACE_INVENTORY_BODY"
+    timing = {"observed_at_ms": now, "status": "PROJECT_SEND_READY_TIMEOUT",
+              "elapsed_ms": {"T06_INSERT_CALL": 1, "T06_INSERTED": 2, detail: 3}}
+    assert r._valid_project_wake_diagnostic(record | {"phases": {"NATIVE_SEND": timing}}, now)
+    for reason in ("SEND_BUTTON_DISABLED", "LATE_READY"):
+        other = timing | {"elapsed_ms": {"T06_INSERT_CALL": 1, "T06_INSERTED": 2,
+                                         "T07_DOT_READY_TIMEOUT_" + reason: 3}}
+        assert r._valid_project_wake_diagnostic(record | {"phases": {"NATIVE_SEND": other}}, now)
+    for invalid in (
+            timing | {"status": "SEND_BLOCKED"},
+            timing | {"elapsed_ms": {detail: 3}},
+            timing | {"elapsed_ms": {"T06_INSERT_CALL": 1, "T06_INSERTED": 4, detail: 3}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T07_SEND_ENABLED": 4}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T08_CLICK_CALL": 4}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T10_EXACT_USER": 4}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T07_DOT_READY_TIMEOUT_LATE_READY": 4}},
+            timing | {"elapsed_ms": timing["elapsed_ms"] | {"T07_DOT_READY_TIMEOUT_private": 4}},
+    ):
+        assert not r._valid_project_wake_diagnostic(record | {"phases": {"NATIVE_SEND": invalid}}, now)
+    assert not r._valid_project_wake_diagnostic(record | {"phases": {"PREFLIGHT": timing}}, now)
+
+
 def test_a03_room_diagnostic_keeps_only_one_fixed_preflight_failure():
     binding = dict.fromkeys(r._PROJECT_DIAGNOSTIC_BINDING, "a" * 64)
     now = 1000
