@@ -22080,24 +22080,79 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                 assert observed["predecessor"]["decision_id"] == old.decision_id
                 assert observed["predecessor"]["reservation_id"] == selector["reservation_id"]
                 assert hostops._valid_a03_research_snapshot(hostops._wake_a03_public_projection(observed), registered=True)
-            with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
-                virgin = r._ProjectReservation(
-                    selection, "PRE_SEND", payload_sha256=successor_bound.payload_sha256,
-                    dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256,
-                    a03_room_anchor_sha256=anchor.commitment, a03_native_run_sha256="a"*64)
+            virgin = r._ProjectReservation(
+                selection, "PRE_SEND", payload_sha256=successor_bound.payload_sha256,
+                dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256,
+                a03_room_anchor_sha256=anchor.commitment, a03_native_run_sha256="a"*64)
+            with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, _):
                 r._write_project_wake(txn, new_packet, virgin, start=True)
+                active = virgin
+                for transition in (
+                    {"opening": True, "browser": browser},
+                    {"cdp_target_id": "7"*32, "cdp_context_id": "8"*32},
+                    {"document": "9"*64, "cdp_frame_id": "9"*32, "cdp_loader_id": "a"*32},
+                    {"delivery_reason": r._A03_PRESEND_EXACT_FAILURE},
+                ):
+                    active = replace(active, **transition)
+                    r._write_project_wake(txn, new_packet, active)
+            before_retirement = f.journal.path.read_bytes()
+            with f.journal._registered_snapshot(f.registration, f.owner) as (db, *_):
+                # Exact original baseline defect: old carrier is not current.
+                with pytest.raises(r.RuntimeHold, match="A03_PRESEND_RETAINED_ROW_UNVERIFIED"):
+                    r._reopen_retained_a03_presend_carrier(db, runtime, packet, old, saved)
+                assert not r._verify_cleared_a03_predecessor_for_retirement(db, runtime, new_packet, new, active)
+                assert r._verify_cleared_a03_predecessor_for_retirement(db, runtime, packet, old, saved)
+                with closing(sqlite3.connect(":memory:")) as clone:
+                    clone.deserialize(db.serialize())
+                    for changed in (
+                        replace(saved, native_staging=True),
+                        replace(saved, a03_room_anchor_sha256="f"*64),
+                        replace(saved, phase="SEND_RESERVED", native_staging=True, delivery_reason=None),
+                        replace(saved, delivery_reason=("UNKNOWN_EFFECT", "PROJECT_USER_TURN_UNVERIFIED")),
+                    ):
+                        with pytest.raises(r.RuntimeHold):
+                            r._verify_cleared_a03_predecessor_for_retirement(clone, runtime, packet, old, changed)
+                    with pytest.raises(r.RuntimeHold):
+                        r._verify_cleared_a03_predecessor_for_retirement(clone, runtime, new_packet, old, saved)
+                    for marker in (None, {"through": 0, "approval_comment_id": clear["approval_comment_id"]},
+                                   {"through": clear["through"], "approval_comment_id": clear["approval_comment_id"] + 1}):
+                        with monkeypatch.context() as changed:
+                            changed.setattr(r, "_saved_standing_cursor", lambda _, c=marker: {} if c is None else {"clear": c})
+                            with pytest.raises(r.RuntimeHold):
+                                r._verify_cleared_a03_predecessor_for_retirement(clone, runtime, packet, old, saved)
+            checked_current = []
+            normal_reopen = r._reopen_retained_a03_presend_carrier
+            with monkeypatch.context() as checked:
+                def reopen(db, cfg, target_packet, demand, reservation):
+                    checked_current.append(demand.decision_id)
+                    return normal_reopen(db, cfg, target_packet, demand, reservation)
+                checked.setattr(r, "_reopen_retained_a03_presend_carrier", reopen)
+                r._verify_project_journal(runtime, frozen_send_custody=lambda: True)
+            assert checked_current == [new.decision_id] and before_retirement == f.journal.path.read_bytes()
+            with closing(sqlite3.connect(f.journal.path)) as db, db:
+                db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                           (replace(active, payload_sha256="f"*64).record(), new.decision_id))
+            try:
+                with pytest.raises(r.RuntimeHold, match="A03_PRESEND_RETAINED_ROW_UNVERIFIED"):
+                    r._verify_project_journal(runtime, frozen_send_custody=lambda: True)
+            finally:
+                with closing(sqlite3.connect(f.journal.path)) as db, db:
+                    db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?", (active.record(), new.decision_id))
+            with f.journal.locked(f.registration, execution_owner=f.owner) as (txn, data):
                 assert r._admit_project_a03_brain_source(txn, data, f.registration,
                     a10_request_sha256=a10_sha, task=task, policy=policy, runtime=runtime) == new
                 assert r._unreserved_project_demands(txn.connection, True, through=clear["through"],
                     project_only=True, cleared_a03_pair=pair).fetchall() == []
                 # Exercise the new reservation's actual immutable R2/R3 readback
                 # with an explicitly synthetic original owner-room observation.
-                current = virgin
+                # Restore only the disposable fixture diagnostic for its separate
+                # original-return test. Production retirement never clears it.
+                current = replace(active, delivery_reason=None)
+                with txn.execution_write(continuity=True) as db:
+                    db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                               (current.record(), new.decision_id))
                 user_ref = "Sentinel_" + "6"*32
                 for transition in (
-                    {"opening": True, "browser": browser},
-                    {"cdp_target_id": "7"*32, "cdp_context_id": "8"*32},
-                    {"document": "9"*64, "cdp_frame_id": "9"*32, "cdp_loader_id": "a"*32},
                     {"native_staging": True}, {"phase": "SEND_RESERVED"},
                     {"user_turn_ref": user_ref},
                 ):
