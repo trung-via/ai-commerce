@@ -195,7 +195,8 @@ class ProductionPipelineOrchestrator:
                  verified_receipts: Iterable[tuple[str, str]] = (),
                  state_dir: str | Path | None = None, source_sha: str | None = None,
                  local_authorization: LocalAuthorization | None = None,
-                 max_attempts: int = 2, lease_seconds: int = 60) -> None:
+                 max_attempts: int = 2, lease_seconds: int = 60,
+                 _read_deadline: float | None = None) -> None:
         pins = tuple(authorized_specs)
         require(all(type(pin) is tuple and len(pin) == 2
                     and all(type(part) is str for part in pin) for pin in pins), "AUTHORIZATION_PINS")
@@ -217,6 +218,7 @@ class ProductionPipelineOrchestrator:
         self._state_dir = local_path(state_dir) if state_dir is not None else None
         self._max_attempts = max_attempts
         self._lease_seconds = lease_seconds
+        self._read_deadline = _read_deadline
         self.last_result: DispatchResult | None = None
 
     def record_completed(self, completed: ProductionStageCompleted, *, source_bytes: bytes,
@@ -374,23 +376,37 @@ class ProductionPipelineOrchestrator:
         finally:
             db.close()
 
+    def _check_read_deadline(self):
+        if self._read_deadline is not None:
+            require(time.monotonic() < self._read_deadline, "JOURNAL_READ_DEADLINE")
+
     @contextmanager
     def _read_database(self):
+        self._check_read_deadline()
         require(self._state_dir is not None, "STATE_DIR_REQUIRED")
         db_file = self._state_dir / "production.sqlite"
         if not db_file.exists():
             raise OrchestrationError("JOURNAL_ABSENT")
         path = ledger_path(db_file, create=False)
+        self._check_read_deadline()
+        # An absolute diagnostic deadline cannot tolerate per-statement busy
+        # waits; ordinary read owners retain the original five-second timeout.
+        timeout = 0 if self._read_deadline is not None else 5
         try:
-            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)
         except sqlite3.Error:
             raise OrchestrationError("JOURNAL_UNAVAILABLE") from None
         db.row_factory = sqlite3.Row
         try:
+            if self._read_deadline is not None:
+                db.set_progress_handler(lambda: int(time.monotonic() >= self._read_deadline), 1000)
+            self._check_read_deadline()
             version = db.execute("PRAGMA user_version").fetchone()[0]
             require(version == 1, "JOURNAL_SCHEMA_VERSION")
             yield db
+            self._check_read_deadline()
         except sqlite3.Error:
+            self._check_read_deadline()
             raise OrchestrationError("JOURNAL_INVALID") from None
         except OrchestrationError:
             raise
@@ -3984,6 +4000,7 @@ class ProductionPipelineOrchestrator:
         authorization_ref: str,
         include_accepted: bool = False,
         request_sha256: str | None = None,
+        _read_deadline: float | None = None,
     ) -> tuple[A10ResearchCandidate, ...]:
         """Read-only discovery of committed A10 M00 research requests for one explicit scope."""
         require(type(authorization_ref) is str and 0 < len(authorization_ref.strip()) <= 512,
@@ -3994,7 +4011,8 @@ class ProductionPipelineOrchestrator:
         db_file = resolved_state / "production.sqlite"
         if not db_file.exists():
             return ()
-        probe = cls(state_dir=resolved_state)
+        probe = cls(state_dir=resolved_state,
+                    **({"_read_deadline": _read_deadline} if _read_deadline is not None else {}))
         try:
             with probe._read_database() as db:
                 registered, accepted = cls._validate_a10_research_journal_rows(db)
@@ -4004,6 +4022,7 @@ class ProductionPipelineOrchestrator:
             raise
         found: list[A10ResearchCandidate] = []
         for req_sha, reg in registered.items():
+            probe._check_read_deadline()
             if request_sha256 is not None and req_sha != request_sha256:
                 continue
             if reg["authorization_ref"] != authorization_ref:
@@ -4066,6 +4085,7 @@ class ProductionPipelineOrchestrator:
                 ))
             except Exception:
                 continue
+        probe._check_read_deadline()
         return tuple(found)
 
     @classmethod
@@ -4076,6 +4096,7 @@ class ProductionPipelineOrchestrator:
         a10_state_dir: str | Path,
         authorization_ref: str,
         request_sha256: str,
+        _read_deadline: float | None = None,
     ) -> tuple[ProductionPipelineOrchestrator, A10ResearchCandidate] | None:
         """Open a single verified committed A10 research owner + candidate by request digest."""
         matches = cls.discover_committed_a10_research(
@@ -4084,6 +4105,7 @@ class ProductionPipelineOrchestrator:
             authorization_ref=authorization_ref,
             include_accepted=True,
             request_sha256=request_sha256,
+            **({"_read_deadline": _read_deadline} if _read_deadline is not None else {}),
         )
         if len(matches) != 1:
             return None
@@ -4092,7 +4114,9 @@ class ProductionPipelineOrchestrator:
             state_dir=local_path(state_dir),
             source_sha=cand.source_sha,
             local_authorization=cand.grant,
+            **({"_read_deadline": _read_deadline} if _read_deadline is not None else {}),
         )
+        owner._check_read_deadline()
         return owner, cand
 
     def inspect_a10_research(self, request_sha256: str) -> tuple[dict, bytes] | None:

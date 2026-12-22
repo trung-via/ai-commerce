@@ -10647,6 +10647,8 @@ def _wake_reservation_links(db, runtime, tables, row, events, deadline):
 
 
 def _wake_snapshot_params_valid(params):
+    if type(params) is dict and params.keys() == {"training_setup"}:
+        return params["training_setup"] is True
     if type(params) is dict and params.keys() == {"a10_job_id"}:
         from ai_commerce.wakehub_runtime.runner import _valid_a10_job_id
 
@@ -10662,7 +10664,8 @@ def _wake_snapshot_matches_params(snapshot, params):
     return ((inventory is None) == ("reservation_before" not in params)
             and (inventory is None or inventory["before"] == params["reservation_before"])
             and (research is None) == ("a10_job_id" not in params)
-            and (research is None or research["job_id"] == params["a10_job_id"]))
+            and (research is None or research["job_id"] == params["a10_job_id"])
+            and ("training_setup" in snapshot) == ("training_setup" in params))
 
 
 def _wake_empty_watermark():
@@ -11012,6 +11015,27 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
             summary["truncated"] = False
 
 
+def _wake_a03_after_census(db, runtime, section, a10_context):
+    """Optional diagnostic budget, after the generic census in its same pinned snapshot."""
+    if a10_context is None or section["status"] != "OBSERVED":
+        return
+    config, research = a10_context
+    tables = {name for name, state in section["tables"].items() if state == "OBSERVED"}
+    watermark = section["unresolved"].get("reconciliation", _wake_empty_watermark())
+    deadline = time.monotonic() + 5
+    try:
+        # Connection-local only; neither a second snapshot nor per-query busy
+        # waits may invalidate the already completed census.
+        db.execute("PRAGMA busy_timeout=0")
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        observed = runtime._observe_a03_research(db, config, research, tables, watermark, deadline=deadline)
+        if time.monotonic() < deadline:
+            research["a03"] = observed
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, Denied):
+        # Optional result stays UNKNOWN; never downgrade the observed census.
+        pass
+
+
 def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservation_before=None,
                           include_reconciliation=False, a10_context=None):
     section = _wake_journal_section("OBSERVED")
@@ -11052,6 +11076,7 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
                 db.execute("BEGIN")
                 _wake_read_journal(db, runtime, section, events, deadline, diagnostic,
                                    reservation_before=reservation_before, a10_context=a10_context)
+                _wake_a03_after_census(db, runtime, section, a10_context)
                 if reservation_before is None and diagnostic is not None and section["project_diagnostic"] is None:
                     runtime._project_wake_diagnostic_log("FROZEN_IDENTITY_NOT_OBSERVED")
     except FileNotFoundError:
@@ -11079,7 +11104,26 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
     return section
 
 
-def _wake_supervisor_observation(runtime, acquisition, root):
+def _wake_a03_run_matches(runtime, root, owner, raw_run, run, a03_context):
+    """Called only for the already witnessed matching live Supervisor instance."""
+    config, projection = a03_context
+    projection.update(policy_run_match="UNKNOWN", original_run_match="UNKNOWN")
+    try:
+        expected = runtime.digest([str(config.path), config.raw])
+        if runtime._project_issue_run_config_pin(config.path, root, owner, run) == expected:
+            runtime._revalidate_owned(runtime._snapshots((config.path, config.raw)), root, config.path, config.principal)
+            executor_sha = runtime.digest([run["source_sha"], run["source_digest"], run["instance"]])
+            run_sha = runtime.bytes_digest(raw_run.encode("utf-8"))
+            if raw_run == runtime._supervisor_deployment_value("Run"):
+                for field, key, now in (("policy_run_match", "policy_executor_sha256", executor_sha),
+                                        ("original_run_match", "original_run_sha256", run_sha)):
+                    if projection[key] is not None:
+                        projection[field] = "MATCHED" if projection[key] == now else "MISMATCH"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+
+
+def _wake_supervisor_observation(runtime, acquisition, root, *, a03_context=None):
     owner, desktop = runtime._supervisor_owner_session()
     executable, arguments = _supervisor_expected_registration(acquisition, root)
     _, prior_arguments = _supervisor_prior_registration(acquisition, root)
@@ -11095,7 +11139,98 @@ def _wake_supervisor_observation(runtime, acquisition, root):
     health = _probe_supervisor_health_state(runtime, run, executable, owner, mutex_active=mutex == "MUTEX_ACTIVE")
     if raw_run != runtime._supervisor_deployment_value("Run"):
         return {"status": "CHANGED", "task": None, "history": None, "log": None, "health": None}
+    if a03_context is not None and run is not None and task == "TASK_INSTANCE_MATCH" and health == "HEALTH_MATCH_LIVE":
+        _wake_a03_run_matches(runtime, root, owner, raw_run, run, a03_context)
     return {"status": "OBSERVED", "task": task, "history": history, "log": log, "health": health}
+
+
+def _wake_training_setup_status(status="UNVERIFIED", *, pins="UNVERIFIED",
+                                public_policies="UNVERIFIED", grader_account="UNVERIFIED"):
+    # Closed observation only. It does not attest a private signer, pause,
+    # admission, grader enrollment, Start, or any learner effect.
+    return {"status": status, "pins": pins, "public_policies": public_policies,
+            "grader_account": grader_account}
+
+
+def _wake_training_setup_observation(runtime, acquisition, root, source_sha):
+    """Read only the current Run's fixed public setup policy, never private pilot material."""
+    from ai_commerce.learning.training_operator_native import installed_local_grader_sid
+
+    try:
+        raw_run = runtime._supervisor_deployment_value("Run")
+        run = _parse_supervisor_intent(raw_run, require_instance=True)
+        owner, desktop = runtime._supervisor_owner_session()
+        if (run is None or run["source_sha"] != source_sha
+                or (run["sid"], run["session"], run["desktop"]) != (owner[2], owner[1], desktop)
+                or runtime._supervisor_deployment_value("StartPending") is not None
+                or runtime._supervisor_deployment_value("UpgradePending") is not None):
+            return _wake_training_setup_status()
+        config = owner[0] / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]
+        if Path(run["config"]) != config or runtime._private_identity(config) != owner[2]:
+            return _wake_training_setup_status()
+        raw, config_bytes = runtime._read_owned_json_snapshot(config, root)
+        saved = _wake_project_runtime(runtime, acquisition, root, owner[0], owner[2])
+        if saved.path != config or saved.raw != raw:
+            return _wake_training_setup_status()
+
+        def guard():
+            if (runtime._supervisor_deployment_value("Run") != raw_run
+                    or runtime._supervisor_deployment_value("StartPending") is not None
+                    or runtime._supervisor_deployment_value("UpgradePending") is not None
+                    or runtime._supervisor_owner_session() != (owner, desktop)
+                    or runtime._private_identity(config) != owner[2]
+                    or runtime._read_owned_json_snapshot(config, root) != (raw, config_bytes)):
+                return False
+            if run.get("project_issue_config") is not None:
+                runtime._project_issue_run_config_pin(config, root, owner, run)
+            elif runtime._deployment_config(config, root, owner) != (run["config_digest"], True):
+                return False
+            supervisor = _wake_supervisor_observation(runtime, acquisition, root)
+            return ((supervisor["status"], supervisor["task"], supervisor["health"]) == (
+                "OBSERVED", "TASK_INSTANCE_MATCH", "HEALTH_MATCH_LIVE")
+                and runtime._supervisor_deployment_value("Run") == raw_run
+                and runtime._supervisor_deployment_value("StartPending") is None
+                and runtime._supervisor_deployment_value("UpgradePending") is None
+                and runtime._read_owned_json_snapshot(config, root) == (raw, config_bytes))
+
+        if not guard():
+            return _wake_training_setup_status()
+        key = runtime._TRAINING_OWNER_SETUP_CONFIG
+        if key not in raw:
+            pins, public = "ABSENT", "NOT_APPLICABLE"
+        else:
+            pinned = runtime._training_owner_setup_pins(raw[key])
+            pins, public = "PRESENT_VALID", "UNVERIFIED"
+            try:
+                if runtime._prove_training_owner_setup_files(pinned, config, root) == pinned:
+                    public = "VERIFIED"
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        account = "UNVERIFIED"
+        try:
+            grader_sid = installed_local_grader_sid(require_standard=True)
+            if (type(grader_sid) is str and re.fullmatch(r"S-1-(?:[0-9]+-){1,14}[0-9]+", grader_sid)
+                    and grader_sid != owner[2]):
+                account = "STANDARD_VERIFIED"
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        if not guard():
+            return _wake_training_setup_status("CHANGED")
+        return _wake_training_setup_status("OBSERVED", pins=pins, public_policies=public, grader_account=account)
+    except Exception:
+        # A read failure or invalid custody is uncertainty, never absence;
+        # no exception text, identities, paths or policy bytes leave this helper.
+        return _wake_training_setup_status()
+
+
+def _valid_wake_training_setup(value):
+    if type(value) is not dict or value.keys() != {"status", "pins", "public_policies", "grader_account"}:
+        return False
+    if value["status"] in ("UNVERIFIED", "CHANGED"):
+        return value == _wake_training_setup_status(value["status"])
+    return (value["status"] == "OBSERVED" and value["grader_account"] in ("UNVERIFIED", "STANDARD_VERIFIED")
+            and ((value["pins"], value["public_policies"]) == ("ABSENT", "NOT_APPLICABLE")
+                 or value["pins"] == "PRESENT_VALID" and value["public_policies"] in ("UNVERIFIED", "VERIFIED")))
 
 
 def _wake_cdp_observation(runtime, acquisition, root):
@@ -11151,7 +11286,8 @@ def _wake_ef02_observation(local):
     return result
 
 
-def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservation_before=None, a10_job_id=None):
+def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservation_before=None, a10_job_id=None,
+                                          training_setup=False):
     """Phase A collector. The protected dispatcher must verify custody before calling."""
     from ai_commerce.hostops_v3.contract import Denied as OwnerDenied
     from ai_commerce.hostops_v3.security import windows_identity
@@ -11174,12 +11310,18 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
         },
     }
     snapshot = result["wakehub_snapshot"]
+    if training_setup is not False:
+        if training_setup is not True or reservation_before is not None or a10_job_id is not None:
+            deny("INVALID_PARAMETERS")
+        snapshot["training_setup"] = _wake_training_setup_status()
     if a10_job_id is not None:
         if reservation_before is not None or not runtime._valid_a10_job_id(a10_job_id):
             deny("INVALID_PARAMETERS")
         snapshot["a10_research"] = runtime._observe_a10_research(None, a10_job_id)
+        snapshot["a10_research"]["a03"] = runtime._a03_research_observation()
     root = ROOTS["workspace"]
     local = None
+    saved = None
     try:
         sid, elevated = windows_identity()
         if sid and not elevated:
@@ -11191,6 +11333,7 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
                 path = saved.journal.path
                 snapshot["a10_research"] = runtime._observe_a10_research(
                     saved.raw.get(runtime._PRODUCTION_RESEARCH_CONFIG), a10_job_id)
+                snapshot["a10_research"]["a03"] = runtime._a03_research_observation()
             if reservation_before is None:
                 snapshot["journal"] = _wake_observe_journal(
                     runtime, path, root, sid, snapshot["observed_at_ms"], include_reconciliation=True,
@@ -11201,7 +11344,9 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
     except (OSError, ValueError, TypeError, KeyError, Denied, OwnerDenied, RecursionError):
         pass
     try:
-        snapshot["supervisor"] = _wake_supervisor_observation(runtime, acquisition, root)
+        kwargs = ({"a03_context": (saved, snapshot["a10_research"]["a03"])}
+                  if a10_job_id is not None and saved is not None else {})
+        snapshot["supervisor"] = _wake_supervisor_observation(runtime, acquisition, root, **kwargs)
     except (OSError, ValueError, Denied, OwnerDenied, subprocess.TimeoutExpired):
         pass
     try:
@@ -11209,6 +11354,12 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
     except (OSError, ValueError, Denied, subprocess.TimeoutExpired):
         pass
     snapshot["ef02"] = _wake_ef02_observation(local)
+    if a10_job_id is not None:
+        snapshot["a10_research"]["a03"] = _wake_a03_public_projection(snapshot["a10_research"]["a03"])
+    if training_setup:
+        if (snapshot["supervisor"]["status"], snapshot["supervisor"]["task"],
+                snapshot["supervisor"]["health"]) == ("OBSERVED", "TASK_INSTANCE_MATCH", "HEALTH_MATCH_LIVE"):
+            snapshot["training_setup"] = _wake_training_setup_observation(runtime, acquisition, root, source_sha)
     if reservation_before is not None:
         snapshot["journal"].setdefault("reservation_inventory", _wake_empty_inventory(reservation_before))
     elif "reconciliation" not in snapshot["journal"]["unresolved"]:
@@ -11339,6 +11490,64 @@ def _valid_wake_census_context(journal):
             and (not rec["watermark_verified"] or tables.get("decision_demands") == "OBSERVED")
             and (tables.get("continuity_packets") == "OBSERVED"
                  or not any(sum(v.values()) for k, v in rec.get("partition", {}).items() if k != "unclassified")))
+
+
+def _wake_a03_public_projection(value):
+    # Native Run/config commitments are needed only for local comparison.
+    # They are not a public receipt or permission to rebind.
+    return {key: item for key, item in value.items()
+            if key not in ("policy_executor_sha256", "original_run_sha256")}
+
+
+def _valid_a03_research_snapshot(value, *, registered):
+    from ai_commerce.wakehub_runtime import runner as runtime
+
+    default = _wake_a03_public_projection(runtime._a03_research_observation())
+    if type(value) is not dict or value.keys() != default.keys():
+        return False
+    if not registered:
+        return value == default
+    enums = {
+        "selection": ("UNKNOWN", "OWNER_ASSUMPTION", "M00_ROUTE"),
+        "intake": ("UNKNOWN", "NOT_READY", "VERIFIED"),
+        "phase": ("UNKNOWN", "NOT_OBSERVED", "NO_RESERVATION", *_WAKE_PHASES),
+        "cleared": ("UNKNOWN", "CLEARED", "NOT_CLEARED"),
+        "policy_run_match": ("UNKNOWN", "MATCHED", "MISMATCH"),
+        "original_run_match": ("UNKNOWN", "MATCHED", "MISMATCH"),
+        "package": ("UNKNOWN", "NOT_PINNED", "UNVERIFIED", "VERIFIED"),
+    }
+    if any(type(value[key]) is not str or value[key] not in allowed for key, allowed in enums.items()):
+        return False
+    hashes = value.keys() - enums.keys() - {"user_turn_observed", "demand_rowid"}
+    if any(value[key] is not None and not _wake_hex(value[key], 64) for key in hashes):
+        return False
+    if value["selection"] == "UNKNOWN":
+        return value == default
+    ready = value["intake"] == "VERIFIED"
+    if value["selection"] == "M00_ROUTE" and not ready:
+        return False
+    if ready != (value["request_sha256"] is not None) or ready != (value["intake_sha256"] is not None):
+        return False
+    if not ready and (value["phase"] != "UNKNOWN" or value["policy_run_match"] != "UNKNOWN"):
+        return False
+    rowid = value["demand_rowid"]
+    if ((rowid is not None) != (value["decision_id"] is not None)
+            or rowid is not None and not _wake_public_int(rowid)):
+        return False
+    reserved = value["phase"] in _WAKE_PHASES
+    if ((value["decision_id"] is not None) != (reserved or value["phase"] == "NO_RESERVATION")
+            or (value["packet_id"] is not None) != reserved or (value["reservation_id"] is not None) != reserved
+            or (type(value["user_turn_observed"]) is bool) != reserved
+            or not reserved and (value["user_turn_observed"] is not None or value["original_run_match"] != "UNKNOWN"
+                                 or value["package"] != "UNKNOWN")
+            or value["decision_id"] is None and value["cleared"] != "UNKNOWN"):
+        return False
+    if ((value["package"] == "VERIFIED") != (value["package_sha256"] is not None)
+            or value["package"] in ("VERIFIED", "UNVERIFIED") and not value["user_turn_observed"]
+            or value["phase"] in ("PRE_SEND", "CREATE_RESERVED", "TARGET_BOUND") and value["user_turn_observed"]
+            or value["phase"] == "UI_TURN_OBSERVED" and not value["user_turn_observed"]):
+        return False
+    return True
 
 
 def _validate_wakehub_operational_snapshot(receipt):
@@ -11476,12 +11685,53 @@ def _validate_wakehub_operational_snapshot(receipt):
                 "reason": ("UNKNOWN", *runtime._A10_RETURN_REASONS) if native else ("UNKNOWN",),
             },
         }
+        if type(research) is dict and "a03" in research:
+            a03 = research["a03"]
+            if not _valid_a03_research_snapshot(a03, registered=registered):
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+            receipt_spec["wakehub_snapshot"]["a10_research"]["a03"] = lambda value: _valid_a03_research_snapshot(value, registered=registered)
+    if (type(receipt) is dict and type(receipt.get("wakehub_snapshot")) is dict
+            and "training_setup" in receipt["wakehub_snapshot"]):
+        setup = receipt["wakehub_snapshot"]
+        if ("a10_research" in setup or type(setup.get("journal")) is not dict
+                or "reservation_inventory" in setup["journal"]):
+            deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+        receipt_spec["wakehub_snapshot"]["training_setup"] = _valid_wake_training_setup
     if not matches(receipt, receipt_spec) or not receipt.keys() <= _WAKEHUB_SNAPSHOT_FIELDS:
+        deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+    if ("training_setup" in receipt["wakehub_snapshot"]
+            and receipt["wakehub_snapshot"]["training_setup"]["status"] == "OBSERVED"
+            and (receipt["wakehub_snapshot"]["supervisor"]["status"],
+                 receipt["wakehub_snapshot"]["supervisor"]["task"],
+                 receipt["wakehub_snapshot"]["supervisor"]["health"])
+            != ("OBSERVED", "TASK_INSTANCE_MATCH", "HEALTH_MATCH_LIVE")):
         deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
     snapshot = receipt["wakehub_snapshot"]
     journal = snapshot["journal"]
     diagnostic = journal["project_diagnostic"]
     if "a10_research" in snapshot:
+        a03 = snapshot["a10_research"].get("a03")
+        if a03 is not None and (a03["policy_run_match"] != "UNKNOWN" or a03["original_run_match"] != "UNKNOWN"):
+            supervisor = snapshot["supervisor"]
+            if (supervisor["status"], supervisor["task"], supervisor["health"]) != (
+                    "OBSERVED", "TASK_INSTANCE_MATCH", "HEALTH_MATCH_LIVE"):
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+        if a03 is not None and a03["decision_id"] is not None:
+            required = {"execution_requests", "execution_source_events", "source_identities", "events",
+                        "decision_demands", "project_wakes"}
+            if a03["packet_id"] is not None:
+                required.add("continuity_packets")
+            rec = journal["unresolved"].get("reconciliation", {})
+            cleared = "UNKNOWN"
+            if rec.get("watermark_verified"):
+                rowid = a03["demand_rowid"]
+                if rec["clear_through"] is not None and rowid <= rec["clear_through"]:
+                    cleared = "CLEARED"
+                elif rowid <= rec["demand_high_watermark"]:
+                    cleared = "NOT_CLEARED"
+            if (any(journal["tables"][name] != "OBSERVED" for name in required)
+                    or a03["cleared"] != cleared):
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
         original = snapshot["a10_research"]["original_return"]
         if original["decision_id"] is not None:
             required = {"execution_requests", "execution_source_events", "source_identities", "events",

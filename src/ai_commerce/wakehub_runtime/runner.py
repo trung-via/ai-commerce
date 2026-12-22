@@ -367,6 +367,8 @@ _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "b76390df80e4421c4ab4a722f323b70f3934ec38"),
     # Active backlog clear waits for the existing tick slot, with fresh custody recheck.
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "3172f7bf040efcb840e7847573540034b3e49435"),
+    # Existing job-bound READ projects retained A03 custody; no new operation.
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "e5c71f17c29d0c14db874ab4b5a5478a6218e5a0"),
 })
 _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
@@ -459,6 +461,8 @@ _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "b76390df80e4421c4ab4a722f323b70f3934ec38"),
     # Active backlog clear waits for the existing tick slot, with fresh custody recheck.
     ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "3172f7bf040efcb840e7847573540034b3e49435"),
+    # Existing job-bound READ projects retained A03 custody; no new operation.
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "e5c71f17c29d0c14db874ab4b5a5478a6218e5a0"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
@@ -11703,6 +11707,170 @@ def _observe_a10_research(scope: dict | None, job_id: str) -> dict:
         return dict(verified, downstream_status=downstream, downstream_receipt_id=downstream_id)
     except (OrchestrationError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError):
         return uncertain
+
+
+def _a03_research_observation():
+    """Closed, hash-only projection; no new authority or delivery state."""
+    return dict(selection="UNKNOWN", intake="UNKNOWN",
+                request_sha256=None, intake_sha256=None, phase="UNKNOWN",
+                decision_id=None, demand_rowid=None, packet_id=None, reservation_id=None, cleared="UNKNOWN",
+                user_turn_observed=None, original_run_sha256=None, policy_executor_sha256=None,
+                policy_run_match="UNKNOWN", original_run_match="UNKNOWN", package="UNKNOWN", package_sha256=None)
+
+
+def _observe_a03_research(db, runtime, research, tables, watermark, *, deadline=None):
+    """Discard any late result after all protected read contexts have closed."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return _a03_research_observation()
+    result = _observe_a03_research_body(db, runtime, research, tables, watermark, deadline=deadline)
+    return result if deadline is None or time.monotonic() < deadline else _a03_research_observation()
+
+
+def _observe_a03_research_body(db, runtime, research, tables, watermark, *, deadline):
+    """Reconcile existing production and Wake custody; never dispatch or reserve."""
+    from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
+    from ai_commerce.production_orchestration.a03_brain_acceptance import inspect_a04_brain_readiness
+    from ai_commerce.creative._validation import CreativeValidationError
+
+    result = _a03_research_observation()
+    if research["status"] not in ("REGISTERED", "RESULT_VERIFIED"):
+        return result
+
+    def check_time():
+        _require(deadline is None or time.monotonic() < deadline, "A03_SNAPSHOT_READ_DEADLINE")
+
+    try:
+        check_time()
+        scope = runtime.raw[_PRODUCTION_RESEARCH_CONFIG]
+        a10_sha = research["request_sha256"]
+        with _a03_production_rollback_db(runtime):
+            check_time()
+            opened = ProductionPipelineOrchestrator.open_committed_a10_research(
+                **scope, request_sha256=a10_sha,
+                **({"_read_deadline": deadline} if deadline is not None else {}))
+            check_time()
+            _require(opened is not None, "A03_BRAIN_INTAKE_REQUIRED")
+            owner, candidate = opened
+            _require(candidate.job_id == research["job_id"] and candidate.request_sha256 == a10_sha
+                     and candidate.source_sha == research["research_source_sha"], "A03_BRAIN_SOURCE_INVALID")
+            assumption = owner._read_owner_assumption_for_request(a10_sha)
+            check_time()
+            status, task = owner.inspect_a03_brain_request(a10_sha)
+            check_time()
+            if task is None and assumption is None:
+                return result
+            evidence = dict(selection="OWNER_ASSUMPTION" if assumption is not None else "M00_ROUTE",
+                            intake="NOT_READY")
+            if status == "UNKNOWN":
+                evidence["intake"] = "UNKNOWN"
+            if task is None:
+                result.update(evidence)
+                return result
+            _require(status == "A03_BRAIN_REQUEST_READY"
+                     and (task.selection_provenance == "OWNER_ASSUMPTION") == (assumption is not None),
+                     "A03_BRAIN_INTAKE_REQUIRED")
+            evidence.update(intake="VERIFIED", request_sha256=task.request_sha256,
+                            intake_sha256=task.intake_receipt_sha256)
+            result.update(evidence)
+            try:
+                check_time()
+                policy = _read_a03_brain_standing_policy(runtime)
+                check_time()
+                if policy is None:
+                    return result
+                if policy.successor_executor is not None:
+                    result["policy_executor_sha256"] = digest(list(policy.successor_executor.runtime_pin))
+                required = {"execution_requests", "execution_source_events", "source_identities", "events",
+                            "decision_demands", "project_wakes"}
+                if not required <= tables:
+                    return result
+                source, proof = _build_a03_brain_source_event(a10_sha, task, policy)
+                identity = source.identity
+                request = _a03_brain_execution_request(identity)
+                source_row = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                                        (identity.key,)).fetchone()
+                execution = db.execute("SELECT execution_id FROM execution_requests WHERE request_key=?",
+                                       (request.key,)).fetchone()
+                if source_row is None and execution is None:
+                    result["phase"] = "NOT_OBSERVED"
+                    return result
+                _require(source_row is not None and execution is not None, "A03_BRAIN_SOURCE_INVALID")
+                execution_id, = execution
+                stored, event_key, record, aliases = Journal._read_execution_source(
+                    db, identity, runtime.registration, source_row[0])
+                selector, = _execution_aliases(identity, proof)
+                _require(stored == identity and aliases == (selector,)
+                         and record["event"] == asdict(source.payload) and _decode_unique(source_row[0]) == proof
+                         and Journal._read_execution_request(db, execution_id) == request,
+                         "A03_BRAIN_SOURCE_INVALID")
+                coverage = DecisionCoverage(identity, event_key, selector, source.payload_sha256)
+                expected = DecisionDemand(execution_id, request.consumer, _A03_BRAIN_OBLIGATION,
+                                          f"{policy.scope_sha256}:{identity.object_id}", (coverage,), "DECISION_NEEDED")
+                decisions = db.execute("SELECT rowid, decision_id FROM decision_demands WHERE obligation_key=? LIMIT 2",
+                                       (expected.obligation_key,)).fetchall()
+                _require(len(decisions) == 1 and decisions[0][1] == expected.decision_id
+                         and Journal._read_decision_demand(db, expected.decision_id) == expected,
+                         "A03_BRAIN_SOURCE_INVALID")
+                decision_rowid, decision_id = decisions[0]
+                runtime.journal._check_decision_source_custody(db, runtime.registration, expected)
+                cleared = "UNKNOWN"
+                if watermark["watermark_verified"]:
+                    if watermark["clear_through"] is not None and decision_rowid <= watermark["clear_through"]:
+                        cleared = "CLEARED"
+                    elif decision_rowid <= watermark["demand_high_watermark"]:
+                        cleared = "NOT_CLEARED"
+                rows = db.execute("SELECT packet_id, chat_id, record FROM project_wakes WHERE decision_id=? LIMIT 2",
+                                  (decision_id,)).fetchall()
+                if not rows:
+                    result.update(phase="NO_RESERVATION", decision_id=decision_id, demand_rowid=decision_rowid, cleared=cleared)
+                    return result
+                _require(len(rows) == 1 and "continuity_packets" in tables, "PROJECT_RESERVATION_INVALID")
+                packet_id, chat_id, raw = rows[0]
+                packet = Journal._read_continuity_packet(db, packet_id)
+                _require(packet is not None and packet.decision_id == decision_id
+                         and packet.execution_id == execution_id and _is_a03_brain_project_packet(packet)
+                         and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(runtime.registration)),
+                         "PROJECT_RESERVATION_INVALID")
+                saved = _ProjectReservation.read(raw, chat_id)
+                _require(saved.record() == raw and saved.selection == runtime.project and saved._withdrawn_scope is None
+                         and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
+                         and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256,
+                         "PROJECT_RESERVATION_INVALID")
+                reservation_id = saved.id_for(packet, saved.selection)
+                wire = render_a03_brain_dot_carrier(task, reservation_id,
+                    exact_read_ref=(decision_id, packet_id) if policy.reader_mode else None)
+                _require(bytes_digest(wire) == saved.payload_sha256, "PROJECT_PAYLOAD_CHANGED")
+                user_ref = saved.user_turn_ref or saved.turn_ref
+                result.update(phase=saved.phase, decision_id=decision_id, demand_rowid=decision_rowid, packet_id=packet_id,
+                              reservation_id=reservation_id, cleared=cleared, user_turn_observed=user_ref is not None,
+                              original_run_sha256=saved.a03_native_run_sha256, package="NOT_PINNED")
+                if saved.a03_observation_sha256 is not None:
+                    result["package"] = "UNVERIFIED"
+                    account_sha = (None if policy.account_id is None
+                                   else bytes_digest(policy.account_id.encode("utf-8")))
+                    _require(saved.a03_account_sha256 == account_sha, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+                    check_time()
+                    expected_return = cdp_doorbell.A03BrainDotReturn(
+                        task.request_sha256, reservation_id, task.to_dict()["correlation_id"])
+                    _, package = inspect_a04_brain_readiness(
+                        owner, a10_sha, expected=expected_return, observation_sha256=saved.a03_observation_sha256,
+                        payload_sha256=saved.payload_sha256, destination_sha256=saved.dot_target_sha256,
+                        document=saved.document, user_turn_ref=user_ref, **_a03_owner_identity(policy))
+                    check_time()
+                    if package is not None and package.status == "R2_R3_BRAIN_OUTPUT_VERIFIED":
+                        _require(_chrome_digest(package.package_sha256), "A03_BRAIN_PACKAGE_READBACK_REQUIRED")
+                        result.update(package="VERIFIED", package_sha256=package.package_sha256)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error,
+                    RecursionError, OrchestrationError, CreativeValidationError):
+                # Retain independently verified intake (and, if reached, the
+                # verified reservation) without converting uncertain custody to
+                # absence. The outer guard must still close successfully.
+                return result
+        return result
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error,
+            RecursionError, OrchestrationError, CreativeValidationError):
+        # A failed custody read is never evidence of absence or eligibility.
+        return _a03_research_observation()
 
 
 def _observe_a10_return(db, runtime: _RuntimeConfig, research: dict, diagnostic: dict | None, tables: set) -> dict:

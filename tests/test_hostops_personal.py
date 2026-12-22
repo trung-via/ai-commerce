@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "ab12b5429fe8168fe3542f07cabc0159b122c6b1")
+        self.assertEqual(workflow, "6c9daa12eb4753dbd79ded766e8b4d12bf57f402")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -595,6 +595,27 @@ class BoundPersonalReceiptTests(unittest.TestCase):
             if projection is not None:
                 row["wakehub_snapshot"]["a10_research"] = projection
             case.update(name="a10_publisher_" + name, accept=accept, raw=encode(row), expected=row)
+            cases.append(case)
+
+        # HT pilot: test the actual protected publisher, including request/receipt binding.
+        training = hostops._wake_training_setup_status()
+        for name, params, projection, accept in (
+            ("unverified", {"training_setup": True}, training, True),
+            ("false", {"training_setup": False}, training, False),
+            ("non_boolean", {"training_setup": 1}, training, False),
+            ("mixed", {"training_setup": True, "a10_job_id": job}, training, False),
+            ("unsolicited", {}, training, False),
+            ("missing", {"training_setup": True}, None, False),
+            ("private", {"training_setup": True}, dict(training, raw="PRIVATE"), False),
+        ):
+            case = copy.deepcopy(base)
+            body = event("read", "wakehub_operational_snapshot", params)["issue"]["body"]
+            case["ctx"]["payload"]["issue"]["body"] = body
+            row = json.loads(case["raw"])
+            row["request_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+            if projection is not None:
+                row["wakehub_snapshot"]["training_setup"] = projection
+            case.update(name="training_publisher_" + name, accept=accept, raw=encode(row), expected=row)
             cases.append(case)
 
         harness = r"""
@@ -2586,7 +2607,8 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             self.assertNotIn("a10_research", self.collect(**legacy)["wakehub_snapshot"])
         with patch.object(hostops, "_wake_project_runtime", side_effect=ValueError(self.SECRET)):
             missing = self.collect(**params)["wakehub_snapshot"]["a10_research"]
-        self.assertEqual(missing, self.runtime._observe_a10_research(None, job))
+        self.assertEqual(missing, dict(self.runtime._observe_a10_research(None, job),
+                                       a03=hostops._wake_a03_public_projection(self.runtime._a03_research_observation())))
         scope = dict(state_dir=str(self.root), a10_state_dir=str(self.local), authorization_ref=self.SECRET)
         saved = SimpleNamespace(raw={"production_research": scope}, journal=SimpleNamespace(path=self.path))
         old = "b" * 40 if self.SHA != "b" * 40 else "c" * 40
@@ -2609,6 +2631,23 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         correlated["wakehub_snapshot"]["journal"]["tables"] = dict.fromkeys(hostops._WAKE_TABLES, "OBSERVED")
         correlated["wakehub_snapshot"]["a10_research"]["original_return"] = exact
         hostops._validate_wakehub_operational_snapshot(correlated)
+        legacy = copy.deepcopy(correlated)
+        del legacy["wakehub_snapshot"]["a10_research"]["a03"]
+        self.assertEqual(hostops._validate_wakehub_operational_snapshot(legacy), legacy)
+        scoped = copy.deepcopy(correlated)
+        projection = scoped["wakehub_snapshot"]["a10_research"]["a03"]
+        projection.update(selection="OWNER_ASSUMPTION", intake="VERIFIED", request_sha256="a"*64,
+                          intake_sha256="b"*64, phase="SEND_RESERVED", decision_id="c"*64, demand_rowid=7,
+                          packet_id="d"*64, reservation_id="e"*64, user_turn_observed=False,
+                          package="NOT_PINNED")
+        self.assertEqual(hostops._validate_wakehub_operational_snapshot(scoped), scoped)
+        for invalid in ({"original_run_sha256": "a"*64}, {"policy_executor_sha256": "b"*64},
+                        {"cleared": "CLEARED"}, {"original_run_match": "MATCHED"},
+                        {"package": "VERIFIED", "package_sha256": "c"*64}, {"demand_rowid": False}):
+            forged = copy.deepcopy(scoped)
+            forged["wakehub_snapshot"]["a10_research"]["a03"].update(invalid)
+            with self.assertRaises(hostops.Denied):
+                hostops._validate_wakehub_operational_snapshot(forged)
         no_reservation = copy.deepcopy(correlated)
         journal = hostops._wake_journal_section("OBSERVED")
         journal["tables"] = dict.fromkeys(hostops._WAKE_TABLES, "OBSERVED")
@@ -2646,6 +2685,66 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             hostops._trim_wakehub_operational_snapshot(result)
             hostops._validate_wakehub_operational_snapshot(result)
         self.assertIn("a10_research", result["wakehub_snapshot"])
+
+    def test_optional_a03_deadline_does_not_change_completed_census(self):
+        job = "a10_fixture"
+        clock = [0.]
+        called = []
+        config = SimpleNamespace(raw={}, journal=SimpleNamespace(path=self.path))
+        original = hostops._wake_read_journal
+
+        def census(*args, **kwargs):
+            original(*args, **kwargs)
+            called.append("census")
+
+        def observe(db, runtime, research, tables, watermark, *, deadline):
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(called[-1], "census")
+            called.append("optional")
+            clock[0] = deadline + .1
+            return self.runtime._a03_research_observation() | {"selection": "M00_ROUTE"}
+
+        with (patch.object(hostops, "_wake_project_runtime", return_value=config),
+              patch.object(hostops.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(hostops, "_wake_read_journal", side_effect=census),
+              patch.object(self.runtime, "_observe_a03_research", side_effect=observe)):
+            baseline = self.collect()
+            clock[0] = 0.
+            scoped = self.collect(a10_job_id=job)
+        self.assertEqual(called, ["census", "census", "optional"])
+        self.assertEqual(scoped["wakehub_snapshot"]["journal"], baseline["wakehub_snapshot"]["journal"])
+        self.assertEqual(scoped["wakehub_snapshot"]["a10_research"]["a03"],
+                         hostops._wake_a03_public_projection(self.runtime._a03_research_observation()))
+        self.assertFalse(hostops._valid_a03_research_snapshot(
+            hostops._wake_a03_public_projection(self.runtime._a03_research_observation())
+            | {"selection": "M00_ROUTE", "intake": "NOT_READY"}, registered=True))
+
+    def test_a03_run_match_distinguishes_executor_pin_from_original_raw_run(self):
+        cfg = SimpleNamespace(path=self.path, raw={"secret": self.SECRET}, principal="owner")
+        raw_run = "private-original-run"
+        run = {"source_sha": "a" * 40, "source_digest": "b" * 64, "instance": "c" * 32}
+        executor = self.runtime.digest([run["source_sha"], run["source_digest"], run["instance"]])
+        expected = self.runtime.digest([str(cfg.path), cfg.raw])
+        for policy, original, pin, observed, wanted in (
+            (executor, self.runtime.bytes_digest(raw_run.encode()), expected, raw_run, ("MATCHED", "MATCHED")),
+            (executor, "d" * 64, expected, raw_run, ("MATCHED", "MISMATCH")),
+            ("e" * 64, self.runtime.bytes_digest(raw_run.encode()), expected, raw_run, ("MISMATCH", "MATCHED")),
+            (executor, self.runtime.bytes_digest(raw_run.encode()), "f" * 64, raw_run, ("UNKNOWN", "UNKNOWN")),
+            (executor, self.runtime.bytes_digest(raw_run.encode()), expected, "changed", ("UNKNOWN", "UNKNOWN")),
+        ):
+            projection = self.runtime._a03_research_observation() | {
+                "policy_executor_sha256": policy, "original_run_sha256": original,
+            }
+            with (patch.object(self.runtime, "_project_issue_run_config_pin", return_value=pin),
+                  patch.object(self.runtime, "_revalidate_owned"),
+                  patch.object(self.runtime, "_supervisor_deployment_value", return_value=observed)):
+                hostops._wake_a03_run_matches(self.runtime, self.root, None, raw_run, run, (cfg, projection))
+            self.assertEqual((projection["policy_run_match"], projection["original_run_match"]), wanted)
+            public = hostops._wake_a03_public_projection(projection)
+            self.assertNotIn("original_run_sha256", public)
+            self.assertNotIn("policy_executor_sha256", public)
+            self.assertNotIn(self.SECRET, json.dumps(public))
+            self.assertNotIn(raw_run, json.dumps(public))
 
     def test_live_wal_reads_recent_current_and_retained_without_writing(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
@@ -3477,6 +3576,142 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
                     self.assertEqual(receipt["status"], "BLOCKED")
                     self.assertEqual(receipt["code"], "INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
                     self.assertNotIn("wakehub_snapshot", receipt)
+
+
+    def test_training_setup_selector_and_sanitized_projection(self):
+        params = {"training_setup": True}
+        self.assertTrue(hostops._wake_snapshot_params_valid(params))
+        for bad in (False, 1, "true", None):
+            self.assertFalse(hostops._wake_snapshot_params_valid({"training_setup": bad}))
+        for extra in ("path", "a10_job_id", "reservation_before"):
+            self.assertFalse(hostops._wake_snapshot_params_valid({**params, extra: 0}))
+        self.assertNotIn("training_setup", self.collect()["wakehub_snapshot"])
+        with patch.object(hostops, "_wake_training_setup_observation") as inspect:
+            result = self.collect(**params)
+        inspect.assert_not_called()  # No live exact Run in this fixture.
+        snapshot = result["wakehub_snapshot"]
+        self.assertEqual(snapshot["training_setup"], hostops._wake_training_setup_status())
+        self.assertTrue(hostops._wake_snapshot_matches_params(snapshot, params))
+        self.assertFalse(hostops._wake_snapshot_matches_params(snapshot, {}))
+        observed = hostops._wake_training_setup_status("OBSERVED", pins="ABSENT", public_policies="NOT_APPLICABLE")
+        changed = copy.deepcopy(result)
+        changed["wakehub_snapshot"]["training_setup"] = observed
+        with self.assertRaises(hostops.Denied):
+            hostops._validate_wakehub_operational_snapshot(changed)
+        changed["wakehub_snapshot"]["supervisor"].update(task="TASK_INSTANCE_MATCH", health="HEALTH_MATCH_LIVE")
+        hostops._validate_wakehub_operational_snapshot(changed)
+        for update in ({"secret": self.SECRET}, {"pins": "ABSENT", "public_policies": "VERIFIED"},
+                       {"status": "UNVERIFIED"}, {"grader_account": True}, {"pins": []}):
+            invalid = copy.deepcopy(changed)
+            invalid["wakehub_snapshot"]["training_setup"].update(update)
+            with self.assertRaises(hostops.Denied):
+                hostops._validate_wakehub_operational_snapshot(invalid)
+        self.assertNotIn(self.SECRET, json.dumps(result))
+
+    def test_training_setup_exact_run_public_policy_only_and_changed(self):
+        from ai_commerce.learning import training_operator_native
+
+        config = self.local / "AI-Commerce" / self.runtime._RUNTIME_CONFIG_LOCATIONS[0]
+        owner = (self.local, 7, "S-1-5-21-123-456-789-1001")
+        desktop = "d" * 64
+        run = dict(source_sha=self.SHA, source_digest="a" * 64, config_digest="b" * 64,
+                   desktop=desktop, session=7, sid=owner[2], config=str(config),
+                   nonce="c" * 32, instance="01234567-89ab-4cde-8f01-234567890abc")
+        raw = {"journal": self.SECRET}
+        raw_run = json.dumps(run)
+        observed = dict(status="OBSERVED", task="TASK_INSTANCE_MATCH", health="HEALTH_MATCH_LIVE")
+
+        def state(key):
+            return raw_run if key == "Run" else None
+
+        def collect():
+            with ExitStack() as stack:
+                runtime = self.runtime
+                stack.enter_context(patch.object(runtime, "_supervisor_deployment_value", side_effect=state))
+                stack.enter_context(patch.object(runtime, "_supervisor_owner_session", return_value=(owner, desktop)))
+                stack.enter_context(patch.object(runtime, "_private_identity", return_value=owner[2]))
+                stack.enter_context(patch.object(runtime, "_read_owned_json_snapshot", side_effect=lambda *_: (raw, b"same")))
+                stack.enter_context(patch.object(hostops, "_wake_project_runtime",
+                                                 return_value=SimpleNamespace(path=config, raw=raw)))
+                stack.enter_context(patch.object(runtime, "_deployment_config", return_value=(run["config_digest"], True)))
+                stack.enter_context(patch.object(hostops, "_wake_supervisor_observation", return_value=observed))
+                policies = stack.enter_context(patch.object(runtime, "_prove_training_owner_setup_files",
+                                                              side_effect=lambda pins, *_: pins))
+                account = stack.enter_context(patch.object(training_operator_native, "installed_local_grader_sid",
+                                                             return_value="S-1-5-21-123-456-789-1002"))
+                result = hostops._wake_training_setup_observation(runtime, acquisition, self.root, self.SHA)
+                return result, policies, account
+
+        result, policies, account = collect()
+        policies.assert_not_called()
+        account.assert_called_once_with(require_standard=True)
+        self.assertEqual(result, hostops._wake_training_setup_status(
+            "OBSERVED", pins="ABSENT", public_policies="NOT_APPLICABLE", grader_account="STANDARD_VERIFIED"))
+        pins = {"schema": "TrainingOwnerSetupPins.v1", "owner_principal": "training-owner-test",
+                "grader_principal": "training-grader-hostops-01", "owner_policy_sha256": "1" * 64,
+                "grader_policy_sha256": "2" * 64, "verifier_sha256": "3" * 64}
+        raw[self.runtime._TRAINING_OWNER_SETUP_CONFIG] = pins
+        result, policies, account = collect()
+        policies.assert_called_once_with(pins, config, self.root)
+        self.assertEqual(result, hostops._wake_training_setup_status(
+            "OBSERVED", pins="PRESENT_VALID", public_policies="VERIFIED", grader_account="STANDARD_VERIFIED"))
+        self.assertNotIn(pins["owner_policy_sha256"], json.dumps(result))
+        self.assertNotIn(self.SECRET, json.dumps(result))
+        run["source_sha"] = "f" * 40
+        raw_run = json.dumps(run)
+        result, policies, account = collect()
+        self.assertEqual(result, hostops._wake_training_setup_status())
+        policies.assert_not_called()
+        account.assert_not_called()
+
+    def test_training_setup_policy_failure_is_uncertain_and_changed_fails_closed(self):
+        from ai_commerce.learning import training_operator_native
+
+        config = self.local / "AI-Commerce" / self.runtime._RUNTIME_CONFIG_LOCATIONS[0]
+        owner = (self.local, 7, "S-1-5-21-123-456-789-1001")
+        desktop = "d" * 64
+        run = dict(source_sha=self.SHA, source_digest="a" * 64, config_digest="b" * 64,
+                   desktop=desktop, session=7, sid=owner[2], config=str(config),
+                   nonce="c" * 32, instance="01234567-89ab-4cde-8f01-234567890abc")
+        pins = {"schema": "TrainingOwnerSetupPins.v1", "owner_principal": "training-owner-test",
+                "grader_principal": "training-grader-hostops-01", "owner_policy_sha256": "1" * 64,
+                "grader_policy_sha256": "2" * 64, "verifier_sha256": "3" * 64}
+        raw = {self.runtime._TRAINING_OWNER_SETUP_CONFIG: pins}
+        raw_run = json.dumps(run)
+        stale = False
+
+        def state(key):
+            if key == "Run":
+                return raw_run if not stale else "changed"
+            return None
+
+        def prove(*_):
+            nonlocal stale
+            stale = change
+            raise ValueError(self.SECRET)
+
+        for change in (False, True):
+            stale = False
+            with ExitStack() as stack:
+                runtime = self.runtime
+                stack.enter_context(patch.object(runtime, "_supervisor_deployment_value", side_effect=state))
+                stack.enter_context(patch.object(runtime, "_supervisor_owner_session", return_value=(owner, desktop)))
+                stack.enter_context(patch.object(runtime, "_private_identity", return_value=owner[2]))
+                stack.enter_context(patch.object(runtime, "_read_owned_json_snapshot", return_value=(raw, b"same")))
+                stack.enter_context(patch.object(hostops, "_wake_project_runtime",
+                                                 return_value=SimpleNamespace(path=config, raw=raw)))
+                stack.enter_context(patch.object(runtime, "_deployment_config", return_value=(run["config_digest"], True)))
+                stack.enter_context(patch.object(hostops, "_wake_supervisor_observation",
+                                                 return_value=dict(status="OBSERVED", task="TASK_INSTANCE_MATCH",
+                                                                   health="HEALTH_MATCH_LIVE")))
+                stack.enter_context(patch.object(runtime, "_prove_training_owner_setup_files", side_effect=prove))
+                stack.enter_context(patch.object(training_operator_native, "installed_local_grader_sid",
+                                                 side_effect=ValueError(self.SECRET)))
+                result = hostops._wake_training_setup_observation(runtime, acquisition, self.root, self.SHA)
+            expected = (hostops._wake_training_setup_status("CHANGED") if change else
+                        hostops._wake_training_setup_status("OBSERVED", pins="PRESENT_VALID"))
+            self.assertEqual(result, expected)
+            self.assertNotIn(self.SECRET, json.dumps(result))
 
 
 class PersonalHostOpsContractTests(unittest.TestCase):
