@@ -293,6 +293,34 @@ def accept_supervisor_training_grade(pilot, raw, *, witness, scope, authority,
     )
 
 
+def accept_supervisor_training_final_grade(pilot, raw, *, witness, scope, authority,
+                                             artifacts, revalidate, manifests,
+                                             same_file, readback_guard) -> Step:
+    """Protected final original: authenticate, atomically record grade and Pause."""
+    try:
+        _require(type(manifests) is tuple and len(manifests) == 2 and all(_hex(x) for x in manifests)
+                 and manifests[0] != manifests[1])
+        grade = _supervisor_grade_for(
+            pilot, raw, witness=witness, scope=scope, authority=authority, artifacts=artifacts, revalidate=revalidate,
+            manifest_sha256=manifests[1], resume=False,
+        )
+    except (Denied, OSError, ValueError, RecursionError):
+        return Step.GRADE_REJECTED
+    # Raw bytes are immutable and already signature-verified; check their
+    # freshness again after the ledger acquires its writer lock, not only
+    # during the earlier external signature verification.
+    body = decode(raw, _MAX_WIRE)["body"]
+
+    def check_freshness():
+        _receipt_window(body, scope.not_before, resume=False)
+
+    return pilot.accept_final_native_grade(
+        grade, manifests=manifests, native_origin=(scope.document, scope.user_turn_ref),
+        revalidate=revalidate, check_freshness=check_freshness,
+        same_file=same_file, readback_guard=readback_guard,
+    )
+
+
 def resume_supervisor_training_successor(
     pilot, raw, *, witness, scope, authority, artifacts, revalidate,
     route_generation: int, successor_manifest_sha256: str,

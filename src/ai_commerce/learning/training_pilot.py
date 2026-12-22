@@ -149,6 +149,22 @@ class TrainingPilot:
             return self._dispatch(next_request)
         return Step.GRADE_ACCEPTED
 
+    def accept_final_native_grade(self, grade: FinalGrade, *, manifests, native_origin,
+                                  revalidate, check_freshness, same_file, readback_guard) -> Step:
+        """Only the protected exact final grade can close and Pause this pilot."""
+        if self._grade_index(grade) != 1 or type(manifests) is not tuple or len(manifests) != 2:
+            return Step.GRADE_REJECTED
+        pair = tuple((request.round_id, manifest)
+                     for request, manifest in zip(self._requests, manifests, strict=True))
+        accepted = self._ledger.accept_final_native_grade_and_pause(
+            pair=pair, native_origin=native_origin, rubric=grade.rubric, grade_id=grade.receipt_id,
+            improved=(not grade.critical_failure and
+                      grade.candidate - grade.baseline >= self._rounds[1].min_gain),
+            resume_witness=self._resume_witness(grade, None), revalidate=revalidate,
+            check_freshness=check_freshness, same_file=same_file, readback_guard=readback_guard,
+        )
+        return Step.GRADE_ACCEPTED if accepted else Step.GRADE_REJECTED
+
     def resume_after_verified_grade(
         self, grade: FinalGrade, *, native_manifest_sha256: str | None = None,
         original_manifest_sha256: str | None = None,
