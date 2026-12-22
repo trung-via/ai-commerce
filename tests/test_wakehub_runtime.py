@@ -19845,10 +19845,18 @@ def test_workflow_completion_timestamp_skew_persists_exact_attempt_and_delivers(
     coverage, = demand.coverage
     assert coverage.identity.object_id == run_id
     exact_proof = r._extract_workflow_completed_proof(attempt, r._HOSTOPS_REPOSITORY_ID)
-    assert coverage.payload_sha256 == digest(exact_proof)
+    # Provider facts remain the exact attempt, not the skewed list row.
+    # Fresh admission additionally commits the immutable local V2 wire choice.
+    assert "wire_format" not in exact_proof
+    assert exact_proof["created_at"] == attempt["created_at"] != listed["created_at"]
+    expected_frozen = dict(exact_proof, wire_format="ac.workflow-wake.v2")
+    assert coverage.payload_sha256 == digest(expected_frozen)
     with closing(sqlite3.connect(f.runtime.journal.path)) as db:
         stored, = db.execute("SELECT source_event FROM execution_source_events").fetchone()
-        assert json.loads(stored) == exact_proof
+        assert json.loads(stored) == expected_frozen
+    locator = json.loads(message.split("\n", 2)[1])
+    assert locator["schema"] == "ac.workflow-wake.v2"
+    assert (locator["run_id"], locator["attempt"]) == (run_id, 1)
     assert f.tick().code == "PROJECT_DECISION_WAITING"
     exact_url = f"{f.api}/actions/runs/{run_id}/attempts/1"
     assert f.calls.count(exact_url) == 1
