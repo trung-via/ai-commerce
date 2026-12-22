@@ -2743,6 +2743,18 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
               patch.object(r, "_observe_a03_research", side_effect=observe),
               patch.object(r, "_unreserved_project_demands", side_effect=eligibility)):
             before = self.path.read_bytes()
+            mode[0] = "normal"
+            from contextlib import closing
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                a10_only = research.copy()
+                journal = hostops._wake_journal_section("OBSERVED")
+                hostops._wake_read_journal(db, r, journal, [], 5., None, a10_context=(cfg, a10_only))
+                self.assertNotIn("a03", a10_only)
+                self.assertEqual(calls, ["generic"])
+                self.assertEqual(a10_only["original_return"], r._a10_return_observation("UNVERIFIED"))
+                self.assertEqual(self.path.read_bytes(), before)
             for scenario, status, expected in (
                 ("generic_timeout", "TIMEOUT", exact), ("sql_interrupt", "TIMEOUT", exact),
                 ("normal", "OBSERVED", exact),
@@ -2786,6 +2798,19 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
                         self.assertEqual(snap["journal"]["unresolved"]["scanned"], 0)
                         self.assertEqual(snap["a10_research"]["a03"], hostops._wake_a03_public_projection(default))
                         self.assertEqual(snap["a10_research"]["original_return"], r._a10_return_observation("UNVERIFIED"))
+                        # A legacy A10-only caller also loses untrusted return data,
+                        # without silently acquiring the private A03 projection.
+                        with patch.object(r, "_private_identity", return_value="owner"):
+                            mode[0], clock[0] = "normal", 0.
+                            calls.clear()
+                            a10_only = research.copy()
+                            legacy = hostops._wake_observe_journal(
+                                r, self.path, self.root, "owner", 1_800_000_000_000,
+                                a10_context=(cfg, a10_only))
+                        self.assertEqual(calls, ["generic"])
+                        self.assertEqual(legacy["status"], status)
+                        self.assertNotIn("a03", a10_only)
+                        self.assertEqual(a10_only["original_return"], r._a10_return_observation("UNVERIFIED"))
             for fault in ("bad_marker", "wrong_job", "wrong_schema"):
                 with self.subTest(fault=fault), ExitStack() as scoped:
                     calls.clear()

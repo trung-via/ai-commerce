@@ -10981,13 +10981,16 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
         }
         with suppress(Denied):
             _wake_read_watermark(db, runtime, tables, reconciliation, include_eligibility=False)
-        optional_started = time.monotonic()
-        _wake_a03_before_census(db, runtime, section, a10_context, tables, reconciliation)
-        # Restore the preexisting census busy policy and preserve its own
-        # remaining budget across the separate exact diagnostic.
-        deadline += time.monotonic() - optional_started
-        db.execute("PRAGMA busy_timeout=250")
-        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        # Only the real scoped collector initializes the private A03 projection.
+        # The existing A10-only journal reader must never acquire this field.
+        if a10_context is not None and "a03" in a10_context[1]:
+            optional_started = time.monotonic()
+            _wake_a03_before_census(db, runtime, section, a10_context, tables, reconciliation)
+            # Restore the preexisting census busy policy and preserve its own
+            # remaining budget across the separate exact diagnostic.
+            deadline += time.monotonic() - optional_started
+            db.execute("PRAGMA busy_timeout=250")
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
     if a10_context is not None:
         config, research = a10_context
         if research["status"] in ("REGISTERED", "RESULT_VERIFIED"):
@@ -11122,7 +11125,8 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
     def discard_scoped_reads():
         if a10_context is not None:
             research = a10_context[1]
-            research["a03"] = runtime._a03_research_observation()
+            if "a03" in research:
+                research["a03"] = runtime._a03_research_observation()
             research["original_return"] = runtime._a10_return_observation("UNVERIFIED")
 
     diagnostic = runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
