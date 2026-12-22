@@ -7101,6 +7101,69 @@ assertEq(refsFn(args), false, 'reply-looking control outside its history row sti
 dom.outerMain.removeChild(replyLoaded);
 priorSelfRow.removeChild(replyOffPage);
 
+// Real Dot image controls observed in the owner room: loaded button and
+// loading placeholder both carry their own row's full message ID. These
+// are history decorations only, never independent rows or USER witnesses.
+const imageId = makeFullId(selfHex1);
+const imageBody = priorSelfRow.querySelector('.message-body');
+const imageAttrs = {'data-message-id':imageId,'data-attachment-id':'11111111-2222-3333-4444-555555555555'};
+const imageLoaded = el('button', {...imageAttrs, type:'button', class:'attachment-image-card attachment-image-trigger',
+  'data-action':'open-image','data-message-image':'original'}, [txt(args.text)]);
+const imageLoading = el('div', {...imageAttrs, class:'attachment-image-card attachment-image-loading',
+  role:'img','aria-busy':'true'});
+const imageSurface = el('div', {class:'message-surface'}, [imageLoaded,imageLoading]);
+const imageList = el('div', {class:'attachment-list'}, [imageSurface]);
+imageBody.appendChild(imageList);
+assertEq(check({...args,text:'new nonduplicate payload',snapshotRefs:true}).sort(),
+         refsFn(args).sort(), 'real image cards do not block fresh composer preflight');
+assertEq(refsFn(args).filter(ref => ref === 'Sentinel_' + selfHex1).length, 1,
+         'image attachment controls cannot add canonical refs');
+assertEq(prove(args), 'Sentinel_' + freshHexA, 'image cards do not obstruct exact new USER witness');
+assertEq(check(args), 'OUTBOUND_ALREADY_PRESENT', 'existing true USER still blocks a duplicate Send');
+dom.messageList.removeChild(dupFresh1.row);
+assertEq(prove(args), false, 'image card text alone never witnesses a USER turn');
+dom.messageList.appendChild(dupFresh1.row);
+const mutateImage = (node, name, value, expected) => {
+  const old = node.getAttribute(name);
+  if (value === null) node.removeAttribute(name); else node.setAttribute(name,value);
+  assertEq(check({...args,text:'new nonduplicate payload',snapshotSurfaceDetails:true}), expected,
+           'invalid history image decoration fails preflight: '+name);
+  assertEq(refsFn(args), false,'invalid image decoration fails closed');
+  if (old === null) node.removeAttribute(name); else node.setAttribute(name,old);
+};
+mutateImage(imageLoaded,'data-message-id',makeFullId(freshHexA),'DOT_SURFACE_INVENTORY_AMBIGUOUS');
+mutateImage(imageLoaded,'data-message-id',makeFullId('29'.repeat(16)),'DOT_SURFACE_INVENTORY_STRAY_ID');
+mutateImage(imageLoaded,'data-action','jump-reply','DOT_SURFACE_INVENTORY_AMBIGUOUS');
+mutateImage(imageLoaded,'data-message-image','thumbnail','DOT_SURFACE_INVENTORY_AMBIGUOUS');
+mutateImage(imageLoaded,'data-attachment-id','opaque-not-an-attachment-uuid','DOT_SURFACE_INVENTORY_AMBIGUOUS');
+mutateImage(imageLoaded,'data-turn-id','Sentinel_'+selfHex1,'DOT_SURFACE_INVENTORY_AMBIGUOUS');
+mutateImage(imageLoading,'aria-busy','false','DOT_SURFACE_INVENTORY_AMBIGUOUS');
+mutateImage(imageLoading,'data-action','open-image','DOT_SURFACE_INVENTORY_AMBIGUOUS');
+const imagePlacement = el('div', {class:'message-surface'}, [imageLoaded]);
+dom.outerMain.appendChild(imagePlacement);
+assertEq(refsFn(args),false,'image-looking control outside exact attachment lineage rejected');
+dom.outerMain.removeChild(imagePlacement);
+imageSurface.appendChild(imageLoaded);
+const wrongWrapper = el('div', {class:'message-decoration'}, [imageLoaded]);
+imageBody.appendChild(wrongWrapper);
+assertEq(refsFn(args), false, 'same-row image-looking control in wrong body wrapper rejected');
+imageBody.removeChild(wrongWrapper);
+imageSurface.appendChild(imageLoaded);
+const wrongTag = el('span', {...imageAttrs, class:'attachment-image-card attachment-image-loading',
+  role:'img','aria-busy':'true'});
+imageSurface.appendChild(wrongTag);
+assertEq(refsFn(args), false, 'loading-looking element with wrong tag rejected');
+imageSurface.removeChild(wrongTag);
+const nestedId = el('span', {'data-message-id':imageId});
+imageLoaded.appendChild(nestedId);
+assertEq(refsFn(args),false,'nested ID inside legitimate history card remains invalid');
+imageLoaded.removeChild(nestedId);
+const articleDuplicate = makeRow({fullId:imageId,isSelf:true,textNodes:[txt('same identity')]});
+dom.messageList.appendChild(articleDuplicate.row);
+assertEq(refsFn(args),false,'actual duplicate history row remains blocked even with valid image cards');
+dom.messageList.removeChild(articleDuplicate.row);
+imageBody.removeChild(imageList);
+
 // 9j. Prefix / suffix / lookalike / collapsed newlines / body-text echo / hidden child / spoofed link rejected.
 for (const [label, builder] of [
   ['prefix', () => [txt(args.text.slice(0, -1))]],
