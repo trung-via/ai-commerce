@@ -2686,38 +2686,147 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             hostops._validate_wakehub_operational_snapshot(result)
         self.assertIn("a10_research", result["wakehub_snapshot"])
 
-    def test_optional_a03_deadline_does_not_change_completed_census(self):
-        job = "a10_fixture"
+    def test_exact_a03_precedes_generic_census_and_survives_timeout(self):
+        r = self.runtime
+        schemas = {**r._TABLES, **r._EXECUTION_TABLES, **r._DECISION_TABLES,
+                   **r._CONTINUITY_TABLES, "source_identities": r._SOURCE_TABLE}
+        needed = {"execution_requests", "execution_source_events", "source_identities",
+                  "events", "decision_demands", "continuity_packets"}
+        for name in needed:
+            self.db.execute(schemas[name])
+        self.write_reservation("1" * 64, "2" * 64, "PRE_SEND", opening=True, payload_sha256="3" * 64)
+        self.db.execute("INSERT INTO decision_demands VALUES (?,?,?)", ("1"*64, "4"*64, "{}"))
         clock = [0.]
-        called = []
-        config = SimpleNamespace(raw={}, journal=SimpleNamespace(path=self.path))
-        original = hostops._wake_read_journal
+        job = "a10_fixture"
+        cfg = SimpleNamespace(raw={}, journal=SimpleNamespace(path=self.path))
+        unknown = r._observe_a10_research(None, job)
+        research = unknown | {
+            "status": "REGISTERED", "request_sha256": "1" * 64, "research_source_sha": "2" * 40,
+        }
+        default = r._a03_research_observation()
+        exact = default | {
+            "selection": "OWNER_ASSUMPTION", "intake": "VERIFIED", "phase": "PRE_SEND",
+            "decision_id": "1"*64, "demand_rowid": 1, "packet_id": "2"*64,
+            "reservation_id": "3"*64, "request_sha256": "4"*64, "intake_sha256": "5"*64,
+            "cleared": "NOT_CLEARED", "user_turn_observed": False, "package": "NOT_PINNED",
+        }
+        calls = []
+        mode = ["generic_timeout"]
 
-        def census(*args, **kwargs):
-            original(*args, **kwargs)
-            called.append("census")
-
-        def observe(db, runtime, research, tables, watermark, *, deadline):
+        def observe(db, config, query, tables, watermark, *, deadline):
             self.assertTrue(db.in_transaction)
-            self.assertEqual(called[-1], "census")
-            called.append("optional")
-            clock[0] = deadline + .1
-            return self.runtime._a03_research_observation() | {"selection": "M00_ROUTE"}
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("CREATE TABLE forbidden(x)")
+            self.assertEqual(query["job_id"], job)
+            self.assertTrue(watermark["watermark_verified"])
+            self.assertTrue(needed <= tables)
+            calls.append("exact")
+            if mode[0] == "exact_timeout":
+                clock[0] = deadline + .1
+            if mode[0] == "custody":
+                raise OSError("fixture custody failure")
+            return exact
 
-        with (patch.object(hostops, "_wake_project_runtime", return_value=config),
+        def eligibility(*args, **kwargs):
+            calls.append("generic")
+            if mode[0] in ("generic_timeout", "sql_interrupt"):
+                clock[0] += 2
+            if mode[0] == "sql_interrupt":
+                args[0].execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000) "
+                                "SELECT sum(x) FROM n").fetchone()
+            return self.db.execute("SELECT 1 WHERE 0")
+
+        with (patch.object(hostops, "_wake_project_runtime", return_value=cfg),
               patch.object(hostops.time, "monotonic", side_effect=lambda: clock[0]),
-              patch.object(hostops, "_wake_read_journal", side_effect=census),
-              patch.object(self.runtime, "_observe_a03_research", side_effect=observe)):
-            baseline = self.collect()
-            clock[0] = 0.
-            scoped = self.collect(a10_job_id=job)
-        self.assertEqual(called, ["census", "census", "optional"])
-        self.assertEqual(scoped["wakehub_snapshot"]["journal"], baseline["wakehub_snapshot"]["journal"])
-        self.assertEqual(scoped["wakehub_snapshot"]["a10_research"]["a03"],
-                         hostops._wake_a03_public_projection(self.runtime._a03_research_observation()))
-        self.assertFalse(hostops._valid_a03_research_snapshot(
-            hostops._wake_a03_public_projection(self.runtime._a03_research_observation())
-            | {"selection": "M00_ROUTE", "intake": "NOT_READY"}, registered=True))
+              patch.object(r, "_observe_a10_research", side_effect=lambda *_: research.copy()),
+              patch.object(r, "_observe_a10_return", return_value=r._a10_return_observation("UNVERIFIED")),
+              patch.object(r, "_observe_a03_research", side_effect=observe),
+              patch.object(r, "_unreserved_project_demands", side_effect=eligibility)):
+            before = self.path.read_bytes()
+            mode[0] = "normal"
+            from contextlib import closing
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                a10_only = research.copy()
+                journal = hostops._wake_journal_section("OBSERVED")
+                hostops._wake_read_journal(db, r, journal, [], 5., None, a10_context=(cfg, a10_only))
+                self.assertNotIn("a03", a10_only)
+                self.assertEqual(calls, ["generic"])
+                self.assertEqual(a10_only["original_return"], r._a10_return_observation("UNVERIFIED"))
+                self.assertEqual(self.path.read_bytes(), before)
+            for scenario, status, expected in (
+                ("generic_timeout", "TIMEOUT", exact), ("sql_interrupt", "TIMEOUT", exact),
+                ("normal", "OBSERVED", exact),
+                ("exact_timeout", "OBSERVED", default), ("custody", "OBSERVED", default),
+            ):
+                with self.subTest(scenario=scenario):
+                    mode[0], clock[0] = scenario, 0.
+                    calls.clear()
+                    receipt = self.collect(a10_job_id=job)
+                    hostops._validate_wakehub_operational_snapshot(receipt)
+                    snap = receipt["wakehub_snapshot"]
+                    self.assertEqual(calls, ["exact", "generic"])
+                    self.assertEqual(snap["journal"]["status"], status)
+                    self.assertEqual(snap["a10_research"]["a03"], hostops._wake_a03_public_projection(expected))
+                    self.assertEqual(self.path.read_bytes(), before)
+            from contextlib import contextmanager
+            original_access = r._private_access
+            original_scan = hostops._wake_read_journal
+            for error, status in ((FileNotFoundError, "ABSENT"), (OSError, "UNAVAILABLE")):
+                with self.subTest(late_exit=error):
+                    @contextmanager
+                    def fail_exit(path, *args, **kwargs):
+                        with original_access(path, *args, **kwargs) as held:
+                            yield held
+                            if path == self.path:
+                                raise error("late fixture custody failure")
+
+                    def scan(db, runtime, section, events, *args, **kwargs):
+                        original_scan(db, runtime, section, events, *args, **kwargs)
+                        events.append((1, {"decision_id": "1" * 64, "event_key": "2" * 64}))
+                        kwargs["a10_context"][1]["original_return"] = {"fixture": "must not survive"}
+
+                    with (patch.object(r, "_private_access", side_effect=fail_exit),
+                          patch.object(hostops, "_wake_read_journal", side_effect=scan)):
+                        mode[0], clock[0] = "generic_timeout", 0.
+                        calls.clear()
+                        snap = self.collect(a10_job_id=job)["wakehub_snapshot"]
+                        self.assertEqual(calls, ["exact", "generic"])
+                        self.assertEqual(snap["journal"]["status"], status)
+                        self.assertEqual(snap["journal"]["events"], [])
+                        self.assertEqual(snap["journal"]["unresolved"]["scanned"], 0)
+                        self.assertEqual(snap["a10_research"]["a03"], hostops._wake_a03_public_projection(default))
+                        self.assertEqual(snap["a10_research"]["original_return"], r._a10_return_observation("UNVERIFIED"))
+                        # A legacy A10-only caller also loses untrusted return data,
+                        # without silently acquiring the private A03 projection.
+                        with patch.object(r, "_private_identity", return_value="owner"):
+                            mode[0], clock[0] = "normal", 0.
+                            calls.clear()
+                            a10_only = research.copy()
+                            legacy = hostops._wake_observe_journal(
+                                r, self.path, self.root, "owner", 1_800_000_000_000,
+                                a10_context=(cfg, a10_only))
+                        self.assertEqual(calls, ["generic"])
+                        self.assertEqual(legacy["status"], status)
+                        self.assertNotIn("a03", a10_only)
+                        self.assertEqual(a10_only["original_return"], r._a10_return_observation("UNVERIFIED"))
+            for fault in ("bad_marker", "wrong_job", "wrong_schema"):
+                with self.subTest(fault=fault), ExitStack() as scoped:
+                    calls.clear()
+                    clock[0] = 0.
+                    if fault == "bad_marker":
+                        scoped.enter_context(patch.object(r, "_saved_standing_cursor",
+                            return_value={"clear": {"through": -1, "approval_comment_id": 1}}))
+                    elif fault == "wrong_job":
+                        scoped.enter_context(patch.object(r, "_observe_a10_research",
+                            return_value=unknown))
+                    else:
+                        self.db.execute("DROP TABLE continuity_packets")
+                        self.db.execute("CREATE TABLE continuity_packets(x)")
+                    snap = self.collect(a10_job_id=job)["wakehub_snapshot"]
+                    self.assertNotIn("exact", calls)
+                    self.assertEqual(snap["a10_research"]["a03"], hostops._wake_a03_public_projection(default))
 
     def test_a03_run_match_distinguishes_executor_pin_from_original_raw_run(self):
         cfg = SimpleNamespace(path=self.path, raw={"secret": self.SECRET}, principal="owner")

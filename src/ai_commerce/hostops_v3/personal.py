@@ -10725,7 +10725,7 @@ def _wake_empty_watermark():
     }
 
 
-def _wake_read_watermark(db, runtime, tables, target):
+def _wake_read_watermark(db, runtime, tables, target, *, include_eligibility=True):
     # Clear and eligibility refer to demand rowids, never reservation rowids.
     if "decision_demands" in tables:
         try:
@@ -10735,10 +10735,11 @@ def _wake_read_watermark(db, runtime, tables, target):
             if (not _wake_count(high, _WAKE_PUBLIC_INT_MAX) or
                     (through is not None and not _wake_count(through, _WAKE_PUBLIC_INT_MAX))):
                 deny("UNCORRELATED")
-            eligible = runtime._unreserved_project_demands(db, True, through=through, project_only=True)
+            eligible = (runtime._unreserved_project_demands(db, True, through=through, project_only=True)
+                        .fetchone() is not None) if include_eligibility else False
             target.update(watermark_verified=True, clear_through=through,
                           clear_approval_comment_id=marker["approval_comment_id"] if marker else None,
-                          demand_high_watermark=high, unreserved_eligible=eligible.fetchone() is not None)
+                          demand_high_watermark=high, unreserved_eligible=eligible)
         except (ValueError, TypeError, KeyError, RecursionError):
             pass
 
@@ -10970,6 +10971,26 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
     tables = {name for name, state in section["tables"].items() if state == "OBSERVED"}
     if section["tables"]["project_wakes"] == "UNSUPPORTED":
         section["status"] = "UNSUPPORTED"
+    if "project_wakes" in tables and reservation_before is None:
+        summary = section["unresolved"]
+        summary["truncated"] = True  # Only cursor exhaustion establishes a complete phase census.
+        reconciliation = summary["reconciliation"] = {
+            **_wake_empty_watermark(), "exceptions": [], "exceptions_truncated": False,
+            "partition": _wake_partition(),
+            "archive_reasons": {phase: {"unknown": 0, "codes": {}, "other": 0} for phase in _WAKE_ARCHIVE_PHASES},
+        }
+        with suppress(Denied):
+            _wake_read_watermark(db, runtime, tables, reconciliation, include_eligibility=False)
+        # Only the real scoped collector initializes the private A03 projection.
+        # The existing A10-only journal reader must never acquire this field.
+        if a10_context is not None and "a03" in a10_context[1]:
+            optional_started = time.monotonic()
+            _wake_a03_before_census(db, runtime, section, a10_context, tables, reconciliation)
+            # Restore the preexisting census busy policy and preserve its own
+            # remaining budget across the separate exact diagnostic.
+            deadline += time.monotonic() - optional_started
+            db.execute("PRAGMA busy_timeout=250")
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
     if a10_context is not None:
         config, research = a10_context
         if research["status"] in ("REGISTERED", "RESULT_VERIFIED"):
@@ -10982,16 +11003,10 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
     if reservation_before is not None:
         section["reservation_inventory"] = _wake_inventory_page(db, runtime, tables, reservation_before, deadline)
         return
-    summary = section["unresolved"]
-    summary["truncated"] = True  # Only cursor exhaustion establishes a complete phase census.
-    reconciliation = summary["reconciliation"] = {
-        **_wake_empty_watermark(), "exceptions": [], "exceptions_truncated": False,
-        "partition": _wake_partition(),
-        "archive_reasons": {phase: {"unknown": 0, "codes": {}, "other": 0} for phase in _WAKE_ARCHIVE_PHASES},
-    }
-    # An out-of-range demand watermark leaves the independent census usable.
-    with suppress(Denied):
-        _wake_read_watermark(db, runtime, tables, reconciliation)
+    if reconciliation["watermark_verified"] and not reconciliation["unreserved_eligible"]:
+        eligible = runtime._unreserved_project_demands(
+            db, True, through=reconciliation["clear_through"], project_only=True)
+        reconciliation["unreserved_eligible"] = eligible.fetchone() is not None
     reservations = db.execute(
         "SELECT rowid, decision_id, packet_id, chat_id, "
         "CASE WHEN length(CAST(record AS BLOB)) <= ? THEN record END "
@@ -11065,17 +11080,20 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
             summary["truncated"] = False
 
 
-def _wake_a03_after_census(db, runtime, section, a10_context):
-    """Optional diagnostic budget, after the generic census in its same pinned snapshot."""
-    if a10_context is None or section["status"] != "OBSERVED":
+def _wake_a03_before_census(db, runtime, section, a10_context, tables, watermark):
+    """Exact optional diagnostic before the broad census, in the same pinned snapshot."""
+    required = {"project_wakes", "decision_demands", "continuity_packets", "events",
+                "execution_requests", "execution_source_events", "source_identities"}
+    if (a10_context is None or section["status"] != "OBSERVED" or not required <= tables
+            or not watermark["watermark_verified"]):
         return
     config, research = a10_context
-    tables = {name for name, state in section["tables"].items() if state == "OBSERVED"}
-    watermark = section["unresolved"].get("reconciliation", _wake_empty_watermark())
+    if research["status"] not in ("REGISTERED", "RESULT_VERIFIED"):
+        return
     deadline = time.monotonic() + 5
     try:
-        # Connection-local only; neither a second snapshot nor per-query busy
-        # waits may invalidate the already completed census.
+        # Connection-local only. The broader census has its own deadline
+        # and restores its normal busy policy after this exact read.
         db.execute("PRAGMA busy_timeout=0")
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         observed = runtime._observe_a03_research(db, config, research, tables, watermark, deadline=deadline)
@@ -11092,7 +11110,7 @@ def _wake_a03_after_census(db, runtime, section, a10_context):
                 if eligible.fetchone() is not None and time.monotonic() < deadline:
                     watermark["unreserved_eligible"] = True
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, Denied):
-        # Optional result stays UNKNOWN; never downgrade the observed census.
+        # Optional result stays UNKNOWN on failed observation.
         pass
 
 
@@ -11100,6 +11118,17 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
                           include_reconciliation=False, a10_context=None):
     section = _wake_journal_section("OBSERVED")
     events = []
+    scan_failure = None
+    custody_closed = False
+    scan_started = False
+
+    def discard_scoped_reads():
+        if a10_context is not None:
+            research = a10_context[1]
+            if "a03" in research:
+                research["a03"] = runtime._a03_research_observation()
+            research["original_return"] = runtime._a10_return_observation("UNVERIFIED")
+
     diagnostic = runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
     try:
         with runtime._private_access(path, root) as (owner, files), ExitStack() as pins:
@@ -11134,14 +11163,28 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
                 db.execute("PRAGMA query_only=ON")
                 db.execute("PRAGMA temp_store=MEMORY")
                 db.execute("BEGIN")
-                _wake_read_journal(db, runtime, section, events, deadline, diagnostic,
-                                   reservation_before=reservation_before, a10_context=a10_context)
-                _wake_a03_after_census(db, runtime, section, a10_context)
-                if reservation_before is None and diagnostic is not None and section["project_diagnostic"] is None:
+                scan_started = True
+                try:
+                    _wake_read_journal(db, runtime, section, events, deadline, diagnostic,
+                                       reservation_before=reservation_before, a10_context=a10_context)
+                except sqlite3.Error as exc:
+                    # Classify only after the pinned file and SQLite contexts
+                    # close successfully. A late custody failure wins.
+                    scan_failure = exc
+                if (scan_failure is None and reservation_before is None and diagnostic is not None
+                        and section["project_diagnostic"] is None):
                     runtime._project_wake_diagnostic_log("FROZEN_IDENTITY_NOT_OBSERVED")
+        custody_closed = True
+        if scan_failure is not None:
+            raise scan_failure
     except FileNotFoundError:
+        discard_scoped_reads()
         return _wake_journal_section("ABSENT")
     except sqlite3.Error as exc:
+        if not custody_closed:
+            discard_scoped_reads()
+            if scan_started:
+                return _wake_journal_section("UNAVAILABLE")
         code = getattr(exc, "sqlite_errorcode", 0) & 0xff
         if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             section["status"] = "LOCKED"
@@ -11154,7 +11197,10 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
         section["unresolved"]["truncated"] = True
         section["events_truncated"] = True
     except (OSError, ValueError, Denied):
+        discard_scoped_reads()
         return _wake_journal_section("UNAVAILABLE")
+    if section["status"] not in ("OBSERVED", "TIMEOUT"):
+        discard_scoped_reads()
     events.sort(key=lambda item: (-item[0], item[1]["decision_id"], item[1]["event_key"]))
     section["events_truncated"] |= len(events) > _WAKE_EVENT_LIMIT
     section["events"] = [row for _, row in events[:_WAKE_EVENT_LIMIT]]
