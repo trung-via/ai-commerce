@@ -6663,9 +6663,136 @@ const snap = refsFn(args).sort();
 assertEq(snap, [
   `Sentinel_${selfHex1}`, `Sentinel_${selfHex2}`,
   `Sentinel_${asstHex1}`, `Sentinel_${asstHex2}`,
-].sort(), 'projected prior inventory captures unique logical rows without exposing full IDs');
+].sort(), 'projected prior inventory captures union of canonical USER and same-room positive assistant rows');
 args.standbyRefs = snap;
 args.priorRefs = snap;
+
+// 2b. Unrelated positive assistant decorations (image/reply/loading/presentation IDs) do not block composer or pollute priorRefs.
+const decoratedAsst = el('article', {class: 'message-row', 'data-dot-message': ''}, [
+  el('button', {
+    type: 'button', class: 'reply-reference reply-chain-reference',
+    'data-message-id': makeFullId(selfHex1),
+  }, [txt('quoted user turn')]),
+  el('div', {class: 'message-body'}, [
+    el('div', {class: 'message-text', 'data-dot-selectable-message': 'true'}, [txt('assistant with decorations')]),
+    el('div', {class: 'custom-image-wrap'}, [
+      el('div', {'data-message-id': 'asst-image-loading-1', 'data-attachment-id': 'opaque-loading'}),
+      el('button', {type: 'button', 'data-message-id': makeFullId('99'.repeat(16))}, [txt(args.text)]),
+    ]),
+  ]),
+  el('div', {class: 'message-body'}, [el('span', {'data-message-id': 'reply-preview-opaque'})]),
+]);
+dom.messageList.appendChild(decoratedAsst);
+assertEq(check(args), 'READY', 'unrelated positive assistant decorations do not block composer preflight');
+assertEq(check({...args, snapshotRefs: true}).sort(), snap, 'assistant decorations do not alter priorRefs union');
+assertEq(refsFn(args).sort(), snap, 'assistant decorations do not add presentation/reply IDs to priorRefs');
+
+// Positive explicit assistant author alias (normalized case/whitespace) with canonical ID enters priorRefs.
+const aliasAsstHex = '05'.repeat(16);
+const aliasAsstRow = makeRow({
+  fullId: makeFullId(aliasAsstHex), isSelf: false, dotMessage: false,
+  extraRowAttrs: {'data-message-author-role': ' ASSISTANT '},
+  textNodes: [txt('explicit assistant alias')],
+});
+dom.messageList.appendChild(aliasAsstRow.row);
+assertEq(check(args), 'READY', 'recognized explicit assistant role alias passes preflight');
+assertEq(refsFn(args).sort(), [...snap, `Sentinel_${aliasAsstHex}`].sort(), 'canonical positive explicit assistant ref enters priorRefs');
+dom.messageList.removeChild(aliasAsstRow.row);
+
+// Possible USER aliases, normalized uppercase/whitespace roles, unknown owner-like aliases, unmarked rows,
+// contradictory .self roles, and user/ref collisions hidden inside assistant scope MUST fail closed.
+const divSelfAlias = el('div', {class: 'message-row self', 'data-message-id': makeFullId('88'.repeat(16))}, [txt(args.text)]);
+dom.messageList.appendChild(divSelfAlias);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_ROW_SCOPE', 'non-article .message-row.self alias rejected');
+dom.messageList.removeChild(divSelfAlias);
+
+for (const [label, attrs] of [
+  ['lowercase-user-role', {'data-message-author-role': 'user'}],
+  ['uppercase-whitespace-user-role', {'data-message-author-role': ' USER '}],
+  ['mixedcase-turn-user', {'data-turn': ' User '}],
+  ['uppercase-author-role', {'data-author-role': 'USER'}],
+  ['whitespace-author-user', {'data-author': '  user  '}],
+  ['sender-role-user', {'data-sender-role': ' USER '}],
+  ['data-role-user-whitespace', {'data-role': ' USER '}],
+  ['unknown-owner-alias', {'data-author': 'OWNER'}],
+  ['unknown-human-alias', {'data-author-role': ' human '}],
+  ['unknown-self-role', {'data-role': ' SELF '}],
+  ['unknown-empty-author', {'data-message-author-role': '   '}],
+  ['dot-msg-contradicted-by-uppercase-user', {'data-dot-message': '', 'data-message-author-role': ' USER '}],
+  ['dot-msg-contradicted-by-owner-alias', {'data-dot-message': '', 'data-author': 'owner'}],
+  ['arbitrary-unmarked-non-self-row', {}],
+]) {
+  const badNonSelf = el('article', {class: 'message-row', ...attrs}, [txt('alias')]);
+  dom.messageList.appendChild(badNonSelf);
+  assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AUTHOR', `non-self ${label} rejected`);
+  dom.messageList.removeChild(badNonSelf);
+}
+
+// Decoration control carrying [data-dot-message] cannot confer assistant authority on an unmarked row.
+const fakeDecoAuthority = el('article', {class: 'message-row'}, [
+  el('button', {
+    type: 'button', class: 'reply-reference reply-chain-reference',
+    'data-dot-message': '', 'data-message-id': makeFullId(selfHex1),
+  }, [txt('quoted')]),
+]);
+dom.messageList.appendChild(fakeDecoAuthority);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AUTHOR', 'decoration marker cannot confer assistant author');
+dom.messageList.removeChild(fakeDecoAuthority);
+
+// Contradictory .self roles (normalized case/whitespace and unknown owner-like roles) MUST fail closed.
+for (const [label, extraAttrs] of [
+  ['self-whitespace-assistant', {'data-message-author-role': ' ASSISTANT '}],
+  ['self-data-role-assistant', {'data-role': ' Assistant '}],
+  ['self-sender-assistant', {'data-sender-role': 'assistant'}],
+  ['self-turn-system', {'data-turn': ' SYSTEM '}],
+  ['self-author-unknown', {'data-author': 'owner'}],
+]) {
+  const badSelf = makeRow({fullId: makeFullId('87'.repeat(16)), isSelf: true, extraRowAttrs: extraAttrs, textNodes: [txt('self')]});
+  dom.messageList.appendChild(badSelf.row);
+  assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AUTHOR', `contradictory ${label} rejected`);
+  dom.messageList.removeChild(badSelf.row);
+}
+
+const asstBubbleAlias = el('article', {class: 'message-row', 'data-dot-message': ''}, [el('div', {'data-user-message-bubble': ''}, [txt('alias')])]);
+dom.messageList.appendChild(asstBubbleAlias);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AUTHOR', 'non-self row with user bubble alias rejected');
+dom.messageList.removeChild(asstBubbleAlias);
+
+const asstTurnIdAlias = el('article', {class: 'message-row', 'data-dot-message': ''}, [el('span', {'data-turn-id': 'turn-1'})]);
+dom.messageList.appendChild(asstTurnIdAlias);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_STRAY_ID', 'data-turn-id inside positive assistant row rejected');
+dom.messageList.removeChild(asstTurnIdAlias);
+
+const asstCollidingUserId = el('article', {class: 'message-row', 'data-dot-message': '', 'data-message-id': makeFullId(selfHex1, '9'.repeat(32), '8'.repeat(32))});
+dom.messageList.appendChild(asstCollidingUserId);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AMBIGUOUS', 'positive assistant row colliding with canonical USER ref rejected');
+dom.messageList.removeChild(asstCollidingUserId);
+
+// Hidden USER or canonical assistant ref collision inside positive assistant scope MUST fail closed as AMBIGUOUS.
+const hiddenUserCollision = el('div', {'data-message-id': makeFullId(selfHex1)});
+decoratedAsst.appendChild(hiddenUserCollision);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AMBIGUOUS', 'USER fullId hidden in positive assistant scope rejected');
+decoratedAsst.removeChild(hiddenUserCollision);
+
+const hiddenAsstCollision = el('button', {type: 'button', 'data-message-id': makeFullId(asstHex1)});
+decoratedAsst.appendChild(hiddenAsstCollision);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AMBIGUOUS', 'canonical assistant ref hidden in non-reply button rejected');
+decoratedAsst.removeChild(hiddenAsstCollision);
+
+const hiddenRawTurnId = el('div', {'data-message-id': makeFullId('98'.repeat(16))});
+decoratedAsst.appendChild(hiddenRawTurnId);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_STRAY_ID', 'non-presentation turn ID hidden in positive assistant div rejected');
+decoratedAsst.removeChild(hiddenRawTurnId);
+
+const foreignAsstRow = makeRow({
+  fullId: makeFullId('97'.repeat(16), '9'.repeat(32), '8'.repeat(32)),
+  isSelf: false, dotMessage: true, textNodes: [txt('foreign room assistant')],
+});
+dom.messageList.appendChild(foreignAsstRow.row);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_ROW_ID', 'foreign-room assistant row rejected');
+dom.messageList.removeChild(foreignAsstRow.row);
+
+dom.messageList.removeChild(decoratedAsst);
 
 // 3. Forbidden authority / route / clock / document readiness checks across ALL 8 Dot scripts.
 for (const badArgs of [
@@ -6883,7 +7010,27 @@ dom.editor.removeAttribute('readonly');
 
 const blocker = el('div');
 hitOverride.set(dom.editor, blocker);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'occluded editor rejected');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'occluded empty editor rejected');
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_EDITOR_BLOCKED', 'occluded empty editor reports EDITOR_BLOCKED');
+// Nonempty stale/unrelated draft MUST report DRAFT_PRESENT even when editor center hit is false.
+dom.editor.textContent = '[AI COMMERCE PROJECT DECISION WAKE]\nolder automation draft payload';
+assertEq(check(args), 'DRAFT_PRESENT', 'nonempty draft reports DRAFT_PRESENT even when center hit is occluded');
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DRAFT_PRESENT', 'detailed preflight still reports DRAFT_PRESENT on occluded draft');
+assertEq(insert(args), 'DOT_INSERT_UNEXPECTED_DRAFT', 'insert refuses stale draft with occluded center hit before write');
+// Baseline non-pointer editability failure (readonly) still fails closed before draft classification.
+dom.editor.setAttribute('aria-readonly', 'true');
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_EDITOR_BLOCKED', 'readonly editor with text still fails closed');
+dom.editor.removeAttribute('aria-readonly');
+hitOverride.set(dom.editor, null);
+assertEq(check(args), 'DRAFT_PRESENT', 'nonempty draft reports DRAFT_PRESENT when center hit is null');
+dom.editor.replaceChildren();
+// Empty editor with center hit null inside viewport fails closed; below viewport fold allows read-only preflight.
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_EDITOR_BLOCKED', 'empty editor with null center hit in viewport fails closed');
+html.clientWidth = 800;
+html.clientHeight = 500;
+dom.editor.rect = {left: 0, top: 900, width: 300, height: 40};
+assertEq(check(args), 'READY', 'empty editor scrolled below viewport fold allowed in read-only preflight');
+dom.editor.rect = {left: 0, top: 200, width: 300, height: 40};
 hitOverride.clear();
 
 dom.sendBtn.disabled = false;
@@ -7275,10 +7422,21 @@ dupFresh1.row.style.opacity = '0';
 assertEq(prove(args), false, 'opacity-0 matching owner row rejected');
 dupFresh1.row.style.opacity = '1';
 
-// Fresh streaming assistant reply alongside our fresh owner row still proves our owner row.
+// Fresh streaming assistant reply and decorated assistant row alongside our fresh owner row still prove our owner row.
 const freshAsstReply = makeRow({fullId: makeFullId('23'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt('Acknowledged.')]});
+const decoratedFreshAsst = el('article', {class: 'message-row', 'data-dot-message': ''}, [
+  el('button', {
+    type: 'button', class: 'reply-reference reply-chain-reference',
+    'data-message-id': makeFullId(freshHexA),
+  }, [txt('reply link')]),
+  el('div', {class: 'message-body'}, [
+    el('div', {'data-message-id': 'asst-loading-spinner', 'data-attachment-id': 'temp-id'}),
+  ]),
+]);
 dom.messageList.appendChild(freshAsstReply.row);
-assertEq(prove(args), `Sentinel_${freshHexA}`, 'fresh owner row proven alongside assistant reply');
+dom.messageList.appendChild(decoratedFreshAsst);
+assertEq(prove(args), `Sentinel_${freshHexA}`, 'fresh owner row proven alongside decorated assistant reply');
+dom.messageList.removeChild(decoratedFreshAsst);
 dom.messageList.removeChild(freshAsstReply.row);
 
 // Inventory cap (> 2048 rows / > 4096 id nodes) fails closed across check, refs and prove.
@@ -8052,21 +8210,41 @@ assertEq(ready(args), true, 'logical multiline draft verified after refocus');
 // after the Python snapshot or during the synchronous pre-write checks.
 const recoveryArgs = {...args, requireKnownPriorRefs: true, priorRefs: ['Sentinel_' + '01'.repeat(16)]};
 dom = buildTree();
-dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row before recovery insert'));
-assertEq(insert(recoveryArgs), 'DOT_INSERT_INITIAL_INVENTORY_CHANGED', 'recovery rejects new row on entry');
+dom.messageList.appendChild(makeRow('08'.repeat(16), 'new user row before recovery insert', true));
+assertEq(insert(recoveryArgs), 'DOT_INSERT_INITIAL_INVENTORY_CHANGED', 'recovery rejects new canonical USER row on entry');
 assertEq(commandCount, 0, 'recovery entry rejects before any write');
 dom = buildTree();
 dom.editor.addEventListener('focus', () => {
-  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row during recovery focus'));
+  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new user row during recovery focus', true));
 });
-assertEq(insert(recoveryArgs), 'DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED', 'recovery detects row during focus');
+assertEq(insert(recoveryArgs), 'DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED', 'recovery detects canonical USER row during focus');
 assertEq(commandCount, 0, 'recovery focus rejects before any write');
 dom = buildTree();
 onSelectionChange = () => {
-  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row after recovery selection'));
+  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new user row after recovery selection', true));
 };
-assertEq(insert(recoveryArgs), 'DOT_INSERT_BEFORE_WRITE_INVENTORY_CHANGED', 'last check sees row after selection');
+assertEq(insert(recoveryArgs), 'DOT_INSERT_BEFORE_WRITE_INVENTORY_CHANGED', 'last check sees canonical USER row after selection');
 assertEq(commandCount, 0, 'recovery last check rejects before any write');
+
+// Off-viewport empty editor scrolls into view on focus -> succeeds; unscrollable off-viewport editor fails AFTER_FOCUS with 0 commands.
+html.clientWidth = 800;
+html.clientHeight = 500;
+dom = buildTree();
+dom.editor.rect = {left: 0, top: 900, width: 300, height: 40};
+hitOverride.set(dom.editor, null);
+dom.editor.addEventListener('focus', () => {
+  dom.editor.rect = {left: 0, top: 200, width: 300, height: 40};
+  hitOverride.clear();
+});
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'off-viewport editor scrolled into view by focus stages once');
+assertEq(commandCount, 1, 'scrolled-into-view editor executes one command');
+
+dom = buildTree();
+dom.editor.rect = {left: 0, top: 900, width: 300, height: 40};
+hitOverride.set(dom.editor, null);
+assertEq(insert(args), 'DOT_INSERT_AFTER_FOCUS_EDITOR_BLOCKED', 'still-off-viewport editor after focus fails closed before write');
+assertEq(commandCount, 0, 'still-off-viewport editor executes zero commands');
+hitOverride.clear();
 
 // Variant where framework autofocuses the replacement editor inside focus listener.
 dom = buildTree();
@@ -8738,11 +8916,45 @@ Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.docum
 assertEq(observe(args), {status: 'TARGET_PAGE_CHANGED'}, 'clock drift rejected');
 Object.defineProperty(globalThis, 'performance', {value: {timeOrigin: args.documentClock}, configurable: true});
 
-// 7. Negative: reordered history (priorRef appearing after userRow).
+// 7. Negative: reordered history (priorRef produced by real snapshot_refs appearing after userRow).
+const checkPreflight = eval(input.check);
 s = baseSetup();
+s.dom.editor.rect = {left: 0, top: 200, width: 300, height: 40};
+s.dom.sendBtn.rect = {left: 320, top: 200, width: 36, height: 36};
+s.dom.messageList.removeChild(s.u1.row);
+// Mount persistent legitimate decorations (reply-reference + owned image card) on canonical prior assistant p2.
+const p2ReplyBtn = el('button', {
+  type: 'button', class: 'reply-reference reply-chain-reference',
+  'data-message-id': makeFullId(priorSelfHex),
+}, [txt('reply to old user')]);
+const p2ImgAttrs = {'data-message-id': makeFullId(priorAsstHex), 'data-attachment-id': '11111111-2222-3333-4444-555555555555'};
+const p2ImgCard = el('button', {...p2ImgAttrs, type: 'button', class: 'attachment-image-card attachment-image-trigger',
+  'data-action': 'open-image', 'data-message-image': 'original'}, [txt('preview')]);
+const p2AttachList = el('div', {class: 'attachment-list'}, [el('div', {class: 'message-surface'}, [p2ImgCard])]);
+s.p2.row.appendChild(p2ReplyBtn);
+s.p2.body.appendChild(p2AttachList);
+const livePriorRaw = checkPreflight({...args, snapshotRefs: true, snapshotSurfaceDetails: true, priorRefs: []});
+assertEq(Array.isArray(livePriorRaw), true, 'live snapshot returns ref array, got ' + JSON.stringify(livePriorRaw));
+const livePriorSnap = livePriorRaw.sort();
+assertEq(livePriorSnap, [`Sentinel_${priorSelfHex}`, `Sentinel_${priorAsstHex}`].sort(),
+  'live snapshot priorRefs includes canonical prior USER and positive assistant refs while excluding decorations');
+s.dom.messageList.appendChild(s.u1.row);
+// With persistent legitimate decorations still present, a fresh correlated typed assistant succeeds.
+const freshAfterDecorated = makeRow({
+  fullId: makeFullId(asstHex), isSelf: false, dotMessage: true,
+  textNodes: makeFencedNodes(validJson),
+});
+s.dom.messageList.appendChild(freshAfterDecorated.row);
+assertEq(observe({...args, priorRefs: livePriorSnap}), {
+  status: 'COMPLETE', text: validJson, userRef, assistantRef: asstRef,
+  directReply: false, replyToRef: null, authorEvidence: 'DOT_MESSAGE_MARKED',
+}, 'persistent legitimate decorations allow exact correlated typed assistant readback');
+s.dom.messageList.removeChild(freshAfterDecorated.row);
+// Moving old canonical prior assistant p2 (containing valid JSON!) after new USER MUST trigger HISTORY_REORDERED.
 s.dom.messageList.removeChild(s.p2.row);
 s.dom.messageList.appendChild(s.p2.row);
-assertEq(observe(args), {status: 'HISTORY_REORDERED', userRef}, 'prior ref reordered after user turn rejected');
+assertEq(observe({...args, priorRefs: livePriorSnap}), {status: 'HISTORY_REORDERED', userRef},
+  'old canonical assistant ref from live snapshot reordered after new user turn triggers HISTORY_REORDERED');
 
 // 8. Negative: owner .self lookalike containing exact JSON/IDs is NEVER accepted as Mark D.
 s = baseSetup();
@@ -8970,6 +9182,7 @@ assertEq(observe(trainingArgs).status, 'COMPLETE', 'remount of exact turn can co
     training, training_message, training_payload = _training_dot_fixture()
     _run_dot_real_dom(
         program,
+        check=doorbell._DOT_CHECK,
         observe=doorbell._DOT_ASSISTANT_RESEARCH,
         prove=doorbell._DOT_PROVE,
         validJson=valid_json,
