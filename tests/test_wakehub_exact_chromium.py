@@ -61,12 +61,59 @@ function owner(ref, text) {
 function bindSend(btn) {
   btn.addEventListener('click', event => {
     if (btn !== send) { window.__fixtureStaleClicks += 1; return; }
-    if (!event.isTrusted || btn.disabled || list.children.length !== 1) return;
+    if (!event.isTrusted || btn.disabled || list.querySelectorAll('article.message-row.self').length !== 1) return;
     window.__fixtureClicks += 1;
     owner('__NEW_REF__', edit.textContent);
     edit.textContent=''; btn.disabled=true;
   });
 }
+window.__fixtureMountAssistantDecorations = (tall = false) => {
+  const asst = document.createElement('article');
+  asst.className = 'message-row';
+  asst.setAttribute('data-dot-message', '');
+  if (tall) asst.style.minHeight = '1400px';
+  const replyBtn = document.createElement('button');
+  replyBtn.type = 'button';
+  replyBtn.className = 'reply-reference reply-chain-reference';
+  replyBtn.setAttribute('data-message-id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~__OWNER_REF__');
+  replyBtn.textContent = 'reply';
+  const body = document.createElement('div');
+  body.className = 'message-body';
+  const loading = document.createElement('div');
+  loading.setAttribute('data-message-id', 'asst-loading-decoration-1');
+  loading.setAttribute('data-attachment-id', 'opaque-loading');
+  loading.textContent = 'loading image';
+  const imgWrap = document.createElement('div');
+  imgWrap.className = 'assistant-image-wrapper';
+  const imgBtn = document.createElement('button');
+  imgBtn.type = 'button';
+  imgBtn.setAttribute('data-message-id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~CalpicoMessage~Sentinel_99999999999999999999999999999999');
+  imgBtn.textContent = 'synthetic guarded Wake payload';
+  imgWrap.append(imgBtn);
+  body.append(loading, imgWrap);
+  asst.append(replyBtn, body);
+  list.append(asst);
+  return true;
+};
+window.__fixtureSetDraftAndCover = text => {
+  edit.textContent = text;
+  const cover = document.createElement('div');
+  cover.id = 'fixture-cover';
+  const r = edit.getBoundingClientRect();
+  cover.style.position = 'fixed';
+  cover.style.left = r.left + 'px';
+  cover.style.top = r.top + 'px';
+  cover.style.width = r.width + 'px';
+  cover.style.height = r.height + 'px';
+  cover.style.zIndex = '500';
+  document.body.append(cover);
+  return true;
+};
+window.__fixtureClearDraftAndCover = () => {
+  document.getElementById('fixture-cover')?.remove();
+  edit.textContent = '';
+  return true;
+};
 window.__fixtureReplaceSend = (left, top) => {
   const prev = send;
   const next = document.createElement('button');
@@ -258,6 +305,37 @@ async def _effect_case(connector, ws_url, generation, check_owner, room, *, mode
                 async with asyncio.timeout(5):
                     await ready.wait()
                 document = await driver.navigate_owned_dot(blank)
+        if mode == "decorated_below_fold":
+            mounted = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureMountAssistantDecorations(true)")
+            require(mounted is True, "FIXTURE_DECORATION_MOUNT_FAILED")
+            covered = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureSetDraftAndCover('stale automation draft')")
+            require(covered is True, "FIXTURE_DRAFT_COVER_FAILED")
+            require(await driver.snapshot_refs(document, surface_details=True) == "DRAFT_PRESENT",
+                    "FIXTURE_STALE_DRAFT_NOT_CLASSIFIED")
+            cleared = await _fixture_eval(connector, ws_url, blank.target_id, "window.__fixtureClearDraftAndCover()")
+            require(cleared is True, "FIXTURE_DRAFT_CLEAR_FAILED")
+            require(await driver.snapshot_refs(document, surface_details=True) == expected,
+                    "FIXTURE_DECORATED_SNAPSHOT_FAILED")
+            state.update(staging=True, binding=(document.document, expected))
+            require(await driver.insert(document, expected) in (
+                    "DOT_INSERT_STAGED_EXACT", "DOT_INSERT_STAGED_EXACT_REFOCUSED"), "FIXTURE_DECORATED_INSERT_FAILED")
+            button = await driver.await_native_button(document, expected)
+            require(button is not None, "FIXTURE_DECORATED_BUTTON_FAILED")
+            state["sending"] = True
+            hit = await driver.revalidate_hit(document, button, expected)
+            require(hit is not None, "FIXTURE_DECORATED_HIT_FAILED")
+            await driver.click_once(document, hit)
+            require(await driver.prove_user(document, expected) == NEW_REF
+                    and await driver.prove_user(document, expected) == NEW_REF, "FIXTURE_DECORATED_USER_PROOF_FAILED")
+            counts = await _fixture_eval(
+                connector, ws_url, blank.target_id, "[window.__fixtureClicks, window.__fixtureStaleClicks]")
+            require(counts == [1, 0], "FIXTURE_DECORATED_SINGLE_SEND_FAILED")
+            state["terminal"] = True
+            steps = []
+            closed = await driver.close_if_exact_owned(document, allow_blank=False, require_no_draft=True, note_step=steps.append)
+            require(closed == "CLOSED" and steps == ["T13_CLOSE_CALL", "T14_CLOSE_ACK", "T15_TARGET_ABSENT", "T16_SURVIVOR_OBSERVED"],
+                    "FIXTURE_DECORATED_CLOSE_FAILED")
+            return
         require(await driver.snapshot_refs(document) == expected, "FIXTURE_EFFECT_SNAPSHOT_FAILED")
         state.update(staging=True, binding=(document.document, expected))
         require(await driver.insert(document, expected) in (
@@ -311,6 +389,8 @@ async def effect_proof(connector, ws_url, generation, check_owner, room):
     print("EXACT_TARGET_SYNTHETIC_CLOSE_PASS")
     await _effect_case(connector, ws_url, generation, check_owner, room, mode="replace_prepress")
     print("EXACT_TARGET_SYNTHETIC_PREPRESS_REPLACE_PASS")
+    await _effect_case(connector, ws_url, generation, check_owner, room, mode="decorated_below_fold")
+    print("EXACT_TARGET_SYNTHETIC_DECORATED_BELOW_FOLD_PASS")
 
 
 async def readiness_negative_proof(connector, ws_url, target, clock, exact, reads, room):

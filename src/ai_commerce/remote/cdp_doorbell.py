@@ -158,6 +158,8 @@ const DOT_EXTRA_STOP_SEL = '[data-testid="stop-generating-button"], [data-testid
 const DOT_NON_USER_SEL = '[data-message-author-role]:not([data-message-author-role="user"]), ' +
   '[data-turn]:not([data-turn="user"]), [data-author-role]:not([data-author-role="user"]), ' +
   '[data-author]:not([data-author="user"]), [data-role="assistant"], [data-role="system"], [data-role="tool"]';
+const DOT_USER_AUTHOR_SEL = '[data-message-author-role="user"], [data-turn="user"], ' +
+  '[data-author-role="user"], [data-author="user"], [data-role="user"], [data-user-message-bubble]';
 const DOT_FULL_ID = /^[0-9a-f]{32}~[0-9a-f]{32}~CalpicoMessage~(Sentinel_[0-9a-f]{32})$/;
 const DOT_PROJ_REF = /^Sentinel_[0-9a-f]{32}$/;
 const DOT_MAX_TURN_NODES = 4096;
@@ -262,11 +264,22 @@ const unobstructed = (el, requireHit = true) => {
   const style = getComputedStyle(el);
   if (!style || style.visibility !== 'visible' || style.display === 'none' ||
       style.pointerEvents === 'none' || style.contentVisibility === 'hidden' || !opaqueEnough(el)) return false;
-  if (!requireHit) return true;
   const rect = el.getBoundingClientRect();
   if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  if (!requireHit) return true;
   const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
   return !!hit && el.contains(hit);
+};
+const editorCenterHit = (box, allowOffViewport = false) => {
+  const rect = box.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const hit = document.elementFromPoint(cx, cy);
+  if (hit) return box.contains(hit);
+  if (!allowOffViewport) return false;
+  const vw = document.documentElement?.clientWidth || 0;
+  const vh = document.documentElement?.clientHeight || 0;
+  return vw > 0 && vh > 0 && (cx < 0 || cy < 0 || cx >= vw || cy >= vh);
 };
 const sendBlock = button => {
   if (button.disabled || button.getAttribute('aria-disabled') === 'true') return 'SEND_BUTTON_DISABLED';
@@ -274,8 +287,9 @@ const sendBlock = button => {
   return null;
 };
 const sendEnabled = button => sendBlock(button) === null;
-const editableComposer = (box, requireHit = true) => box.isContentEditable &&
-  !box.closest('[aria-readonly="true"], [readonly]') && unobstructed(box, requireHit);
+const editableComposer = (box, requireHit = true, allowOffViewport = false) => box.isContentEditable &&
+  !box.closest('[aria-readonly="true"], [readonly]') && unobstructed(box, false) &&
+  (!requireHit || editorCenterHit(box, allowOffViewport));
 const plainDraft = (node, inLink = false, depth = 0) => {
   if (depth > 8) return null;
   if (node.nodeType === 3) return node.textContent;
@@ -454,7 +468,11 @@ const hasNonUserAuthor = (row, list) =>
   row.matches(DOT_NON_USER_SEL) ||
   hasAncestorInside(row, list, DOT_NON_USER_SEL) ||
   !!row.querySelector(DOT_NON_USER_SEL);
-const dotInventory = (thread = dotThread()) => {
+const hasUserAuthor = (row, list) =>
+  row.matches(DOT_USER_AUTHOR_SEL) ||
+  hasAncestorInside(row, list, DOT_USER_AUTHOR_SEL) ||
+  !!row.querySelector(DOT_USER_AUTHOR_SEL);
+const dotInventory = (thread = dotThread(), canonicalUserOnly = false) => {
   const invalid = reason => ({ok: false, ambiguous: false, reason});
   const list = dotHistoryList(thread);
   if (!list) return invalid('HISTORY_LIST');
@@ -470,10 +488,26 @@ const dotInventory = (thread = dotThread()) => {
   const knownBodies = new Set();
   const seenFullIds = new Set();
   const seenRefs = new Set();
+  const assistantRows = new Set();
+  const assistantRowFullIds = new Map();
   const rows = [];
   const refs = [];
   let duplicateRef = false;
   for (const row of allRowNodes) {
+    const isSelf = row.matches('.self');
+    const dotMsg = hasDotMessage(row, list);
+    const nonUser = hasNonUserAuthor(row, list);
+    const userAuthor = hasUserAuthor(row, list);
+    if (isSelf && (dotMsg || nonUser)) return invalid('AUTHOR');
+    if (!isSelf && (userAuthor || hasAncestorInside(row, list, '.self'))) return invalid('AUTHOR');
+    if (canonicalUserOnly && !isSelf) {
+      assistantRows.add(row);
+      const rawAsstId = row.getAttribute('data-message-id');
+      if (typeof rawAsstId === 'string' && DOT_FULL_ID.test(rawAsstId)) {
+        assistantRowFullIds.set(row, rawAsstId);
+      }
+      continue;
+    }
     if (row.getAttribute('data-turn-id') !== null) return invalid('ROW_ID');
     const fullId = row.getAttribute('data-message-id');
     if (typeof fullId !== 'string') return invalid('ROW_ID');
@@ -496,15 +530,6 @@ const dotInventory = (thread = dotThread()) => {
     knownIdNodes.add(row);
     knownIdNodes.add(body);
     knownBodies.add(body);
-    const isSelf = row.matches('.self');
-    const dotMsg = hasDotMessage(row, list);
-    const nonUser = hasNonUserAuthor(row, list);
-    if (isSelf && (dotMsg || nonUser)) return invalid('AUTHOR');
-    if (!isSelf && (row.matches('[data-message-author-role="user"], [data-turn="user"]') ||
-        hasAncestorInside(row, list, '[data-message-author-role="user"], [data-turn="user"]') ||
-        !!row.querySelector('[data-message-author-role="user"], [data-turn="user"]'))) {
-      return invalid('AUTHOR');
-    }
     let textEl = null;
     if (isSelf) {
       const bodyTexts = [...body.querySelectorAll('.message-text[data-dot-selectable-message="true"]')];
@@ -521,26 +546,58 @@ const dotInventory = (thread = dotThread()) => {
     rows.push({row, body, textEl, fullId, ref, isOwner: isSelf});
     refs.push(ref);
   }
+  const byRow = new Map(rows.map(r => [r.row, r]));
+  for (const selfRow of document.querySelectorAll('.message-row.self')) {
+    if (!byRow.has(selfRow)) return invalid('ROW_SCOPE');
+  }
+  for (const userNode of thread.querySelectorAll(DOT_USER_AUTHOR_SEL)) {
+    const owner = byRow.get(userNode.closest('article.message-row'));
+    if (!owner || !owner.isOwner) return invalid('AUTHOR');
+  }
   const allBodyNodes = [...document.querySelectorAll('.message-body')];
   if (allBodyNodes.length > DOT_MAX_ROWS) return invalid('LIMIT');
   for (const body of allBodyNodes) {
-    if (!knownBodies.has(body)) return invalid('BODY');
+    if (knownBodies.has(body)) continue;
+    if (canonicalUserOnly) {
+      const ownerRow = body.closest('article.message-row');
+      if (ownerRow && assistantRows.has(ownerRow)) continue;
+    }
+    return invalid('BODY');
   }
   for (const mt of document.querySelectorAll('.message-text[data-dot-selectable-message="true"]')) {
     const ownerBody = mt.closest('.message-body');
-    if (!ownerBody || !knownBodies.has(ownerBody)) return invalid('TEXT_SCOPE');
+    if (ownerBody && knownBodies.has(ownerBody)) continue;
+    if (canonicalUserOnly) {
+      const ownerRow = mt.closest('article.message-row');
+      if (ownerRow && assistantRows.has(ownerRow)) continue;
+    }
+    return invalid('TEXT_SCOPE');
   }
   // Native reply-chain buttons point to earlier turns (including off-page turns).
   // They render beside the message body, not as independent history rows.
-  const byRow = new Map(rows.map(r => [r.row, r]));
+  const roomPrefixes = new Set(rows.map(r => r.fullId.split('~', 2).join('~')));
   const isReplyNavigationRef = el => {
     if (!el.matches('button.reply-reference.reply-chain-reference[type="button"]') ||
         el.getAttribute('data-turn-id') !== null) return false;
-    const owner = byRow.get(el.closest('article.message-row'));
-    if (!owner || owner.body.contains(el) || el.contains(owner.body)) return false;
+    const hostRow = el.closest('article.message-row');
     const refId = el.getAttribute('data-message-id');
-    return DOT_FULL_ID.test(refId || '') && refId !== owner.fullId &&
-      refId.split('~', 2).join('~') === owner.fullId.split('~', 2).join('~');
+    if (!DOT_FULL_ID.test(refId || '')) return false;
+    const owner = byRow.get(hostRow);
+    if (owner) {
+      if (owner.body.contains(el) || el.contains(owner.body)) return false;
+      return refId !== owner.fullId &&
+        refId.split('~', 2).join('~') === owner.fullId.split('~', 2).join('~');
+    }
+    if (canonicalUserOnly && hostRow && assistantRows.has(hostRow)) {
+      if (el.closest('.message-body')) return false;
+      const asstId = assistantRowFullIds.get(hostRow);
+      if (asstId) {
+        return refId !== asstId &&
+          refId.split('~', 2).join('~') === asstId.split('~', 2).join('~');
+      }
+      return roomPrefixes.size > 0 && roomPrefixes.has(refId.split('~', 2).join('~'));
+    }
+    return false;
   };
   // Native history image cards are presentation controls for their own
   // message, not turns. The live Dot renders both the loaded image button
@@ -565,35 +622,45 @@ const dotInventory = (thread = dotThread()) => {
       el.getAttribute('data-action') === null && el.getAttribute('data-message-image') === null;
     return loaded || loading;
   };
-  let strayDuplicateRef = false;
-  let hasOutOfScopeId = false;
-  for (const el of allIdNodes) {
-    if (knownIdNodes.has(el) || isReplyNavigationRef(el) || isOwnedHistoryImageRef(el)) continue;
-    hasOutOfScopeId = true;
+  const collidesKnown = el => {
     for (const attr of ['data-message-id', 'data-turn-id']) {
       const val = el.getAttribute(attr);
       if (typeof val === 'string') {
         const m = DOT_FULL_ID.exec(val);
         const projected = m ? m[1] : val;
-        if (seenFullIds.has(val) || seenRefs.has(val) || seenRefs.has(projected)) {
-          strayDuplicateRef = true;
-        }
+        if (seenFullIds.has(val) || seenRefs.has(val) || seenRefs.has(projected)) return true;
       }
     }
+    return false;
+  };
+  let strayDuplicateRef = false;
+  let hasOutOfScopeId = false;
+  for (const el of allIdNodes) {
+    if (knownIdNodes.has(el) || isReplyNavigationRef(el) || isOwnedHistoryImageRef(el)) continue;
+    if (canonicalUserOnly) {
+      const hostRow = el.closest('article.message-row');
+      if (hostRow && assistantRows.has(hostRow) && el.getAttribute('data-turn-id') === null &&
+          !collidesKnown(el)) {
+        continue;
+      }
+    }
+    hasOutOfScopeId = true;
+    if (collidesKnown(el)) strayDuplicateRef = true;
   }
   if (duplicateRef || strayDuplicateRef) return {ok: false, ambiguous: true};
   if (hasOutOfScopeId) return invalid('STRAY_ID');
   return {ok: true, list, rows, refs};
 };
+const dotUserInventory = (thread = dotThread()) => dotInventory(thread, true);
 const turnRefs = () => {
   if (dotSurfaceBlocked(false)) return false;
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok) return false;
   return [...inv.refs];
 };
-const matches = (inv = dotInventory()) =>
+const matches = (inv = dotUserInventory()) =>
   inv.ok ? inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl)) : [];
-const inspect = (expectText = false, detail = false) => {
+const inspectComposer = (expectText = false, detail = false, allowOffViewport = false) => {
   const surface = reason => detail ? reason : 'SURFACE_UNPROVEN';
   if (!sameDocument()) return detail ? 'DOCUMENT' : 'TARGET_PAGE_CHANGED';
   if (!sameRoute()) return detail ? 'ROUTE' : 'TARGET_PAGE_CHANGED';
@@ -606,8 +673,9 @@ const inspect = (expectText = false, detail = false) => {
   if (surfaceFailure !== null) return surface(surfaceFailure);
   const thread = dotThread();
   if (!thread) return surface('THREAD');
-  const inv = dotInventory(thread);
-  if (!inv.ok) return surface(inv.ambiguous ? 'INVENTORY_AMBIGUOUS' : 'INVENTORY_' + inv.reason);
+  // Use thread + exact unique history region solely to separate composer controls.
+  const list = dotHistoryList(thread);
+  if (!list) return surface('INVENTORY_HISTORY_LIST');
   // The exact Dot and its unique marked composer own the controls. Responsive
   // wrapper, footer and editor decoration are not required for a usable composer.
   const roots = visible(DOT_ROOT_SEL);
@@ -615,7 +683,7 @@ const inspect = (expectText = false, detail = false) => {
   const root = roots[0];
   if (!thread.contains(root) || root === thread || !visibleRendered(root) ||
       visible('[data-codex-composer-root]').some(el => el !== root && thread.contains(el))) return surface('COMPOSER');
-  const region = dotComposerRegion(thread, inv.list, root);
+  const region = dotComposerRegion(thread, list, root);
   if (!region) return surface('COMPOSER');
   const wrap = root.closest(DOT_WRAP_SEL) || root;
   if (!thread.contains(wrap) || wrap === thread || wrap.closest('form')) return surface('COMPOSER');
@@ -628,20 +696,21 @@ const inspect = (expectText = false, detail = false) => {
     .filter(el => el !== box && (wrap.contains(el) || thread.contains(el)));
   if (otherEditables.length) return surface('COMPOSER');
   if (box.getAttribute('aria-disabled') === 'true') return surface('COMPOSER');
-  if (!editableComposer(box, !(expectText && nativeProjectDraft))) return surface('EDITOR_BLOCKED');
+  // Check baseline non-pointer editability/identity before draft classification.
+  if (!editableComposer(box, false)) return surface('EDITOR_BLOCKED');
   const original = box.textContent || '';
   if (expectText ? !equivalent(box, true) : original !== '') return 'DRAFT_PRESENT';
   // Draft controls may be siblings of the marked composer without a wrapper.
   // Scope semantic controls to this thread, excluding its verified history.
   const extraDrafts = [...thread.querySelectorAll(DOT_DRAFT_EDITOR_SEL)]
-    .filter(el => el !== box && !box.contains(el) && !inv.list.contains(el));
+    .filter(el => el !== box && !box.contains(el) && !list.contains(el));
   for (const el of extraDrafts) {
     const val = dotDraftText(el);
     if (val !== '' && !(expectText && wrap.contains(el) && val === args.text)) return 'DRAFT_PRESENT';
   }
   if ([...thread.querySelectorAll('input[type="file"], ' + DOT_DRAFT_CHIP_SEL)].some(
-        el => dotDraftAttachment(el, inv.list))) return 'DRAFT_PRESENT';
-  if (dotComposerMedia(region, inv.list)) return 'DRAFT_PRESENT';
+        el => dotDraftAttachment(el, list))) return 'DRAFT_PRESENT';
+  if (dotComposerMedia(region, list)) return 'DRAFT_PRESENT';
   const buttons = visible(sendSel).filter(button => root.contains(button) && visibleRendered(button));
   if (buttons.length > 1) return expectText && nativeProjectDraft ? 'SEND_BUTTON_AMBIGUOUS' : surface('SEND_CONTROL');
   if (!expectText && buttons.length) {
@@ -649,7 +718,19 @@ const inspect = (expectText = false, detail = false) => {
     if (button.tagName !== 'BUTTON' || !opaqueEnough(button)) return surface('SEND_CONTROL');
     if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') return 'DRAFT_PRESENT';
   }
-  return {box, buttons, thread, root, inventory: inv};
+  // Center-hit check runs after draft classification; never bypass genuine occlusion.
+  if (!(expectText && nativeProjectDraft) && !editorCenterHit(box, allowOffViewport)) {
+    return surface('EDITOR_BLOCKED');
+  }
+  return {box, buttons, thread, root, list};
+};
+const inspect = (expectText = false, detail = false, allowOffViewport = false) => {
+  const surface = reason => detail ? reason : 'SURFACE_UNPROVEN';
+  const composer = inspectComposer(expectText, detail, allowOffViewport);
+  if (typeof composer === 'string') return composer;
+  const inv = dotUserInventory(composer.thread);
+  if (!inv.ok) return surface(inv.ambiguous ? 'INVENTORY_AMBIGUOUS' : 'INVENTORY_' + inv.reason);
+  return {...composer, inventory: inv};
 };
 const readyProjectSend = () => {
   const result = inspect(true);
@@ -668,7 +749,7 @@ const dotProve = () => {
       args.priorRefs.some(ref => typeof ref !== 'string' || !DOT_PROJ_REF.test(ref))) {
     return false;
   }
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok) return inv.ambiguous ? 'AMBIGUOUS DOT TURN' : false;
   const matched = inv.rows.filter(r => r.isOwner && dotMessageMatches(r.textEl));
   if (matched.length > 1) return 'AMBIGUOUS DOT TURN';
@@ -1011,9 +1092,9 @@ _DOT_READY_TIMEOUT_DIAGNOSTIC_STEPS = {
     for code in _DOT_READY_TIMEOUT_DIAGNOSTIC_CODES
 }
 _DOT_SNAPSHOT_BODY = '''
- const result = inspect();
+ const result = inspect(false, false, true);
  if (result === 'SURFACE_UNPROVEN' && args.snapshotSurfaceDetails === true) {
-   const reason = inspect(false, true);
+   const reason = inspect(false, true, true);
    if (typeof reason === 'string' && (
        /^(AUTHORITY|THREAD|BUSY|OVERLAY|INVENTORY_HISTORY_LIST|INVENTORY_LIMIT|INVENTORY_ROW_SCOPE|INVENTORY_ROW_ID|INVENTORY_BODY|INVENTORY_AUTHOR|INVENTORY_TEXT_SCOPE|INVENTORY_STRAY_ID|INVENTORY_AMBIGUOUS|COMPOSER|EDITOR_COUNT|EDITOR_BLOCKED|SEND_CONTROL)$/.test(reason)))
      return 'DOT_SURFACE_' + reason;
@@ -1033,7 +1114,7 @@ _A03_DOT_OWNER_ACCOUNT = "(args) => { " + _DOT_GUARD + """
   if (markers.length !== 1) return null;
   const account = markers[0].getAttribute('data-account-id');
   if (typeof account !== 'string' || !/^[A-Za-z0-9_.:@-]{1,256}$/.test(account)) return null;
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok) return null;
   const rows = inv.rows.filter(r => r.ref === args.ownerUserRef);
   if (rows.length !== 1 || !rows[0].isOwner || !visibleRendered(rows[0].row) ||
@@ -1061,7 +1142,7 @@ _A03_DOT_OWNER_ROOM_BODY = """
   if (!DOT_PROJ_REF.test(args.ownerUserRef || '')) return roomFailure('PROBE_INVALID');
   // Do not silently downgrade an available literal account identity or ambiguity.
   if (document.querySelectorAll('[data-account-id]').length) return roomFailure('ACCOUNT_MARKER');
-  const inv = dotInventory();
+  const inv = dotUserInventory();
   if (!inv.ok || inv.ambiguous) return roomFailure('INVENTORY');
   const rows = inv.rows.filter(r => r.ref === args.ownerUserRef);
   if (rows.length === 0) return roomFailure('ANCHOR_NOT_VISIBLE');
@@ -1094,7 +1175,7 @@ def _dot_insert_body() -> str:
    }
    return reason === null ? null : 'DOT_INSERT_' + phase + '_' + reason;
  };
- const first = inspect(false, true);
+ const first = inspect(false, true, true);
  const firstStop = stopped('INITIAL', first);
  if (firstStop !== null) return firstStop;
  let box = first.box;

@@ -1,7 +1,9 @@
 import hashlib
 import unittest
 from unittest.mock import patch
-from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import NativeDotDriver, dot
+from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import (
+    NativeDotDriver, _BUTTON_HIT, _BUTTON_RELEASE_HIT, dot,
+)
 from ai_commerce.wakehub_cdp.cdp_exact_target import ExactTargetError
 
 URL = "https://chatgpt.com/dots/" + "a"*64 + "~" + "b"*32
@@ -81,6 +83,9 @@ class Wire:
                 value={"type":"string","value":"original"}
             elif dot._DOT_ASSISTANT_RESEARCH in exp:
                 value={"type":"object","value":{"status":"COMPLETE"}}
+            elif dot._A03_DOT_OWNER_ROOM_TEXT in exp:
+                assert params["throwOnSideEffect"] is False and params["contextId"] == 7
+                value={"type":"string","value":self.flags.get("room_text","owner-room-anchor")}
             elif dot._DOT_CHECK in exp:
                 assert params["throwOnSideEffect"] is False and params["contextId"] == 7
                 value={"type":"object","subtype":"array","value":["visited"]}
@@ -90,15 +95,26 @@ class Wire:
                 raise AssertionError("unknown fixed synthetic script")
             return {"result":value}
         if method=="Runtime.callFunctionOn":
-            assert dot._DOT_NATIVE_BUTTON_CURRENT in params["functionDeclaration"]
+            decl = params["functionDeclaration"]
+            assert decl in (_BUTTON_HIT, _BUTTON_RELEASE_HIT)
+            is_release = decl == _BUTTON_RELEASE_HIT
+            if not is_release:
+                assert dot._DOT_NATIVE_BUTTON_CURRENT in decl
+            else:
+                assert "dotInventory" not in decl and dot._DOT_NATIVE_BUTTON_CURRENT not in decl
             if self.on_hit is not None:
                 self.on_hit(self, params)
             if self.flags.get("stale_cdp_error") and params["objectId"] != self.button_id:
                 self.broken = True
                 raise ExactTargetError("CDP_COMMAND_REJECTED")
-            if self._dom_ready() and params["objectId"] == self.button_id and not self.occluded:
+            ok = (params["objectId"] == self.button_id and not self.occluded
+                  and (True if is_release else self._dom_ready()))
+            if ok:
                 return {"result":{"type":"object","value":list(self.point)}}
             return {"result":{"type":"object","subtype":"null"}}
+        if method=="Page.captureScreenshot":
+            assert params == {"format": "png", "clip": {"x": 0, "y": 0, "width": 1, "height": 1, "scale": 1}}
+            return {"data": ""}
         if method=="Input.dispatchMouseEvent":
             if params["type"]=="mousePressed":
                 if self.on_press is not None:
@@ -445,3 +461,93 @@ class NativeDotDriverTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "NOT_RESERVED"):
             await d.click_once(other_doc, hit)
         self.assertEqual(self._mouse_events(w), [])
+
+    async def test_room_mode_runs_one_prepress_room_gate_and_minimal_postpress_release_gate(self):
+        anchor_text = "owner-room-anchor"
+        anchor = dot.A03OwnerRoomAnchor(
+            DIGEST, "Sentinel_" + "0" * 32,
+            hashlib.sha256(anchor_text.encode("utf-8")).hexdigest(), "1" * 64,
+        )
+        room = dot.A03RoomTurnScope(anchor, "2" * 64, "3" * 40)
+        current_room = [room]
+        w = Wire(flags={"point": [22, 34], "room_text": anchor_text})
+        d = NativeDotDriver(
+            w, url=URL, target_sha256=DIGEST, message="wake",
+            payload_sha256=hashlib.sha256(b"wake").hexdigest(),
+            revalidate_owner=lambda: None,
+            opening=lambda: self.state["open"],
+            staging=lambda doc, refs: self.state["stage"] and refs == ("visited",),
+            sending=lambda doc, refs: self.state["send"] and refs == ("visited",),
+            cleanup=lambda doc: self.state["close"],
+            room_scope=room, revalidate_room=lambda: current_room[0],
+        )
+        blank = await d.create_owned_blank(self.trace.append)
+        doc = await d.navigate_owned_dot(blank)
+        refs = await d.snapshot_refs(doc)
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        calls_before_revalidate = len(w.calls)
+        hit = await d.revalidate_hit(doc, btn, refs)
+        self.assertIsNotNone(hit)
+        revalidate_calls = w.calls[calls_before_revalidate:]
+        # revalidate_hit does not repeat heavy owner_room_text DOM reads; click_once owns the final prepress gate.
+        self.assertEqual(
+            sum(1 for m, p, _ in revalidate_calls
+                if m == "Runtime.evaluate" and dot._A03_DOT_OWNER_ROOM_TEXT in p["expression"]),
+            0,
+        )
+        calls_before_click = len(w.calls)
+        await d.click_once(doc, hit)
+        click_calls = w.calls[calls_before_click:]
+        press_idx = next(i for i, (m, p, _) in enumerate(click_calls)
+                         if m == "Input.dispatchMouseEvent" and p["type"] == "mousePressed")
+        release_idx = next(i for i, (m, p, _) in enumerate(click_calls)
+                           if m == "Input.dispatchMouseEvent" and p["type"] == "mouseReleased")
+        prepress_calls = click_calls[:press_idx]
+        between_calls = click_calls[press_idx + 1:release_idx]
+        # Exactly one final full prepress room proof pair (2 samples) before mousePressed.
+        self.assertEqual(
+            sum(1 for m, p, _ in prepress_calls
+                if m == "Runtime.evaluate" and dot._A03_DOT_OWNER_ROOM_TEXT in p["expression"]),
+            2,
+        )
+        # Between mousePressed and mouseReleased: zero room history reads and minimal release hit check only.
+        self.assertEqual(
+            sum(1 for m, p, _ in between_calls
+                if m == "Runtime.evaluate" and dot._A03_DOT_OWNER_ROOM_TEXT in p["expression"]),
+            0,
+        )
+        between_hits = [p["functionDeclaration"] for m, p, _ in between_calls if m == "Runtime.callFunctionOn"]
+        self.assertEqual(between_hits, [_BUTTON_RELEASE_HIT])
+        self.assertEqual(self._mouse_events(w), [("mousePressed", (22, 34)), ("mouseReleased", (22, 34))])
+
+    async def test_postpress_room_scope_revocation_stops_before_release(self):
+        anchor_text = "owner-room-anchor"
+        anchor = dot.A03OwnerRoomAnchor(
+            DIGEST, "Sentinel_" + "0" * 32,
+            hashlib.sha256(anchor_text.encode("utf-8")).hexdigest(), "1" * 64,
+        )
+        room = dot.A03RoomTurnScope(anchor, "2" * 64, "3" * 40)
+        other_room = dot.A03RoomTurnScope(anchor, "4" * 64, "3" * 40)
+        current_room = [room]
+        w = Wire(flags={"point": [22, 34], "room_text": anchor_text})
+        d = NativeDotDriver(
+            w, url=URL, target_sha256=DIGEST, message="wake",
+            payload_sha256=hashlib.sha256(b"wake").hexdigest(),
+            revalidate_owner=lambda: None,
+            opening=lambda: self.state["open"],
+            staging=lambda doc, refs: self.state["stage"] and refs == ("visited",),
+            sending=lambda doc, refs: self.state["send"] and refs == ("visited",),
+            cleanup=lambda doc: self.state["close"],
+            room_scope=room, revalidate_room=lambda: current_room[0],
+        )
+        blank = await d.create_owned_blank(self.trace.append)
+        doc = await d.navigate_owned_dot(blank)
+        refs = await d.snapshot_refs(doc)
+        btn = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        hit = await d.revalidate_hit(doc, btn, refs)
+        w.on_press = lambda _wire, _params: current_room.__setitem__(0, other_room)
+        with self.assertRaisesRegex(ExactTargetError, "CDP_DOT_RELEASE_UNVERIFIED"):
+            await d.click_once(doc, hit)
+        self.assertEqual(self._mouse_events(w), [("mousePressed", (22, 34))])

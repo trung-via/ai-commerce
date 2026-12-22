@@ -6662,10 +6662,57 @@ assertEq(check(args), 'READY', 'non-empty grouped dot thread preflight ready');
 const snap = refsFn(args).sort();
 assertEq(snap, [
   `Sentinel_${selfHex1}`, `Sentinel_${selfHex2}`,
-  `Sentinel_${asstHex1}`, `Sentinel_${asstHex2}`,
-].sort(), 'projected prior inventory captures unique logical rows without exposing full IDs');
+].sort(), 'projected prior inventory captures unique canonical USER rows without exposing full IDs');
 args.standbyRefs = snap;
 args.priorRefs = snap;
+
+// 2b. Unrelated assistant decorations (image/reply/loading/presentation IDs) do not block composer or USER proof.
+const decoratedAsst = el('article', {class: 'message-row', 'data-dot-message': ''}, [
+  el('button', {
+    type: 'button', class: 'reply-reference reply-chain-reference',
+    'data-message-id': makeFullId(selfHex1),
+  }, [txt('quoted user turn')]),
+  el('div', {class: 'message-body'}, [
+    el('div', {class: 'message-text', 'data-dot-selectable-message': 'true'}, [txt('assistant with decorations')]),
+    el('div', {class: 'custom-image-wrap'}, [
+      el('div', {'data-message-id': 'asst-image-loading-1', 'data-attachment-id': 'opaque-loading'}),
+      el('button', {type: 'button', 'data-message-id': makeFullId('99'.repeat(16))}, [txt(args.text)]),
+    ]),
+  ]),
+  el('div', {class: 'message-body'}, [el('span', {'data-message-id': 'reply-preview-opaque'})]),
+]);
+dom.messageList.appendChild(decoratedAsst);
+assertEq(check(args), 'READY', 'unrelated assistant decorations do not block composer preflight');
+assertEq(check({...args, snapshotRefs: true}).sort(), snap, 'assistant decorations do not alter canonical USER snapshot');
+assertEq(refsFn(args).sort(), snap, 'assistant decorations do not add canonical USER refs');
+
+// Possible USER aliases (non-article .self, user author attrs, data-turn-id, or USER ID collision) MUST fail closed.
+const divSelfAlias = el('div', {class: 'message-row self', 'data-message-id': makeFullId('88'.repeat(16))}, [txt(args.text)]);
+dom.messageList.appendChild(divSelfAlias);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_ROW_SCOPE', 'non-article .message-row.self alias rejected');
+dom.messageList.removeChild(divSelfAlias);
+
+const asstUserRoleAlias = el('article', {class: 'message-row', 'data-message-author-role': 'user'}, [txt('alias')]);
+dom.messageList.appendChild(asstUserRoleAlias);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AUTHOR', 'non-self row with user author role rejected');
+dom.messageList.removeChild(asstUserRoleAlias);
+
+const asstBubbleAlias = el('article', {class: 'message-row'}, [el('div', {'data-user-message-bubble': ''}, [txt('alias')])]);
+dom.messageList.appendChild(asstBubbleAlias);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AUTHOR', 'non-self row with user bubble alias rejected');
+dom.messageList.removeChild(asstBubbleAlias);
+
+const asstTurnIdAlias = el('article', {class: 'message-row'}, [el('span', {'data-turn-id': 'turn-1'})]);
+dom.messageList.appendChild(asstTurnIdAlias);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_STRAY_ID', 'data-turn-id inside assistant row rejected');
+dom.messageList.removeChild(asstTurnIdAlias);
+
+const asstCollidingUserId = el('article', {class: 'message-row', 'data-message-id': makeFullId(selfHex1, '9'.repeat(32), '8'.repeat(32))});
+dom.messageList.appendChild(asstCollidingUserId);
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_INVENTORY_AMBIGUOUS', 'assistant row colliding with canonical USER ref rejected');
+dom.messageList.removeChild(asstCollidingUserId);
+
+dom.messageList.removeChild(decoratedAsst);
 
 // 3. Forbidden authority / route / clock / document readiness checks across ALL 8 Dot scripts.
 for (const badArgs of [
@@ -6883,7 +6930,27 @@ dom.editor.removeAttribute('readonly');
 
 const blocker = el('div');
 hitOverride.set(dom.editor, blocker);
-assertEq(check(args), 'SURFACE_UNPROVEN', 'occluded editor rejected');
+assertEq(check(args), 'SURFACE_UNPROVEN', 'occluded empty editor rejected');
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_EDITOR_BLOCKED', 'occluded empty editor reports EDITOR_BLOCKED');
+// Nonempty stale/unrelated draft MUST report DRAFT_PRESENT even when editor center hit is false.
+dom.editor.textContent = '[AI COMMERCE PROJECT DECISION WAKE]\nolder automation draft payload';
+assertEq(check(args), 'DRAFT_PRESENT', 'nonempty draft reports DRAFT_PRESENT even when center hit is occluded');
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DRAFT_PRESENT', 'detailed preflight still reports DRAFT_PRESENT on occluded draft');
+assertEq(insert(args), 'DOT_INSERT_UNEXPECTED_DRAFT', 'insert refuses stale draft with occluded center hit before write');
+// Baseline non-pointer editability failure (readonly) still fails closed before draft classification.
+dom.editor.setAttribute('aria-readonly', 'true');
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_EDITOR_BLOCKED', 'readonly editor with text still fails closed');
+dom.editor.removeAttribute('aria-readonly');
+hitOverride.set(dom.editor, null);
+assertEq(check(args), 'DRAFT_PRESENT', 'nonempty draft reports DRAFT_PRESENT when center hit is null');
+dom.editor.replaceChildren();
+// Empty editor with center hit null inside viewport fails closed; below viewport fold allows read-only preflight.
+assertEq(check({...args, snapshotSurfaceDetails: true}), 'DOT_SURFACE_EDITOR_BLOCKED', 'empty editor with null center hit in viewport fails closed');
+html.clientWidth = 800;
+html.clientHeight = 500;
+dom.editor.rect = {left: 0, top: 900, width: 300, height: 40};
+assertEq(check(args), 'READY', 'empty editor scrolled below viewport fold allowed in read-only preflight');
+dom.editor.rect = {left: 0, top: 200, width: 300, height: 40};
 hitOverride.clear();
 
 dom.sendBtn.disabled = false;
@@ -7275,10 +7342,21 @@ dupFresh1.row.style.opacity = '0';
 assertEq(prove(args), false, 'opacity-0 matching owner row rejected');
 dupFresh1.row.style.opacity = '1';
 
-// Fresh streaming assistant reply alongside our fresh owner row still proves our owner row.
+// Fresh streaming assistant reply and decorated assistant row alongside our fresh owner row still prove our owner row.
 const freshAsstReply = makeRow({fullId: makeFullId('23'.repeat(16)), isSelf: false, dotMessage: true, textNodes: [txt('Acknowledged.')]});
+const decoratedFreshAsst = el('article', {class: 'message-row', 'data-dot-message': ''}, [
+  el('button', {
+    type: 'button', class: 'reply-reference reply-chain-reference',
+    'data-message-id': makeFullId(freshHexA),
+  }, [txt('reply link')]),
+  el('div', {class: 'message-body'}, [
+    el('div', {'data-message-id': 'asst-loading-spinner', 'data-attachment-id': 'temp-id'}),
+  ]),
+]);
 dom.messageList.appendChild(freshAsstReply.row);
-assertEq(prove(args), `Sentinel_${freshHexA}`, 'fresh owner row proven alongside assistant reply');
+dom.messageList.appendChild(decoratedFreshAsst);
+assertEq(prove(args), `Sentinel_${freshHexA}`, 'fresh owner row proven alongside decorated assistant reply');
+dom.messageList.removeChild(decoratedFreshAsst);
 dom.messageList.removeChild(freshAsstReply.row);
 
 // Inventory cap (> 2048 rows / > 4096 id nodes) fails closed across check, refs and prove.
@@ -8052,21 +8130,41 @@ assertEq(ready(args), true, 'logical multiline draft verified after refocus');
 // after the Python snapshot or during the synchronous pre-write checks.
 const recoveryArgs = {...args, requireKnownPriorRefs: true, priorRefs: ['Sentinel_' + '01'.repeat(16)]};
 dom = buildTree();
-dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row before recovery insert'));
-assertEq(insert(recoveryArgs), 'DOT_INSERT_INITIAL_INVENTORY_CHANGED', 'recovery rejects new row on entry');
+dom.messageList.appendChild(makeRow('08'.repeat(16), 'new user row before recovery insert', true));
+assertEq(insert(recoveryArgs), 'DOT_INSERT_INITIAL_INVENTORY_CHANGED', 'recovery rejects new canonical USER row on entry');
 assertEq(commandCount, 0, 'recovery entry rejects before any write');
 dom = buildTree();
 dom.editor.addEventListener('focus', () => {
-  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row during recovery focus'));
+  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new user row during recovery focus', true));
 });
-assertEq(insert(recoveryArgs), 'DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED', 'recovery detects row during focus');
+assertEq(insert(recoveryArgs), 'DOT_INSERT_AFTER_FOCUS_INVENTORY_CHANGED', 'recovery detects canonical USER row during focus');
 assertEq(commandCount, 0, 'recovery focus rejects before any write');
 dom = buildTree();
 onSelectionChange = () => {
-  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new row after recovery selection'));
+  dom.messageList.appendChild(makeRow('08'.repeat(16), 'new user row after recovery selection', true));
 };
-assertEq(insert(recoveryArgs), 'DOT_INSERT_BEFORE_WRITE_INVENTORY_CHANGED', 'last check sees row after selection');
+assertEq(insert(recoveryArgs), 'DOT_INSERT_BEFORE_WRITE_INVENTORY_CHANGED', 'last check sees canonical USER row after selection');
 assertEq(commandCount, 0, 'recovery last check rejects before any write');
+
+// Off-viewport empty editor scrolls into view on focus -> succeeds; unscrollable off-viewport editor fails AFTER_FOCUS with 0 commands.
+html.clientWidth = 800;
+html.clientHeight = 500;
+dom = buildTree();
+dom.editor.rect = {left: 0, top: 900, width: 300, height: 40};
+hitOverride.set(dom.editor, null);
+dom.editor.addEventListener('focus', () => {
+  dom.editor.rect = {left: 0, top: 200, width: 300, height: 40};
+  hitOverride.clear();
+});
+assertEq(insert(args), 'DOT_INSERT_STAGED_EXACT', 'off-viewport editor scrolled into view by focus stages once');
+assertEq(commandCount, 1, 'scrolled-into-view editor executes one command');
+
+dom = buildTree();
+dom.editor.rect = {left: 0, top: 900, width: 300, height: 40};
+hitOverride.set(dom.editor, null);
+assertEq(insert(args), 'DOT_INSERT_AFTER_FOCUS_EDITOR_BLOCKED', 'still-off-viewport editor after focus fails closed before write');
+assertEq(commandCount, 0, 'still-off-viewport editor executes zero commands');
+hitOverride.clear();
 
 // Variant where framework autofocuses the replacement editor inside focus listener.
 dom = buildTree();

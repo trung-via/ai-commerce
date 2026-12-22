@@ -54,6 +54,8 @@ class NativeExactDotRunnerTests(TestCase):
                 assert token is doc and surface_details
                 if fail == "surface":
                     return "DOT_SURFACE_INVENTORY_BODY"
+                if fail == "draft":
+                    return "DRAFT_PRESENT"
                 return ("existing",)
             async def insert(self, token, refs):
                 assert token is doc and cfg["staging"](doc.document,refs)
@@ -79,6 +81,9 @@ class NativeExactDotRunnerTests(TestCase):
                 return "actual-ref"
             async def close_if_exact_owned(self, token, **kw):
                 assert cfg["cleanup"](token.document)
+                if fail == "draft" and kw.get("require_no_draft"):
+                    actions.append("wait_draft")
+                    return "WAIT_DRAFT"
                 actions.append("close")
             async def read_original_a10(self, token, ref):
                 if fail=="readback":
@@ -132,6 +137,14 @@ class NativeExactDotRunnerTests(TestCase):
         self.assertNotIn("T04_DOT_SURFACE_THREAD=", log.getvalue())
         self.assertEqual((result.status,result.code),("HOLD","PROJECT_SURFACE_UNVERIFIED"))
         self.assertEqual((saved.phase,saved.native_staging,actions),("PRE_SEND",False,["opened","close"]))
+
+    def test_stale_draft_in_preflight_holds_draft_present_without_staging_click_or_close(self):
+        log = StringIO()
+        with redirect_stderr(log):
+            result, saved, actions = self.run_fixture(fail="draft")
+        self.assertEqual((result.status, result.code), ("HOLD", "DRAFT_PRESENT"))
+        self.assertEqual((saved.phase, saved.native_staging, actions), ("PRE_SEND", False, ["opened", "wait_draft"]))
+        self.assertNotIn("T04_DOT_SURFACE_EDITOR_BLOCKED=", log.getvalue())
 
     def test_ready_timeout_diagnostic_preserves_pre_send_staging_and_no_click(self):
         for lane in ("generic", "A10", "A03"):
