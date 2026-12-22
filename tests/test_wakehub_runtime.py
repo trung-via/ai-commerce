@@ -20837,6 +20837,70 @@ def test_verify_project_journal_frozen_direct_pre_send_opening_and_invariants(
 
 
 
+@pytest.mark.parametrize("mode", ["exact", "bad_json", "object", "duplicate", "unrelated",
+                                  "open_same_head", "open_duplicate", "open_object"])
+def test_gha02_pr_inventory_reads_exact_arrays_through_default_transport(monkeypatch, mode):
+    from ai_commerce.remote import github_artifact_authority as transport
+
+    root = f"{transport._API}/repos/{r.REPOSITORY}"
+    head = "a" * 40
+    associated = f"{root}/commits/{head}/pulls?per_page=100"
+    open_url = f"{root}/pulls?state=open&per_page=100"
+    repo = {"full_name": r.REPOSITORY, "id": r._HOSTOPS_REPOSITORY_ID}
+    pr = {"number": 2241, "state": "closed", "merged_at": "2026-12-09T01:00:01Z",
+          "merge_commit_sha": "d" * 40, "head": {"sha": head, "repo": repo},
+          "base": {"ref": "main", "repo": repo}}
+    open_pr = {"number": 2242, "state": "open", "head": {"sha": "b"*40}}
+    payloads = {associated: [pr], open_url: [open_pr]}
+    if mode == "bad_json":
+        payloads[associated] = None
+    elif mode == "object":
+        payloads[associated] = {"pull_requests": [pr]}
+    elif mode == "duplicate":
+        payloads[associated] = [pr, pr]
+    elif mode == "unrelated":
+        payloads[associated] = [dict(pr, head={"sha": "c"*40, "repo": repo})]
+    elif mode == "open_same_head":
+        payloads[open_url] = [dict(open_pr, head={"sha": head})]
+    elif mode == "open_duplicate":
+        payloads[open_url] = [open_pr, open_pr]
+    elif mode == "open_object":
+        payloads[open_url] = {"pull_requests": []}
+
+    calls = []
+    def fetch(url, token, *, max_bytes, accept, timeout):
+        assert token == "fixture"
+        assert max_bytes == transport._MAX_JSON and max_bytes == 512*1024
+        assert 0 < timeout <= 15
+        calls.append(url)
+        if url not in payloads:
+            return b"[]"
+        value = payloads[url]
+        return json.dumps(value).encode("utf-8") if value is not None else b"[broken"
+
+    monkeypatch.setattr(transport, "_fetch", fetch)
+    reader = r.GitHubExactRunReader(token_provider=lambda: "fixture")
+    source = SimpleNamespace(reader=reader, standing={"repository_id": r._HOSTOPS_REPOSITORY_ID})
+    if mode in ("bad_json", "object", "open_object"):
+        with pytest.raises(ValueError):
+            r.GitHubEventSource._gha02_merged_pr(source, root, "fixture", head, 2241)
+    else:
+        assert r.GitHubEventSource._gha02_merged_pr(source, root, "fixture", head, 2241) is (mode == "exact")
+    if mode == "exact":
+        assert calls == [associated, open_url]
+        # Default authority object mode still rejects both arrays, as it did
+        # before the exact-run reader opted in for the two closed URL shapes.
+        for url in (associated, open_url):
+            with pytest.raises(ValueError, match="GITHUB_RESPONSE_INVALID"):
+                transport.GitHubRestArtifactAuthority._read_json(url, "fixture")
+        for url in (f"{root}/pulls", f"{root}/pulls?state=open&per_page=99",
+                    f"{root}/actions/runs/1/attempts/1"):
+            with pytest.raises(ValueError, match="GITHUB_RESPONSE_INVALID"):
+                reader.read_json(url, "fixture")
+            with pytest.raises(ValueError, match="GITHUB_API_URL_INVALID"):
+                transport.GitHubRestArtifactAuthority._read_json(url, "fixture", exact_wake_pr_list=True)
+
+
 @pytest.mark.parametrize("mode, expected", [
     ("merged_then_noop", 1), ("exact_ci_gate", 1), ("unrelated_merge", 2),
     ("missing_marker", 2), ("failed_gate", 2), ("failed_ci", 1),

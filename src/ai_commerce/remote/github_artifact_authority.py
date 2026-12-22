@@ -24,6 +24,10 @@ from .wake_adapter import GitHubArtifactProvenance
 
 _API = "https://api.github.com"
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_EXACT_WAKE_PR_LIST_URL = re.compile(
+    re.escape(_API + "/repos/trung-via/ai-commerce") +
+    r"/(?:commits/[0-9a-f]{40}/pulls\?per_page=100|pulls\?state=open&per_page=100)\Z"
+)
 _MAX_ZIP = 16 * 1024 * 1024
 _MAX_JSON = 512 * 1024
 _HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "ai-commerce-ef02-artifact-authority",
@@ -177,10 +181,12 @@ class GitHubRestArtifactAuthority:
             return False
 
     @staticmethod
-    def _read_json(url: str, token: str, *, timeout=15) -> dict:
+    def _read_json(url: str, token: str, *, timeout=15, exact_wake_pr_list=False) -> dict | list:
+        if exact_wake_pr_list and _EXACT_WAKE_PR_LIST_URL.fullmatch(url) is None:
+            raise ValueError("GITHUB_API_URL_INVALID")
         result = _decode_unique(_fetch(url, token, max_bytes=_MAX_JSON,
                                        accept=_HEADERS["Accept"], timeout=timeout).decode("utf-8"))
-        if not isinstance(result, dict):
+        if type(result) is not (list if exact_wake_pr_list else dict):
             raise ValueError("GITHUB_RESPONSE_INVALID")
         return result
 

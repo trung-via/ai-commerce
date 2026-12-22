@@ -22,7 +22,7 @@ from typing import Callable
 
 from .completion_event import build_completion_event, validate_completion_event
 from .github_artifact_authority import (
-    GitHubRestArtifactAuthority, _API, _MAX_ZIP, _json_from_archive,
+    GitHubRestArtifactAuthority, _API, _MAX_ZIP, _json_from_archive, _EXACT_WAKE_PR_LIST_URL,
 )
 from .local_wake_entry import _windows_process_sid, send_one, LocalWakeConfigError
 from .github_read_retry import GitHubReadBudget
@@ -61,8 +61,11 @@ class GitHubExactRunReader:
                  read_json=None, read_archive=None, read_budget=None):
         self.token_provider = token_provider
         self.read_budget = read_budget or GitHubReadBudget()
-        raw_json = read_json or (lambda u, t: GitHubRestArtifactAuthority._read_json(
-            u, t, timeout=self.read_budget.timeout()))
+        def default_json(url, token):
+            options = {"exact_wake_pr_list": True} if _EXACT_WAKE_PR_LIST_URL.fullmatch(url) else {}
+            return GitHubRestArtifactAuthority._read_json(url, token, timeout=self.read_budget.timeout(), **options)
+
+        raw_json = read_json or default_json
         raw_archive = read_archive or (lambda u, t: GitHubRestArtifactAuthority._read_bytes(
             u, t, timeout=self.read_budget.timeout()))
         self.read_json = lambda u, t: self.read_budget.read(raw_json, u, t)
