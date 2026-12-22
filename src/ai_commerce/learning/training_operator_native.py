@@ -152,13 +152,17 @@ def check_held_directional_acl(handle, *, writer, reader, directory):
 
 
 @contextmanager
-def hold_grader_process(expected, *, image: Path, owner_sid: str, owner_session: int):
+def hold_grader_process(expected, *, image: Path, owner_sid: str, owner_session: int,
+                        owner_local=False):
     """Keep one exact real process handle. Denial across Standard SIDs is HOLD."""
     check(os.name == "nt" and type(expected) is GraderProcess and expected.elevated is False
           and type(expected.sid) is str and _SID.fullmatch(expected.sid) and _SID.fullmatch(owner_sid)
-          and owner_sid != expected.sid and type(owner_session) is int and owner_session > 0
+          and type(owner_local) is bool and ((owner_sid == expected.sid) if owner_local else owner_sid != expected.sid)
+          and type(owner_session) is int and owner_session > 0
           and type(expected.session) is int and 0 < expected.session <= 0xffffffff
-          and expected.session != owner_session and type(expected.pid) is int and 0 < expected.pid <= 0xffffffff
+          and ((expected.session == owner_session) if owner_local else expected.session != owner_session)
+          and type(expected.pid) is int and 0 < expected.pid <= 0xffffffff
+          and (not owner_local or expected.pid != os.getpid())
           and type(expected.created_filetime) is int and 0 < expected.created_filetime < 2**63
           and hx(expected.image_sha256) and isinstance(image, Path) and image.is_absolute()
           and image.resolve(strict=True) == image and windows_identity() == (owner_sid,False))

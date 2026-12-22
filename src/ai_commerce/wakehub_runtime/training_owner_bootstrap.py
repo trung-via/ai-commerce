@@ -10,7 +10,7 @@ import sys
 def main():
     try:
         if (len(sys.argv) != 2 or sys.argv[1] not in ("provision-room-training", "prepare-room-training-admission", "accept-room-training-admission",
-                                                         "prepare-training-start", "submit-training-start")
+                                                         "prepare-training-start", "submit-training-start", "run-owner-local-grader")
                 or os.name != "nt" or not sys.flags.isolated or not sys.flags.no_site
                 or not sys.dont_write_bytecode or sys.stdin is None or not sys.stdin.isatty()
                 or any(os.environ.get(k) for k in ("CI", "GITHUB_ACTIONS", "GITHUB_RUN_ID", "GITHUB_EVENT_PATH"))
@@ -48,10 +48,15 @@ def main():
         loader.get_code = get_code
         try:
             sys.path[:0] = [str(src), str(deps)]
-            from ai_commerce.learning.training_operator_owner import attended_owner_command
-            result = attended_owner_command({"source_sha":run["source_sha"], "source_digest":source_digest},
-                                            sys.argv[1],
-                                            release_files=files if sys.argv[1] == "provision-room-training" else None)
+            pins = {"source_sha":run["source_sha"],"source_digest":source_digest}
+            if sys.argv[1] == "run-owner-local-grader":
+                from ai_commerce.learning.training_operator_grader_role import run_owner_local_grader
+                run_owner_local_grader(bootstrap=pins,image=Path(sys._base_executable))
+                result = b'{"status":"GRADER_ACTOR_FINISHED"}\n'
+            else:
+                from ai_commerce.learning.training_operator_owner import attended_owner_command
+                result = attended_owner_command(pins, sys.argv[1],
+                    release_files=files if sys.argv[1] == "provision-room-training" else None)
         finally:
             loader.get_code = original
         sys.stdout.buffer.write(result)

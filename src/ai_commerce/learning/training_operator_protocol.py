@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 from ai_commerce.hostops_v3.auth import verify_signature
 from ai_commerce.hostops_v3.contract import Denied, canonical, decode, shape
 from .training_identity import training_identity_fields
-from .training_admission import TrainingLaunchBinding, TrainingOwnerEnrollment, verify_training_admission
+from .training_admission import (TrainingLaunchBinding, TrainingOwnerEnrollment, verify_training_admission,
+                                 ISOLATED_ACCOUNT, OWNER_LOCAL_TRUE_FLAT)
 from .training_grade import TrainingGradeAuthority, _pinned_file
 from .training_verifier_custody import windows_training_verifier_custody
 
@@ -43,6 +44,7 @@ class OperatorChallenge:
     nonce: str
     issued_at: int
     expires_at: int
+    trust_mode: str = ISOLATED_ACCOUNT
 
 
 @dataclass(frozen=True, repr=False)
@@ -71,7 +73,9 @@ def challenge_body(scope: OperatorChallenge, now: int) -> dict:
           and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", launch.launch_instance)
           and type(launch.route_generation) is int and launch.route_generation > 0
           and all(type(x) is str and _SID.fullmatch(x) for x in (launch.windows_sid, scope.grader_sid))
-          and launch.windows_sid != scope.grader_sid
+          and ((scope.trust_mode == ISOLATED_ACCOUNT and launch.windows_sid != scope.grader_sid)
+               or (scope.trust_mode == OWNER_LOCAL_TRUE_FLAT and launch.owner_room is not None
+                   and launch.windows_sid == scope.grader_sid))
           and all(hx(x) for x in (scope.run_sha256, scope.plan_sha256, scope.paused_sha256,
                                   scope.grant_sha256, scope.nonce))
           and type(scope.manifests) is tuple and len(scope.manifests) == 2
@@ -81,7 +85,10 @@ def challenge_body(scope: OperatorChallenge, now: int) -> dict:
     identity = training_identity_fields(launch.account_id, launch.owner_room)
     check(launch.owner_room is None or launch.owner_room.native_run_sha256 == scope.run_sha256)
     schema = "TrainingOperatorChallenge.v1" if launch.owner_room is None else "TrainingRoomOperatorChallenge.v1"
-    return {"schema":schema, "run_sha256":scope.run_sha256,
+    if scope.trust_mode == OWNER_LOCAL_TRUE_FLAT:
+        schema = "TrainingRoomOperatorChallenge.v2"
+    return {"schema":schema, **({"trust_mode":scope.trust_mode} if scope.trust_mode == OWNER_LOCAL_TRUE_FLAT else {}),
+            "run_sha256":scope.run_sha256,
             "source_sha":launch.source_sha, "instance":launch.launch_instance,
             "owner_sid":launch.windows_sid, **identity, "route_id":"decision-project",
             "route_generation":launch.route_generation, "dot_target_sha256":launch.dot_target_sha256,
@@ -95,7 +102,8 @@ def ready_body(scope, process, *, owner_session, principal, now):
     commitment = digest(canonical(challenge_body(scope, now)))
     check(type(process) is GraderProcess and type(owner_session) is int and owner_session > 0
           and type(process.session) is int and 0 < process.session <= 0xffffffff
-          and owner_session != process.session and process.sid == scope.grader_sid
+          and ((owner_session == process.session) if scope.trust_mode == OWNER_LOCAL_TRUE_FLAT
+               else owner_session != process.session) and process.sid == scope.grader_sid
           and process.elevated is False and type(process.pid) is int and 0 < process.pid <= 0xffffffff
           and type(process.created_filetime) is int and 0 < process.created_filetime < 2**63
           and hx(process.image_sha256) and principal == "training-grader-hostops-01")
@@ -129,7 +137,8 @@ def verify_operator_start(scope, *, grant, ready, start, owner, grader, observed
     """Only protected caller can obtain observations; transcript is not a CAS permit."""
     try:
         check(type(owner) is TrainingOwnerEnrollment and type(grader) is TrainingGradeAuthority
-              and type(scope) is OperatorChallenge and type(grant) is bytes
+              and type(scope) is OperatorChallenge and owner.trust_mode == scope.trust_mode
+              and type(grant) is bytes
               and digest(grant) == scope.grant_sha256 and callable(revalidate) and callable(now))
         revalidate()
         with windows_training_verifier_custody(owner.ssh_keygen, owner.ssh_keygen_sha256) as exe:

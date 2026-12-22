@@ -119,3 +119,25 @@ def test_exact_training_owner_grant_is_not_generic_authority(tmp_path):
     same_key = envelope({**grant, "binding": {**grant["binding"], "grader_policy_sha256": copied_digest}})
     with pytest.raises(ValueError, match="TRAINING_ADMISSION_UNVERIFIED"):
         verify_training_admission(same_key, same_enrol, launch, manifests, same_grader, now=100)
+
+    # Same keypair fixture, different explicit owner-local scope, actual OpenSSH signature.
+    from ai_commerce.learning.training_admission import OWNER_LOCAL_TRUE_FLAT
+    from ai_commerce.learning.training_identity import TrainingOwnerRoomIdentity
+    local_launch = replace(launch,account_id=None,owner_room=TrainingOwnerRoomIdentity("a"*64,"b"*64))
+    local_owner = replace(enrollment,trust_mode=OWNER_LOCAL_TRUE_FLAT)
+    local_body = prepare_training_admission_body(local_owner,local_launch,manifests,authority,
+        issued_at=90,expires_at=200,now=100)
+    assert local_body["schema"] == "TrainingNativeOwnerAdmissionRoom.v2"
+    assert local_body["binding"]["trust_mode"] == OWNER_LOCAL_TRUE_FLAT
+    exact_local = envelope(local_body,"training-v2-owner-room-admission@ai-commerce")
+    verify_training_admission(exact_local,local_owner,local_launch,manifests,authority,now=100)
+    for alternate in (enrollment, replace(local_owner,trust_mode="UNKNOWN")):
+        with pytest.raises(ValueError):
+            verify_training_admission(exact_local,alternate,local_launch,manifests,authority,now=100)
+    with pytest.raises(ValueError):
+        prepare_training_admission_body(local_owner,launch,manifests,authority,
+            issued_at=90,expires_at=200,now=100)
+    isolated_room = envelope(prepare_training_admission_body(enrollment,local_launch,manifests,authority,
+        issued_at=90,expires_at=200,now=100),"training-v2-owner-room-admission@ai-commerce")
+    with pytest.raises(ValueError):
+        verify_training_admission(isolated_room,local_owner,local_launch,manifests,authority,now=100)

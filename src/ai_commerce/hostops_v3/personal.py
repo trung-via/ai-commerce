@@ -12,7 +12,7 @@ import asyncio
 import base64
 from collections import namedtuple
 from contextlib import ExitStack, closing, contextmanager, suppress
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -4046,7 +4046,8 @@ def _acquire_supervisor_tick_slot(runtime):
 
 
 def _a03_successor_from_protected_run(runtime, project, requested_a10, run, *, expected_successor=None,
-                                      allow_exact_recovery=False):
+                                      allow_exact_recovery=False, cleared_selector=None,
+                                      approval_sha256=None, approval_comment_id=None):
     """Derive one successor lane from authenticated existing owner/native custody."""
     from ai_commerce.production_orchestration import ProductionPipelineOrchestrator
 
@@ -4070,17 +4071,59 @@ def _a03_successor_from_protected_run(runtime, project, requested_a10, run, *, e
     scope = project.raw.get(runtime._PRODUCTION_RESEARCH_CONFIG)
     if type(scope) is not dict:
         deny(failure)
-    matches = ProductionPipelineOrchestrator.discover_committed_a10_research(
-        state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
-        authorization_ref=scope["authorization_ref"], include_accepted=True, request_sha256=requested_a10,
-    )
-    if (len(matches) != 1 or matches[0].request_sha256 != requested_a10
-            or matches[0].source_sha != origin["source_sha"]):
-        deny(failure)
+    if cleared_selector is None:
+        matches = ProductionPipelineOrchestrator.discover_committed_a10_research(
+            state_dir=scope["state_dir"], a10_state_dir=scope["a10_state_dir"],
+            authorization_ref=scope["authorization_ref"], include_accepted=True, request_sha256=requested_a10,
+        )
+        if (len(matches) != 1 or matches[0].request_sha256 != requested_a10
+                or matches[0].source_sha != origin["source_sha"]):
+            deny(failure)
     selected = {"origin_policy_sha256": runtime.digest(origin), "a10_request_sha256": requested_a10,
                 "executor_source_sha": run["source_sha"], "executor_source_digest": run["source_digest"],
                 "executor_run_instance": run["instance"], "room_anchor_sha256": anchor.commitment}
     existing = policy.get("successor_executor")
+    if cleared_selector is not None:
+        if (expected_successor is not None or not runtime._valid_a03_cleared_selector(cleared_selector)
+                or not runtime._chrome_digest(approval_sha256)
+                or not runtime._github_id(approval_comment_id)
+                or approval_comment_id <= cleared_selector["clear_approval_comment_id"]
+                or type(existing) is not dict
+                or any(existing.get(k) != selected[k] for k in (
+                    "a10_request_sha256", "origin_policy_sha256", "room_anchor_sha256"))):
+            deny("A03_CLEARED_PREDECESSOR_INVALID")
+        previous_binding = existing.get("cleared_predecessor")
+        current_policy = runtime._read_a03_brain_standing_policy(project)
+        with runtime._a03_production_rollback_db(project):
+            prod, task = runtime._a03_cleared_owner_intake(project, requested_a10, cleared_selector["request_sha256"])
+            with runtime._a03_reader_rollback_db(project.journal.path, project.journal.repository_root), \
+                    project.journal._registered_snapshot(project.registration, project.principal) as (db, execution, decisions, continuity):
+                if db is None or not execution or not decisions or not continuity:
+                    deny("A03_CLEARED_PREDECESSOR_UNVERIFIED")
+                old, rowid, record_sha = runtime._a03_cleared_predecessor_row(
+                    db, project, current_policy, requested_a10, task, cleared_selector)
+                if previous_binding is not None:
+                    binding = runtime._A03ClearedPredecessor(**previous_binding)
+                    selected["cleared_predecessor"] = previous_binding
+                    if (binding.selector != cleared_selector or binding.approval_sha256 != approval_sha256
+                            or (binding.demand_rowid, binding.record_sha256) != (rowid, record_sha)
+                            or selected != existing or not allow_exact_recovery):
+                        deny("A03_CLEARED_PREDECESSOR_CONFLICT")
+                    runtime._a03_cleared_successor_pair(db, project, current_policy, requested_a10, task)
+                    return selected
+                rows = db.execute("SELECT decision_id FROM decision_demands WHERE obligation_key=? LIMIT 2",
+                                  (old.obligation_key,)).fetchall()
+                if (rows != [(old.decision_id,)] or runtime.Journal._owner_revision_head(db, old.obligation_key) is not None
+                        or runtime.Journal._current_decision_revision(db, old.obligation_key) != old.decision_id):
+                    deny("A03_CLEARED_PREDECESSOR_CONFLICT")
+                runtime._a03_require_no_owner_return(prod, task)
+                binding = runtime._A03ClearedPredecessor(
+                    **cleared_selector, demand_rowid=rowid, record_sha256=record_sha,
+                    approval_sha256=approval_sha256, previous_executor_sha256=runtime.digest(existing))
+                selected["cleared_predecessor"] = asdict(binding)
+        return selected
+    if type(existing) is dict and existing.get("cleared_predecessor") is not None:
+        deny("A03_CLEARED_PREDECESSOR_CONFLICT")
     if existing == selected:
         if (expected_successor is not None and runtime.digest(existing) != expected_successor
                 and not allow_exact_recovery):
@@ -4226,10 +4269,17 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
         expected_successor = params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("expected_successor_sha256")
         approval = runtime.digest([proof, params])
         existing_publication = run.get("project_issue_config", {})
+        cleared_selector = params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("continue_cleared_a03")
         successor_options = {} if expected_successor is None else {
             "expected_successor": expected_successor,
             "allow_exact_recovery": existing_publication.get("approval") == approval,
         }
+        if cleared_selector is not None:
+            successor_options = {
+                "cleared_selector": cleared_selector, "approval_sha256": approval,
+                "approval_comment_id": proof["comment_id"],
+                "allow_exact_recovery": existing_publication.get("approval") == approval,
+            }
         if successor_selected is not None:
             candidate = runtime._read_runtime_config(config, root, registration_only=True)
             room_publication = {"a03_successor": _a03_successor_from_protected_run(
@@ -11031,6 +11081,16 @@ def _wake_a03_after_census(db, runtime, section, a10_context):
         observed = runtime._observe_a03_research(db, config, research, tables, watermark, deadline=deadline)
         if time.monotonic() < deadline:
             research["a03"] = observed
+            predecessor = observed.get("predecessor")
+            if (predecessor is not None and observed["phase"] == "NO_RESERVATION"
+                    and observed["cleared"] == "NOT_CLEARED" and watermark["watermark_verified"]
+                    and (watermark["clear_through"], watermark["clear_approval_comment_id"]) ==
+                        (predecessor["clear_through"], predecessor["clear_approval_comment_id"])):
+                pair = predecessor["decision_id"], observed["decision_id"]
+                eligible = runtime._unreserved_project_demands(
+                    db, True, through=watermark["clear_through"], project_only=True, cleared_a03_pair=pair)
+                if eligible.fetchone() is not None and time.monotonic() < deadline:
+                    watermark["unreserved_eligible"] = True
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, Denied):
         # Optional result stays UNKNOWN; never downgrade the observed census.
         pass
@@ -11207,13 +11267,17 @@ def _wake_training_setup_observation(runtime, acquisition, root, source_sha):
             except (OSError, ValueError, TypeError, KeyError):
                 pass
         account = "UNVERIFIED"
-        try:
-            grader_sid = installed_local_grader_sid(require_standard=True)
-            if (type(grader_sid) is str and re.fullmatch(r"S-1-(?:[0-9]+-){1,14}[0-9]+", grader_sid)
-                    and grader_sid != owner[2]):
-                account = "STANDARD_VERIFIED"
-        except (OSError, ValueError, TypeError, KeyError):
-            pass
+        if key in raw and pinned.get("trust_mode") == "OWNER_LOCAL_TRUE_FLAT":
+            # A selected profile, not enrollment or isolation evidence.
+            account = "OWNER_LOCAL_NO_OS_ISOLATION"
+        else:
+            try:
+                grader_sid = installed_local_grader_sid(require_standard=True)
+                if (type(grader_sid) is str and re.fullmatch(r"S-1-(?:[0-9]+-){1,14}[0-9]+", grader_sid)
+                        and grader_sid != owner[2]):
+                    account = "STANDARD_VERIFIED"
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
         if not guard():
             return _wake_training_setup_status("CHANGED")
         return _wake_training_setup_status("OBSERVED", pins=pins, public_policies=public, grader_account=account)
@@ -11228,7 +11292,8 @@ def _valid_wake_training_setup(value):
         return False
     if value["status"] in ("UNVERIFIED", "CHANGED"):
         return value == _wake_training_setup_status(value["status"])
-    return (value["status"] == "OBSERVED" and value["grader_account"] in ("UNVERIFIED", "STANDARD_VERIFIED")
+    return (value["status"] == "OBSERVED" and value["grader_account"] in ("UNVERIFIED", "STANDARD_VERIFIED", "OWNER_LOCAL_NO_OS_ISOLATION")
+            and (value["grader_account"] != "OWNER_LOCAL_NO_OS_ISOLATION" or value["pins"] == "PRESENT_VALID")
             and ((value["pins"], value["public_policies"]) == ("ABSENT", "NOT_APPLICABLE")
                  or value["pins"] == "PRESENT_VALID" and value["public_policies"] in ("UNVERIFIED", "VERIFIED")))
 
@@ -11503,10 +11568,22 @@ def _valid_a03_research_snapshot(value, *, registered):
     from ai_commerce.wakehub_runtime import runner as runtime
 
     default = _wake_a03_public_projection(runtime._a03_research_observation())
-    if type(value) is not dict or value.keys() != default.keys():
+    if type(value) is not dict or value.keys() not in (default.keys(), default.keys() | {"predecessor"}):
         return False
     if not registered:
         return value == default
+    predecessor = value.get("predecessor")
+    if "predecessor" in value:
+        keys = {"decision_id", "packet_id", "reservation_id", "demand_rowid", "phase", "cleared",
+                "clear_through", "clear_approval_comment_id"}
+        if (type(predecessor) is not dict or predecessor.keys() != keys
+                or predecessor["phase"] != "PRE_SEND" or predecessor["cleared"] != "CLEARED"
+                or not all(_wake_hex(predecessor[k], 64) for k in ("decision_id", "packet_id", "reservation_id"))
+                or not all(_wake_public_int(predecessor[k]) for k in ("demand_rowid", "clear_through", "clear_approval_comment_id"))
+                or predecessor["demand_rowid"] > predecessor["clear_through"]
+                or value["selection"] != "OWNER_ASSUMPTION" or value["intake"] != "VERIFIED"
+                or any(value[k] == predecessor[k] for k in ("decision_id", "packet_id", "reservation_id"))):
+            return False
     enums = {
         "selection": ("UNKNOWN", "OWNER_ASSUMPTION", "M00_ROUTE"),
         "intake": ("UNKNOWN", "NOT_READY", "VERIFIED"),
@@ -11518,7 +11595,7 @@ def _valid_a03_research_snapshot(value, *, registered):
     }
     if any(type(value[key]) is not str or value[key] not in allowed for key, allowed in enums.items()):
         return False
-    hashes = value.keys() - enums.keys() - {"user_turn_observed", "demand_rowid"}
+    hashes = value.keys() - enums.keys() - {"user_turn_observed", "demand_rowid", "predecessor"}
     if any(value[key] is not None and not _wake_hex(value[key], 64) for key in hashes):
         return False
     if value["selection"] == "UNKNOWN":
@@ -11531,6 +11608,9 @@ def _valid_a03_research_snapshot(value, *, registered):
     if not ready and (value["phase"] != "UNKNOWN" or value["policy_run_match"] != "UNKNOWN"):
         return False
     rowid = value["demand_rowid"]
+    if predecessor is not None and rowid is not None and (
+            not _wake_public_int(rowid) or rowid <= predecessor["clear_through"]):
+        return False
     if ((rowid is not None) != (value["decision_id"] is not None)
             or rowid is not None and not _wake_public_int(rowid)):
         return False
@@ -11715,6 +11795,15 @@ def _validate_wakehub_operational_snapshot(receipt):
             supervisor = snapshot["supervisor"]
             if (supervisor["status"], supervisor["task"], supervisor["health"]) != (
                     "OBSERVED", "TASK_INSTANCE_MATCH", "HEALTH_MATCH_LIVE"):
+                deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
+        if a03 is not None and "predecessor" in a03:
+            prior = a03["predecessor"]
+            rec = journal["unresolved"].get("reconciliation", {})
+            required = {"execution_requests", "execution_source_events", "source_identities", "events",
+                        "decision_demands", "project_wakes", "continuity_packets"}
+            if (any(journal["tables"][name] != "OBSERVED" for name in required)
+                    or not rec.get("watermark_verified") or rec["clear_through"] is None
+                    or rec["clear_through"] < prior["clear_through"]):
                 deny("INVALID_WAKEHUB_OPERATIONAL_SNAPSHOT")
         if a03 is not None and a03["decision_id"] is not None:
             required = {"execution_requests", "execution_source_events", "source_identities", "events",

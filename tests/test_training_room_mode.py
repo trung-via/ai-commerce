@@ -202,13 +202,16 @@ def test_initial_exchange_is_no_replace_and_admission_precedes_challenge(monkeyp
     assert effects == ["paused", ("owner","admission"), ("owner","challenge")]
 
 
-def test_incumbent_room_start_is_exact_and_same_sid_or_missing_ready_has_no_cas(monkeypatch, tmp_path):
+@pytest.mark.parametrize('flat',[False,True])
+def test_incumbent_room_start_is_exact_and_same_sid_or_missing_ready_has_no_cas(monkeypatch, tmp_path, flat):
     from contextlib import contextmanager
     from types import SimpleNamespace as NS
     from ai_commerce.learning import training_operator_owner as op, training_operator_protocol as proto
     from ai_commerce.wakehub_runtime import runner as r
 
     owner_sid, grader_sid = "S-1-5-21-1000", "S-1-5-21-1001"
+    mode = admission.OWNER_LOCAL_TRUE_FLAT if flat else admission.ISOLATED_ACCOUNT
+    if flat: grader_sid = owner_sid
     target = cdp._OWNER_DOT_URL_SHA256
     anchor = cdp.A03OwnerRoomAnchor(target,"Sentinel_"+"1"*32,"2"*64,"3"*64)
     room = cdp.TrainingRoomTurnScope(anchor,"4"*64,"a"*40)
@@ -221,20 +224,20 @@ def test_incumbent_room_start_is_exact_and_same_sid_or_missing_ready_has_no_cas(
     chrome._operational_custody = lambda:None
     grant, paused = b"synthetic-only", b"paused"
     sc = proto.OperatorChallenge(launch,room.native_run_sha256,"5"*64,sha256(paused).hexdigest(),
-                                 ("6"*64,"7"*64),sha256(grant).hexdigest(),grader_sid,"8"*64,100,200)
-    process = proto.GraderProcess(grader_sid,2,123,456,"9"*64,False)
+                                 ("6"*64,"7"*64),sha256(grant).hexdigest(),grader_sid,"8"*64,100,200,mode)
+    process = proto.GraderProcess(grader_sid,1 if flat else 2,123,456,"9"*64,False)
     ready = canonical({"body":proto.ready_body(sc,process,owner_session=1,
                        principal="training-grader-hostops-01",now=150),"signature_b64":"test"})
     start = canonical({"body":proto.start_body(sc,ready=ready,principal="training-owner-user",now=150),
                        "signature_b64":"test"})
     roles = {("owner","challenge"):canonical(proto.challenge_body(sc,150)),
              ("owner","admission"):grant,("grader","ready"):ready,("owner","start"):start}
-    loaded = NS(grant=grant,plan_sha256=sc.plan_sha256,manifests=sc.manifests,enrollment=object(),grader=object())
+    loaded = NS(grant=grant,plan_sha256=sc.plan_sha256,manifests=sc.manifests,enrollment=NS(trust_mode=mode),grader=object())
     transitions, finished = [], []
 
     @contextmanager
-    def hold(*, run_sha256, owner_sid, grader_sid, direction, slot, revalidate):
-        if owner_sid == grader_sid:
+    def hold(*, run_sha256, owner_sid, grader_sid, direction, slot, revalidate, **kw):
+        if not flat and owner_sid == grader_sid:
             raise ValueError("same sid")
         assert run_sha256 == room.native_run_sha256
         revalidate()
@@ -259,7 +262,17 @@ def test_incumbent_room_start_is_exact_and_same_sid_or_missing_ready_has_no_cas(
 
     monkeypatch.setattr(op.time,"time",lambda:150)
     monkeypatch.setattr(op,"installed_local_grader_sid",lambda **kw:grader_sid)
-    monkeypatch.setattr(op,"hold_directional_slot",hold)
+    if flat:
+        def no_lookup(**kw): raise AssertionError("must not query separate account")
+        monkeypatch.setattr(op,"installed_local_grader_sid",no_lookup)
+        monkeypatch.setattr(op,"hold_operator_slot",hold)
+        @contextmanager
+        def actual_process(expected,**kw):
+            assert kw["owner_local"] is True and expected == process
+            yield lambda:None
+        monkeypatch.setattr(op,"hold_grader_process",actual_process)
+    else:
+        monkeypatch.setattr(op,"hold_directional_slot",hold)
     monkeypatch.setattr(op,"verify_operator_start",verify)
     monkeypatch.setattr(op,"read_owner_training_started",lambda **kw:bool(finished))
     monkeypatch.setattr(op,"_prove_owner_receipt_destinations",lambda *a:None)
@@ -270,30 +283,42 @@ def test_incumbent_room_start_is_exact_and_same_sid_or_missing_ready_has_no_cas(
     assert op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True) is None
     assert transitions == []
     roles[("grader","ready")] = ready
-    with monkeypatch.context() as same:
-        same.setattr(op,"installed_local_grader_sid",lambda **kw:owner_sid)
-        with pytest.raises(ValueError):
-            op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True)
-    assert transitions == []
-    checked = []
-    def drift(*, require_standard=False):
-        if require_standard:
-            checked.append(True)
-            if len(checked) > 1:
-                raise ValueError("grade Standard membership changed")
-        return grader_sid
-    with monkeypatch.context() as changed:
-        changed.setattr(op,"installed_local_grader_sid",drift)
-        with pytest.raises(ValueError,match="membership changed"):
-            op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True)
-    assert transitions == []
+    if flat:
+        @contextmanager
+        def not_live(*a,**kw):
+            raise ValueError("native process missing")
+            yield
+        with monkeypatch.context() as absent:
+            absent.setattr(op,"hold_grader_process",not_live)
+            with pytest.raises(ValueError,match="native process missing"):
+                op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True)
+        assert transitions == []
+    else:
+        with monkeypatch.context() as same:
+            same.setattr(op,"installed_local_grader_sid",lambda **kw:owner_sid)
+            with pytest.raises(ValueError):
+                op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True)
+        assert transitions == []
+        checked = []
+        def drift(*, require_standard=False):
+            if require_standard:
+                checked.append(True)
+                if len(checked) > 1:
+                    raise ValueError("grade Standard membership changed")
+            return grader_sid
+        with monkeypatch.context() as changed:
+            changed.setattr(op,"installed_local_grader_sid",drift)
+            with pytest.raises(ValueError,match="membership changed"):
+                op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True)
+        assert transitions == []
     observed = op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True)
     assert observed == op.observe_incumbent_signed_start(chrome,room,launch,loaded,allow_start=True)
     assert transitions == ["StartCAS"]
 
 
 @pytest.mark.parametrize("decision",["missing","forged","valid"])
-def test_actual_grader_actor_ready_and_exact_two_responses(monkeypatch, tmp_path, decision):
+@pytest.mark.parametrize("flat",[False,True])
+def test_actual_grader_actor_ready_and_exact_two_responses(monkeypatch, tmp_path, decision, flat):
     import base64
     from contextlib import contextmanager
     from types import SimpleNamespace as NS
@@ -302,16 +327,20 @@ def test_actual_grader_actor_ready_and_exact_two_responses(monkeypatch, tmp_path
     from ai_commerce.learning import training_operator_grader as actor, training_operator_protocol as proto
 
     owner_sid, grader_sid = "S-1-5-21-1000","S-1-5-21-1001"
+    mode = admission.OWNER_LOCAL_TRUE_FLAT if flat else admission.ISOLATED_ACCOUNT
+    if flat: grader_sid = owner_sid
+    session = 1 if flat else 2
     launch = admission.TrainingLaunchBinding("a"*40,"12345678-1234-1234-1234-123456789abc",
                                                owner_sid,None,1,"b"*64,TrainingOwnerRoomIdentity("c"*64,"d"*64))
     grant = b"test-pinned-grant"
     scope = proto.OperatorChallenge(launch,"c"*64,"e"*64,"f"*64,("1"*64,"2"*64),
-                                    sha256(grant).hexdigest(),grader_sid,"3"*64,100,200)
-    process = proto.GraderProcess(grader_sid,2,42,123,"4"*64,False)
+                                    sha256(grant).hexdigest(),grader_sid,"3"*64,100,200,mode)
+    process = proto.GraderProcess(grader_sid,session,42,123,"4"*64,False)
     authority = TrainingGradeAuthority("training-grader-hostops-01",tmp_path/"g","5"*64,tmp_path/"k","6"*64)
     owner = admission.TrainingOwnerEnrollment("training-owner-human",tmp_path/"o","a"*64,
-              authority.ssh_keygen,authority.ssh_keygen_sha256,authority.principal,authority.allowed_signers_sha256)
-    profile = tmp_path/"AI-Commerce"/"TrainingGrader"
+              authority.ssh_keygen,authority.ssh_keygen_sha256,authority.principal,authority.allowed_signers_sha256,mode)
+    config = tmp_path/"AI-Commerce"/"WakeHub"/"runtime-config.json"
+    profile = config.parent/"training-v2-operator"/"grader-public-test" if flat else tmp_path/"AI-Commerce"/"TrainingGrader"
     challenge = canonical(proto.challenge_body(scope,150))
     expected_ready = canonical({"body":proto.ready_body(scope,process,owner_session=1,
                               principal=authority.principal,now=150),"signature_b64":"fixture-not-real"})
@@ -359,11 +388,16 @@ def test_actual_grader_actor_ready_and_exact_two_responses(monkeypatch, tmp_path
         return canonical({"body":body,"signature_b64":"fixture-not-real"})
 
     monkeypatch.setattr(actor,"os",NS(name="nt",getpid=lambda:42))
-    monkeypatch.setattr(chrome_acquisition,"_enrollment_operator",lambda **kw:(tmp_path,2,grader_sid))
-    monkeypatch.setattr(chrome_acquisition,"_current_process_session",lambda:2)
+    monkeypatch.setattr(chrome_acquisition,"_enrollment_operator",lambda **kw:(tmp_path,session,grader_sid))
+    monkeypatch.setattr(chrome_acquisition,"_current_process_session",lambda:session)
     monkeypatch.setattr(security,"windows_identity",lambda:(grader_sid,False))
     monkeypatch.setattr(actor,"installed_local_grader_sid",lambda **kw:grader_sid)
-    monkeypatch.setattr(actor,"hold_directional_slot",hold)
+    if flat:
+        monkeypatch.setattr(actor,"hold_operator_slot",hold)
+        def no_lookup(**kw): raise AssertionError("must not query separate account")
+        monkeypatch.setattr(actor,"installed_local_grader_sid",no_lookup)
+    else:
+        monkeypatch.setattr(actor,"hold_directional_slot",hold)
     monkeypatch.setattr(actor,"prepare_operator_grade_body",prepare)
     monkeypatch.setattr(actor,"_signed_once",sign)
     monkeypatch.setattr(actor,"_verify_grader",lambda *a:None)
@@ -380,7 +414,7 @@ def test_actual_grader_actor_ready_and_exact_two_responses(monkeypatch, tmp_path
             raise ValueError("simulated deadline")
         monkeypatch.setattr(actor,"time",NS(monotonic=lambda:0,sleep=halt))
     args = dict(scope=scope,process=process,owner_session=1,owner=owner,grader=authority,pinned_rounds=rounds,
-                public=profile/"training-grader.pub",private_directory=profile,revalidate=lambda:None,now=lambda:150)
+                public=profile/"training-grader.pub",private_directory=profile,revalidate=lambda:None,now=lambda:150,config=config,repository_root=tmp_path)
     if decision != "valid":
         with pytest.raises(ValueError,match="simulated deadline|not independently signed"):
             actor.run_attended_grader(**args)

@@ -188,6 +188,7 @@ def prepare_owner_training_proposal(
     enrollment = TrainingOwnerEnrollment(
         pins["owner_principal"], paths[1], pins["owner_policy_sha256"], executable,
         pins["verifier_sha256"], pins["grader_principal"], pins["grader_policy_sha256"],
+        pins.get("trust_mode", "ISOLATED_ACCOUNT"),
     )
     grader = TrainingGradeAuthority(
         pins["grader_principal"], paths[2], pins["grader_policy_sha256"], executable, pins["verifier_sha256"],

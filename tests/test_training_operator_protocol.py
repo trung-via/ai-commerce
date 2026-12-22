@@ -201,3 +201,45 @@ def test_grader_request_only_accepts_exact_challenge_round_and_pins():
                     dict(raw,challenge_sha256="f"*64), dict(raw,arms_b64=["junk%%%%","ok=="])):
         with pytest.raises(ValueError):
             _decode_request(canonical(changed),**expected)
+
+
+def test_owner_local_mode_commits_same_account_without_legacy_downgrade(monkeypatch):
+    from ai_commerce.learning.training_admission import OWNER_LOCAL_TRUE_FLAT
+    from ai_commerce.learning.training_identity import TrainingOwnerRoomIdentity
+    scope, params, called = setup(monkeypatch)
+    launch = replace(scope.launch,account_id=None,owner_room=TrainingOwnerRoomIdentity(scope.run_sha256,"8"*64))
+    flat = replace(scope,launch=launch,grader_sid=OWNER,trust_mode=OWNER_LOCAL_TRUE_FLAT)
+    process = replace(params["observed_grader"],sid=OWNER,session=1)
+    grant = params["grant"]
+    proof = p.challenge_body(flat,150)
+    assert proof["schema"] == "TrainingRoomOperatorChallenge.v2" and proof["trust_mode"] == OWNER_LOCAL_TRUE_FLAT
+    ready = canonical({"body":p.ready_body(flat,process,owner_session=1,principal=params["grader"].principal,now=150),
+                       "signature_b64":"R"})
+    start = canonical({"body":p.start_body(flat,ready=ready,principal=params["owner"].owner_principal,now=150),
+                       "signature_b64":"S"})
+    local = dict(params, ready=ready,start=start,observed_grader=process,
+                 owner=replace(params["owner"],trust_mode=OWNER_LOCAL_TRUE_FLAT))
+    assert p.verify_operator_start(flat,**local).challenge_sha256 == p.digest(canonical(proof))
+    for invalid in (dict(local,owner=params["owner"]),dict(local,ready=params["ready"]),
+                    dict(local,observed_grader=replace(process,session=2)),
+                    dict(local,observed_grader=replace(process,pid=process.pid+1))):
+        with pytest.raises(ValueError):
+            p.verify_operator_start(flat,**invalid)
+    with pytest.raises(ValueError):
+        p.challenge_body(replace(flat,trust_mode="ISOLATED_ACCOUNT"),150)
+    with pytest.raises(ValueError):
+        p.challenge_body(replace(flat,grader_sid=GRADER),150)
+
+
+def test_owner_local_slot_never_replaces_prior_response(monkeypatch,tmp_path):
+    from ai_commerce.learning import training_operator_exchange as e
+    proof=[]
+    slot=e._OwnerLocalSlot(tmp_path/"response-2.json",OWNER,(OWNER,False),lambda:None,may_publish=True)
+    reader=e._OwnerLocalSlot(tmp_path/"response-2.json",OWNER,(OWNER,False),lambda:None,may_publish=False)
+    with pytest.raises(ValueError):
+        reader.publish_new(b"new")
+    monkeypatch.setattr(slot,"_stage_handle",lambda *a:proof.append(a))
+    (tmp_path/"response-2.json").write_bytes(b"prior")
+    with pytest.raises(ValueError):
+        slot.publish_new(b"new")
+    assert not proof and (tmp_path/"response-2.json").read_bytes()==b"prior"
