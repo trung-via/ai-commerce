@@ -21651,6 +21651,36 @@ def _admit_supervisor_training_first(
                 revalidate_grade_and_grant()
                 return _TrainingObservedOriginal(readback, witness, observed_manifest, revalidate_grade_and_grant)
 
+            # The protected native final original closes exactly two rounds and
+            # durably Pauses Training in the same transaction as its grade.
+            # The Start-invalidation trigger is expected, so readback rechecks
+            # the same owner/document but not an already consumed active Start.
+            if final_grade_only and require_owner_start:
+                from ai_commerce.learning.training_grade import accept_supervisor_training_final_grade
+                from ai_commerce.learning.training_owner_local import _owner_ledger
+
+                def final_readback_guard():
+                    guard()
+                    read_guard()
+
+                try:
+                    with _owner_ledger(runtime.path, repository_root, launch.windows_sid,
+                                       mutation=True) as (_, same_file), grade_verifier_custody() as pinned:
+                        _require(pinned == job.grader.ssh_keygen, "TRAINING_GRADE_REJECTED")
+                        accepted = accept_supervisor_training_final_grade(
+                            pilot, original_grade.grade, witness=witness, scope=original_scope,
+                            authority=job.grader, artifacts=original_grade.artifacts,
+                            revalidate=revalidate_grade_and_grant, manifests=frozen_manifests,
+                            same_file=same_file, readback_guard=final_readback_guard,
+                        )
+                except ValueError as exc:
+                    if str(exc) == "TRAINING_FINAL_PAUSE_UNKNOWN_READBACK":
+                        return Result("UNKNOWN_EFFECT", "TRAINING_FINAL_PAUSE_UNKNOWN_READBACK", evidence)
+                    raise
+                return (Result("GRADE_ACCEPTED", "TRAINING_FINAL_GRADE_ACCEPTED_PAUSED", evidence)
+                        if accepted is Step.GRADE_ACCEPTED
+                        else Result("HOLD", "TRAINING_RETURN_GRADE_REJECTED", evidence))
+
             # Grade-only acceptance never dispatches; only the exact accepted
             # receipt may separately reserve the independently frozen second round.
             with grade_verifier_custody() as pinned:

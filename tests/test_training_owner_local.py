@@ -271,12 +271,13 @@ def test_expired_start_grant_does_not_block_existing_protected_owner_pause(owner
     assert len(proof) >= 6
 
 
-def test_real_validator_first_feed_then_final_grade_and_no_third(owner_local, monkeypatch):
+@pytest.mark.parametrize("final_fault", ["none", "pause_failure", "readback_failure"])
+def test_real_validator_first_feed_then_final_grade_and_no_third(owner_local, monkeypatch, final_fault):
     import json
     from types import SimpleNamespace
     from ai_commerce.learning.training_grade import (
-        TrainingGradeScope, accept_supervisor_training_grade, native_manifest_sha256,
-        resume_supervisor_training_successor,
+        TrainingGradeScope, accept_supervisor_training_grade, accept_supervisor_training_final_grade,
+        native_manifest_sha256, resume_supervisor_training_successor,
     )
     from ai_commerce.learning.training_pilot import Round, Step, TrainingPilot
     from ai_commerce.remote import cdp_doorbell as doorbell
@@ -369,6 +370,9 @@ def test_real_validator_first_feed_then_final_grade_and_no_third(owner_local, mo
     common = x["common"] | {"launch": launch, "manifests": manifests,
                            "grant": x["sign"](grant_body, 0, "training-v2-owner-admission@ai-commerce")}
     assert local.set_owner_training_paused(**common, paused=False, expected_paused=True)
+    # Exact current admission is attached to the actual protected native ledger.
+    bound = TrainingLedger(ledger.database, owner_start_grant_sha256=hashlib.sha256(common["grant"]).hexdigest())
+    pilot = TrainingPilot(bound, pilot_id="follow-on-two-round-proof", rounds=pilot._rounds, send=sent.append)
     assert pilot.start(native_manifest_sha256=manifests[0]) is Step.AWAITING_GRADE
 
     def capture(index):
@@ -392,6 +396,9 @@ def test_real_validator_first_feed_then_final_grade_and_no_third(owner_local, mo
     assert accept_supervisor_training_grade(
         pilot, ready.grade, manifest_sha256=manifest, **grade_args,
     ) is Step.GRADE_ACCEPTED
+    pause_args = {k: common[k] for k in ("config", "repository_root", "revalidate_owner")} | {"sid": launch.windows_sid}
+    assert not local.read_owner_training_pause(**pause_args)
+    assert local.read_owner_training_started(**common)
     assert resume_supervisor_training_successor(
         pilot, ready.grade, route_generation=launch.route_generation, successor_manifest_sha256=manifests[1],
         **grade_args,
@@ -399,8 +406,88 @@ def test_real_validator_first_feed_then_final_grade_and_no_third(owner_local, mo
     capture(1)
     _, scope, witness, manifest, _, grade = rounds[1]
     final_args = dict(witness=witness, scope=scope, authority=x["grader"], artifacts=arms, revalidate=lambda: None)
-    assert accept_supervisor_training_grade(pilot, grade, manifest_sha256=manifest, **final_args) is Step.GRADE_ACCEPTED
-    assert accept_supervisor_training_grade(pilot, grade, manifest_sha256=manifest, **final_args) is Step.GRADE_REJECTED
+    with local._owner_ledger(x["config"], x["repo"], launch.windows_sid, mutation=True) as (_, same_file):
+        pause_proof = dict(same_file=same_file, readback_guard=lambda: None)
+        assert accept_supervisor_training_final_grade(
+            pilot, grade[:-1], manifests=manifests, **final_args, **pause_proof,
+        ) is Step.GRADE_REJECTED
+        assert accept_supervisor_training_final_grade(
+            pilot, grade, manifests=(manifests[0], "a" * 64), **final_args, **pause_proof,
+        ) is Step.GRADE_REJECTED
+        stale = TrainingPilot(TrainingLedger(ledger.database, owner_start_grant_sha256="f" * 64),
+                              pilot_id="follow-on-two-round-proof", rounds=pilot._rounds, send=sent.append)
+        assert accept_supervisor_training_final_grade(
+            stale, grade, manifests=manifests, **final_args, **pause_proof,
+        ) is Step.GRADE_REJECTED
+        assert not local.read_owner_training_pause(**pause_args)
+        # Expiry between signature verification and first mutation must reject
+        # without marking final grade or Pause.
+        from ai_commerce.learning import training_grade as grade_module
+        original_window = grade_module._receipt_window
+        checks = 0
+        pair_validated = False
+        original_pair = TrainingLedger._final_native_pair
+
+        def observe_pair(*args, **kwargs):
+            nonlocal pair_validated
+            matched = original_pair(*args, **kwargs)
+            pair_validated = matched
+            return matched
+
+        def expires_at_cas(body, not_before, *, resume):
+            nonlocal checks
+            checks += 1
+            if checks == 3:
+                assert pair_validated
+                raise ValueError("fixture receipt expired at CAS")
+            original_window(body, not_before, resume=resume)
+
+        with monkeypatch.context() as expiry:
+            expiry.setattr(grade_module, "_receipt_window", expires_at_cas)
+            expiry.setattr(TrainingLedger, "_final_native_pair", staticmethod(observe_pair))
+            assert accept_supervisor_training_final_grade(
+                pilot, grade, manifests=manifests, **final_args, **pause_proof,
+            ) is Step.GRADE_REJECTED
+        assert checks == 3 and not local.read_owner_training_pause(**pause_args)
+        if final_fault == "pause_failure":
+            # Abort after the grade and witness UPDATE/INSERT; transaction must
+            # roll them back when final Pause fails. Never retry this attempt.
+            with sqlite3.connect(ledger.database) as db:
+                db.execute("CREATE TRIGGER test_final_pause_failure BEFORE UPDATE OF paused ON training_control "
+                           "WHEN new.paused=1 BEGIN SELECT RAISE(ABORT,'test pause failure'); END")
+            with pytest.raises(ValueError, match="TRAINING_FINAL_PAUSE_UNKNOWN_READBACK"):
+                accept_supervisor_training_final_grade(
+                    pilot, grade, manifests=manifests, **final_args, **pause_proof,
+                )
+            with sqlite3.connect(ledger.database) as db:
+                assert db.execute("SELECT grade_id FROM training_round ORDER BY ordinal").fetchall()[1] == (None,)
+                assert db.execute("SELECT count(*) FROM training_resume_witness").fetchone() == (1,)
+            assert not local.read_owner_training_pause(**pause_args)
+            assert len(sent) == 2 and ledger.active() == rounds[1][0].round_id
+            return
+        if final_fault == "readback_failure":
+            def unavailable():
+                raise ValueError("fixture readback unavailable")
+            with pytest.raises(ValueError, match="TRAINING_FINAL_PAUSE_UNKNOWN_READBACK"):
+                accept_supervisor_training_final_grade(
+                    pilot, grade, manifests=manifests, **final_args,
+                    **(pause_proof | {"readback_guard": unavailable}),
+                )
+            # Commit happened despite missing confirmation. Independently
+            # read actual state; do not repeat the final transaction.
+            assert local.read_owner_training_pause(**pause_args)
+            with sqlite3.connect(ledger.database) as db:
+                assert db.execute("SELECT count(DISTINCT grade_id) FROM training_round").fetchone() == (2,)
+            assert len(sent) == 2 and ledger.active() is None
+            return
+        assert accept_supervisor_training_final_grade(
+            pilot, grade, manifests=manifests, **final_args, **pause_proof,
+        ) is Step.GRADE_ACCEPTED
+        assert local.read_owner_training_pause(**pause_args)
+        assert not local.read_owner_training_started(**common)
+        assert accept_supervisor_training_final_grade(
+            pilot, grade, manifests=manifests, **final_args, **pause_proof,
+        ) is Step.GRADE_REJECTED
     assert resume_supervisor_training_successor(
         pilot, grade, route_generation=launch.route_generation, successor_manifest_sha256="a" * 64, **final_args,
     ) is Step.NOT_ADMITTED

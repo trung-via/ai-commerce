@@ -446,6 +446,112 @@ class TrainingLedger:
                 return True, successor[0]
             return True, None
 
+    @staticmethod
+    def _final_native_pair(db, pair, native_origin, *, grade_id, rubric, completed):
+        rows = db.execute(
+            "SELECT r.ordinal,r.round_id,r.rubric,r.grade_id,a.manifest_sha256,"
+            "a.document,a.user_ref,a.fence,a.prior_refs_json "
+            "FROM training_round AS r LEFT JOIN training_native_attempt AS a USING(round_id) "
+            "ORDER BY r.ordinal").fetchall()
+        if (len(rows) != 2 or db.execute("SELECT count(*) FROM training_native_attempt").fetchone() != (2,)
+                or tuple((row[1], row[4]) for row in rows) != pair
+                or tuple(row[0] for row in rows) != (1, 2)
+                or any(row[5] is None or row[6] is None or row[7] != 3 or row[8] is None for row in rows)
+                or rows[0][5] == rows[1][5] or rows[0][6] == rows[1][6]
+                or rows[1][5:7] != native_origin or rows[1][2] != rubric
+                or rows[0][3] is None or rows[0][3] == grade_id
+                or rows[1][3] != (grade_id if completed else None)):
+            return False
+        return db.execute("SELECT 1 FROM training_resume_witness WHERE grade_id = ?",
+                          (rows[0][3],)).fetchone() == (1,)
+
+    def accept_final_native_grade_and_pause(
+        self, *, pair, native_origin, rubric, grade_id, improved, resume_witness,
+        revalidate, check_freshness, same_file, readback_guard,
+    ) -> bool:
+        """Commit the exact protected second grade and durable Pause together.
+
+        Generic/legacy grade intake is unchanged. No creation, migration,
+        reservation, successor, or Send is reachable here. A failed/ambiguous
+        attempted commit is reconciled by an exact readback only.
+        """
+        if (self._owner_start_grant_sha256 is None
+                or type(pair) is not tuple or len(pair) != 2
+                or any(type(x) is not tuple or len(x) != 2 for x in pair)
+                or pair[0][0] == pair[1][0] or pair[0][1] == pair[1][1]
+                or type(native_origin) is not tuple or len(native_origin) != 2
+                or type(improved) is not bool
+                or not all(callable(fn) for fn in (revalidate, check_freshness, same_file, readback_guard))):
+            raise ValueError("invalid final native Training closure")
+        for round_id, manifest in pair:
+            _check_refs(round_id)
+            _check_digest(manifest)
+        _check_digest(native_origin[0])
+        _check_native_ref(native_origin[1])
+        _check_refs(rubric, grade_id, resume_witness)
+        uri = self.database.absolute().as_uri()
+        attempted = False
+        try:
+            with closing(sqlite3.connect(uri + "?mode=rw", uri=True, timeout=0, isolation_level=None)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    revalidate()
+                    same_file()
+                    if (not _has_owner_start(db, self._owner_start_grant_sha256)
+                            or not self._final_native_pair(db, pair, native_origin,
+                                grade_id=grade_id, rubric=rubric, completed=False)):
+                        db.rollback()
+                        return False
+                    # The immutable signature-verified receipt must still be
+                    # fresh after pair/custody validation and immediately before
+                    # the first mutation. No external trust work here.
+                    check_freshness()
+                    attempted = True
+                    changed = db.execute(
+                        "UPDATE training_round SET grade_id=?,improved=? WHERE round_id=? AND grade_id IS NULL",
+                        (grade_id, int(improved), pair[1][0])).rowcount
+                    if changed != 1:
+                        raise ValueError("final Training grade CAS failed")
+                    db.execute("INSERT INTO training_resume_witness VALUES (?, ?)", (grade_id, resume_witness))
+                    if db.execute("UPDATE training_control SET paused=1 WHERE singleton=1 AND paused=0").rowcount != 1:
+                        raise ValueError("final Training Pause CAS failed")
+                    # The existing control-write trigger invalidates Start.
+                    if db.execute("SELECT 1 FROM training_owner_start").fetchone() is not None:
+                        raise ValueError("final Training Start invalidation failed")
+                    same_file()
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+        except Exception:
+            if not attempted:
+                return False
+            # Never rerun a potentially committed final transaction.
+        try:
+            readback_guard()
+            same_file()
+            with closing(sqlite3.connect(uri + "?mode=ro", uri=True, timeout=0)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN")
+                observed = (
+                    self._final_native_pair(db, pair, native_origin, grade_id=grade_id, rubric=rubric, completed=True)
+                    and db.execute("SELECT improved FROM training_round WHERE round_id=?", (pair[1][0],)).fetchone()
+                        == (int(improved),)
+                    and db.execute("SELECT witness FROM training_resume_witness WHERE grade_id=?", (grade_id,)).fetchone()
+                        == (resume_witness,)
+                    and db.execute("SELECT paused FROM training_control WHERE singleton=1").fetchall() == [(1,)]
+                    and db.execute("SELECT 1 FROM training_owner_start").fetchone() is None
+                )
+                same_file()
+            readback_guard()
+            same_file()
+            if observed:
+                return True
+        except Exception:
+            pass
+        raise ValueError("TRAINING_FINAL_PAUSE_UNKNOWN_READBACK")
+
     def active(self) -> str | None:
         """Observe a pending round for reconciliation only, never dispatch."""
         with closing(self._connect()) as db:

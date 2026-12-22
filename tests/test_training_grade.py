@@ -895,7 +895,9 @@ def test_installed_protected_training_does_not_dispatch_without_enrolled_produce
     assert ordinary == ["CHROME_OWNED"] * 2 and not slots
 
 
-def test_installed_room_tick_runs_two_receipts_then_stops(synthetic_project_activation, monkeypatch):
+@pytest.mark.parametrize("final_result", [("GRADE_ACCEPTED", "TRAINING_FINAL_GRADE_ACCEPTED_PAUSED"),
+                                           ("UNKNOWN_EFFECT", "TRAINING_FINAL_PAUSE_UNKNOWN_READBACK")])
+def test_installed_room_tick_runs_two_receipts_then_stops(synthetic_project_activation, monkeypatch, final_result):
     """Real protected tick scheduling; browser, ACL and signer are synthetic boundaries."""
     from contextlib import contextmanager
     from ai_commerce.learning import training_operator_owner as operator
@@ -960,7 +962,7 @@ def test_installed_room_tick_runs_two_receipts_then_stops(synthetic_project_acti
             return r.Result("UI_TURN_OBSERVED","TRAINING_NATIVE_USER_OBSERVED",evidence)
         seen.append(f"grade-{n}")
         if final:
-            return r.Result("GRADE_ACCEPTED","TRAINING_FINAL_GRADE_ACCEPTED",evidence)
+            return r.Result(*final_result, evidence)
         seen.append("user-2")
         return r.Result("UI_TURN_OBSERVED","TRAINING_NATIVE_USER_OBSERVED",evidence)
 
