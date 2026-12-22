@@ -2111,6 +2111,19 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert set(training.tests) <= set(training_binding["argv"])
     assert training_binding["candidate_files"][path] == real_tree.files[path]
 
+    # These persisted owners explicitly register the very same affected
+    # Supervisor runner. No new direct M05 edge or extra depth is implied.
+    runner_consumers = {
+        "training-owner-setup", "training-room-operator", "wakehub-cdp-exact-target",
+        "a03-brain-aggregate", "training-owner-local",
+    }
+    assert runner_consumers <= real_tree.persisted_names
+    for name in runner_consumers:
+        group = next(g for g in real_tree.groups if g.name == name)
+        assert runner in group.consumers
+        binding = next(e["binding"] for e in selected["groups"] if e["group"] == name)
+        assert binding["candidate_files"][path] == real_tree.files[path]
+
     if v21:
         # V2.1 bounds imports to two edges. The schema reaches the A03
         # registration via briefs.py before it reaches any A03 source or test.
@@ -2143,7 +2156,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         expected_v21 = {
             "a03", "a10", "cli", "observability", "production-orchestration",
             "training-native-admission", "wakehub-cdp-native", "wakehub-runtime",
-        } | production_consumers
+        } | production_consumers | runner_consumers
         if path == producer:
             # The orchestrator is used by creative/v2.py, A04's registered
             # contract. The opportunity initializer re-exports briefs.py.
@@ -2175,7 +2188,15 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
             orchestrator = "src/ai_commerce/production_orchestration/orchestrator.py"
             _assert_import_chain(real_tree.graph[0], [creative, package, orchestrator, path])
             assert creative in next(g for g in groups if g.name == "a04").contracts
-            expected_v21.add("a04")
+            personal = "src/ai_commerce/hostops_v3/personal.py"
+            _assert_import_chain(real_tree.graph[0], [personal, package, orchestrator, path])
+            personal_test = "tests/test_hostops_personal.py"
+            _assert_import_chain(real_tree.graph[0], [personal_test, bridge_init, path])
+            assert personal_test in next(g for g in real_tree.groups if g.name == "hostops-personal").tests
+            assert personal in selected["affected_paths"]
+            assert personal in next(g for g in real_tree.groups if g.name == "hostops-personal").paths
+            assert personal in next(g for g in real_tree.groups if g.name == "hostops-ef02-attempt-reconcile").consumers
+            expected_v21.update({"a04", "hostops-personal", "hostops-ef02-attempt-reconcile"})
             previous = select(without_a03_consumer)
             assert creative in previous["affected_paths"]
             assert set(previous["selected_groups"]) == expected_v21
@@ -2234,6 +2255,14 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         "wakehub-g2-private-broker", "wakehub-g3-native-enrollment",
         "wakehub-runtime",
     }
+    publication = "src/ai_commerce/learning/training_publication.py"
+    owner_local = "src/ai_commerce/learning/training_owner_local.py"
+    _assert_import_chain(real_tree.graph[0], [publication, runner, bridge_init, path])
+    _assert_import_chain(real_tree.graph[0], [owner_local, runner, bridge_init, path])
+    assert publication in next(g for g in groups if g.name == "training-publication").paths
+    assert owner_local in next(g for g in groups if g.name == "training-objective-grader").consumers
+    assert {publication, owner_local} <= set(selected["affected_paths"])
+    expected.update(runner_consumers | {"training-publication", "training-objective-grader"})
     assert set(selected["selected_groups"]) == expected
     assert selected["reason_codes"] == []
     # Creative's production import and CLI smoke still reach the bridge
