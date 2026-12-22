@@ -542,10 +542,33 @@ const dotInventory = (thread = dotThread()) => {
     return DOT_FULL_ID.test(refId || '') && refId !== owner.fullId &&
       refId.split('~', 2).join('~') === owner.fullId.split('~', 2).join('~');
   };
+  // Native history image cards are presentation controls for their own
+  // message, not turns. The live Dot renders both the loaded image button
+  // and its loading placeholder with the same full ID as the containing
+  // article/body. Accept only those two observed shapes inside the exact
+  // attachment-list; never exempt arbitrary descendant IDs or turn aliases.
+  const isOwnedHistoryImageRef = el => {
+    if (el.getAttribute('data-turn-id') !== null) return false;
+    const owner = byRow.get(el.closest('article.message-row'));
+    const surface = el.parentElement;
+    const attachments = surface && surface.parentElement;
+    if (!owner || el.getAttribute('data-message-id') !== owner.fullId ||
+        !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
+          el.getAttribute('data-attachment-id') || '') ||
+        !surface || !surface.matches('div.message-surface') ||
+        !attachments || !attachments.matches('div.attachment-list') ||
+        attachments.parentElement !== owner.body ||
+        el.querySelector('[data-message-id],[data-turn-id],article.message-row,.message-body,.message-text[data-dot-selectable-message="true"]')) return false;
+    const loaded = el.matches('button.attachment-image-card.attachment-image-trigger[type="button"]') &&
+      el.getAttribute('data-action') === 'open-image' && el.getAttribute('data-message-image') === 'original';
+    const loading = el.matches('div.attachment-image-card.attachment-image-loading[role="img"][aria-busy="true"]') &&
+      el.getAttribute('data-action') === null && el.getAttribute('data-message-image') === null;
+    return loaded || loading;
+  };
   let strayDuplicateRef = false;
   let hasOutOfScopeId = false;
   for (const el of allIdNodes) {
-    if (knownIdNodes.has(el) || isReplyNavigationRef(el)) continue;
+    if (knownIdNodes.has(el) || isReplyNavigationRef(el) || isOwnedHistoryImageRef(el)) continue;
     hasOutOfScopeId = true;
     for (const attr of ['data-message-id', 'data-turn-id']) {
       const val = el.getAttribute(attr);
