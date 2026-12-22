@@ -702,11 +702,13 @@ def test_owner_admission_and_existing_consumer_closure():
         "wakehub-g2-native",
         "wakehub-private-operator",
         "wakehub-native-inventory",
+        "hostops-personal",
     }
     wakehub_tests = {
         PATHS[3],
         "tests/test_wakehub_private_operator.py",
         "tests/test_wakehub_native_inventory.py",
+        "tests/test_hostops_personal.py",
     }
     assert set(impact.selected_groups) == wakehub_groups
     assert set(impact.selected_tests) == wakehub_tests
@@ -716,6 +718,7 @@ def test_owner_admission_and_existing_consumer_closure():
     hostops = "src/ai_commerce/hostops_v3/personal.py"
     reverse, _ = impact_v21._reverse_import_graph(ROOT, [*PATHS[:3], runner, hostops])
     assert runner not in reverse[PATHS[1]]
+    assert runner in reverse[PATHS[2]]  # Retained Production reads use the native DACL reader.
     assert PATHS[0] in reverse[PATHS[1]]  # Signed native runtime still depends on its authority.
     assert hostops in reverse[runner]  # Local HostOps imports the protected supervisor.
 
