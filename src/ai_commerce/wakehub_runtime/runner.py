@@ -273,6 +273,7 @@ _HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
 # Reviewed producer and sanitizer must appear together at the authenticated run SHA.
 _HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
 _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "c8656962a63e55c79865ea7238809077504188b7"),  # Exact A03 read before generic census.
     # e05c7958 adds the separately validated operational snapshot READ.
     ("13fe5a097a60b2ad88061eed128468a688d28d64", "4b4fd8cdbae1c8f7f6277939333ad47bb2746347"),
     # #1968 retains the same protected dispatch and public sanitizer contract.
@@ -379,6 +380,7 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
 }) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
 # Only the reviewed I03 protected publisher may attest configuration updates.
 _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "c8656962a63e55c79865ea7238809077504188b7"),  # Exact A03 read before generic census.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
