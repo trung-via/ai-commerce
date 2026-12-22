@@ -12944,6 +12944,27 @@ def _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved):
     return policy, task, wire
 
 
+def _verify_cleared_a03_predecessor_for_retirement(db, runtime, packet, demand, saved) -> bool:
+    """Verify the single bound historical reservation; never reopen it for delivery."""
+    policy = _read_a03_brain_standing_policy(runtime)
+    successor = None if policy is None else policy.successor_executor
+    prior = None if successor is None else successor.cleared_predecessor
+    if prior is None or prior.decision_id != demand.decision_id:
+        return False
+    journal, failure = runtime.journal, "A03_PRESEND_RETAINED_ROW_UNVERIFIED"
+    if journal._current_decision_revision(db, demand.obligation_key) == demand.decision_id:
+        return False
+    _require(_is_exact_retained_a03_presend(runtime, saved) and _is_a03_brain_project_packet(packet)
+             and packet.packet_id == prior.packet_id
+             and saved.id_for(packet, saved.selection) == prior.reservation_id
+             and bytes_digest(saved.record().encode("utf-8")) == prior.record_sha256, failure)
+    with _a03_production_rollback_db(runtime):
+        _, task = _a03_cleared_owner_intake(runtime, successor.a10_request_sha256, prior.request_sha256)
+        old, _, found = _a03_cleared_successor_pair(db, runtime, policy, successor.a10_request_sha256, task)
+        _require(found and old == demand, failure)
+    return True
+
+
 def _read_exact_retained_a03(runtime, *, decision_id, packet_id, request_sha256, reservation_id):
     failure = "A03_PRESEND_RETAINED_ROW_UNVERIFIED"
     _require(all(_chrome_digest(val) for val in (decision_id, packet_id, request_sha256, reservation_id)), failure)
@@ -19160,8 +19181,10 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                 if _is_a03_brain_project_packet(packet):
                     # Both scopes remain frozen. The custody check is executed
                     # by the protected new source, not by the old Supervisor.
-                    # Only this specific pre-stage HOLD can use typed readback.
-                    _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved)
+                    # Only the exact bound historical row gets the read-only
+                    # retirement check. The current row still must reopen.
+                    if not _verify_cleared_a03_predecessor_for_retirement(db, runtime, packet, demand, saved):
+                        _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved)
                 else:
                     request = _project_request(db, registration, packet, saved,
                                                mismatch_code="PROJECT_RESERVATION_INVALID")
