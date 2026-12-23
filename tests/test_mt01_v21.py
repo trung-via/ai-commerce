@@ -2953,3 +2953,37 @@ def test_retired_headless_preflight_selection_matches_independent_oracle(tmp_pat
     assert unknown + ":UNREVIEWED_CI_CONTROL" in blocked.missing_mapping
 
 
+
+
+def test_ws3_exact_retirement_impact_requires_candidate_shape(tmp_path):
+    from ai_commerce.engineering.impact_v21 import CONTROL_TESTS
+
+    removed = (
+        ".github/workflows/ef02-codex-msi-shell-probe.yml",
+        ".github/workflows/ef02-codex-sandbox-probe.yml",
+        ".github/workflows/ef02-a12-worktree-preflight.yml",
+        ".github/workflows/ef02-agy-headless-diagnostic.yml",
+    )
+    installer = "scripts/EF02-Interactive-Runner-Task.ps1"
+    required = {"tests/test_pr_merge_gate.py", "tests/test_mt01_v21.py"}
+    for path in required:
+        mk(tmp_path, path)
+    mk(tmp_path, installer, "# existing installer, text update")
+    for path in (*removed, installer):
+        assert set(CONTROL_TESTS[path]) == required
+    plan = select_impact(root=tmp_path, changed_paths=[*removed, installer], groups=())
+    assert plan.runnable and set(plan.selected_tests) == required
+    assert "REVIEWED_CONTROL_CLOSURE" in plan.reason_codes and not plan.missing_mapping
+    for path in removed:
+        f = mk(tmp_path, path)
+        blocked = select_impact(root=tmp_path, changed_paths=[path], groups=())
+        assert not blocked.runnable
+        assert path + ":RETIREMENT_DELETION_REQUIRED" in blocked.missing_mapping
+        f.unlink()
+    (tmp_path / installer).unlink()
+    blocked = select_impact(root=tmp_path, changed_paths=[installer], groups=())
+    assert not blocked.runnable
+    assert installer + ":RETIREMENT_INSTALLER_REQUIRED" in blocked.missing_mapping
+    unknown = ".github/workflows/ef02-codex-another-probe.yml"
+    blocked = select_impact(root=tmp_path, changed_paths=[unknown], groups=())
+    assert not blocked.runnable and unknown + ":UNREVIEWED_CI_CONTROL" in blocked.missing_mapping

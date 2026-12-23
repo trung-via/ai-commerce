@@ -2378,3 +2378,38 @@ def test_gha02_retired_observer_and_existing_reconciliation():
     assert "github.event.workflow_run.id, github.event.workflow_run.run_attempt" in gate
     assert "WakeHub verified empty CI gate" in gate and "WakeHub verified PR merged" in gate
     assert "WakeHub decision available" in gate
+
+
+@pytest.mark.parametrize("path,allowed", [
+    (".github/workflows/ef02-codex-msi-shell-probe.yml", "removed"),
+    (".github/workflows/ef02-codex-sandbox-probe.yml", "removed"),
+    (".github/workflows/ef02-a12-worktree-preflight.yml", "removed"),
+    (".github/workflows/ef02-agy-headless-diagnostic.yml", "removed"),
+    ("scripts/EF02-Interactive-Runner-Task.ps1", "modified"),
+])
+def test_ws3_exact_retirement_status_preserves_protected_closure(gate, path, allowed):
+    required = {"tests/test_pr_merge_gate.py", "tests/test_mt01_v21.py"}
+    assert set(gate.REVIEWED_CONTROL_TESTS[path]) == required
+    for status in ("added", "modified", "removed", "changed", "renamed", None):
+        reviewed = gate.reviewed_coverage_for_changed_files([{"filename": path, "status": status}])
+        if status == allowed:
+            assert reviewed is not None
+            assert reviewed[0] == (path,) and required <= set(reviewed[1])
+        else:
+            assert reviewed is None
+
+
+def test_ws3_exact_retirement_inventory_does_not_allow_other_workflows(gate):
+    files = [
+        {"filename": ".github/workflows/ef02-codex-msi-shell-probe.yml", "status": "removed"},
+        {"filename": ".github/workflows/ef02-codex-sandbox-probe.yml", "status": "removed"},
+        {"filename": ".github/workflows/ef02-a12-worktree-preflight.yml", "status": "removed"},
+        {"filename": ".github/workflows/ef02-agy-headless-diagnostic.yml", "status": "removed"},
+        {"filename": "scripts/EF02-Interactive-Runner-Task.ps1", "status": "modified"},
+    ]
+    paths, tests = gate.reviewed_coverage_for_changed_files(files)
+    assert set(paths) == {f["filename"] for f in files}
+    assert {"tests/test_pr_merge_gate.py", "tests/test_mt01_v21.py"} <= set(tests)
+    for unknown in (".github/workflows/ef02-codex-another-probe.yml", "scripts/another-installer.ps1"):
+        assert gate.reviewed_coverage_for_changed_files(files + [
+            {"filename": unknown, "status": "removed"}]) is None
