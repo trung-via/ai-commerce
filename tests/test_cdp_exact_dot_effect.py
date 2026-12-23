@@ -208,6 +208,93 @@ class NativeDotDriverTests(unittest.IsolatedAsyncioTestCase):
             await d.revalidate_hit(doc,button,refs)
         self.assertTrue(not any(m=="Input.dispatchMouseEvent" for m,_,_ in w.calls))
 
+    async def test_existing_room_read_uses_exact_targets_and_no_effects(self):
+        from contextlib import asynccontextmanager
+        from ai_commerce.wakehub_cdp import cdp_exact_dot_effect as exact
+        from ai_commerce.wakehub_cdp.cdp_exact_target import ExactTargetSession
+        for mode, expect in (("idle", "READY"), ("draft", "DRAFT_PRESENT"),
+                             ("active", "GENERATION_ACTIVE"), ("duplicate", "OUTBOUND_ALREADY_PRESENT"),
+                             ("gone", "READY"), ("unstable", "DOT_TARGET_UNVERIFIED"),
+                             ("new_target", "DOT_TARGET_UNVERIFIED")):
+            with self.subTest(mode=mode):
+                inventory_driver, inventory = await self.fixture()
+                inventory.url = None if mode in ("gone", "new_target") else URL
+                target = Wire()
+                target.url, target.session, target.loader, target.clock = URL, SESSION, LOADER_B, 222.
+                target.check_owner = lambda: None
+                original_target_call = target.call
+                samples = []
+                async def target_call(method, params, **kwargs):
+                    reply = await original_target_call(method, params, **kwargs)
+                    if method == "Runtime.evaluate" and dot._DOT_CHECK in params["expression"]:
+                        samples.append(1)
+                        code = {"draft": "DRAFT_PRESENT", "active": "GENERATION_ACTIVE",
+                                "duplicate": "OUTBOUND_ALREADY_PRESENT"}.get(mode)
+                        if code:
+                            return {"result": {"type": "string", "value": code}}
+                        if mode == "unstable" and len(samples) == 2:
+                            return {"result": {"type": "object", "value": ["changed"]}}
+                    return reply
+                target.call=target_call
+                original_inventory_call=inventory.call
+                inventory_samples=[]
+                async def inventory_call(method, params, **kwargs):
+                    if method == "Target.getTargets":
+                        inventory_samples.append(1)
+                        if mode == "new_target" and len(inventory_samples) == 2:
+                            inventory.url=URL
+                    return await original_inventory_call(method, params, **kwargs)
+                inventory.call=inventory_call
+                entered=[]
+                @asynccontextmanager
+                async def inventory_context(**kw):
+                    for key in ("opening", "staging", "sending", "cleanup"):
+                        assert kw[key]() is False
+                    yield inventory_driver
+                @asynccontextmanager
+                async def target_context(**kw):
+                    self.assertEqual((kw["target_id"],kw["browser_context_id"],kw["expected_url"]), (NEW,CONTEXT,URL))
+                    entered.append(1)
+                    yield ExactTargetSession(target,NEW,CONTEXT,URL)
+                with patch.object(exact,"open_native_dot_driver",inventory_context), patch.object(exact,"open_exact_target",target_context):
+                    kwargs=dict(generation="a"*64,revalidate=lambda:"a"*64,url=URL,target_sha256=DIGEST,
+                                message="fresh wake",payload_sha256=hashlib.sha256(b"fresh wake").hexdigest())
+                    if expect == "DOT_TARGET_UNVERIFIED":
+                        with self.assertRaisesRegex(ExactTargetError,expect):
+                            await exact.inspect_existing_dot_room(**kwargs)
+                    else:
+                        self.assertEqual(await exact.inspect_existing_dot_room(**kwargs),expect)
+                self.assertEqual(len(entered),0 if mode in ("gone","new_target") else 1)
+                forbidden = {"Target.createTarget", "Target.closeTarget", "Page.navigate", "Input.dispatchMouseEvent"}
+                self.assertFalse(any(method in forbidden for method,_,_ in inventory.calls+target.calls))
+                self.assertFalse(any(method == "Runtime.evaluate" and dot._DOT_INSERT in params["expression"]
+                                     for method,params,_ in target.calls))
+
+    async def test_click_timeout_identifies_causal_stage_without_new_effect(self):
+        for stage, expected_events in (("DOC_PROOF", []), ("PAINT", []), ("HIT_PROOF", []),
+                                      ("PRESS", ["mousePressed"]), ("POSTPRESS_PROOF", ["mousePressed"]),
+                                      ("RELEASE", ["mousePressed", "mouseReleased"])):
+            with self.subTest(stage=stage):
+                self.state["send"] = False
+                d,w,doc,refs=await self.prepare()
+                button=await self.stage(d,doc,refs)
+                self.state["send"]=True
+                hit=await d.revalidate_hit(doc,button,refs)
+                original=w.call
+                async def timed(method, params, **kwargs):
+                    if d.native_click_stage == stage:
+                        w.calls.append((method, params, kwargs.get("session", False)))
+                        w.broken=True
+                        raise ExactTargetError("CDP_RESPONSE_TIMEOUT")
+                    return await original(method, params, **kwargs)
+                w.call=timed
+                with self.assertRaisesRegex(ExactTargetError,"CDP_RESPONSE_TIMEOUT"):
+                    await d.click_once(doc,hit)
+                self.assertEqual(d.native_click_stage,stage)
+                with self.assertRaises(ValueError):
+                    await d.click_once(doc,hit)
+                self.assertEqual([p["type"] for m,p,_ in w.calls if m=="Input.dispatchMouseEvent"],expected_events)
+
     async def test_no_second_attempt_after_lost_or_changed_press(self):
         for flags in ({"lost_press":True},{"drift_after_press":True}):
             d,w,doc,refs=await self.prepare(flags)

@@ -1540,6 +1540,14 @@ class GitHubEventSource:
             return wake
         path, event = proof["workflow_path"], proof["event"]
         title = exact_row.get("display_title")
+        # Routine scheduled housekeeping has no Brain decision on successful
+        # completion. Retain the authenticated source and durable RECORD_ONLY;
+        # preserve failures, manual runs, and all unidentified workflows.
+        if (path == ".github/workflows/actions-skipped-cleanup.yml"
+                and proof["workflow_id"] == 405242957 and event == "schedule"
+                and title == listed_row.get("display_title") == "Verified skipped-run cleanup"
+                and exact_row.get("head_branch") == listed_row.get("head_branch") == "main"):
+            return "RECORD_ONLY"
         errors = (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError, KeyError)
         if path == _GHA02_GATE_PATH:
             marker = None
@@ -14628,10 +14636,11 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
                 has_dot_candidate = True
                 dot_demands[packet.decision_id] = demand
                 eligible.append((packet, None))
-                if env_url is not None:
+                if (env_url is not None and not (has_wakes and _retained_generic_room_requires_read(
+                        txn, selection, cdp_doorbell._OWNER_DOT_URL_SHA256, through))):
                     break
-                # Env is absent while Chrome is open: keep scanning only so an independent
-                # non-Dot job (e.g., PULSE) can still progress if no approved Dot tab is open.
+                # Missing target or retained same-room uncertainty can block the
+                # generic Wake. Keep scanning for one independent non-Dot job.
                 continue
             if _is_dot_a10_research_project_wake(
                 registration, selection, demand, packet, None,
@@ -14798,13 +14807,14 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             if saved is None and packet.decision_id in dot_demands:
                 outcome, admitted = _deliver_dot_wake(
                     txn, adapter, selection, packet, dot_demands[packet.decision_id], guard,
-                    browser, has_wakes, unavailable, dot_url=dot_env_url, **options,
+                    browser, has_wakes, unavailable, dot_url=dot_env_url, through=through, **options,
                 )
                 if admitted:
                     if outcome.status in ("HOLD", "UNKNOWN_EFFECT"):
                         _record_project_delivery_reason(txn, packet, selection, outcome)
                     return outcome
-                if outcome.status == "HOLD" and outcome.code in _DOT_PRE_ADMISSION_HOLDS:
+                if outcome.status == "HOLD" and outcome.code in (_DOT_PRE_ADMISSION_HOLDS | {
+                        "DRAFT_PRESENT", "GENERATION_ACTIVE", "OUTBOUND_ALREADY_PRESENT"}):
                     if dot_hold is None:
                         dot_hold = outcome
                     continue
@@ -15578,7 +15588,16 @@ _PROJECT_DOT_INSERT_STEP_STATUSES = {
            else frozenset({code}))
     for code, step in cdp_doorbell._DOT_INSERT_FAILURE_STEPS.items()
 }
+_PROJECT_CLICK_STAGE_STEPS = {
+    key: "T08_FAILED_" + key for key in ("DOC_PROOF", "PAINT", "HIT_PROOF", "PRESS", "POSTPRESS_PROOF", "RELEASE")
+}
+_PROJECT_CLICK_WIRE_STEPS = {
+    "CDP_WRITE_TIMEOUT": "T08_WIRE_WRITE_TIMEOUT",
+    "CDP_RESPONSE_TIMEOUT": "T08_WIRE_RESPONSE_TIMEOUT",
+}
+_PROJECT_CLICK_DETAIL_STEPS = frozenset((*_PROJECT_CLICK_STAGE_STEPS.values(), *_PROJECT_CLICK_WIRE_STEPS.values()))
 _PROJECT_WAKE_STEPS = (
+    *sorted(_PROJECT_CLICK_DETAIL_STEPS),
     "T01_CHROME_START", "T02_CDP_CONNECT_BEGIN", "T02_CDP_CONNECTED",
     *_PROJECT_PRE_OPEN_STEPS,
     "T03_FRESH_TAB",
@@ -15683,6 +15702,16 @@ def _valid_project_wake_diagnostic(value, observed_at_ms: int) -> bool:
                 or not all(duration(ms) for ms in entry["elapsed_ms"].values())):
             return False
         steps = entry["elapsed_ms"]
+        click_stage = steps.keys() & set(_PROJECT_CLICK_STAGE_STEPS.values())
+        click_wire = steps.keys() & set(_PROJECT_CLICK_WIRE_STEPS.values())
+        if click_stage or click_wire:
+            failure = steps.keys() & _PROJECT_CLICK_FAILURE_STEPS
+            if (phase != "NATIVE_SEND" or len(failure) != 1 or "T08_CLICK_CALL" not in steps
+                    or len(click_stage) > 1 or len(click_wire) > 1
+                    or (click_wire and "T08_CLICK_TIMEOUT" not in failure)
+                    or not all(steps["T08_CLICK_CALL"] <= steps[detail] <= steps[next(iter(failure))]
+                               for detail in click_stage | click_wire)):
+                return False
         room_steps = steps.keys() & set(cdp_doorbell._A03_ROOM_DIAGNOSTIC_STEPS)
         if room_steps and (phase != "PREFLIGHT" or entry["status"] != "HOLD"
                            or len(room_steps) != 1 or "T05_COMPOSER_READY" in steps):
@@ -15933,6 +15962,7 @@ def _project_wake_timing(event_key: str, phase: str, diagnostic: _ProjectWakeDia
         steps = " ".join(f"{step}={ms if ms is not None else 'UNKNOWN'}" for step, ms in elapsed.items()
                          if ms is not None or (not step.startswith(("T04_DOT_SURFACE_", "T05_ROOM_", "T07_DOT_READY_TIMEOUT_", "T08_ROUTE_REJECT_", "T08_ROUTE_PATH_"))
                                                and step not in _PROJECT_CLICK_FAILURE_STEPS
+                                               and step not in _PROJECT_CLICK_DETAIL_STEPS
                                                and step not in _PROJECT_PRE_OPEN_STEPS
                                                and step not in _PROJECT_TAB_CLOSE_STEPS
                                                and step not in _PROJECT_DOT_INSERT_STEPS))
@@ -16513,6 +16543,13 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                         await driver.click_once(doc, hit)
                         note("T08_CLICK_RETURNED")
                     except Exception as exc:
+                        # Record only closed stage names, never CDP parameters or draft content.
+                        stage = getattr(driver, "native_click_stage", None)
+                        if type(stage) is str and stage in _PROJECT_CLICK_STAGE_STEPS:
+                            note(_PROJECT_CLICK_STAGE_STEPS[stage])
+                        wire = _PROJECT_CLICK_WIRE_STEPS.get(str(exc))
+                        if wire is not None:
+                            note(wire)
                         # The exact attached session may still be usable to observe, not resend.
                         if isinstance(exc, TimeoutError) or str(exc) in ("CDP_WRITE_TIMEOUT", "CDP_RESPONSE_TIMEOUT"):
                             evidence_code = "PROJECT_NATIVE_CLICK_TIMEOUT"
@@ -16604,6 +16641,56 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
             return terminal, True
         code = (evidence_code if possible_click and evidence_code in _PROJECT_NATIVE_CLICK_FAILURES
                 else _safe_code(exc, evidence_code))
+        if (possible_click and code == "PROJECT_NATIVE_CLICK_TIMEOUT" and persisted == saved
+                and a10_preview is None and a03_expected is None and saved.phase == "SEND_RESERVED"):
+            # A timed-out CDP command poisons its original connection. Read the
+            # exact original document through one fresh read-only session; never
+            # retry click, navigate, open a page, or clear the staged draft.
+            from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import OwnedDotDocument, open_original_dot_readback
+
+            async def recover_generic_user(note):
+                async with timeout(15):
+                    original = OwnedDotDocument(saved.cdp_context_id, saved.cdp_target_id, saved.document,
+                                                saved.cdp_frame_id, saved.cdp_loader_id)
+                    note("T02_CDP_CONNECT_BEGIN")
+                    async with open_original_dot_readback(generation=browser[1], revalidate=guarded,
+                            expected=original, prior_refs=saved.prior_refs, url=dot_url,
+                            target_sha256=saved.dot_target_sha256, message=request.canonical_bytes.decode("ascii"),
+                            payload_sha256=saved.payload_sha256, account_id=account_id) as (reader, document):
+                        note("T02_CDP_CONNECTED")
+                        first = await reader.prove_user(document, saved.prior_refs)
+                        if (type(first) is not str or not cdp_doorbell._UI_TURN_REF.fullmatch(first)
+                                or cdp_doorbell._LOCAL_UI_TURN_REF.fullmatch(first) or first in saved.prior_refs):
+                            return None
+                        await sleep(cdp_doorbell._PROJECT_POLL_SECONDS)
+                        second = await reader.prove_user(document, saved.prior_refs)
+                        return first if first == second else None
+
+            recovered = None
+            with _project_wake_timing(request.event_key, "READBACK", diagnostic) as (note, finish):
+                try:
+                    recovered = run(recover_generic_user(note))
+                    if recovered is not None:
+                        guarded()
+                        note("T10_EXACT_USER")
+                        observed = cdp_doorbell.LocalUISendResult(_UI_TURN_OBSERVED, staged=True,
+                            turn_ref=recovered, dot_target_sha256=saved.dot_target_sha256, document=saved.document)
+                        _complete_project_wake(txn, packet, saved, observed)
+                except (Exception, CancelledError):
+                    # A commit with missing acknowledgement is accepted only if
+                    # the reloaded bytes match the exact witnessed final state.
+                    if recovered is not None:
+                        try:
+                            confirmed = latest() == replace(saved, phase="UI_TURN_OBSERVED", turn_ref=recovered)
+                        except Exception:
+                            confirmed = False
+                        if not confirmed:
+                            recovered = None
+                if recovered is not None:
+                    note("T12_UI_FINISHED")
+                    finish("UI_TURN_OBSERVED")
+                    return Result("UI_TURN_OBSERVED", _UI_TURN_OBSERVED, evidence), True
+                finish("RETURNED")
         return Result("UNKNOWN_EFFECT" if possible_click or persisted.phase == "SEND_RESERVED" else "HOLD",
                       code, evidence), True
 
@@ -16721,6 +16808,33 @@ def _cleanup_committed_exact_a10(txn, packet, sent, request, dot_url, *, guard, 
         run(close())
 
 
+def _retained_generic_room_requires_read(txn, selection, dot_sha256, through):
+    # Inspect retained post-clear reservations, not unrelated historical rows.
+    # Only an unresolved generic Wake that could have left a draft or had a
+    # room HOLD triggers an availability read; no new queue or authority.
+    rows = txn.connection.execute(
+        "SELECT w.decision_id, w.packet_id, w.chat_id, w.record "
+        "FROM project_wakes w JOIN decision_demands d USING(decision_id) "
+        "WHERE (? IS NULL OR d.rowid > ?) AND CASE WHEN json_valid(w.record) "
+        "THEN json_extract(w.record, '$.dot_target_sha256') END = ? "
+        "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END != 'UI_TURN_OBSERVED'",
+        (through, through, dot_sha256),
+    )
+    for decision_id, packet_id, chat_id, raw in rows:
+        prior = _ProjectReservation.read(raw, chat_id)
+        if (prior.selection != selection or prior._withdrawn_scope is not None
+                or not (prior.native_staging or prior.phase == "SEND_RESERVED"
+                        or prior.delivery_reason in (("HOLD", "DRAFT_PRESENT"),
+                                                     ("HOLD", "GENERATION_ACTIVE")))):
+            continue
+        frozen = Journal._read_continuity_packet(txn.connection, packet_id)
+        _require(frozen is not None and frozen.decision_id == decision_id, "PROJECT_RESERVATION_INVALID")
+        prior_demand = txn.journal._read_decision_demand(txn.connection, decision_id)
+        if _frozen_project_notification_kind(prior_demand, frozen) == "generic":
+            return True
+    return False
+
+
 def _deliver_dot_wake(
     txn: _SQLiteTransaction,
     adapter: LocalChromeDoorbellAdapter,
@@ -16733,6 +16847,7 @@ def _deliver_dot_wake(
     documents: frozenset[str],
     *,
     dot_url: str | None,
+    through: int | None = None,
     guard_connected: Callable[[], None] | None = None,
     close_guard: Callable[[], bool] | None = None,
 ) -> tuple[Result, bool]:
@@ -16825,6 +16940,29 @@ def _deliver_dot_wake(
                 replace(txn.registration.binding, chat_url=selection.project_url),
                 selection, _ProjectReservation.id_for(packet, selection), packet, continuation=preview,
             )
+            if (explicit_dot and has_wakes
+                    and _retained_generic_room_requires_read(txn, selection, dot_sha256, through)):
+                from asyncio import run, timeout
+                from ai_commerce.wakehub_cdp.cdp_exact_dot_effect import inspect_existing_dot_room
+
+                def read_guard():
+                    (guard_connected or guard)()
+                    current_url, hold = _read_dot_target_env()
+                    _require(hold is None and current_url == dot_url, hold or "DOT_TARGET_DIGEST_MISMATCH")
+                    return browser[1]
+
+                async def room_available():
+                    async with timeout(20):
+                        return await inspect_existing_dot_room(generation=browser[1], revalidate=read_guard,
+                            url=dot_url, target_sha256=dot_sha256, message=request.canonical_bytes.decode("ascii"),
+                            payload_sha256=bytes_digest(request.canonical_bytes), account_id=selection.account_id)
+                try:
+                    ready = run(room_available())
+                except Exception:
+                    ready = "DOT_TARGET_UNVERIFIED"
+                if ready != "READY":
+                    return Result("HOLD", ready if ready in ("DRAFT_PRESENT", "GENERATION_ACTIVE",
+                        "OUTBOUND_ALREADY_PRESENT", "DOT_TARGET_UNVERIFIED") else "DOT_TARGET_UNVERIFIED", evidence), False
             initial_saved = _ProjectReservation(
                 selection, "PRE_SEND",
                 payload_sha256=bytes_digest(request.canonical_bytes),

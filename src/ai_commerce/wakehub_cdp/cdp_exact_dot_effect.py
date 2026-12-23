@@ -141,6 +141,7 @@ class NativeDotDriver:
         self._target = self._doc = self._frame = self._button = self._hit = self._prior = None
         self._insert_verified = False
         self._native_ready_timeout_code = None
+        self._native_click_stage = None
         self._read_only = False
         self._create_started = self._nav_started = self._insert_started = self._click_started = self._close_started = False
 
@@ -424,28 +425,36 @@ class NativeDotDriver:
         self._hit = _Hit(button, *point)
         return self._hit
 
+    @property
+    def native_click_stage(self):
+        return self._native_click_stage
+
     async def click_once(self, doc, native_hit):
         _require(not self._click_started and native_hit is self._hit and native_hit is not None
                  and native_hit.button is self._button and native_hit.button.document is doc
                  and self._sending(doc.document, self._prior) is True,
                  "CDP_DOT_SEND_NOT_RESERVED")
         self._hit = None
+        self._native_click_stage = "DOC_PROOF"
         await self._assert_document(doc)
         _require(self._sending(doc.document, self._prior) is True, "SEND_BLOCKED")
         # Headed background tabs after cross-origin navigation have no committed
         # compositor surface until painted, causing Blink to silently drop
         # Input.dispatchMouseEvent. A discarded 1x1 clip commits the compositor
         # frame without activating the tab or stealing user focus.
+        self._native_click_stage = "PAINT"
         await self._wire.call("Page.captureScreenshot", {
             "format": "png",
             "clip": {"x": 0, "y": 0, "width": 1, "height": 1, "scale": 1},
         }, session=True)
+        self._native_click_stage = "HIT_PROOF"
         resolved = await self._hit_or_refresh_once(doc, native_hit.button, self._prior, reprove_room=True)
         _require(resolved is not None and self._sending(doc.document, self._prior) is True, "SEND_BLOCKED")
         button, point = resolved
         self._button = button
         self._click_started = True
         common = {"x": point[0], "y": point[1], "button": "left", "clickCount": 1}
+        self._native_click_stage = "PRESS"
         await self._wire.call("Input.dispatchMouseEvent", {"type": "mousePressed", "buttons": 1, **common},
                               session=True)
         # No release against changed custody/document and no repeat pair even
@@ -454,6 +463,7 @@ class NativeDotDriver:
         # shared composer Send semantics + staged payload + live DOM account/room
         # identity, same handle/hit/coord, and durable reservation/authority
         # without an unrelated full history scan.
+        self._native_click_stage = "POSTPRESS_PROOF"
         self._owner()
         if self._room is not None:
             _require(self._room_current() == self._room, "CDP_DOT_RELEASE_UNVERIFIED")
@@ -462,6 +472,7 @@ class NativeDotDriver:
         if self._room is not None:
             _require(self._room_current() == self._room, "CDP_DOT_RELEASE_UNVERIFIED")
         self._owner()
+        self._native_click_stage = "RELEASE"
         await self._wire.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **common},
                               session=True)
 
@@ -561,6 +572,48 @@ class NativeDotDriver:
             return "CLOSE_UNKNOWN"
         note("T16_SURVIVOR_OBSERVED")
         return "CLOSED"
+
+
+async def inspect_existing_dot_room(*, generation, revalidate, url, target_sha256,
+                                    message, payload_sha256, account_id=None):
+    """Read existing exact-room targets before a different Wake opens a tab.
+
+    No create, navigate, insert, click, cleanup, or old reservation transition.
+    A gone original target is not evidence that its Send had no effect.
+    """
+    denied = lambda *args: False
+    frozen = dict(url=url, target_sha256=target_sha256, message=message,
+                  payload_sha256=payload_sha256, account_id=account_id)
+    async with open_native_dot_driver(generation=generation, revalidate=revalidate,
+                                      opening=denied, staging=denied, sending=denied,
+                                      cleanup=denied, **frozen) as inventory:
+        async def current():
+            context, pages, _ = await inventory._inventory()
+            return context, tuple(sorted(t for t, row in pages.items() if row.get("url") == url))
+
+        before = await current()
+        context, targets = before
+        # Use only the already-open exact target, and attach read-only in a
+        # separate session. No tab activation or arbitrary page inspection.
+        for target_id in targets:
+            async with open_exact_target(target_id=target_id, browser_context_id=context,
+                                         expected_url=url, generation=generation,
+                                         revalidate=revalidate) as target:
+                read = NativeDotDriver(target._wire, revalidate_owner=target._wire.check_owner,
+                                       opening=denied, staging=denied, sending=denied, cleanup=denied,
+                                       **frozen)
+                read._target = target
+                read._read_only = read._create_started = read._nav_started = True
+                doc = await read._pin_document(url)
+                first = await read.snapshot_refs(doc)
+                if first in ("DRAFT_PRESENT", "GENERATION_ACTIVE", "OUTBOUND_ALREADY_PRESENT"):
+                    return first
+                second = await read.snapshot_refs(doc)
+                if second in ("DRAFT_PRESENT", "GENERATION_ACTIVE", "OUTBOUND_ALREADY_PRESENT"):
+                    return second
+                _require(_refs(first) and first == second, "DOT_TARGET_UNVERIFIED")
+        _require(await current() == before, "DOT_TARGET_UNVERIFIED")
+        return "READY"
 
 
 @asynccontextmanager
