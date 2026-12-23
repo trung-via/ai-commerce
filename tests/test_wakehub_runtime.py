@@ -14202,7 +14202,7 @@ def project_issue_ingress(ingress, monkeypatch, request):
     monkeypatch.setattr(r.GitHubIssueCreatedSource, "_read_json", staticmethod(read))
     monkeypatch.setattr(r, "time_ns", lambda: int(r._timestamp(timestamp(10))) * 1_000_000_000)
 
-    def bind(*, number=1945, operation=None, bound=False, scope_override=None, objective_override=None):
+    def bind(*, number=1945, operation=None, bound=False, scope_override=None, objective_override=None, historical_parameters=None):
         if bound:
             with journal._registered_snapshot(registration, owner) as (_, _, decisions, _):
                 needs_source = not decisions
@@ -14220,6 +14220,8 @@ def project_issue_ingress(ingress, monkeypatch, request):
             effect = r.EffectIdentity("hostops", "ai-commerce-personal-workspace", "main")
         elif operation == "deploy_wakehub_supervisor":
             effect = r.EffectIdentity("hostops", "wakehub-supervisor", "9444")
+        if historical_parameters is not None:
+            params = historical_parameters
         body = "Exact owner request" if operation is None else json.dumps(
             {"schema": "ai-commerce.personal-hostops.v1", "operation": operation, "parameters": params})
         body_sha = hashlib.sha256(body.encode()).hexdigest()
@@ -20544,8 +20546,9 @@ def test_legacy_hostops_producer_scope_exact_baseline_membership():
         (configuration, 62, "9418569d54d7d982c185ee00384e0ad7da4afe90848e528d9b811c76e2ae3e43"),
         (generic, 66, "47e6acc66cc3d6fc63e69f95b46413416422d6a77c17b1b4c72322dad8fca3b5"),
     ):
-        assert type(actual) is frozenset and len(actual) == count
-        canonical = "\n".join(":".join(pair) for pair in sorted(actual)).encode("ascii")
+        d1_pair = ("6216559a4b51fd9ddf05ac2896caabc8e79d51c2", "457cd7f10562accc816a331165799077ef8611b3")
+        assert type(actual) is frozenset and len(actual) == count + 1 and d1_pair in actual
+        canonical = "\n".join(":".join(pair) for pair in sorted(actual - {d1_pair})).encode("ascii")
         assert hashlib.sha256(canonical).hexdigest() == expected_sha256
     assert snapshot - configuration == {
         ("13fe5a097a60b2ad88061eed128468a688d28d64", "4b4fd8cdbae1c8f7f6277939333ad47bb2746347"),
@@ -20558,6 +20561,54 @@ def test_legacy_hostops_producer_scope_exact_baseline_membership():
     assert configuration <= snapshot <= generic
 
 
+def test_retired_training_setup_authentic_historical_receipt_only(project_issue_supervisor, monkeypatch):
+    f = project_issue_supervisor
+    params = {"training_owner_setup": {
+        "repository_id": r._HOSTOPS_REPOSITORY_ID, "owner_id": r._HOSTOPS_OWNER_ID,
+        "pins": {"schema": "TrainingOwnerSetupPins.v2", "trust_mode": "OWNER_LOCAL_TRUE_FLAT",
+                 "owner_principal": "training-owner-historical", "grader_principal": "training-grader-hostops-01",
+                 "owner_policy_sha256": "1" * 64, "grader_policy_sha256": "2" * 64,
+                 "verifier_sha256": "3" * 64},
+    }}
+    pin = f.bind(operation=r._HOSTOPS_DEPLOY, bound=True, historical_parameters=params)
+    pin.binding["request_decision"] = True
+    f.save()
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_REQUEST_SCOPE_UNPROVEN$"):
+        pin.submit()
+    with pytest.raises(r.RuntimeHold, match="^INVALID_PARAMETERS$"):
+        r._project_issue_config_payload(f.config, json.dumps(f.config).encode(), params, "2026-12-05T00:00:02Z")
+    # Model exact admission that already happened under the old selector, not a new
+    # native action. Restore the current admission predicate before original receipt.
+    old_contract = r._bound_hostops_request
+    with monkeypatch.context() as historical:
+        historical.setattr(r, "_bound_hostops_request",
+                           lambda issue, binding, **_: old_contract(issue, binding, historical_receipt=True))
+        pin.submit()
+    prior_config = f.config_path.read_bytes()
+    before = f.outbox(pin.execution_id)
+    assert before[0]["state"] == "PENDING_INTENT"
+    assert f.run().code == "HOSTOPS_ASSESSMENT_RECEIPT_MISSING"
+    assert f.outbox(pin.execution_id) == before and f.config_path.read_bytes() == prior_config
+    old_pair = ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "29eb3f32238a98d3255d8b2b1b6063f6b8f34cd7")
+    assert old_pair in r._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS
+    receipt = f.publish(pin)
+    receipt.row["code"] = "TRAINING_OWNER_SETUP_PINS_CONFIGURED"
+    receipt.refresh()
+    receipt.blobs[0]["sha"], receipt.blobs[1]["sha"] = old_pair[0], "0" * 40
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_SOURCE_UNADOPTED$"):
+        pin.submit(receipt_comment_id=703)
+    receipt.blobs[0]["sha"], receipt.blobs[1]["sha"] = r._TF06_D1_HOSTOPS_PRODUCER_PAIR
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_SOURCE_UNADOPTED$"):
+        pin.submit(receipt_comment_id=703)
+    receipt.blobs[0]["sha"], receipt.blobs[1]["sha"] = old_pair
+    accepted = pin.submit(receipt_comment_id=703)
+    assert accepted.receipt_sha256 and accepted.operation.state == "OBSERVED_COMPLETION"
+    assert pin.submit(receipt_comment_id=703) == accepted
+    # Current no-receipt dispatch remains stopped even with a well-formed legacy pin.
+    with pytest.raises(r.RuntimeHold, match="^HOSTOPS_REQUEST_SCOPE_UNPROVEN$"):
+        pin.submit()
+
+
 def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejection(project_issue_ingress):
     repo_root = Path(r.__file__).resolve().parents[3]
 
@@ -20567,7 +20618,8 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
 
     workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
     personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
-    assert workflow_sha == "625344781169dd4224f185b74a378930dedba766"
+    assert workflow_sha == "6216559a4b51fd9ddf05ac2896caabc8e79d51c2"
+    assert personal_sha == "457cd7f10562accc816a331165799077ef8611b3"
     current_pair = (workflow_sha, personal_sha)
     historical_pair = ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
     for allowlist in (
@@ -22958,6 +23010,7 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
         r._PRODUCTION_RESEARCH_CONFIG: {"state_dir": str(tmp_path / "prod"), "a10_state_dir": str(tmp_path / "a10"),
                                         "authorization_ref": "owner-bound"},
         r._PRODUCTION_A03_BRAIN_CONFIG: {"account_id": "fixture-only", "request_not_before": "2026-12-21T00:00:00Z"},
+        r._TRAINING_OWNER_SETUP_CONFIG: {"retired": "malformed legacy pins"},
     }
     room_source = "9" * 40
     a10_sha = "e" * 64

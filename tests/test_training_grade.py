@@ -489,10 +489,7 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
     configured[r._PROJECT_WAKE]["account_id"] = scope.account_id
     setup_flap = supervisor_mode == "owner-local-setup-flap"
     if setup_flap:
-        configured[r._TRAINING_OWNER_SETUP_CONFIG] = dict(schema="TrainingOwnerSetupPins.v1",
-            owner_principal="training-owner-fixture", owner_policy_sha256="1"*64,
-            grader_principal="training-grader-hostops-01", grader_policy_sha256="2"*64,
-            verifier_sha256="3"*64)
+        configured[r._TRAINING_OWNER_SETUP_CONFIG] = {"retired": "malformed legacy pins"}
     config.write_text(json.dumps(configured))
     runtime = r._read_runtime_config(config, protected.root)
     sid = runtime.principal
@@ -783,7 +780,7 @@ def _assert_dormant_signed_successor(monkeypatch, tmp_path, scope, args, witness
                         _training_completion=completion))
         r.run_supervisor(config, protected.root, max_ticks=12 if delayed_start else 5 if never_start else 10 if owner_local_mode else 5, idle_seconds=1, _deployment=deployment, **options)
         if setup_flap:
-            assert len(flap_attempts) >= 3 and len(flap_ordinary) >= 3
+            assert not flap_attempts and len(flap_ordinary) == 5
             assert attempts == imports == samples == [] and ledger.active() is None
             return
         if never_start:
@@ -837,7 +834,7 @@ def test_owner_training_binding_uses_live_run_and_never_substitutes_account():
 def test_installed_protected_training_does_not_dispatch_without_enrolled_producer(
     synthetic_project_activation, monkeypatch,
 ):
-    """The actual scheduled composition holds before first reserve/USER."""
+    """Retired auto composition is never entered, even with legacy pins."""
     from contextlib import contextmanager
     from ai_commerce.wakehub_runtime import runner as r
 
@@ -891,14 +888,14 @@ def test_installed_protected_training_does_not_dispatch_without_enrolled_produce
     monkeypatch.setattr(r, "_protected_operational_tick", observed_tick)
     monkeypatch.setattr(r, "_run_project_wake", ordinary_tick)
     r.run_supervisor(native.config, native.root, max_ticks=3, idle_seconds=1, _deployment=live)
-    assert composed and statuses.count("TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED") == 1
-    assert ordinary == ["CHROME_OWNED"] * 2 and not slots
+    assert not composed and "TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED" not in statuses
+    assert ordinary == ["CHROME_OWNED"] * 3 and not slots
 
 
 @pytest.mark.parametrize("final_result", [("GRADE_ACCEPTED", "TRAINING_FINAL_GRADE_ACCEPTED_PAUSED"),
                                            ("UNKNOWN_EFFECT", "TRAINING_FINAL_PAUSE_UNKNOWN_READBACK")])
-def test_installed_room_tick_runs_two_receipts_then_stops(synthetic_project_activation, monkeypatch, final_result):
-    """Real protected tick scheduling; browser, ACL and signer are synthetic boundaries."""
+def test_installed_room_tick_ignores_even_complete_legacy_setup(synthetic_project_activation, monkeypatch, final_result):
+    """Protected retired lane ignores complete synthetic setup and retains ordinary work."""
     from contextlib import contextmanager
     from ai_commerce.learning import training_operator_owner as operator
     from ai_commerce.wakehub_runtime import runner as r
@@ -991,11 +988,5 @@ def test_installed_room_tick_runs_two_receipts_then_stops(synthetic_project_acti
     monkeypatch.setattr(operator, "feed_incumbent_room_grade", feed)
     monkeypatch.setattr(r, "_run_project_wake", ordinary)
     r.run_supervisor(native.config, native.root, max_ticks=10, idle_seconds=1, _deployment=live)
-    assert seen[:17] == [
-        "start-custody", "user-1", "witness-1", "wait-1", "ordinary",
-        "witness-1", "receipt-last-1", "readback-1", "grade-1", "user-2",
-        "witness-2", "wait-2", "ordinary",
-        "witness-2", "receipt-last-2", "readback-2", "grade-2",
-    ]
-    assert seen[17:] and set(seen[17:]) == {"ordinary"}
+    assert seen == ["ordinary"] * 10
     assert not slots
