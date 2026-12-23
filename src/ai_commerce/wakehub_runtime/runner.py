@@ -273,6 +273,7 @@ _HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
 # Reviewed producer and sanitizer must appear together at the authenticated run SHA.
 _HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
 _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "127fbddb70d461c941869b0c81d98d6a6bd07da9"),  # Exact A03 read before generic census.
     # e05c7958 adds the separately validated operational snapshot READ.
@@ -381,6 +382,7 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
 }) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
 # Only the reviewed I03 protected publisher may attest configuration updates.
 _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "127fbddb70d461c941869b0c81d98d6a6bd07da9"),  # Exact A03 read before generic census.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
@@ -9091,6 +9093,53 @@ class _A03ClearedPredecessor:
             "clear_through", "clear_approval_comment_id")}
 
 
+def _valid_a03_recovery_selector(value):
+    return (type(value) is dict and value.keys() == {
+        "request_sha256", "decision_id", "packet_id", "reservation_id", "record_sha256", "demand_rowid"}
+        and all(_chrome_digest(value[k]) for k in (
+            "request_sha256", "decision_id", "packet_id", "reservation_id", "record_sha256"))
+        and type(value["demand_rowid"]) is int and 0 < value["demand_rowid"] <= 2**53-1)
+
+
+@dataclass(frozen=True, repr=False)
+class _A03LostRecovery:
+    request_sha256: str
+    decision_id: str
+    packet_id: str
+    reservation_id: str
+    record_sha256: str
+    demand_rowid: int
+    approval_sha256: str
+    approval_comment_id: int
+    previous_executor_sha256: str
+    previous_runtime_pin: tuple[str, str, str]
+    browser: tuple[str, str, int]
+    delivery_room: cdp_doorbell.A03OwnerRoomAnchor
+
+    def __post_init__(self):
+        _require(type(self.previous_runtime_pin) in (tuple, list) and type(self.browser) in (tuple, list),
+                 "A03_LOST_RECOVERY_INVALID")
+        object.__setattr__(self, "previous_runtime_pin", tuple(self.previous_runtime_pin))
+        object.__setattr__(self, "browser", tuple(self.browser))
+        if type(self.delivery_room) is dict:
+            object.__setattr__(self, "delivery_room", cdp_doorbell.A03OwnerRoomAnchor(**self.delivery_room))
+        pin, browser = self.previous_runtime_pin, self.browser
+        _require(_valid_a03_recovery_selector(self.selector)
+                 and all(_chrome_digest(v) for v in (self.approval_sha256, self.previous_executor_sha256))
+                 and _github_id(self.approval_comment_id) and self.approval_comment_id <= 2**53-1
+                 and len(pin) == 3 and _hostops_sha(pin[0]) and _chrome_digest(pin[1])
+                 and type(pin[2]) is str and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", pin[2])
+                 and len(browser) == 3 and all(_chrome_digest(v) for v in browser[:2])
+                 and type(browser[2]) is int and browser[2] > 0
+                 and type(self.delivery_room) is cdp_doorbell.A03OwnerRoomAnchor,
+                 "A03_LOST_RECOVERY_INVALID")
+
+    @property
+    def selector(self):
+        return {k: getattr(self, k) for k in (
+            "request_sha256", "decision_id", "packet_id", "reservation_id", "record_sha256", "demand_rowid")}
+
+
 @dataclass(frozen=True, repr=False)
 class _A03SuccessorExecutor:
     origin_policy_sha256: str
@@ -9100,6 +9149,7 @@ class _A03SuccessorExecutor:
     executor_run_instance: str
     room_anchor_sha256: str
     cleared_predecessor: _A03ClearedPredecessor | None = None
+    lost_recovery: _A03LostRecovery | None = None
 
     def __post_init__(self):
         predecessor = self.cleared_predecessor
@@ -9107,6 +9157,18 @@ class _A03SuccessorExecutor:
             object.__setattr__(self, "cleared_predecessor", _A03ClearedPredecessor(**predecessor))
         elif predecessor is not None:
             _require(type(predecessor) is _A03ClearedPredecessor, "A03_CLEARED_PREDECESSOR_INVALID")
+        if type(self.lost_recovery) is dict:
+            object.__setattr__(self, "lost_recovery", _A03LostRecovery(**self.lost_recovery))
+        recovery, prior = self.lost_recovery, self.cleared_predecessor
+        if recovery is not None:
+            _require(type(recovery) is _A03LostRecovery and prior is not None
+                     and recovery.request_sha256 == prior.request_sha256
+                     and recovery.demand_rowid > prior.clear_through
+                     and recovery.approval_comment_id > prior.clear_approval_comment_id
+                     and all(getattr(recovery,k) != getattr(prior,k) for k in (
+                         "decision_id","packet_id","reservation_id"))
+                     and recovery.delivery_room.commitment != self.room_anchor_sha256,
+                     "A03_LOST_RECOVERY_INVALID")
 
     @property
     def runtime_pin(self) -> tuple[str, str, str]:
@@ -9137,7 +9199,9 @@ def _validate_a03_brain_policy_fields(raw: object) -> None:
             if _A03_SUCCESSOR_EXECUTOR in raw:
                 fields = raw[_A03_SUCCESSOR_EXECUTOR]
                 _require(type(fields) is dict and ("cleared_predecessor" not in fields
-                         or type(fields["cleared_predecessor"]) is dict), "A03_BRAIN_POLICY_INVALID")
+                         or type(fields["cleared_predecessor"]) is dict)
+                         and ("lost_recovery" not in fields or type(fields["lost_recovery"]) is dict),
+                         "A03_BRAIN_POLICY_INVALID")
                 successor = _A03SuccessorExecutor(**fields)
                 _require(raw.get("reader_mode") == A03_OWNER_LOCAL_READER
                          and all(_chrome_digest(value) for value in (
@@ -9150,6 +9214,14 @@ def _validate_a03_brain_policy_fields(raw: object) -> None:
                                           successor.executor_run_instance) is not None
                          and successor.origin_policy_sha256 == digest(_a03_base_policy(raw))
                          and successor.room_anchor_sha256 == anchor.commitment, "A03_BRAIN_POLICY_INVALID")
+                if successor.lost_recovery is not None:
+                    recovery = successor.lost_recovery
+                    historical = {k:v for k,v in fields.items() if k != "lost_recovery"}
+                    historical.update(zip(("executor_source_sha", "executor_source_digest", "executor_run_instance"),
+                                          recovery.previous_runtime_pin))
+                    _require(successor.runtime_pin != recovery.previous_runtime_pin
+                             and digest(historical) == recovery.previous_executor_sha256,
+                             "A03_LOST_RECOVERY_INVALID")
         except (TypeError, ValueError):
             raise RuntimeHold("A03_BRAIN_POLICY_INVALID") from None
     else:
@@ -9173,12 +9245,21 @@ def _a03_protected_policy_reload(prior: dict | None, current: dict | None, *,
         return False
     _validate_a03_brain_policy_fields(current)
     if _A03_SUCCESSOR_EXECUTOR not in prior:
-        return True
+        return current[_A03_SUCCESSOR_EXECUTOR].get("lost_recovery") is None
     _validate_a03_brain_policy_fields(prior)
     before, after = prior[_A03_SUCCESSOR_EXECUTOR], current[_A03_SUCCESSOR_EXECUTOR]
     old_predecessor, new_predecessor = before.get("cleared_predecessor"), after.get("cleared_predecessor")
     if old_predecessor is not None:
-        # One decision-scoped authorization cannot transfer to a later Run.
+        recovery = after.get("lost_recovery")
+        if (before.get("lost_recovery") is not None or type(recovery) is not dict
+                or new_predecessor != old_predecessor
+                or recovery["previous_executor_sha256"] != digest(before)):
+            return False
+        return attested_successor_run is not None and all(before[key] == after[key] for key in
+            ("a10_request_sha256", "origin_policy_sha256", "room_anchor_sha256")) and (
+            after["executor_source_sha"], after["executor_source_digest"], after["executor_run_instance"],
+        ) == attested_successor_run
+    if after.get("lost_recovery") is not None:
         return False
     if new_predecessor is not None and new_predecessor["previous_executor_sha256"] != digest(before):
         return False
@@ -9201,6 +9282,15 @@ class _A03BrainStandingPolicy:
     @property
     def room_anchor_sha256(self) -> str | None:
         return None if self.owner_room is None else self.owner_room.commitment
+
+    @property
+    def delivery_room(self):
+        recovery = None if self.successor_executor is None else self.successor_executor.lost_recovery
+        return self.owner_room if recovery is None else recovery.delivery_room
+
+    @property
+    def delivery_room_sha256(self):
+        return None if self.delivery_room is None else self.delivery_room.commitment
 
 
 def _a03_executor_source(policy: _A03BrainStandingPolicy, a10_request_sha256: str | None, *,
@@ -9227,13 +9317,13 @@ def _a03_room_turn_scope(policy: _A03BrainStandingPolicy, chrome, *,
     source_sha = _a03_executor_source(policy, a10_request_sha256,
                                       source_sha=chrome._operational_run_source_sha,
                                       runtime_pin=chrome._operational_run_executor)
-    return cdp_doorbell.A03RoomTurnScope(policy.owner_room, chrome._operational_run_sha256, source_sha)
+    return cdp_doorbell.A03RoomTurnScope(policy.delivery_room, chrome._operational_run_sha256, source_sha)
 
 
 def _a03_owner_identity(policy: _A03BrainStandingPolicy) -> dict:
     if policy.owner_room is not None:
         _require(policy.account_id is None, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
-        return {"room_anchor_sha256": policy.owner_room.commitment}
+        return {"room_anchor_sha256": policy.delivery_room.commitment}
     _require(type(policy.account_id) is str
              and re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", policy.account_id) is not None,
              "A03_BRAIN_SOURCE_SCOPE_CHANGED")
@@ -9687,6 +9777,10 @@ def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]
                                          "continue_cleared_a03"}
                      and _chrome_digest(selection["bind_successor_a10_request_sha256"])
                      and _valid_a03_cleared_selector(selection["continue_cleared_a03"]))
+                 or (selection.keys() == {"repository_id", "owner_id", "bind_successor_a10_request_sha256",
+                                         "recover_lost_a03"}
+                     and _chrome_digest(selection["bind_successor_a10_request_sha256"])
+                     and _valid_a03_recovery_selector(selection["recover_lost_a03"]))
                  or (selection.keys() == {"repository_id", "owner_id", "bind_successor_a10_request_sha256",
                                          "expected_successor_sha256", "original_m00_reservation_sha256", "assume_product"}
                      and _chrome_digest(selection["bind_successor_a10_request_sha256"])
@@ -10744,13 +10838,18 @@ def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = No
         phase = "CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END"
         exception = ""
         if cleared_a03_pair is not None:
-            _require(type(cleared_a03_pair) is tuple and len(cleared_a03_pair) == 2
+            _require(type(cleared_a03_pair) is tuple and len(cleared_a03_pair) in (2,3)
                      and all(_chrome_digest(item) for item in cleared_a03_pair)
-                     and cleared_a03_pair[0] != cleared_a03_pair[1] and type(through) is int,
+                     and len(set(cleared_a03_pair)) == len(cleared_a03_pair) and type(through) is int,
                      "A03_CLEARED_PREDECESSOR_INVALID")
             # The exact pair is source-proven. Keep a structural SQL defense
             # against accidentally bypassing a generic or possible-effect row.
-            exception = (" AND NOT COALESCE((prior.decision_id=? AND d.decision_id=? AND prior.rowid<=? "
+            retired = "(prior.decision_id=? AND prior.rowid<=?)"
+            retired_args = (cleared_a03_pair[0], through)
+            if len(cleared_a03_pair) == 3:
+                retired = f"({retired} OR (prior.decision_id=? AND prior.rowid>?))"
+                retired_args += (cleared_a03_pair[1], through)
+            exception = (f" AND NOT COALESCE(({retired} AND d.decision_id=? "
                          "AND CASE WHEN json_valid(prior.contract) THEN json_extract(prior.contract,'$.obligation') END=? "
                          "AND CASE WHEN json_valid(d.contract) THEN json_extract(d.contract,'$.obligation') END=? "
                          f"AND ({phase})='PRE_SEND' "
@@ -10759,7 +10858,7 @@ def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = No
                          "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.turn_ref') END IS NULL "
                          "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.user_turn_ref') END IS NULL "
                          "AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.a03_observation_sha256') END IS NULL),0)")
-            args += (*cleared_a03_pair, through, _A03_BRAIN_OBLIGATION, _A03_BRAIN_OBLIGATION)
+            args += (*retired_args, cleared_a03_pair[-1], _A03_BRAIN_OBLIGATION, _A03_BRAIN_OBLIGATION)
         excluded += (" AND NOT EXISTS (SELECT 1 FROM decision_demands prior JOIN project_wakes w USING(decision_id) "
                      f"WHERE prior.obligation_key=d.obligation_key AND ({phase}) IS NOT 'UI_TURN_OBSERVED'"
                      + exception + ")")
@@ -12193,6 +12292,13 @@ def _observe_a03_research_body(db, runtime, research, tables, watermark, *, dead
                         reservation_id=continuation.reservation_id, demand_rowid=continuation.demand_rowid,
                         phase="PRE_SEND", cleared="CLEARED", clear_through=continuation.clear_through,
                         clear_approval_comment_id=continuation.clear_approval_comment_id)
+                    recovery = policy.successor_executor.lost_recovery
+                    if recovery is not None:
+                        result["recovery_predecessor"] = dict(
+                            decision_id=recovery.decision_id, packet_id=recovery.packet_id,
+                            reservation_id=recovery.reservation_id, demand_rowid=recovery.demand_rowid,
+                            phase="PRE_SEND", disposition="LOST_GENERATION_RETIRED",
+                            approval_comment_id=recovery.approval_comment_id)
                     if not found:
                         result["phase"] = "NOT_OBSERVED"
                         return result
@@ -12227,7 +12333,7 @@ def _observe_a03_research_body(db, runtime, research, tables, watermark, *, dead
                 saved = _ProjectReservation.read(raw, chat_id)
                 _require(saved.record() == raw and saved.selection == runtime.project and saved._withdrawn_scope is None
                          and saved.dot_target_sha256 == cdp_doorbell._OWNER_DOT_URL_SHA256
-                         and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256,
+                         and saved.a03_room_anchor_sha256 == policy.delivery_room_sha256,
                          "PROJECT_RESERVATION_INVALID")
                 reservation_id = saved.id_for(packet, saved.selection)
                 wire = render_a03_brain_dot_carrier(task, reservation_id,
@@ -12535,8 +12641,31 @@ def _a03_cleared_predecessor_row(db, runtime, policy, a10_sha, task, selector, *
     return old, rowid, bytes_digest(raw.encode("utf-8"))
 
 
-def _a03_cleared_successor_pair(db, runtime, policy, a10_sha, task, *, exact_clear=True):
-    """The single permitted revision for the same typed task and frozen predecessor."""
+def _a03_lost_historical_row(db, runtime, policy, task, middle, recovery):
+    failure = "A03_LOST_RECOVERY_UNVERIFIED"
+    row = db.execute("SELECT d.rowid,w.packet_id,w.chat_id,w.record FROM decision_demands d "
+                     "JOIN project_wakes w USING(decision_id) WHERE d.decision_id=?", (middle.decision_id,)).fetchone()
+    _require(row is not None and middle.decision_id == recovery.decision_id
+             and row[:2] == (recovery.demand_rowid, recovery.packet_id)
+             and bytes_digest(row[3].encode("utf-8")) == recovery.record_sha256, failure)
+    packet = Journal._read_continuity_packet(db, row[1])
+    saved = _ProjectReservation.read(row[3],row[2])
+    _require(packet is not None and _frozen_project_notification_kind(middle,packet) == "production"
+             and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(runtime.registration))
+             and saved.record() == row[3] and _is_exact_retained_a03_presend(runtime,saved)
+             and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256
+             and saved.id_for(packet,saved.selection) == recovery.reservation_id
+             and saved.browser[0] == recovery.browser[0]
+             and saved.browser[1] != recovery.browser[1] and saved.browser[2] != recovery.browser[2], failure)
+    from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
+    wire = render_a03_brain_dot_carrier(task,recovery.reservation_id,
+                                      exact_read_ref=(middle.decision_id,row[1]) if policy.reader_mode else None)
+    _require(bytes_digest(wire) == saved.payload_sha256, failure)
+    runtime.journal._check_decision_source_custody(db,runtime.registration,middle)
+    return saved
+
+
+def _a03_cleared_successor_lineage(db, runtime, policy, a10_sha, task, *, exact_clear=True):
     successor = policy.successor_executor
     binding = None if successor is None else successor.cleared_predecessor
     _require(binding is not None and successor.a10_request_sha256 == a10_sha, "A03_CLEARED_PREDECESSOR_INVALID")
@@ -12544,18 +12673,103 @@ def _a03_cleared_successor_pair(db, runtime, policy, a10_sha, task, *, exact_cle
         db, runtime, policy, a10_sha, task, binding.selector, exact_clear=exact_clear)
     _require((rowid, record_sha) == (binding.demand_rowid, binding.record_sha256),
              "A03_CLEARED_PREDECESSOR_UNVERIFIED")
-    new = replace(old, revision=f"{old.revision}:{digest(['a03-cleared-predecessor.v1', asdict(binding), list(successor.runtime_pin)])}")
-    rows = db.execute("SELECT rowid, decision_id FROM decision_demands WHERE obligation_key=? ORDER BY rowid LIMIT 3",
+    recovery = successor.lost_recovery
+    pin = successor.runtime_pin if recovery is None else recovery.previous_runtime_pin
+    middle = replace(old, revision=f"{old.revision}:{digest(['a03-cleared-predecessor.v1', asdict(binding), list(pin)])}")
+    lineage = (old,middle)
+    if recovery is not None:
+        _require(recovery.request_sha256 == task.request_sha256, "A03_LOST_RECOVERY_UNVERIFIED")
+        _a03_lost_historical_row(db,runtime,policy,task,middle,recovery)
+        # Same task/base revision and immutable historical middle, one exact new pin.
+        record = dict(asdict(recovery), previous_runtime_pin=list(recovery.previous_runtime_pin), browser=list(recovery.browser))
+        new = replace(old, revision=f"{old.revision}:{digest(['a03-lost-recovery.v1', middle.decision_id, record, list(successor.runtime_pin)])}")
+        lineage = (old,middle,new)
+    rows = db.execute("SELECT rowid,decision_id FROM decision_demands WHERE obligation_key=? ORDER BY rowid LIMIT 4",
                       (old.obligation_key,)).fetchall()
-    _require(rows and rows[0] == (rowid, old.decision_id) and len(rows) <= 2
-             and Journal._owner_revision_head(db, old.obligation_key) is None, "A03_CLEARED_PREDECESSOR_CONFLICT")
-    found = len(rows) == 2
-    if found:
-        _require(rows[1][0] > binding.clear_through and rows[1][1] == new.decision_id
-                 and Journal._read_decision_demand(db, new.decision_id) == new, "A03_CLEARED_PREDECESSOR_CONFLICT")
-    _require(Journal._current_decision_revision(db, old.obligation_key) == (new.decision_id if found else old.decision_id),
+    _require(rows and rows[0] == (rowid,old.decision_id) and len(rows) <= len(lineage)
+             and (recovery is None or len(rows)>=2)
+             and Journal._owner_revision_head(db,old.obligation_key) is None, "A03_CLEARED_PREDECESSOR_CONFLICT")
+    for index,(actual_row,decision_id) in enumerate(rows[1:],1):
+        _require(actual_row > binding.clear_through and decision_id == lineage[index].decision_id
+                 and Journal._read_decision_demand(db,decision_id) == lineage[index]
+                 and (recovery is None or (actual_row == recovery.demand_rowid if index == 1
+                                           else actual_row > recovery.demand_rowid)), "A03_CLEARED_PREDECESSOR_CONFLICT")
+    _require(Journal._current_decision_revision(db,old.obligation_key) == lineage[len(rows)-1].decision_id,
              "A03_CLEARED_PREDECESSOR_CONFLICT")
-    return old, new, found
+    return lineage, len(rows)==len(lineage)
+
+
+def _a03_cleared_successor_pair(db,runtime,policy,a10_sha,task,*,exact_clear=True):
+    lineage,found = _a03_cleared_successor_lineage(db,runtime,policy,a10_sha,task,exact_clear=exact_clear)
+    return lineage[0],lineage[-1],found
+
+
+def _a03_observe_lost_presend_history(db, runtime, policy, a10_sha, task, selector):
+    """Classify immutable historical custody only; no permission to recover or Send.
+
+    Use under the existing registered snapshot and production read guard.
+    Neither native generation loss nor current owner authority is established
+    here. Do not use the returned data as an admission or configuration token.
+    """
+    failure = "A03_LOST_PRESEND_HISTORY_UNVERIFIED"
+    _require(type(selector) is dict and selector.keys() == {
+        "request_sha256", "decision_id", "packet_id", "reservation_id",
+        "demand_rowid", "record_sha256"}
+        and all(_chrome_digest(selector[k]) for k in (
+            "request_sha256", "decision_id", "packet_id", "reservation_id", "record_sha256"))
+        and type(selector["demand_rowid"]) is int
+        and 0 < selector["demand_rowid"] <= 2**53 - 1, failure)
+    successor = policy.successor_executor
+    prior = None if successor is None else successor.cleared_predecessor
+    _require(prior is not None and successor.lost_recovery is None
+             and prior.request_sha256 == task.request_sha256 == selector["request_sha256"]
+             and policy == _read_a03_brain_standing_policy(runtime), failure)
+    old, current, found = _a03_cleared_successor_pair(db, runtime, policy, a10_sha, task)
+    _require(found and current.decision_id == selector["decision_id"]
+             and current.execution_id == old.execution_id
+             and current.coverage == old.coverage, failure)
+    row = db.execute(
+        "SELECT d.rowid,w.packet_id,w.chat_id,w.record FROM decision_demands d "
+        "JOIN project_wakes w USING(decision_id) WHERE d.decision_id=?",
+        (current.decision_id,)).fetchone()
+    _require(row is not None and prior.demand_rowid <= prior.clear_through < row[0]
+             and row[:2] == (selector["demand_rowid"], selector["packet_id"])
+             and bytes_digest(row[3].encode("utf-8")) == selector["record_sha256"], failure)
+    packet = Journal._read_continuity_packet(db, row[1])
+    _require(packet is not None and packet.decision_id == current.decision_id
+             and packet.execution_id == current.execution_id
+             and _frozen_project_notification_kind(current, packet) == "production"
+             and _decode_unique(packet.context)["registration_sha256"] == digest(asdict(runtime.registration)),
+             failure)
+    saved = _ProjectReservation.read(row[3], row[2])
+    _require(saved.record() == row[3] and _is_exact_retained_a03_presend(runtime, saved)
+             and saved.a03_account_sha256 is None
+             and saved.id_for(packet, saved.selection) == selector["reservation_id"], failure)
+    checked_policy, checked_task, _ = _reopen_retained_a03_presend_carrier(
+        db, runtime, packet, current, saved)
+    _require(checked_policy == policy and checked_task == task, failure)
+    with _a03_production_rollback_db(runtime):
+        owner, reopened = _a03_cleared_owner_intake(runtime, a10_sha, task.request_sha256)
+        _require(reopened == task, failure)
+        _a03_require_no_owner_return(owner, task)
+    return {
+        "status": "HISTORY_ONLY",
+        "continuation_authorized": False,
+        "a10_request_sha256": a10_sha,
+        "request_sha256": task.request_sha256,
+        "original_decision_id": old.decision_id,
+        "original_record_sha256": prior.record_sha256,
+        "original_rowid": prior.demand_rowid,
+        "clear_through": prior.clear_through,
+        "clear_approval_comment_id": prior.clear_approval_comment_id,
+        "decision_id": current.decision_id,
+        "packet_id": packet.packet_id,
+        "reservation_id": selector["reservation_id"],
+        "record_sha256": selector["record_sha256"],
+        "demand_rowid": row[0],
+        "execution_id": current.execution_id,
+        "historical_executor_sha256": digest({k:v for k,v in asdict(successor).items() if v is not None}),
+    }
 
 
 def _a03_cleared_scheduler_pair(db, runtime):
@@ -12571,9 +12785,9 @@ def _a03_cleared_scheduler_pair(db, runtime):
         a10_sha = successor.a10_request_sha256
         with _a03_production_rollback_db(runtime):
             _, task = _a03_cleared_owner_intake(runtime, a10_sha, successor.cleared_predecessor.request_sha256)
-            old, new, found = _a03_cleared_successor_pair(db, runtime, policy, a10_sha, task)
+            lineage, found = _a03_cleared_successor_lineage(db, runtime, policy, a10_sha, task)
             if found:
-                return old.decision_id, new.decision_id
+                return tuple(d.decision_id for d in lineage)
     except (RuntimeHold, OrchestrationError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return None
     return None
@@ -12592,6 +12806,23 @@ def _a03_require_no_owner_return(owner, task):
     except FileNotFoundError:
         return
     raise RuntimeHold("A03_CLEARED_PREDECESSOR_POSSIBLE_EFFECT")
+
+
+def _a03_recovery_effect_guard(runtime, bound):
+    """Recovery-only original-return absence immediately before a fresh effect.
+
+    Called only from fresh delivery, not ambiguous or post-send reconciliation.
+    Reopen exact owner intake and retain its existing no-return sidecar check.
+    """
+    successor = bound.policy.successor_executor
+    if successor is None or successor.lost_recovery is None:
+        return
+    with _a03_production_rollback_db(runtime):
+        owner, task = _a03_cleared_owner_intake(runtime,bound.a10_request_sha256,bound.expected.request_sha256)
+        _require(task.request_sha256 == bound.expected.request_sha256
+                 and _read_a03_brain_standing_policy(runtime) == bound.policy,
+                 "A03_LOST_RECOVERY_UNVERIFIED")
+        _a03_require_no_owner_return(owner,task)
 
 
 def _a03_cleared_owner_intake(runtime, a10_sha, request_sha):
@@ -12756,7 +12987,7 @@ def _project_a03_brain_request(txn: _SQLiteTransaction, runtime: _RuntimeConfig,
     result = _A03BrainWakePayload(expected, wire, policy, a10_sha)
     if saved is not None:
         _require(saved.payload_sha256 == result.payload_sha256, "PROJECT_PAYLOAD_CHANGED")
-        _require(saved.a03_room_anchor_sha256 == policy.room_anchor_sha256,
+        _require(saved.a03_room_anchor_sha256 == policy.delivery_room_sha256,
                  "PROJECT_RESERVATION_SCOPE_CHANGED")
     return result
 
@@ -12818,7 +13049,7 @@ def _read_a03_request_chunk(runtime: _RuntimeConfig, *, decision_id: str, packet
                 _a03_executor_source(policy, a10_sha, source_sha=native_executor[0], runtime_pin=native_executor)
             _require(policy.reader_mode == A03_OWNER_LOCAL_READER and policy.source_sha == source_sha
                      and task.request_sha256 == request_sha256
-                     and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256
+                     and saved.a03_room_anchor_sha256 == policy.delivery_room_sha256
                      and (policy.owner_room is None or (
                          _chrome_digest(native_run_sha256) and saved.a03_native_run_sha256 == native_run_sha256
                      )), "A03_BRAIN_READER_SCOPE_CHANGED")
@@ -13066,7 +13297,7 @@ def _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved):
     journal._check_decision_source_custody(db, runtime.registration, demand)
     with _a03_production_rollback_db(runtime):
         policy, _, task = _read_project_a03_brain_demand(db, journal, runtime.registration, runtime, demand)
-        _require(policy.owner_room is not None and saved.a03_room_anchor_sha256 == policy.room_anchor_sha256,
+        _require(policy.delivery_room is not None and saved.a03_room_anchor_sha256 == policy.delivery_room_sha256,
                  failure)
         wire = render_a03_brain_dot_carrier(
             task, _ProjectReservation.id_for(packet, saved.selection),
@@ -13081,6 +13312,16 @@ def _verify_cleared_a03_predecessor_for_retirement(db, runtime, packet, demand, 
     policy = _read_a03_brain_standing_policy(runtime)
     successor = None if policy is None else policy.successor_executor
     prior = None if successor is None else successor.cleared_predecessor
+    recovery = None if successor is None else successor.lost_recovery
+    if recovery is not None and recovery.decision_id == demand.decision_id:
+        with _a03_production_rollback_db(runtime):
+            _, task = _a03_cleared_owner_intake(runtime, successor.a10_request_sha256, recovery.request_sha256)
+            lineage, found = _a03_cleared_successor_lineage(db,runtime,policy,successor.a10_request_sha256,task)
+            # Publication can precede admission. Verify immutable middle but never make it a delivery candidate.
+            _require(lineage[1] == demand and packet.packet_id == recovery.packet_id
+                     and _a03_lost_historical_row(db,runtime,policy,task,demand,recovery) == saved,
+                     "A03_LOST_RECOVERY_UNVERIFIED")
+            return True
     if prior is None or prior.decision_id != demand.decision_id:
         return False
     journal, failure = runtime.journal, "A03_PRESEND_RETAINED_ROW_UNVERIFIED"
@@ -13093,7 +13334,7 @@ def _verify_cleared_a03_predecessor_for_retirement(db, runtime, packet, demand, 
     with _a03_production_rollback_db(runtime):
         _, task = _a03_cleared_owner_intake(runtime, successor.a10_request_sha256, prior.request_sha256)
         old, _, found = _a03_cleared_successor_pair(db, runtime, policy, successor.a10_request_sha256, task)
-        _require(found and old == demand, failure)
+        _require((found or successor.lost_recovery is not None) and old == demand, failure)
     return True
 
 
@@ -13140,7 +13381,7 @@ async def _observe_exact_retained_a03(saved, policy, wire, dot_url, *, generatio
     original = OwnedDotDocument(saved.cdp_context_id, saved.cdp_target_id, saved.document,
                                 saved.cdp_frame_id, saved.cdp_loader_id)
     # This scope records who observes now. The original Run stays immutable in saved.
-    observed_scope = cdp_doorbell.A03RoomTurnScope(policy.owner_room, observer_run_sha256, observer_source)
+    observed_scope = cdp_doorbell.A03RoomTurnScope(policy.delivery_room, observer_run_sha256, observer_source)
     failure = []
     exact_document = False
 
@@ -14474,6 +14715,13 @@ def _run_project_wake(chrome: _SupervisorChrome, health: Result) -> Result:
             _require(frozen is not None and frozen.decision_id == decision_id
                      and _is_a03_brain_project_packet(frozen), "PROJECT_RESERVATION_INVALID")
             if saved.selection == selection and saved._withdrawn_scope is None:
+                configured = runtime.raw.get(_PRODUCTION_A03_BRAIN_CONFIG, {}).get(_A03_SUCCESSOR_EXECUTOR,{})
+                recovery = configured.get("lost_recovery")
+                if type(recovery) is dict and recovery.get("decision_id") == decision_id:
+                    demand = Journal._read_decision_demand(db,decision_id)
+                    _require(demand is not None and _verify_cleared_a03_predecessor_for_retirement(
+                        db,runtime,frozen,demand,saved), "A03_LOST_RECOVERY_UNVERIFIED")
+                    continue
                 yield frozen, saved
 
     try:
@@ -15354,7 +15602,7 @@ def _settle_project_a03_brain_turn(
         _require(callable(revalidate_room), "A03_BRAIN_OWNER_ROOM_UNPROVEN")
         revalidate_room()
     identity = _a03_owner_identity(policy)
-    _require(saved.a03_room_anchor_sha256 == policy.room_anchor_sha256, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
+    _require(saved.a03_room_anchor_sha256 == policy.delivery_room_sha256, "A03_BRAIN_SOURCE_SCOPE_CHANGED")
     if saved.a03_observation_sha256 is None:
         _require(type(observation) is cdp_doorbell.A03BrainDotObservation and saved.delivery_reason is None,
                  "A03_BRAIN_RESERVED_TURN_REQUIRED")
@@ -16499,7 +16747,7 @@ async def _exact_dot_original_user(driver, document, saved):
 def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, dot_url, *,
                              guard, guard_connected, close_guard, evidence, account_id=None,
                              a10_preview=None, runtime=None, a03_expected=None, room_scope=None,
-                             read_current_room=None, diagnostic=None):
+                             read_current_room=None, diagnostic=None, before_effect=None):
     """Route an otherwise eligible fresh explicit owner Dot through exact CDP."""
     from asyncio import CancelledError, get_running_loop, run, sleep, timeout
     from contextlib import AsyncExitStack
@@ -16540,12 +16788,16 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
         return browser[1]
 
     def opening():
+        if before_effect is not None:
+            before_effect()
         return guarded() == browser[1] and saved.phase == "PRE_SEND" and saved.opening and saved.browser == browser
 
     def staging(doc, refs):
         return (opening() and saved.native_staging and (saved.document, saved.prior_refs) == (doc, refs))
 
     def sending(doc, refs):
+        if before_effect is not None and not possible_click:
+            before_effect()
         return (guarded() == browser[1] and saved.phase == "SEND_RESERVED" and saved.opening
                 and saved.browser == browser and saved.native_staging
                 and (saved.document, saved.prior_refs) == (doc, refs))
@@ -16577,6 +16829,8 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
             try:
                 with _project_wake_timing(request.event_key, "PREFLIGHT", diagnostic) as (note, finish):
                     try:
+                        if before_effect is not None:
+                            before_effect()
                         guard()
                         note("T02_CDP_CONNECT_BEGIN")
                         driver = await connection.enter_async_context(open_native_dot_driver(
@@ -16588,6 +16842,8 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                             room_note=note if room_scope is not None and diagnostic is not None else None,
                         ))
                         note("T02_CDP_CONNECTED")
+                        if before_effect is not None:
+                            before_effect()
                         update(opening=True, browser=browser)
                         note("T03_OPENING_RESERVED")
                         _require(opening(), "PROJECT_RESERVATION_SCOPE_CHANGED")
@@ -16633,6 +16889,8 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                         finish(code if code in _PROJECT_PREFLIGHT_HOLDS else "HOLD")
                         raise
                 with _project_wake_timing(request.event_key, "NATIVE_SEND", diagnostic) as (note, finish):
+                    if before_effect is not None:
+                        before_effect()
                     update(native_staging=True, prior_refs=refs)
                     note("T06_INSERT_CALL")
                     staged = await driver.insert(doc, refs)
@@ -16652,11 +16910,15 @@ def _deliver_fresh_exact_dot(txn, packet, saved, request, browser, documents, do
                         finish("PROJECT_SEND_READY_TIMEOUT")
                     _require(button is not None, "PROJECT_SEND_READY_TIMEOUT")
                     note("T07_SEND_ENABLED")
+                    if before_effect is not None:
+                        before_effect()
                     reserve_attempted = True
                     update(phase="SEND_RESERVED")
                     hit = await driver.revalidate_hit(doc, button, refs)
                     if hit is None: finish("SEND_BLOCKED")
                     _require(hit is not None, "SEND_BLOCKED")
+                    if before_effect is not None:
+                        before_effect()
                     possible_click = True
                     note("T08_CLICK_CALL")
                     user_deadline = get_running_loop().time() + cdp_doorbell._PROJECT_USER_OBSERVE_SECONDS
@@ -17267,6 +17529,13 @@ def _deliver_dot_a10_research_wake(
     _require(resume_a03_pre_send is None or (is_a03 and _a03_virgin_reservation(resume_a03_pre_send)),
              "PROJECT_RESERVATION_INVALID")
     a03_bound = _project_a03_brain_request(txn, runtime, packet, resume_a03_pre_send) if is_a03 else None
+    recovery = (a03_bound.policy.successor_executor.lost_recovery
+                if is_a03 and a03_bound.policy.successor_executor is not None else None)
+    if recovery is not None:
+        _require(browser == recovery.browser, "A03_LOST_RECOVERY_BROWSER_CHANGED")
+        # Recovery always uses the fixed exact CDP path; no generic/legacy fallback.
+        _require(dot_url is not None, "A03_LOST_RECOVERY_TARGET_UNVERIFIED")
+        _a03_recovery_effect_guard(runtime,a03_bound)
     a10_preview = None if is_a03 else _project_wake_preview(txn.connection, txn.registration, packet)
     if not is_a03:
         _require(a10_preview is not None and a10_preview.get("provenance") == _A10_RESEARCH_PROVENANCE,
@@ -17419,6 +17688,8 @@ def _deliver_dot_a10_research_wake(
             except RuntimeHold as exc:
                 return Result("HOLD", _safe_code(exc, "A10_RESEARCH_EVIDENCE_INSUFFICIENT"), evidence), False
 
+            if recovery is not None:
+                _a03_recovery_effect_guard(runtime,a03_bound)
             initial_saved = _ProjectReservation(
                 selection, "PRE_SEND",
                 payload_sha256=bytes_digest(request.canonical_bytes),
@@ -17450,7 +17721,7 @@ def _deliver_dot_a10_research_wake(
                 _require(saved == initial_saved, "PROJECT_RESERVATION_INVALID")
             admitted = True
             _require(saved.payload_sha256 == bytes_digest(request.canonical_bytes), "PROJECT_PAYLOAD_CHANGED")
-            if env_pinned and resume_a03_pre_send is None:
+            if env_pinned and (resume_a03_pre_send is None or recovery is not None):
                 def exact_connected():
                     nonlocal saved
                     (guard_connected or guard)()
@@ -17477,6 +17748,8 @@ def _deliver_dot_a10_research_wake(
                     a03_expected=None if a03_bound is None else a03_bound.expected, room_scope=room_scope,
                     read_current_room=current_room if room_scope is not None else None,
                     diagnostic=_ProjectWakeDiagnostic(txn, request, packet, saved),
+                    **({"before_effect": lambda: _a03_recovery_effect_guard(runtime,a03_bound)}
+                       if recovery is not None else {}),
                 )
             diagnostic = _ProjectWakeDiagnostic(txn, request, packet, saved)
 
@@ -19137,15 +19410,25 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
             previous = existing.get("successor_executor")
             expected_previous = selection.get("expected_successor_sha256")
             predecessor = a03_successor.get("cleared_predecessor")
-            if "continue_cleared_a03" in selection:
+            if "recover_lost_a03" in selection:
+                recovery = _A03LostRecovery(**a03_successor["lost_recovery"])
                 _require(type(predecessor) is dict and type(previous) is dict
+                         and recovery.selector == selection["recover_lost_a03"]
+                         and predecessor == previous.get("cleared_predecessor")
+                         and (previous == a03_successor or previous.get("lost_recovery") is None),
+                         "A03_LOST_RECOVERY_INVALID")
+                expected_previous = recovery.previous_executor_sha256
+            elif "continue_cleared_a03" in selection:
+                _require(a03_successor.get("lost_recovery") is None
+                         and type(predecessor) is dict and type(previous) is dict
                          and _A03ClearedPredecessor(**predecessor).selector == selection["continue_cleared_a03"],
                          "A03_CLEARED_PREDECESSOR_INVALID")
                 expected_previous = predecessor["previous_executor_sha256"]
                 _require(previous == a03_successor or previous.get("cleared_predecessor") is None,
                          "A03_CLEARED_PREDECESSOR_CONFLICT")
             else:
-                _require(predecessor is None and (previous is None or previous.get("cleared_predecessor") is None),
+                _require(predecessor is None and a03_successor.get("lost_recovery") is None
+                         and (previous is None or previous.get("cleared_predecessor") is None),
                          "A03_CLEARED_PREDECESSOR_CONFLICT")
             # An unchanged successor is only passed here after protected Run
             # approval recovery or verification of the exact current digest.
