@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "625344781169dd4224f185b74a378930dedba766")
+        self.assertEqual(workflow, "6216559a4b51fd9ddf05ac2896caabc8e79d51c2")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
