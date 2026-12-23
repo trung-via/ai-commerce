@@ -1327,6 +1327,7 @@ class GitHubEventSource:
         self.project_report: dict | None = None
         self.workflow_completion_record_only = False
         self.workflow_completion_live_dependency = None
+        self.workflow_completion_gate_dependency = None
         self.project_diagnostic: str | None = None
         self.project_issue_lifecycle: _ProjectIssueLifecycle | None = None
         self._authorized_issue_snapshots: dict[tuple[int, str], _ProjectIssueLifecycle] = {}
@@ -1535,7 +1536,8 @@ class GitHubEventSource:
     def _gha02_completion_disposition(self, root: str, token: str, proof: dict,
                                       listed_row: dict, exact_row: dict, runs: list,
                                       admitted_runs: set[tuple[int, int]], cutover_ts: float,
-                                      live_runs: set[tuple[int, int]] = frozenset()) -> str:
+                                      live_runs: set[tuple[int, int]] = frozenset(),
+                                      gate_coverage=None) -> str:
         """Wake by default. Retain durable RECORD_ONLY only for proven overlap/no-op."""
         wake = "DECISION_NEEDED"
         if proof["conclusion"] != "success":
@@ -1624,8 +1626,10 @@ class GitHubEventSource:
                 outcome = self._gha02_gate_outcome(root, token, checked_proof)
                 if row["display_title"] == ci_title and outcome == "DECISION":
                     pair = (candidate["run_id"], candidate["run_attempt"])
-                    if pair in live_runs:
-                        self.workflow_completion_live_dependency = pair
+                    if gate_coverage is not None and gate_coverage(checked_proof, ci_title, pair in live_runs):
+                        if pair in live_runs:
+                            self.workflow_completion_live_dependency = pair
+                        self.workflow_completion_gate_dependency = (deepcopy(checked_proof), ci_title)
                         return "RECORD_ONLY"
                     if self._gha02_merged_pr(root, token, proof["head_sha"], None):
                         return "RECORD_ONLY"
@@ -1647,10 +1651,12 @@ class GitHubEventSource:
         return wake
 
     def next_workflow_completion(self, cursor: dict, admitted_runs: set[tuple[int, int]],
-                                 live_runs: set[tuple[int, int]] = frozenset()) -> SourceEvent | None:
+                                 live_runs: set[tuple[int, int]] = frozenset(), *,
+                                 gate_coverage=None) -> SourceEvent | None:
         self.verified_event = None
         self.workflow_completion_record_only = False
         self.workflow_completion_live_dependency = None
+        self.workflow_completion_gate_dependency = None
         self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
         self.project_issue_lifecycle = None
         self._authorized_issue_snapshots.clear()
@@ -1721,7 +1727,8 @@ class GitHubEventSource:
                     self.project_diagnostic = "WORKFLOW_COMPLETION_BEFORE_CUTOVER"
                     continue
                 disposition = self._gha02_completion_disposition(
-                    root, token, attempt_proof, row, attempt_row, runs, admitted_runs, cutover_ts, live_runs)
+                    root, token, attempt_proof, row, attempt_row, runs, admitted_runs, cutover_ts, live_runs,
+                    gate_coverage=gate_coverage)
                 if disposition == "DEFER":
                     continue
                 self.project_diagnostic = None
@@ -10962,6 +10969,90 @@ def _live_workflow_completion_demands(db, registration: Registration, scope: dic
     return result
 
 
+def _exact_gha02_gate_coverage(db, registration: Registration, scope: dict, selection: ProjectSelection,
+                              checked_proof: dict, ci_title: str, *, allow_live: bool) -> bool:
+    """One indexed gate witness, frozen verified success, live or native delivered."""
+    try:
+        _validate_workflow_completed_proof(checked_proof)
+        match = _GHA02_CI_TITLE.fullmatch(ci_title)
+        if (match is None or not registration.project_only or not selection.direct_project
+                or checked_proof["workflow_path"] != _GHA02_GATE_PATH
+                or checked_proof["event"] != "workflow_run" or checked_proof["conclusion"] != "success"
+                or checked_proof["repository_id"] != scope["repository_id"]
+                or _timestamp(checked_proof["created_at"]) < _timestamp(scope[_COMPLETION_NOT_BEFORE])):
+            return False
+        # Slash in the authenticated raw run title is sanitized only for the
+        # immutable presentation. Require its exact SUCCESS label, not merely a
+        # UI receipt for a gate that originally had unverified upstream CI.
+        prefix = _workflow_completion_title({"display_title": ci_title}, checked_proof)
+        if checked_proof.get("event_title") != prefix:
+            return False
+        frozen_title = prefix.rsplit(" | ", 1)[0] + " | GATE DECISION | upstream CI SUCCESS"
+        identity = SourceIdentity(_WORKFLOW_COMPLETED, REPOSITORY, checked_proof["run_id"],
+                                  checked_proof["run_attempt"], repository_id=scope["repository_id"])
+        row = db.execute("SELECT source_event FROM execution_source_events WHERE source_key=?",
+                         (identity.key,)).fetchone()
+        if row is None:
+            return False
+        proof = _decode_unique(row[0])
+        _validate_workflow_completed_proof(proof)
+        if (not _same_workflow_completion(proof, checked_proof)
+                or _timestamp(proof["created_at"]) < _timestamp(scope[_COMPLETION_NOT_BEFORE])
+                or proof.get("event_title") != frozen_title
+                or proof.get("wire_format") != _WORKFLOW_WAKE_WIRE_V2):
+            return False
+        stored, event_key, record, aliases = Journal._read_execution_source(db, identity, registration, row[0])
+        request = _workflow_completion_request(identity)
+        selector = ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt))
+        if stored != identity or selector not in aliases:
+            return False
+        execution = db.execute("SELECT execution_id FROM execution_requests WHERE request_key=?", (request.key,)).fetchone()
+        if execution is None or Journal._read_execution_request(db, execution[0]) != request:
+            return False
+        demand = DecisionDemand(execution[0], request.consumer, _WORKFLOW_COMPLETED_OBLIGATION,
+                                f"{_project_workflow_completion_scope(registration, scope)}:{identity.key}",
+                                (DecisionCoverage(identity, event_key, selector, record["event"]["payload_sha256"]),),
+                                "DECISION_NEEDED")
+        if (Journal._read_decision_demand(db, demand.decision_id) != demand
+                or Journal._current_decision_revision(db, demand.obligation_key) != demand.decision_id):
+            return False
+        rowid, = db.execute("SELECT rowid FROM decision_demands WHERE decision_id=?", (demand.decision_id,)).fetchone()
+        through = _saved_standing_cursor(db).get("clear", {}).get("through")
+        if through is not None and rowid <= through:
+            return False
+        table = db.execute("SELECT sql FROM sqlite_master WHERE name='project_wakes' AND type='table'").fetchone()
+        if table is not None and table != (_PROJECT_WAKE_TABLE,):
+            return False
+        Journal._verify_decision_coverage(db, registration, demand)
+        Journal._check_decision_source_custody(db, registration, demand)
+        reservation = (db.execute("SELECT packet_id,chat_id,record FROM project_wakes WHERE decision_id=?",
+                                  (demand.decision_id,)).fetchone() if table is not None else None)
+        if reservation is None:
+            # Only the independently verified existing unreserved/live set
+            # may substitute; no proof by mere nonexistence of a reservation.
+            return allow_live
+        packet_id, chat_id, raw = reservation
+        saved = _ProjectReservation.read(raw, chat_id)
+        if (saved.record() != raw or saved.selection != selection or saved.phase != "UI_TURN_OBSERVED"
+                or saved.dot_target_sha256 != cdp_doorbell._OWNER_DOT_URL_SHA256
+                or saved._withdrawn_scope is not None or not saved.opening or not saved.native_staging
+                or saved.browser is None or not all((saved.cdp_context_id, saved.cdp_target_id,
+                                                    saved.cdp_frame_id, saved.cdp_loader_id))
+                or not saved.turn_ref or saved.user_turn_ref is not None):
+            return False
+        packet = Journal._read_continuity_packet(db, packet_id)
+        if (packet is None or _frozen_project_notification_kind(demand, packet) != "generic"
+                or _decode_unique(packet.context)["registration_sha256"] != digest(asdict(registration))):
+            return False
+        preview = _project_wake_preview(db, registration, packet)
+        wire = _ProjectDoorbell.compact_for_packet(
+            replace(registration.binding, chat_url=selection.project_url), selection,
+            _ProjectReservation.id_for(packet, selection), packet, continuation=preview)
+        return bytes_digest(wire.canonical_bytes) == saved.payload_sha256
+    except (RuntimeHold, RegistrationBlocked, sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def _project_workflow_completions_progress(
     db, registration: Registration, scope: dict, *, execution: bool, decisions: bool,
 ) -> tuple[set[tuple[int, int]], list[SourceIdentity]]:
@@ -11044,10 +11135,18 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
         admitted_runs, incomplete_generic = _project_workflow_completions_progress(
             db, registration, scope, execution=execution, decisions=decisions)
         live_runs = _live_workflow_completion_demands(db, registration, scope) if decisions else set()
+    def gate_coverage(checked_proof, ci_title, allow_live):
+        try:
+            with journal._registered_snapshot(registration, runtime.principal) as (db, execution, decisions, _):
+                return bool(execution and decisions and _exact_gha02_gate_coverage(
+                    db, registration, scope, runtime.project, checked_proof, ci_title, allow_live=allow_live))
+        except (RuntimeHold, RegistrationBlocked, sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+            return False
+
     start = _standing_cursor_for_scope(saved, pin)
     cursor = dict(start)
     try:
-        selected = source.next_workflow_completion(cursor, admitted_runs, live_runs)
+        selected = source.next_workflow_completion(cursor, admitted_runs, live_runs, gate_coverage=gate_coverage)
         if selected is None and source.project_diagnostic is not None:
             waiting = replace(waiting, code=source.project_diagnostic)
     except (RegistrationBlocked, TriggerBlocked, ProvenanceError, GitHubReadBlocked) as exc:
@@ -11100,11 +11199,14 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                     data["source_identities"][identity.key] = pin_source
                 if txn.stage_execution_source(data, selected, verified):
                     txn.write(data)
+                gate_dependency = source.workflow_completion_gate_dependency
+                gate_covered = (gate_dependency is None or _exact_gha02_gate_coverage(
+                    txn.connection, registration, scope, runtime.project, *gate_dependency,
+                    allow_live=(source.workflow_completion_live_dependency is not None
+                        and source.workflow_completion_live_dependency in _live_workflow_completion_demands(
+                            txn.connection, registration, scope))))
                 _admit_project_workflow_completion(
-                    txn, selected, scope, record_only=(source.workflow_completion_record_only
-                        and (source.workflow_completion_live_dependency is None
-                             or source.workflow_completion_live_dependency in _live_workflow_completion_demands(
-                                 txn.connection, registration, scope))))
+                    txn, selected, scope, record_only=(source.workflow_completion_record_only and gate_covered))
         if incomplete_generic:
             for identity in incomplete_generic:
                 if selected is not None and identity == selected.identity:

@@ -21034,6 +21034,144 @@ def test_gha02_original_ci_not_hidden_by_nonlive_gate(project_workflow_completio
         assert sum(d["classification"] == "DECISION_NEEDED" for d in demands) == 2
 
 
+@pytest.mark.parametrize("state,covered", [
+    ("native", True), ("native_then_merge", True), ("native_unverified_upstream", False),
+    ("native_bad_payload", False), ("native_unknown", False), ("native_presend", False),
+    ("native_cleared", False), ("native_wrong_head", False), ("native_wrong_attempt", False),
+    ("native_gate_marker_lost", False), ("native_failed_ci", False), ("native_scope_drift", False),
+    ("legacy_ui", False), ("native_recheck_unavailable", False),
+])
+def test_gha02_already_delivered_gate_covers_only_exact_success(project_workflow_completion_ingress, monkeypatch, state, covered):
+    f = project_workflow_completion_ingress
+    head = "a" * 40
+    title = f"GHA-02 CI 300/1 {head}"
+    ci = _workflow_completion_run(300, path=r._GHA02_CI_PATH, event="pull_request", head_sha=head,
+                                  conclusion="failure" if state == "native_failed_ci" else "success")
+    # Upstream exact attempt is readable before its row appears on generic
+    # discovery. This reproduces delivered gate first, direct CI later.
+    if state != "native_unverified_upstream":
+        f.attempts[(300, 1)] = ci
+    gate = f.add_run(_workflow_completion_run(302, path=r._GHA02_GATE_PATH, event="workflow_run", display_title=title))
+    f.jobs[(302, 1)] = {"total_count": 1, "jobs": [{
+        "name": "merge-brain-pass", "run_id": 302, "run_attempt": 1, "head_sha": gate["head_sha"],
+        "status": "completed", "conclusion": "success",
+        "steps": [{"name": r._GHA02_GATE_STEP, "conclusion": "success"},
+                  {"name": "WakeHub decision available", "conclusion": "success"}]}]}
+    f.tick()
+    current = f.reopen()
+    if state == "legacy_ui":
+        assert f.deliver_next()[2].status == "UI_TURN_OBSERVED"
+    else:
+        with current.journal.locked(current.registration, execution_owner=current.principal) as (txn, _):
+            db = txn.connection
+            did, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+            demand = current.journal._read_decision_demand(db, did)
+            packet = r._project_packet(txn, demand)
+            assert packet is not None
+            sel = current.project
+            preview = r._project_wake_preview(db, current.registration, packet)
+            assert preview["event_title"] == (f"GHA-02 CI 300 1 {head} | GATE DECISION | upstream CI "
+                + ("UNVERIFIED" if state == "native_unverified_upstream" else
+                   "FAILURE" if state == "native_failed_ci" else "SUCCESS"))
+            request = r._ProjectDoorbell.compact_for_packet(replace(current.registration.binding, chat_url=sel.project_url),
+                sel, r._ProjectReservation.id_for(packet, sel), packet, continuation=preview)
+            payload = digest("bad frozen payload") if state == "native_bad_payload" else r.bytes_digest(request.canonical_bytes)
+            # Fixed synthetic native receipt setup via existing transition and
+            # exact completion contract. No browser or new transport in test.
+            saved = r._ProjectReservation(sel, "PRE_SEND", payload_sha256=payload,
+                    dot_target_sha256=r.cdp_doorbell._OWNER_DOT_URL_SHA256)
+            r._write_project_wake(txn, packet, saved, start=True, create_table=True)
+            saved = replace(saved, opening=True, browser=(digest("scope"), digest("process"), 100))
+            r._write_project_wake(txn, packet, saved)
+            saved = replace(saved, cdp_target_id="a"*32, cdp_context_id="b"*32)
+            r._write_project_wake(txn, packet, saved)
+            saved = replace(saved, document=digest("doc"), cdp_frame_id="c"*32, cdp_loader_id="d"*32)
+            r._write_project_wake(txn, packet, saved)
+            if state != "native_presend":
+                saved = replace(saved, native_staging=True)
+                r._write_project_wake(txn, packet, saved)
+                saved = replace(saved, phase="SEND_RESERVED")
+                r._write_project_wake(txn, packet, saved)
+                if state != "native_unknown":
+                    r._complete_project_wake(txn, packet, saved, r.cdp_doorbell.LocalUISendResult(
+                        r._UI_TURN_OBSERVED, staged=True, turn_ref="dot-ref-original-gate",
+                        dot_target_sha256=saved.dot_target_sha256, document=saved.document))
+    if state == "native_cleared":
+        with current.journal.locked(current.registration, execution_owner=current.principal) as (txn, _):
+            txn.write_standing_cursor({"scope": "e"*64, "page": 1, "offset": 0}, clear_approval=1001)
+    if state == "native_scope_drift":
+        f.raw["ui_delivery"][r._STANDING_EF02]["completion_not_before"] = "2026-12-09T00:00:01Z"
+    if state == "native_gate_marker_lost":
+        f.jobs[(302, 1)]["jobs"][0]["steps"].pop()
+    if state == "native_wrong_head":
+        ci = dict(ci, head_sha="b"*40)
+    if state == "native_wrong_attempt":
+        ci = dict(ci, run_attempt=2)
+    with closing(sqlite3.connect(current.journal.path)) as db:
+        original_record, = db.execute("SELECT record FROM project_wakes").fetchone()
+        original_count, = db.execute("SELECT count(*) FROM project_wakes").fetchone()
+    checks = []
+    if state == "native_recheck_unavailable":
+        original_coverage = r._exact_gha02_gate_coverage
+        def recheck(*args, **kwargs):
+            result = original_coverage(*args, **kwargs) if not checks else False
+            checks.append(result)
+            return result
+        monkeypatch.setattr(r, "_exact_gha02_gate_coverage", recheck)
+    f.add_run(ci)
+    for _ in range(3):
+        f.tick()
+    if state == "native_recheck_unavailable":
+        assert checks == [True, False]
+    with closing(sqlite3.connect(current.journal.path)) as db:
+        demands = [json.loads(value) for value, in db.execute("SELECT contract FROM decision_demands")]
+        direct, = [d for d in demands if d["coverage"][0]["identity"]["object_id"] == 300]
+        assert direct["classification"] == ("RECORD_ONLY" if covered else "DECISION_NEEDED")
+        assert db.execute("SELECT record FROM project_wakes").fetchone() == (original_record,)
+        assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (original_count,)
+    if state == "native_then_merge":
+        merge = f.add_run(_workflow_completion_run(303, path=r._GHA02_GATE_PATH, event="pull_request_review",
+                                                  display_title=f"GHA-02 PR 2241 {head}"))
+        f.jobs[(303,1)] = {"total_count":1,"jobs":[{
+            "name":"merge-brain-pass","run_id":303,"run_attempt":1,"head_sha":merge["head_sha"],
+            "status":"completed","conclusion":"success","steps":[
+                {"name":r._GHA02_GATE_STEP,"conclusion":"success"},
+                {"name":"WakeHub verified PR merged","conclusion":"success"}]}]}
+        f.tick()
+        with closing(sqlite3.connect(current.journal.path)) as db:
+            demands = [json.loads(value) for value, in db.execute("SELECT contract FROM decision_demands")]
+            latest, = [d for d in demands if d["coverage"][0]["identity"]["object_id"] == 303]
+            assert latest["classification"] == "DECISION_NEEDED"
+        assert f.deliver_next()[0].coverage[0].identity.object_id == 303
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_gha02_live_gate_requires_frozen_exact_upstream_success(project_workflow_completion_ingress, verified):
+    f = project_workflow_completion_ingress
+    head = "a" * 40
+    ci = _workflow_completion_run(300, path=r._GHA02_CI_PATH, event="pull_request", head_sha=head)
+    if verified:
+        f.attempts[(300, 1)] = ci
+    gate = f.add_run(_workflow_completion_run(302, path=r._GHA02_GATE_PATH, event="workflow_run",
+                                             display_title=f"GHA-02 CI 300/1 {head}"))
+    f.jobs[(302, 1)] = {"total_count":1,"jobs":[{
+        "name":"merge-brain-pass","run_id":302,"run_attempt":1,"head_sha":gate["head_sha"],
+        "status":"completed","conclusion":"success","steps":[
+            {"name":r._GHA02_GATE_STEP,"conclusion":"success"},
+            {"name":"WakeHub decision available","conclusion":"success"}]}]}
+    f.tick()
+    # Keep the original gate eligible/unreserved. Later CI must fail open if
+    # its exact upstream success was not witnessed in the frozen gate carrier.
+    f.add_run(ci)
+    for _ in range(3):
+        f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        demands = [json.loads(value) for value, in db.execute("SELECT contract FROM decision_demands")]
+        direct, = [d for d in demands if d["coverage"][0]["identity"]["object_id"] == 300]
+        assert direct["classification"] == ("RECORD_ONLY" if verified else "DECISION_NEEDED")
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='project_wakes'").fetchone() is None
+
+
 @pytest.mark.parametrize("mode,expected", [
     ("all_candidates", True), ("mixed_failure", False), ("unresolved", False),
     ("wrong_attempt", False), ("reused", False), ("untrusted", False), ("no_artifact", False),
