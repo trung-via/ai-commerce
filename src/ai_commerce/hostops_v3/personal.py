@@ -288,7 +288,14 @@ def parse_event(event, mode):
             if number > 2**53 - 1:
                 deny("ISSUE_OWNER_OR_STATE_DENIED")
         elif operation == _SUPERVISOR_DEPLOY:
-            if params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain", "training_owner_setup"}:
+            if "abort_pending_a03_publication" in params:
+                from ai_commerce.wakehub_runtime import runner as runtime
+
+                try:
+                    runtime._a03_pending_abort_selection(params, "INVALID_PARAMETERS")
+                except runtime.RuntimeHold:
+                    deny("INVALID_PARAMETERS")
+            elif params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain", "training_owner_setup"}:
                 from ai_commerce.wakehub_runtime import runner as runtime
 
                 try:
@@ -1153,7 +1160,7 @@ _SUPERVISOR_OBSERVED = frozenset({
     "SUPERVISOR_CHROME_HEALTH_ONLY_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
     "PROJECT_ISSUE_SCOPE_CONFIGURED", "PROJECT_ISSUE_BINDINGS_CONFIGURED",
     "PROJECT_A10_RESEARCH_REGISTERED", "PROJECT_A03_BRAIN_SCOPE_CONFIGURED",
-    "TRAINING_OWNER_SETUP_PINS_CONFIGURED",
+    "TRAINING_OWNER_SETUP_PINS_CONFIGURED", "SUPERVISOR_A03_PENDING_ABORT_UPGRADED",
 })
 _SUPERVISOR_DEMAND_STANDBY = frozenset({
     "SUPERVISOR_STARTED_HEALTH_OBSERVED+CHROME_ABSENT+DEMAND_READY",
@@ -4681,6 +4688,82 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
         return runtime._PROJECT_ISSUE_CONFIG_CODES[next(iter(params))]
 
 
+def _pending_a03_abort_predecessor(runtime, root, owner, desktop, config, config_pin,
+                                   raw_run, selected):
+    failure = "LOCAL_CONFIG_CHANGED"
+    run = _parse_supervisor_intent(raw_run, require_instance=True)
+    if (run is None or runtime.bytes_digest(raw_run.encode("utf-8")) != selected["expected_run_sha256"]
+            or (run["sid"], run["session"], run["desktop"]) != (owner[2], owner[1], desktop)):
+        deny(failure)
+    if config != Path(run["config"]) or config != owner[0] / "AI-Commerce" / runtime._RUNTIME_CONFIG_LOCATIONS[0]:
+        deny(failure)
+    update = run.get("project_issue_config", {})
+    proof, original = selected["original_proof"], selected["original_parameters"]
+    if (update.keys() != {"before", "after", "approval"}
+            or update["approval"] != runtime.digest([proof, original])
+            or "comment" not in run or proof["comment_id"] <= run["comment"]
+            or runtime._private_identity(config) != owner[2]):
+        deny(failure)
+    raw, snapshot = runtime._read_owned_json_snapshot(config, root)
+    if (runtime.bytes_digest(snapshot) != update["before"] or update["after"] == update["before"]
+            or runtime._deployment_config(config, root, owner) != (config_pin, True)
+            or runtime.digest([str(config), raw]) != run["config_digest"]
+            or config_pin != run["config_digest"]):
+        deny(failure)
+    # Authenticate the original closed, still-open owner decision, not a caller
+    # assertion of approval. Only the A03-lost-recovery selector is allowed.
+    runtime._verify_owner_write_issue(proof, _SUPERVISOR_DEPLOY, original, failure)
+    scope = original[runtime._PRODUCTION_A03_BRAIN_CONFIG]
+    a10_sha, selector = scope["bind_successor_a10_request_sha256"], scope["recover_lost_a03"]
+    project = runtime._read_runtime_config(config, root, registration_only=True)
+    if (project.raw != raw or not project.registration.project_only
+            or project.principal != owner[2] or project.journal.path != config.with_name("journal.sqlite3")):
+        deny(failure)
+    policy = runtime._read_a03_brain_standing_policy(project)
+    with runtime._a03_production_rollback_db(project):
+        _, task = runtime._a03_cleared_owner_intake(project, a10_sha, selector["request_sha256"])
+        with runtime._a03_reader_rollback_db(project.journal.path, root), \
+                project.journal._registered_snapshot(project.registration, project.principal) as (db, execution, decisions, continuity):
+            if db is None or not execution or not decisions or not continuity:
+                deny(failure)
+            evidence = runtime._a03_observe_lost_presend_history(db, project, policy, a10_sha, task, selector)
+            if (evidence.get("status") != "HISTORY_ONLY" or evidence.get("continuation_authorized") is not False
+                    or evidence.get("a10_request_sha256") != a10_sha
+                    or any(evidence.get(key) != value for key, value in selector.items())):
+                deny(failure)
+    if (runtime._read_owned_json_snapshot(config, root) != (raw, snapshot)
+            or runtime._private_identity(config) != owner[2]):
+        deny(failure)
+    return run
+
+
+def _pending_a03_abort_archive(runtime, raw_run, upgrade, existing, raw_health, startup):
+    """Construct or validate the exact existing retired-run archive, never overwrite it."""
+    failure = "SUPERVISOR_ACTIVE_UNVERIFIED"
+    prior = _parse_supervisor_intent(raw_run, require_instance=True)
+    if prior is None or upgrade["run"] != raw_run or upgrade.get("mode") != runtime._OPERATIONAL_TICK_V1:
+        deny(failure)
+    if existing is not None:
+        saved = json.loads(existing, object_pairs_hook=_object_unique)
+        if type(saved) is not dict or "health" not in saved or "startup" not in saved:
+            deny(failure)
+        if raw_health is not None and raw_health != saved["health"]:
+            deny(failure)
+        raw_health, startup = saved["health"], saved["startup"]
+    health = _parse_supervisor_health(runtime, raw_health)
+    if (health is None or any(health[key] != prior[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest"))
+            or (health["pid"], health["created"], health.get("mode")) != (
+                upgrade["pid"], upgrade["created"], upgrade["mode"])
+            or startup is not None and (type(startup) is not str or not startup)):
+        deny(failure)
+    retirement = {**health, "run": raw_run, "prior_source_provenance": "GIT_HISTORY_REHASHED"}
+    archive = json.dumps({**runtime._supervisor_retired_run_record(retirement),
+                          "health": raw_health, "startup": startup}, separators=(",", ":"))
+    if existing is not None and existing != archive:
+        deny(failure)
+    return archive
+
+
 def _deploy_protected_supervisor(event):
     request = parse_event(event, "write")
     if request["operation"] != _SUPERVISOR_DEPLOY:
@@ -4688,6 +4771,7 @@ def _deploy_protected_supervisor(event):
     issue_number = request["issue_number"]
     params = request["parameters"]
     selection = params.get("standing_ef02")
+    abort_selected = params.get("abort_pending_a03_publication")
     clear_pending = selection is not None and selection.get("clear_pending") is True
     generic_selection = (selection is not None
                          and _project_ef02_deploy_selection(selection) == _PROJECT_WORKFLOW_COMPLETION_SELECTION)
@@ -4867,6 +4951,17 @@ def _deploy_protected_supervisor(event):
                 if unresolved:
                     deny("SUPERVISOR_ENROLLMENT_UNRESOLVED")
 
+            def validate_abort_predecessor(intent, original_raw):
+                if (abort_selected is None or intent["source_sha"] == sha
+                        or runtime._supervisor_owner_session() != (owner, desktop)
+                        or _pending_a03_abort_predecessor(
+                            runtime, root, owner, desktop, config, config_pin,
+                            original_raw, abort_selected) != intent
+                        or _supervisor_upgrade_source(runtime, root, intent, sha, source,
+                                                      runtime._OPERATIONAL_TICK_V1) != "GIT_HISTORY_REHASHED"):
+                    deny("LOCAL_CONFIG_CHANGED")
+                recheck()
+
             def check_project_custody(intent, pid, mode, *, live_health=None, exited_legacy=False,
                                       exited_predecessor=False, plain_stopped_project=False,
                                       cold_generic_project=False):
@@ -4890,8 +4985,14 @@ def _deploy_protected_supervisor(event):
                         return False
                     custody_intent = {**intent, "config_digest": config_pin}
                 elif "project_issue_config" in intent:
-                    effective_pin = runtime._project_issue_run_config_pin(config, root, owner, intent)
-                    custody_intent = {**intent, "config_digest": effective_pin}
+                    if abort_selected is not None:
+                        original_raw = upgrade["run"] if upgrade is not None else raw_run
+                        validate_abort_predecessor(intent, original_raw)
+                        # Exact BEFORE equals the original launch config pin.
+                        # The pending Run itself is never rewritten as settled.
+                    else:
+                        effective_pin = runtime._project_issue_run_config_pin(config, root, owner, intent)
+                        custody_intent = {**intent, "config_digest": effective_pin}
                 chrome = runtime._project_supervisor_target(root, owner, custody_intent, config, config_pin, mode,
                                                           exited_legacy=exited_legacy)
                 if chrome is None:
@@ -4972,6 +5073,34 @@ def _deploy_protected_supervisor(event):
                 upgrade["issue"], upgrade["comment"], upgrade.get("target_sha"), upgrade["start_comment"],
                 upgrade.get("mode"),
             ) == (issue_number, approval, sha, approval, runtime._OPERATIONAL_TICK_V1)
+            abort_upgrade = False
+            if abort_selected is not None:
+                _project_scope_deploy_approval(runtime, event, request, "PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+                if approval <= abort_selected["original_proof"]["comment_id"]:
+                    deny("PROJECT_ISSUE_APPROVAL_UNVERIFIED")
+                if upgrade is not None:
+                    abort_upgrade = (
+                        (upgrade["issue"], upgrade["comment"], upgrade["start_comment"], upgrade.get("target_sha"),
+                         upgrade.get("mode"), upgrade["target"]) ==
+                        (issue_number, approval, approval, sha, runtime._OPERATIONAL_TICK_V1, target(pins))
+                        and upgrade.keys().isdisjoint({"archive", "chrome", "project_ef02_before", "prior_source_provenance"})
+                        and runtime.bytes_digest(upgrade["run"].encode("utf-8")) == abort_selected["expected_run_sha256"]
+                    )
+                    completed_start = (
+                        run is not None and run.get("nonce") == upgrade.get("nonce")
+                        and run.get("comment") == approval and run["source_sha"] == sha
+                        and run["source_digest"] == source and run.get("instance") == state
+                        and "project_issue_config" not in run
+                    )
+                    if not abort_upgrade or ("nonce" in upgrade and pending is None and not completed_start):
+                        # Without correlated StartPending or its exact durable new
+                        # Run, a start reservation cannot be silently replaced.
+                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                elif (not fresh or pending is not None or run is None
+                      or runtime.bytes_digest(raw_run.encode("utf-8")) != abort_selected["expected_run_sha256"]
+                      or not _SUPERVISOR_INSTANCE.fullmatch(state)):
+                    # A terminal or foreign invocation must not start another Supervisor.
+                    deny("SUPERVISOR_START_NOT_ATTEMPTED")
             if issue_change:
                 failure = "PROJECT_ISSUE_APPROVAL_UNVERIFIED"
                 issue_proof, approved = _project_scope_deploy_approval(runtime, event, request, failure)
@@ -5072,6 +5201,29 @@ def _deploy_protected_supervisor(event):
                                 or not prove_process(intent, instance, current["pid"])):
                             deny(clear_failure)
                         clear_backlog(apply=apply)
+                if abort_selected is not None:
+                    if not abort_upgrade:
+                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                    with _acquire_supervisor_tick_slot(runtime):
+                        entry_health = _read_supervisor_health(runtime, expected, executable, health_owner)
+                        if not _supervisor_upgrade_health_matches(health, entry_health, identity_only=True):
+                            deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                        validate_abort_predecessor(prior, upgrade["run"])
+                        key = f"RetiredRun_{prior['nonce']}"
+                        saved = read(key)
+                        if (saved is None or _pending_a03_abort_archive(
+                                runtime, upgrade["run"], upgrade, saved, None, None) != saved
+                                or read(key) != saved or read("UpgradePending") != raw_upgrade
+                                or read("StartPending") != pending
+                                or not runtime._supervisor_process_exited(upgrade["pid"], upgrade["created"])
+                                or task() != instance or not prove_process(intent, instance, health["pid"])
+                                or runtime._supervisor_owner_session() != (owner, desktop)
+                                or _read_supervisor_health(runtime, expected, executable, health_owner,
+                                                           require_fresh=False) != entry_health):
+                            deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                        if not _complete_supervisor_start(runtime, intent, instance, pending, upgrade=raw_upgrade):
+                            return code
+                    return "SUPERVISOR_A03_PENDING_ABORT_UPGRADED"
                 if pending is not None or upgrade is not None:
                     if not _complete_supervisor_start(runtime, intent, instance, pending, upgrade=raw_upgrade):
                         return code
@@ -5091,8 +5243,15 @@ def _deploy_protected_supervisor(event):
                 current_source = (intent["source_sha"], intent["source_digest"]) == (sha, source)
                 if intent["source_sha"] == sha and not current_source:
                     deny("SOURCE_CUSTODY_UNVERIFIED")
-                intent_config_pin = (runtime._project_issue_run_config_pin(config, root, owner, intent)
-                                     if "project_issue_config" in intent else intent["config_digest"])
+                # The explicit pending-abort lane validates the unchanged launch
+                # inside the tick slot, never treating the pending marker as settled.
+                if abort_selected is not None and pending is None and upgrade is None:
+                    intent_config_pin = intent["config_digest"]
+                    if current_source or "project_issue_config" not in intent:
+                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                else:
+                    intent_config_pin = (runtime._project_issue_run_config_pin(config, root, owner, intent)
+                                         if "project_issue_config" in intent else intent["config_digest"])
                 current = (current_source and intent["session"] == owner[1] and intent["config"] == str(config)
                            and intent_config_pin == config_pin == pins["config_digest"])
                 if upgrade is not None and raw_run == upgrade["run"] and pending is None:
@@ -5107,7 +5266,7 @@ def _deploy_protected_supervisor(event):
                     deny(failure)
 
             clear_before_start = clear_upgrade and "nonce" not in upgrade
-            if (not fresh and not (project_upgrade or issue_upgrade or clear_before_start)) or (
+            if (not fresh and not (project_upgrade or issue_upgrade or clear_before_start or abort_upgrade)) or (
                     run is not None and approval <= run.get("comment", 0)):
                 deny("SUPERVISOR_START_NOT_ATTEMPTED")
             if state == "BUSY":
@@ -5140,9 +5299,17 @@ def _deploy_protected_supervisor(event):
                     old_owner = (owner[0], run["session"], owner[2])
                     created = runtime._supervisor_process(pid, executable, old_owner)
                     expected = {key: run[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
+                    abort_health = abort_raw_health = None
+                    if abort_selected is not None:
+                        abort_health, _ = _read_project_supervisor_health(runtime, expected, executable, old_owner, None)
+                        abort_raw_health = read("Health")
+                        if (abort_health is None or _parse_supervisor_health(runtime, abort_raw_health) != abort_health
+                                or (abort_health["pid"], abort_health["created"], abort_health.get("mode")) != (
+                                    pid, created, runtime._OPERATIONAL_TICK_V1)):
+                            deny("SUPERVISOR_ACTIVE_UNVERIFIED")
 
                     def reserve_stop():
-                        nonlocal prior, upgrade
+                        nonlocal prior, upgrade, abort_upgrade
                         recheck()
                         if (read("Run") != raw_run or read("StartPending") is not None
                                 or read("UpgradePending") is not None
@@ -5172,6 +5339,16 @@ def _deploy_protected_supervisor(event):
                                 check_enrollment(run, pid)
                             if selected_project():
                                 deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                        if abort_selected is not None:
+                            if (not project_checked or health != abort_health or read("Health") != abort_raw_health
+                                    or read(f"RetiredRun_{run['nonce']}") is not None
+                                    or read("Run") != raw_run or read("StartPending") is not None
+                                    or read("UpgradePending") is not None
+                                    or runtime._supervisor_owner_session() != (owner, desktop)
+                                    or not prove_process(run, state, pid)
+                                    or runtime._supervisor_process(pid, executable, old_owner) != created
+                                    or _probe_supervisor_mutex(runtime) != "MUTEX_ACTIVE"):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                         upgrade = {"issue": issue_number, "comment": approval, "start_comment": approval,
                                    "run": raw_run, "pid": pid, "created": created,
                                    "target": target(pins), "target_sha": sha}
@@ -5181,6 +5358,8 @@ def _deploy_protected_supervisor(event):
                             upgrade.update(project_ef02_before=runtime.bytes_digest(config_snapshot), mode=mode)
                         prior = run
                         remember_upgrade()
+                        if abort_selected is not None:
+                            abort_upgrade = True
 
                     try:
                         runtime._stop_verified_supervisor(pid, created, executable, old_owner, reserve_stop)
@@ -5196,7 +5375,7 @@ def _deploy_protected_supervisor(event):
             elif upgrade is not None:
                 if not stopped(state):
                     deny("SUPERVISOR_STOP_UNKNOWN")
-                if not (project_upgrade or issue_upgrade or clear_before_start) and approval <= upgrade["start_comment"]:
+                if not (project_upgrade or issue_upgrade or clear_before_start or abort_upgrade) and approval <= upgrade["start_comment"]:
                     deny("SUPERVISOR_START_NOT_ATTEMPTED")
                 if raw_run not in (None, upgrade["run"]):
                     deny("SUPERVISOR_ACTIVE_UNVERIFIED")
@@ -5234,6 +5413,15 @@ def _deploy_protected_supervisor(event):
                     recheck()
                     if pins["config_digest"] != config_pin:
                         deny("LOCAL_CONFIG_CHANGED")
+                if abort_selected is not None:
+                    validate_abort_predecessor(prior, upgrade["run"])
+                    key = f"RetiredRun_{prior['nonce']}"
+                    saved = read(key)
+                    if (not abort_upgrade or saved is None
+                            or _pending_a03_abort_archive(runtime, upgrade["run"], upgrade, saved, None, None) != saved
+                            or read(key) != saved or not stopped(task()) or read("Health") is not None
+                            or read("Run") is not None or read("UpgradePending") != raw_upgrade):
+                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                 if cold_project_start:
                     check_cold_predecessor()
                     if read("Health") != raw_health:
@@ -5400,6 +5588,27 @@ def _deploy_protected_supervisor(event):
                     if cold_project_start:
                         reserved_start = reserve_start()
                     else:
+                        if abort_selected is not None:
+                            if (not abort_upgrade or not stopped(task()) or not project_checked
+                                    or read("Run") != raw_run or raw_run not in (None, upgrade["run"])
+                                    or read("UpgradePending") != raw_upgrade or read("StartPending") is not None):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                            key = f"RetiredRun_{prior['nonce']}"
+                            existing = read(key)
+                            startup = read("StartupReceipt")
+                            # A new archive is valid only after observed exit, with
+                            # the exact incumbent Run and its original Health.
+                            if existing is None and (raw_run != upgrade["run"] or raw_health is None
+                                                     or read("Health") != raw_health):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                            archive = _pending_a03_abort_archive(
+                                runtime, upgrade["run"], upgrade, existing, raw_health, startup)
+                            if existing is None:
+                                store(key, archive)
+                            if (read(key) != archive or read("Run") != raw_run
+                                    or read("Health") != raw_health or read("UpgradePending") != raw_upgrade
+                                    or read("StartPending") is not None or not stopped(task())):
+                                deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                         if health is not None:
                             store("Health", None)
                         if run is not None:
@@ -5422,6 +5631,9 @@ def _deploy_protected_supervisor(event):
                     deny(failure)
             elif state != "READY":
                 deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+            if abort_selected is not None:
+                with runtime._supervisor_slot(runtime._SUPERVISOR_TICK_MUTEX):
+                    reserved_start = reserve_start()
             intent, pending = reserved_start if reserved_start is not None else reserve_start()
             instance = task("start", nonce=intent["nonce"])
             if read("StartPending") != pending:

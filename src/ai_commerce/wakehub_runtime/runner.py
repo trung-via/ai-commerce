@@ -273,6 +273,7 @@ _HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
 # Reviewed producer and sanitizer must appear together at the authenticated run SHA.
 _HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
 _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
+    ("625344781169dd4224f185b74a378930dedba766", "09138b6f8fa3f861470e67e5b65c9f6caaf7f62d"),  # Exact A03 pending-before retirement and archive.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "d2d1c12bc1596ad3047945bec9ba306c79f7285f"),  # Tick-fenced project publication heartbeat proof.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
@@ -383,6 +384,7 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
 }) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
 # Only the reviewed I03 protected publisher may attest configuration updates.
 _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("625344781169dd4224f185b74a378930dedba766", "09138b6f8fa3f861470e67e5b65c9f6caaf7f62d"),  # Exact A03 pending-before retirement and archive.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "d2d1c12bc1596ad3047945bec9ba306c79f7285f"),  # Tick-fenced project publication heartbeat proof.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
@@ -2420,6 +2422,8 @@ def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple
             _wake_snapshot_params_valid(params) if operation == _HOSTOPS_SNAPSHOT else not params), code)
     elif operation == _HOSTOPS_SYNC:
         _require(params.keys() == {"expected_local_sha", "target_sha"} and all(map(_hostops_sha, params.values())), code)
+    elif operation == _HOSTOPS_DEPLOY and "abort_pending_a03_publication" in params:
+        _a03_pending_abort_selection(params, code)
     elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
         _project_issue_config_selection(params, code)
     else:
@@ -2486,7 +2490,14 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
                  and len(parts) == 14 and _is_valid_supervisor_task_probe_code(code), invalid)
     _require(parts[0] not in _PROJECT_ISSUE_CONFIG_CODES.values()
              or status == "OBSERVED" and operation == _HOSTOPS_DEPLOY, invalid)
+    if code == "SUPERVISOR_A03_PENDING_ABORT_UPGRADED":
+        _require(operation == _HOSTOPS_DEPLOY and status == "OBSERVED"
+                 and "abort_pending_a03_publication" in params, invalid)
     if status == "OBSERVED":
+        if operation == _HOSTOPS_DEPLOY and "abort_pending_a03_publication" in params:
+            _a03_pending_abort_selection(params, invalid)
+            _require(code == "SUPERVISOR_A03_PENDING_ABORT_UPGRADED", invalid)
+            return
         if operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
             kind, selection = _project_issue_config_selection(params, invalid)
             _require(code == _PROJECT_ISSUE_CONFIG_CODES[kind], invalid)
@@ -9738,6 +9749,24 @@ def _valid_a03_cleared_selector(value):
         and type(value["clear_through"]) is int and 0 < value["clear_through"] <= 2**53 - 1
         and _github_id(value["clear_approval_comment_id"])
         and value["clear_approval_comment_id"] <= 2**53 - 1)
+
+
+def _a03_pending_abort_selection(params: dict, code: str) -> dict:
+    """One exact pending-before abort, never an enabling config operation."""
+    _require(type(params) is dict and params.keys() == {"abort_pending_a03_publication"}, code)
+    selected = params["abort_pending_a03_publication"]
+    _require(type(selected) is dict and selected.keys() == {
+        "original_proof", "original_parameters", "expected_run_sha256"}
+        and _chrome_digest(selected["expected_run_sha256"]), code)
+    proof, original = selected["original_proof"], selected["original_parameters"]
+    _require(type(proof) is dict and proof.keys() == {
+        "issue_number", "issue_id", "owner_id", "comment_id", "issued_ms"}
+        and all(type(value) is int and 0 < value <= 2**53 - 1 for value in proof.values())
+        and proof["owner_id"] == _HOSTOPS_OWNER_ID and type(original) is dict, code)
+    kind, scope = _project_issue_config_selection(original, code)
+    _require(kind == _PRODUCTION_A03_BRAIN_CONFIG and scope.keys() == {
+        "repository_id", "owner_id", "bind_successor_a10_request_sha256", "recover_lost_a03"}, code)
+    return selected
 
 
 def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]:
