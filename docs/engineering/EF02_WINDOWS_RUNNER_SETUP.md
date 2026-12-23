@@ -35,7 +35,7 @@ Commands from the local folder containing the downloaded script:
 
 Do not run Task Scheduler and Windows Service with the same runner registration simultaneously. The other three runners are untouched. The scheduled task starts only after user login, stops on logout and does not prevent laptop sleep.
 
-**Acceptance (after Human locally installs):** scheduled task state Running; AI Commerce Windows service Stopped and Disabled; GitHub runner Online; new EF02 Codex MSI Shell Probe (No Model) workflow run shows SESSION_ID > 0, direct_msi, mxc_cmd, mxc_msi and mxc_pwsh_alias all exit 0 with expected markers. Only afterward create a new unique Codex gpt-6.1-sol/max live conformance to check Verify FAIL -> Repair -> Verify PASS. Never reuse earlier claims or merge a probe candidate.
+**Acceptance (after Human locally installs):** scheduled task state Running; AI Commerce Windows service Stopped and Disabled; GitHub runner Online. The historical EF02 Codex MSI Shell Probe (No Model) verified `SESSION_ID > 0` and exit 0 with expected markers for `direct_msi`, `mxc_cmd`, `mxc_msi` and `mxc_pwsh_alias`; retain its recorded A/B evidence above and below. That obsolete workflow is retired under #2741 WS-3 (2026-12-23), not a current dispatch requirement. Any new model conformance requires its own authorization and unique attempt; never reuse earlier claims or merge a probe candidate.
 
 
 ## 2026-10-29 — Hidden Session 1 runner (optional operational upgrade)
@@ -56,7 +56,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $file -Mode Status
 
 **Activation:** After verifying there are **no active GitHub Actions jobs**, the user may stop/start only `AI-Commerce-EF02-Interactive` in Task Scheduler, or simply sign out and sign in at a convenient time. Do **not** restart the task in the middle of a GitHub job. Then check `-Mode Status` for `HIDDEN_ACTION_CONFIGURED=True`, `HIDDEN_LAUNCHER_PROCESS=True`, `TASK_STATE=Running`, and `SERVICE_STATUS=Stopped`, `SERVICE_START_MODE=Disabled`, plus GitHub runner Online.
 
-**Required acceptance:** Repeat the **no-model** `EF02 Codex MSI Shell Probe` on the activated hidden task; confirm `SESSION_ID > 0` and `direct_msi`, `mxc_cmd`, `mxc_msi`, `mxc_pwsh_alias` exit 0. The hidden launcher is **not production-confirmed before this Windows A/B check**. No full paid-model conformance rerun required unless no-model probe or a real job fails. Antigravity uses the same task; it is not subject to Codex-only MXC flags.
+**Required acceptance:** After activating the hidden task, verify the task/process, disabled service and GitHub runner Online as described above; these observations do not themselves prove Windows MXC tool execution. The former no-model EF02 Codex MSI Shell Probe and its Session 1 A/B checks are historical evidence, not a workflow to rerun after its #2741 WS-3 retirement (2026-12-23). Do not claim a new production confirmation or invoke a paid model from this text. Antigravity uses the same task; it is not subject to Codex-only MXC flags.
 
 **Rollback hidden mode (retains interactive runner):**
 

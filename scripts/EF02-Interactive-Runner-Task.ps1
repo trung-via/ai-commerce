@@ -126,7 +126,7 @@ if ($Mode -eq 'Install') {
         }
         Write-Host 'INTERACTIVE_RUNNER_TASK_RUNNING'
         Write-Host 'Windows sign-in is required; runner stops when user signs out.'
-        Write-Host 'Next verification: GitHub EF02 Codex MSI Shell Probe, confirm SESSION_ID > 0 and mxc_msi/mxc_pwsh_alias PASS.'
+        Write-Host 'Next verification: check task Running, service Stopped/Disabled and GitHub runner Online; use authorized current EF02 evidence for execution proof.'
         Print-Status
     } catch {
         $failure = $_
