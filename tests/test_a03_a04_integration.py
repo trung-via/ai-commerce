@@ -399,3 +399,42 @@ def test_r4_a03_to_a04_source_handoff_preserves_closed_a04_contracts(tmp_path, m
     assert receipt.factual_status == "UNVERIFIED"
     assert not (tmp_path / "production" / "objects").exists()
     assert not (tmp_path / "production" / "generation-jobs").exists()
+
+
+# Reuse the actual capture+resume source fixture. The process-local seal
+# exists only in this isolated test; it is not live transport evidence.
+from test_a03_brain_acceptance import staged
+
+
+def test_brain_source_handoff_is_distinct_from_legacy_cli_consumer(staged):
+    from ai_commerce.media import generation as g
+    from test_a03_brain_aggregate import make
+    store, mint, accept, resume = staged
+    result = accept(mint(make()))
+    receipt = g.accept_a03_brain_production_package(**resume.consumer_args(result))
+    assert receipt.consumer_id == g.A04_BRAIN_AGGREGATE_CONSUMER_ID
+    assert receipt.consumer_id != g.A04_CREATIVE_CONSUMER_ID
+    with pytest.raises(ValueError):
+        g.A04CreativeHandoffReceipt.from_dict(receipt.to_dict())
+    # A valid witnessed aggregate is not a legacy authenticated CLI result.
+    with pytest.raises(ValueError, match="A04_RESULT_PATH_MISMATCH"):
+        g.accept_creative_production_package(
+            creative_store_root=store.creative.root,
+            package_id="package:" + result.package_sha256,
+            revision=1, expected_package_digest=result.package_sha256,
+            a03_result_ref=store._path("brain-r3-results", result.r3_sha256),
+            expected_result_digest=result.r3_sha256, source_sha="e"*40,
+            journey_id="fixture:journey", cycle_id="fixture:cycle", job_id="fixture:job",
+            attempt=1, actor_ref="fixture:actor")
+    # Even a recomputed receipt ID cannot promote a closed source-only receipt.
+    assert g.A04BrainAggregateHandoffReceipt.from_dict(receipt.to_dict()) == receipt
+    for field, fabricated in (("model", "cli-model"), ("effort", "HIGH"),
+                               ("skill_invocation_proof", "VERIFIED"), ("rights_status", "GRANTED"),
+                               ("qa_status", "PASS"), ("media_execution", "GENERATED"),
+                               ("factual_status", "VERIFIED"), ("semantic_approval", "PASS"),
+                               ("pulse_execution", "SUCCEEDED"), ("provenance_mode", "OWNER_DIRECT_IMPORT"),
+                               ("selection_provenance", "OWNER_DIRECT_IMPORT")):
+        forged = receipt.to_dict() | {field: fabricated}
+        forged["receipt_id"] = g._brain_receipt_identity(forged)
+        with pytest.raises(ValueError):
+            g.A04BrainAggregateHandoffReceipt.from_dict(forged)

@@ -49,6 +49,16 @@ def staged(monkeypatch, tmp_path):
                                       **(binding | journal | overrides))
     resume.inspect = lambda **overrides: m.inspect_a04_brain_readiness(owner, "fixture-a10", expected=expected,
                                                          **(binding | journal | overrides))
+    def consumer_args(result, **overrides):
+        return dict(creative_store_root=store.creative.root, **m._keys(task, expected),
+                    intake_receipt_sha256=task.intake_receipt_sha256,
+                    selection_provenance=task.selection_provenance,
+                    observation_sha256=result.observation_sha256, r2_sha256=result.r2_sha256,
+                    package_sha256=result.package_sha256, r3_sha256=result.r3_sha256,
+                    **(binding | overrides))
+    resume.consumer_args = consumer_args
+    resume.record = lambda result, **overrides: m.record_a04_brain_readiness(
+        owner, "fixture-a10", result, expected=expected, **(binding | journal | overrides))
     return store, mint, accept, resume
 
 
@@ -127,7 +137,7 @@ def test_a04_readiness_only_reads_verified_brain_package(staged, monkeypatch):
 
     monkeypatch.setattr(CreativeSidecarStore, "_save", no_write)
     status, checked = resume.inspect()
-    assert status == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED"
+    assert status == "A04_BRAIN_AGGREGATE_READINESS_VERIFIED"
     assert checked == result
     store._path("brain-production-packages", result.package_sha256).unlink()
     assert resume.inspect() == ("HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", None)
@@ -143,7 +153,7 @@ def test_room_mode_exact_custody_roundtrip_and_readiness(staged):
     assert saved["room_anchor_sha256"] == mode["room_anchor_sha256"]
     assert "account_sha256" not in saved
     assert resume(**mode) == accepted
-    assert resume.inspect(**mode) == ("HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED", accepted)
+    assert resume.inspect(**mode) == ("A04_BRAIN_AGGREGATE_READINESS_VERIFIED", accepted)
     with pytest.raises((OrchestrationError, CreativeValidationError)):
         resume()  # An account cannot substitute for the original room.
     with pytest.raises(OrchestrationError, match="OBSERVATION_MISMATCH"):
@@ -188,4 +198,196 @@ def test_a03_owner_assumption_receipts_are_not_market_evidence(staged, monkeypat
         raw = store._read(name, key)
         assert raw["selection_provenance"] == "OWNER_ASSUMPTION" and raw["factual_status"] == "UNVERIFIED"
     status, inspected = resume.inspect()
-    assert status == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED" and inspected == result
+    assert status == "A04_BRAIN_AGGREGATE_READINESS_VERIFIED" and inspected == result
+
+
+@pytest.mark.parametrize("assumed", [False, True])
+def test_a04_brain_source_receipt_and_record_with_no_effect(staged, monkeypatch, tmp_path, assumed):
+    from ai_commerce.media import generation as g
+    store, mint, accept, resume = staged
+    _, task = m._store(None, None)
+    response = make()
+    if assumed:
+        original = task.to_dict()
+        monkeypatch.setattr(task, "selection_provenance", "OWNER_ASSUMPTION")
+        monkeypatch.setattr(task, "to_dict", lambda: original | {"evidence_refs": []})
+        for candidate in response["r2"]["explore"]:
+            candidate["source_refs"] = []
+        response["r3"]["evidence_refs"] = []
+    result = accept(mint(response))
+    def state():
+        return {str(p.relative_to(tmp_path)): p.read_bytes() for p in tmp_path.rglob("*.json")}
+    before = state()
+    args = resume.consumer_args(result)
+    receipt = g.accept_a03_brain_production_package(**args)
+    assert receipt == g.accept_a03_brain_production_package(**args)
+    assert receipt.provenance_mode == "BRAIN_WITNESSED"
+    assert receipt.selection_provenance == ("OWNER_ASSUMPTION" if assumed else None)
+    assert (receipt.model, receipt.effort, receipt.skill_invocation_proof) == ("UNKNOWN", "UNKNOWN", "UNVERIFIED")
+    assert receipt.status == "SOURCE_HANDOFF_VERIFIED" and receipt.media_execution == "NOT_ATTEMPTED"
+    assert receipt.factual_status == "UNVERIFIED" and receipt.rights_status == "UNKNOWN"
+    assert receipt.semantic_approval == "NOT_ATTEMPTED" and receipt.qa_status == "UNVERIFIED"
+    assert receipt.pulse_execution == "NOT_ATTEMPTED"
+    assert receipt.observation_sha256 == result.observation_sha256 and receipt.package_sha256 == result.package_sha256
+    assert resume.inspect() == ("A04_BRAIN_AGGREGATE_READINESS_VERIFIED", result)
+    assert state() == before
+    written = resume.record(result)
+    assert written.a04_readiness == "A04_BRAIN_AGGREGATE_READINESS_VERIFIED"
+    data = store._read("brain-a04-readiness", written.a04_readiness_sha256)
+    assert data["a04_invoked"] is False and data["media_execution"] == "NOT_ATTEMPTED"
+    assert data["consumer_id"] == g.A04_BRAIN_AGGREGATE_CONSUMER_ID
+    assert data["a04_handoff_receipt_id"] == receipt.receipt_id
+    assert resume.record(result) == written
+    assert set(state()) - set(before) == {str(store._path("brain-a04-readiness", written.a04_readiness_sha256).relative_to(tmp_path))}
+    target = tmp_path / "explicit-receipts"
+    assert g.accept_a03_brain_production_package(**args, receipt_dir=target) == receipt
+    path = g.a04_brain_handoff_receipt_path(target, receipt.receipt_id)
+    assert g.load_a04_brain_handoff_receipt(path) == receipt
+    assert g.accept_a03_brain_production_package(**args, receipt_dir=target) == receipt
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="A04_RECEIPT_CONFLICT"):
+        g.accept_a03_brain_production_package(**args, receipt_dir=target)
+
+
+@pytest.mark.parametrize("kind,key", [
+    ("brain-turn-by-request", "request_sha256"), ("brain-turn-observations", "observation_sha256"),
+    ("brain-r2-results", "r2_sha256"), ("brain-production-packages", "package_sha256"),
+    ("brain-r3-results", "r3_sha256"),
+])
+def test_a04_brain_rejects_all_five_byte_tampers(staged, kind, key):
+    from ai_commerce.media.generation import accept_a03_brain_production_package
+    store, mint, accept, resume = staged
+    result = accept(mint(make()))
+    args = resume.consumer_args(result)
+    path = store._path(kind, args[key])
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError):
+        accept_a03_brain_production_package(**args)
+    assert resume.inspect()[0] == "HOLD_A04_BRAIN_PACKAGE_UNVERIFIED"
+
+
+@pytest.mark.parametrize("kind,key", [
+    ("brain-turn-by-request", "request_sha256"), ("brain-turn-observations", "observation_sha256"),
+    ("brain-r2-results", "r2_sha256"), ("brain-production-packages", "package_sha256"),
+    ("brain-r3-results", "r3_sha256"),
+])
+def test_a04_brain_rejects_all_five_symlink_paths(staged, tmp_path, kind, key):
+    from ai_commerce.media.generation import accept_a03_brain_production_package
+    store, mint, accept, resume = staged
+    result = accept(mint(make()))
+    args = resume.consumer_args(result)
+    path = store._path(kind, args[key])
+    other = tmp_path / "same-bytes-outside-sidecars.json"
+    other.write_bytes(path.read_bytes())
+    path.unlink()
+    try:
+        path.symlink_to(other)
+    except (OSError, NotImplementedError):
+        pytest.skip("filesystem does not support symlinks")
+    with pytest.raises(ValueError, match="UNSAFE_LINK"):
+        accept_a03_brain_production_package(**args)
+    assert resume.inspect()[0] == "HOLD_A04_BRAIN_PACKAGE_UNVERIFIED"
+
+
+@pytest.mark.parametrize("kind,key,field,value", [
+    ("brain-r2-results", "r2_sha256", "scope", "OWNER_DIRECT_IMPORT"),
+    ("brain-r2-results", "r2_sha256", "scope", "AUTHENTICATED_CLI_PROBE"),
+    ("brain-r2-results", "r2_sha256", "model", "fabricated-model"),
+    ("brain-r2-results", "r2_sha256", "effort", "HIGH"),
+    ("brain-r2-results", "r2_sha256", "skill_invocation_proof", "VERIFIED"),
+    ("brain-r2-results", "r2_sha256", "intake_receipt_sha256", "1"*64),
+    ("brain-r3-results", "r3_sha256", "logical_r3_sha256", "1"*64),
+    ("brain-r3-results", "r3_sha256", "package_sha256", "1"*64),
+    ("brain-r3-results", "r3_sha256", "r2_receipt_sha256", "1"*64),
+    ("brain-production-packages", "package_sha256", "observation_sha256", "1"*64),
+    ("brain-production-packages", "package_sha256", "request_sha256", "1"*64),
+    ("brain-production-packages", "package_sha256", "selection_provenance", "OWNER_ASSUMPTION"),
+])
+def test_a04_brain_rehash_cannot_rebind_lineage(staged, kind, key, field, value):
+    from ai_commerce.media.generation import accept_a03_brain_production_package
+    store, mint, accept, resume = staged
+    result = accept(mint(make()))
+    args = resume.consumer_args(result)
+    changed = store._read(kind, args[key]) | {field: value}
+    args[key] = m._write_read(store, kind, changed)
+    with pytest.raises(ValueError):
+        accept_a03_brain_production_package(**args)
+
+
+@pytest.mark.parametrize("claim", [
+    lambda p: p.update(media="GENERATED"),
+    lambda p: p.update(media_qa="PASS"),
+    lambda p: p["spec"]["media_targets"][0].update(generation_status="GENERATED"),
+    lambda p: p["spec"]["qa_expectations"][0].update(verification_status="PASS"),
+    lambda p: p["spec"].update(attributions=[{"rights_status": "GRANTED"}]),
+])
+def test_a04_brain_rejects_premature_claim_even_when_rehashed(staged, claim):
+    from ai_commerce.media.generation import accept_a03_brain_production_package
+    store, mint, accept, resume = staged
+    result = accept(mint(make()))
+    args = resume.consumer_args(result)
+    package = store._read("brain-production-packages", result.package_sha256)
+    claim(package)
+    args["package_sha256"] = m._write_read(store, "brain-production-packages", package)
+    with pytest.raises(ValueError, match="A04_PREMATURE_CLAIM_REJECTED"):
+        accept_a03_brain_production_package(**args)
+
+
+@pytest.mark.parametrize("outcome", ["STOP", "REFUSED", "R3_OUTPUT_INVALID_R2_RETAINED"])
+def test_a04_brain_terminal_or_partial_is_hold(staged, outcome):
+    store, mint, accept, resume = staged
+    data = make()
+    if outcome == "R3_OUTPUT_INVALID_R2_RETAINED":
+        data["r3"]["candidate_index"] = 0
+    else:
+        data.update(outcome=outcome, r2={"reason": "No support"}, r3=None)
+    result = accept(mint(data))
+    assert result.status == outcome
+    assert resume.inspect() == ("HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", result)
+    with pytest.raises(OrchestrationError):
+        resume.record(result)
+    assert not (store.root / "brain-a04-readiness").exists()
+
+
+def test_a04_brain_direct_import_and_assumption_refs_cannot_supply_authority(staged):
+    from ai_commerce.media.generation import accept_a03_brain_production_package
+    _, mint, accept, resume = staged
+    result = accept(mint(make()))
+    args = resume.consumer_args(result)
+    for provenance in ("OWNER_DIRECT_IMPORT", "OWNER_ASSUMPTION"):
+        with pytest.raises(ValueError):
+            accept_a03_brain_production_package(**(args | {"selection_provenance": provenance}))
+
+
+def test_a04_brain_rehashed_observation_cannot_reuse_original_r2(staged):
+    from ai_commerce.media.generation import accept_a03_brain_production_package
+    store, mint, accept, resume = staged
+    result = accept(mint(make()))
+    args = resume.consumer_args(result)
+    obs = store._read("brain-turn-observations", result.observation_sha256)
+    obs["raw_response_utf8"] += " "
+    obs["response_sha256"] = m.bytes_digest(obs["raw_response_utf8"].encode("utf-8"))
+    args["observation_sha256"] = m._write_read(store, "brain-turn-observations", obs)
+    # Deliberately emulate a corrupt/forged reference in isolated fixture,
+    # not an authorized replacement of the actual immutable row.
+    store._path("brain-turn-by-request", args["request_sha256"]).write_bytes(m.canonical_bytes({
+        "reservation_id": args["reservation_id"], "observation_sha256": args["observation_sha256"],
+    }))
+    with pytest.raises(ValueError, match="A04_BRAIN_R2_LINEAGE_MISMATCH"):
+        accept_a03_brain_production_package(**args)
+
+
+@pytest.mark.parametrize("malformed", [None, 17, False, [], {}])
+def test_a04_brain_nonstring_observation_holds_without_writes(staged, tmp_path, malformed):
+    store, mint, accept, resume = staged
+    result = accept(mint(make()))
+    args = resume.consumer_args(result)
+    obs = store._read("brain-turn-observations", result.observation_sha256)
+    obs["raw_response_utf8"] = malformed
+    forged = m._write_read(store, "brain-turn-observations", obs)
+    store._path("brain-turn-by-request", args["request_sha256"]).write_bytes(m.canonical_bytes({
+        "reservation_id": args["reservation_id"], "observation_sha256": forged,
+    }))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+    assert resume.inspect(observation_sha256=forged) == ("HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", None)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.json")} == before
