@@ -84,7 +84,20 @@ ORACLE_STEP = "MT-01 baseline closure oracle"
 # separate from impact_v21.select_impact and from the candidate receipt. The
 # default-branch merge-queue script uses GitHub's PR changed-file endpoint.
 # Any unreviewed control or rename fails closed instead of accepting a claim.
+# Exact deletion-only retirement scope (#2741); installer text may be modified,
+# never added/removed. All other controls retain their current policy.
+REVIEWED_RETIREMENT_STATUS = {
+    ".github/workflows/ef02-codex-msi-shell-probe.yml": "removed",
+    ".github/workflows/ef02-codex-sandbox-probe.yml": "removed",
+    ".github/workflows/ef02-a12-worktree-preflight.yml": "removed",
+    ".github/workflows/ef02-agy-headless-diagnostic.yml": "removed",
+    "scripts/EF02-Interactive-Runner-Task.ps1": "modified",
+}
+
 REVIEWED_CONTROL_TESTS = {
+    # Human-approved WS3 retirement only; preserve review of both controls.
+    **{path: ("tests/test_pr_merge_gate.py", "tests/test_mt01_v21.py")
+       for path in REVIEWED_RETIREMENT_STATUS},
     ".github/ef02/verify-profiles.json": (
         "tests/test_minimum_test.py", "tests/test_ef02_mt01_registry.py"),
     ".github/scripts/ef02-pr-ci-tests.py": (
@@ -534,6 +547,8 @@ def reviewed_coverage_for_changed_files(files: object, *, onboarded_groups=()):
         if (not isinstance(name, str) or not name or name.startswith("/") or
             "\\" in name or ".." in name.split("/") or
             status not in ("added", "modified", "removed", "changed")):
+            return None
+        if name in REVIEWED_RETIREMENT_STATUS and status != REVIEWED_RETIREMENT_STATUS[name]:
             return None
         changed.add(name)
         if name in REVIEWED_CONTROL_TESTS:

@@ -15,7 +15,21 @@ import re
 import subprocess
 
 
+# Same exact retirement inventory as the independent protected merge gate.
+# Impact inputs are candidate paths, not GitHub status records: enforce the
+# candidate-tree shape; the gate independently verifies removed/modified.
+REVIEWED_RETIREMENT_STATUS = {
+    ".github/workflows/ef02-codex-msi-shell-probe.yml": "removed",
+    ".github/workflows/ef02-codex-sandbox-probe.yml": "removed",
+    ".github/workflows/ef02-a12-worktree-preflight.yml": "removed",
+    ".github/workflows/ef02-agy-headless-diagnostic.yml": "removed",
+    "scripts/EF02-Interactive-Runner-Task.ps1": "modified",
+}
+
 CONTROL_TESTS = {
+    # Human-approved WS3 retirement only; preserve review of both controls.
+    **{path: ("tests/test_pr_merge_gate.py", "tests/test_mt01_v21.py")
+       for path in REVIEWED_RETIREMENT_STATUS},
     ".github/scripts/ef02-pr-ci-tests.py": (
         "tests/test_minimum_test.py", "tests/test_ef02_mt01_registry.py",
     ),
@@ -549,6 +563,11 @@ def select_impact(
             related.update((*old.paths, *old.tests, *old.consumers, *old.contracts))
             reasons.add("ONBOARD_CONSUMER_OWNER_CLOSURE")
     for path in changed:
+        retirement = REVIEWED_RETIREMENT_STATUS.get(path)
+        if retirement == "removed" and ((root / path).exists() or (root / path).is_symlink()):
+            missing.add(path + ":RETIREMENT_DELETION_REQUIRED")
+        elif retirement == "modified" and (not (root / path).is_file() or (root / path).is_symlink()):
+            missing.add(path + ":RETIREMENT_INSTALLER_REQUIRED")
         if path in extra_controls:
             selected_tests.update(extra_controls[path])
             reasons.add("REVIEWED_CONTROL_CLOSURE")
