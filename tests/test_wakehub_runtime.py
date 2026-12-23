@@ -22195,6 +22195,29 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                     r._reopen_retained_a03_presend_carrier(db, runtime, packet, old, saved)
                 assert not r._verify_cleared_a03_predecessor_for_retirement(db, runtime, new_packet, new, active)
                 assert r._verify_cleared_a03_predecessor_for_retirement(db, runtime, packet, old, saved)
+                high, = db.execute("SELECT MAX(rowid) FROM decision_demands").fetchone()
+                witness_mark = {"watermark_verified": True, "clear_through": clear["through"],
+                                "clear_approval_comment_id": clear["approval_comment_id"], "demand_high_watermark": high}
+                observed = r._observe_a03_research(db, runtime, research_snapshot, tables, witness_mark,
+                                                  retained_witness=True)
+                assert observed["decision_id"] == new.decision_id and observed["phase"] == "PRE_SEND"
+                witness = observed["_retained_presend"]
+                assert witness["browser"] == active.browser and witness["launch_empty"]
+                assert witness["process"] == browser[1]
+                assert "_retained_presend" not in hostops._wake_a03_public_projection(observed)
+                assert "_retained_presend" not in r._observe_a03_research(db, runtime, research_snapshot, tables, witness_mark)
+                with closing(sqlite3.connect(":memory:")) as clone:
+                    clone.deserialize(db.serialize())
+                    for changed_active in (replace(active, native_staging=True),
+                                           replace(active, phase="SEND_RESERVED", native_staging=True, delivery_reason=None),
+                                           replace(active, delivery_reason=("UNKNOWN_EFFECT", "PROJECT_USER_TURN_UNVERIFIED"))):
+                        clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                      (changed_active.record(), new.decision_id))
+                        rejected = r._observe_a03_research(clone, runtime, research_snapshot, tables, witness_mark,
+                                                           retained_witness=True)
+                        assert "_retained_presend" not in rejected
+                    assert clone.execute("SELECT record FROM project_wakes WHERE decision_id=?",
+                                         (old.decision_id,)).fetchone() == (saved.record(),)
                 with closing(sqlite3.connect(":memory:")) as clone:
                     clone.deserialize(db.serialize())
                     for changed in (

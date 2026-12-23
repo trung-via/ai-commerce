@@ -6478,7 +6478,7 @@ def _cdp_9444_inventory(acquisition, value):
     return listeners, owners, claimants
 
 
-def _cdp_9444_topology(*, project_context=None):
+def _cdp_9444_topology(*, project_context=None, private_observer=None):
     """Fixed read-only topology; public output contains counts and closed codes.
 
     Probe only a proven signed browser and configured profile. Measure the
@@ -6558,6 +6558,13 @@ def _cdp_9444_topology(*, project_context=None):
             return {**result, "status": "OBSERVED", "code": "UNTRUSTED_OWNER"}
         except (OSError, ValueError):
             return {**result, "code": "NATIVE_NORMALIZATION_FAILED"}
+        observer = private_observer
+        if observer is not None:
+            try:
+                observer("first", project, identity)
+            except Exception:
+                # Optional private proof must never change ordinary topology.
+                observer = None
         try:
             current = query()
         except Exception:
@@ -6578,6 +6585,11 @@ def _cdp_9444_topology(*, project_context=None):
                 return {**result, "code": "TOPOLOGY_CHANGED"}
         except Exception:
             return {**unknown, "code": "NATIVE_RECHECK_FAILED"}
+        if observer is not None:
+            try:
+                observer("last", project, identity)
+            except Exception:
+                pass
         return {**result, "status": "OBSERVED", "code": "CDP_PROTOCOL_HEALTHY",
                 "devtools_protocol_ok": True, "infrastructure_ready": True}
     pid = listeners[0]["OwningProcess"]
@@ -10952,7 +10964,7 @@ def _wake_count_reason(bucket, reason):
 
 
 def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, reservation_before=None,
-                       a10_context=None):
+                       a10_context=None, exact_a03_only=False):
     if (db.execute("PRAGMA application_id").fetchone() != (runtime._APP_ID,) or
             db.execute("PRAGMA user_version").fetchone() not in ((2,), (3,))):
         section["status"] = "UNSUPPORTED"
@@ -10991,6 +11003,8 @@ def _wake_read_journal(db, runtime, section, events, deadline, diagnostic, *, re
             deadline += time.monotonic() - optional_started
             db.execute("PRAGMA busy_timeout=250")
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+    if exact_a03_only:
+        return
     if a10_context is not None:
         config, research = a10_context
         if research["status"] in ("REGISTERED", "RESULT_VERIFIED"):
@@ -11096,7 +11110,8 @@ def _wake_a03_before_census(db, runtime, section, a10_context, tables, watermark
         # and restores its normal busy policy after this exact read.
         db.execute("PRAGMA busy_timeout=0")
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-        observed = runtime._observe_a03_research(db, config, research, tables, watermark, deadline=deadline)
+        observed = runtime._observe_a03_research(db, config, research, tables, watermark, deadline=deadline,
+                                                 retained_witness=True)
         if time.monotonic() < deadline:
             research["a03"] = observed
             predecessor = observed.get("predecessor")
@@ -11115,7 +11130,7 @@ def _wake_a03_before_census(db, runtime, section, a10_context, tables, watermark
 
 
 def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservation_before=None,
-                          include_reconciliation=False, a10_context=None):
+                          include_reconciliation=False, a10_context=None, exact_a03_only=False):
     section = _wake_journal_section("OBSERVED")
     events = []
     scan_failure = None
@@ -11129,7 +11144,7 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
                 research["a03"] = runtime._a03_research_observation()
             research["original_return"] = runtime._a10_return_observation("UNVERIFIED")
 
-    diagnostic = runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
+    diagnostic = None if exact_a03_only else runtime._read_project_wake_diagnostic(path, root, sid, observed_at_ms)
     try:
         with runtime._private_access(path, root) as (owner, files), ExitStack() as pins:
             if owner != sid:
@@ -11165,8 +11180,9 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
                 db.execute("BEGIN")
                 scan_started = True
                 try:
+                    scoped = {"exact_a03_only": True} if exact_a03_only else {}
                     _wake_read_journal(db, runtime, section, events, deadline, diagnostic,
-                                       reservation_before=reservation_before, a10_context=a10_context)
+                                       reservation_before=reservation_before, a10_context=a10_context, **scoped)
                 except sqlite3.Error as exc:
                     # Classify only after the pinned file and SQLite contexts
                     # close successfully. A late custody failure wins.
@@ -11213,6 +11229,7 @@ def _wake_observe_journal(runtime, path, root, sid, observed_at_ms, *, reservati
 def _wake_a03_run_matches(runtime, root, owner, raw_run, run, a03_context):
     """Called only for the already witnessed matching live Supervisor instance."""
     config, projection = a03_context
+    projection.pop("_triad_run_pin", None)
     projection.update(policy_run_match="UNKNOWN", original_run_match="UNKNOWN")
     try:
         expected = runtime.digest([str(config.path), config.raw])
@@ -11221,6 +11238,8 @@ def _wake_a03_run_matches(runtime, root, owner, raw_run, run, a03_context):
             executor_sha = runtime.digest([run["source_sha"], run["source_digest"], run["instance"]])
             run_sha = runtime.bytes_digest(raw_run.encode("utf-8"))
             if raw_run == runtime._supervisor_deployment_value("Run"):
+                if "_retained_presend" in projection:
+                    projection["_triad_run_pin"] = (owner, run["desktop"], run_sha)
                 for field, key, now in (("policy_run_match", "policy_executor_sha256", executor_sha),
                                         ("original_run_match", "original_run_sha256", run_sha)):
                     if projection[key] is not None:
@@ -11344,7 +11363,7 @@ def _valid_wake_training_setup(value):
                  or value["pins"] == "PRESENT_VALID" and value["public_policies"] in ("UNVERIFIED", "VERIFIED")))
 
 
-def _wake_cdp_observation(runtime, acquisition, root):
+def _wake_cdp_observation(runtime, acquisition, root, *, private_observer=None):
     def project_context():
         from ai_commerce.hostops_v3.contract import Denied as OwnerDenied
 
@@ -11365,7 +11384,8 @@ def _wake_cdp_observation(runtime, acquisition, root):
         return env, session, sid, (desktop, config_pin, chrome_config)
 
     with acquisition._prefer_installed_powershell():
-        row = _cdp_9444_topology(project_context=project_context)
+        scoped = {"private_observer": private_observer} if private_observer is not None else {}
+        row = _cdp_9444_topology(project_context=project_context, **scoped)
     counts = ("listener_count", "loopback_count", "unexpected_binding_count",
               "chrome_owned_loopback_count", "same_session_chrome_count")
     return {
@@ -11373,6 +11393,114 @@ def _wake_cdp_observation(runtime, acquisition, root):
         **{key: row[key] if _wake_count(row[key], 1000) else None for key in counts},
         "devtools_protocol_ok": row["devtools_protocol_ok"], "infrastructure_ready": row["infrastructure_ready"],
     }
+
+
+def _wake_a03_triad_unknown(reason):
+    return dict(status="UNKNOWN", reason=reason, saved_eq_journal=None,
+                saved_eq_native=None, journal_eq_native=None, scope_matches=None,
+                saved_scope_desktop_matches=None, saved_creation_matches=None,
+                continuation_authorized=False)
+
+
+def _wake_a03_triad_result(runtime, witness, scope, process, created, desktop):
+    saved_scope, saved_process, saved_created = witness["browser"]
+    sj = saved_process == witness["process"]
+    so = saved_process == process
+    jo = witness["process"] == process
+    reason = ("THREE_WAY_MATCH" if sj and so else "JOURNAL_NATIVE_MATCH" if jo
+              else "SAVED_NATIVE_MATCH" if so else "NATIVE_DISAGREES")
+    return dict(status="OBSERVED", reason=reason, saved_eq_journal=sj, saved_eq_native=so,
+                journal_eq_native=jo, scope_matches=scope == witness["scope"],
+                saved_scope_desktop_matches=runtime.digest([scope, desktop]) == saved_scope,
+                saved_creation_matches=created == saved_created, continuation_authorized=False)
+
+
+def _wake_a03_triad_launch_clear(runtime, acquisition):
+    return (runtime._supervisor_deployment_value("StartPending") is None
+            and runtime._supervisor_deployment_value("UpgradePending") is None
+            and not acquisition._clean_launch_pending()
+            and not acquisition._clean_pending(acquisition._CLEAN_TASK_PENDING)
+            and runtime._supervisor_deployment_value(runtime._PROJECT_SETUP_START) is None)
+
+
+def _wake_a03_triad_observer(runtime, acquisition, run_pin, state):
+    """Consume only the existing project's two independently owned inventories."""
+    def observe(phase, project, identity):
+        env, session, sid, (desktop, config_pin, chrome_config) = project
+        owner, expected_desktop, run_sha = run_pin
+        raw_run = runtime._supervisor_deployment_value("Run")
+        if (not _wake_a03_triad_launch_clear(runtime, acquisition)
+                or runtime._supervisor_owner_session() != (owner, expected_desktop)
+                or (session, sid, desktop) != (owner[1], owner[2], expected_desktop)
+                or type(raw_run) is not str or runtime.bytes_digest(raw_run.encode()) != run_sha
+                or len(identity[0]) != 1 or len(identity[1]) != 1
+                or (identity[1][0][3], identity[1][0][4]) != (session, sid)):
+            deny("UNCORRELATED")
+        owned = (*owner, env, identity, desktop)
+        scope = runtime._chrome_scope(owner[0], sid, env)
+        process, created = runtime._owned_chrome_process(identity, desktop)
+        observed = (scope, process, created, project, owned)
+        if phase == "first":
+            ticks = runtime._check_project_browser_generation(owned, created)
+            state["first"] = (observed, ticks)
+        elif phase == "last" and "first" in state and state["first"][0] == observed:
+            ticks = state["first"][1]
+            runtime._check_project_browser_generation(owned, created, native_created=ticks)
+            state["complete"] = observed
+        else:
+            deny("UNCORRELATED")
+    return observe
+
+
+def _wake_finish_a03_triad(runtime, acquisition, root, saved, research, state, observed_at_ms, sid):
+    """Verify the exact journal again after the existing ambient observations."""
+    projection = research["a03"]
+    witness = projection["_retained_presend"]
+    if not witness["launch_empty"]:
+        return _wake_a03_triad_unknown("LAUNCH_UNRESOLVED")
+    if witness["scope"] is None or witness["process"] is None:
+        return _wake_a03_triad_unknown("JOURNAL_BROWSER_UNVERIFIED")
+    run_pin = projection.get("_triad_run_pin")
+    if run_pin is None or "complete" not in state:
+        return _wake_a03_triad_unknown("NATIVE_UNVERIFIED")
+    try:
+        owner, desktop, run_sha = run_pin
+        scope, process, created, project, owned = state["complete"]
+        ticks = state["first"][1]
+        # Recheck potentially slow task/health observations before the final
+        # exact indexed journal read; don't expose a stale reservation result.
+        supervisor_projection = dict(projection)
+        final_supervisor = _wake_supervisor_observation(
+            runtime, acquisition, root, a03_context=(saved, supervisor_projection))
+        if (final_supervisor["status"], final_supervisor["task"], final_supervisor["health"]) != (
+                "OBSERVED", "TASK_INSTANCE_MATCH", "HEALTH_MATCH_LIVE") or supervisor_projection.get("_triad_run_pin") != run_pin:
+            return _wake_a03_triad_unknown("CUSTODY_CHANGED")
+        # Repeat only the exact scoped proof, never the broad wake census.
+        reread = {**research, "a03": runtime._a03_research_observation()}
+        journal = _wake_observe_journal(
+            runtime, saved.journal.path, root, sid, observed_at_ms,
+            a10_context=(saved, reread), exact_a03_only=True)
+        latest = reread["a03"]
+        if (journal["status"] != "OBSERVED" or latest.get("_retained_presend") != witness
+                or _wake_a03_public_projection(latest) != {
+                    **_wake_a03_public_projection(projection), "policy_run_match": "UNKNOWN",
+                    "original_run_match": "UNKNOWN"}):
+            return _wake_a03_triad_unknown("CUSTODY_CHANGED")
+        env, session, _, (expected_desktop, config_pin, chrome_config) = project
+        raw_run = runtime._supervisor_deployment_value("Run")
+        if (not _wake_a03_triad_launch_clear(runtime, acquisition)
+                or runtime._supervisor_owner_session() != (owner, desktop)
+                or type(raw_run) is not str or runtime.bytes_digest(raw_run.encode()) != run_sha
+                or (session, expected_desktop) != (owner[1], desktop)
+                or _cdp_9444_config_pin(saved.path) != config_pin
+                or acquisition._read_project_9444_config(Path(saved.raw["chrome_config"]), owner[0], root, sid)
+                   != (env, chrome_config)):
+            return _wake_a03_triad_unknown("CUSTODY_CHANGED")
+        runtime._check_project_browser_generation(owned, created, native_created=ticks)
+        return _wake_a03_triad_result(runtime, witness, scope, process, created, desktop)
+    except Exception:
+        # Optional proof cannot fail or mutate the previously observed generic result.
+        return _wake_a03_triad_unknown("CUSTODY_CHANGED")
 
 
 def _wake_ef02_observation(local):
@@ -11460,10 +11588,20 @@ def _collect_wakehub_operational_snapshot(issue_number, source_sha, *, reservati
         snapshot["supervisor"] = _wake_supervisor_observation(runtime, acquisition, root, **kwargs)
     except (OSError, ValueError, Denied, OwnerDenied, subprocess.TimeoutExpired):
         pass
+    triad_state = {}
+    projection = snapshot.get("a10_research", {}).get("a03", {})
+    retained = projection.get("_retained_presend")
+    run_pin = projection.get("_triad_run_pin")
+    triad = ({"private_observer": _wake_a03_triad_observer(runtime, acquisition, run_pin, triad_state)}
+             if retained is not None and run_pin is not None and retained["launch_empty"] else {})
     try:
-        snapshot["cdp_9444"] = _wake_cdp_observation(runtime, acquisition, root)
+        snapshot["cdp_9444"] = _wake_cdp_observation(runtime, acquisition, root, **triad)
     except (OSError, ValueError, Denied, subprocess.TimeoutExpired):
         pass
+    if retained is not None:
+        projection["custody_triad"] = _wake_finish_a03_triad(
+            runtime, acquisition, root, saved, snapshot["a10_research"], triad_state,
+            snapshot["observed_at_ms"], sid)
     snapshot["ef02"] = _wake_ef02_observation(local)
     if a10_job_id is not None:
         snapshot["a10_research"]["a03"] = _wake_a03_public_projection(snapshot["a10_research"]["a03"])
@@ -11607,17 +11745,42 @@ def _wake_a03_public_projection(value):
     # Native Run/config commitments are needed only for local comparison.
     # They are not a public receipt or permission to rebind.
     return {key: item for key, item in value.items()
-            if key not in ("policy_executor_sha256", "original_run_sha256")}
+            if key not in ("policy_executor_sha256", "original_run_sha256",
+                           "_retained_presend", "_triad_run_pin")}
+
+
+def _valid_a03_triad(value):
+    triad = value["custody_triad"]
+    if (type(triad) is not dict or triad.keys() != _wake_a03_triad_unknown("").keys()
+            or triad["continuation_authorized"] is not False
+            or value["phase"] != "PRE_SEND" or value["cleared"] != "NOT_CLEARED"
+            or value["user_turn_observed"] is not False or value["intake"] != "VERIFIED"):
+        return False
+    if triad["status"] == "UNKNOWN":
+        return any(triad == _wake_a03_triad_unknown(reason) for reason in (
+            "LAUNCH_UNRESOLVED", "JOURNAL_BROWSER_UNVERIFIED", "NATIVE_UNVERIFIED", "CUSTODY_CHANGED"))
+    keys = ("saved_eq_journal", "saved_eq_native", "journal_eq_native", "scope_matches",
+            "saved_scope_desktop_matches", "saved_creation_matches")
+    if triad["status"] != "OBSERVED" or any(type(triad[key]) is not bool for key in keys):
+        return False
+    sj, so, jo = (triad[key] for key in keys[:3])
+    reasons = {(True, True, True): "THREE_WAY_MATCH", (False, False, True): "JOURNAL_NATIVE_MATCH",
+               (False, True, False): "SAVED_NATIVE_MATCH", (True, False, False): "NATIVE_DISAGREES",
+               (False, False, False): "NATIVE_DISAGREES"}
+    relation = sj, so, jo
+    return relation in reasons and type(triad["reason"]) is str and reasons[relation] == triad["reason"]
 
 
 def _valid_a03_research_snapshot(value, *, registered):
     from ai_commerce.wakehub_runtime import runner as runtime
 
     default = _wake_a03_public_projection(runtime._a03_research_observation())
-    if type(value) is not dict or value.keys() not in (default.keys(), default.keys() | {"predecessor"}):
+    if type(value) is not dict or value.keys() - {"predecessor", "custody_triad"} != default.keys():
         return False
     if not registered:
         return value == default
+    if "custody_triad" in value and not _valid_a03_triad(value):
+        return False
     predecessor = value.get("predecessor")
     if "predecessor" in value:
         keys = {"decision_id", "packet_id", "reservation_id", "demand_rowid", "phase", "cleared",
@@ -11641,7 +11804,7 @@ def _valid_a03_research_snapshot(value, *, registered):
     }
     if any(type(value[key]) is not str or value[key] not in allowed for key, allowed in enums.items()):
         return False
-    hashes = value.keys() - enums.keys() - {"user_turn_observed", "demand_rowid", "predecessor"}
+    hashes = value.keys() - enums.keys() - {"user_turn_observed", "demand_rowid", "predecessor", "custody_triad"}
     if any(value[key] is not None and not _wake_hex(value[key], 64) for key in hashes):
         return False
     if value["selection"] == "UNKNOWN":
