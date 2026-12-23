@@ -273,6 +273,7 @@ _HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
 # Reviewed producer and sanitizer must appear together at the authenticated run SHA.
 _HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
 _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "d2d1c12bc1596ad3047945bec9ba306c79f7285f"),  # Tick-fenced project publication heartbeat proof.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "127fbddb70d461c941869b0c81d98d6a6bd07da9"),  # Exact A03 read before generic census.
@@ -382,6 +383,7 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
 }) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
 # Only the reviewed I03 protected publisher may attest configuration updates.
 _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "d2d1c12bc1596ad3047945bec9ba306c79f7285f"),  # Tick-fenced project publication heartbeat proof.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "127fbddb70d461c941869b0c81d98d6a6bd07da9"),  # Exact A03 read before generic census.

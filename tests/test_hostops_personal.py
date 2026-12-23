@@ -9540,6 +9540,89 @@ $out | ConvertTo-Json -Compress
         self.assertEqual(pending["after"], runtime.bytes_digest(payload))
         path.write_bytes(payload)
 
+    def test_project_issue_publication_latches_fresh_heartbeat_in_tick_slot(self):
+        journal = self.select_project_issue_grant()
+        runtime = self.runtime
+        original = journal.read_bytes()
+        health_samples = []
+        def read_health(name):
+            value = self.values.get(name)
+            if name == "Health":
+                self.assertIn(runtime._SUPERVISOR_TICK_MUTEX, self.held)
+                health_samples.append(value)
+                if len(health_samples) == 1:
+                    self.values[name] = json.dumps(dict(json.loads(value), observed_ns=100_000_000_000))
+            return value
+        def slow_install(path, root, sid, payload, authorize, *, authorize_prepare, **options):
+            authorize_prepare()
+            # The operational tick is frozen, not the actual receiver process.
+            runtime.monotonic_ns.return_value = 170_000_000_000
+            self.publish_issue_config_fixture(path, root, sid, payload, authorize,
+                                              authorize_prepare=authorize_prepare, **options)
+        self.publish_delta.side_effect = slow_install
+        with patch.object(runtime, "_supervisor_deployment_value", side_effect=read_health):
+            receipt = self.dispatch()
+        self.assertEqual((receipt["status"],receipt["code"]), ("OBSERVED","PROJECT_ISSUE_SCOPE_CONFIGURED"))
+        self.assertGreaterEqual(len(health_samples), 4)
+        self.assertNotEqual(health_samples[0], health_samples[1])
+        self.assertTrue(all(item == self.values["Health"] for item in health_samples[1:]))
+        self.assertEqual(json.loads(self.values["Health"])["observed_ns"],100_000_000_000)
+        self.assertEqual(journal.read_bytes(),original)
+        self.assertTrue(all(item.args[0]=="Run" for item in self.store.call_args_list))
+        self.stop_effect.assert_not_called(); self.launch.assert_not_called()
+
+    def test_project_issue_publication_rejects_stale_entry_and_mid_slot_custody_drift(self):
+        journal = self.select_project_issue_grant()
+        runtime = self.runtime
+        original = dict(self.values), self.config.read_bytes(), journal.read_bytes()
+        self.publish_delta.side_effect = self.publish_issue_config_fixture
+        runtime.monotonic_ns.return_value = 170_000_000_000
+        self.assertEqual(self.dispatch()["code"],"SUPERVISOR_ACTIVE_UNVERIFIED")
+        self.store.assert_not_called(); self.publish_delta.assert_not_called()
+        self.assertEqual((self.values,self.config.read_bytes(),journal.read_bytes()),original)
+        runtime.monotonic_ns.return_value = 100_000_000_000
+        health=json.loads(original[0]["Health"])
+        changes = {
+            "missing-health": lambda: self.values.pop("Health"),
+            "changed-health": lambda: self.values.update(Health=json.dumps(dict(health,observed_ns=100_000_000_000))),
+            "regressed-health": lambda: self.values.update(Health=json.dumps(dict(health,observed_ns=98_000_000_000))),
+            "wrong-health": lambda: self.values.update(Health=json.dumps(dict(health,nonce="0"*32))),
+            "process-birth": lambda: setattr(self.live_process,"side_effect",lambda *_:999),
+            "task-guid": lambda: setattr(self,"state","baada257-28df-48ab-8af9-c61e1d86d41a"),
+            "run": lambda: self.values.update(Run="{}"),
+            "owner": lambda: setattr(self.owner_session,"return_value",(self.owner,"f"*64)),
+            "receiver-mutex": lambda: setattr(self.active,"return_value",False),
+            "source": lambda: setattr(hostops._persistent_clean_source,"return_value","f"*64),
+            "config": lambda: self.config.write_bytes(original[1]+b" "),
+            "deadline": lambda: elapsed.__setitem__(0,301),
+        }
+        state=self.state
+        process=self.live_process.side_effect
+        for fault,inject in changes.items():
+            with self.subTest(fault=fault):
+                elapsed=[0]
+                def interrupted(path, root, sid, payload, authorize, *, authorize_prepare, **options):
+                    authorize_prepare()
+                    inject()
+                    authorize()  # must HOLD before pending Run CAS or config replacement
+                    self.fail("publication continued beyond changed custody")
+                self.publish_delta.side_effect=interrupted
+                self.store.reset_mock()
+                try:
+                    with patch.object(hostops,"time",SimpleNamespace(monotonic=lambda:elapsed[0],sleep=Mock())):
+                        self.assertEqual(self.dispatch()["status"],"HOLD")
+                    self.store.assert_not_called()
+                    self.assertEqual(journal.read_bytes(),original[2])
+                    self.assertEqual(self.config.read_bytes(),original[1]+(b" " if fault=="config" else b""))
+                finally:
+                    self.values.clear(); self.values.update(original[0])
+                    self.config.write_bytes(original[1])
+                    self.state=state; self.live_process.side_effect=process
+                    self.owner_session.return_value=(self.owner,self.desktop)
+                    self.active.return_value=True
+                    hostops._persistent_clean_source.return_value=self.source
+        self.stop_effect.assert_not_called(); self.launch.assert_not_called()
+
     def test_live_project_issue_grant_reconciles_exact_target_without_restarting(self):
         journal = self.select_project_issue_grant()
         original = self.config.read_bytes(), journal.read_bytes(), dict(self.values)
