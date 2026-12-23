@@ -272,7 +272,10 @@ _PROJECT_WORKFLOW_COMPLETION_SELECTION = {
 _HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
 # Reviewed producer and sanitizer must appear together at the authenticated run SHA.
 _HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
+# TF06 D1 ordinary HostOps producer cannot attest retired training enrollment.
+_TF06_D1_HOSTOPS_PRODUCER_PAIR = ("6216559a4b51fd9ddf05ac2896caabc8e79d51c2", "457cd7f10562accc816a331165799077ef8611b3")
 _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
+    _TF06_D1_HOSTOPS_PRODUCER_PAIR,
     ("625344781169dd4224f185b74a378930dedba766", "09138b6f8fa3f861470e67e5b65c9f6caaf7f62d"),  # Exact A03 pending-before retirement and archive.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "d2d1c12bc1596ad3047945bec9ba306c79f7285f"),  # Tick-fenced project publication heartbeat proof.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
@@ -394,6 +397,7 @@ _PROJECT_ISSUE_CONFIG_CODES = {
     "owner_decision_ingress": "PROJECT_ISSUE_BINDINGS_CONFIGURED",
     _PRODUCTION_RESEARCH_CONFIG: "PROJECT_A10_RESEARCH_REGISTERED",
     _PRODUCTION_A03_BRAIN_CONFIG: "PROJECT_A03_BRAIN_SCOPE_CONFIGURED",
+    # Retained strictly for authenticated historical receipt interpretation.
     _TRAINING_OWNER_SETUP_CONFIG: "TRAINING_OWNER_SETUP_PINS_CONFIGURED",
 }
 _HOSTOPS_PROBE = "wakehub_supervisor_task_probe"
@@ -2228,6 +2232,8 @@ class GitHubIssueCreatedSource:
             pairs = _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
         elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
             pairs = _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS
+            if _TRAINING_OWNER_SETUP_CONFIG in params:
+                pairs = pairs - {_TF06_D1_HOSTOPS_PRODUCER_PAIR}
         else:
             pairs = _HOSTOPS_PRODUCER_PAIRS
         _require(tuple(producer) in pairs, "HOSTOPS_SOURCE_UNADOPTED")
@@ -2313,7 +2319,8 @@ def _github_actor(value: object, actor_id: int, login: str, kind: str) -> bool:
             and value.get("login") == login and value.get("type") == kind)
 
 
-def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple[str, dict] | None:
+def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding, *,
+                           historical_receipt: bool = False) -> tuple[str, dict] | None:
     title = issue["title"]
     if not title.startswith(("[HOSTOPS READ] ", "[HOSTOPS WRITE] ")):
         return None
@@ -2335,7 +2342,7 @@ def _bound_hostops_request(issue: dict, binding: _OwnerDecisionBinding) -> tuple
     elif operation == _HOSTOPS_DEPLOY and "abort_pending_a03_publication" in params:
         _a03_pending_abort_selection(params, code)
     elif operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
-        _project_issue_config_selection(params, code)
+        _project_issue_config_selection(params, code, historical_training=historical_receipt)
     else:
         _require(operation == _HOSTOPS_DEPLOY and (not params or
                  _continuity_json(params) in (
@@ -2409,7 +2416,7 @@ def _validate_bound_hostops_result(row: dict, expected: dict, params: dict) -> N
             _require(code == "SUPERVISOR_A03_PENDING_ABORT_UPGRADED", invalid)
             return
         if operation == _HOSTOPS_DEPLOY and params.keys() & _PROJECT_ISSUE_CONFIG_CODES.keys():
-            kind, selection = _project_issue_config_selection(params, invalid)
+            kind, selection = _project_issue_config_selection(params, invalid, historical_training=True)
             _require(code == _PROJECT_ISSUE_CONFIG_CODES[kind], invalid)
             if kind == _PRODUCTION_RESEARCH_CONFIG:
                 _require(selection["request"]["source_sha"] == expected.get("source_sha"), invalid)
@@ -9471,7 +9478,6 @@ def _runtime_config_contents(config: dict, *, registration_only: bool) -> tuple[
         _validate_a03_brain_policy_fields(config[_PRODUCTION_A03_BRAIN_CONFIG])
     if _TRAINING_OWNER_SETUP_CONFIG in config:
         _require(project_only, "TRAINING_OWNER_SETUP_PINS_INVALID")
-        _training_owner_setup_pins(config[_TRAINING_OWNER_SETUP_CONFIG])
     if project_only:
         fields = required | {"chrome_config", "ui_delivery", _PROJECT_WAKE}
         _require(
@@ -9679,7 +9685,8 @@ def _a03_pending_abort_selection(params: dict, code: str) -> dict:
     return selected
 
 
-def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]:
+def _project_issue_config_selection(params: dict, code: str, *,
+                                    historical_training: bool = False) -> tuple[str, dict]:
     _require(len(params) == 1, code)
     kind, selection = next(iter(params.items()))
     _require(type(selection) is dict and type(selection.get("repository_id")) is int
@@ -9699,7 +9706,7 @@ def _project_issue_config_selection(params: dict, code: str) -> tuple[str, dict]
                      and max(binding.issue_number, binding.identity.object_id) <= 2**53 - 1
                      for binding in bindings.values()), code)
     elif kind == _TRAINING_OWNER_SETUP_CONFIG:
-        _require(selection.keys() == {"repository_id", "owner_id", "pins"}
+        _require(historical_training is True and selection.keys() == {"repository_id", "owner_id", "pins"}
                  and type(selection["owner_id"]) is int and selection["owner_id"] == _HOSTOPS_OWNER_ID,
                  code)
         try:
@@ -9791,7 +9798,7 @@ def submit_project_issue(config_path: Path, repository_root: Path, execution_id:
             _require(digest(asdict(request)) == binding.request_sha256, "OWNER_DECISION_REQUEST_DRIFT")
         source = authority.project_issue_source()
         event, issue = source._project_issue(binding)
-        contract = _bound_hostops_request(issue, binding)
+        contract = _bound_hostops_request(issue, binding, historical_receipt=receipt_comment_id is not None)
         operation, params = contract if contract is not None else (None, {})
         _require(not request_decision or operation is None, "HOSTOPS_DECISION_OBLIGATION_UNPROVEN")
         _require(receipt_comment_id is None or operation is not None, "HOSTOPS_REQUEST_SCOPE_UNPROVEN")
@@ -9901,7 +9908,8 @@ def _stage_bound_project_issue(runtime: _RuntimeConfig, bindings: list[_OwnerDec
         # Authenticated reads run outside both the private snapshot and the write lock.
         source = authority.project_issue_source(discover_receipt=True)
         event, issue = source._project_issue(binding)
-        contract = _bound_hostops_request(issue, binding)
+        # Only an already admitted original WRITE can be reconciled in this tick.
+        contract = _bound_hostops_request(issue, binding, historical_receipt=previous is not None)
         operation, receipt = None, None
         if contract is not None:
             operation, params = contract
@@ -19329,17 +19337,6 @@ def _project_issue_config_payload(raw: dict, snapshot: bytes, params: dict,
         _validate_ui_delivery(dict(consent, standing_issue=scope), project_only=True)
         _, end = _project_json_member(text, start, "ui_delivery")
         tail = json.dumps({kind: scope}, sort_keys=True)[1:-1]
-    elif kind == _TRAINING_OWNER_SETUP_CONFIG:
-        _require(config_path is not None and repository_root is not None, "LOCAL_CONFIG_INVALID")
-        wanted = selection["pins"]
-        if kind in raw:
-            _require(raw[kind] == wanted, "TRAINING_OWNER_SETUP_PINS_CONFLICT")
-        scope = _prove_training_owner_setup_files(wanted, config_path, repository_root)
-        if kind in raw:
-            return snapshot, added
-        _runtime_config_contents(dict(raw, **{kind: scope}), registration_only=True)
-        end = len(text.rstrip())
-        tail = json.dumps({kind: scope}, sort_keys=True)[1:-1]
     elif kind == _PRODUCTION_A03_BRAIN_CONFIG:
         _require(config_path is not None and repository_root is not None, "LOCAL_CONFIG_INVALID")
         if a03_successor is not None:
@@ -22920,7 +22917,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
     issue_config_seen = False
     issue_config_scope = None
     training_done = False
-    training_setup_hold = None
     training_stage = "FIRST"
     training_completion_limit = None
     training_successor_due = None
@@ -23028,7 +23024,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         nonlocal issue_config_seen, issue_config_scope
         nonlocal training_done, training_attempts, training_due, training_deadline, training_yield
         nonlocal _training_completion, _training_first_job, _training_owner_enrollment, _training_owner_local
-        nonlocal training_setup_hold
         nonlocal training_stage, training_completion_limit, training_successor_due
         nonlocal training_successor_deadline, training_successor_reads
         chrome_context = None
@@ -23082,10 +23077,8 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                 ingress = runtime.raw.get("owner_decision_ingress")
                 research = runtime.raw.get(_PRODUCTION_RESEARCH_CONFIG)
                 a03_policy = runtime.raw.get(_PRODUCTION_A03_BRAIN_CONFIG)
-                training_setup = runtime.raw.get(_TRAINING_OWNER_SETUP_CONFIG)
                 if issue_config_seen and issue_config_scope is not None:
-                    prior_grant, prior_ingress, prior_research, prior_a03_policy, prior_training = issue_config_scope
-                    _require(prior_training is None or training_setup == prior_training, "LOCAL_CONFIG_CHANGED")
+                    prior_grant, prior_ingress, prior_research, prior_a03_policy = issue_config_scope
                     # Existing protected Run CAS attests the configuration bytes.
                     # An exact successor replacement must match this protected native Run.
                     attested = _decode_unique(raw_run)
@@ -23112,7 +23105,7 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
                         except RuntimeHold:
                             raise RuntimeHold("LOCAL_CONFIG_CHANGED") from None
                         _require(research == expected_research, "LOCAL_CONFIG_CHANGED")
-                issue_config_scope = grant, ingress, research, a03_policy, training_setup
+                issue_config_scope = grant, ingress, research, a03_policy
             if runtime.registration.project_only:
                 chrome_context.sender.project_context = (owner, _deployment["desktop"])
             else:
@@ -23195,38 +23188,6 @@ def run_supervisor(config_path: Path | None, repository_root: Path, *, dry_run: 
         if stop.is_set():
             return chrome
 
-        # Existing protected tick can load only owner-pinned, signed private
-        # inputs from the verified live Run. No config or unsigned plan can Start.
-        # A missing setup leaves ordinary work untouched; a failed setup reports
-        # one safe reason and continues ordinary work on subsequent ticks.
-        setup = runtime.raw.get(_TRAINING_OWNER_SETUP_CONFIG)
-        if (training_stage == "FIRST" and _training_owner_local is None
-                and _training_first_job is None and _training_return_job is None
-                and _training_owner_enrollment is None and _training_completion is None
-                and setup is not None and deployment_bound and operational_scope is not None
-                and chrome_context is not None and chrome_context._operational_custody is not None
-                and chrome.code == "CHROME_OWNED"):
-            try:
-                composition = _compose_training_owner_from_protected_pins(chrome_context, repository_root)
-                if composition is not None:
-                    if composition.room_operator is None:
-                        # No effect from legacy account pins alone.
-                        raise RuntimeHold("TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED")
-                    _training_owner_local = composition
-                    _training_first_job = composition.job
-                    _training_owner_enrollment = composition.enrollment
-                    _training_completion = _TrainingCompletionSlot()
-            except (RuntimeHold, PrivateStateError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
-                code = _safe_code(exc, "TRAINING_OWNER_SETUP_UNVERIFIED")
-                if code not in {"TRAINING_NATIVE_ACCOUNT_OR_RUN_UNVERIFIED", "TRAINING_PRIVATE_PILOT_INCOMPLETE",
-                                "TRAINING_PRIVATE_INPUT_UNVERIFIED", "TRAINING_ADMISSION_UNVERIFIED",
-                                "TRAINING_VERIFIER_CUSTODY_UNVERIFIED", "TRAINING_OWNER_SETUP_PINS_INVALID",
-                                "TRAINING_NATIVE_GRADER_PRODUCER_UNVERIFIED"}:
-                    code = "TRAINING_OWNER_SETUP_UNVERIFIED"
-                if training_setup_hold is None:
-                    training_setup_hold = code
-                    return SupervisorTickResult("HOLD", code, runtime.registration.evidence_type,
-                                                False, chrome_health=chrome.code)
         # One private original and one independent continuation on this exact launch.
         native_training_ready = (
             type(_training_first_job) is _TrainingFirstSendJob

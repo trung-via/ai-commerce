@@ -295,7 +295,7 @@ def parse_event(event, mode):
                     runtime._a03_pending_abort_selection(params, "INVALID_PARAMETERS")
                 except runtime.RuntimeHold:
                     deny("INVALID_PARAMETERS")
-            elif params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain", "training_owner_setup"}:
+            elif params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain"}:
                 from ai_commerce.wakehub_runtime import runner as runtime
 
                 try:
@@ -4608,15 +4608,6 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
             if (runtime._read_owned_json_snapshot(config, root)[1] != after
                     or runtime._private_identity(config) != owner[2]):
                 deny("LOCAL_CONFIG_CHANGED")
-        if runtime._TRAINING_OWNER_SETUP_CONFIG in params:
-            published = raw.get(runtime._TRAINING_OWNER_SETUP_CONFIG)
-            if published != params[runtime._TRAINING_OWNER_SETUP_CONFIG]["pins"]:
-                deny(failure)
-            runtime._prove_training_owner_setup_files(published, config, root)
-            recheck()
-            if (runtime._read_owned_json_snapshot(config, root)[1] != after
-                    or runtime._private_identity(config) != owner[2]):
-                deny("LOCAL_CONFIG_CHANGED")
         # A bound WRITE must be admitted before the caller can approve that
         # distinct Issue. The same tick fence covers publication and admission.
         # A lost reply reconciles exact existing admissions without replay.
@@ -4778,7 +4769,7 @@ def _deploy_protected_supervisor(event):
     clear_observed = False
     clear_failure = "PROJECT_EF02_CONFIG_PUBLICATION_UNVERIFIED"
     research_change = "production_research" in params
-    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain", "training_owner_setup"})
+    issue_change = bool(params.keys() & {"standing_issue", "owner_decision_ingress", "production_research", "production_a03_brain"})
     sha = None
     failure = "PROTECTED_HOSTOPS_ONLY"
     runtime = None
