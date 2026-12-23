@@ -4141,7 +4141,8 @@ def _a03_successor_from_protected_run(runtime, project, requested_a10, run, *, e
 
 
 def _a03_lost_recovery_from_protected_run(runtime, project, requested_a10, run, *, selector,
-                                           approval_sha256, approval_comment_id, allow_exact_recovery=False):
+                                           approval_sha256, approval_comment_id, validate_supervisor,
+                                           allow_exact_recovery=False):
     """One exact owner-approved config delta; all fresh native evidence is read here.
 
     Caller: existing authenticated project-issue config publisher holding its
@@ -4217,10 +4218,7 @@ def _a03_lost_recovery_from_protected_run(runtime, project, requested_a10, run, 
                     deny(failure)
                 return evidence,saved.browser,lifecycle[0],chrome["scope"],chrome["process"]
     first = history()
-    first_supervisor = _wake_supervisor_observation(runtime,acquisition,root)
-    if (first_supervisor["status"],first_supervisor["task"],first_supervisor["health"]) != (
-            "OBSERVED","TASK_INSTANCE_MATCH","HEALTH_MATCH_LIVE"):
-        deny(failure)
+    validate_supervisor()
     def owned_browser():
         sample = {}
         native = _wake_cdp_observation(runtime,acquisition,root,
@@ -4260,10 +4258,8 @@ def _a03_lost_recovery_from_protected_run(runtime, project, requested_a10, run, 
     latest = owned_browser()
     if latest["complete"] != state["complete"] or latest["first"][1] != ticks:
         deny(failure)
-    final_supervisor = _wake_supervisor_observation(runtime,acquisition,root)
-    if ((final_supervisor["status"],final_supervisor["task"],final_supervisor["health"]) != (
-            "OBSERVED","TASK_INSTANCE_MATCH","HEALTH_MATCH_LIVE") or history() != first
-            or runtime._a03_owner_room_journal_anchor(project) != anchor):
+    validate_supervisor()
+    if history() != first or runtime._a03_owner_room_journal_anchor(project) != anchor:
         deny(failure)
     runtime._revalidate_owned(runtime._snapshots((project.path,project.raw)),root,project.path,project.principal)
     guard()
@@ -4397,7 +4393,21 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
     read, store = runtime._supervisor_deployment_value, runtime._store_supervisor_deployment_value
     failure = "PROJECT_ISSUE_CONFIG_PUBLICATION_UNVERIFIED"
     with _acquire_supervisor_tick_slot(runtime):
-        validate_live(run, raw_run)
+        # The fixed issue-ingress HostOps job has a five-minute timeout.
+        # This is an upper bound on the lifetime of a latched entry proof;
+        # the job's own timeout (which starts earlier) still applies.
+        deadline = time.monotonic() + 300
+
+        def check_deadline():
+            if time.monotonic() >= deadline:
+                deny(failure)
+
+        def validate_supervisor():
+            check_deadline()
+            validate_live(run, raw_run)
+            check_deadline()
+
+        validate_supervisor()
         research_mode = runtime._PRODUCTION_RESEARCH_CONFIG in params
         # Deployment checked the approved source. Registration independently
         # binds the canonical request to the live Run when building the grant.
@@ -4425,6 +4435,7 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                 return _a03_lost_recovery_from_protected_run(
                     runtime,candidate,successor_selected,run,selector=lost_selector,
                     approval_sha256=approval,approval_comment_id=proof["comment_id"],
+                    validate_supervisor=validate_supervisor,
                     allow_exact_recovery=existing_publication.get("approval") == approval)
             return _a03_successor_from_protected_run(runtime,candidate,successor_selected,run,**successor_options)
         if successor_selected is not None:
@@ -4464,6 +4475,7 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
 
         def store_run(value):
             nonlocal raw_run
+            check_deadline()
             encoded = json.dumps({**run, key: value}, separators=(",", ":"))
             if len(encoded) > runtime._SUPERVISOR_INTENT_LIMIT or read("Run") != raw_run:
                 deny(failure)
@@ -4473,7 +4485,7 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
             raw_run = encoded
 
         def recheck():
-            validate_live(run, raw_run)
+            validate_supervisor()
             if read_journal_identity() != journal_identity:
                 deny("LOCAL_CONFIG_CHANGED")
 
@@ -4529,6 +4541,9 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                         target_scope, params[runtime._PRODUCTION_RESEARCH_CONFIG]["request"], run["source_sha"],
                     )
                 recheck()
+                if (runtime._read_owned_json_snapshot(config, root)[1] != before
+                        or runtime._private_identity(config) != owner[2]):
+                    deny("LOCAL_CONFIG_CHANGED")
                 if not recovering:
                     store_run({"before": before_sha, "after": after_sha, "approval": approval})
                 recheck()
@@ -4788,28 +4803,48 @@ def _deploy_protected_supervisor(event):
                 if current != dict(intent, instance=instance):
                     deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                 expected = {key: intent[key] for key in (*runtime._ENROLLMENT_PINS, "config_digest")}
-                health = _read_supervisor_health(runtime, expected, executable, owner)
+                health = raw_health = None
                 accepted_health = runtime._OBSERVED_CHROME_HEALTH
                 if "project_issue_config" in current:
                     accepted_health |= {"CHROME_OBSERVATION_HOLD"}
-                if (health is None or health.get("mode") != runtime._OPERATIONAL_TICK_V1
-                        or health["health"] not in accepted_health):
-                    deny("SUPERVISOR_ACTIVE_UNVERIFIED")
 
                 def validate_live(run, raw):
+                    # Only the existing synchronous publication calls this closure,
+                    # inside its held Supervisor tick slot. The incumbent cannot
+                    # publish a fresh heartbeat while that slot is occupied.
+                    nonlocal health, raw_health
                     if (read("Run") != raw or read("StartPending") is not None or read("UpgradePending") is not None
                             or task() != instance or runtime._supervisor_owner_session() != (owner, desktop)
                             or (run["source_sha"], run["source_digest"], run["config"], run["session"], run["sid"],
                                 run["desktop"]) != (sha, source, str(config), owner[1], owner[2], desktop)
-                            or "comment" not in run or not prove_process(run, instance, health["pid"])):
+                            or "comment" not in run):
                         deny("SUPERVISOR_ACTIVE_UNVERIFIED")
-                    latest = _read_supervisor_health(runtime, expected, executable, owner)
-                    if not _supervisor_upgrade_health_matches(health, latest, identity_only=True):
-                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                    if health is None:
+                        latest, _ = _read_project_supervisor_health(runtime, expected, executable, owner, None)
+                        exact_raw = read("Health")
+                        if (latest is None or latest.get("mode") != runtime._OPERATIONAL_TICK_V1
+                                or latest["health"] not in accepted_health
+                                or _parse_supervisor_health(runtime, exact_raw) != latest):
+                            deny("SUPERVISOR_ACTIVE_UNVERIFIED")
+                        health, raw_health = latest, exact_raw
+                    else:
+                        # Age is not current liveness while the tick is fenced.
+                        # Require the entire original record and re-prove the
+                        # actual process birth and receiver mutex; never refresh it.
+                        latest = _read_supervisor_health(runtime, expected, executable, owner, require_fresh=False)
+                        if latest != health or read("Health") != raw_health:
+                            deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                     if _persistent_clean_source(acquisition, sha, pin_runtime=True) != source:
                         deny("SOURCE_CUSTODY_UNVERIFIED")
                     if resolve_config()[0] != config:
                         deny("LOCAL_CONFIG_CHANGED")
+                    if (not prove_process(run, instance, health["pid"])
+                            or runtime._supervisor_process(health["pid"], executable, owner) != health["created"]
+                            or runtime._supervisor_owner_session() != (owner, desktop)
+                            or read("Run") != raw or read("Health") != raw_health
+                            or read("StartPending") is not None or read("UpgradePending") is not None
+                            or _probe_supervisor_mutex(runtime) != "MUTEX_ACTIVE"):
+                        deny("SUPERVISOR_ACTIVE_UNVERIFIED")
 
                 return _publish_project_issue_config(runtime, root, owner, config, params, issue_proof, approved,
                                                      fresh=fresh, run=current, raw_run=live_run,

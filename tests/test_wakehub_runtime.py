@@ -22493,9 +22493,9 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                     native.setattr(hostops,"_parse_supervisor_intent",lambda raw,**_:json.loads(raw))
                     native.setattr(hostops,"_cdp_9444_config_pin",lambda _:observed_state["config"])
                     native.setattr(hostops,"_wake_a03_triad_launch_clear",lambda *_:observed_state["launch_clear"])
-                    native.setattr(hostops,"_wake_supervisor_observation",lambda *_:dict(
-                        status="OBSERVED",task="TASK_INSTANCE_MATCH",
-                        health="HEALTH_MATCH_LIVE" if observed_state["healthy"] else "UNVERIFIED"))
+                    def validate_supervisor():
+                        if not observed_state["healthy"]:
+                            hostops.deny("SUPERVISOR_ACTIVE_UNVERIFIED")
                     native.setattr(r,"_a03_owner_room_journal_anchor",lambda _:observed_state["anchor"])
                     native.setattr(r,"_revalidate_owned",lambda *_:None)
                     identity,owner_browser=object(),object()
@@ -22547,7 +22547,8 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                     history_before=logical_history()
                     config_before=r.digest(runtime.raw)
                     def publish(**changes):
-                        args=dict(selector=publisher_selector,approval_sha256="8"*64,approval_comment_id=2000)
+                        args=dict(selector=publisher_selector,approval_sha256="8"*64,approval_comment_id=2000,
+                                  validate_supervisor=validate_supervisor)
                         args.update(changes)
                         return hostops._a03_lost_recovery_from_protected_run(
                             r,runtime,a10_sha,publisher_run,**args)
