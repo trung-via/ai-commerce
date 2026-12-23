@@ -20972,6 +20972,35 @@ def test_gha02_existing_discovery_admission_counts(project_workflow_completion_i
         assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (expected,)
 
 
+@pytest.mark.parametrize("mode, expected", [
+    ("scheduled_success", "RECORD_ONLY"), ("failure", "DECISION_NEEDED"),
+    ("manual", "DECISION_NEEDED"), ("push", "DECISION_NEEDED"),
+    ("wrong_id", "DECISION_NEEDED"), ("wrong_path", "DECISION_NEEDED"),
+    ("wrong_title", "DECISION_NEEDED"), ("wrong_branch", "DECISION_NEEDED"),
+])
+def test_scheduled_skipped_cleanup_only_records_exact_success(project_workflow_completion_ingress, mode, expected):
+    f = project_workflow_completion_ingress
+    row = _workflow_completion_run(51201450459,
+        workflow_id=405242958 if mode == "wrong_id" else 405242957,
+        path=".github/workflows/unknown.yml" if mode == "wrong_path" else ".github/workflows/actions-skipped-cleanup.yml",
+        event={"manual": "workflow_dispatch", "push": "push"}.get(mode, "schedule"),
+        conclusion="failure" if mode == "failure" else "success",
+        display_title="Unrelated" if mode == "wrong_title" else "Verified skipped-run cleanup")
+    row["head_branch"] = "other" if mode == "wrong_branch" else "main"
+    f.add_run(row)
+    for _ in range(3):
+        f.tick()
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        demands = [json.loads(value) for value, in db.execute("SELECT contract FROM decision_demands")]
+        assert len(demands) == 1 and demands[0]["classification"] == expected
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+    if expected == "DECISION_NEEDED":
+        assert f.deliver_next()[2].status == "UI_TURN_OBSERVED"
+    with closing(sqlite3.connect(f.runtime.journal.path)) as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone()
+        assert (db.execute("SELECT count(*) FROM project_wakes").fetchone()[0] if exists else 0) == int(expected == "DECISION_NEEDED")
+
+
 @pytest.mark.parametrize("state", ["CLEARED", "UNKNOWN", "UI_ONLY"])
 def test_gha02_original_ci_not_hidden_by_nonlive_gate(project_workflow_completion_ingress, state):
     f = project_workflow_completion_ingress
@@ -24303,6 +24332,12 @@ def _install_fake_exact_dot_driver(monkeypatch, *, browser, ctx_id, dot_url, sta
         async def prove_user(self, doc, refs):
             self._check(doc)
             assert refs == self.prior
+            if getattr(self.page, "late_original_only", False):
+                if not self.read_only:
+                    raise ValueError("CDP_SESSION_UNAVAILABLE")
+                self.page.original_read_samples = getattr(self.page, "original_read_samples", 0) + 1
+                return (f"dot-ref-{self.page.idx}" if self.page.late_original_only == "stable"
+                        else f"dot-ref-{self.page.idx}-{self.page.original_read_samples}")
             return self.page.evaluate(r.cdp_doorbell._DOT_PROVE, self._args(priorRefs=refs))
 
         async def _sample(self, doc, *, user_ref, request_sha, reservation_id, a03_max=None):
@@ -24368,8 +24403,15 @@ def _install_fake_exact_dot_driver(monkeypatch, *, browser, ctx_id, dot_url, sta
             driver._check(driver.doc)
             yield driver, driver.doc
 
+    async def _inspect_existing_room(*, url, generation, revalidate, **options):
+        assert revalidate() == generation and url == dot_url
+        state["room_reads"] = state.get("room_reads", 0) + 1
+        return ("DRAFT_PRESENT" if any(getattr(p, "has_draft", False) for p in ctx.pages
+                                       if p.url == url) else "READY")
+
     monkeypatch.setattr(exact, "open_native_dot_driver", _open_exact)
     monkeypatch.setattr(exact, "open_original_dot_readback", _open_original)
+    monkeypatch.setattr(exact, "inspect_existing_dot_room", _inspect_existing_room)
 
 
 def _make_dot_a10_cdp_inventory(monkeypatch, *, selection, dot_url, decision_responder, pulse_responder=None):
@@ -26574,7 +26616,9 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
 
                 def click(self, *, timeout):
                     self_page.clicked = True
-                    if mode[0] == "click-timeout":
+                    if mode[0] in ("click-timeout", "click-timeout-late", "click-timeout-unstable"):
+                        if mode[0] != "click-timeout":
+                            self_page.late_original_only = "stable" if mode[0] == "click-timeout-late" else "unstable"
                         raise TimeoutError("ambiguous click timeout")
 
             self_page = self
@@ -26778,7 +26822,20 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
 
     # 4b. Same-ID navigation to a foreign document before cleanup must NOT close the foreign document!
     d2_nav = admit_wf_run(7013)
+    # Native incident row1158 -> row1159: a distinct generic demand may not
+    # create another reservation or tab while the original room has a draft.
+    unknown_tab.has_draft = True
     mode[0] = "nav-before-close"
+    count_before = len(created)
+    held = r._run_project_wake(make_chrome(), owned_health)
+    assert (held.status, held.code) == ("HOLD", "DRAFT_PRESENT")
+    assert len(created) == count_before
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d2_nav.decision_id,)).fetchone() is None
+        assert db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (d2.decision_id,)).fetchone() == (raw_d2,)
+    # Room becomes positively available; the independent demand may now open.
+    # This is not a retry, claim of no effect, or mutation of the old row.
+    unknown_tab.has_draft = False
 
     def navigate_owned_during_post_click_wait(seconds):
         if seconds >= 10 and created and created[-1].clicked:
@@ -26817,6 +26874,26 @@ def test_dot_target_hold_leaves_unreserved_allows_independent_a10_and_freezes_po
     assert set(closed_targets) == ({tab.target_id for tab in created}
                                    - {draft_tab.target_id, blocked_tab.target_id, foreign_tab.target_id, unknown_tab.target_id})
     r._verify_project_journal(r._read_runtime_config(cfg_path, i["root"]), frozen_send_custody=lambda: True)
+
+    # A broken click connection must never be reused to infer delivery. One
+    # new exact-original read-only session can settle a lost ACK, never resend.
+    for run_id, click_mode, expected_status in ((7017, "click-timeout-late", "UI_TURN_OBSERVED"),
+                                               (7018, "click-timeout-unstable", "UNKNOWN_EFFECT")):
+        late = admit_wf_run(run_id)
+        mode[0] = click_mode
+        previous_created = len(created)
+        result = r._run_project_wake(make_chrome(), owned_health)
+        assert result.status == expected_status
+        assert len(created) == previous_created + 1
+        original_page = created[-1]
+        assert original_page.clicked and original_page.original_read_samples == 2
+        assert original_page.target_id not in closed_targets
+        with closing(sqlite3.connect(journal_path)) as db:
+            record, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (late.decision_id,)).fetchone()
+        observed = r._ProjectReservation.read(record, None)
+        assert observed.phase == ("UI_TURN_OBSERVED" if expected_status == "UI_TURN_OBSERVED" else "SEND_RESERVED")
+        assert observed.turn_ref == (f"dot-ref-{original_page.idx}" if expected_status == "UI_TURN_OBSERVED" else None)
+        assert r._run_project_wake(make_chrome(), owned_health).code == "PROJECT_DECISION_WAITING"
 
     # Reproduce #2583: a history row mounts between preflight and staging.
     inv_demand = admit_wf_run(7014)
@@ -27259,6 +27336,30 @@ def test_a10_m00_dot_research_return_full_acceptance_and_rejections(flat05, tmp_
     register_pulse("pulse-while-a10-pending")
     pulse2 = r._run_project_wake(make_chrome(), owned_health)
     assert pulse2.status == "BRAIN_CORRELATED" and pulse2.evidence_type == r._PULSE_WAIT_BRAIN_EVIDENCE
+
+    # A held generic same-room draft must not starve an independent PULSE route.
+    retained_generic = admit_generic_dot(8802)
+    cdp_state["prove_override"] = lambda page, args: False
+    try:
+        unknown = r._run_project_wake(make_chrome(), owned_health)
+    finally:
+        cdp_state["prove_override"] = None
+    assert unknown.status == "UNKNOWN_EFFECT"
+    retained_tab = cdp_state["pages"][-1]
+    retained_tab.has_draft = True
+    next_generic = admit_generic_dot(8803)
+    register_pulse("pulse-while-generic-room-held")
+    with closing(sqlite3.connect(journal_path)) as db:
+        old_generic_raw, = db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (retained_generic.decision_id,)).fetchone()
+    count_before = len(cdp_state["dot_visits"])
+    independent = r._run_project_wake(make_chrome(), owned_health)
+    assert independent.status == "BRAIN_CORRELATED" and independent.evidence_type == r._PULSE_WAIT_BRAIN_EVIDENCE
+    assert len(cdp_state["dot_visits"]) == count_before
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (next_generic.decision_id,)).fetchone() is None
+        assert db.execute("SELECT record FROM project_wakes WHERE decision_id=?", (retained_generic.decision_id,)).fetchone() == (old_generic_raw,)
+    retained_tab.has_draft = False
+    assert r._run_project_wake(make_chrome(), owned_health).status == "UI_TURN_OBSERVED"
 
     # Now Mark D completes >45s later -> read-only reconcile commits SELECT + real A03, closes ONLY slow_tab!
     plan[real01_job] = "SELECT"
