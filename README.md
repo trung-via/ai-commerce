@@ -5,14 +5,28 @@
 AI Commerce is an independent product and engineering repository. It is **not** Python Agent, AIOS-Renew, a submodule of either, or an inherited task/execution system.
 
 
-## Current engineering/CI policy — 2026-11-03
+## Current status — 2026-12-23 (ICT)
+
+Source baseline: `main@2af6840754bad014b67714a045a2e079fd9cacf9`. [Living project state](docs/engineering/PROJECT_STATE.md) records the current disposition and evidence boundaries. Source acceptance, native operation, and commercial outcome are separate.
+
+| Area | Observed state |
+|---|---|
+| Engineering | EF01/EF02 implemented; Windows-only source CI and protected exact-head Brain review. WakeHub compact V2/source fixes and native Supervisor operation are evidenced separately; generic Wake delivery is not A03 acceptance. |
+| A10–A03 REAL-01 | A1 stopped by the Human-approved hard circuit breaker; original M00 remains `SEND_RESERVED/UNKNOWN`, not replayed. A2 owner-local R2/R3 validation passed with `OWNER_DIRECT_IMPORT` / `OWNER_ASSUMPTION`, not native `BRAIN_WITNESSED` or market research PASS. [#2709](https://github.com/trung-via/ai-commerce/issues/2709#issuecomment-7986812919). |
+| A04 source consumer | [WS-2 / PR #2748](https://github.com/trung-via/ai-commerce/pull/2748) adds a separate verified read-only consumer for genuine witnessed Brain packages; strict legacy CLI unchanged. This is source readiness, not actual REAL-01 native A04 readiness or execution. |
+| Media and distribution | Earlier offline A06 render and A08 assisted-distribution evidence is retained below. No new generated media, provider publication, audience, settlement or live product E2E PASS is established by these December checkpoints. |
+| Training | Legacy HT-PILOT-REAL-01 archived as reference (Training OFF, 0/2 actual grade receipts). Foundation-First TF01/TF02 research proceeds separately; no completed real benchmark yet. [#2746](https://github.com/trung-via/ai-commerce/issues/2746). |
+
+Human mandate [#2741](https://github.com/trung-via/ai-commerce/issues/2741): WS-2 source consumer merged; WS-3 documentation/hygiene next, then WS-4 simplification and product-core focus. No additional A1 WakeHub/HostOps repair or recovery, no replay, no implied provider permission. The dated October/November sections below are historical evidence, not current capability claims.
+
+## Engineering/CI policy — effective 2026-11-03
 
 **Windows-only (effective in `main` after [PR #300](https://github.com/trung-via/ai-commerce/pull/300)).** GitHub-hosted Windows is used for Python/Node/MT-01 source tests and lightweight coordination. The Windows self-hosted runner remains the authoritative environment for EF02 executor, HostOps, Chrome CDP/Wake and live 12-worker verification. The trusted Brain PASS merge gate checks current Windows CI and exact-HEAD evidence; Ubuntu CI is no longer a required gate.
 
 **Historical evidence notice:** Earlier reports below may mention Ubuntu/Linux runs, old two-OS test counts, or incomplete milestones. Those statements are dated receipts, **not current CI requirements or live status**. Refer to current GitHub PRs, Actions and `docs/engineering/PROJECT_STATE.md` for latest evidence.
 
 
-## Current Creative Factory status — 2026-10-29
+## Historical Creative Factory milestone — 2026-10-29
 
 **A06/E01 and milestone M1: VERIFIED FOR OFFLINE SCOPE.** [PR #71](https://github.com/trung-via/ai-commerce/pull/71) was merged into `main` at `377d3357`. [CI #40819125799](https://github.com/trung-via/ai-commerce/actions/runs/40819125799) verified the final code candidate: **Windows 859 passed; Ubuntu 858 passed, 1 skipped**. Both systems produced a playable H.264/yuv420p MP4 and uploaded complete E01 packages, including verified asset/order/scene/composition/render provenance and FFmpeg full decode.
 
@@ -25,7 +39,7 @@ python -m ai_commerce creative-e2e verify --run .\.local\e01 --full-decode
 The accepted E01 path renders supplied local PNG/JPEG/WebP **still images**, not generated text-to-video; `generation_performed=false` and `publication_status=NOT_ATTEMPTED`. No social publishing, paid model, platform account or commercial outcome is implied. [A06 engineering evidence](docs/engineering/A06_E01_IMPLEMENTATION_REPORT.md).
 
 
-**A03/A04 offline MVP evidence (2026-10-29):** The EF02 dependency integration candidate passed the final EF01 registered `project-tests` run (**365 passed, exit 0**) on Windows, after an earlier intra-executor run recorded 16 Git/PowerShell process-start failures already present in its baseline. See the [integration report](docs/engineering/A03_A04_INTEGRATION_REPORT.md) and [EF02 run #40735271832](https://github.com/trung-via/ai-commerce/actions/runs/40735271832). This paragraph is a historical A03/A04-only snapshot; current A06/M1 verification is recorded above.
+**A03/A04 offline MVP evidence (2026-10-29):** The EF02 dependency integration candidate passed the final EF01 registered `project-tests` run (**365 passed, exit 0**) on Windows, after an earlier intra-executor run recorded 16 Git/PowerShell process-start failures already present in its baseline. See the [integration report](docs/engineering/A03_A04_INTEGRATION_REPORT.md) and [EF02 run #40735271832](https://github.com/trung-via/ai-commerce/actions/runs/40735271832). This paragraph is a historical A03/A04-only snapshot; October A06/M1 offline verification is recorded above.
 
 ## Foundation
 
@@ -104,11 +118,11 @@ Focused regression in the Codex sub-session: **242 passed, 2 skipped**; its full
 
 This implementation originated as a scoped candidate and is promoted through a separate Pull Request. The handoff is readable through existing contracts/loaders; it does not implement A05 or establish that a mock asset realizes the concept. No network/model credentials, external media generation or publishing are used. **This is a historical A03/A04-only snapshot; see the current A06/M1 evidence above.** See the [exact evidence, commands and limitations](docs/engineering/A03_A04_INTEGRATION_REPORT.md).
 
-## Status and repository hygiene
+## Governance and repository hygiene
 
 - Governance v0.3: explicitly approved by Human in the conversation of **2026-10-27**. Original document headers retain the earlier DRAFT label for provenance; this adoption record supersedes those labels with respect to internal governance once initial commit is made.
 - Blueprint v1.2: approved as the initial architecture reference, **not** as proof that publishing access, commissions, compliance or end-to-end code already exist.
-- Roadmap A and Work Tree are canonical planning; **A01 bootstrap source is now implemented and locally verified**. EF01 manual local engineering CLI is implemented and live verified for scope; no EF02 remote dispatch, product automation, publishing authorization or GitHub Actions are enabled.
+- Roadmap A and Work Tree are canonical planning; **A01 bootstrap source is now implemented and locally verified**. EF01 and EF02 are implemented with bounded live engineering evidence; see the December status above. Engineering dispatch/CI does not authorize product automation or publishing.
 - No copied Python Agent / AIOS secrets, code, workflows or lifecycle were imported.
 - Review the [open-evidence record](docs/research/DECISION_REGISTER_AS_RESEARCH_2026-10-27.md) before making live capability claims. Its old proposal statuses are historic research, not current repository activation status.
 
@@ -122,19 +136,19 @@ docs/blueprint/     # Blueprint v1.2 and visual reference
 docs/governance/    # Human adoption and governance changelog
 docs/research/      # Independent audit and open evidence
 contracts/          # Draft JSON contract schemas
-src/ai_commerce/    # Implemented A01 foundation-only Python package
-tests/              # A01 targeted tests
-docs/engineering/   # A01 project state, ADR and implementation evidence
+src/ai_commerce/    # Product, engineering, orchestration and runtime source
+tests/              # Component and integration tests
+docs/engineering/   # Project state, ADRs and implementation evidence
 work_items/         # Work item execution status records
 ```
 
 Initial setup from this package: run `./BOOTSTRAP_GITHUB.ps1` in PowerShell from the extracted directory (requires authenticated `gh` and `git`).
 
-## EF01 manual dual-executor core (Windows live verified for scope)
+## EF01 manual dual-executor core — historical acceptance evidence
 
 `src/ai_commerce/engineering/` provides a manual entrypoint: `python -m ai_commerce.engineering --help`. Human explicitly chooses the executor (`codex` or `antigravity`), exact model/effort, work/attempt, instruction file, targeted verification argv and allowed paths. Both adapters produce the same `AI_COMMERCE_ENGINEERING_RESULT`. No automatic switching, commit, push or EF02 remote wake. Full diagnostics are written only to the selected local output folder; token/cost values stay UNKNOWN unless provider-observed. **12/12 local synthetic-CLI tests PASS, plus separate Windows live attempts `codex-002` and `agy-002` both `BUILD_VERIFIED_FOR_SCOPE` / `EF01_EXIT=0`, based on Human-supplied screenshots.** See [EF01 evidence](docs/engineering/EF01_IMPLEMENTATION_REPORT.md) and [work item](work_items/EF01-DUAL-EXECUTOR-001.json).
 
-Windows live EF01 conformance (one explicit provider per invocation): [PowerShell helper](scripts/EF01-Windows-Live-Conformance.ps1). Source tests cover UTF-8 BOM inputs from Windows PowerShell; 12/12 synthetic local tests passed. Both selected provider CLI routes ran successfully on Windows for the bounded EF01 acceptance task; underlying local logs/diff remain on that machine, and EF02 remains pending.
+Windows live EF01 conformance (one explicit provider per invocation): [PowerShell helper](scripts/EF01-Windows-Live-Conformance.ps1). Source tests cover UTF-8 BOM inputs from Windows PowerShell; 12/12 synthetic local tests passed. Both selected provider CLI routes ran successfully on Windows for the bounded EF01 acceptance task; underlying local logs/diff remain on that machine, while the separately tracked EF02 lane was subsequently implemented.
 
 ## EF02 Multi-Action — historic pre-activation planning snapshot (2026-10-28)
 
@@ -150,4 +164,4 @@ Independent remote engineering implementation is in src/ai_commerce/remote/ with
 
 ## A08 Assisted Distribution & Receipts — verified offline (2026-10-29)
 
-[PR #78](https://github.com/trung-via/ai-commerce/pull/78) added offline E01-bound export, manual handoff and append-only user-supplied publication evidence journal (`main@8d02bd15613220c06bcfb67225622674d70b3ffc`). CLI commands: `python -m ai_commerce distribution export|inspect|handoff|event|status --help`. [A08 CI](https://github.com/trung-via/ai-commerce/actions/runs/40831199268) passed 60 affected tests per OS; [A06 full regression](https://github.com/trung-via/ai-commerce/actions/runs/40831199309) passed 907 Windows tests, 906 Ubuntu tests (1 skipped). This closes A08/D02-D04 and M2 for **offline assisted** scope only; neither provider posting nor public visibility has been established. A09 audience observation remains planned.
+[PR #78](https://github.com/trung-via/ai-commerce/pull/78) added offline E01-bound export, manual handoff and append-only user-supplied publication evidence journal (`main@8d02bd15613220c06bcfb67225622674d70b3ffc`). CLI commands: `python -m ai_commerce distribution export|inspect|handoff|event|status --help`. [A08 CI](https://github.com/trung-via/ai-commerce/actions/runs/40831199268) passed 60 affected tests per OS; [A06 full regression](https://github.com/trung-via/ai-commerce/actions/runs/40831199309) passed 907 Windows tests, 906 Ubuntu tests (1 skipped). This closes A08/D02-D04 and M2 for **offline assisted** scope only; neither provider posting nor public visibility has been established. A09 live audience observation was not established by this October receipt.
