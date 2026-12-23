@@ -48,7 +48,8 @@ def _write_read(store, kind, payload):
 def _checked_read(store, kind, payload):
     """Recompute identity and read existing bytes; never repair or write."""
     digest = bytes_digest(canonical_bytes(payload))
-    require(store._read(kind, digest) == payload, "A03_BRAIN_ARTIFACT_READBACK_MISMATCH")
+    from ai_commerce.media.generation import _read_brain_sidecar
+    require(_read_brain_sidecar(store, kind, digest) == payload, "A03_BRAIN_ARTIFACT_READBACK_MISMATCH")
     return digest
 
 
@@ -70,9 +71,15 @@ def _identity(account_id: str | None, room_anchor_sha256: str | None) -> tuple[s
     return "A03BrainTurnObservation.v1", "account_sha256", bytes_digest(account_id.encode("utf-8"))
 
 
-def _resume(store, task, expected, observation_sha, custody, identity, *, persist=_write_read):
+def _resume(store, task, expected, observation_sha, custody, identity, *, persist=_write_read,
+            read_only=False):
     schema, identity_key, identity_sha = identity
-    doc = exact_fields(store._read("brain-turn-observations", observation_sha), {
+    if read_only:
+        from ai_commerce.media.generation import _read_brain_sidecar
+        observation = _read_brain_sidecar(store, "brain-turn-observations", observation_sha)
+    else:
+        observation = store._read("brain-turn-observations", observation_sha)
+    doc = exact_fields(observation, {
         "schema_version", "request_sha256", "reservation_id", "correlation_id",
         "raw_response_utf8", "response_sha256", "document", "observed_document",
         "user_turn_ref", "assistant_turn_ref", "destination_sha256", "payload_sha256", identity_key,
@@ -84,6 +91,7 @@ def _resume(store, task, expected, observation_sha, custody, identity, *, persis
             and tuple(doc[k] for k in ("payload_sha256", "destination_sha256",
                                        "document", "user_turn_ref")) == custody,
             "A03_BRAIN_OBSERVATION_MISMATCH")
+    require(type(doc["raw_response_utf8"]) is str, "A03_BRAIN_OBSERVATION_MISMATCH")
     raw = doc["raw_response_utf8"].encode("utf-8")
     require(bytes_digest(raw) == doc["response_sha256"], "A03_BRAIN_OBSERVATION_MISMATCH")
     inputs = _keys(task, expected)
@@ -183,45 +191,79 @@ def resume_a03_brain_turn(
             "A03_BRAIN_RESERVED_TURN_REQUIRED")
     path = store._path("brain-turn-by-request", task.request_sha256)
     from ai_commerce.creative._validation import read_json
-    raw = store._read_file_bytes(path)
-    ref = exact_fields(read_json(raw.decode("utf-8")), {"reservation_id", "observation_sha256"})
-    require(canonical_bytes(ref) == raw and ref["reservation_id"] == expected.reservation_id
+    if _read_only:
+        from ai_commerce.media.generation import _read_brain_sidecar
+        ref = _read_brain_sidecar(store, "brain-turn-by-request", task.request_sha256, content_addressed=False)
+    else:
+        raw = store._read_file_bytes(path)
+        ref = read_json(raw.decode("utf-8"))
+        require(canonical_bytes(ref) == raw, "A03_BRAIN_OBSERVATION_MISMATCH")
+    ref = exact_fields(ref, {"reservation_id", "observation_sha256"})
+    require(ref["reservation_id"] == expected.reservation_id
             and ref["observation_sha256"] == observation_sha256,
             "A03_BRAIN_OBSERVATION_MISMATCH")
     custody = (payload_sha256, destination_sha256, document, user_turn_ref)
     return _resume(store, task, expected, observation_sha256, custody, identity,
-                   persist=_checked_read if _read_only else _write_read)
+                   persist=_checked_read if _read_only else _write_read, read_only=_read_only)
 
 
-def inspect_a04_brain_readiness(owner, a10_request_sha256, **frozen_custody):
-    """Pure W7 check of the actual aggregate package; no A04 invocation or authority.
-
-    The legacy A04 consumer still requires native CLI receipts. A valid Brain
-    package cannot satisfy those receipts and is not falsely marked A04-ready.
-    """
+def _inspect_a04_brain_readiness(owner, a10_request_sha256, **frozen_custody):
+    """Verify the witnessed package and independent A04 source-only consumer."""
+    from ai_commerce.media.generation import accept_a03_brain_production_package
     from .contracts import OrchestrationError
 
     try:
         result = resume_a03_brain_turn(owner, a10_request_sha256, _read_only=True, **frozen_custody)
-    except (FileNotFoundError, CreativeValidationError, OrchestrationError, UnicodeError):
-        return "HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OrchestrationError):
+        return "HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", None, None
     if result.status != "R2_R3_BRAIN_OUTPUT_VERIFIED":
-        return "HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", result
-    return "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED", result
+        return "HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", result, None
+    try:
+        store, task = _store(owner, a10_request_sha256)
+        expected = frozen_custody["expected"]
+        receipt = accept_a03_brain_production_package(
+            creative_store_root=store.creative.root,
+            **_keys(task, expected),
+            intake_receipt_sha256=task.intake_receipt_sha256,
+            selection_provenance=task.selection_provenance,
+            observation_sha256=result.observation_sha256,
+            r2_sha256=result.r2_sha256, r3_sha256=result.r3_sha256,
+            package_sha256=result.package_sha256,
+            **{k: frozen_custody[k] for k in ("payload_sha256", "destination_sha256",
+                                             "document", "user_turn_ref")},
+            account_id=frozen_custody.get("account_id"),
+            room_anchor_sha256=frozen_custody.get("room_anchor_sha256"),
+            receipt_dir=None,
+        )
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OrchestrationError):
+        return "HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", result, None
+    return "A04_BRAIN_AGGREGATE_READINESS_VERIFIED", result, receipt
+
+
+def inspect_a04_brain_readiness(owner, a10_request_sha256, **frozen_custody):
+    """Pure W7 source-consumer check; no A04 execution, authority or writes."""
+    status, result, _ = _inspect_a04_brain_readiness(owner, a10_request_sha256, **frozen_custody)
+    return status, result
 
 
 def record_a04_brain_readiness(owner, a10_request_sha256, result: A03BrainOwnerReadback, **frozen_custody):
-    """Record the read-only verifier's status in A03's existing sidecar store only."""
-    status, checked = inspect_a04_brain_readiness(owner, a10_request_sha256, **frozen_custody)
-    require(status == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED" and checked == result,
+    """Record the verified read-only handoff in A03's existing sidecar store only."""
+    from ai_commerce.media.generation import A04_BRAIN_AGGREGATE_CONSUMER_ID
+
+    status, checked, receipt = _inspect_a04_brain_readiness(owner, a10_request_sha256, **frozen_custody)
+    require(status == "A04_BRAIN_AGGREGATE_READINESS_VERIFIED" and checked == result and receipt is not None,
             "A03_BRAIN_PACKAGE_READBACK_REQUIRED")
     store, task = _store(owner, a10_request_sha256)
     provenance = ({"selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED"}
                   if task.selection_provenance == "OWNER_ASSUMPTION" else {})
+    require(task.request_sha256 == receipt.request_sha256
+            and task.selection_provenance == receipt.selection_provenance,
+            "A03_BRAIN_PACKAGE_READBACK_REQUIRED")
     digest = _write_read(store, "brain-a04-readiness", {
         "schema_version": "A03BrainA04Readiness.v1", "request_sha256": task.request_sha256, **provenance,
         "observation_sha256": result.observation_sha256, "r2_sha256": result.r2_sha256,
         "r3_sha256": result.r3_sha256, "package_sha256": result.package_sha256,
-        "status": status, "a04_invoked": False,
+        "status": status, "a04_invoked": False, "media_execution": "NOT_ATTEMPTED",
+        "consumer_id": A04_BRAIN_AGGREGATE_CONSUMER_ID, "a04_handoff_receipt_id": receipt.receipt_id,
     })
     return replace(result, a04_readiness=status, a04_readiness_sha256=digest)

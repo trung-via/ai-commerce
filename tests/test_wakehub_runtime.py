@@ -22170,7 +22170,7 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
             assert actual.phase == "UI_TURN_OBSERVED" and actual.turn_ref == "fixture-user"
             assert out.observation_sha256 == actual.a03_observation_sha256
             assert out.status == "R2_R3_BRAIN_OUTPUT_VERIFIED"
-            assert out.a04_readiness == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED"
+            assert out.a04_readiness == "A04_BRAIN_AGGREGATE_READINESS_VERIFIED"
             assert (out.selection_provenance == "OWNER_ASSUMPTION") is assumed
             store = CreativeSidecarStore(CreativeStore(prod / "creative"))
             for name, digest in (("brain-r2-results", out.r2_sha256), ("brain-r3-results", out.r3_sha256),
@@ -22758,7 +22758,7 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                 package = r._settle_project_a03_brain_turn(txn, runtime, new_packet, current,
                                                           observation=witness, revalidate_room=lambda: None)
                 assert package.status == "R2_R3_BRAIN_OUTPUT_VERIFIED"
-                assert package.a04_readiness == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED"
+                assert package.a04_readiness == "A04_BRAIN_AGGREGATE_READINESS_VERIFIED"
                 assert r._read_pinned_a03_turn(txn, new_packet).phase == "UI_TURN_OBSERVED"
                 # A later Human clear remains authoritative, even with the old binding.
                 txn.write_standing_cursor(cursor, clear_approval=1004)
@@ -23211,7 +23211,7 @@ def test_a03_supervisor_owned_dot_send_and_read_only_resume(flat05, monkeypatch,
         assert len(list((store.root / "brain-production-packages").glob("*.json"))) == 1
         receipts = list((store.root / "brain-a04-readiness").glob("*.json"))
         assert len(receipts) == 1
-        assert json.loads(receipts[0].read_bytes())["status"] == "HOLD_A04_BRAIN_AGGREGATE_CONSUMER_UNREGISTERED"
+        assert json.loads(receipts[0].read_bytes())["status"] == "A04_BRAIN_AGGREGATE_READINESS_VERIFIED"
     else:
         if scenario == "lost_document":
             # Remove original tab. A04/A03 must never infer a ref from a different open document.

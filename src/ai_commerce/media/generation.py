@@ -554,3 +554,309 @@ def accept_creative_production_package(
         if load_a04_handoff_receipt(dest) != receipt:
             raise ValueError("A04_RECEIPT_PERSIST_MISMATCH")
     return receipt
+
+# Separate Brain aggregate source consumer. The legacy CLI consumer above
+# retains its authenticated process/model requirements; these receipts cannot
+# substitute for, or be accepted as, A04CreativeHandoffReceipt.v1.
+A04_BRAIN_AGGREGATE_CONSUMER_ID = "ai_commerce.media.generation:accept_a03_brain_production_package"
+A04_BRAIN_HANDOFF_RECEIPT_SCHEMA = "A04BrainAggregateHandoffReceipt.v1"
+_BRAIN_RECEIPT_ID = re.compile(r"a04brain-[0-9a-f]{64}")
+
+
+def _brain_receipt_identity(record: dict) -> str:
+    return "a04brain-" + sha256_bytes(canonical_bytes({
+        k: v for k, v in record.items() if k != "receipt_id"
+    }))
+
+
+@dataclass(frozen=True, kw_only=True)
+class A04BrainAggregateHandoffReceipt:
+    """Verified source handoff, not model, media, QA or external authority."""
+
+    receipt_id: str
+    request_sha256: str
+    intake_receipt_sha256: str
+    reservation_id: str
+    correlation_id: str
+    brief_id: str
+    brief_sha256: str
+    observation_sha256: str
+    response_sha256: str
+    r2_sha256: str
+    logical_r2_sha256: str
+    r3_sha256: str
+    logical_r3_sha256: str
+    package_sha256: str
+    selected_index: int
+    concept_id: str
+    concept_revision: int
+    concept_digest: str
+    scene_count: int
+    media_target_count: int
+    selection_provenance: str | None
+    consumer_id: str = A04_BRAIN_AGGREGATE_CONSUMER_ID
+    provenance_mode: str = "BRAIN_WITNESSED"
+    model: str = "UNKNOWN"
+    effort: str = "UNKNOWN"
+    skill_invocation_proof: str = "UNVERIFIED"
+    status: str = "SOURCE_HANDOFF_VERIFIED"
+    media_execution: str = "NOT_ATTEMPTED"
+    factual_status: str = "UNVERIFIED"
+    rights_status: str = "UNKNOWN"
+    semantic_approval: str = "NOT_ATTEMPTED"
+    qa_status: str = "UNVERIFIED"
+    pulse_execution: str = "NOT_ATTEMPTED"
+    schema_version: str = A04_BRAIN_HANDOFF_RECEIPT_SCHEMA
+
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            if isinstance(f.default, str) and getattr(self, f.name) != f.default:
+                raise ValueError("A04_BRAIN_RECEIPT_INVARIANT_INVALID")
+        if self.selection_provenance not in (None, "OWNER_ASSUMPTION"):
+            raise ValueError("A04_BRAIN_PROVENANCE_INVALID")
+        for name in ("request_sha256", "intake_receipt_sha256", "reservation_id",
+                     "brief_sha256", "observation_sha256", "response_sha256",
+                     "r2_sha256", "logical_r2_sha256", "r3_sha256",
+                     "logical_r3_sha256", "package_sha256", "concept_digest"):
+            _strict_digest(getattr(self, name), name)
+        _strict_text(self.correlation_id, "correlation_id")
+        _strict_text(self.brief_id, "brief_id")
+        if type(self.concept_id) is not str or not _CONCEPT_ID.fullmatch(self.concept_id):
+            raise ValueError("A04_BRAIN_CONCEPT_ID_INVALID")
+        _strict_int(self.selected_index, "selected_index", minimum=0)
+        if self.selected_index > 2 or type(self.concept_revision) is not int or self.concept_revision != 2:
+            raise ValueError("A04_BRAIN_SELECTION_INVALID")
+        _strict_int(self.scene_count, "scene_count")
+        _strict_int(self.media_target_count, "media_target_count")
+        if type(self.receipt_id) is not str or self.receipt_id != _brain_receipt_identity(self.to_dict()):
+            raise ValueError("A04_BRAIN_RECEIPT_ID_MISMATCH")
+
+    @classmethod
+    def create(cls, **kwargs) -> A04BrainAggregateHandoffReceipt:
+        if "receipt_id" in kwargs:
+            raise ValueError("receipt_id is derived deterministically")
+        body = {f.name: f.default for f in fields(cls) if isinstance(f.default, str)}
+        body.update(kwargs)
+        return cls(receipt_id=_brain_receipt_identity(body), **body)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @property
+    def digest(self) -> str:
+        return sha256_bytes(canonical_bytes(self.to_dict()))
+
+    @classmethod
+    def from_dict(cls, record: object) -> A04BrainAggregateHandoffReceipt:
+        if type(record) is not dict or set(record) != {f.name for f in fields(cls)}:
+            raise ValueError("A04_BRAIN_RECEIPT_FIELDS_INVALID")
+        return cls(**record)
+
+
+def a04_brain_handoff_receipt_path(receipt_dir: str | Path, receipt_id: str) -> Path:
+    if type(receipt_id) is not str or not _BRAIN_RECEIPT_ID.fullmatch(receipt_id):
+        raise ValueError("A04_BRAIN_RECEIPT_ID_INVALID")
+    return _safe_local_path(receipt_dir, "receipt_dir") / f"{receipt_id}.json"
+
+
+def _read_brain_file(path: Path, *, limit: int = _MAX_A03_RECORD_BYTES) -> bytes:
+    """Bounded regular-file read, checking path and opened-file identity."""
+    safe = _safe_local_path(path, "brain_artifact")
+    before = os.lstat(safe)
+    if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+        raise ValueError("A04_BRAIN_ARTIFACT_FILE_INVALID")
+    fd = os.open(safe, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError("A04_BRAIN_ARTIFACT_FILE_CHANGED")
+        raw = handle.read(limit + 1)
+        final = os.fstat(handle.fileno())
+        _safe_local_path(safe, "brain_artifact")
+        after = os.lstat(safe)
+        if (len(raw) > limit or not os.path.samestat(opened, after)
+                or any((x.st_size, x.st_mtime_ns) != (before.st_size, before.st_mtime_ns)
+                       for x in (opened, final, after)) or len(raw) != before.st_size):
+            raise ValueError("A04_BRAIN_ARTIFACT_FILE_CHANGED")
+    return raw
+
+
+def _read_brain_sidecar(store, kind: str, key: str, *, content_addressed: bool = True) -> dict:
+    """Read one of the original immutable A03 sidecars, never create/repair it."""
+    from ai_commerce.creative._validation import read_json
+    _strict_digest(key, "brain_artifact_key")
+    raw = _read_brain_file(store._path(kind, key))
+    if content_addressed and sha256_bytes(raw) != key:
+        raise ValueError("A04_BRAIN_ARTIFACT_DIGEST_MISMATCH")
+    parsed = read_json(raw.decode("utf-8"))
+    if type(parsed) is not dict or canonical_bytes(parsed) != raw:
+        raise ValueError("A04_BRAIN_ARTIFACT_BYTES_MISMATCH")
+    return parsed
+
+
+def load_a04_brain_handoff_receipt(path: str | Path) -> A04BrainAggregateHandoffReceipt:
+    from ai_commerce.creative._validation import read_json
+    safe = _safe_local_path(path, "receipt_path")
+    raw = _read_brain_file(safe, limit=131072)
+    result = A04BrainAggregateHandoffReceipt.from_dict(read_json(raw.decode("utf-8")))
+    if raw != canonical_bytes(result.to_dict()) or safe.name != f"{result.receipt_id}.json":
+        raise ValueError("A04_BRAIN_RECEIPT_BYTES_MISMATCH")
+    return result
+
+
+def _require_brain_record(actual: dict, wanted: dict, code: str) -> None:
+    if canonical_bytes(actual) != canonical_bytes(wanted):
+        raise ValueError(code)
+
+
+def _require_unexecuted_brain_package(package: dict) -> None:
+    if package.get("media") != "NOT_GENERATED" or package.get("media_qa") != "UNVERIFIED":
+        raise ValueError("A04_PREMATURE_CLAIM_REJECTED")
+    spec = package.get("spec")
+    if type(spec) is not dict:
+        raise ValueError("A04_BRAIN_PACKAGE_LINEAGE_MISMATCH")
+    for key, field_name, expected in (
+        ("media_targets", "generation_status", "NOT_GENERATED"),
+        ("qa_expectations", "verification_status", "UNVERIFIED"),
+        ("attributions", "rights_status", "UNKNOWN"),
+    ):
+        items = spec.get(key)
+        if type(items) is not list or any(type(item) is not dict for item in items):
+            raise ValueError("A04_BRAIN_PACKAGE_LINEAGE_MISMATCH")
+        if any(item.get(field_name) != expected for item in items):
+            raise ValueError("A04_PREMATURE_CLAIM_REJECTED")
+
+
+def accept_a03_brain_production_package(
+    *, creative_store_root: str | Path, request_sha256: str, reservation_id: str,
+    correlation_id: str, brief_id: str, brief_sha256: str, authorized_source_refs,
+    concept_count: int, intake_receipt_sha256: str, selection_provenance: str | None,
+    observation_sha256: str, r2_sha256: str, r3_sha256: str, package_sha256: str,
+    payload_sha256: str, destination_sha256: str, document: str, user_turn_ref: str,
+    account_id: str | None = None, room_anchor_sha256: str | None = None,
+    receipt_dir: str | Path | None = None,
+) -> A04BrainAggregateHandoffReceipt:
+    """Consume the protected owner's exact witnessed reservation and five sidecars.
+
+    All supplied pins must come from the existing independently pinned receiver
+    and committed intake, not the answer, a direct-import file or this consumer.
+    Source verification alone never grants generation or external effects.
+    """
+    from ai_commerce.creative._validation import read_json
+    from ai_commerce.creative.brain_aggregate import parse_aggregate_r2, parse_aggregate_r3
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+
+    for name, value in (("request_sha256", request_sha256), ("reservation_id", reservation_id),
+                        ("brief_sha256", brief_sha256), ("intake_receipt_sha256", intake_receipt_sha256),
+                        ("observation_sha256", observation_sha256), ("r2_sha256", r2_sha256),
+                        ("r3_sha256", r3_sha256), ("package_sha256", package_sha256),
+                        ("payload_sha256", payload_sha256), ("destination_sha256", destination_sha256),
+                        ("document", document)):
+        _strict_digest(value, name)
+    for name, value in (("correlation_id", correlation_id), ("brief_id", brief_id),
+                        ("user_turn_ref", user_turn_ref)):
+        _strict_text(value, name)
+    if selection_provenance not in (None, "OWNER_ASSUMPTION"):
+        raise ValueError("A04_BRAIN_PROVENANCE_INVALID")
+    if type(authorized_source_refs) not in (list, tuple) or (
+            selection_provenance == "OWNER_ASSUMPTION" and authorized_source_refs):
+        raise ValueError("A04_BRAIN_OWNER_ASSUMPTION_EVIDENCE_INVALID")
+    if room_anchor_sha256 is not None:
+        _strict_digest(room_anchor_sha256, "room_anchor_sha256")
+        if account_id is not None:
+            raise ValueError("A04_BRAIN_OBSERVATION_MISMATCH")
+        schema, identity = "A03BrainTurnObservation.v2", {"room_anchor_sha256": room_anchor_sha256}
+    else:
+        if type(account_id) is not str or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", account_id):
+            raise ValueError("A04_BRAIN_OBSERVATION_MISMATCH")
+        schema, identity = "A03BrainTurnObservation.v1", {"account_sha256": sha256_bytes(account_id.encode("utf-8"))}
+
+    store = CreativeSidecarStore(_safe_local_path(creative_store_root, "creative_store_root"))
+    ref = _read_brain_sidecar(store, "brain-turn-by-request", request_sha256, content_addressed=False)
+    obs = _read_brain_sidecar(store, "brain-turn-observations", observation_sha256)
+    r2_doc = _read_brain_sidecar(store, "brain-r2-results", r2_sha256)
+    pkg_doc = _read_brain_sidecar(store, "brain-production-packages", package_sha256)
+    r3_doc = _read_brain_sidecar(store, "brain-r3-results", r3_sha256)
+    _require_brain_record(ref, {"reservation_id": reservation_id, "observation_sha256": observation_sha256},
+                          "A04_BRAIN_OBSERVATION_MISMATCH")
+    if r2_doc.get("scope") != "BRAIN_WITNESSED":
+        raise ValueError("A04_BRAIN_PROVENANCE_INVALID")
+    _require_unexecuted_brain_package(pkg_doc)
+    if type(obs.get("raw_response_utf8")) is not str:
+        raise ValueError("A04_BRAIN_OBSERVATION_MISMATCH")
+    raw = obs["raw_response_utf8"].encode("utf-8")
+    response_sha = sha256_bytes(raw)
+    _strict_digest(obs.get("observed_document"), "observed_document")
+    _strict_text(obs.get("assistant_turn_ref"), "assistant_turn_ref")
+    if (obs["assistant_turn_ref"] == user_turn_ref or
+            (room_anchor_sha256 is not None and obs["observed_document"] != document)):
+        raise ValueError("A04_BRAIN_OBSERVATION_MISMATCH")
+    _require_brain_record(obs, {
+        "schema_version": schema, "request_sha256": request_sha256,
+        "reservation_id": reservation_id, "correlation_id": correlation_id,
+        "raw_response_utf8": obs["raw_response_utf8"], "response_sha256": response_sha,
+        "document": document, "observed_document": obs["observed_document"],
+        "user_turn_ref": user_turn_ref, "assistant_turn_ref": obs["assistant_turn_ref"],
+        "destination_sha256": destination_sha256, "payload_sha256": payload_sha256, **identity,
+    }, "A04_BRAIN_OBSERVATION_MISMATCH")
+
+    inputs = dict(request_sha256=request_sha256, reservation_id=reservation_id,
+                  correlation_id=correlation_id, brief_id=brief_id, brief_sha256=brief_sha256,
+                  authorized_source_refs=authorized_source_refs, concept_count=concept_count)
+    provenance = ({"selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED"}
+                  if selection_provenance == "OWNER_ASSUMPTION" else {})
+    r2 = parse_aggregate_r2(raw, **inputs)
+    if r2.outcome != "SELECTED" or r2.developed is None:
+        raise ValueError("A04_BRAIN_SELECTION_REQUIRED")
+    _require_brain_record(r2_doc, {
+        "schema_version": "A03BrainR2Readback.v1", **provenance,
+        "scope": "BRAIN_WITNESSED", "request_sha256": request_sha256,
+        "intake_receipt_sha256": intake_receipt_sha256,
+        "observation_sha256": observation_sha256, "response_sha256": r2.original_sha256,
+        "logical_r2_sha256": r2.r2_sha256, "selected_index": r2.selected_index,
+        "candidate_pins": [p.to_dict() for p in r2.candidates],
+        "developed_pin": r2.developed.to_dict(), "outcome": r2.outcome,
+        "skills_self_report": list(r2.skills_self_report), "skill_invocation_proof": "UNVERIFIED",
+        "model": "UNKNOWN", "effort": "UNKNOWN", "token_usage": None, "cost": None,
+    }, "A04_BRAIN_R2_LINEAGE_MISMATCH")
+
+    # Only after durable R2 byte verification, independently parse the same raw response.
+    wire = read_json(raw.decode("utf-8"))
+    raw_r3 = wire.get("r3")
+    if type(raw_r3) is dict:
+        _require_unexecuted_brain_package({"media": "NOT_GENERATED", "media_qa": "UNVERIFIED",
+                                           "spec": raw_r3.get("production_spec")})
+    package, selection, logical_r3_sha, evidence, hypotheses = parse_aggregate_r3(
+        raw, durable_r2_projection=r2, **inputs)
+    if selection_provenance == "OWNER_ASSUMPTION" and evidence:
+        raise ValueError("A04_BRAIN_OWNER_ASSUMPTION_EVIDENCE_INVALID")
+    _require_brain_record(pkg_doc, {
+        "schema_version": "A03BrainProductionPackage.v1", **provenance,
+        "request_sha256": request_sha256, "r2_receipt_sha256": r2_sha256,
+        "observation_sha256": observation_sha256, "selected_pin": selection.to_dict(),
+        "spec": package.to_dict(), "evidence_refs": list(evidence), "hypotheses": list(hypotheses),
+        "media": "NOT_GENERATED", "media_qa": "UNVERIFIED", "a04_readiness": "UNVERIFIED",
+    }, "A04_BRAIN_PACKAGE_LINEAGE_MISMATCH")
+    _require_brain_record(r3_doc, {
+        "schema_version": "A03BrainR3Readback.v1", **provenance,
+        "request_sha256": request_sha256, "observation_sha256": observation_sha256,
+        "r2_receipt_sha256": r2_sha256, "logical_r3_sha256": logical_r3_sha,
+        "package_sha256": package_sha256, "model": "UNKNOWN", "effort": "UNKNOWN",
+        "token_usage": None, "cost": None,
+    }, "A04_BRAIN_R3_LINEAGE_MISMATCH")
+    result = A04BrainAggregateHandoffReceipt.create(
+        request_sha256=request_sha256, intake_receipt_sha256=intake_receipt_sha256,
+        reservation_id=reservation_id, correlation_id=correlation_id, brief_id=brief_id,
+        brief_sha256=brief_sha256, observation_sha256=observation_sha256,
+        response_sha256=response_sha, r2_sha256=r2_sha256, logical_r2_sha256=r2.r2_sha256,
+        r3_sha256=r3_sha256, logical_r3_sha256=logical_r3_sha, package_sha256=package_sha256,
+        selected_index=r2.selected_index, concept_id=selection.concept_id,
+        concept_revision=selection.revision, concept_digest=selection.concept_digest,
+        scene_count=len(package.scenes), media_target_count=len(package.media_targets),
+        selection_provenance=selection_provenance)
+    if receipt_dir is not None:
+        path = a04_brain_handoff_receipt_path(receipt_dir, result.receipt_id)
+        _write_immutable_receipt(path, canonical_bytes(result.to_dict()))
+        if load_a04_brain_handoff_receipt(path) != result:
+            raise ValueError("A04_BRAIN_RECEIPT_BYTES_MISMATCH")
+    return result
