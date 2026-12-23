@@ -20534,6 +20534,30 @@ def test_bound_hostops_production_research_scope_and_receipt_validation():
         )
 
 
+def test_legacy_hostops_producer_scope_exact_baseline_membership():
+    """P2.1 dedupe preserves all original operation-specific reviewed pairs."""
+    snapshot = r._HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
+    configuration = r._HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS
+    generic = r._HOSTOPS_PRODUCER_PAIRS
+    for actual, count, expected_sha256 in (
+        (snapshot, 65, "600d782a97c4990b4bc8667f4a0415910420da7da1bd54888f61baf0ec649c06"),
+        (configuration, 62, "9418569d54d7d982c185ee00384e0ad7da4afe90848e528d9b811c76e2ae3e43"),
+        (generic, 66, "47e6acc66cc3d6fc63e69f95b46413416422d6a77c17b1b4c72322dad8fca3b5"),
+    ):
+        assert type(actual) is frozenset and len(actual) == count
+        canonical = "\n".join(":".join(pair) for pair in sorted(actual)).encode("ascii")
+        assert hashlib.sha256(canonical).hexdigest() == expected_sha256
+    assert snapshot - configuration == {
+        ("13fe5a097a60b2ad88061eed128468a688d28d64", "4b4fd8cdbae1c8f7f6277939333ad47bb2746347"),
+        ("13fe5a097a60b2ad88061eed128468a688d28d64", "d10a7d13c70e963b79ccdc60d4e5341464457202"),
+        ("13fe5a097a60b2ad88061eed128468a688d28d64", "392a3cf6b750526c577486b1f567f956044ed49b"),
+    }
+    assert generic - snapshot == {
+        ("9910b6f249f50dbf21110f445cb0b40d6ea56a8b", "4bbd9836bd91a1fe694f375aae696ea200df1a24"),
+    }
+    assert configuration <= snapshot <= generic
+
+
 def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejection(project_issue_ingress):
     repo_root = Path(r.__file__).resolve().parents[3]
 

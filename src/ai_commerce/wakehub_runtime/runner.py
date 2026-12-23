@@ -382,102 +382,12 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
     # #1952 native binding and #1953 protected publication.
     ("9910b6f249f50dbf21110f445cb0b40d6ea56a8b", "4bbd9836bd91a1fe694f375aae696ea200df1a24"),
 }) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
-# Only the reviewed I03 protected publisher may attest configuration updates.
-_HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
-    ("625344781169dd4224f185b74a378930dedba766", "09138b6f8fa3f861470e67e5b65c9f6caaf7f62d"),  # Exact A03 pending-before retirement and archive.
-    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "d2d1c12bc1596ad3047945bec9ba306c79f7285f"),  # Tick-fenced project publication heartbeat proof.
-    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "5ebcf7e419ab765c933dc617ddd87857dc483400"),  # A03 one lost-generation recovery; exact reviewed producer.
-    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
-    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "127fbddb70d461c941869b0c81d98d6a6bd07da9"),  # Exact A03 read before generic census.
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "dc014f856d80e0c19aff4ddd4d25fd4dfffa6a36"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "ef8ed4ab9394daa6c3b17be340d4b72914f825ce"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "7099ee603f4a3ab3241b0083430c86e2abbb67c1"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "352c0e06e915b1e721f33b546dac04ecfadebbfb"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "cb24b87c102bd629212fa416d5331d77211d7b9c"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "c580290b09da960fbefdc25ea504d4a6ec820602"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "6464e0a896b33231f73fb4ecfe69bd44495073e3"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "83f683292795566389a4f07aad1c736ddd2b8456"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "b55b106a79a3aee318a5e646579bc2c88ebdf393"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "cc68d6d19fbef32a372d11fdde8620ea5504ff4d"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "1583a534fc557271298bdd84b8f1fff414b9f92b"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "dadeafebbd7f25b04ab5661af3fe6e15f21ccb5c"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "bef077f6b87e7731ab0ca087314a11157a6b0096"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "c410d1476989f50b4a4f2d66ef00d63fa581f71a"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "7fb5fe76180a4d4ca1aaefe5c5e7a768bc5edd9f"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "0842ccad475ac851055a16f8fada60c3eec7f591"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "0379382759deb508a8b55ae89b086d67bbe41f1c"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "2fb0cce0352157c77ac0febb1fd18df7d0d298b9"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "2ebcbd42f1dbf487043492fd9985966147c47f98"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "bf2c3619aabf2068910d7e639dba5e8626101068"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "e956b5ccd7b67f363513dbca364e76bc31137140"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "ce7955ed41c3b9cba5266ccf7037cd63d61862b1"),
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
-    # GHA-R2B: only completed #904/#897 source salvage jobs retired;
-    # active HostOps producer and receipt sanitizer are byte-identical.
-    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "bf3b6a7a1167bf5b672a159a0919d703746706e6"),
-    # AOI-02.01C-R3A: personal.py only adds the reviewed R2 direct predecessor pair
-    # in _prior_project_agy_job; HostOps producer and receipt sanitizer are unchanged.
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "fec9d049b6bb31483381a2822e86bdffd095505d"),
-    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "fec9d049b6bb31483381a2822e86bdffd095505d"),
-    # AOI-02-R2: personal.py only adds the exact broad workflow-completion selector
-    # in parse_event; HostOps producer and receipt sanitizer are unchanged.
-    ("81cad912cf6d645629e5b56f7987a309120a0004", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
-    ("da9b9c9e17c540fe0f2c9676d4fe6029e9888673", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
-    # AOI-02-R2 protected publisher: exact legacy and completion selectors only.
-    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f"),
-    # AOI-02-R2.1: cold broad-selector activation in _deploy_protected_supervisor;
-    # HostOps producer and receipt sanitizer semantics are unchanged.
-    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "c543d56dc05321c3c6be46ac45e5b4e08d28b605"),
-    # WAKE-01 Adaptive Page Recovery R3: personal.py only adds the reviewed direct
-    # adapter fingerprint pair in _prior_project_agy_job; HostOps producer and
-    # receipt sanitizer semantics are unchanged.
-    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "db7d06e8df3c36fb97ea4cfda03a24ae9cf532d5"),
-    ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
-    # #2278 protected publisher accepts the exact explicit generic clear request.
-    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "0c3ffe8ab08b54f97b46d7a1f4b9d67d796463c7"),
-    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "c1de0cd46b7e70a53293cdead330b790f2895745"),
-    # #2316 adds the bounded frozen-journal READ discriminator.
-    ("1f9edf5c3cf662f158bbaf7c988688590b039cb8", "27ad0fbdb9514be259c04e6dd2465c868dc37960"),
-    # Read-only paginated reservation inventory, exact source and publisher pair.
-    ("34d870f584751574aefa59376ad1880f39c1048a", "e15f7320002146f43c55a6ef7a2ef1a0cf185599"),
-    # A10-M00-R2 protected publisher and native producer.
-    ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "b85f4fa012275f3fc7f169803ca4e28fce14c516"),
-    # WAKE-01 single-read reconciliation composed with A10-M00-R2.
-    ("b23349e0cd1079666ebec9c4a5c48202aa22da93", "4715b59b06bcc7da85328776e6a027fa1472a37e"),
-    # A10-M00-R4 bounded evidence readback with the integrated protected publisher.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "0a2112efa6a87cf94bf78dc835f3c8e246bb27b6"),
-    # A10-M00-R5 exact original return readback.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "6fe84c5777ea9ed318e2efb0470d564d49277dad"),
-    # A10-M00 registration on an already configured scope.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "4be1c243a96794adf7e2bd4080267b851ffffc9d"),
-    # WAKE-01 archive census and bounded delivery reasons.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e9d7a636723ffaf360d17982e36da02ebb091b9e"),
-    # Combined A10 registration and WAKE-01 archive census.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "915894c5b774cb70112958d3aa490079fc410ffa"),
-    # A10-M00 bounded tick acquisition before live publication.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "9c24b7a7153976ea4394d52b0f4bc524444c1fe4"),
-    # Engineering defaults accept either preferred provider; receipt contract unchanged.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5f4bdadf1693f5be3d7408d051f29429a673f73e"),
-    # M05/A03 validated readback; same protected publisher and existing effect scope.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "e88660f1b893fc6a578d29ad6cacd7bec0117622"),
-    # P3 retirement HOLD reports a fixed diagnostic without new effects.
-    ("0498aec289cc075cc4090223aec1e3fe32f1b1b7", "5fb0431b1ae846794876c6d59b4ce6b003ec499c"),
-    # A03 owner-room policy binds the protected Run source independently.
-    ("7abff0870aaef81f4a850dc06fd9db259e1ff086", "987ab64066cbbca02f2316e5c39703c94fda1394"),
-    # Protected HT setup pin publication, without grant or Start.
-    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "29eb3f32238a98d3255d8b2b1b6063f6b8f34cd7"),
-    # A03 one-original-request successor executor publication under protected owner CAS.
-    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "47a40cc46417850cbcbacd7e90f717c2685c40f8"),
-    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "f6395a5b0e65afd8b1b2134b05ab714878704637"),
-    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "b76390df80e4421c4ab4a722f323b70f3934ec38"),
-    # Active backlog clear waits for the existing tick slot, with fresh custody recheck.
-    ("ab12b5429fe8168fe3542f07cabc0159b122c6b1", "3172f7bf040efcb840e7847573540034b3e49435"),
-    # Existing job-bound READ projects retained A03 custody; no new operation.
-    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "e5c71f17c29d0c14db874ab4b5a5478a6218e5a0"),
-    # Exact owner-approved cleared A03 predecessor bound to one successor revision.
-    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "3bf8b938618c2881f15b4b7fb4a93ab2492e549f"),
+# Frozen historical configuration publication scope: the three early READ
+# producers were never reviewed for I03 configuration publication.
+_HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS - frozenset({
+    ("13fe5a097a60b2ad88061eed128468a688d28d64", "4b4fd8cdbae1c8f7f6277939333ad47bb2746347"),
+    ("13fe5a097a60b2ad88061eed128468a688d28d64", "d10a7d13c70e963b79ccdc60d4e5341464457202"),
+    ("13fe5a097a60b2ad88061eed128468a688d28d64", "392a3cf6b750526c577486b1f567f956044ed49b"),
 })
 _PROJECT_ISSUE_CONFIG_CODES = {
     _STANDING_ISSUE: "PROJECT_ISSUE_SCOPE_CONFIGURED",
