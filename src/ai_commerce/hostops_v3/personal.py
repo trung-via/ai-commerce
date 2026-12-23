@@ -4140,6 +4140,145 @@ def _a03_successor_from_protected_run(runtime, project, requested_a10, run, *, e
     return selected
 
 
+def _a03_lost_recovery_from_protected_run(runtime, project, requested_a10, run, *, selector,
+                                           approval_sha256, approval_comment_id, allow_exact_recovery=False):
+    """One exact owner-approved config delta; all fresh native evidence is read here.
+
+    Caller: existing authenticated project-issue config publisher holding its
+    Supervisor tick slot. Never use a public receipt, caller browser details
+    or payload room pin as native authority. No launch, send or row mutation.
+    """
+    from ai_commerce.remote import chrome_acquisition as acquisition
+    failure = "A03_LOST_RECOVERY_UNVERIFIED"
+    if (not runtime._valid_a03_recovery_selector(selector)
+            or not runtime._chrome_digest(approval_sha256)
+            or not runtime._github_id(approval_comment_id)):
+        deny(failure)
+    raw = project.raw.get(runtime._PRODUCTION_A03_BRAIN_CONFIG)
+    if type(raw) is not dict or not project.registration.project_only or project.project is None:
+        deny(failure)
+    runtime._validate_a03_brain_policy_fields(raw)
+    policy = runtime._read_a03_brain_standing_policy(project)
+    successor = policy.successor_executor
+    if (successor is None or successor.cleared_predecessor is None
+            or successor.a10_request_sha256 != requested_a10
+            or successor.cleared_predecessor.request_sha256 != selector["request_sha256"]
+            or approval_comment_id <= successor.cleared_predecessor.clear_approval_comment_id):
+        deny(failure)
+    run_pin = (run["source_sha"],run["source_digest"],run["instance"])
+    if successor.lost_recovery is not None:
+        recovery = successor.lost_recovery
+        if (not allow_exact_recovery or recovery.selector != selector
+                or recovery.approval_sha256 != approval_sha256
+                or recovery.approval_comment_id != approval_comment_id or successor.runtime_pin != run_pin):
+            deny("A03_LOST_RECOVERY_CONFLICT")
+        with runtime._a03_production_rollback_db(project):
+            _,task = runtime._a03_cleared_owner_intake(project,requested_a10,selector["request_sha256"])
+            with runtime._a03_reader_rollback_db(project.journal.path,project.journal.repository_root), \
+                    project.journal._registered_snapshot(project.registration,project.principal) as (db,execution,decisions,continuity):
+                if db is None or not execution or not decisions or not continuity:
+                    deny(failure)
+                runtime._a03_cleared_successor_lineage(db,project,policy,requested_a10,task)
+        # Recovery of the same exact committed publication cannot create a further revision.
+        return raw["successor_executor"]
+    if successor.runtime_pin == run_pin:
+        deny(failure)
+    root = project.journal.repository_root
+    owner, desktop = runtime._supervisor_owner_session()
+    raw_run = runtime._supervisor_deployment_value("Run")
+    if (type(raw_run) is not str or _parse_supervisor_intent(raw_run,require_instance=True) != run
+            or (run["sid"],run["session"],run["desktop"]) != (owner[2],owner[1],desktop)
+            or not _wake_a03_triad_launch_clear(runtime,acquisition)
+            or Path(run["config"]) != project.path):
+        deny(failure)
+    run_sha = runtime.bytes_digest(raw_run.encode("utf-8"))
+    config_pin = _cdp_9444_config_pin(project.path)
+    def history():
+        with runtime._a03_production_rollback_db(project):
+            _,task = runtime._a03_cleared_owner_intake(project,requested_a10,selector["request_sha256"])
+            with runtime._a03_reader_rollback_db(project.journal.path,root), \
+                    project.journal._registered_snapshot(project.registration,project.principal) as (db,execution,decisions,continuity):
+                if db is None or not execution or not decisions or not continuity:
+                    deny(failure)
+                tables = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' AND "
+                                         "name IN ('project_wakes','chrome_lifecycle')"))
+                if tables != {"project_wakes":runtime._PROJECT_WAKE_TABLE,"chrome_lifecycle":runtime._CHROME_TABLE}:
+                    deny(failure)
+                evidence = runtime._a03_observe_lost_presend_history(db,project,policy,requested_a10,task,selector)
+                row = db.execute("SELECT chat_id,record FROM project_wakes WHERE decision_id=? AND packet_id=?",
+                                 (selector["decision_id"],selector["packet_id"])).fetchone()
+                lifecycle = db.execute("SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()
+                if row is None or lifecycle is None:
+                    deny(failure)
+                saved = runtime._ProjectReservation.read(row[1],row[0])
+                chrome = runtime._decode_unique(lifecycle[0])
+                runtime._validate_chrome(chrome)
+                if chrome["launch"] is not None or chrome["process"] is None or chrome["scope"] is None:
+                    deny(failure)
+                return evidence,saved.browser,lifecycle[0],chrome["scope"],chrome["process"]
+    first = history()
+    first_supervisor = _wake_supervisor_observation(runtime,acquisition,root)
+    if (first_supervisor["status"],first_supervisor["task"],first_supervisor["health"]) != (
+            "OBSERVED","TASK_INSTANCE_MATCH","HEALTH_MATCH_LIVE"):
+        deny(failure)
+    def owned_browser():
+        sample = {}
+        native = _wake_cdp_observation(runtime,acquisition,root,
+                    private_observer=_wake_a03_triad_observer(runtime,acquisition,(owner,desktop,run_sha),sample))
+        if (native["status"],native["code"]) != ("OBSERVED","CDP_PROTOCOL_HEALTHY") or "complete" not in sample:
+            deny(failure)
+        return sample
+    state=owned_browser()
+    scope,process,created,project_context,owned = state["complete"]
+    ticks = state["first"][1]
+    pinned = (runtime.digest([scope,desktop]),process,created)
+    _,saved_browser,_,journal_scope,journal_process = first
+    if (scope != journal_scope or process != journal_process or pinned[0] != saved_browser[0]
+            or process == saved_browser[1] or created == saved_browser[2]):
+        deny(failure)
+    anchor = runtime._a03_owner_room_journal_anchor(project)
+    if anchor.commitment == policy.room_anchor_sha256:
+        deny(failure)
+    def guard():
+        if (runtime._supervisor_deployment_value("Run") != raw_run
+                or runtime._supervisor_owner_session() != (owner,desktop)
+                or not _wake_a03_triad_launch_clear(runtime,acquisition)
+                or _cdp_9444_config_pin(project.path) != config_pin):
+            deny(failure)
+        runtime._check_project_browser_generation(owned,created,native_created=ticks)
+    guard()
+    adapter = runtime.cdp_doorbell.LocalChromeDoorbellAdapter(allow_submit=False)
+    witness,code = adapter.observe_open_dot_owner_room_commitment(
+        binding=project.registration.binding, owner_user_ref=anchor.owner_user_ref,
+        owner_body_sha256=anchor.owner_body_sha256, native_run_sha256=run_sha,
+        source_sha=run["source_sha"],revalidate=guard)
+    if (code != "OWNER_ROOM_WITNESSED" or witness is None
+            or not anchor.matches(witness,native_run_sha256=run_sha,source_sha=run["source_sha"],
+                                  document_sha256=witness.document_sha256)):
+        deny(failure)
+    # Repeat independent native inventory, task/health and exact history after the room read.
+    latest = owned_browser()
+    if latest["complete"] != state["complete"] or latest["first"][1] != ticks:
+        deny(failure)
+    final_supervisor = _wake_supervisor_observation(runtime,acquisition,root)
+    if ((final_supervisor["status"],final_supervisor["task"],final_supervisor["health"]) != (
+            "OBSERVED","TASK_INSTANCE_MATCH","HEALTH_MATCH_LIVE") or history() != first
+            or runtime._a03_owner_room_journal_anchor(project) != anchor):
+        deny(failure)
+    runtime._revalidate_owned(runtime._snapshots((project.path,project.raw)),root,project.path,project.principal)
+    guard()
+    existing = raw["successor_executor"]
+    recovery = runtime._A03LostRecovery(**selector,approval_sha256=approval_sha256,
+        approval_comment_id=approval_comment_id,previous_executor_sha256=runtime.digest(existing),
+        previous_runtime_pin=successor.runtime_pin,browser=pinned,delivery_room=anchor)
+    # Canonical config must contain JSON lists, not in-memory tuples.
+    selected = dict(existing,executor_source_sha=run_pin[0],executor_source_digest=run_pin[1],
+                    executor_run_instance=run_pin[2],lost_recovery=asdict(recovery))
+    selected = json.loads(json.dumps(selected,sort_keys=True))
+    runtime._validate_a03_brain_policy_fields(dict(raw,successor_executor=selected))
+    return selected
+
+
 def _require_a03_successor_no_possible_effect(runtime, project, a10_request_sha):
     """Read the existing protected journal; unrelated proven reservations do not block."""
     journal = project.journal
@@ -4280,10 +4419,17 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                 "approval_comment_id": proof["comment_id"],
                 "allow_exact_recovery": existing_publication.get("approval") == approval,
             }
+        lost_selector = params.get(runtime._PRODUCTION_A03_BRAIN_CONFIG, {}).get("recover_lost_a03")
+        def select_successor(candidate):
+            if lost_selector is not None:
+                return _a03_lost_recovery_from_protected_run(
+                    runtime,candidate,successor_selected,run,selector=lost_selector,
+                    approval_sha256=approval,approval_comment_id=proof["comment_id"],
+                    allow_exact_recovery=existing_publication.get("approval") == approval)
+            return _a03_successor_from_protected_run(runtime,candidate,successor_selected,run,**successor_options)
         if successor_selected is not None:
             candidate = runtime._read_runtime_config(config, root, registration_only=True)
-            room_publication = {"a03_successor": _a03_successor_from_protected_run(
-                runtime, candidate, successor_selected, run, **successor_options)}
+            room_publication = {"a03_successor": select_successor(candidate)}
             if expected_successor is not None:
                 reservation = params[runtime._PRODUCTION_A03_BRAIN_CONFIG]["original_m00_reservation_sha256"]
                 _require_a03_successor_no_possible_effect(runtime, candidate, successor_selected)
@@ -4370,7 +4516,7 @@ def _publish_project_issue_config(runtime, root, owner, config, params, proof, a
                 runtime._verify_project_issue_bindings(project, added, approved)
                 if successor_selected is not None:
                     exact = runtime._read_runtime_config(config, root, registration_only=True)
-                    if _a03_successor_from_protected_run(runtime, exact, successor_selected, run, **successor_options) != room_publication["a03_successor"]:
+                    if select_successor(exact) != room_publication["a03_successor"]:
                         deny("A03_BRAIN_SUCCESSOR_SCOPE_UNVERIFIED")
                     if expected_successor is not None:
                         exact_prod, preflight_now = _owner_assumption_original(runtime, exact, successor_selected, reservation)
@@ -11119,7 +11265,11 @@ def _wake_a03_before_census(db, runtime, section, a10_context, tables, watermark
                     and observed["cleared"] == "NOT_CLEARED" and watermark["watermark_verified"]
                     and (watermark["clear_through"], watermark["clear_approval_comment_id"]) ==
                         (predecessor["clear_through"], predecessor["clear_approval_comment_id"])):
-                pair = predecessor["decision_id"], observed["decision_id"]
+                middle = observed.get("recovery_predecessor")
+                # _observe_a03_research just verified the entire lineage in this
+                # exact pinned snapshot; preserve the legacy pair for other jobs.
+                pair = ((predecessor["decision_id"], observed["decision_id"]) if middle is None else
+                        (predecessor["decision_id"], middle["decision_id"], observed["decision_id"]))
                 eligible = runtime._unreserved_project_demands(
                     db, True, through=watermark["clear_through"], project_only=True, cleared_a03_pair=pair)
                 if eligible.fetchone() is not None and time.monotonic() < deadline:
@@ -11775,7 +11925,7 @@ def _valid_a03_research_snapshot(value, *, registered):
     from ai_commerce.wakehub_runtime import runner as runtime
 
     default = _wake_a03_public_projection(runtime._a03_research_observation())
-    if type(value) is not dict or value.keys() - {"predecessor", "custody_triad"} != default.keys():
+    if type(value) is not dict or value.keys() - {"predecessor", "custody_triad", "recovery_predecessor"} != default.keys():
         return False
     if not registered:
         return value == default
@@ -11793,6 +11943,19 @@ def _valid_a03_research_snapshot(value, *, registered):
                 or value["selection"] != "OWNER_ASSUMPTION" or value["intake"] != "VERIFIED"
                 or any(value[k] == predecessor[k] for k in ("decision_id", "packet_id", "reservation_id"))):
             return False
+    middle = value.get("recovery_predecessor")
+    if "recovery_predecessor" in value:
+        if (predecessor is None or type(middle) is not dict or middle.keys() != {
+                "decision_id","packet_id","reservation_id","demand_rowid","phase","disposition","approval_comment_id"}
+                or middle["phase"] != "PRE_SEND" or middle["disposition"] != "LOST_GENERATION_RETIRED"
+                or not all(_wake_hex(middle[k],64) for k in ("decision_id","packet_id","reservation_id"))
+                or not _wake_public_int(middle["demand_rowid"]) or middle["demand_rowid"] <= predecessor["clear_through"]
+                or not _wake_public_int(middle["approval_comment_id"])
+                or middle["approval_comment_id"] <= predecessor["clear_approval_comment_id"]
+                or any(middle[k] in (predecessor[k],value[k]) for k in ("decision_id","packet_id","reservation_id"))
+                or (value["demand_rowid"] is not None and
+                    (not _wake_public_int(value["demand_rowid"]) or value["demand_rowid"] <= middle["demand_rowid"]))):
+            return False
     enums = {
         "selection": ("UNKNOWN", "OWNER_ASSUMPTION", "M00_ROUTE"),
         "intake": ("UNKNOWN", "NOT_READY", "VERIFIED"),
@@ -11804,7 +11967,7 @@ def _valid_a03_research_snapshot(value, *, registered):
     }
     if any(type(value[key]) is not str or value[key] not in allowed for key, allowed in enums.items()):
         return False
-    hashes = value.keys() - enums.keys() - {"user_turn_observed", "demand_rowid", "predecessor", "custody_triad"}
+    hashes = value.keys() - enums.keys() - {"user_turn_observed", "demand_rowid", "predecessor", "custody_triad", "recovery_predecessor"}
     if any(value[key] is not None and not _wake_hex(value[key], 64) for key in hashes):
         return False
     if value["selection"] == "UNKNOWN":

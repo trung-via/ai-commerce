@@ -22344,6 +22344,314 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                 assert witness["process"] == browser[1]
                 assert "_retained_presend" not in hostops._wake_a03_public_projection(observed)
                 assert "_retained_presend" not in r._observe_a03_research(db, runtime, research_snapshot, tables, witness_mark)
+                history_selector = dict(
+                    request_sha256=task.request_sha256, decision_id=new.decision_id,
+                    packet_id=new_packet.packet_id,
+                    reservation_id=active.id_for(new_packet, active.selection),
+                    demand_rowid=high, record_sha256=r.bytes_digest(active.record().encode()))
+                before_history = db.serialize()
+                before_config = r.digest(runtime.raw)
+                before_prod = (prod / "production.sqlite").read_bytes()
+                history = r._a03_observe_lost_presend_history(
+                    db, runtime, policy, a10_sha, task, history_selector)
+                assert history["status"] == "HISTORY_ONLY" and not history["continuation_authorized"]
+                assert history["original_decision_id"] == old.decision_id
+                assert history["decision_id"] == new.decision_id
+                assert history["original_rowid"] <= history["clear_through"] < history["demand_rowid"]
+                assert history["execution_id"] == old.execution_id == new.execution_id
+                assert db.serialize() == before_history and r.digest(runtime.raw) == before_config
+                assert (prod / "production.sqlite").read_bytes() == before_prod
+                for wrong in ({"request_sha256": "f"*64}, {"decision_id": old.decision_id},
+                              {"packet_id": "f"*64}, {"reservation_id": "f"*64},
+                              {"record_sha256": "f"*64}, {"demand_rowid": 0},
+                              {"demand_rowid": high+1}):
+                    with pytest.raises(r.RuntimeHold):
+                        r._a03_observe_lost_presend_history(
+                            db, runtime, policy, a10_sha, task, history_selector | wrong)
+                # A self-consistent packet/reservation substitution must not
+                # make a different registration or frozen decision valid.
+                from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
+                for field in ("registration_sha256", "coverage_sha256"):
+                    context = r._decode_unique(new_packet.context)
+                    if field == "registration_sha256":
+                        context[field] = "f"*64
+                    else:
+                        context["decision"][field] = "f"*64
+                    forged = replace(new_packet, context=r._continuity_json(context))
+                    forged_id = active.id_for(forged, active.selection)
+                    forged_wire = render_a03_brain_dot_carrier(
+                        task, forged_id, exact_read_ref=(new.decision_id, forged.packet_id))
+                    forged_saved = replace(active, payload_sha256=r.bytes_digest(forged_wire))
+                    with closing(sqlite3.connect(":memory:")) as context_clone:
+                        context_clone.deserialize(db.serialize())
+                        context_clone.execute("INSERT INTO continuity_packets VALUES (?,?,?,?,?)",
+                                              (forged.packet_id, forged.execution_id, forged.decision_id,
+                                               forged.checkpoint, forged.context))
+                        context_clone.execute("UPDATE project_wakes SET packet_id=?,record=? WHERE decision_id=?",
+                                              (forged.packet_id, forged_saved.record(), new.decision_id))
+                        with pytest.raises(r.RuntimeHold, match="A03_LOST_PRESEND_HISTORY_UNVERIFIED"):
+                            r._a03_observe_lost_presend_history(
+                                context_clone, runtime, policy, a10_sha, task, history_selector | {
+                                    "packet_id": forged.packet_id, "reservation_id": forged_id,
+                                    "record_sha256": r.bytes_digest(forged_saved.record().encode())})
+                owner_ref.write_bytes(b"synthetic retained return reference")
+                try:
+                    with pytest.raises(r.RuntimeHold, match="A03_CLEARED_PREDECESSOR_POSSIBLE_EFFECT"):
+                        r._a03_observe_lost_presend_history(
+                            db, runtime, policy, a10_sha, task, history_selector)
+                finally:
+                    owner_ref.unlink()
+                with closing(sqlite3.connect(":memory:")) as history_clone:
+                    history_clone.deserialize(db.serialize())
+                    for changes in (dict(native_staging=True),
+                                    dict(phase="SEND_RESERVED", native_staging=True, delivery_reason=None,
+                                         user_turn_ref="Sentinel_"+"f"*32),
+                                    dict(phase="SEND_RESERVED", native_staging=True, delivery_reason=None,
+                                         user_turn_ref="Sentinel_"+"f"*32, a03_observation_sha256="f"*64),
+                                    dict(payload_sha256="f"*64),
+                                    dict(phase="SEND_RESERVED", native_staging=True, delivery_reason=None),
+                                    dict(delivery_reason=("UNKNOWN_EFFECT", "PROJECT_USER_TURN_UNVERIFIED"))):
+                        invalid = replace(active, **changes)
+                        history_clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                              (invalid.record(), new.decision_id))
+                        with pytest.raises(r.RuntimeHold):
+                            r._a03_observe_lost_presend_history(
+                                history_clone, runtime, policy, a10_sha, task,
+                                history_selector | {"record_sha256": r.bytes_digest(invalid.record().encode())})
+                    history_clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                          (active.record(), new.decision_id))
+                    # Three or more revisions are already out of scope for this
+                    # diagnostic. It does not propose or admit any fresh demand.
+                    third = replace(new, revision=new.revision+":synthetic")
+                    history_clone.execute("INSERT INTO decision_demands VALUES (?,?,?)",
+                                          (third.decision_id, new.obligation_key,
+                                           json.dumps({"classification": "DECISION_NEEDED",
+                                                       "obligation": r._A03_BRAIN_OBLIGATION})))
+                    with pytest.raises(r.RuntimeHold, match="A03_CLEARED_PREDECESSOR_CONFLICT"):
+                        r._a03_observe_lost_presend_history(
+                            history_clone, runtime, policy, a10_sha, task, history_selector)
+                # Pure source recovery lineage: two real fixture rows stay
+                # byte-identical; only one additional synthetic demand is eligible.
+                fresh_anchor = r.cdp_doorbell.A03OwnerRoomAnchor(
+                    r.cdp_doorbell._OWNER_DOT_URL_SHA256,"Sentinel_"+"7"*32,"7"*64,"8"*64)
+                fresh_pin = ("8"*40,"7"*64,"44444444-4444-4444-4444-444444444444")
+                # Exercise the actual protected publisher derivation over a
+                # real cloned two-row journal. Native snapshots/DOM are
+                # explicitly synthetic; the production/native methods never run.
+                with monkeypatch.context() as native, closing(sqlite3.connect(":memory:")) as publisher_db:
+                    publisher_db.deserialize(db.serialize())
+                    native_scope, desktop = "9"*64, "fixture-desktop"
+                    owned_browser = (r.digest([native_scope,desktop]),"e"*64,active.browser[2]+1)
+                    old_browser = (owned_browser[0],active.browser[1],active.browser[2])
+                    old_saved = replace(active,browser=old_browser)
+                    publisher_db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                         (old_saved.record(),new.decision_id))
+                    chrome_record = r._decode_unique(publisher_db.execute(
+                        "SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()[0])
+                    chrome_record.update(scope=native_scope,process=owned_browser[1])
+                    publisher_db.execute("UPDATE chrome_lifecycle SET record=? WHERE singleton=1",
+                                         (r._continuity_json(chrome_record),))
+                    publisher_selector = history_selector | {
+                        "record_sha256":r.bytes_digest(old_saved.record().encode())}
+                    config_path = tmp_path/"readonly-synthetic-runtime.json"
+                    native.setattr(runtime,"path",config_path,raising=False)
+                    owner_scope=(tmp_path,1,f.owner)
+                    publisher_run=dict(source_sha=fresh_pin[0],source_digest=fresh_pin[1],
+                        instance=fresh_pin[2],sid=f.owner,session=1,desktop=desktop,config=str(config_path))
+                    raw_run=json.dumps(publisher_run)
+                    observed_state=dict(run=raw_run,config="initial-config",owner=(owner_scope,desktop),
+                        anchor=fresh_anchor,scope=native_scope,process=owned_browser[1],created=owned_browser[2],
+                        launch_clear=True,valid_witness=True,dom_action=None,healthy=True)
+                    from contextlib import contextmanager as publisher_contextmanager
+                    @publisher_contextmanager
+                    def publisher_snapshot(*_args,**_kwargs):
+                        yield publisher_db,True,True,True
+                    native.setattr(runtime.journal,"_registered_snapshot",publisher_snapshot)
+                    native.setattr(r,"_supervisor_owner_session",lambda:observed_state["owner"])
+                    native.setattr(r,"_supervisor_deployment_value",lambda name:observed_state["run"] if name=="Run" else None)
+                    native.setattr(hostops,"_parse_supervisor_intent",lambda raw,**_:json.loads(raw))
+                    native.setattr(hostops,"_cdp_9444_config_pin",lambda _:observed_state["config"])
+                    native.setattr(hostops,"_wake_a03_triad_launch_clear",lambda *_:observed_state["launch_clear"])
+                    native.setattr(hostops,"_wake_supervisor_observation",lambda *_:dict(
+                        status="OBSERVED",task="TASK_INSTANCE_MATCH",
+                        health="HEALTH_MATCH_LIVE" if observed_state["healthy"] else "UNVERIFIED"))
+                    native.setattr(r,"_a03_owner_room_journal_anchor",lambda _:observed_state["anchor"])
+                    native.setattr(r,"_revalidate_owned",lambda *_:None)
+                    identity,owner_browser=object(),object()
+                    def observe_native(_runtime,_acquisition,run_pin,sample):
+                        assert run_pin==(owner_scope,desktop,r.bytes_digest(raw_run.encode()))
+                        item=(observed_state["scope"],observed_state["process"],observed_state["created"],
+                              identity,owner_browser)
+                        def callback(phase,_project,_identity):
+                            if phase=="first":
+                                sample["first"]=(item,123)
+                            else:
+                                sample["complete"]=item
+                        return callback
+                    def cdp_observer(*_args,private_observer):
+                        private_observer("first",None,None)
+                        private_observer("last",None,None)
+                        return dict(status="OBSERVED",code="CDP_PROTOCOL_HEALTHY")
+                    native.setattr(hostops,"_wake_a03_triad_observer",observe_native)
+                    native.setattr(hostops,"_wake_cdp_observation",cdp_observer)
+                    def generation_guard(browser_arg,created,*,native_created):
+                        assert browser_arg is owner_browser and created==owned_browser[2] and native_created==123
+                        return native_created
+                    native.setattr(r,"_check_project_browser_generation",generation_guard)
+                    adapter_calls=[]
+                    class ReadAdapter:
+                        def __init__(self,*,allow_submit):
+                            assert allow_submit is False
+                            adapter_calls.append("READ_ONLY")
+                        def observe_open_dot_owner_room_commitment(self,*,binding,owner_user_ref,owner_body_sha256,
+                                                                   native_run_sha256,source_sha,revalidate):
+                            assert binding==f.registration.binding
+                            revalidate()
+                            action=observed_state["dom_action"]
+                            if action is not None:
+                                action()
+                            revalidate()
+                            witness=r.cdp_doorbell.A03OwnerRoomWitness(
+                                fresh_anchor.target_sha256,"d"*64,native_run_sha256,source_sha,
+                                owner_user_ref,owner_body_sha256)
+                            if observed_state["valid_witness"]:
+                                native.setitem(r.cdp_doorbell._ISSUED_A03_OWNER_ROOM_WITNESSES,id(witness),witness)
+                            return witness,"OWNER_ROOM_WITNESSED"
+                    native.setattr(r.cdp_doorbell,"LocalChromeDoorbellAdapter",ReadAdapter)
+                    exact_before=publisher_db.serialize()
+                    def logical_history():
+                        return (publisher_db.execute("SELECT * FROM project_wakes ORDER BY rowid").fetchall(),
+                                publisher_db.execute("SELECT * FROM decision_demands ORDER BY rowid").fetchall(),
+                                publisher_db.execute("SELECT * FROM chrome_lifecycle").fetchall())
+                    history_before=logical_history()
+                    config_before=r.digest(runtime.raw)
+                    def publish(**changes):
+                        args=dict(selector=publisher_selector,approval_sha256="8"*64,approval_comment_id=2000)
+                        args.update(changes)
+                        return hostops._a03_lost_recovery_from_protected_run(
+                            r,runtime,a10_sha,publisher_run,**args)
+                    candidate_fields=publish()
+                    assert candidate_fields["lost_recovery"]["delivery_room"]==asdict(fresh_anchor)
+                    assert candidate_fields["cleared_predecessor"]==selected["cleared_predecessor"]
+                    assert tuple(candidate_fields["lost_recovery"]["browser"])==owned_browser
+                    assert adapter_calls==["READ_ONLY"]
+                    assert publisher_db.serialize()==exact_before and r.digest(runtime.raw)==config_before
+                    for key,value in (("scope","f"*64),("process",active.browser[1]),
+                                      ("created",active.browser[2]),("anchor",anchor),("valid_witness",False),
+                                      ("launch_clear",False),("healthy",False),
+                                      ("owner",((tmp_path,2,f.owner),desktop))):
+                        prior_value=observed_state[key]
+                        observed_state[key]=value
+                        try:
+                            with pytest.raises((hostops.Denied,r.RuntimeHold)):
+                                publish()
+                        finally:
+                            observed_state[key]=prior_value
+                    for action,restore in (
+                            (lambda:observed_state.update(config="changed-config"),
+                             lambda:observed_state.update(config="initial-config")),
+                            (lambda:observed_state.update(run="{}"),
+                             lambda:observed_state.update(run=raw_run)),
+                            (lambda:observed_state.update(process="f"*64),
+                             lambda:observed_state.update(process=owned_browser[1])),
+                            (lambda:publisher_db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                (replace(old_saved,native_staging=True).record(),new.decision_id)),
+                             lambda:publisher_db.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                (old_saved.record(),new.decision_id)))):
+                        observed_state["dom_action"]=action
+                        try:
+                            with pytest.raises((hostops.Denied,r.RuntimeHold)):
+                                publish()
+                        finally:
+                            restore()
+                            observed_state["dom_action"]=None
+                    owner_ref.write_bytes(b"synthetic prior owner-return")
+                    try:
+                        with pytest.raises(r.RuntimeHold,match="A03_CLEARED_PREDECESSOR_POSSIBLE_EFFECT"):
+                            publish()
+                    finally:
+                        owner_ref.unlink()
+                    assert logical_history()==history_before and r.digest(runtime.raw)==config_before
+                    exact_before=publisher_db.serialize()
+                    installed=replace(policy,successor_executor=r._A03SuccessorExecutor(**candidate_fields))
+                    native.setattr(r,"_read_a03_brain_standing_policy",lambda _:installed)
+                    native.setitem(runtime.raw,r._PRODUCTION_A03_BRAIN_CONFIG,
+                                   dict(current_policy,successor_executor=candidate_fields))
+                    assert publish(allow_exact_recovery=True)==candidate_fields
+                    for changed in (dict(),dict(allow_exact_recovery=True,approval_comment_id=2001),
+                                    dict(allow_exact_recovery=True,approval_sha256="f"*64),
+                                    dict(allow_exact_recovery=True,selector=publisher_selector | {"demand_rowid":high+1})):
+                        with pytest.raises(hostops.Denied,match="A03_LOST_RECOVERY_CONFLICT"):
+                            publish(**changed)
+                    assert publisher_db.serialize()==exact_before
+                recovery = r._A03LostRecovery(**history_selector,
+                    approval_sha256="8"*64,approval_comment_id=2000,
+                    previous_executor_sha256=r.digest(selected),previous_runtime_pin=policy.successor_executor.runtime_pin,
+                    browser=(active.browser[0],"e"*64,active.browser[2]+1),delivery_room=fresh_anchor)
+                recovered_fields = json.loads(json.dumps(dict(selected,
+                    executor_source_sha=fresh_pin[0],executor_source_digest=fresh_pin[1],executor_run_instance=fresh_pin[2],
+                    lost_recovery=asdict(recovery))))
+                recovered_raw = dict(current_policy,successor_executor=recovered_fields)
+                r._validate_a03_brain_policy_fields(recovered_raw)
+                assert r._a03_protected_policy_reload(current_policy,recovered_raw,attested_successor_run=fresh_pin)
+                assert not r._a03_protected_policy_reload(current_policy,recovered_raw)
+                assert not r._a03_protected_policy_reload(current_policy,recovered_raw,
+                                                          attested_successor_run=policy.successor_executor.runtime_pin)
+                assert not r._a03_protected_policy_reload(recovered_raw,current_policy,attested_successor_run=fresh_pin)
+                recovered = replace(policy,successor_executor=r._A03SuccessorExecutor(**recovered_fields))
+                assert recovered.owner_room == policy.owner_room and recovered.delivery_room == fresh_anchor
+                params = {r._PRODUCTION_A03_BRAIN_CONFIG: dict(repository_id=r._HOSTOPS_REPOSITORY_ID,
+                    owner_id=r._HOSTOPS_OWNER_ID,bind_successor_a10_request_sha256=a10_sha,recover_lost_a03=history_selector)}
+                assert r._project_issue_config_selection(params,"INVALID_PARAMETERS")[1]["recover_lost_a03"] == history_selector
+                with monkeypatch.context() as recovered_context, closing(sqlite3.connect(":memory:")) as recovery_clone:
+                    recovered_context.setattr(r,"_read_a03_brain_standing_policy",lambda _:recovered)
+                    recovered_context.setitem(runtime.raw,r._PRODUCTION_A03_BRAIN_CONFIG,recovered_raw)
+                    recovery_clone.deserialize(db.serialize())
+                    lineage,found = r._a03_cleared_successor_lineage(recovery_clone,runtime,recovered,a10_sha,task)
+                    assert lineage[:2] == (old,new) and not found
+                    third = lineage[-1]
+                    assert third.decision_id not in (old.decision_id,new.decision_id)
+                    assert third.coverage == old.coverage and third.execution_id == old.execution_id
+                    assert r._verify_cleared_a03_predecessor_for_retirement(
+                        recovery_clone,runtime,new_packet,new,active)
+                    frozen_before = recovery_clone.execute(
+                        "SELECT decision_id,packet_id,chat_id,record FROM project_wakes ORDER BY rowid").fetchall()
+                    r.Journal._record_decision_demand(recovery_clone,f.registration,third)
+                    lineage_after,found = r._a03_cleared_successor_lineage(recovery_clone,runtime,recovered,a10_sha,task)
+                    assert lineage_after == lineage and found
+                    pair = r._a03_cleared_scheduler_pair(recovery_clone,runtime)
+                    assert pair == tuple(d.decision_id for d in lineage)
+                    assert recovery_clone.execute(
+                        "SELECT decision_id,packet_id,chat_id,record FROM project_wakes ORDER BY rowid").fetchall() == frozen_before
+                    assert r._unreserved_project_demands(recovery_clone,True,through=clear["through"],
+                        project_only=True,cleared_a03_pair=pair).fetchall() == [(third.decision_id,)]
+                    assert r._unreserved_project_demands(recovery_clone,True,through=clear["through"],
+                        project_only=True).fetchall() == []
+                    candidate = SimpleNamespace(policy=recovered,a10_request_sha256=a10_sha,
+                                                expected=SimpleNamespace(request_sha256=task.request_sha256))
+                    r._a03_recovery_effect_guard(runtime,candidate)
+                    recovery_bytes = recovery_clone.serialize()
+                    owner_ref.write_bytes(b"synthetic late owner return")
+                    try:
+                        with pytest.raises(r.RuntimeHold,match="A03_CLEARED_PREDECESSOR_POSSIBLE_EFFECT"):
+                            r._a03_recovery_effect_guard(runtime,candidate)
+                    finally:
+                        owner_ref.unlink()
+                    assert recovery_clone.serialize() == recovery_bytes
+                    for changed in (replace(active,native_staging=True),
+                                    replace(active,phase="SEND_RESERVED",native_staging=True,delivery_reason=None)):
+                        recovery_clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                               (changed.record(),new.decision_id))
+                        with pytest.raises(r.RuntimeHold):
+                            r._a03_cleared_successor_lineage(recovery_clone,runtime,recovered,a10_sha,task)
+                        assert r._a03_cleared_scheduler_pair(recovery_clone,runtime) is None
+                    recovery_clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
+                                           (active.record(),new.decision_id))
+                    fourth = replace(third,revision=third.revision+":synthetic")
+                    r.Journal._record_decision_demand(recovery_clone,f.registration,fourth)
+                    with pytest.raises(r.RuntimeHold,match="A03_CLEARED_PREDECESSOR_CONFLICT"):
+                        r._a03_cleared_successor_lineage(recovery_clone,runtime,recovered,a10_sha,task)
+                assert db.serialize() == before_history and r.digest(runtime.raw) == before_config
                 with closing(sqlite3.connect(":memory:")) as clone:
                     clone.deserialize(db.serialize())
                     for changed_active in (replace(active, native_staging=True),
