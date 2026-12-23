@@ -20543,7 +20543,7 @@ def test_current_hostops_producer_pair_consumer_witness_and_arbitrary_pair_rejec
 
     workflow_sha = git_blob_sha(repo_root / r._HOSTOPS_WORKFLOW)
     personal_sha = git_blob_sha(repo_root / "src/ai_commerce/hostops_v3/personal.py")
-    assert workflow_sha == "6c9daa12eb4753dbd79ded766e8b4d12bf57f402"
+    assert workflow_sha == "625344781169dd4224f185b74a378930dedba766"
     current_pair = (workflow_sha, personal_sha)
     historical_pair = ("33bb73dc6c236ebcc8eb5d83955896c1265880bf", "e92cec77a2be9c07531afaeeecb9e4e9024cf42f")
     for allowlist in (

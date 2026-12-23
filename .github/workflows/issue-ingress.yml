@@ -315,9 +315,13 @@ jobs:
                  exactEnrollmentKeys(params, ['training_owner_setup']) ? 'training_owner_setup' : null);
               // Reuse the exact source-owned closed parameter contract. No request
               // bytes become a command, path, environment variable or argument.
+              const abortScope = enrollmentOperation === 'deploy_wakehub_supervisor' &&
+                exactEnrollmentKeys(params, ['abort_pending_a03_publication']);
               let issueScopeValid = false;
-              if (issueScopeKind && typeof issue.body === 'string' && Buffer.byteLength(issue.body, 'utf8') <= 12000) {
-                const validator = "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.wakehub_runtime.runner import _project_issue_config_selection; _project_issue_config_selection(json.load(sys.stdin),'INVALID_PARAMETERS'); print('ISSUE_CONFIG_VALIDATED')";
+              if ((issueScopeKind || abortScope) && typeof issue.body === 'string' && Buffer.byteLength(issue.body, 'utf8') <= 12000) {
+                const validator = abortScope ?
+                  "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.wakehub_runtime.runner import _a03_pending_abort_selection; _a03_pending_abort_selection(json.load(sys.stdin),'INVALID_PARAMETERS'); print('ISSUE_CONFIG_VALIDATED')" :
+                  "import json,sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); from ai_commerce.wakehub_runtime.runner import _project_issue_config_selection; _project_issue_config_selection(json.load(sys.stdin),'INVALID_PARAMETERS'); print('ISSUE_CONFIG_VALIDATED')";
                 try {
                   const verdict = require('child_process').execFileSync('python', ['-I','-B','-c',validator], {
                     cwd: process.env.GITHUB_WORKSPACE, input: JSON.stringify(params), encoding: 'utf8',
@@ -420,8 +424,11 @@ jobs:
               const scopeCodeValid = !Object.values(issueScopeCodes).includes(
                 typeof row?.code === 'string' ? row.code.split('+')[0] : '') ||
                 (observed && issueScopeValid && row.code === issueScopeCodes[issueScopeKind]);
-              const observedValid = scopeCodeValid && (!observed || sync || snapshot || (typeof row.code === 'string' &&
+              const abortCodeValid = row?.code !== 'SUPERVISOR_A03_PENDING_ABORT_UPGRADED' ||
+                (observed && abortScope && issueScopeValid);
+              const observedValid = scopeCodeValid && abortCodeValid && (!observed || sync || snapshot || (typeof row.code === 'string' &&
                 (read ? ['TASK_READY','TASK_INSTANCE_PRESENT'].includes(row.code.split('+')[0]) :
+                  abortScope ? issueScopeValid && row.code === 'SUPERVISOR_A03_PENDING_ABORT_UPGRADED' :
                   issueScopeKind ? issueScopeValid && row.code === issueScopeCodes[issueScopeKind] &&
                     (issueScopeKind !== 'production_research' || params.production_research.request.source_sha === context.sha) :
                   clearPending ? row.code === 'PROJECT_EF02_SCOPE_CONFIGURED' :

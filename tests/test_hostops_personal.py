@@ -164,7 +164,7 @@ class BoundPersonalReceiptTests(unittest.TestCase):
         producer = blob(MODULE)
         changed = MODULE.read_bytes().replace(b"\r\n", b"\n") + b"\n# Unreviewed producer\n"
         mutated = hashlib.sha1(f"blob {len(changed)}\0".encode("ascii") + changed).hexdigest()
-        self.assertEqual(workflow, "6c9daa12eb4753dbd79ded766e8b4d12bf57f402")
+        self.assertEqual(workflow, "625344781169dd4224f185b74a378930dedba766")
         last_workflow = "33bb73dc6c236ebcc8eb5d83955896c1265880bf"
         previous_workflow = "da9b9c9e17c540fe0f2c9676d4fe6029e9888673"
         historical_workflow = "81cad912cf6d645629e5b56f7987a309120a0004"
@@ -317,9 +317,18 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                                 "market": "US", "locale": "en-US", "as_of": "2026-12-14T00:00:00Z",
                                 "lookback_days": 30, "topic": None,
                                 "allowed_effects": ["IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF"]}}}
+        abort = {"abort_pending_a03_publication":{
+            "original_proof":{"issue_number":16,"issue_id":76,"owner_id":self.OWNER_ID,
+                              "comment_id":1001,"issued_ms":1798007832000},
+            "original_parameters":{"production_a03_brain":{"repository_id":self.REPO_ID,"owner_id":self.OWNER_ID,
+                "bind_successor_a10_request_sha256":"6"*64,"recover_lost_a03":{
+                    "request_sha256":"1"*64,"decision_id":"2"*64,"packet_id":"3"*64,
+                    "reservation_id":"4"*64,"demand_rowid":1129,"record_sha256":"5"*64}}},
+            "expected_run_sha256":"7"*64}}
         for params, code in ((grant, "PROJECT_ISSUE_SCOPE_CONFIGURED"),
                              (append, "PROJECT_ISSUE_BINDINGS_CONFIGURED"),
-                             (research, "PROJECT_A10_RESEARCH_REGISTERED")):
+                             (research, "PROJECT_A10_RESEARCH_REGISTERED"),
+                             (abort, "SUPERVISOR_A03_PENDING_ABORT_UPGRADED")):
             native = hostops._supervisor_receipt(code, 17, self.SHA)
             with self.dispatch("write", "deploy_wakehub_supervisor") as (payload, env, output), \
                  patch.object(hostops, "_deploy_protected_supervisor", return_value=native):
@@ -336,7 +345,8 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                 cases.append(case)
                 for other in ("SUPERVISOR_STARTED_HEALTH_OBSERVED", "PROJECT_EF02_SCOPE_CONFIGURED",
                               *(scope_code for scope_code in ("PROJECT_ISSUE_SCOPE_CONFIGURED",
-                                  "PROJECT_ISSUE_BINDINGS_CONFIGURED", "PROJECT_A10_RESEARCH_REGISTERED")
+                                  "PROJECT_ISSUE_BINDINGS_CONFIGURED", "PROJECT_A10_RESEARCH_REGISTERED",
+                                  "SUPERVISOR_A03_PENDING_ABORT_UPGRADED")
                                 if scope_code != code)):
                     bad = copy.deepcopy(case)
                     bad.update(name=code + "_wrong_" + other, accept=False, raw=encode(dict(row, code=other)))
@@ -372,6 +382,18 @@ class BoundPersonalReceiptTests(unittest.TestCase):
                     held_row = dict(json.loads(held["raw"]), status="HOLD", code="PROJECT_A10_RESEARCH_SOURCE_MISMATCH")
                     held.update(name=code + "_wrong_source_hold", accept=True, raw=encode(held_row), expected=held_row)
                     cases.append(held)
+
+        # The protected receipt consumer must accept only this exact success code
+        # for this mutually exclusive operation; generic deploy never attests abort.
+        from ai_commerce.wakehub_runtime import runner
+        r_expected={"operation":"deploy_wakehub_supervisor","source_sha":self.SHA}
+        r_row={**r_expected,"status":"OBSERVED","code":"SUPERVISOR_A03_PENDING_ABORT_UPGRADED",
+               "arbitrary_shell_enabled":False,"exact_chat_verified":False,"wake_sent":False}
+        runner._validate_bound_hostops_result(r_row,r_expected,abort)
+        for params,row in (({},r_row),(abort,dict(r_row,code="SUPERVISOR_STARTED_HEALTH_OBSERVED")),
+                           (dict(abort,standing_ef02={}),r_row)):
+            with self.assertRaises(runner.RuntimeHold):
+                runner._validate_bound_hostops_result(row,r_expected,params)
 
         # Preserve the complete pre-existing supervisor native outcome matrix.
         # These operations are no longer eligible for the legacy sanitizer.
@@ -9622,6 +9644,188 @@ $out | ConvertTo-Json -Compress
                     self.active.return_value=True
                     hostops._persistent_clean_source.return_value=self.source
         self.stop_effect.assert_not_called(); self.launch.assert_not_called()
+
+    def stage_pending_a03_abort(self):
+        journal, _ = self.stage_project_ef02_deployment()
+        r = self.runtime
+        # Real registered snapshot with all existing lineage table groups.
+        # Historical content itself is supplied by the separately tested classifier.
+        with closing(sqlite3.connect(journal)) as db, db:
+            db.execute(r._SOURCE_TABLE)
+            for group in (r._EXECUTION_TABLES,r._DECISION_TABLES,r._CONTINUITY_TABLES):
+                for sql in group.values(): db.execute(sql)
+        old_config = self.config.read_bytes()
+        selector = {"request_sha256":"1"*64,"decision_id":"2"*64,"packet_id":"3"*64,
+                    "reservation_id":"4"*64,"demand_rowid":1129,"record_sha256":"5"*64}
+        original_params = {"production_a03_brain":{"repository_id":1435558901,"owner_id":301941572,
+                           "bind_successor_a10_request_sha256":"6"*64,"recover_lost_a03":selector}}
+        original = {"issue_number":16,"issue_id":76,"owner_id":301941572,
+                    "comment_id":1001,"issued_ms":1798007832000}
+        self.prior["project_issue_config"] = {"before":r.bytes_digest(old_config),"after":"7"*64,
+                                               "approval":r.digest([original,original_params])}
+        old_run = json.dumps(self.prior,separators=(",",":"))
+        self.values["Run"] = old_run
+        self.publish_health(mode=r._OPERATIONAL_TICK_V1)
+        old_health = self.values["Health"]
+        self.sha = self.env["GITHUB_SHA"] = "f"*40
+        self.source = hostops._persistent_clean_source.return_value = "f"*64
+        self.mock(hostops,"_verify_prior_supervisor_source",return_value="GIT_HISTORY_REHASHED")
+        params={"abort_pending_a03_publication":{"original_proof":original,"original_parameters":original_params,
+                                                      "expected_run_sha256":r.bytes_digest(old_run.encode())}}
+        self.issue_params=params
+        self.approval["issue"]["body"]=event("write",self.op,params)["issue"]["body"]
+        self.approval["comment"]["id"]=1002
+        # Existing historic classifier is tested separately end-to-end. Run
+        # actual new publication envelope, snapshot/approval and retirement.
+        self.mock(r,"_read_a03_brain_standing_policy",return_value=object())
+        self.mock(r,"_a03_production_rollback_db",side_effect=lambda *_:nullcontext())
+        self.mock(r,"_a03_reader_rollback_db",side_effect=lambda *_:nullcontext())
+        self.mock(r,"_a03_cleared_owner_intake",return_value=(object(),object()))
+        history=self.mock(r,"_a03_observe_lost_presend_history",return_value={
+            "status":"HISTORY_ONLY","continuation_authorized":False,"a10_request_sha256":"6"*64,**selector})
+        def stop(pid,created,executable,owner,checkpoint):
+            self.assertEqual((pid,created,executable,owner),(123,456,self.executable,self.owner))
+            checkpoint()
+            reserved=json.loads(self.values["UpgradePending"])
+            self.assertEqual(reserved["run"],old_run)
+            self.assertEqual(self.values["Run"],old_run)
+            self.assertNotIn(f"RetiredRun_{self.prior['nonce']}",self.values)
+            self.stop_effect(pid,created)
+            self.state="READY"
+            self.active.return_value=False
+        self.stop.side_effect=stop
+        def start(nonce):
+            key=f"RetiredRun_{self.prior['nonce']}"
+            self.assertEqual(json.loads(self.values[key])["run"],old_run)
+            self.assertIsNone(self.values.get("Run"))
+            self.assertEqual(self.config.read_bytes(),old_config)
+            self.state="baada257-28df-48ab-8af9-c61e1d86d41a"
+            self.publish_health(nonce=nonce,pid=124,created=999,mode=r._OPERATIONAL_TICK_V1,
+                                health="CHROME_OWNED")
+            return self.state
+        self.launch.side_effect=start
+        return journal, old_config, old_run, old_health, history
+
+    def test_pending_a03_abort_archives_exact_old_run_before_upgrade(self):
+        journal, before, old_run, old_health, history=self.stage_pending_a03_abort()
+        original_journal=journal.read_bytes()
+        receipt=self.dispatch()
+        self.assertEqual((receipt["status"],receipt["code"]),("OBSERVED","SUPERVISOR_A03_PENDING_ABORT_UPGRADED"))
+        self.assertFalse(receipt["wake_sent"])
+        key=f"RetiredRun_{self.prior['nonce']}"
+        saved=json.loads(self.values[key])
+        self.assertEqual(saved["run"],old_run)
+        self.assertEqual(saved["health"],old_health)
+        self.assertEqual(saved["source_provenance"],"GIT_HISTORY_REHASHED")
+        current=json.loads(self.values["Run"])
+        self.assertNotIn("project_issue_config",current)
+        self.assertEqual((current["source_sha"],current["config_digest"]),(self.sha,self.config_pin))
+        self.assertEqual((self.config.read_bytes(),journal.read_bytes()),(before,original_journal))
+        self.assertGreaterEqual(history.call_count,2)
+        self.stop_effect.assert_called_once(); self.launch.assert_called_once()
+        self.publish_delta.assert_not_called()
+        self.assertIsNone(self.values.get("UpgradePending"))
+        self.assertIsNone(self.values.get("StartPending"))
+        terminal=dict(self.values)
+        self.env["GITHUB_RUN_ATTEMPT"]="2"
+        self.assertEqual(self.dispatch()["status"],"HOLD")
+        self.assertEqual(self.values,terminal)
+        self.stop_effect.assert_called_once(); self.launch.assert_called_once()
+
+    def test_pending_a03_abort_rejects_wrong_proof_and_effect_before_stop(self):
+        journal, before, old_run, _, history=self.stage_pending_a03_abort()
+        original_journal=journal.read_bytes()
+        baseline=dict(self.values)
+        original=self.issue_params["abort_pending_a03_publication"]
+        for fault in ("run-hash","approval","after-config","wrong-launch-pin","return-or-stage","wrong-source","owner","archive-conflict"):
+            with self.subTest(fault=fault):
+                selected=copy.deepcopy(original)
+                self.values.clear(); self.values.update(baseline)
+                if fault=="run-hash": selected["expected_run_sha256"]="8"*64
+                if fault=="approval": selected["original_proof"]["comment_id"]+=1
+                if fault=="after-config":
+                    raw=json.loads(old_run); raw["project_issue_config"]["before"]="8"*64
+                    raw["project_issue_config"]["after"]=self.runtime.bytes_digest(before)
+                    self.values["Run"]=json.dumps(raw)
+                    selected["expected_run_sha256"]=self.runtime.bytes_digest(self.values["Run"].encode())
+                if fault=="wrong-launch-pin":
+                    raw=json.loads(old_run);raw["config_digest"]="8"*64
+                    self.values["Run"]=json.dumps(raw)
+                    selected["expected_run_sha256"]=self.runtime.bytes_digest(self.values["Run"].encode())
+                if fault=="return-or-stage": history.side_effect=self.runtime.RuntimeHold("A03_LOST_PRESEND_HISTORY_UNVERIFIED")
+                if fault=="wrong-source": hostops._verify_prior_supervisor_source.return_value="UNVERIFIED"
+                if fault=="owner": self.owner_session.return_value=(self.owner,"8"*64)
+                if fault=="archive-conflict": self.values[f"RetiredRun_{self.prior['nonce']}"]="FOREIGN"
+                params={"abort_pending_a03_publication":selected}
+                self.approval["issue"]["body"]=event("write",self.op,params)["issue"]["body"]
+                prior=dict(self.values)
+                try:
+                    self.assertEqual(self.dispatch()["status"],"HOLD")
+                    self.store.assert_not_called(); self.stop_effect.assert_not_called(); self.launch.assert_not_called()
+                    self.assertEqual((self.config.read_bytes(),journal.read_bytes(),self.values),(before,original_journal,prior))
+                finally:
+                    history.side_effect=None
+                    hostops._verify_prior_supervisor_source.return_value="GIT_HISTORY_REHASHED"
+                    self.owner_session.return_value=(self.owner,self.desktop)
+
+    def test_pending_a03_abort_resumes_archived_stop_without_overwrite(self):
+        journal,before,old_run,old_health,_=self.stage_pending_a03_abort()
+        original_journal=journal.read_bytes()
+        key=f"RetiredRun_{self.prior['nonce']}"
+        def store(name,value):
+            if name=="Health" and value is None:
+                raise OSError("fixture crash after archive")
+            self.values[name]=value
+        self.store.side_effect=store
+        self.assertEqual(self.dispatch()["status"],"HOLD")
+        self.assertEqual(json.loads(self.values[key])["run"],old_run)
+        archived=self.values[key]
+        pending=self.values["UpgradePending"]
+        self.stop_effect.assert_called_once(); self.launch.assert_not_called()
+        self.assertEqual(self.values["Health"],old_health)
+        self.store.side_effect=self.values.__setitem__
+        self.store.reset_mock()
+        self.env["GITHUB_RUN_ATTEMPT"]="2"
+        self.approval["comment"]["id"]=1003
+        frozen=dict(self.values)
+        self.assertEqual(self.dispatch()["status"],"HOLD")
+        self.assertEqual(self.values,frozen)
+        self.store.assert_not_called(); self.launch.assert_not_called()
+        self.approval["comment"]["id"]=1002
+        self.values[key]="FOREIGN"
+        frozen=dict(self.values)
+        self.assertEqual(self.dispatch()["status"],"HOLD")
+        self.assertEqual(self.values,frozen)
+        self.store.assert_not_called(); self.launch.assert_not_called()
+        self.values[key]=archived
+        self.assertEqual(self.dispatch()["code"],"SUPERVISOR_A03_PENDING_ABORT_UPGRADED")
+        self.assertEqual(self.values[key],archived)
+        self.assertFalse(any(c.args[0]==key for c in self.store.call_args_list))
+        self.stop_effect.assert_called_once(); self.launch.assert_called_once()
+        self.assertEqual((self.config.read_bytes(),journal.read_bytes()),(before,original_journal))
+
+    def test_pending_a03_abort_orphaned_start_reservation_is_not_replayed(self):
+        journal,before,old_run,_,_=self.stage_pending_a03_abort()
+        original_journal=journal.read_bytes()
+        def store(name,value):
+            if name=="StartPending" and value is not None:
+                raise OSError("fixture crash between upgrade nonce and StartPending")
+            self.values[name]=value
+        self.store.side_effect=store
+        self.assertEqual(self.dispatch()["status"],"HOLD")
+        key=f"RetiredRun_{self.prior['nonce']}"
+        self.assertEqual(json.loads(self.values[key])["run"],old_run)
+        self.assertIn("nonce",json.loads(self.values["UpgradePending"]))
+        self.assertIsNone(self.values.get("StartPending"))
+        self.stop_effect.assert_called_once(); self.launch.assert_not_called()
+        frozen=dict(self.values)
+        self.store.side_effect=self.values.__setitem__
+        self.store.reset_mock()
+        self.env["GITHUB_RUN_ATTEMPT"]="2"
+        self.assertEqual(self.dispatch()["status"],"HOLD")
+        self.assertEqual(self.values,frozen)
+        self.store.assert_not_called(); self.stop_effect.assert_called_once(); self.launch.assert_not_called()
+        self.assertEqual((self.config.read_bytes(),journal.read_bytes()),(before,original_journal))
 
     def test_live_project_issue_grant_reconciles_exact_target_without_restarting(self):
         journal = self.select_project_issue_grant()
