@@ -21813,6 +21813,7 @@ def test_a03_settle_pins_original_before_storage_and_never_resends(project_issue
 
 @pytest.mark.parametrize(("case", "expected_code", "exact"), [
     ("valid", "A03_PRESEND_EXACT_ROOM_AND_EMPTY_COMPOSER", True),
+    ("valid_fresh", "A03_PRESEND_EXACT_ROOM_AND_EMPTY_COMPOSER", True),
     ("draft", "A03_PRESEND_DRAFT_PRESENT", True),
     ("room", "A03_PRESEND_ROOM_ANCHOR_NOT_VISIBLE", True),
     ("unstable", "A03_PRESEND_INVENTORY_UNVERIFIED", True),
@@ -21826,7 +21827,25 @@ def test_a03_retained_observer_only_uses_original_private_reads(monkeypatch, cas
 
     dot_sha = r.cdp_doorbell._OWNER_DOT_URL_SHA256
     anchor = r.cdp_doorbell.A03OwnerRoomAnchor(dot_sha, "Sentinel_" + "0" * 32, "a" * 64, "b" * 64)
-    policy = SimpleNamespace(owner_room=anchor)
+    policy = r._A03BrainStandingPolicy("c" * 64, None, "2026-12-13T00:00:00Z", "d" * 40,
+                                       owner_room=anchor)
+    if case == "valid_fresh":
+        fresh = r.cdp_doorbell.A03OwnerRoomAnchor(dot_sha, "Sentinel_" + "1" * 32, "c" * 64, "d" * 64)
+        prior = r._A03ClearedPredecessor("1" * 64, "2" * 64, "3" * 64, "4" * 64, 1, 1001, 1,
+                                         "5" * 64, "6" * 64, "7" * 64)
+        recovery = r._A03LostRecovery(
+            request_sha256=prior.request_sha256, decision_id="8" * 64, packet_id="9" * 64,
+            reservation_id="a" * 64, record_sha256="b" * 64, demand_rowid=2,
+            approval_sha256="c" * 64, approval_comment_id=1002, previous_executor_sha256="d" * 64,
+            previous_runtime_pin=("e" * 40, "e" * 64, "11111111-1111-1111-1111-111111111111"),
+            browser=("7" * 64, "8" * 64, 9999), delivery_room=fresh,
+        )
+        successor = r._A03SuccessorExecutor(
+            "f" * 64, "0" * 64, "a" * 40, "f" * 64, "22222222-2222-2222-2222-222222222222",
+            anchor.commitment, prior, recovery,
+        )
+        policy = replace(policy, successor_executor=successor)
+    assert (policy.delivery_room != policy.owner_room) is (case == "valid_fresh")
     wire = b"frozen-private-carrier"
     saved = SimpleNamespace(cdp_context_id="1" * 32, cdp_target_id="2" * 32, document="3" * 64,
                             cdp_frame_id="4" * 32, cdp_loader_id="5" * 32, a03_native_run_sha256="6" * 64,
@@ -21841,6 +21860,8 @@ def test_a03_retained_observer_only_uses_original_private_reads(monkeypatch, cas
         assert options["expected"] == original and options["prior_refs"] == ()
         assert options["generation"] == options["revalidate"]() == saved.browser[1]
         assert options["room_scope"] == options["revalidate_room"]()
+        assert options["room_scope"].anchor == policy.delivery_room
+        assert (options["room_scope"].anchor != policy.owner_room) is (case == "valid_fresh")
         assert options["room_scope"].native_run_sha256 == "9" * 64
         assert options["room_scope"].native_run_sha256 != saved.a03_native_run_sha256
         assert not (options.keys() & {"terminal_cleanup", "read_a10", "read_a03", "opening", "staging", "sending"})
