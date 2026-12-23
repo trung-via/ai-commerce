@@ -273,6 +273,7 @@ _HOSTOPS_WORKFLOW = ".github/workflows/issue-ingress.yml"
 # Reviewed producer and sanitizer must appear together at the authenticated run SHA.
 _HOSTOPS_PRODUCER_PATHS = (_HOSTOPS_WORKFLOW, "src/ai_commerce/hostops_v3/personal.py")
 _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "127fbddb70d461c941869b0c81d98d6a6bd07da9"),  # Exact A03 read before generic census.
     # e05c7958 adds the separately validated operational snapshot READ.
     ("13fe5a097a60b2ad88061eed128468a688d28d64", "4b4fd8cdbae1c8f7f6277939333ad47bb2746347"),
@@ -380,6 +381,7 @@ _HOSTOPS_PRODUCER_PAIRS = frozenset({
 }) | _HOSTOPS_SNAPSHOT_PRODUCER_PAIRS
 # Only the reviewed I03 protected publisher may attest configuration updates.
 _HOSTOPS_ISSUE_CONFIG_PRODUCER_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "63f9ed24a350608459893b62aea6062b9709cf6b"),  # Scoped A03 native process discriminator READ.
     ("6c9daa12eb4753dbd79ded766e8b4d12bf57f402", "127fbddb70d461c941869b0c81d98d6a6bd07da9"),  # Exact A03 read before generic census.
     ("81cad912cf6d645629e5b56f7987a309120a0004", "961b440264ab4fd53b9d8ac46de24db2ae6d62c4"),
     ("81cad912cf6d645629e5b56f7987a309120a0004", "66a87e0beaf9672e7c6c06491d5cdf17a15f6162"),
@@ -11991,15 +11993,16 @@ def _a03_research_observation():
                 policy_run_match="UNKNOWN", original_run_match="UNKNOWN", package="UNKNOWN", package_sha256=None)
 
 
-def _observe_a03_research(db, runtime, research, tables, watermark, *, deadline=None):
+def _observe_a03_research(db, runtime, research, tables, watermark, *, deadline=None, retained_witness=False):
     """Discard any late result after all protected read contexts have closed."""
     if deadline is not None and time.monotonic() >= deadline:
         return _a03_research_observation()
-    result = _observe_a03_research_body(db, runtime, research, tables, watermark, deadline=deadline)
+    options = {"retained_witness": True} if retained_witness else {}
+    result = _observe_a03_research_body(db, runtime, research, tables, watermark, deadline=deadline, **options)
     return result if deadline is None or time.monotonic() < deadline else _a03_research_observation()
 
 
-def _observe_a03_research_body(db, runtime, research, tables, watermark, *, deadline):
+def _observe_a03_research_body(db, runtime, research, tables, watermark, *, deadline, retained_witness=False):
     """Reconcile existing production and Wake custody; never dispatch or reserve."""
     from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
     from ai_commerce.production_orchestration.a03_brain_acceptance import inspect_a04_brain_readiness
@@ -12132,6 +12135,23 @@ def _observe_a03_research_body(db, runtime, research, tables, watermark, *, dead
                 result.update(phase=saved.phase, decision_id=decision_id, demand_rowid=decision_rowid, packet_id=packet_id,
                               reservation_id=reservation_id, cleared=cleared, user_turn_observed=user_ref is not None,
                               original_run_sha256=saved.a03_native_run_sha256, package="NOT_PINNED")
+                if (retained_witness and cleared == "NOT_CLEARED" and policy.owner_room is not None
+                        and _is_exact_retained_a03_presend(runtime, saved)
+                        and runtime.journal._current_decision_revision(db, expected.obligation_key) == decision_id):
+                    schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='chrome_lifecycle'").fetchone()
+                    if schema == (_CHROME_TABLE,):
+                        lifecycle = db.execute("SELECT record FROM chrome_lifecycle WHERE singleton=1").fetchone()
+                        if lifecycle is not None:
+                            chrome = _decode_unique(lifecycle[0])
+                            _validate_chrome(chrome)
+                            check_time()
+                            # Private local observation only, stripped by the scoped collector.
+                            result["_retained_presend"] = {
+                                "row_sha256": digest([decision_rowid, decision_id, packet_id, chat_id, raw]),
+                                "lifecycle_sha256": bytes_digest(lifecycle[0].encode("utf-8")),
+                                "browser": saved.browser, "scope": chrome["scope"],
+                                "process": chrome["process"], "launch_empty": chrome["launch"] is None,
+                            }
                 if saved.a03_observation_sha256 is not None:
                     result["package"] = "UNVERIFIED"
                     account_sha = (None if policy.account_id is None

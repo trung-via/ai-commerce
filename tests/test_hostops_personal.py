@@ -2713,7 +2713,8 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
         calls = []
         mode = ["generic_timeout"]
 
-        def observe(db, config, query, tables, watermark, *, deadline):
+        def observe(db, config, query, tables, watermark, *, deadline, retained_witness=False):
+            self.assertTrue(retained_witness)
             self.assertTrue(db.in_transaction)
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("CREATE TABLE forbidden(x)")
@@ -2755,6 +2756,16 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
                 self.assertEqual(calls, ["generic"])
                 self.assertEqual(a10_only["original_return"], r._a10_return_observation("UNVERIFIED"))
                 self.assertEqual(self.path.read_bytes(), before)
+            # A late triad recheck performs the exact retained read only.
+            calls.clear()
+            triad_context = research.copy() | {"a03": default.copy()}
+            with patch.object(r, "_private_identity", return_value="owner"):
+                late = hostops._wake_observe_journal(r, self.path, self.root, "owner", 1_800_000_000_000,
+                    a10_context=(cfg, triad_context), exact_a03_only=True)
+            self.assertEqual(late["status"], "OBSERVED")
+            self.assertEqual(calls, ["exact"])
+            self.assertEqual(triad_context["a03"], exact)
+            self.assertEqual(self.path.read_bytes(), before)
             for scenario, status, expected in (
                 ("generic_timeout", "TIMEOUT", exact), ("sql_interrupt", "TIMEOUT", exact),
                 ("normal", "OBSERVED", exact),
@@ -2854,6 +2865,168 @@ class WakeHubOperationalSnapshotTests(unittest.TestCase):
             self.assertNotIn("policy_executor_sha256", public)
             self.assertNotIn(self.SECRET, json.dumps(public))
             self.assertNotIn(raw_run, json.dumps(public))
+
+    def test_retained_a03_triad_truth_table_and_public_projection(self):
+        r = self.runtime
+        scope, desktop = "1" * 64, "2" * 64
+        a, b, c = "3" * 64, "4" * 64, "5" * 64
+        baseline = r._a03_research_observation() | {
+            "selection": "OWNER_ASSUMPTION", "intake": "VERIFIED", "phase": "PRE_SEND",
+            "decision_id": a, "demand_rowid": 1129, "packet_id": b, "reservation_id": c,
+            "request_sha256": "6" * 64, "intake_sha256": "7" * 64,
+            "cleared": "NOT_CLEARED", "user_turn_observed": False, "package": "NOT_PINNED",
+        }
+        self.assertTrue(hostops._valid_a03_research_snapshot(hostops._wake_a03_public_projection(baseline), registered=True))
+        for s, j, o, reason in (
+            (a, a, a, "THREE_WAY_MATCH"), (a, b, b, "JOURNAL_NATIVE_MATCH"),
+            (a, b, a, "SAVED_NATIVE_MATCH"), (a, a, b, "NATIVE_DISAGREES"),
+            (a, b, c, "NATIVE_DISAGREES"),
+        ):
+            for current_scope, current_desktop, created in ((scope, desktop, 42), (b, desktop, 42),
+                                                              (scope, c, 42), (scope, desktop, 43)):
+                witness = {"browser": (r.digest([scope, desktop]), s, 42),
+                           "scope": scope, "process": j, "launch_empty": True,
+                           "row_sha256": self.SECRET, "lifecycle_sha256": self.SECRET}
+                actual = hostops._wake_a03_triad_result(r, witness, current_scope, o, created, current_desktop)
+                self.assertEqual(actual["reason"], reason)
+                self.assertEqual((actual["saved_eq_journal"], actual["saved_eq_native"],
+                                  actual["journal_eq_native"]), (s == j, s == o, j == o))
+                self.assertEqual(actual["scope_matches"], current_scope == scope)
+                self.assertEqual(actual["saved_scope_desktop_matches"], (current_scope, current_desktop) == (scope, desktop))
+                self.assertEqual(actual["saved_creation_matches"], created == 42)
+                projection = hostops._wake_a03_public_projection(baseline | {
+                    "_retained_presend": witness, "_triad_run_pin": self.SECRET, "custody_triad": actual})
+                self.assertTrue(hostops._valid_a03_research_snapshot(projection, registered=True))
+                self.assertNotIn(self.SECRET, json.dumps(projection))
+                for changed in (dict(continuation_authorized=True), dict(raw=self.SECRET), dict(saved_eq_native=1),
+                                dict(reason=None), dict(saved_eq_journal=True,saved_eq_native=True,journal_eq_native=False,reason=None),
+                                dict(saved_eq_journal=True,saved_eq_native=False,journal_eq_native=True,reason=None),
+                                dict(saved_eq_journal=False,saved_eq_native=True,journal_eq_native=True,reason=None)):
+                    bad = projection | {"custody_triad": actual | changed}
+                    self.assertFalse(hostops._valid_a03_research_snapshot(bad, registered=True))
+                for changed in (dict(phase="SEND_RESERVED"), dict(phase="UNKNOWN"), dict(cleared="CLEARED"),
+                                dict(user_turn_observed=True)):
+                    self.assertFalse(hostops._valid_a03_research_snapshot(projection | changed, registered=True))
+        for reason in ("LAUNCH_UNRESOLVED", "JOURNAL_BROWSER_UNVERIFIED", "NATIVE_UNVERIFIED", "CUSTODY_CHANGED"):
+            projection = hostops._wake_a03_public_projection(baseline | {
+                "custody_triad": hostops._wake_a03_triad_unknown(reason)})
+            self.assertTrue(hostops._valid_a03_research_snapshot(projection, registered=True))
+
+    def test_retained_a03_observer_requires_same_native_generation_and_owner_session(self):
+        r = self.runtime
+        owner = (self.local, 4, "owner")
+        raw = "private-test-run"
+        desktop = "a" * 64
+        run_pin = owner, desktop, r.bytes_digest(raw.encode())
+        project = (None, 4, "owner", (desktop, "test-pin", {}))
+        identity = ((("127.0.0.1", 9444, 123),),
+                    ((123, "image", self.SECRET, 4, "owner", 42),))
+        scope, process = "b" * 64, "c" * 64
+        for scenario in ("stable", "native_drift", "wrong_session", "owner_drift", "run_drift", "launch_pending"):
+            from types import SimpleNamespace
+            probe = SimpleNamespace(_clean_launch_pending=lambda: False, _clean_pending=lambda _: False,
+                                    _CLEAN_TASK_PENDING="pending")
+            state = {}
+            observation = hostops._wake_a03_triad_observer(r, probe, run_pin, state)
+            values = {"Run": raw}
+            with (patch.object(r, "_supervisor_owner_session", return_value=(owner, desktop)) as current_owner,
+                  patch.object(r, "_supervisor_deployment_value", side_effect=values.get),
+                  patch.object(r, "_chrome_scope", return_value=scope),
+                  patch.object(r, "_owned_chrome_process", return_value=(process, 42)),
+                  patch.object(r, "_check_project_browser_generation", return_value=420) as generation):
+                observation("first", project, identity)
+                if scenario == "native_drift":
+                    generation.side_effect = r.RuntimeHold("CHROME_OBSERVATION_CHANGED")
+                elif scenario == "owner_drift":
+                    current_owner.return_value = (owner, "changed")
+                elif scenario == "run_drift":
+                    values["Run"] = "changed"
+                elif scenario == "launch_pending":
+                    values["UpgradePending"] = "changed"
+                final_identity = identity if scenario != "wrong_session" else (
+                    identity[0], ((123, "image", self.SECRET, 99, "owner", 42),))
+                if scenario == "stable":
+                    observation("last", project, final_identity)
+                    self.assertIn("complete", state)
+                    self.assertEqual(generation.call_args.kwargs, {"native_created": 420})
+                else:
+                    with self.assertRaises((hostops.Denied, r.RuntimeHold)):
+                        observation("last", project, final_identity)
+                    self.assertNotIn("complete", state)
+
+    def test_retained_a03_late_proof_never_reuses_changed_row_or_run(self):
+        r = self.runtime
+        scope, desktop, s, j = "1"*64, "2"*64, "3"*64, "4"*64
+        base = r._a03_research_observation() | {
+            "selection": "OWNER_ASSUMPTION", "intake": "VERIFIED", "phase": "PRE_SEND",
+            "decision_id": "5"*64, "demand_rowid": 1129, "packet_id": "6"*64,
+            "reservation_id": "7"*64, "request_sha256": "8"*64, "intake_sha256": "9"*64,
+            "cleared": "NOT_CLEARED", "user_turn_observed": False, "package": "NOT_PINNED",
+        }
+        owner = self.local, 4, "owner"
+        raw = "raw pinned run"
+        run_pin = owner, desktop, r.bytes_digest(raw.encode())
+        witness = {"browser": (r.digest([scope, desktop]), s, 42), "scope": scope,
+                   "process": j, "launch_empty": True, "row_sha256": "a"*64,
+                   "lifecycle_sha256": "b"*64}
+        env = object()
+        config = SimpleNamespace(path=self.path, raw={"chrome_config": str(self.path)},
+                                 journal=SimpleNamespace(path=self.path))
+        project = env, 4, "owner", (desktop, "config-pin", {})
+        owned = (*owner, env, ((("127.0.0.1", 9444, 123),),
+                              ((123, "image", self.SECRET, 4, "owner", 42),)), desktop)
+        observed = scope, j, 42, project, owned
+        state = {"first": (observed, 420), "complete": observed}
+        for scenario in ("match","row_drift","lifecycle_drift","unavailable","run_drift",
+                         "owner_drift","config_drift","generation_drift","native_launch_pending",
+                         "journal_launch_unresolved","missing_generation"):
+            with self.subTest(scenario=scenario):
+                private = dict(witness)
+                if scenario == "journal_launch_unresolved": private["launch_empty"] = False
+                proj = base | {"_retained_presend": private, "_triad_run_pin": run_pin,
+                               "policy_run_match": "MISMATCH", "original_run_match": "MISMATCH"}
+                research = {"a03": proj}
+                acq = SimpleNamespace(_clean_launch_pending=lambda: scenario == "native_launch_pending",
+                                      _clean_pending=lambda _: False, _CLEAN_TASK_PENDING="marker",
+                                      _read_project_9444_config=lambda *_: (env, {}))
+                def reread(runtime, path, root, sid, time, **kwargs):
+                    self.assertTrue(kwargs["exact_a03_only"])
+                    latest = dict(private)
+                    if scenario == "row_drift": latest["row_sha256"] = "c"*64
+                    if scenario == "lifecycle_drift": latest["lifecycle_sha256"] = "d"*64
+                    kwargs["a10_context"][1]["a03"] = base | {"_retained_presend": latest}
+                    return {"status": "TIMEOUT" if scenario == "unavailable" else "OBSERVED"}
+                def supervisor(runtime, acquisition, root, *, a03_context):
+                    a03_context[1]["_triad_run_pin"] = run_pin
+                    return {"status": "OBSERVED", "task": "TASK_INSTANCE_MATCH", "health": "HEALTH_MATCH_LIVE"}
+                values = {"Run": "changed" if scenario == "run_drift" else raw}
+                before = self.path.read_bytes()
+                with (patch.object(hostops, "_wake_observe_journal", side_effect=reread) as read,
+                      patch.object(hostops, "_wake_supervisor_observation", side_effect=supervisor),
+                      patch.object(r, "_supervisor_deployment_value", side_effect=values.get),
+                      patch.object(r, "_supervisor_owner_session",
+                                   return_value=(owner, "changed" if scenario=="owner_drift" else desktop)),
+                      patch.object(hostops, "_cdp_9444_config_pin",
+                                   return_value="changed" if scenario=="config_drift" else "config-pin"),
+                      patch.object(r, "_check_project_browser_generation", side_effect=(
+                          r.RuntimeHold("CHROME_OBSERVATION_CHANGED") if scenario=="generation_drift" else None),
+                          return_value=420) as generation):
+                    actual = hostops._wake_finish_a03_triad(
+                        r, acq, self.root, config, research,
+                        {} if scenario=="missing_generation" else state, 1_800_000_000_000, "owner")
+                    self.assertEqual(self.path.read_bytes(), before)
+                    self.assertIs(actual["continuation_authorized"], False)
+                    if scenario == "match":
+                        self.assertEqual(actual["reason"], "JOURNAL_NATIVE_MATCH")
+                        self.assertEqual(generation.call_args.kwargs, {"native_created": 420})
+                        read.assert_called_once()
+                    else:
+                        self.assertEqual(actual["status"], "UNKNOWN")
+                        self.assertIsNone(actual["saved_eq_native"])
+                        self.assertIsNone(actual["journal_eq_native"])
+                    public = hostops._wake_a03_public_projection(proj | {"custody_triad": actual})
+                    self.assertNotIn(self.SECRET, json.dumps(public))
+                    self.assertTrue(hostops._valid_a03_research_snapshot(public, registered=True))
 
     def test_live_wal_reads_recent_current_and_retained_without_writing(self):
         self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
@@ -15762,6 +15935,18 @@ class PersonalCdp9444TopologyTests(unittest.TestCase):
                               receipt["infrastructure_ready"]), ("CDP_PROTOCOL_HEALTHY", 1, True))
             self.assertEqual(self.native.call_count, 2)
             self.native.assert_called_with(9444, demand_claims=True, project_profile=env.user_data_dir)
+            phases = []
+            def observer(phase, context, identity):
+                phases.append(phase)
+                self.assertIs(context[0], env)
+                self.assertTrue(identity)
+                if phase == "last":
+                    raise ValueError("private proof fails independently")
+            self.native.reset_mock()
+            same = hostops._wake_cdp_observation(runtime, self.acquisition, self.root, private_observer=observer)
+            self.assertEqual(same, receipt)
+            self.assertEqual(phases, ["first", "last"])
+            self.assertEqual(self.native.call_count, 2)
             read_config.assert_called_with(self.config, local, self.root, self.sid)
             self.session_identity.assert_not_called()
             self.token_identity.assert_not_called()
