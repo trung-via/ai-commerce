@@ -172,6 +172,10 @@ def build_parser() -> argparse.ArgumentParser:
     package_verify.add_argument("--run", type=Path, required=True)
     package_verify.add_argument("--full-decode", action="store_true", help="Full decode is always performed")
 
+    from ai_commerce.distribution.assisted_cli import add_a03_export_args, add_a03_inspect_args
+    add_a03_export_args(e01_commands.add_parser("export-assisted", help="Export verified A03 preview for manual review"))
+    add_a03_inspect_args(e01_commands.add_parser("inspect-assisted", help="Verify A03 manual-review bundle"))
+
     channel = commands.add_parser("channel-capability", help="A07 offline capability registry; never publishes")
     channel_ops = channel.add_subparsers(dest="channel_operation", required=True)
     ch_validate = channel_ops.add_parser("validate", help="Validate a snapshot without importing")
@@ -203,6 +207,8 @@ def build_parser() -> argparse.ArgumentParser:
     d_export.add_argument("--capability-db", type=Path)
     d_inspect = d_ops.add_parser("inspect", help="Verify an exported package including all hashes")
     d_inspect.add_argument("--package", type=Path, required=True)
+    add_a03_export_args(d_ops.add_parser("export-a03", help="Export verified A03 preview for manual review"))
+    add_a03_inspect_args(d_ops.add_parser("inspect-a03", help="Verify A03 manual-review bundle"))
     d_handoff = d_ops.add_parser("handoff", help="Create a manual publication intent")
     d_handoff.add_argument("--package", type=Path, required=True)
     d_handoff.add_argument("--db", type=Path, required=True)
@@ -442,6 +448,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "channel-capability":
             from ai_commerce.distribution.cli import run as channel_run
             return channel_run(args)
+        if args.command == "creative-e2e" and args.e01_command in {"export-assisted", "inspect-assisted"}:
+            from ai_commerce.distribution.assisted_cli import run_a03
+            return run_a03(args, args.e01_command == "export-assisted")
         if args.command == "creative-e2e":
             from ai_commerce.e2e import inspect as e01_inspect, run as e01_run, verify as e01_verify
             if args.e01_command == "run":

@@ -2070,13 +2070,17 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     # Without immutable proof of an additive facade-only change, preserve
     # the package-initializer closure through receipt into the PULSE worker
     # and orchestrator, both covered by reviewed owner registrations.
+    # REAL-01's package/audio/export owners now consume the same BQ interface;
+    # A08's receipt path also reaches the established A17 consumers.
     expected = (
         "a03", "a03-brain-aggregate", "a04-pulse-handoff",
+        "a08", "a17-2", "a17-3",
         "b0-3", "b0-4", "b0-s", "b0-s3", "b0-s3b",
         "b1-3-audio", "b1-3-subtitle", "b3-next-brief", "b3-operations-dashboard",
         "b3-portfolio", "bq-01a", "bq-01b", "bq-02a", "bq-02b", "bq-03a",
         "bq-03b", "bq-04a", "bq-04b", "bq-05a", "bq-05b0", "bq-05b1",
-        "bq-06a", "bq-06b", "production-orchestration", "wakehub-runtime",
+        "bq-06a", "bq-06b", "production-orchestration",
+        "real01-a08-assisted", "real01-m6-audio-srt", "real01-package-bridge", "wakehub-runtime",
     )
     assert affected.runnable and not affected.missing_mapping
     assert affected.selected_groups == expected
