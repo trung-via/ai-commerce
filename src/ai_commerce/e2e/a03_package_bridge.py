@@ -30,7 +30,7 @@ OWNER_RECEIPT = "e01/owner_receipt.json"
 DIRECT_READINESS = "e01/direct-readiness.json"
 MAX_JSON = 1024 * 1024
 ORIGINS = {"HUMAN_SUPPLIED": "LOCAL_IMPORT", "SYNTHETIC_FIXTURE": "SYNTHETIC_FIXTURE",
-           "LOCAL_IMPORTED_PREVIEW": "LOCAL_IMPORT"}
+           "LOCAL_IMPORTED_PREVIEW": "LOCAL_IMPORT", "PROVIDER_GENERATED": "MODEL_GENERATED"}
 CLAIMS = {
     "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN",
     "realization_claim": False, "generation_performed": False,
@@ -386,27 +386,125 @@ def _timeline(spec, fps):
     return scenes
 
 
-def _assets(mapping, timeline):
+_PROOF_KINDS = ("intent", "receipt", "visual_review")
+
+
+def _provider_inputs(parts, pins, path, digest, size, canvas):
+    """Verify caller-pinned observed Flow evidence; no provider attestation/rights grant."""
+    from PIL import Image
+    for kind in _PROOF_KINDS:
+        _require(sha256_bytes(parts[kind]) == _digest(pins[kind]), "FLOW_PROVIDER_PIN_MISMATCH")
+    intent, receipt, visual = (strict_json(parts[k]) for k in _PROOF_KINDS)
+    _require(all(type(v) is dict for v in (intent, receipt, visual)), "FLOW_PROVIDER_SCHEMA")
+    _require(intent.get("schema") == "FlowSingleImageCapabilityIntent.v1"
+             and intent.get("source") == "Google Flow standard Image UI"
+             and intent.get("state") == "PRE_SEND_INTENT"
+             and type(intent.get("max_displayed_credits")) is int and intent["max_displayed_credits"] == 0
+             and type(intent.get("max_outputs")) is int and intent["max_outputs"] == 1
+             and intent.get("model") == "Nano Banana 3"
+             and intent.get("aspect") in ("16:9", "9:16")
+             and intent.get("resolution") == "2K"
+             and type(intent.get("prompt")) is str and bool(intent["prompt"])
+             and sha256_bytes(intent["prompt"].encode("utf-8")) == intent.get("prompt_sha256")
+             and type(intent.get("owner_approval")) is str and bool(intent["owner_approval"]),
+             "FLOW_PROVIDER_INTENT_INVALID")
+    _require(receipt.get("schema") == "FlowSingleImageCapabilityReceipt.v1"
+             and receipt.get("intent_sha256") == pins["intent"]
+             and receipt.get("status") == "GENERATED_DOWNLOADED_VERIFIED"
+             and receipt.get("native_flow_observed") is True
+             and receipt.get("full_decode_verified") is True
+             and receipt.get("product_evidence") == "NOT_ESTABLISHED"
+             and receipt.get("publication") == "NOT_ATTEMPTED"
+             and receipt.get("training") == "NOT_ADMITTED"
+             and receipt.get("rights_status", "UNKNOWN") == "UNKNOWN"
+             and receipt.get("provider", "google_flow") == "google_flow"
+             and receipt.get("model_observed") == intent["model"]
+             and receipt.get("aspect") == intent["aspect"]
+             and receipt.get("resolution_ui") == intent["resolution"]
+             and receipt.get("download") == "original 2K"
+             and receipt.get("format") == "PNG"
+             and type(receipt.get("asset_id")) is str and bool(receipt["asset_id"])
+             and all(type(receipt.get(k)) is int and receipt[k] == v for k, v in
+                     {"outputs": 1, "submit_calls": 1, "displayed_credit_cost": 0,
+                      "size_bytes": size}.items())
+             and receipt.get("sha256") == digest,
+             "FLOW_PROVIDER_RECEIPT_INVALID")
+    _require(visual.get("schema") == "FlowVisualReview.v1"
+             and visual.get("receipt_sha256") == pins["receipt"]
+             and visual.get("original_preserved") is True
+             and visual.get("watermark_visible") is True,
+             "FLOW_PROVIDER_WATERMARK_UNVERIFIED")
+    dims = receipt.get("dimensions")
+    _require(type(dims) is list and len(dims) == 2 and all(type(v) is int and v > 0 for v in dims),
+             "FLOW_PROVIDER_DIMENSIONS_INVALID")
+    _require(abs(Fraction(*dims) / Fraction(*map(int, intent["aspect"].split(":"))) - 1) <= Fraction(1, 100),
+             "FLOW_PROVIDER_DIMENSIONS_INVALID")
+    # Decode the exact opened original, not merely the metadata/container.
+    with open_regular(path) as stream:
+        _require(copy_and_hash(stream) == (digest, size), "FLOW_PROVIDER_IMAGE_CHANGED")
+        stream.seek(0)
+        with Image.open(stream) as image:
+            _require(image.format == "PNG" and list(image.size) == dims
+                     and image.mode == receipt.get("image_mode"), "FLOW_PROVIDER_DIMENSIONS_INVALID")
+            image.verify()
+        stream.seek(0)
+        with Image.open(stream) as image:
+            image.load()
+    return {"provider": "google_flow", "model": receipt["model_observed"],
+            "intent_sha256": pins["intent"], "receipt_sha256": pins["receipt"],
+            "visual_review_sha256": pins["visual_review"], "watermark_visible": True,
+            "product_evidence": "NOT_ESTABLISHED", "rights_status": "UNKNOWN",
+            "provider_attested": False, "verification_scope": "PINNED_OBSERVED_RECEIPT_AND_LOCAL_BYTES",
+            "aspect_adaptation": {"method": "FIT_PAD", "source_dimensions": dims,
+                                  "canvas_dimensions": [canvas.width, canvas.height],
+                                  "distortion": False, "crop": False}}
+
+
+def _provider_ref(proof, kind):
+    return f"e01/provider-proof/{proof['receipt_sha256']}/{kind}.json"
+
+
+def _provider_pin_values(proof):
+    return {kind: proof[f"{kind}_sha256"] for kind in _PROOF_KINDS}
+
+
+def _assets(mapping, timeline, canvas):
     _require(type(mapping) is dict and set(mapping) == {s["scene_id"] for s in timeline},
              "PACKAGE_SCENE_ASSET_SET")
-    sources, paths, hashes = [], set(), set()
+    sources, paths, hashes = [], set(), {}
     for scene in timeline:
         row = mapping[scene["scene_id"]]
-        _require(type(row) is dict and set(row) == {"path", "asset_origin"}
-                 and type(row["path"]) is str and row["asset_origin"] in ORIGINS,
-                 "PACKAGE_ASSET_FIELDS")
+        _require(type(row) is dict and row.get("asset_origin") in ORIGINS
+                 and set(row) == ({"path", "asset_origin", "provider_proof"}
+                                   if row["asset_origin"] == "PROVIDER_GENERATED" else {"path", "asset_origin"})
+                 and type(row["path"]) is str, "PACKAGE_ASSET_FIELDS")
         path = _local(row["path"])
         mime = MIME.get(path.suffix.lower())
-        _require(mime is not None and path not in paths, "PACKAGE_ASSET_PATH")
+        _require(mime is not None, "PACKAGE_ASSET_PATH")
         with open_regular(path) as stream:
             _require(0 < os.fstat(stream.fileno()).st_size <= MAX_IMAGE_BYTES,
                      "PACKAGE_ASSET_SIZE")
             digest, count = copy_and_hash(stream)
-        # compose_images cannot bind different manifests to identical content IDs.
-        _require(digest not in hashes, "PACKAGE_DUPLICATE_ASSET_CONTENT")
+        proof = None
+        parts = None
+        if row["asset_origin"] == "PROVIDER_GENERATED":
+            supplied = row["provider_proof"]
+            _require(mime == "image/png" and type(supplied) is dict
+                     and set(supplied) == {f"{kind}_{suffix}" for kind in _PROOF_KINDS
+                                           for suffix in ("path", "sha256")}, "FLOW_PROVIDER_PROOF_REQUIRED")
+            parts = {kind: _read(supplied[f"{kind}_path"]) for kind in _PROOF_KINDS}
+            pins = {kind: supplied[f"{kind}_sha256"] for kind in _PROOF_KINDS}
+            proof = _provider_inputs(parts, pins, path, digest, count, canvas)
+        # Only an exact provider proof may reuse identical content; one import
+        # manifest/reference is reused across roles. Other origins retain the
+        # existing duplicate guard, including mixed provider/human labels.
+        repeat = digest in hashes
+        _require(not repeat or (proof is not None and hashes[digest] == proof),
+                 "PACKAGE_DUPLICATE_ASSET_CONTENT")
+        _require(path not in paths or repeat, "PACKAGE_ASSET_PATH")
         paths.add(path)
-        hashes.add(digest)
-        sources.append((path, mime, row["asset_origin"], digest, count))
+        hashes[digest] = proof
+        sources.append((path, mime, row["asset_origin"], digest, count, proof, parts))
     return sources
 
 
@@ -525,7 +623,7 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     _require(type(silence) is bool, "PACKAGE_AUDIO_INVALID")
     timeline = _timeline(spec, fps)
     mapping = strict_json(_read(scene_assets)) if isinstance(scene_assets, (str, Path)) else scene_assets
-    sources = _assets(mapping, timeline)
+    sources = _assets(mapping, timeline, canvas)
     root = _local(output)
     _require(root != Path(root.anchor) and (not root.exists() or
              (root.is_dir() and not any(root.iterdir()))), "PACKAGE_OUTPUT_NOT_EMPTY")
@@ -553,8 +651,19 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
         silence = False
     runner, bridge = LocalMediaRunner(registry), BridgeStore(registry)
     refs, assets, source_assets = [], [], []
-    for scene, (path, mime, origin, digest, size) in zip(timeline, sources):
-        imported = runner.import_file(MediaRequest(mode="import", source_path=path, mime_type=mime))
+    provider_imports = {}
+    for scene, (path, mime, origin, digest, size, proof, parts) in zip(timeline, sources):
+        if proof is not None:
+            for kind, data in parts.items():
+                registry.put_immutable(_provider_ref(proof, kind), data)
+        if proof is not None and digest in provider_imports:
+            imported = provider_imports[digest]
+        else:
+            request_media = MediaRequest(mode="import", source_path=path, mime_type=mime)
+            imported = runner.import_file(request_media, **(
+                {"expected_sha256": digest, "expected_size_bytes": size} if proof is not None else {}))
+            if proof is not None:
+                provider_imports[digest] = imported
         record = imported.to_dict()
         _require(record["state"] == "SUCCEEDED", "PACKAGE_IMPORT_FAILED")
         artifact = record["result"]["artifact"]
@@ -564,10 +673,13 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
         link = CreativeAssetLink.create(prompt=spec.narrative_intention,
             asset_role=f"scene:{scene['scene_id']}", artifact=artifact, job_id=imported.job_id,
             attempt=imported.attempt, manifest_record_sha256=record["record_sha256"],
-            manifest_ref=ref, provenance_class=ORIGINS[origin], realization_claim=False)
+            manifest_ref=ref, provenance_class=ORIGINS[origin], realization_claim=False,
+            provider_request_ref=_provider_ref(proof, "receipt") if proof is not None else None)
         refs.append(MediaReference.from_manifest(record))
         source_assets.append({"scene_id": scene["scene_id"], "asset_origin": origin, "realization_claim": False,
                               "sha256": digest, "size_bytes": size})
+        if proof is not None:
+            source_assets[-1]["provider_proof"] = proof
         assets.append({**source_assets[-1], "job_id": imported.job_id, "attempt": imported.attempt,
                        "manifest_ref": ref, "manifest_sha256": record["record_sha256"],
                        "link_ref": bridge.save(link), "link_id": link.link_id})
@@ -639,6 +751,7 @@ def verify_package(output, *, direct_owner=None):
              and len(request["source_assets"]) == len(timeline), "PACKAGE_LAYOUT_MISMATCH")
     runner, bridge = LocalMediaRunner(registry), BridgeStore(registry)
     refs, assets, source_assets = [], [], []
+    observed_proofs = {}
     for scene, a in zip(timeline, manifest["assets"]):
         record = runner.load(a["job_id"], a["attempt"]).to_dict()
         _require(record["state"] == "SUCCEEDED" and record["request"]["mode"] == "import"
@@ -649,14 +762,37 @@ def verify_package(output, *, direct_owner=None):
         ref = runner.manifest_ref(a["job_id"], a["attempt"])
         link = bridge.load(a["link_ref"])
         origin = a["asset_origin"]
+        proof = a.get("provider_proof")
+        if origin == "PROVIDER_GENERATED":
+            _require(type(proof) is dict and all(f"{k}_sha256" in proof for k in _PROOF_KINDS),
+                     "FLOW_PROVIDER_PROOF_REQUIRED")
+            # Digest must be validated before constructing any custody path.
+            pins = {k: _digest(v) for k, v in _provider_pin_values(proof).items()}
+            parts = {k: _read(registry.safe_path(_provider_ref(proof, k))) for k in _PROOF_KINDS}
+            _require(artifact["mime_type"] == "image/png"
+                     and _provider_inputs(parts, pins, registry.safe_path(artifact["path"]),
+                                          artifact["sha256"], artifact["size_bytes"], canvas) == proof,
+                     "FLOW_PROVIDER_PROOF_CHANGED")
+        else:
+            _require(proof is None, "FLOW_PROVIDER_ORIGIN_RELABELED")
+        identity = artifact["sha256"]
+        if identity in observed_proofs:
+            old_proof, old_ref = observed_proofs[identity]
+            _require(proof is not None and old_proof == proof and old_ref == ref,
+                     "PACKAGE_DUPLICATE_ASSET_CONTENT")
+        observed_proofs[identity] = (proof, ref)
         _require(origin in ORIGINS and link.asset_role == f"scene:{scene['scene_id']}"
                  and link.prompt == spec.narrative_intention and link.provenance_class == ORIGINS[origin]
                  and link.realization_claim is False and link.job_id == a["job_id"]
                  and link.attempt == a["attempt"] and link.manifest_ref == ref
                  and link.manifest_record_sha256 == record["record_sha256"]
-                 and link.artifact_sha256 == artifact["sha256"], "PACKAGE_LINK_MISMATCH")
+                 and link.artifact_sha256 == artifact["sha256"]
+                 and link.provider_request_ref == (_provider_ref(proof, "receipt") if proof is not None else None),
+                 "PACKAGE_LINK_MISMATCH")
         source_assets.append({"scene_id": scene["scene_id"], "asset_origin": origin, "realization_claim": False,
                               "sha256": artifact["sha256"], "size_bytes": artifact["size_bytes"]})
+        if proof is not None:
+            source_assets[-1]["provider_proof"] = proof
         assets.append({**source_assets[-1], "job_id": a["job_id"], "attempt": a["attempt"],
                        "manifest_ref": ref, "manifest_sha256": record["record_sha256"],
                        "link_ref": a["link_ref"], "link_id": link.link_id})

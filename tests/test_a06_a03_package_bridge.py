@@ -451,7 +451,8 @@ def test_losing_same_package_claim_never_imports_or_renders(tmp_path, monkeypatc
     assert not (output / "custody/e01/package_manifest.json").exists()
 
 
-def test_direct_s3_preview_and_a08_require_owner_readback(direct, tmp_path):
+@pytest.mark.parametrize("provider", [False, True])
+def test_direct_s3_preview_and_a08_require_owner_readback(direct, tmp_path, provider):
     from ai_commerce.production_orchestration import a03_brain_acceptance as m
     from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
     from test_a03_brain_acceptance import _body, _transfer
@@ -463,16 +464,29 @@ def test_direct_s3_preview_and_a08_require_owner_readback(direct, tmp_path):
     package = store._path("brain-production-packages", accepted.package_sha256)
     raw = package.read_bytes()
     assets = {}
+    original = provider_fixture(tmp_path) if provider else None
     for i, scene in enumerate(json.loads(raw)["spec"]["scenes"]):
-        image = tmp_path / f"direct-{i}.png"
-        image.write_bytes(png(i * 40 + 10))
-        assets[scene["scene_id"]] = {"path": str(image), "asset_origin": "SYNTHETIC_FIXTURE"}
+        if provider:
+            assets[scene["scene_id"]] = original
+        else:
+            image = tmp_path / f"direct-{i}.png"
+            image.write_bytes(png(i * 40 + 10))
+            assets[scene["scene_id"]] = {"path": str(image), "asset_origin": "SYNTHETIC_FIXTURE"}
     out = tmp_path / "direct-preview"
     with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
         run_package(package, assets, out, width=64, height=96)
     assert not out.exists()
+    caption = {}
+    if provider:
+        srt = tmp_path / "provider-direct.srt"
+        srt.write_bytes("1\n00:00:00,000 --> 00:00:00,500\nPlanned preview only\n\n".encode())
+        caption = {"subtitles_srt": srt, "subtitle_origin": "SYNTHETIC_FIXTURE"}
     result = run_package(package, assets, out, width=64, height=96, silence=False,
-                         direct_owner=owner, direct_a10_request_sha256=key)
+                         direct_owner=owner, direct_a10_request_sha256=key, **caption)
+    if provider:
+        assert result["audio_clock_only"] is True and result["audio_mode"] == "NO_AUDIO_TRACK"
+        assert result["speech_sync"] == "NOT_ESTABLISHED"
+        assert (out / "subtitles.srt").read_bytes() == srt.read_bytes()
     assert result["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
     assert result["direct_readiness_sha256"] == sha256_bytes(canonical_bytes(readiness))
     assert result["brain_receipt_validation"] == "DIRECT_OWNER_READBACK"
@@ -484,8 +498,140 @@ def test_direct_s3_preview_and_a08_require_owner_readback(direct, tmp_path):
     output = export_a03_package(out, exported, channel="tiktok", direct_owner=owner)
     assert output["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
     assert output["publication_status"] == "NOT_ATTEMPTED"
+    assert bool(output["disclosure"]) is provider
+    if provider:
+        assert (exported / "subtitles.srt").read_bytes() == srt.read_bytes()
+        assert output["speech_sync"] == "NOT_ESTABLISHED"
     assert inspect_a03_package(exported)["inspection"]["scope"] == "BYTE_INTEGRITY_ONLY"
     assert inspect_a03_package(exported, source=out, direct_owner=owner) == output
     package.write_bytes(raw + b" ")
     with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
         verify_package(out, direct_owner=owner)
+
+
+def provider_fixture(root, name="provider", aspect="16:9", color=20):
+    """Synthetic receipt fixture only; no actual provider call or evidence claim."""
+    from PIL import Image
+    dims = (32, 18) if aspect == "16:9" else (18, 32)
+    image = root / (name + ".png")
+    Image.new("RGB", dims, (color, 30, 170)).save(image)
+    prompt = "Synthetic receipt fixture"
+    intent = {"schema": "FlowSingleImageCapabilityIntent.v1",
+              "source": "Google Flow standard Image UI", "state": "PRE_SEND_INTENT",
+              "max_displayed_credits": 0, "max_outputs": 1, "model": "Nano Banana 3",
+              "aspect": aspect, "resolution": "2K", "prompt": prompt,
+              "prompt_sha256": sha256_bytes(prompt.encode()), "owner_approval": "fixture"}
+    receipt = {"schema": "FlowSingleImageCapabilityReceipt.v1", "intent_sha256": sha256_bytes(canonical_bytes(intent)),
+               "status": "GENERATED_DOWNLOADED_VERIFIED", "native_flow_observed": True,
+               "full_decode_verified": True, "product_evidence": "NOT_ESTABLISHED",
+               "publication": "NOT_ATTEMPTED", "training": "NOT_ADMITTED", "model_observed": intent["model"],
+               "aspect": aspect, "resolution_ui": "2K", "download": "original 2K",
+               "format": "PNG", "image_mode": "RGB", "asset_id": name, "outputs": 1,
+               "submit_calls": 1, "displayed_credit_cost": 0, "sha256": sha256_bytes(image.read_bytes()),
+               "size_bytes": image.stat().st_size, "dimensions": list(dims)}
+    visual = {"schema": "FlowVisualReview.v1", "receipt_sha256": sha256_bytes(canonical_bytes(receipt)),
+              "original_preserved": True, "watermark_visible": True}
+    proof = {}
+    for kind, obj in (("intent", intent), ("receipt", receipt), ("visual_review", visual)):
+        path = root / f"{name}-{kind}.json"
+        path.write_bytes(canonical_bytes(obj))
+        proof[f"{kind}_path"] = str(path)
+        proof[f"{kind}_sha256"] = sha256_bytes(path.read_bytes())
+    return {"path": str(image), "asset_origin": "PROVIDER_GENERATED", "provider_proof": proof}
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+def test_provider_origin_package_and_a08_fixture(tmp_path, distinct):
+    from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    from ai_commerce.bridge import BridgeStore
+    from ai_commerce.operations import ArtifactRegistry
+    package, receipt, _ = make_owner(tmp_path)
+    if distinct:
+        rows = {f"s{i}": provider_fixture(tmp_path, f"p{i}", "9:16", i * 40) for i in range(1, 5)}
+    else:
+        row = provider_fixture(tmp_path)
+        rows = {f"s{i}": row for i in range(1, 5)}
+    out = tmp_path / "preview"
+    result = run_package(package, rows, out, owner_receipt=receipt, width=54, height=96, fps=2, silence=False)
+    assert result == verify_package(out)
+    assert result["total_duration_seconds"] == 24
+    assert result["ffprobe_full_decode"] and not result["generation_performed"] and not result["realization_claim"]
+    assert len({a["job_id"] for a in result["assets"]}) == (4 if distinct else 1)
+    assert len({a["link_id"] for a in result["assets"]}) == 4
+    store = BridgeStore(ArtifactRegistry(out / "custody"))
+    for a in result["assets"]:
+        proof = a["provider_proof"]
+        assert a["asset_origin"] == "PROVIDER_GENERATED"
+        assert proof["provider"] == "google_flow" and proof["watermark_visible"] is True
+        assert proof["provider_attested"] is False and proof["rights_status"] == "UNKNOWN"
+        assert proof["aspect_adaptation"] == {"method": "FIT_PAD",
+            "source_dimensions": [18, 32] if distinct else [32, 18],
+            "canvas_dimensions": [54, 96], "distortion": False, "crop": False}
+        link = store.load(a["link_ref"])
+        assert link.provenance_class == "MODEL_GENERATED" and link.realization_claim is False
+        assert link.provider_request_ref.endswith(proof["receipt_sha256"] + "/receipt.json")
+    export = tmp_path / "a08"
+    bundle = export_a03_package(out, export, channel="tiktok")
+    assert bundle == inspect_a03_package(export, source=out)
+    assert bundle["disclosure"]["ai_generated_visuals"] is True and bundle["disclosure"]["watermark_visible"] is True
+    assert len(bundle["disclosure"]["scenes"]) == 4
+    assert bundle["disclosure"]["publication_authority"] == "NONE"
+    assert "AI-generated visual disclosure checklist" in (export / "publish-instructions.md").read_text()
+    manifest_path = out / "custody/e01/package_manifest.json"
+    manifest_raw = manifest_path.read_bytes()
+    changed = json.loads(manifest_raw)
+    changed["assets"][0]["asset_origin"] = "HUMAN_SUPPLIED"
+    manifest_path.write_bytes(canonical_bytes(changed))
+    with pytest.raises(E01Error, match="FLOW_PROVIDER_ORIGIN_RELABELED"):
+        verify_package(out)
+    manifest_path.write_bytes(manifest_raw)
+    proof_path = out / "custody" / store.load(result["assets"][0]["link_ref"]).provider_request_ref
+    raw = proof_path.read_bytes()
+    proof_path.write_bytes(raw + b" ")
+    with pytest.raises(E01Error, match="FLOW_PROVIDER_PIN_MISMATCH"):
+        verify_package(out)
+
+
+@pytest.mark.parametrize("problem", ["missing", "bad_pin", "false_watermark", "missing_watermark",
+                                     "changed_bytes", "relabel", "mixed_origin", "wrong_dimensions", "cost"])
+def test_provider_origin_invalid_before_import(tmp_path, monkeypatch, problem):
+    from ai_commerce.operations import LocalMediaRunner
+    package, receipt, _ = make_owner(tmp_path)
+    row = provider_fixture(tmp_path)
+    proof = row["provider_proof"]
+    rows = {f"s{i}": row for i in range(1, 5)}
+    def replace(kind, field, value=None, delete=False):
+        path = Path(proof[f"{kind}_path"])
+        obj = json.loads(path.read_bytes())
+        if delete:
+            obj.pop(field)
+        else:
+            obj[field] = value
+        path.write_bytes(canonical_bytes(obj))
+        proof[f"{kind}_sha256"] = sha256_bytes(path.read_bytes())
+        if kind == "receipt":
+            replace("visual_review", "receipt_sha256", proof["receipt_sha256"])
+    if problem == "missing":
+        row.pop("provider_proof")
+    elif problem == "bad_pin":
+        proof["receipt_sha256"] = "0" * 64
+    elif problem == "false_watermark":
+        replace("visual_review", "watermark_visible", False)
+    elif problem == "missing_watermark":
+        replace("visual_review", "watermark_visible", delete=True)
+    elif problem == "changed_bytes":
+        path = Path(row["path"])
+        path.write_bytes(path.read_bytes() + b"x")
+    elif problem == "relabel":
+        row["asset_origin"] = "HUMAN_SUPPLIED"
+    elif problem == "mixed_origin":
+        rows["s4"] = {"path": row["path"], "asset_origin": "HUMAN_SUPPLIED"}
+    elif problem == "wrong_dimensions":
+        replace("receipt", "dimensions", [64, 36])
+    elif problem == "cost":
+        replace("receipt", "displayed_credit_cost", 1)
+    monkeypatch.setattr(LocalMediaRunner, "import_file", lambda *_args, **_kwargs: pytest.fail("invalid input imported"))
+    out = tmp_path / "preview"
+    with pytest.raises(E01Error):
+        run_package(package, rows, out, owner_receipt=receipt, width=54, height=96, fps=2, silence=False)
+    assert not out.exists()
