@@ -456,7 +456,11 @@ class StageSpec(_Record):
                     or (self.stage_id, self.route_id, self.local_handoff.route_id,
                         self.provenance.actor_ref, self.provenance.evidence_type) ==
                        ("A10.OWNER_ASSUMPTION", "a03-creative-brief", "a10-m05-to-a03",
-                        "ai_commerce.hostops_v3.personal:_publish_project_issue_config", "HUMAN_SUPPLIED"),
+                        "ai_commerce.hostops_v3.personal:_publish_project_issue_config", "HUMAN_SUPPLIED")
+                    or (self.stage_id, self.route_id, self.local_handoff.route_id,
+                        self.provenance.actor_ref, self.provenance.evidence_type) ==
+                       ("A10.OWNER_ASSUMPTION", "a03-creative-brief", "a10-m05-to-a03",
+                        "ai_commerce.production_orchestration.orchestrator:select_direct_owner_assumption", "HUMAN_SUPPLIED"),
                     "LOCAL_ROUTE_MISMATCH")
             require(auth.scope == "SOURCE_ONLY_LOCAL", "AUTHORIZATION_SCOPE")
         if self.package_handoff is not None:

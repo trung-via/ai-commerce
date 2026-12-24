@@ -254,8 +254,12 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
 
         assumption = owner._read_owner_assumption_for_request(request_sha256)
         if assumption is not None:
-            if direct_research:
+            if direct_research != (assumption["schema_version"] == "A10DirectOwnerAssumptionSelected.v1"):
                 return _unverified(request_sha256)
+            if direct_research:
+                if original is not None:
+                    return _unverified(request_sha256)
+                stages["M00"] = {"status": "BYPASSED_OWNER_ASSUMPTION", "market_research_pass": "NOT_ESTABLISHED"}
             result["selection_provenance"] = "OWNER_ASSUMPTION"
             result["assumption"] = {"owner": "Production", "path": "production.sqlite",
                                     "registration_sha256": request_sha256,

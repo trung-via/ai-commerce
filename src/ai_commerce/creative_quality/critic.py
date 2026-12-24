@@ -328,9 +328,10 @@ def package_preflight_advisory(package, manifest, *, source_brief=None):
          and package.get("factual_status", "UNVERIFIED") == "UNVERIFIED"
          and package.get("rights_status", "UNKNOWN") == "UNKNOWN", "package advisory premature claim")
     owner = package.get("schema") == "A03OwnerDirectPackage.v1"
-    need(owner or package.get("schema_version") == "A03BrainProductionPackage.v1", "package advisory schema")
-    need(manifest.get("provenance_mode") == ("OWNER_DIRECT_IMPORT" if owner else "BRAIN_WITNESSED")
-         and manifest.get("brain_receipt_validation") == ("NOT_APPLICABLE" if owner else "EXISTING_RECEIPT_ID_AND_PACKAGE_BINDING_ONLY")
+    direct = package.get("schema_version") == "A03DirectProductionPackage.v1"
+    need(owner or direct or package.get("schema_version") == "A03BrainProductionPackage.v1", "package advisory schema")
+    need(manifest.get("provenance_mode") == ("OWNER_DIRECT_IMPORT" if owner else "LOCAL_MARK_D_TRANSFER" if direct else "BRAIN_WITNESSED")
+         and manifest.get("brain_receipt_validation") == ("NOT_APPLICABLE" if owner else "DIRECT_OWNER_READBACK" if direct else "EXISTING_RECEIPT_ID_AND_PACKAGE_BINDING_ONLY")
          and manifest.get("selection_provenance") in (None, "OWNER_ASSUMPTION")
          and (manifest.get("selection_provenance") != "OWNER_ASSUMPTION" or package.get("evidence_refs") == []),
          "package advisory provenance mismatch")
@@ -340,6 +341,11 @@ def package_preflight_advisory(package, manifest, *, source_brief=None):
              and package.get("model") == package.get("effort") == "UNKNOWN", "package advisory owner provenance mismatch")
     else:
         need(package.get("a04_readiness") == "UNVERIFIED", "package advisory brain readiness mismatch")
+        if direct:
+            need(package.get("scope") == "LOCAL_MARK_D_TRANSFER" and package.get("native_transport") == "NOT_VERIFIED"
+                 and all(type(manifest.get(k)) is str and len(manifest[k]) == 64
+                         for k in ("direct_readiness_sha256", "direct_a10_request_sha256")),
+                 "package advisory direct provenance mismatch")
     need(all(manifest.get(k) is False for k in ("generation_performed", "realization_claim", "native_witness_reverified")),
          "package advisory premature effect")
     spec = ProductionPackageSpec.from_dict(package["production_spec" if owner else "spec"])

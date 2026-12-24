@@ -2,7 +2,7 @@
 
 S3 continues an exact S2 direct-M00 accepted owner job. It never creates a new
 journey, Wake, browser turn, model/provider invocation, generation, training or
-publication. No historical A1/UNKNOWN or owner-assumption path is converted.
+publication. No historical A1/UNKNOWN or native owner-assumption path is converted.
 Existing native A03 remains tied to its original private Wake witness.
 
 ## Trusted owner caller
@@ -57,3 +57,27 @@ native chat retrieval unless independently obtained through an actual connector.
 Native discovery remains excluded by the S2 registration origin; the native
 receiver additionally refuses Direct intake. No new database, queue, worker,
 provider, authority grant or policy registry is introduced.
+
+
+
+## Explicit provisional product path
+
+An independently authorized local caller may register exactly one NEW direct
+A10 request with an actual Human approval reference in its existing
+SOURCE_ONLY_LOCAL grant. This is not a grant issuer. Under the current
+bounded Vietnamese generic-cable-clip hypothesis, call
+`owner.select_direct_owner_assumption(request_sha256, product="generic-cable-clip")`.
+The same incumbent journal and outbox validate exact scope, request bytes,
+absence of accepted or orphan M00 output and absence of conflicting intake;
+they commit a distinct A10DirectOwnerAssumptionSelected.v1 and the existing
+A10.OWNER_ASSUMPTION stage. No market result receipt is fabricated.
+Generic dispatch/resume and native discovery do not enter this branch.
+A retry only reopens the exact committed scope; UNKNOWN is never replayed.
+A later M00 result cannot replace the provisional decision.
+
+The candidate's A03 direct task uses the distinct a10_assumption_sha256 rather
+than a10_receipt_sha256. A03/R3 and A04 readiness preserve OWNER_ASSUMPTION,
+UNVERIFIED factual status, empty authorized source refs and no native Transport
+or provider effect. The journey index reports M00 and M01-M05 bypassed, not
+market PASS. A04 readiness remains read-only; actual media requires its own
+existing approved route. Legacy REAL-01 stays separate and unchanged.

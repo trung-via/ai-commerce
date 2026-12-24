@@ -878,21 +878,27 @@ def inspect_a03_direct_production_package(
     )
     from ai_commerce.creative.sidecars import CreativeSidecarStore
 
-    if type(direct_task) is not dict or set(direct_task) != {
-        "schema_version", "request", "request_sha256", "a10_request_sha256", "a10_receipt_sha256",
+    if type(direct_task) is not dict or type(direct_task.get("request")) is not dict:
+        raise ValueError("A04_DIRECT_TASK_INVALID")
+    assumed = direct_task["request"].get("selection_provenance") == "OWNER_ASSUMPTION"
+    source_field = "a10_assumption_sha256" if assumed else "a10_receipt_sha256"
+    if set(direct_task) != {
+        "schema_version", "request", "request_sha256", "a10_request_sha256", source_field,
         "authorization_ref", "transfer_origin", "native_transport", "direct_binding_sha256",
     }:
         raise ValueError("A04_DIRECT_TASK_INVALID")
     key = direct_task["request_sha256"]
     binding = direct_task["direct_binding_sha256"]
-    for name in ("request_sha256", "a10_request_sha256", "a10_receipt_sha256", "direct_binding_sha256"):
+    for name in ("request_sha256", "a10_request_sha256", source_field, "direct_binding_sha256"):
         _strict_digest(direct_task[name], name)
     for name, value in (("observation_sha256", observation_sha256), ("r2_sha256", r2_sha256),
                         ("r3_sha256", r3_sha256), ("package_sha256", package_sha256)):
         _strict_digest(value, name)
     task = direct_task["request"]
     if (type(task) is not dict or task.get("schema_version") != "A03CreativeBrainRequest.v1"
-            or task.get("selection_provenance") is not None
+            or task.get("selection_provenance") not in (None, "OWNER_ASSUMPTION")
+            or (assumed and (task.get("factual_status") != "UNVERIFIED"
+                             or task.get("evidence_refs") != []))
             or sha256_bytes(canonical_bytes(task)) != key
             or direct_task["schema_version"] != DIRECT_TASK_SCHEMA
             or direct_task["transfer_origin"] != "LOCAL_MARK_D_TRANSFER"
@@ -938,7 +944,8 @@ def inspect_a03_direct_production_package(
         "native_transport": "NOT_VERIFIED", "direct_binding_sha256": binding,
         "request_sha256": key, "intake_receipt_sha256": task["intake_receipt_sha256"],
         "a10_request_sha256": direct_task["a10_request_sha256"],
-        "a10_receipt_sha256": direct_task["a10_receipt_sha256"],
+        source_field: direct_task[source_field],
+        **({"selection_provenance": "OWNER_ASSUMPTION"} if assumed else {}),
         "observation_sha256": observation_sha256, "response_sha256": sha256_bytes(raw),
         "r2_sha256": r2_sha256, "r3_sha256": r3_sha256, "package_sha256": package_sha256,
         "logical_r2_sha256": r2.r2_sha256, "logical_r3_sha256": logical_r3_sha,

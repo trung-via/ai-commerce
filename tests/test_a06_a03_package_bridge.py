@@ -449,3 +449,43 @@ def test_losing_same_package_claim_never_imports_or_renders(tmp_path, monkeypatc
     assert claims == ["e01/source_package.json"]
     assert not (output / "video.mp4").exists()
     assert not (output / "custody/e01/package_manifest.json").exists()
+
+
+def test_direct_s3_preview_and_a08_require_owner_readback(direct, tmp_path):
+    from ai_commerce.production_orchestration import a03_brain_acceptance as m
+    from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    from test_a03_brain_acceptance import _body, _transfer
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, _body(task)))
+    status, _, readiness = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED"
+    package = store._path("brain-production-packages", accepted.package_sha256)
+    raw = package.read_bytes()
+    assets = {}
+    for i, scene in enumerate(json.loads(raw)["spec"]["scenes"]):
+        image = tmp_path / f"direct-{i}.png"
+        image.write_bytes(png(i * 40 + 10))
+        assets[scene["scene_id"]] = {"path": str(image), "asset_origin": "SYNTHETIC_FIXTURE"}
+    out = tmp_path / "direct-preview"
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        run_package(package, assets, out, width=64, height=96)
+    assert not out.exists()
+    result = run_package(package, assets, out, width=64, height=96, silence=False,
+                         direct_owner=owner, direct_a10_request_sha256=key)
+    assert result["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
+    assert result["direct_readiness_sha256"] == sha256_bytes(canonical_bytes(readiness))
+    assert result["brain_receipt_validation"] == "DIRECT_OWNER_READBACK"
+    assert result["ffprobe_full_decode"] is True and result["generation_performed"] is False
+    assert result == verify_package(out, direct_owner=owner)
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        verify_package(out)
+    exported = tmp_path / "direct-a08"
+    output = export_a03_package(out, exported, channel="tiktok", direct_owner=owner)
+    assert output["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
+    assert output["publication_status"] == "NOT_ATTEMPTED"
+    assert inspect_a03_package(exported)["inspection"]["scope"] == "BYTE_INTEGRITY_ONLY"
+    assert inspect_a03_package(exported, source=out, direct_owner=owner) == output
+    package.write_bytes(raw + b" ")
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        verify_package(out, direct_owner=owner)

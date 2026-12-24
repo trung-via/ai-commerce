@@ -782,3 +782,115 @@ def test_direct_a03_registered_task_prepares_exact_pinned_method_and_readiness(d
     assert receipt["package_sha256"] == result.package_sha256
     assert receipt["native_transport"] == "NOT_VERIFIED"
     assert receipt["a04_invoked"] is False and receipt["media_execution"] == "NOT_ATTEMPTED"
+def test_direct_owner_assumption_fresh_no_m00_native_or_factual_claim(tmp_path, monkeypatch):
+    from ai_commerce.production_orchestration.contracts import LocalAuthorization
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.production_orchestration.journey_index import inspect_journey
+    source = "3" * 40
+    grant = LocalAuthorization(journey_id="journey:assumed", cycle_id="direct", job_id="assumed-cable",
+                               source_sha=source, authorization_ref="fixture-owner-approval")
+    root, state = tmp_path / "prod", tmp_path / "a10"
+    effects = ("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF")
+    owner = ProductionPipelineOrchestrator(state_dir=root, source_sha=source, local_authorization=grant)
+    request = dict(schema_version="A10ResearchRequest.v1", job_id=grant.job_id, source_sha=source,
+                   objective="Provisional creative intake only", market="VN", locale="vi-VN",
+                   as_of="2026-12-14T00:00:00Z", lookback_days=30, topic=None, allowed_effects=list(effects))
+    pending = run_automation(request, base_dir=state, source_sha=source, state_dir=state,
+                             mode="brain-research", permissions=effects, production=owner, direct_research=True)
+    key = pending["research_request_sha256"]
+    with pytest.raises(OrchestrationError):
+        owner.select_direct_owner_assumption(key, product="unapproved")
+    wrong = ProductionPipelineOrchestrator(state_dir=root, source_sha=source,
+                                          local_authorization=replace(grant, authorization_ref="wrong"))
+    with pytest.raises(OrchestrationError):
+        wrong.select_direct_owner_assumption(key, product="generic-cable-clip")
+    orphan = state / grant.job_id / "research_response.json"
+    orphan.write_bytes(b"original uncertain response")
+    with pytest.raises(OrchestrationError, match="A10_DIRECT_ASSUMPTION_M00_OCCUPIED"):
+        owner.select_direct_owner_assumption(key, product="generic-cable-clip")
+    orphan.unlink()
+    result = owner.select_direct_owner_assumption(key, product="generic-cable-clip")
+    assert result.status == "SUCCESS"
+    assert owner.select_direct_owner_assumption(key, product="generic-cable-clip").status == "SUCCESS"
+    assert owner.inspect_a10_research(key) is None
+    assert owner.resume_local() == ()
+    with pytest.raises(OrchestrationError):
+        owner.dispatch_local(result.completed.spec.idempotency_key)
+    scope = dict(state_dir=root, a10_state_dir=state, authorization_ref=grant.authorization_ref)
+    assert discover_a03_brain_intakes(**scope, source_sha=source, request_not_before=request["as_of"]) == ()
+    task = m.register_a03_direct_task(owner, key)
+    assert task["request"]["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert "a10_receipt_sha256" not in task and "a10_assumption_sha256" in task
+    body = make()
+    inputs = direct_a03_inputs(task)
+    body.update({k: inputs[k] for k in ("request_sha256", "reservation_id", "correlation_id")})
+    assert inputs["authorized_source_refs"] == []
+    for draft in body["r2"]["explore"]:
+        draft["source_refs"] = []
+    body["r3"]["evidence_refs"] = []
+    body["r3"]["production_spec"]["attributions"] = []
+    result = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    assert result.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    status, _, readiness = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED"
+    assert readiness["selection_provenance"] == "OWNER_ASSUMPTION" and readiness["a04_invoked"] is False
+    assert "a10_receipt_sha256" not in readiness
+    projection = inspect_journey(**scope, request_sha256=key, job_id=grant.job_id, direct_research=True)
+    assert projection["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert projection["stages"]["M00"]["market_research_pass"] == "NOT_ESTABLISHED"
+    assert projection["a03"]["R3"] == "DIRECT_READBACK_VERIFIED"
+    path, sha, _ = _m00_direct_write(tmp_path, key)
+    with pytest.raises(OrchestrationError, match="A10_OWNER_ASSUMPTION_ALREADY_SELECTED"):
+        owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
+    assert owner.inspect_a10_research(key) is None
+
+    # Continue the same committed assumption through the real local FFmpeg preview
+    # and offline A08 handoff; only the scene images and upstream response are fixtures.
+    from ai_commerce.e2e.a03_package_bridge import run_package, verify_package, E01Error
+    from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
+    from test_a06_e01 import png
+    import json
+
+    store = CreativeSidecarStore(CreativeStore(root / "creative"))
+    package = store._path("brain-production-packages", result.package_sha256)
+    raw = package.read_bytes()
+    package_body = json.loads(raw)
+    assert package_body["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert package_body["native_transport"] == "NOT_VERIFIED" and package_body["evidence_refs"] == []
+    assets = {}
+    for i, scene in enumerate(package_body["spec"]["scenes"]):
+        path = tmp_path / f"assumption-preview-{i}.png"
+        path.write_bytes(png(11 + i * 40))
+        assets[scene["scene_id"]] = {"path": str(path), "asset_origin": "SYNTHETIC_FIXTURE"}
+    out = tmp_path / "local-preview"
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        run_package(package, assets, out, width=64, height=96, silence=False)
+    assert not out.exists()
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        run_package(package, assets, out, width=64, height=96, silence=False,
+                    direct_owner=wrong, direct_a10_request_sha256=key)
+    assert not out.exists()
+    preview = run_package(package, assets, out, width=64, height=96, silence=False,
+                          direct_owner=owner, direct_a10_request_sha256=key)
+    assert preview["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert preview["direct_readiness_sha256"] == sha256_bytes(canonical_bytes(readiness))
+    assert preview["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
+    assert preview["ffprobe_full_decode"] is True and preview["audio_mode"] == "NO_AUDIO_TRACK"
+    assert preview["generation_performed"] is preview["native_witness_reverified"] is False
+    assert preview["factual_status"] == "UNVERIFIED" and preview["rights_status"] == "UNKNOWN"
+    assert preview == verify_package(out, direct_owner=owner)
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        verify_package(out)
+    exported = tmp_path / "offline-export"
+    distribution = export_a03_package(out, exported, channel="tiktok", direct_owner=owner)
+    assert distribution["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert distribution["publication_status"] == "NOT_ATTEMPTED"
+    assert distribution["generation_performed"] is False and distribution["capability"]["decision"] == "UNKNOWN"
+    assert inspect_a03_package(exported, source=out, direct_owner=owner) == distribution
+    assert inspect_a03_package(exported)["inspection"]["scope"] == "BYTE_INTEGRITY_ONLY"
+    assert owner.inspect_a10_research(key) is None
+    assert owner.resume_local() == ()
+    package.write_bytes(raw + b" ")
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        verify_package(out, direct_owner=owner)
