@@ -229,3 +229,103 @@ def test_direct_index_explicit_scope_readback_and_capture_refs(tmp_path, monkeyp
     capture_path = scope["a10_state_dir"] / captures[0]["path"]
     capture_path.write_bytes(capture_path.read_bytes() + b" ")
     assert inspect_journey(**args, direct_research=True)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+
+
+@pytest.mark.parametrize("scenario", ["pending", "accepted", "STOP", "REFUSED", "R2", "R3", "unknown", "partial_storage", "partial_corrupt_storage"])
+def test_direct_creative_projection_exact_readback_no_effects(tmp_path, monkeypatch, scenario):
+    from test_production_orchestration import _m00_direct_fixture, _m00_direct_write
+    from test_a03_brain_acceptance import _body, _transfer
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+    from ai_commerce.production_orchestration import a03_brain_acceptance as creative
+
+    owner, req, _, key, scope = _m00_direct_fixture(tmp_path, monkeypatch)
+    path, sha, _ = _m00_direct_write(tmp_path, key)
+    owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
+    owner.continue_a10_research(key)
+    args = dict(**scope, request_sha256=key, job_id=req["job_id"], direct_research=True)
+    not_committed = inspect_journey(**args)
+    assert not_committed["a03"]["direct_task_status"] == "NOT_COMMITTED"
+    task = creative.register_a03_direct_task(owner, key)
+    store = CreativeSidecarStore(scope["state_dir"] / "creative")
+    response_sha = readback = None
+    if scenario != "pending":
+        body = _body(task)
+        if scenario in ("STOP", "REFUSED"):
+            body.update(outcome=scenario, r2={"reason": "Not enough facts"}, r3=None)
+        elif scenario == "R2":
+            body["r2"]["explore"][0]["source_refs"] = ["not-authorized"]
+        elif scenario == "R3":
+            body["r3"]["candidate_index"] = 0
+        transfer = _transfer(tmp_path, body)
+        response_sha = transfer["response_sha256"]
+        readback = creative.accept_a03_direct_result(owner, key, **transfer)
+        if scenario == "unknown":
+            store._path("brain-turn-observations", readback.observation_sha256).unlink()
+        elif scenario == "partial_storage":
+            store._path("brain-r3-results", readback.r3_sha256).unlink()
+        elif scenario == "partial_corrupt_storage":
+            store._path("brain-r3-results", readback.r3_sha256).write_bytes(b"{}")
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+
+    def no_effect(*args, **kwargs):
+        pytest.fail("index cannot save, register, resume or invoke")
+    monkeypatch.setattr(CreativeSidecarStore, "_save", no_effect)
+    for name in ("register_a03_direct_task", "accept_a03_direct_result", "resume_a03_direct_result"):
+        monkeypatch.setattr(creative, name, no_effect)
+
+    value = inspect_journey(**args)
+    assert value == inspect_journey(**args)
+    assert value["status"] == "REGISTERED_REQUEST_VERIFIED"
+    assert value["stages"]["M00"]["market_research_pass"] == "NOT_ESTABLISHED"
+    a03 = value["a03"]
+    assert a03["direct_task_status"] == "COMMITTED"
+    assert a03["direct_binding_sha256"] == task["direct_binding_sha256"]
+    assert a03["direct_task"]["raw_sha256"] == before["prod/" + a03["direct_task"]["path"]]
+    if scenario == "pending":
+        assert a03["reasoning_boundary"] == "DIRECT_RESULT_NOT_OBSERVED"
+        assert a03["R2"] == a03["R3"] == "NOT_OBSERVED"
+    elif scenario == "unknown":
+        assert a03["reasoning_boundary"] == "DIRECT_CUSTODY_UNKNOWN_OR_UNVERIFIED"
+        assert a03["R2"] == a03["R3"] == "UNKNOWN"
+        assert "original_observation" not in a03 and "package" not in a03
+    elif scenario in ("partial_storage", "partial_corrupt_storage"):
+        partial = creative.inspect_a04_direct_readiness(owner, key)
+        assert partial[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED" and partial[2] is None
+        assert partial[1].r2_sha256 == readback.r2_sha256 and partial[1].r3_sha256 is None
+        assert a03["reasoning_boundary"] == "R3_READBACK_UNVERIFIED_R2_RETAINED"
+        assert a03["R2"] == "DIRECT_READBACK_VERIFIED" and a03["R3"] == "UNKNOWN"
+        assert a03["raw_response_sha256"] == response_sha
+        assert a03["r2_receipt"]["raw_sha256"] == readback.r2_sha256
+        assert before["prod/" + a03["r2_receipt"]["path"]] == readback.r2_sha256
+        assert "r3_receipt" not in a03 and "package" not in a03
+        assert a03["a04_readiness"]["status"] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
+    else:
+        assert a03["reasoning_boundary"] == readback.status
+        assert a03["raw_response_sha256"] == response_sha
+        assert a03["raw_response_sha256"] != a03["original_observation"]["raw_sha256"]
+        assert a03["native_transport"] == "NOT_VERIFIED"
+        assert a03["factual_status"] == "UNVERIFIED" and a03["rights_status"] == "UNKNOWN"
+        assert a03["model"] == a03["effort"] == "UNKNOWN"
+        for name in ("original_observation", "r2_receipt", "r3_receipt", "package"):
+            if name in a03:
+                assert a03[name]["raw_sha256"] == before["prod/" + a03[name]["path"]]
+        if scenario == "accepted":
+            assert a03["R2"] == a03["R3"] == "DIRECT_READBACK_VERIFIED"
+            assert a03["package"]["raw_sha256"] == readback.package_sha256
+            readiness = creative.inspect_a04_direct_readiness(owner, key)[2]
+            assert a03["a04_readiness"]["canonical_record_sha256"] == digest(readiness)
+            assert a03["a04_readiness"]["a04_invoked"] is False
+            assert a03["a04_readiness"]["storage"] == "READ_ONLY_RECOMPUTED"
+        elif scenario in ("STOP", "REFUSED"):
+            assert a03["R2"] == "DIRECT_READBACK_VERIFIED" and a03["R3"] == "NOT_APPLICABLE"
+            assert "package" not in a03
+        elif scenario == "R2":
+            assert a03["R2"] == "INVALID_ORIGINAL_RETAINED" and "r2_receipt" not in a03
+        else:
+            assert a03["R2"] == "DIRECT_READBACK_VERIFIED" and a03["R3"] == "INVALID_R2_RETAINED"
+            assert "package" not in a03
+    assert _snapshot(tmp_path) == before
+    serialized = json.dumps(value)
+    assert str(tmp_path) not in serialized and scope["authorization_ref"] not in serialized
+    assert "raw_response_utf8" not in serialized

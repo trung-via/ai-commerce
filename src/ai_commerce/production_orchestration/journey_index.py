@@ -39,6 +39,105 @@ def _ref(root: Path, path: Path, owner: str, **hashes: str) -> dict:
     return {"owner": owner, "path": relative, **hashes}
 
 
+
+def _project_direct_creative(owner, request_sha256: str, production: Path, projection: dict) -> None:
+    """Read the incumbent direct task and consumer witnesses; no recovery/writes."""
+    from ai_commerce.media.generation import _read_brain_sidecar
+    from .a03_brain_acceptance import (
+        _direct_path, _direct_reference, _direct_store, _direct_task_readback,
+        inspect_a04_direct_readiness,
+    )
+
+    try:
+        store, record = _direct_store(owner, request_sha256)
+        key = record["request_sha256"]
+        task_path = _direct_path(store, "brain-direct-task-by-request", key)
+        original_path = _direct_path(store, "brain-turn-by-request", key)
+        if not task_path.exists() and not original_path.exists():
+            projection["direct_task_status"] = "NOT_COMMITTED"
+            return
+        _direct_task_readback(store, record)
+        projection.update({
+            "direct_task_status": "COMMITTED",
+            "direct_binding_sha256": record["direct_binding_sha256"],
+            "direct_task": _ref(production, task_path, "Production",
+                                raw_sha256=bytes_digest(artifact_bytes(record)),
+                                canonical_record_sha256=bytes_digest(artifact_bytes(record))),
+        })
+        if not original_path.exists():
+            # The local original has not been observed; this is not proof
+            # of no model invocation and does not authorize another call.
+            return
+        original_ref = _direct_reference(store, record)
+        status, readback, readiness = inspect_a04_direct_readiness(owner, request_sha256)
+        if readback is None:
+            raise ValueError("DIRECT_CREATIVE_CUSTODY_UNVERIFIED")
+        if readback.observation_sha256 != original_ref["observation_sha256"]:
+            raise ValueError("DIRECT_CREATIVE_CUSTODY_MISMATCH")
+        obs = _read_brain_sidecar(store, "brain-turn-observations", readback.observation_sha256)
+        if (obs["request_sha256"] != key
+                or obs["direct_binding_sha256"] != record["direct_binding_sha256"]
+                or bytes_digest(obs["raw_response_utf8"].encode("utf-8")) != obs["response_sha256"]):
+            raise ValueError("DIRECT_CREATIVE_CUSTODY_MISMATCH")
+
+        def sidecar(kind, digest_value):
+            return _ref(production, _direct_path(store, kind, digest_value), "Production",
+                        raw_sha256=digest_value, canonical_record_sha256=digest_value)
+
+        projection.update({
+            "reasoning_boundary": readback.status,
+            "native_transport": "NOT_VERIFIED",
+            "factual_status": "UNVERIFIED",
+            "rights_status": "UNKNOWN",
+            "model": "UNKNOWN",
+            "effort": "UNKNOWN",
+            "skill_invocation_proof": "UNVERIFIED",
+            "original_observation": sidecar("brain-turn-observations", readback.observation_sha256),
+            "raw_response_sha256": obs["response_sha256"],
+            "raw_response_storage": "UTF8_IN_OBSERVATION",
+            "R2": "DIRECT_READBACK_VERIFIED" if readback.r2_sha256 else "INVALID_ORIGINAL_RETAINED",
+            "R3": "NOT_OBSERVED",
+            "a04_readiness": {"status": status},
+        })
+        if readback.r2_sha256 is not None:
+            projection["r2_receipt"] = sidecar("brain-r2-results", readback.r2_sha256)
+        if readback.status in ("STOP", "REFUSED"):
+            projection["R3"] = "NOT_APPLICABLE"
+        elif readback.status == "R3_OUTPUT_INVALID_R2_RETAINED":
+            projection["R3"] = "INVALID_R2_RETAINED"
+        elif readback.status == "R3_READBACK_UNVERIFIED_R2_RETAINED":
+            projection["R3"] = "UNKNOWN"
+        if readiness is not None:
+            if (readback.r3_sha256 is None or readback.package_sha256 is None
+                    or readiness["request_sha256"] != key
+                    or readiness["direct_binding_sha256"] != record["direct_binding_sha256"]
+                    or readiness["package_sha256"] != readback.package_sha256
+                    or readiness["r3_sha256"] != readback.r3_sha256
+                    or readiness["a04_invoked"] is not False):
+                raise ValueError("DIRECT_CREATIVE_READINESS_MISMATCH")
+            projection.update({
+                "R3": "DIRECT_READBACK_VERIFIED",
+                "r3_receipt": sidecar("brain-r3-results", readback.r3_sha256),
+                "package": sidecar("brain-production-packages", readback.package_sha256),
+                "a04_readiness": {
+                    "status": status, "receipt_id": readiness["receipt_id"],
+                    "canonical_record_sha256": digest(readiness),
+                    "consumer": "media.generation.inspect_a03_direct_production_package",
+                    "storage": "READ_ONLY_RECOMPUTED", "a04_invoked": False,
+                    "media_execution": "NOT_ATTEMPTED",
+                    "semantic_approval": "NOT_ATTEMPTED",
+                },
+            })
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError):
+        # Preserve the separately verified A10/intake projection without
+        # confusing unverifiable A03 custody with no original or no effect.
+        for key in ("original_observation", "raw_response_sha256", "raw_response_storage",
+                    "r2_receipt", "r3_receipt", "package", "a04_readiness"):
+            projection.pop(key, None)
+        projection.update({"reasoning_boundary": "DIRECT_CUSTODY_UNKNOWN_OR_UNVERIFIED",
+                           "R2": "UNKNOWN", "R3": "UNKNOWN",
+                           "a04_readiness": {"status": "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"}})
+
 def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
                     authorization_ref: str, request_sha256: str, job_id: str,
                     direct_research: bool = False) -> dict:
@@ -212,6 +311,8 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
 
         result["a03"]["intake_status"] = intake_status
         result["a03"]["request_status"] = a03_status
+        if direct_research and a03_status == "A03_BRAIN_REQUEST_READY":
+            _project_direct_creative(owner, request_sha256, production, result["a03"])
         return result
     except (ValueError, OSError, sqlite3.Error, KeyError, TypeError, RuntimeError):
         # A projection cannot certify partly verified or concurrently changed

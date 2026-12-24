@@ -4,10 +4,18 @@ from types import SimpleNamespace
 import pytest
 
 from ai_commerce.creative._validation import CreativeValidationError
+from ai_commerce.creative.brain_aggregate import direct_a03_inputs
 from ai_commerce.creative.sidecars import CreativeSidecarStore
 from ai_commerce.creative.store import CreativeStore
 from ai_commerce.production_orchestration import a03_brain_acceptance as m
-from ai_commerce.production_orchestration.contracts import OrchestrationError
+from ai_commerce.production_orchestration.contracts import OrchestrationError, bytes_digest
+from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+from ai_commerce.production_orchestration.a03_brain_request import discover_a03_brain_intakes
+from ai_commerce.media.generation import (
+    A04BrainAggregateHandoffReceipt, accept_a03_brain_production_package,
+    inspect_a03_direct_production_package,
+)
+from test_production_orchestration import _m00_direct_fixture, _m00_direct_write
 from ai_commerce.remote import cdp_doorbell as d
 from test_a03_brain_aggregate import IDENTITY, IDS, make, wire
 
@@ -391,3 +399,386 @@ def test_a04_brain_nonstring_observation_holds_without_writes(staged, tmp_path, 
     before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
     assert resume.inspect(observation_sha256=forged) == ("HOLD_A04_BRAIN_PACKAGE_UNVERIFIED", None)
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.json")} == before
+
+
+# One Brain S3 direct transfer fixtures under the incumbent registered owner.
+@pytest.fixture
+def direct(tmp_path, monkeypatch):
+    owner, req, args, key, scope = _m00_direct_fixture(tmp_path, monkeypatch)
+    path, sha, _ = _m00_direct_write(tmp_path, key)
+    owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
+    result, dispatch = owner.continue_a10_research(key)
+    assert result["reason"] == "A03_BRIEF_CREATED" and dispatch.status == "SUCCESS"
+    store = CreativeSidecarStore(scope["state_dir"] / "creative")
+    return owner, key, store, scope, req
+
+
+def _body(record):
+    body = make()
+    inputs = direct_a03_inputs(record)
+    body.update({k: inputs[k] for k in ("request_sha256", "reservation_id", "correlation_id")})
+    evidence = inputs["authorized_source_refs"]
+    assert evidence, "direct A03 fixture must be research-evidence linked"
+    for draft in body["r2"]["explore"]:
+        draft["source_refs"] = [evidence[0]]
+    body["r3"]["evidence_refs"] = [evidence[0]]
+    return body
+
+
+def _transfer(tmp_path, body):
+    raw = wire(body)
+    path = tmp_path / "creative-transfer.json"
+    path.write_bytes(raw)
+    return dict(response_path=path, response_sha256=bytes_digest(raw))
+
+
+def test_direct_register_accept_r2_r3_readiness_no_wake(direct, tmp_path, monkeypatch):
+    owner, key, store, scope, req = direct
+    task = m.register_a03_direct_task(owner, key)
+    assert task == m.register_a03_direct_task(owner, key)
+    assert task["request"]["job_id"] == req["job_id"]
+    assert task["native_transport"] == "NOT_VERIFIED" and "reservation_id" not in task
+    assert not store._path("brain-turn-by-request", task["request_sha256"]).exists()
+    assert discover_a03_brain_intakes(**scope, source_sha=req["source_sha"], request_not_before=req["as_of"]) == ()
+    assert m.inspect_a04_direct_readiness(owner, key) == ("HOLD_A04_DIRECT_PACKAGE_UNVERIFIED", None, None)
+    body = _body(task)
+    transfer = _transfer(tmp_path, body)
+    accepted = m.accept_a03_direct_result(owner, key, **transfer)
+    assert accepted.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    assert accepted == m.accept_a03_direct_result(owner, key, **transfer)
+    assert accepted == m.resume_a03_direct_result(owner, key)
+    obs = store._read("brain-turn-observations", accepted.observation_sha256)
+    r2 = store._read("brain-r2-results", accepted.r2_sha256)
+    r3 = store._read("brain-r3-results", accepted.r3_sha256)
+    pkg = store._read("brain-production-packages", accepted.package_sha256)
+    assert obs["response_sha256"] == transfer["response_sha256"]
+    assert "reservation_id" not in obs and "user_turn_ref" not in obs
+    assert obs["native_transport"] == r2["native_transport"] == r3["native_transport"] == "NOT_VERIFIED"
+    assert r2["model"] == r3["model"] == "UNKNOWN" and r2["skill_invocation_proof"] == "UNVERIFIED"
+    assert pkg["scope"] == "LOCAL_MARK_D_TRANSFER" and len(pkg["evidence_refs"]) == 1
+    assert pkg["media"] == "NOT_GENERATED" and pkg["r2_receipt_sha256"] == accepted.r2_sha256
+    def no_write(*args, **kwargs):
+        pytest.fail("A04 direct readiness must not write")
+    monkeypatch.setattr(CreativeSidecarStore, "_save", no_write)
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert receipt["a04_invoked"] is False and receipt["media_execution"] == "NOT_ATTEMPTED"
+    assert receipt["native_transport"] == "NOT_VERIFIED"
+    assert receipt["schema_version"] == "A04DirectReadinessReceipt.v1"
+    assert receipt["package_sha256"] == accepted.package_sha256
+    with pytest.raises(ValueError):
+        A04BrainAggregateHandoffReceipt.from_dict(receipt)
+
+
+def test_native_route_cannot_mint_witness_or_consume_direct(direct, tmp_path):
+    owner, key, store, scope, req = direct
+    task = m.register_a03_direct_task(owner, key)
+    # Exact owner A03 intake is direct-only even if native receiver is called explicitly.
+    with pytest.raises(OrchestrationError, match="A03_BRAIN_NATIVE_ORIGIN_REQUIRED"):
+        m._store(owner, key)
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, _body(task)))
+    with pytest.raises(ValueError, match="A04_BRAIN_OBSERVATION_MISMATCH"):
+        accept_a03_brain_production_package(
+            creative_store_root=store.creative.root, **direct_a03_inputs(task),
+            intake_receipt_sha256=task["request"]["intake_receipt_sha256"], selection_provenance=None,
+            observation_sha256=accepted.observation_sha256, r2_sha256=accepted.r2_sha256,
+            package_sha256=accepted.package_sha256, r3_sha256=accepted.r3_sha256,
+            payload_sha256="e"*64, destination_sha256="d"*64, document="c"*64,
+            user_turn_ref="fixture", account_id="fixture")
+    wrong = {**task, "authorization_ref": "other-owner"}
+    with pytest.raises(ValueError):
+        inspect_a03_direct_production_package(
+            creative_store_root=store.creative.root, direct_task=wrong,
+            observation_sha256=accepted.observation_sha256, r2_sha256=accepted.r2_sha256,
+            package_sha256=accepted.package_sha256, r3_sha256=accepted.r3_sha256)
+    grant = ProductionPipelineOrchestrator.open_committed_a10_research(
+        **scope, request_sha256=key, direct_research=True)[1].grant
+    wrong_owner = ProductionPipelineOrchestrator(state_dir=scope["state_dir"], source_sha=req["source_sha"],
+                           local_authorization=replace(grant, authorization_ref="other-owner"))
+    with pytest.raises(OrchestrationError):
+        m.register_a03_direct_task(wrong_owner, key)
+
+
+def test_bad_hash_stale_binding_conflict_partial_recovery(direct, tmp_path, monkeypatch):
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    body = _body(task)
+    transfer = _transfer(tmp_path, body)
+    with pytest.raises(OrchestrationError, match="HASH_MISMATCH"):
+        m.accept_a03_direct_result(owner, key, **{**transfer, "response_sha256": "0"*64})
+    stale = {**body, "reservation_id": "3"*64}
+    with pytest.raises(CreativeValidationError, match="binding mismatch"):
+        m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, stale))
+    assert not store._path("brain-turn-by-request", task["request_sha256"]).exists()
+    transfer = _transfer(tmp_path, body)
+    save = CreativeSidecarStore._save
+    def stop_after_r2(self, kind, *a):
+        if kind == "brain-production-packages":
+            raise OSError("fixture crash after R2")
+        return save(self, kind, *a)
+    with monkeypatch.context() as crash:
+        crash.setattr(CreativeSidecarStore, "_save", stop_after_r2)
+        with pytest.raises(OSError, match="after R2"):
+            m.accept_a03_direct_result(owner, key, **transfer)
+    assert len(list((store.root / "brain-r2-results").glob("*.json"))) == 1
+    assert not (store.root / "brain-production-packages").exists()
+    assert m.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
+    got = m.resume_a03_direct_result(owner, key)
+    assert got.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    assert len(list((store.root / "brain-r2-results").glob("*.json"))) == 1
+    body["r3"]["hypotheses"] = ["Changed answer"]
+    with pytest.raises(OrchestrationError, match="A03_DIRECT_RESULT_CONFLICT"):
+        m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    assert m.resume_a03_direct_result(owner, key) == got
+    pkg_path = store._path("brain-production-packages", got.package_sha256)
+    original_package = pkg_path.read_bytes()
+    pkg_path.write_bytes(b"{}")
+    assert m.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
+    with pytest.raises((OSError, ValueError)):
+        m.resume_a03_direct_result(owner, key)
+    assert pkg_path.read_bytes() == b"{}"
+    pkg_path.write_bytes(original_package)
+    store._path("brain-turn-observations", got.observation_sha256).unlink()
+    assert m.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
+    with pytest.raises((OSError, ValueError)):
+        m.resume_a03_direct_result(owner, key)
+
+
+@pytest.mark.parametrize("case", ["STOP", "REFUSED", "R2", "R3"])
+def test_terminal_and_invalid_preserve_original_no_package(direct, tmp_path, case):
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    body = _body(task)
+    if case in ("STOP", "REFUSED"):
+        body.update(outcome=case, r2={"reason": "Not enough facts"}, r3=None)
+        expected = case
+    elif case == "R2":
+        body["r2"]["explore"][0]["source_refs"] = ["not-authorized"]
+        expected = "R2_OUTPUT_INVALID_ORIGINAL_RETAINED"
+    else:
+        body["r3"]["candidate_index"] = 0
+        expected = "R3_OUTPUT_INVALID_R2_RETAINED"
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    assert accepted.status == expected
+    assert accepted == m.resume_a03_direct_result(owner, key)
+    assert accepted.package_sha256 is None and accepted.r3_sha256 is None
+    assert (accepted.r2_sha256 is None) == (case == "R2")
+    assert not (store.root / "brain-production-packages").exists()
+    assert m.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
+
+
+def test_pin_original_before_write_never_accepts_second_answer(direct, tmp_path, monkeypatch):
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    body = _body(task)
+    transfer = _transfer(tmp_path, body)
+    original = transfer["response_path"].read_bytes()
+    save = CreativeSidecarStore._save
+    def stop_before_original(self, kind, *a):
+        if kind == "brain-turn-observations":
+            raise OSError("fixture crash after original pin")
+        return save(self, kind, *a)
+    with monkeypatch.context() as crash:
+        crash.setattr(CreativeSidecarStore, "_save", stop_before_original)
+        with pytest.raises(OSError, match="after original pin"):
+            m.accept_a03_direct_result(owner, key, **transfer)
+    assert store._path("brain-turn-by-request", task["request_sha256"]).is_file()
+    assert not (store.root / "brain-turn-observations").exists()
+    body["r3"]["hypotheses"] = ["Second response"]
+    with pytest.raises(OrchestrationError, match="RESULT_CONFLICT"):
+        m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    with pytest.raises(OSError):
+        m.resume_a03_direct_result(owner, key)
+    transfer["response_path"].write_bytes(original)
+    got = m.accept_a03_direct_result(owner, key, **transfer)
+    assert got.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    assert len(list((store.root / "brain-turn-observations").glob("*.json"))) == 1
+    # A missing committed task cannot be backfilled after acceptance.
+    store._path("brain-direct-task-by-request", task["request_sha256"]).unlink()
+    with pytest.raises(OSError):
+        m.register_a03_direct_task(owner, key)
+    assert m.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
+
+
+def test_direct_native_origin_is_not_convertible(direct):
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    owner, key, _, scope, req = direct
+    grant = ProductionPipelineOrchestrator.open_committed_a10_research(
+        **scope, request_sha256=key, direct_research=True)[1].grant
+    native_grant = replace(grant, job_id="other-native")
+    native = ProductionPipelineOrchestrator(state_dir=scope["state_dir"], source_sha=req["source_sha"],
+                                              local_authorization=native_grant)
+    request = {**req, "job_id": native_grant.job_id}
+    pending = run_automation(request, base_dir=scope["a10_state_dir"],
+                             source_sha=req["source_sha"], state_dir=scope["a10_state_dir"],
+                             mode="brain-research", permissions=req["allowed_effects"], production=native)
+    assert pending["reason"] == "M00_RESEARCH_PENDING"
+    with pytest.raises(OrchestrationError, match="A03_DIRECT_ORIGIN_REQUIRED"):
+        m.register_a03_direct_task(native, pending["research_request_sha256"])
+
+
+@pytest.mark.parametrize("kind", [
+    "brain-direct-task-by-request", "brain-turn-by-request", "brain-turn-observations",
+    "brain-r2-results", "brain-production-packages", "brain-r3-results",
+])
+def test_direct_kind_reparse_or_symlink_rejected_before_outside_write(direct, tmp_path, kind):
+    import os
+    import stat
+    import subprocess
+    owner, key, store, _, _ = direct
+    if kind != "brain-direct-task-by-request":
+        task = m.register_a03_direct_task(owner, key)
+        transfer = _transfer(tmp_path, _body(task))
+    outside = tmp_path / "outside-owner"
+    outside.mkdir()
+    sentinel = outside / "sentinel.bin"
+    sentinel.write_bytes(b"untouched")
+    store.root.mkdir(parents=True, exist_ok=True)
+    link = store.root / kind
+    assert not link.exists()
+
+    def is_test_junction():
+        # Python 3.11 (Windows CI) has no Path.is_junction(). Verify the
+        # actual mount-point reparse tag without following the target.
+        try:
+            info = link.lstat()
+        except FileNotFoundError:
+            return False
+        return bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+    if os.name == "nt":
+        # Junctions generally need no symlink privilege. The fixture creates
+        # one exact directory link; it never touches any production tree.
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "New-Item -ItemType Junction -Path $env:S2_TEST_LINK -Target $env:S2_TEST_TARGET | Out-Null"],
+            env={**os.environ, "S2_TEST_LINK": str(link), "S2_TEST_TARGET": str(outside)},
+            capture_output=True, text=True)
+        if completed.returncode != 0 or not is_test_junction():
+            pytest.skip("filesystem does not support test junctions")
+    else:
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("filesystem does not support symlinks")
+    try:
+        info = link.lstat()
+        assert stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024))
+        with pytest.raises(ValueError, match="PATH_LINK_NOT_ALLOWED"):
+            if kind == "brain-direct-task-by-request":
+                m.register_a03_direct_task(owner, key)
+            else:
+                m.accept_a03_direct_result(owner, key, **transfer)
+        assert set(outside.iterdir()) == {sentinel}
+        assert sentinel.read_bytes() == b"untouched"
+    finally:
+        # Remove the link itself only, never recursively remove its target.
+        if os.name == "nt":
+            assert is_test_junction()
+            link.rmdir()
+        else:
+            assert link.is_symlink()
+            link.unlink()
+
+
+def test_direct_max_escaped_stop_preserves_original_beyond_contract_envelope(direct, tmp_path):
+    from ai_commerce.core.provenance import canonical_bytes as artifact_bytes
+    from ai_commerce.creative.brain_aggregate import direct_a03_observation, parse_aggregate_r2
+    from ai_commerce.production_orchestration.contracts import canonical_bytes
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    body = _body(task)
+    body.update(outcome="STOP", r2={"reason": "x"}, r3=None)
+    fixed = len(wire(body)) - 1
+    remaining = 65535 - fixed
+    assert remaining > 0
+    body["r2"]["reason"] = chr(92) * (remaining // 2) + ("x" if remaining % 2 else "")
+    raw = wire(body)
+    assert len(raw) == 65535
+    assert parse_aggregate_r2(raw, **direct_a03_inputs(task)).outcome == "STOP"
+    observation = direct_a03_observation(task, raw)
+    encoded = artifact_bytes(observation)
+    assert len(encoded) > 131072
+    with pytest.raises(OrchestrationError, match="DOCUMENT_TOO_LARGE"):
+        canonical_bytes(observation)  # Public detached contract bound remains intact.
+    transfer = _transfer(tmp_path, body)
+    accepted = m.accept_a03_direct_result(owner, key, **transfer)
+    assert accepted.status == "STOP" and accepted.r2_sha256 is not None
+    assert accepted.package_sha256 is None and accepted.r3_sha256 is None
+    assert accepted.observation_sha256 == bytes_digest(encoded)
+    assert store._path("brain-turn-observations", accepted.observation_sha256).read_bytes() == encoded
+    assert m.resume_a03_direct_result(owner, key) == accepted
+    assert m.accept_a03_direct_result(owner, key, **transfer) == accepted
+    status, checked, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED" and checked == accepted and receipt is None
+
+
+def test_direct_a03_registered_task_prepares_exact_pinned_method_and_readiness(direct, tmp_path, monkeypatch):
+    """Synthetic owner composition, no provider invocation, Wake or generation."""
+    import json
+    from ai_commerce.core.provenance import canonical_bytes
+    from ai_commerce.production_orchestration.method_snapshot import (
+        STAGES, a03_owner_template, prepare, sha,
+    )
+    owner, key, store, scope, req = direct
+    task = m.register_a03_direct_task(owner, key)
+    assert task == m.register_a03_direct_task(owner, key)
+    # Pins are fixture-known method documents independent from the task/body.
+    root = tmp_path / "pinned-creative-skills"
+    template = a03_owner_template()
+    docs = []
+    for skill in STAGES["A03.R2_R3"]:
+        path = root / skill / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        method = ("---\nname: " + skill + "\n---\nSynthetic method only.\n").encode("utf-8")
+        path.write_bytes(method)
+        docs.append(dict(skill_id=skill, relative_path="SKILL.md", sha256=sha(method)))
+    raw_request = canonical_bytes(task["request"])
+    assert sha(raw_request) == task["request_sha256"]
+    pins = dict(schema_version="MethodPins.v1", stage="A03.R2_R3", skill_release="1.25.0",
+                source_sha=req["source_sha"], owner_template_sha256=sha(template), documents=docs)
+    args = dict(pins=pins, skill_root=root, request_bytes=raw_request,
+                expected_request_sha256=task["request_sha256"], expected_source_sha=req["source_sha"],
+                task_binding_id=task["direct_binding_sha256"], owner_template=template)
+    before = {p.relative_to(tmp_path).as_posix(): sha(p.read_bytes())
+              for p in tmp_path.rglob("*") if p.is_file()}
+    prepared = prepare(**args)
+    assert prepared == prepare(**args)
+    assert before == {p.relative_to(tmp_path).as_posix(): sha(p.read_bytes())
+                     for p in tmp_path.rglob("*") if p.is_file()}
+    assert prepared["status"] == "PREPARED"
+    snapshot = prepared["snapshot"]
+    assert snapshot["request_sha256"] == task["request_sha256"]
+    assert snapshot["task_binding_id"] == task["direct_binding_sha256"]
+    assert snapshot["binding_kind"] == "DIRECT_TASK_ONLY"
+    assert prepared["snapshot_sha256"] == sha(canonical_bytes(snapshot))
+    frame = json.loads(prepared["prompt"].splitlines()[-1])
+    assert frame["task"] == task["request"]
+    assert frame["task_binding_id"] == task["direct_binding_sha256"]
+    assert frame["request_sha256"] == task["request_sha256"]
+    assert "native" not in frame and "reservation_id" not in frame
+    # Simulate exact structured output shaped by this prepared frame. No model.
+    body = _body(task)
+    body["reservation_id"] = frame["task_binding_id"]
+    body["request_sha256"] = frame["request_sha256"]
+    body["correlation_id"] = frame["task"]["correlation_id"]
+    response = _transfer(tmp_path, body)
+    result = m.accept_a03_direct_result(owner, key, **response)
+    assert result.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    assert m.resume_a03_direct_result(owner, key) == result
+
+    def no_write(*args, **kwargs):
+        pytest.fail("readiness must not write or dispatch")
+    monkeypatch.setattr(CreativeSidecarStore, "_save", no_write)
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "_database", no_write)
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "dispatch_local", no_write)
+    status, checked, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and checked == result
+    assert receipt["request_sha256"] == snapshot["request_sha256"]
+    assert receipt["direct_binding_sha256"] == snapshot["task_binding_id"]
+    assert receipt["response_sha256"] == response["response_sha256"]
+    assert receipt["package_sha256"] == result.package_sha256
+    assert receipt["native_transport"] == "NOT_VERIFIED"
+    assert receipt["a04_invoked"] is False and receipt["media_execution"] == "NOT_ATTEMPTED"
