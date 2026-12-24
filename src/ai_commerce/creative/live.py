@@ -912,6 +912,450 @@ def _agy_terminal(
     return terminal, init_schema_matches, observed_model
 
 
+# The direct-task lane deliberately does not reuse the legacy per-step MODEL
+# adapter. The tested AGY 1.6.3 root stream can contain a rejected FINISH followed
+# by a new response and FINISH DONE. These helpers only prepare/check bytes;
+# the incumbent production owner must claim and invoke the process separately.
+_AGY_DIRECT_VERSION = "1.6.3"
+_AGY_DIRECT_MAX_STREAM = 262144
+_AGY_DIRECT_MAX_LINES = 128
+_AGY_DIRECT_MAX_ANSWER = 65536
+_AGY_DIRECT_SETTINGS = {
+    "agentMode": "plan", "toolPermission": "strict", "allowNonWorkspaceAccess": False,
+    "enableTerminalSandbox": True, "disableSlashCommands": True, "modelProvider": "",
+    "permissions": {"allow": [], "ask": [], "deny": [
+        "read_file(*)", "write_file(*)", "command(*)", "unsandboxed(*)",
+        "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)",
+    ]},
+}
+
+
+def _agy_direct_schema_validator(schema: dict) -> Draft202012Validator:
+    """Never resolve schema resources outside this supplied JSON document.
+
+    Registry() has no retrieval callback; the explicit local-fragment check
+    also forbids remote/file refs before evaluation, even in unused branches.
+    The legacy Creative validator is outside this new direct-task boundary.
+    """
+    from referencing import Registry
+
+    pending = [schema]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if key in ("$ref", "$dynamicRef"):
+                    _need(type(value) is str and value.startswith("#"),
+                          "AGY_DIRECT_EXTERNAL_SCHEMA_REF")
+                pending.append(value)
+        elif isinstance(item, list):
+            pending.extend(item)
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema, registry=Registry())
+
+@dataclass(frozen=True, slots=True)
+class AntigravityDirectCommand:
+    """Source-only prepared argv. Neither a claim nor a process receipt."""
+
+    request_sha256: str
+    request_bytes_sha256: str
+    canonical_request_sha256: str
+    request_identity_kind: str
+    snapshot_sha256: str
+    task_binding_id: str
+    prompt_sha256: str
+    schema_sha256: str
+    settings_sha256: str
+    executable_sha256: str
+    requested_cli_version: str
+    requested_model: str
+    requested_effort: str
+    response_schema: str
+    correlation_id: str | None
+    argv_sha256: str
+    argv: tuple[str, ...] = field(repr=False)
+    cwd: str = field(repr=False)
+    schema_json: bytes = field(repr=False)
+    status: Literal["PREPARED_NOT_INVOKED"] = field(init=False, default="PREPARED_NOT_INVOKED")
+
+
+def prepare_antigravity_direct_command(
+    *, client: AntigravityCliCreativeClient, selection, requested_cli_version: str,
+    owner_root: Path, cwd: Path, schema_file: Path, settings_file: Path,
+    request_bytes: bytes, request_sha256: str, snapshot_bytes: bytes, snapshot_sha256: str,
+    prompt_bytes: bytes, prompt_sha256: str, task_binding_id: str,
+    schema_sha256: str, settings_sha256: str,
+    a10_registration: dict | None = None, registered_request_sha256: str | None = None,
+) -> AntigravityDirectCommand:
+    """Prepare exact EF01-shaped argv for the approved direct task, without launch.
+
+    The existing owner validates the method release/pins, stage request and
+    invocation grant independently. These hashes bind data, not authority.
+    The owner must recheck executable/file pins and claim before future use.
+    A registered A10 caller supplies the independently pinned owner row and
+    registration digest; request_sha256 input still pins the actual raw bytes.
+    """
+    from ai_commerce.engineering.adapters import command_for
+    from ai_commerce.engineering.profile import ExecutorSelection
+    from jsonschema.exceptions import SchemaError
+
+    def need(ok, code):
+        if not ok:
+            raise CreativeValidationError(code)
+
+    need(type(client) is AntigravityCliCreativeClient, "AGY_DIRECT_CLIENT_REQUIRED")
+    need(type(selection) is ExecutorSelection and selection.executor == "antigravity"
+         and selection.model == "gemini-4-neon-high" and selection.effort == "high"
+         and requested_cli_version == _AGY_DIRECT_VERSION, "AGY_DIRECT_PROFILE_UNVERIFIED")
+    require_digest(task_binding_id)
+    for raw, pin, limit in ((request_bytes, request_sha256, 262144),
+                            (snapshot_bytes, snapshot_sha256, 32768),
+                            (prompt_bytes, prompt_sha256, 524288)):
+        need(type(raw) is bytes and 0 < len(raw) <= limit
+             and sha256_bytes(raw) == pin, "AGY_DIRECT_INPUT_BINDING")
+    try:
+        request = read_json(request_bytes.decode("utf-8"))
+        snapshot = read_json(snapshot_bytes.decode("utf-8"))
+        prompt = prompt_bytes.decode("utf-8")
+        need(type(request) is dict
+             and type(snapshot) is dict and canonical_bytes(snapshot) == snapshot_bytes
+             and snapshot.get("schema_version") == "MethodSnapshot.v1"
+             and snapshot.get("binding_kind") == "DIRECT_TASK_ONLY"
+             and snapshot.get("prompt_sha256") == prompt_sha256
+             and snapshot.get("task_binding_id") == task_binding_id
+             and "\x00" not in prompt, "AGY_DIRECT_INPUT_BINDING")
+        canonical_request = canonical_bytes(request)
+        canonical_request_sha256 = sha256_bytes(canonical_request)
+        registered_fields = {"request_identity_kind", "request_bytes_sha256", "canonical_request_sha256"}
+        registered = a10_registration is not None or registered_request_sha256 is not None
+        wire_request_sha256 = request_sha256
+        identity_kind = "CANONICAL_DIRECT_TASK"
+        if registered:
+            # This is the same pure verifier used by MethodSnapshot; no
+            # registration is constructed from a prompt or model response.
+            from ai_commerce.production_orchestration.method_snapshot import _registered_a10_identity
+            need(type(a10_registration) is dict and isinstance(registered_request_sha256, str)
+                 and request_bytes in (canonical_request, canonical_request + b"\n")
+                 and snapshot.get("stage") == "A10.M00"
+                 and snapshot.get("request_schema") == request.get("schema_version") == "A10ResearchRequest.v1"
+                 and snapshot.get("response_schema") == "A10ResearchResult.v1"
+                 and snapshot.get("source_sha") == request.get("source_sha")
+                 and snapshot.get("request_identity_kind") == "A10_REGISTERED_REQUEST"
+                 and snapshot.get("request_bytes_sha256") == request_sha256
+                 and snapshot.get("canonical_request_sha256") == canonical_request_sha256,
+                 "AGY_DIRECT_REGISTRATION_BINDING")
+            try:
+                wire_request_sha256 = _registered_a10_identity(a10_registration, request, task_binding_id)
+            except (ValueError, TypeError, KeyError):
+                raise CreativeValidationError("AGY_DIRECT_REGISTRATION_BINDING") from None
+            need(wire_request_sha256 == registered_request_sha256 == snapshot.get("request_sha256")
+                 and prompt_bytes.rsplit(b"\n", 1)[-1] == canonical_bytes({
+                     "binding_kind": "DIRECT_TASK_ONLY", "task_binding_id": task_binding_id,
+                     "request_sha256": wire_request_sha256, "task": request}),
+                 "AGY_DIRECT_REGISTRATION_BINDING")
+            identity_kind = "A10_REGISTERED_REQUEST"
+        else:
+            need(not registered_fields.intersection(snapshot)
+                 and canonical_request == request_bytes
+                 and snapshot.get("request_sha256") == request_sha256,
+                 "AGY_DIRECT_INPUT_BINDING")
+        root = Path(owner_root)
+        paths = (Path(cwd), Path(schema_file), Path(settings_file))
+        need(root.is_absolute() and root.resolve(strict=True) == root and root.is_dir()
+             and all(p.is_absolute() and p.resolve(strict=True) == p and p.is_relative_to(root)
+                     and p != root for p in paths) and len(set(paths)) == 3,
+             "AGY_DIRECT_OWNER_PATH")
+        sand, schema_path, settings_path = paths
+        need(sand.is_dir() and not any(sand.iterdir())
+             and all(p.is_file() and not p.is_relative_to(sand) for p in paths[1:])
+             and not any((p / ".git").exists() for p in (sand, *sand.parents)),
+             "AGY_DIRECT_SCOPE_INVALID")
+        schema_raw = _bounded_file(schema_path, 262144)
+        settings_raw = _bounded_file(settings_path, 32768)
+        need(sha256_bytes(schema_raw) == schema_sha256
+             and sha256_bytes(settings_raw) == settings_sha256
+             and settings_raw == canonical_bytes(_AGY_DIRECT_SETTINGS), "AGY_DIRECT_FILE_PIN")
+        schema = read_json(schema_raw.decode("utf-8"))
+        need(type(schema) is dict and canonical_bytes(schema) == schema_raw
+             and schema.get("type") == "object"
+             and schema.get("additionalProperties") is False
+             and type(schema.get("properties")) is dict
+             and type(schema.get("required")) is list, "AGY_DIRECT_SCHEMA_INVALID")
+        _agy_direct_schema_validator(schema)
+        expected = {"schema_version": snapshot.get("response_schema"),
+                    "request_sha256": wire_request_sha256, "reservation_id": task_binding_id}
+        if "correlation_id" in request:
+            expected["correlation_id"] = request["correlation_id"]
+        for key, value in expected.items():
+            pin = schema["properties"].get(key)
+            need(type(value) is str and key in schema["required"] and type(pin) is dict
+                 and (pin.get("const") == value or pin.get("enum") == [value]),
+                 "AGY_DIRECT_SCHEMA_BINDING")
+        argv, stdin = command_for(selection, sand, prompt, antigravity_bin=client.executable,
+                                  reasoning_artifact=True)
+        need(stdin is None and argv[-2:] == ["--output-format", "json"],
+             "AGY_DIRECT_COMMAND_DRIFT")
+        argv[-1] = "stream-json"
+        argv += ["--no-server", "--settings", str(settings_path), "--json-schema", str(schema_path),
+                 "--print-timeout", "270s"]
+        # Windows CreateProcess length includes the terminating UTF-16 NUL.
+        need(len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1 <= 32767,
+             "AGY_DIRECT_COMMAND_LINE_LIMIT")
+        client._verify_executable()  # bytes/identity only; never probe or launch
+    except _CLIStopped as exc:
+        raise CreativeValidationError(exc.code) from None
+    except SchemaError:
+        raise CreativeValidationError("AGY_DIRECT_SCHEMA_INVALID") from None
+    except CreativeValidationError:
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        raise CreativeValidationError("AGY_DIRECT_PREPARATION_INVALID") from None
+    return AntigravityDirectCommand(
+        wire_request_sha256, request_sha256, canonical_request_sha256, identity_kind,
+        snapshot_sha256, task_binding_id, prompt_sha256, schema_sha256,
+        settings_sha256, client.executable_sha256, requested_cli_version, selection.model, selection.effort,
+        expected["schema_version"], expected.get("correlation_id"),
+        sha256_bytes(canonical_bytes({"argv": argv})), tuple(argv), str(sand), schema_raw,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AntigravityDirectCaptureCheck:
+    """Supplied-byte structural evidence only; never authenticated native proof."""
+
+    request_sha256: str
+    request_bytes_sha256: str
+    canonical_request_sha256: str
+    request_identity_kind: str
+    snapshot_sha256: str
+    task_binding_id: str
+    prompt_sha256: str
+    schema_sha256: str
+    settings_sha256: str
+    executable_sha256: str
+    requested_cli_version: str
+    requested_model: str
+    requested_effort: str
+    argv_sha256: str
+    status: Literal["STRUCTURE_VERIFIED", "HOLD"]
+    error_code: str | None
+    stdout_sha256: str | None
+    stderr_sha256: str | None
+    sha_scope: Literal["COMPLETE_CAPTURE", "CAPTURED_PREFIX", "UNVERIFIED"]
+    terminal_event_sha256: str | None = None
+    structured_output_sha256: str | None = None
+    free_text_response_sha256: str | None = None
+    cli_reported_model: str = "UNKNOWN"
+    native_finish_errors_observed: int | None = None
+    reported_usage: tuple[tuple[str, int], ...] | None = None
+    structured_output_bytes: bytes | None = field(default=None, repr=False)
+    terminal_event_bytes: bytes | None = field(default=None, repr=False)
+    effective_backend_model: Literal["UNKNOWN"] = field(init=False, default="UNKNOWN")
+    effective_backend_effort: Literal["UNKNOWN"] = field(init=False, default="UNKNOWN")
+    provider_requests: Literal["UNKNOWN"] = field(init=False, default="UNKNOWN")
+    provider_cost: Literal["UNKNOWN"] = field(init=False, default="UNKNOWN")
+    effect: Literal["UNKNOWN_EFFECT"] = field(init=False, default="UNKNOWN_EFFECT")
+    native_verified: Literal[False] = field(init=False, default=False)
+
+
+def _agy_direct_terminal(raw: bytes, validator: Draft202012Validator, schema_json: bytes, *, cwd: str,
+                         expected_model: str):
+    """Closed 1.6.3 root event grammar, independently of creative stage."""
+    lines = raw.splitlines(keepends=True)
+    _need(0 < len(lines) <= _AGY_DIRECT_MAX_LINES, "AGY_DIRECT_STREAM_LIMIT")
+    cid = None
+    active = {}
+    closed = set()
+    max_index = -1
+    user = agent_since_error = finish_done = False
+    finish_errors = 0
+    terminal = terminal_line = None
+    for i, line in enumerate(lines):
+        _need(line.endswith(b"\n") and b"\r" not in line[:-1].removesuffix(b"\r")
+              and terminal is None, "AGY_DIRECT_STREAM_INCOMPLETE")
+        event = read_json(line.decode("utf-8"))
+        _need(type(event) is dict, "AGY_DIRECT_STREAM_INVALID")
+        kind = event.get("event")
+        _need(kind in ("init", "step_update", "result") and type(event.get(kind)) is dict,
+              "AGY_DIRECT_UNKNOWN_EVENT")
+        payload = event[kind]
+        _need(not any(payload.get(k) is not None for k in ("tool_name", "tool_info", "subagent_info")),
+              "AGY_DIRECT_TOOL_ACTIVITY")
+        if i == 0:
+            _need(kind == "init" and event.keys() <= {"event", "init", "conversation_id"},
+                  "AGY_DIRECT_INIT_INVALID")
+            for identity in (event.get("conversation_id"), payload.get("conversation_id")):
+                if identity is not None:
+                    cid = _agy_conversation_id(identity, cid)
+            _need(cid is not None and payload.get("model") == expected_model
+                  and type(payload.get("cwd")) is str and Path(payload["cwd"]) == Path(cwd)
+                  and payload.get("permission_mode") == "strict"
+                  and type(payload.get("json_schema")) is dict
+                  and canonical_bytes(payload["json_schema"]) == schema_json,
+                  "AGY_DIRECT_INIT_SCOPE_SCHEMA")
+            continue
+        _need(kind != "init" and event.keys() == {"event", kind}
+              and payload.get("conversation_id") == cid, "AGY_DIRECT_TURN_IDENTITY")
+        if kind == "result":
+            _need(payload.keys() <= {"conversation_id", "status", "num_turns", "response",
+                                     "json_schema", "structured_output", "duration_seconds", "usage"},
+                  "AGY_DIRECT_UNKNOWN_TERMINAL_FIELD")
+            _need(user and finish_done and not active and i == len(lines) - 1,
+                  "AGY_DIRECT_FINISH_INCOMPLETE")
+            _need(payload.get("status") == "SUCCESS" and type(payload.get("num_turns")) is int
+                  and payload["num_turns"] == 1 and "error" not in payload
+                  and type(payload.get("response")) is str, "AGY_DIRECT_TERMINAL_NOT_ACCEPTED")
+            _need(type(payload.get("json_schema")) is dict
+                  and canonical_bytes(payload["json_schema"]) == schema_json,
+                  "AGY_DIRECT_TERMINAL_SCHEMA")
+            terminal, terminal_line = payload, line
+            continue
+        _need(payload.keys() <= {"conversation_id", "step_index", "state", "step_type",
+                                 "duration_seconds", "usage", "text_delta"} and not finish_done,
+              "AGY_DIRECT_UNKNOWN_STEP")
+        index, state, step = (payload.get(k) for k in ("step_index", "state", "step_type"))
+        _need(type(index) is int and 0 <= index <= 1000000 and index not in closed
+              and step in ("user_input", "agent_response", "finish")
+              and state in ("ACTIVE", "DONE", "ERROR"), "AGY_DIRECT_UNKNOWN_STEP")
+        _need(state != "ERROR" or (step == "finish" and agent_since_error),
+              "AGY_DIRECT_UNCORRELATED_ERROR")
+        _need((index in active and active[index] == step and index == max_index)
+              or (index not in active and index > max_index and not active), "AGY_DIRECT_STEP_ORDER")
+        max_index = index
+        _need("text_delta" not in payload or (step == "agent_response"
+                                             and type(payload["text_delta"]) is str),
+              "AGY_DIRECT_STEP_TEXT")
+        duration = payload.get("duration_seconds")
+        usage = payload.get("usage")
+        _need(duration is None or (type(duration) in (int, float) and 0 <= duration <= 86400),
+              "AGY_DIRECT_STEP_DURATION")
+        _need(usage is None or (type(usage) is dict and usage.keys() <= _AGY_USAGE_FIELDS
+                                and all(type(v) is int and 0 <= v <= _AGY_MAX_TOKEN_COUNT
+                                        for v in usage.values())), "AGY_DIRECT_USAGE_INVALID")
+        if step == "user_input":
+            _need(not user and index == 0, "AGY_DIRECT_DUPLICATE_USER")
+        else:
+            _need(user, "AGY_DIRECT_STEP_BEFORE_USER")
+        if step == "finish":
+            _need(agent_since_error, "AGY_DIRECT_FINISH_UNCORRELATED")
+        if state == "ACTIVE":
+            active[index] = step
+            continue
+        active.pop(index, None)
+        closed.add(index)
+        if step == "user_input":
+            user = True
+        elif step == "agent_response":
+            agent_since_error = True
+        elif state == "ERROR":
+            finish_errors += 1
+            _need(finish_errors <= 4, "AGY_DIRECT_FINISH_CORRECTION_LIMIT")
+            agent_since_error = False
+        else:
+            finish_done = True
+    _need(terminal is not None and terminal_line is not None, "AGY_DIRECT_TERMINAL_MISSING")
+    duration = terminal.get("duration_seconds")
+    _need(duration is None or (type(duration) in (int, float) and 0 <= duration < float("inf")),
+          "AGY_DIRECT_TERMINAL_DURATION")
+    structured = terminal.get("structured_output")
+    _need(type(structured) is dict and validator.is_valid(structured),
+          "AGY_DIRECT_STRUCTURED_SCHEMA")
+    answer = canonical_bytes(structured)
+    _need(0 < len(answer) <= _AGY_DIRECT_MAX_ANSWER, "AGY_DIRECT_ANSWER_LIMIT")
+    free_text = terminal["response"].encode("utf-8")
+    try:
+        free_value = read_json(terminal["response"])
+    except CreativeValidationError:
+        pass  # free text is not the authoritative structured object
+    else:
+        _need(canonical_bytes(free_value) == answer, "AGY_DIRECT_FREE_TEXT_CONFLICT")
+    usage = terminal.get("usage")
+    _need(usage is None or (type(usage) is dict and all(
+        type(usage[k]) is int and 0 <= usage[k] <= _AGY_MAX_TOKEN_COUNT
+        for k in _AGY_USAGE_FIELDS & usage.keys())), "AGY_DIRECT_USAGE_INVALID")
+    tokens = tuple((k, usage[k]) for k in sorted(_AGY_USAGE_FIELDS & usage.keys())) if usage else ()
+    return terminal_line, answer, free_text, tokens, finish_errors
+
+
+def check_antigravity_direct_capture(
+    prepared: AntigravityDirectCommand, *, stdout: bytes, stderr: bytes, returncode: int | None,
+    capture_complete: bool, timed_out: bool = False,
+) -> AntigravityDirectCaptureCheck:
+    """Check supplied captures. A possible launch is never reclassified as safe."""
+    from referencing.exceptions import Unresolvable
+    from jsonschema.exceptions import SchemaError
+
+    if type(prepared) is not AntigravityDirectCommand:
+        raise CreativeValidationError("AGY_DIRECT_PREPARED_REQUIRED")
+    valid = (type(stdout) is bytes and type(stderr) is bytes
+             and max(len(stdout), len(stderr)) <= _AGY_DIRECT_MAX_STREAM)
+    hashes = (sha256_bytes(stdout), sha256_bytes(stderr)) if valid else (None, None)
+    scope = ("COMPLETE_CAPTURE" if capture_complete is True and timed_out is False else
+             "CAPTURED_PREFIX") if valid else "UNVERIFIED"
+
+    def hold(code):
+        return AntigravityDirectCaptureCheck(
+            prepared.request_sha256, prepared.request_bytes_sha256, prepared.canonical_request_sha256,
+            prepared.request_identity_kind, prepared.snapshot_sha256, prepared.task_binding_id,
+            prepared.prompt_sha256, prepared.schema_sha256, prepared.settings_sha256,
+            prepared.executable_sha256, prepared.requested_cli_version, prepared.requested_model,
+            prepared.requested_effort, prepared.argv_sha256, "HOLD", code, *hashes, scope,
+        )
+
+    if not valid:
+        return hold("AGY_DIRECT_STREAM_LIMIT")
+    if timed_out is True:
+        return hold("AGY_DIRECT_TIMEOUT")
+    if capture_complete is not True or timed_out is not False or type(returncode) is not int:
+        return hold("AGY_DIRECT_CAPTURE_INCOMPLETE")
+    if returncode != 0:
+        return hold("AGY_DIRECT_NONZERO_EXIT")
+    if re.search(rb"permission.{0,120}(?:denied|required|blocked|approval|allow)|"
+                 rb"(?:denied|required|blocked|approval|allow).{0,120}permission", stderr, re.IGNORECASE):
+        return hold("AGY_DIRECT_DIAGNOSTIC_PERMISSION")
+    try:
+        _need(sha256_bytes(prepared.schema_json) == prepared.schema_sha256,
+              "AGY_DIRECT_SCHEMA_BINDING")
+        if prepared.request_identity_kind == "A10_REGISTERED_REQUEST":
+            from ai_commerce.opportunity.core.models import direct_research_binding
+            _need(prepared.response_schema == "A10ResearchResult.v1"
+                  and prepared.task_binding_id == direct_research_binding(prepared.request_sha256),
+                  "AGY_DIRECT_REGISTRATION_BINDING")
+        else:
+            _need(prepared.request_identity_kind == "CANONICAL_DIRECT_TASK"
+                  and prepared.request_sha256 == prepared.request_bytes_sha256 == prepared.canonical_request_sha256,
+                  "AGY_DIRECT_OUTPUT_BINDING")
+        _need(sha256_bytes(canonical_bytes({"argv": list(prepared.argv)})) == prepared.argv_sha256
+              and len(prepared.argv) > 2 and prepared.argv[1] == "--print"
+              and sha256_bytes(prepared.argv[2].encode("utf-8")) == prepared.prompt_sha256,
+              "AGY_DIRECT_COMMAND_BINDING")
+        schema = read_json(prepared.schema_json.decode("utf-8"))
+        validator = _agy_direct_schema_validator(schema)
+        terminal, output, free_text, usage, errors = _agy_direct_terminal(
+            stdout, validator, prepared.schema_json, cwd=prepared.cwd, expected_model=prepared.requested_model)
+        body = read_json(output.decode("utf-8"))
+        _need(body.get("request_sha256") == prepared.request_sha256
+              and body.get("reservation_id") == prepared.task_binding_id
+              and body.get("schema_version") == prepared.response_schema
+              and (prepared.correlation_id is None or body.get("correlation_id") == prepared.correlation_id),
+              "AGY_DIRECT_OUTPUT_BINDING")
+    except _CLIStopped as exc:
+        return hold(exc.code)
+    except Unresolvable:
+        return hold("AGY_DIRECT_SCHEMA_REFERENCE_UNRESOLVED")
+    except SchemaError:
+        return hold("AGY_DIRECT_SCHEMA_INVALID")
+    except (ValueError, UnicodeError, TypeError, AttributeError, RecursionError):
+        return hold("AGY_DIRECT_STREAM_INVALID")
+    return AntigravityDirectCaptureCheck(
+        prepared.request_sha256, prepared.request_bytes_sha256, prepared.canonical_request_sha256,
+        prepared.request_identity_kind, prepared.snapshot_sha256, prepared.task_binding_id,
+        prepared.prompt_sha256, prepared.schema_sha256, prepared.settings_sha256,
+        prepared.executable_sha256, prepared.requested_cli_version, prepared.requested_model,
+        prepared.requested_effort, prepared.argv_sha256, "STRUCTURE_VERIFIED", None, *hashes, scope, sha256_bytes(terminal), sha256_bytes(output),
+        sha256_bytes(free_text), prepared.requested_model, errors, usage or None, output, terminal,
+    )
+
 @dataclass(frozen=True, slots=True)
 class AntigravityCliTerminalReceipt:
     """Public structural diagnostic. Observations describe the checked capture bytes."""
