@@ -1,0 +1,179 @@
+from datetime import datetime
+import hashlib
+import json
+import subprocess
+import sys
+
+import pytest
+
+from ai_commerce.opportunity.bridge.cli import run_automation
+from ai_commerce.production_orchestration.contracts import LocalAuthorization, bytes_digest, digest
+from ai_commerce.production_orchestration.journey_index import inspect_journey
+from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+from test_production_orchestration import (
+    _m00_mint_verified_research_observation, _m00_synthetic_research_payload,
+)
+
+
+def _fixture(tmp_path, monkeypatch, *, assumption=False):
+    job = "a10_a03_e2e_real_01" if assumption else "w1"
+    grant = LocalAuthorization(journey_id="real01" if assumption else "journey:w1",
+                               cycle_id="real01" if assumption else "w1", job_id=job,
+                               source_sha="3" * 40, authorization_ref="offline-fixture")
+    production, a10 = tmp_path / "prod", tmp_path / "a10"
+    effects = ("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF")
+    owner = ProductionPipelineOrchestrator(state_dir=production, source_sha=grant.source_sha,
+                                           local_authorization=grant)
+    monkeypatch.setattr(type(owner), "_research_receiver_now", staticmethod(
+        lambda: datetime.fromisoformat("2026-12-14T14:00:00+00:00")))
+    request = dict(schema_version="A10ResearchRequest.v1", job_id=grant.job_id,
+                   source_sha=grant.source_sha, objective="Sensitive fixture objective",
+                   market="VN" if assumption else "US", locale="vi-VN" if assumption else "en-US",
+                   as_of="2026-12-14T00:00:00Z", lookback_days=30, topic=None,
+                   allowed_effects=list(effects))
+    pending = run_automation(request, base_dir=a10, source_sha=grant.source_sha, state_dir=a10,
+                             mode="brain-research", permissions=effects, production=owner)
+    args = dict(state_dir=production, a10_state_dir=a10, authorization_ref=grant.authorization_ref,
+                request_sha256=pending["research_request_sha256"], job_id=job)
+    return owner, args
+
+
+def _accept(owner, args, monkeypatch):
+    obs = _m00_mint_verified_research_observation(
+        monkeypatch, request_sha256=args["request_sha256"],
+        payload=_m00_synthetic_research_payload(selected="c_beta"))
+    receipt, _ = owner.accept_a10_research_result(args["request_sha256"], observation=obs)
+    return receipt, obs
+
+
+def _snapshot(path):
+    return {p.relative_to(path).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in path.rglob("*") if p.is_file()}
+
+
+def _forbid_effects(monkeypatch):
+    def no_effect(*args, **kwargs):
+        pytest.fail("projection must not dispatch or write")
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "_database", no_effect)
+    monkeypatch.setattr(ProductionPipelineOrchestrator, "dispatch_local", no_effect)
+
+
+def test_exact_projection_readonly_owner_proofs(tmp_path, monkeypatch):
+    owner, args = _fixture(tmp_path, monkeypatch)
+    receipt, obs = _accept(owner, args, monkeypatch)
+    output, dispatch = owner.continue_a10_research(args["request_sha256"])
+    proof = dispatch.event.receipt
+    status, task = owner.inspect_a03_brain_request(args["request_sha256"])
+    assert status == "A03_BRAIN_REQUEST_READY"
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+    result = inspect_journey(**args)
+    assert result == inspect_journey(**args)
+    assert _snapshot(tmp_path) == before
+    assert result["status"] == "REGISTERED_REQUEST_VERIFIED"
+    assert result["request"]["raw_sha256"] == before["a10/w1/research_request.json"]
+    assert result["stages"]["M00"]["receipt"]["canonical_record_sha256"] == digest(receipt)
+    assert result["stages"]["M00"]["receipt"]["raw_sha256"] == before["a10/w1/research_receipt.json"]
+    assert result["stages"]["M00"]["response"]["raw_sha256"] == bytes_digest(obs.assistant_bytes)
+    assert result["stages"]["M00"]["market_research_pass"] == "NOT_ESTABLISHED"
+    assert result["stages"]["M00"]["capture_provenance"] == "BRAIN_REPORTED_NOT_PROVIDER_AUTHENTICATED"
+    assert result["stages"]["M00"]["factual_status"] == "UNVERIFIED"
+    assert result["stages"]["M01"]["logical_fields"]["source_hashes"] == digest(output["source_hashes"])
+    assert result["stages"]["M03"]["status"] == "NOT_OBSERVED"
+    assert result["stages"]["M05"]["content_brief"]["raw_sha256"] == before["a10/w1/brief.json"]
+    assert result["a03"]["intake_receipt"]["canonical_record_sha256"] == proof.sha256
+    assert result["a03"]["content_brief"]["raw_sha256"] == proof.output_sha256
+    assert result["a03"]["derived_request_sha256"] == task.request_sha256
+    assert result["a03"]["R2"] == result["a03"]["R3"] == "NOT_OBSERVED"
+    serialized = json.dumps(result)
+    assert str(tmp_path) not in serialized and "offline-fixture" not in serialized
+    assert "Sensitive fixture objective" not in serialized
+    cli = subprocess.run([sys.executable, "-m", "ai_commerce.production_orchestration.journey_index",
+                          *[arg for k, v in args.items() for arg in ("--" + k.replace("_", "-"), str(v))]],
+                         capture_output=True, text=True, check=True)
+    assert json.loads(cli.stdout) == result
+    assert _snapshot(tmp_path) == before
+
+
+def test_projection_absent_scope_and_unknown(tmp_path, monkeypatch):
+    owner, args = _fixture(tmp_path, monkeypatch)
+    pending = inspect_journey(**args)
+    assert pending["a03"]["request_status"] == "WAIT_M00_RECEIPT"
+    assert pending["stages"]["M00"]["status"] == "NOT_OBSERVED"
+    for override in ({"job_id": "wrong"}, {"authorization_ref": "wrong"},
+                     {"request_sha256": "e" * 64}, {"a10_state_dir": tmp_path / "wrong"},
+                     {"state_dir": tmp_path / "wrong"}):
+        miss = inspect_journey(**(args | override))
+        assert miss["status"] == "UNVERIFIED_OR_NOT_OBSERVED" and "scope" not in miss
+    assert not (tmp_path / "wrong").exists()
+    _accept(owner, args, monkeypatch)
+    owner.continue_a10_research(args["request_sha256"])
+    with owner._database() as db:
+        db.execute("UPDATE outbox SET state='UNKNOWN'")
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+    value = inspect_journey(**args)
+    assert value["a03"]["request_status"] == "UNKNOWN"
+    assert value["stages"]["M05"]["status"] == "NOT_OBSERVED"
+    assert "intake_receipt" not in value["a03"]
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("target", ["request", "response", "receipt", "producer", "brief", "creative", "missing"])
+def test_no_claim_when_owner_evidence_tampered(tmp_path, monkeypatch, target):
+    owner, args = _fixture(tmp_path, monkeypatch)
+    _accept(owner, args, monkeypatch)
+    _, dispatch = owner.continue_a10_research(args["request_sha256"])
+    proof = dispatch.event.receipt
+    job = args["a10_state_dir"] / args["job_id"]
+    from pathlib import Path
+    selected = {
+        "request": job / "research_request.json", "response": job / "research_response.json",
+        "receipt": job / "research_receipt.json", "producer": Path(proof.spec.local_handoff.producer_result_ref),
+        "brief": job / "brief.json", "creative": Path(proof.artifact_ref), "missing": job / "research_response.json",
+    }[target]
+    if target == "missing":
+        selected.unlink()
+    else:
+        selected.write_bytes(selected.read_bytes() + b" ")
+    _forbid_effects(monkeypatch)
+    before = _snapshot(tmp_path)
+    assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+    assert _snapshot(tmp_path) == before
+
+
+def test_owner_assumption_is_not_real_m00(tmp_path, monkeypatch):
+    owner, args = _fixture(tmp_path, monkeypatch, assumption=True)
+    authority = dict(approval_sha256="b" * 64, native_run_sha256="c" * 64,
+                     reservation_id="d" * 64, product="fold-flat-laundry-rack", revalidate=lambda: None)
+    complete, _ = owner._record_owner_assumption(args["request_sha256"], **authority)
+    assert owner._dispatch_owner_assumption(
+        complete.spec.idempotency_key, approval_sha256=authority["approval_sha256"],
+        native_run_sha256=authority["native_run_sha256"], revalidate=lambda: None).status == "SUCCESS"
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+    result = inspect_journey(**args)
+    assert result["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert result["assumption"]["factual_status"] == "UNVERIFIED"
+    assert result["stages"]["M00"]["status"] == "NOT_OBSERVED"
+    assert all(result["stages"][f"M{i:02d}"]["status"] == "BYPASSED_OWNER_ASSUMPTION"
+               for i in range(1, 6))
+    assert result["a03"]["request_status"] == "A03_BRAIN_REQUEST_READY"
+    assert result["a03"]["R3"] == "NOT_OBSERVED"
+    assert _snapshot(tmp_path) == before
+
+@pytest.mark.parametrize("outcome", ["NO_SUITABLE_OPPORTUNITY", "INSUFFICIENT_EVIDENCE"])
+def test_accepted_m00_nonselect_is_not_a03_intake(tmp_path, monkeypatch, outcome):
+    owner, args = _fixture(tmp_path, monkeypatch)
+    obs = _m00_mint_verified_research_observation(
+        monkeypatch, request_sha256=args["request_sha256"],
+        payload=_m00_synthetic_research_payload(outcome=outcome))
+    owner.accept_a10_research_result(args["request_sha256"], observation=obs)
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+    result = inspect_journey(**args)
+    assert result["stages"]["M00"]["outcome"] == outcome
+    assert result["a03"]["request_status"] == outcome
+    assert "intake_receipt" not in result["a03"]
+    assert result["stages"]["M05"]["status"] == "NOT_OBSERVED"
+    assert _snapshot(tmp_path) == before
