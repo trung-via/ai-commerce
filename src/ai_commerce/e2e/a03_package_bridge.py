@@ -15,7 +15,7 @@ from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
 from ai_commerce.creative.models import ConceptSelection, ProductionPackageSpec
 from ai_commerce.e2e.service import MIME, E01Error
 from ai_commerce.media import MediaRequest
-from ai_commerce.media.files import MAX_IMAGE_BYTES, copy_and_hash, hash_file, open_regular
+from ai_commerce.media.files import MAX_IMAGE_BYTES, copy_and_hash, hash_file, open_regular, validate_media_file
 from ai_commerce.media.generation import load_a04_brain_handoff_receipt
 from ai_commerce.operations import ArtifactRegistry, LocalMediaRunner
 from ai_commerce.operations.manifest import strict_json
@@ -172,6 +172,176 @@ def _package(raw, *, expected=None, owner_raw=None, brain_path=None, brain_id=No
     _require(all(x.rights_status == "UNKNOWN" for x in spec.attributions),
              "PACKAGE_RIGHTS_UNSUPPORTED")
     return pkg, spec, mode
+
+
+# A local evidence sidecar only. It neither executes nor authenticates Flow.
+_FLOW_OBSERVATION_FIELDS = {
+    "schema_version", "observation_kind", "provider_result_ref", "package_sha256",
+    "owner_receipt_sha256", "request_sha256", "selection_id", "scene_id", "target_id",
+    "prompt_sha256", "ui_capture_sha256", "image_sha256", "image_size_bytes", "mime_type",
+}
+_FLOW_PARTS = {"observation.json": MAX_JSON, "package.json": MAX_JSON,
+               "prompt.txt": 64 * 1024, "ui-capture.bin": 16 * MAX_JSON}
+
+
+def _flow_part_limits(raw):
+    _require(type(raw) is bytes and 0 < len(raw) <= MAX_JSON, "FLOW_OBSERVATION_BYTE_LIMIT")
+    observation = _canonical(raw)
+    direct = "direct_readiness_sha256" in observation or "a10_request_sha256" in observation
+    return {**_FLOW_PARTS, "direct-readiness.json" if direct else "owner.json": MAX_JSON}
+
+
+def _flow_inputs(parts, observation_sha256, *, direct_owner=None):
+    limits = _flow_part_limits(parts["observation.json"])
+    direct = "direct-readiness.json" in limits
+    _require(set(parts) == set(limits), "FLOW_OBSERVATION_PARTS")
+    for name, limit in limits.items():
+        _require(type(parts[name]) is bytes and 0 < len(parts[name]) <= limit, "FLOW_OBSERVATION_BYTE_LIMIT")
+    raw = parts["observation.json"]
+    _require(sha256_bytes(raw) == _digest(observation_sha256), "FLOW_OBSERVATION_PIN_MISMATCH")
+    observation = _canonical(raw)
+    fields = (_FLOW_OBSERVATION_FIELDS - {"owner_receipt_sha256"} |
+              {"direct_readiness_sha256", "a10_request_sha256"}) if direct else _FLOW_OBSERVATION_FIELDS
+    _require(set(observation) == fields
+             and observation["schema_version"] == "FlowImageObservationInput.v1"
+             and observation["observation_kind"] in ("REPORTED_UI_CAPTURE", "SYNTHETIC_FIXTURE"),
+             "FLOW_OBSERVATION_FIELDS")
+    # Opaque result identity only, never a URL, credential or entitlement.
+    ref = observation["provider_result_ref"]
+    _require(type(ref) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", ref) is not None,
+             "FLOW_RESULT_REF_INVALID")
+    proof_pin = ("direct_readiness_sha256", "direct-readiness.json") if direct else ("owner_receipt_sha256", "owner.json")
+    for field, name in (("package_sha256", "package.json"), proof_pin,
+                        ("prompt_sha256", "prompt.txt"), ("ui_capture_sha256", "ui-capture.bin")):
+        _require(_digest(observation[field]) == sha256_bytes(parts[name]), "FLOW_INPUT_PIN_MISMATCH")
+    if direct:
+        # S3 is local Mark D transfer, not the historical assumption import.
+        # Reopen the incumbent typed owner and committed sidecars on every read.
+        from ai_commerce.production_orchestration.a03_brain_acceptance import inspect_a04_direct_readiness
+        status, _, readiness = inspect_a04_direct_readiness(direct_owner, _digest(observation["a10_request_sha256"]))
+        _require(status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readiness is not None
+                 and canonical_bytes(readiness) == parts["direct-readiness.json"]
+                 and readiness["package_sha256"] == observation["package_sha256"]
+                 and readiness["request_sha256"] == observation["request_sha256"]
+                 and readiness["provenance_mode"] == "LOCAL_MARK_D_TRANSFER", "FLOW_DIRECT_READINESS_UNVERIFIED")
+        pkg = _canonical(parts["package.json"])
+        _require(pkg.get("schema_version") == "A03DirectProductionPackage.v1"
+                 and pkg.get("scope") == "LOCAL_MARK_D_TRANSFER"
+                 and pkg.get("native_transport") == "NOT_VERIFIED", "FLOW_PACKAGE_SCOPE_MISMATCH")
+        spec, mode = ProductionPackageSpec.from_dict(pkg["spec"]), "LOCAL_MARK_D_TRANSFER"
+        pin = ConceptSelection.from_dict(pkg["selected_pin"])
+    else:
+        _require(direct_owner is None, "FLOW_PACKAGE_SCOPE_MISMATCH")
+        pkg, spec, mode = _package(parts["package.json"], expected=observation["package_sha256"],
+                                   owner_raw=parts["owner.json"])
+        _require(mode == "OWNER_DIRECT_IMPORT" and observation["request_sha256"] == pkg["request_sha256"],
+                 "FLOW_PACKAGE_SCOPE_MISMATCH")
+        pin = ConceptSelection.from_dict(pkg["selection"])
+    _require(observation["selection_id"] == pin.selection_id, "FLOW_SELECTION_MISMATCH")
+    _require(type(observation["target_id"]) is str and type(observation["scene_id"]) is str,
+             "FLOW_SCENE_TARGET_MISMATCH")
+    targets = {t.target_id: t for t in spec.media_targets}
+    target = targets.get(observation["target_id"])
+    _require(target is not None and target.media_kind in ("image", "storyboard_frame", "video")
+             and observation["scene_id"] in target.scene_refs, "FLOW_SCENE_TARGET_MISMATCH")
+    prompt = parts["prompt.txt"].decode("utf-8")
+    _require(bool(prompt.strip()) and "\x00" not in prompt, "FLOW_PROMPT_INVALID")
+    _require(type(observation["image_size_bytes"]) is int and 0 < observation["image_size_bytes"] <= MAX_IMAGE_BYTES
+             and type(observation["mime_type"]) is str and observation["mime_type"] in set(MIME.values()),
+             "FLOW_IMAGE_INVALID")
+    _digest(observation["image_sha256"])
+    return observation, pin, prompt, mode
+
+
+def _flow_receipt(registry, observation_sha256, observation, pin, prompt, mode, *, save_link=False):
+    runner, bridge = LocalMediaRunner(registry), BridgeStore(registry)
+    job_id = "flow-observation-" + observation_sha256
+    manifest = runner.load(job_id)
+    record = manifest.to_dict()
+    artifact = record["result"]["artifact"]
+    _require(record["state"] == "SUCCEEDED" and record["request"]["mode"] == "import"
+             and artifact is not None and artifact["origin"] == "LOCAL_IMPORT"
+             and artifact["source_generation"] == "UNKNOWN" and artifact["generation_performed"] is False
+             and artifact["rights_status"] == "UNKNOWN" and artifact["rights_ref"] is None
+             and (artifact["sha256"], artifact["size_bytes"], artifact["mime_type"]) ==
+             (observation["image_sha256"], observation["image_size_bytes"], observation["mime_type"]),
+             "FLOW_IMPORT_BINDING_MISMATCH")
+    # Derive the same link after a partial local write. Its prompt association
+    # is not a claim that a provider generated or realized the scene.
+    link = CreativeAssetLink(prompt=prompt, prompt_digest=sha256_bytes(canonical_bytes(prompt)),
+            asset_role=f"scene:{observation['scene_id']}", artifact_id=artifact["artifact_id"],
+            artifact_sha256=artifact["sha256"], job_id=job_id, attempt=1,
+            manifest_record_sha256=record["record_sha256"], manifest_ref=runner.manifest_ref(job_id),
+            selection_id=pin.selection_id, concept_id=pin.concept_id, concept_revision=pin.revision,
+            provenance_class="LOCAL_IMPORT", realization_claim=False,
+            created_at=record["result"]["source_snapshot"]["captured_at"])
+    ref = bridge.link_ref(link.digest)
+    if save_link:
+        bridge.save(link)
+    _require(bridge.load(ref) == link, "FLOW_LINK_MISMATCH")
+    value = {"schema_version": "FlowAssetObservation.v1", "observation_sha256": observation_sha256,
+             "observation": observation, "status": "LOCAL_IMPORT_VERIFIED",
+             "provider_origin_claim": "FLOW_UI_REPORTED" if observation["observation_kind"] == "REPORTED_UI_CAPTURE"
+                                      else "UNKNOWN",
+             "observation_authenticity": "UNVERIFIED", "provider_attested": False,
+             "provider_generation_verified": False, "model": "UNKNOWN", "cost_status": "UNKNOWN",
+             "provider_cost_amount": None, "artifact_id": artifact["artifact_id"],
+             "artifact_ref": artifact["path"], "manifest_ref": runner.manifest_ref(job_id),
+             "manifest_sha256": record["record_sha256"], "link_ref": ref, "link_id": link.link_id,
+             "verification_scope": "LOCAL_MEDIA_CUSTODY_AND_REPORTED_EVIDENCE_BYTES_ONLY",
+             "source_provenance_mode": mode,
+             "purpose": "SCENE_STILL_PREVIEW", "origin": "LOCAL_IMPORT", "source_generation": "UNKNOWN",
+             "a04_invoked": False, **CLAIMS}
+    return {**value, "record_sha256": sha256_bytes(canonical_bytes(value))}
+
+
+def verify_flow_image_observation(registry, observation_sha256, *, direct_owner=None):
+    """Read back a previously imported observation, not native/provider proof."""
+    _require(type(registry) is ArtifactRegistry, "FLOW_REGISTRY_REQUIRED")
+    base = "flow-observations/" + _digest(observation_sha256)
+    parts = {"observation.json": _read(registry.safe_path(f"{base}/observation.json"))}
+    for name, limit in _flow_part_limits(parts["observation.json"]).items():
+        if name == "observation.json":
+            continue
+        with open_regular(registry.safe_path(f"{base}/{name}")) as stream:
+            raw = stream.read(limit + 1)
+        parts[name] = raw
+    observation, pin, prompt, mode = _flow_inputs(parts, observation_sha256, direct_owner=direct_owner)
+    expected = _flow_receipt(registry, observation_sha256, observation, pin, prompt, mode)
+    raw = _read(registry.safe_path(f"{base}/receipt.json"))
+    _require(raw == canonical_bytes(expected), "FLOW_RECEIPT_MISMATCH")
+    return expected
+
+
+def import_flow_image_observation(registry, *, observation_sha256, observation_raw,
+                                  package_raw, prompt_raw, ui_capture_raw, image_path, owner_receipt_raw=None,
+                                  direct_readiness_raw=None, direct_owner=None):
+    """Import existing local bytes and pin reported evidence. No provider invocation."""
+    _require(type(registry) is ArtifactRegistry, "FLOW_REGISTRY_REQUIRED")
+    _require((owner_receipt_raw is None) != (direct_readiness_raw is None), "FLOW_OBSERVATION_PARTS")
+    parts = {"observation.json": observation_raw, "package.json": package_raw,
+             "prompt.txt": prompt_raw, "ui-capture.bin": ui_capture_raw,
+             **({"owner.json": owner_receipt_raw} if owner_receipt_raw is not None
+                else {"direct-readiness.json": direct_readiness_raw})}
+    observation, pin, prompt, mode = _flow_inputs(parts, observation_sha256, direct_owner=direct_owner)
+    path = _local(image_path)
+    with open_regular(path) as stream:
+        _require(os.fstat(stream.fileno()).st_size == observation["image_size_bytes"], "FLOW_IMAGE_SIZE_MISMATCH")
+        _require(copy_and_hash(stream) == (observation["image_sha256"], observation["image_size_bytes"]),
+                 "FLOW_IMAGE_DIGEST_MISMATCH")
+    validate_media_file(path, observation["mime_type"])
+    base = "flow-observations/" + observation_sha256
+    for name, raw in parts.items():
+        registry.put_immutable(f"{base}/{name}", raw)
+    if registry.exists(f"{base}/receipt.json"):
+        return verify_flow_image_observation(registry, observation_sha256, direct_owner=direct_owner)
+    runner = LocalMediaRunner(registry)
+    runner.import_file(MediaRequest(mode="import", source_path=path, mime_type=observation["mime_type"],
+                                    rights_status="UNKNOWN"), job_id="flow-observation-" + observation_sha256,
+                       expected_sha256=observation["image_sha256"], expected_size_bytes=observation["image_size_bytes"])
+    receipt = _flow_receipt(registry, observation_sha256, observation, pin, prompt, mode, save_link=True)
+    registry.put_immutable(f"{base}/receipt.json", canonical_bytes(receipt))
+    return verify_flow_image_observation(registry, observation_sha256, direct_owner=direct_owner)
 
 
 def _timeline(spec, fps):

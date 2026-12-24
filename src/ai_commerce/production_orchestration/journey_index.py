@@ -216,6 +216,37 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
                     return _unverified(request_sha256)
                 stages["M00"]["native_transport"] = "NOT_VERIFIED"
                 stages["M00"]["transfer_origin"] = "LOCAL_MARK_D_TRANSFER"
+                # Normalized M00 evidence belongs to the research owner, not
+                # to an A03 selection. The producer commits capture files and
+                # their manifest even for terminal non-select outcomes.
+                manifest_path = local_path(job / "research_manifest.json")
+                if manifest_path.exists():
+                    manifest, _ = build_research_input_manifest(
+                        candidate.request, request_sha256=request_sha256,
+                        research_receipt=receipt, response_bytes=raw)
+                    verify_research_job_artifacts(job, {
+                        "request": candidate.request, "request_sha256": request_sha256,
+                        "research_receipt": receipt, "response_bytes": raw, "manifest": manifest})
+                    stages["M00"]["normalized_capture_status"] = "VERIFIED_ARTIFACTS"
+                    stages["M00"]["normalized_capture_manifest"] = _ref(
+                        a10, manifest_path, "A10",
+                        raw_sha256=bytes_digest(artifact_bytes(manifest) + b"\n"),
+                        canonical_record_sha256=digest(manifest))
+                    stages["M00"]["normalized_captures"] = [
+                        {**_ref(a10, job / item["file"], "A10", raw_sha256=item["sha256"]),
+                         "source_key": item["primary_source_key"],
+                         "source_ref_sha256": digest(item["snapshot"]["source_ref"]),
+                         "capture_kind": item["snapshot"]["source_kind"],
+                         "verification_status": item["snapshot"]["verification_status"]}
+                        for item in manifest["sources"]
+                    ]
+                elif local_path(job / "job.json").exists():
+                    # The producer writes its immutable job binding after the
+                    # manifest. Its presence without that manifest is not an
+                    # ordinary accepted-but-not-materialized M00.
+                    return _unverified(request_sha256)
+                else:
+                    stages["M00"]["normalized_capture_status"] = "MANIFEST_NOT_OBSERVED"
         if (original is None) != (candidate.accepted_receipt is None):
             return _unverified(request_sha256)
         if original is not None and original[0] != candidate.accepted_receipt:
@@ -260,28 +291,10 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
                                  canonical_record_sha256=digest(event))
                 result["selection_provenance"] = (
                     "ACCEPTED_DIRECT_M00_ROUTE" if direct_research else "ACCEPTED_M00_ROUTE")
-                if direct_research:
-                    # Verify the actual normalized M00 captures in the existing
-                    # producer artifacts, not independent/provider-authenticated bytes.
-                    receipt, raw = original
-                    manifest, _ = build_research_input_manifest(
-                        candidate.request, request_sha256=request_sha256,
-                        research_receipt=receipt, response_bytes=raw)
-                    verify_research_job_artifacts(job, {
-                        "request": candidate.request, "request_sha256": request_sha256,
-                        "research_receipt": receipt, "response_bytes": raw, "manifest": manifest})
-                    stages["M00"]["normalized_capture_manifest"] = _ref(
-                        a10, job / "research_manifest.json", "A10",
-                        raw_sha256=bytes_digest(artifact_bytes(manifest) + b"\n"),
-                        canonical_record_sha256=digest(manifest))
-                    stages["M00"]["normalized_captures"] = [
-                        {**_ref(a10, job / item["file"], "A10", raw_sha256=item["sha256"]),
-                         "source_key": item["primary_source_key"],
-                         "source_ref_sha256": digest(item["snapshot"]["source_ref"]),
-                         "capture_kind": item["snapshot"]["source_kind"],
-                         "verification_status": item["snapshot"]["verification_status"]}
-                        for item in manifest["sources"]
-                    ]
+                if direct_research and stages["M00"].get("normalized_capture_status") != "VERIFIED_ARTIFACTS":
+                    # A committed downstream proof previously required the
+                    # exact normalized source artifacts; never relax that.
+                    return _unverified(request_sha256)
                 for stage, fields in _LOGICAL_FIELDS.items():
                     observed = any(event[field] for field in fields)
                     stages[stage] = {

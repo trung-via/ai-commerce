@@ -5175,3 +5175,283 @@ def test_r2_reconstructs_terminal_from_all_exact_saved_steps(tmp_path, monkeypat
     assert store.has_cycle_result(job)
     assert store.load_cycle_by_digest(job.digest, result.digest) == result
     assert len(fixture.calls) == calls
+
+
+def _direct_agy_case(tmp_path, monkeypatch, *, a03=True, prompt_extra=""):
+    """Source-only fixture: fake binary is hashed, never executed."""
+    from ai_commerce.engineering.profile import ExecutorSelection
+
+    def no_process(*args, **kwargs):
+        pytest.fail("direct preparation/check must never launch, login, or probe")
+
+    monkeypatch.setattr(creative_live, "_bounded_cli_process", no_process)
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    root = tmp_path.resolve()
+    cwd = root / "empty"
+    cwd.mkdir()
+    exe = root / ("agy.exe" if os.name == "nt" else "agy")
+    exe.write_bytes(b"source-only fixture, not a native executable")
+    client = AntigravityCliCreativeClient(str(exe), sha256_bytes(exe.read_bytes()))
+    stage = "A03CreativeBrainRequest.v1" if a03 else "A10ResearchRequest.v1"
+    response_schema = "A03CreativeBrainResult.v1" if a03 else "A10ResearchResult.v1"
+    request = {"schema_version": stage}
+    if a03:
+        request["correlation_id"] = "source-only:correlation"
+    request_raw = canonical_bytes(request)
+    request_sha = sha256_bytes(request_raw)
+    prompt = ("approved method fixture " + prompt_extra).encode()
+    binding = "b" * 64
+    snapshot_raw = canonical_bytes({
+        "schema_version": "MethodSnapshot.v1", "binding_kind": "DIRECT_TASK_ONLY",
+        "request_sha256": request_sha, "task_binding_id": binding,
+        "prompt_sha256": sha256_bytes(prompt), "response_schema": response_schema,
+    })
+    answer = {"schema_version": response_schema, "request_sha256": request_sha,
+              "reservation_id": binding, "outcome": "STOP" if a03 else "INSUFFICIENT_EVIDENCE"}
+    if a03:
+        answer["correlation_id"] = request["correlation_id"]
+    schema = {"type": "object", "additionalProperties": False, "required": list(answer),
+              "properties": {k: {"type": "string", "const": v} for k, v in answer.items()}}
+    schema_file, settings_file = root / "schema.json", root / "settings.json"
+    schema_file.write_bytes(canonical_bytes(schema))
+    settings_file.write_bytes(canonical_bytes(creative_live._AGY_DIRECT_SETTINGS))
+    args = dict(client=client, selection=ExecutorSelection("antigravity", "gemini-4-neon-high", "high"),
+                requested_cli_version="1.6.3", owner_root=root, cwd=cwd, schema_file=schema_file,
+                settings_file=settings_file, request_bytes=request_raw, request_sha256=request_sha,
+                snapshot_bytes=snapshot_raw, snapshot_sha256=sha256_bytes(snapshot_raw),
+                prompt_bytes=prompt, prompt_sha256=sha256_bytes(prompt), task_binding_id=binding,
+                schema_sha256=sha256_bytes(schema_file.read_bytes()),
+                settings_sha256=sha256_bytes(settings_file.read_bytes()))
+    return args, schema, answer
+
+
+def _direct_stream(prepared, schema, answer, *, corrections=0, free_text="Finished"):
+    cid = "source-only-fixture-cid"
+    events = [{"event": "init", "init": {
+        "conversation_id": cid, "cwd": prepared.cwd, "model": prepared.requested_model,
+        "permission_mode": "strict", "json_schema": schema,
+    }}]
+
+    def step(index, typ, state):
+        events.append({"event": "step_update", "step_update": {
+            "conversation_id": cid, "step_index": index, "step_type": typ, "state": state,
+        }})
+
+    step(0, "user_input", "ACTIVE")
+    step(0, "user_input", "DONE")
+    for i in range(corrections + 1):
+        index = i * 2 + 1
+        step(index, "agent_response", "ACTIVE")
+        step(index, "agent_response", "DONE")
+        step(index + 1, "finish", "ACTIVE")
+        step(index + 1, "finish", "ERROR" if i < corrections else "DONE")
+    events.append({"event": "result", "result": {
+        "conversation_id": cid, "status": "SUCCESS", "num_turns": 1,
+        "json_schema": schema, "structured_output": answer, "response": free_text,
+        "duration_seconds": 1.0, "usage": {"input_tokens": 12, "output_tokens": 4},
+    }})
+    return events
+
+
+def _direct_stream_bytes(events):
+    return b"".join(canonical_bytes(event) + b"\n" for event in events)
+
+
+@pytest.mark.parametrize("a03,corrections", [(True, 0), (True, 1), (False, 4)])
+def test_agy_direct_preparation_and_capture_are_not_native_proof(tmp_path, monkeypatch, a03, corrections):
+    args, schema, output = _direct_agy_case(tmp_path, monkeypatch, a03=a03)
+    prep = creative_live.prepare_antigravity_direct_command(**args)
+    assert prep.status == "PREPARED_NOT_INVOKED"
+    assert prep.request_sha256 == args["request_sha256"]
+    assert prep.snapshot_sha256 == args["snapshot_sha256"]
+    assert prep.argv_sha256 == sha256_bytes(canonical_bytes({"argv": list(prep.argv)}))
+    assert prep.argv[1:3] == ("--print", args["prompt_bytes"].decode())
+    assert "--effort" not in prep.argv
+    assert prep.argv[-9:] == ("--output-format", "stream-json", "--no-server",
+                             "--settings", str(args["settings_file"]), "--json-schema",
+                             str(args["schema_file"]), "--print-timeout", "270s")
+    events = _direct_stream(prep, schema, output, corrections=corrections)
+    raw = _direct_stream_bytes(events)
+    stderr = b"fixture diagnostic only"
+    result = creative_live.check_antigravity_direct_capture(
+        prep, stdout=raw, stderr=stderr, returncode=0, capture_complete=True)
+    assert result.status == "STRUCTURE_VERIFIED"
+    assert not result.native_verified and result.effect == "UNKNOWN_EFFECT"
+    assert result.cli_reported_model == result.requested_model == "gemini-4-neon-high"
+    assert result.requested_effort == "high" and result.requested_cli_version == "1.6.3"
+    assert result.settings_sha256 == prep.settings_sha256 and result.executable_sha256 == prep.executable_sha256
+    assert result.effective_backend_model == result.effective_backend_effort == "UNKNOWN"
+    assert result.provider_requests == result.provider_cost == "UNKNOWN"
+    assert result.stdout_sha256 == sha256_bytes(raw)
+    assert result.stderr_sha256 == sha256_bytes(stderr)
+    assert result.terminal_event_bytes == _direct_stream_bytes(events[-1:])
+    assert result.terminal_event_sha256 == sha256_bytes(result.terminal_event_bytes)
+    assert result.structured_output_bytes == canonical_bytes(output)
+    assert result.structured_output_sha256 == sha256_bytes(canonical_bytes(output))
+    assert result.free_text_response_sha256 == sha256_bytes(b"Finished")
+    assert result.native_finish_errors_observed == corrections
+    assert result.reported_usage == (("input_tokens", 12), ("output_tokens", 4))
+    assert not any(args["cwd"].iterdir())
+    # A genuine source registry never recognizes this supplied-byte result.
+    assert creative_live._client_transport(args["client"]) is None
+
+
+@pytest.mark.parametrize("defect", ["prompt", "snapshot", "request", "schema", "settings", "profile",
+                                    "binding", "overflow", "scope"])
+def test_agy_direct_pre_send_invalid_never_launches(tmp_path, monkeypatch, defect):
+    from ai_commerce.engineering.profile import ExecutorSelection
+
+    args, schema, output = _direct_agy_case(tmp_path, monkeypatch,
+                                           prompt_extra="x" * 33000 if defect == "overflow" else "")
+    if defect == "prompt":
+        args["prompt_bytes"] += b"changed"
+    elif defect == "request":
+        args["request_bytes"] += b"changed"
+    elif defect == "snapshot":
+        args["snapshot_bytes"] += b"changed"
+    elif defect == "schema":
+        args["schema_file"].write_bytes(b"{}")
+    elif defect == "settings":
+        args["settings_file"].write_bytes(b"{}")
+        args["settings_sha256"] = sha256_bytes(b"{}")
+    elif defect == "profile":
+        args["selection"] = ExecutorSelection("antigravity", "gemini-4-neon-high", "medium")
+    elif defect == "binding":
+        schema["properties"]["request_sha256"]["const"] = "a" * 64
+        args["schema_file"].write_bytes(canonical_bytes(schema))
+        args["schema_sha256"] = sha256_bytes(canonical_bytes(schema))
+    elif defect == "scope":
+        (args["cwd"] / "existing.txt").write_text("not empty")
+    code = "AGY_DIRECT_COMMAND_LINE_LIMIT" if defect == "overflow" else "AGY_DIRECT_"
+    with pytest.raises(CreativeValidationError, match=code):
+        creative_live.prepare_antigravity_direct_command(**args)
+
+
+@pytest.mark.parametrize("defect", ["model", "init_schema", "terminal_schema", "wrong_output",
+                                    "tool", "unknown_step", "uncorrelated_finish", "too_many_corrections",
+                                    "duplicate_user", "rebound_turn", "free_text_conflict", "unknown_terminal", "post_terminal",
+                                    "missing_lf", "timeout", "nonzero", "incomplete", "permission"])
+def test_agy_direct_bad_capture_never_reclassifies_possible_effect(tmp_path, monkeypatch, defect):
+    args, schema, output = _direct_agy_case(tmp_path, monkeypatch)
+    prep = creative_live.prepare_antigravity_direct_command(**args)
+    events = _direct_stream(prep, schema, output, corrections=5 if defect == "too_many_corrections" else 1)
+    kwargs = {"stderr": b"", "returncode": 0, "capture_complete": True, "timed_out": False}
+    if defect == "model":
+        events[0]["init"]["model"] = "other"
+    elif defect == "init_schema":
+        events[0]["init"]["json_schema"] = {}
+    elif defect == "terminal_schema":
+        events[-1]["result"]["json_schema"] = {}
+    elif defect == "wrong_output":
+        events[-1]["result"]["structured_output"] = output | {"reservation_id": "d" * 64}
+    elif defect == "tool":
+        events[3]["step_update"]["tool_name"] = "read_file"
+    elif defect == "unknown_step":
+        events[3]["step_update"]["step_type"] = "thinking"
+    elif defect == "uncorrelated_finish":
+        del events[7:9]  # the second FINISH is not preceded by a new agent response
+    elif defect == "duplicate_user":
+        events[3]["step_update"]["step_type"] = "user_input"
+    elif defect == "rebound_turn":
+        events[-1]["result"]["conversation_id"] = "other"
+    elif defect == "free_text_conflict":
+        events[-1]["result"]["response"] = "{}"
+    elif defect == "unknown_terminal":
+        events[-1]["result"]["unknown_action"] = "unexpected"
+    elif defect == "post_terminal":
+        events.append(events[-1])
+    elif defect == "timeout":
+        kwargs["timed_out"] = True
+    elif defect == "nonzero":
+        kwargs["returncode"] = 1
+    elif defect == "incomplete":
+        kwargs["capture_complete"] = False
+    elif defect == "permission":
+        kwargs["stderr"] = b"permission denied"
+    raw = _direct_stream_bytes(events)
+    if defect == "missing_lf":
+        raw = raw[:-1]
+    result = creative_live.check_antigravity_direct_capture(prep, stdout=raw, **kwargs)
+    assert result.status == "HOLD"
+    assert result.effect == "UNKNOWN_EFFECT" and not result.native_verified
+    assert result.structured_output_bytes is None and result.terminal_event_sha256 is None
+    assert result.stdout_sha256 == sha256_bytes(raw)
+    if defect in ("timeout", "incomplete"):
+        assert result.sha_scope == "CAPTURED_PREFIX"
+
+
+@pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef"])
+@pytest.mark.parametrize("scheme", ["remote", "file"])
+def test_agy_direct_schema_external_refs_never_retrieve(tmp_path, monkeypatch, keyword, scheme):
+    import urllib.request
+    import builtins
+
+    args, schema, output = _direct_agy_case(tmp_path, monkeypatch)
+    valid_prep = creative_live.prepare_antigravity_direct_command(**args)
+    secret = tmp_path / "not-authorized-schema.json"
+    secret.write_bytes(b'{"type":"string"}')
+    uri = "https://untrusted.invalid/schema.json" if scheme == "remote" else secret.as_uri()
+    schema["properties"]["outcome"] = {keyword: uri}
+    schema_raw = canonical_bytes(schema)
+    args["schema_file"].write_bytes(schema_raw)
+    args["schema_sha256"] = sha256_bytes(schema_raw)
+
+    def no_request(*args, **kwargs):
+        pytest.fail("external schema retrieval attempted")
+
+    safe_open = builtins.open
+    safe_path_open = Path.open
+
+    def guarded_open(path, *open_args, **open_kwargs):
+        if str(path) == str(secret):
+            pytest.fail("external file schema opened")
+        return safe_open(path, *open_args, **open_kwargs)
+
+    def guarded_path_open(path, *open_args, **open_kwargs):
+        if path == secret:
+            pytest.fail("external file schema opened")
+        return safe_path_open(path, *open_args, **open_kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_request)
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(Path, "open", guarded_path_open)
+    with pytest.raises(CreativeValidationError, match="AGY_DIRECT_EXTERNAL_SCHEMA_REF"):
+        creative_live.prepare_antigravity_direct_command(**args)
+    # A forged/modified Prepared object cannot bypass offline schema policy.
+    rebound = replace(valid_prep, schema_json=schema_raw, schema_sha256=sha256_bytes(schema_raw))
+    raw = _direct_stream_bytes(_direct_stream(rebound, schema, output))
+    result = creative_live.check_antigravity_direct_capture(
+        rebound, stdout=raw, stderr=b"", returncode=0, capture_complete=True)
+    assert result.status == "HOLD" and result.error_code == "AGY_DIRECT_EXTERNAL_SCHEMA_REF"
+    assert result.effect == "UNKNOWN_EFFECT" and result.structured_output_bytes is None
+
+
+@pytest.mark.parametrize("ref,status,reason", [
+    ("#/$defs/outcome", "STRUCTURE_VERIFIED", None),
+    ("#outcome", "STRUCTURE_VERIFIED", None),
+    ("#/$defs/missing", "HOLD", "AGY_DIRECT_SCHEMA_REFERENCE_UNRESOLVED"),
+    ("#missing", "HOLD", "AGY_DIRECT_SCHEMA_REFERENCE_UNRESOLVED"),
+])
+def test_agy_direct_local_schema_refs_are_offline_and_unresolved_hold(
+    tmp_path, monkeypatch, ref, status, reason,
+):
+    import urllib.request
+
+    args, schema, output = _direct_agy_case(tmp_path, monkeypatch)
+    schema["$defs"] = {"outcome": {"$anchor": "outcome", "type": "string",
+                                   "const": output["outcome"]}}
+    schema["properties"]["outcome"] = {"$ref": ref}
+    schema_raw = canonical_bytes(schema)
+    args["schema_file"].write_bytes(schema_raw)
+    args["schema_sha256"] = sha256_bytes(schema_raw)
+
+    def no_retrieval(*args, **kwargs):
+        pytest.fail("local/unresolved schema attempted external retrieval")
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_retrieval)
+    prepared = creative_live.prepare_antigravity_direct_command(**args)
+    raw = _direct_stream_bytes(_direct_stream(prepared, schema, output))
+    result = creative_live.check_antigravity_direct_capture(
+        prepared, stdout=raw, stderr=b"", returncode=0, capture_complete=True)
+    assert result.status == status and result.error_code == reason
+    assert result.native_verified is False and result.effect == "UNKNOWN_EFFECT"

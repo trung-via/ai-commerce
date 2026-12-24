@@ -189,3 +189,194 @@ def test_registration_mode_rejects_other_stage(case):
     else:
         with pytest.raises(ValueError, match="METHOD_SCHEMA"):
             prepare(**case, a10_registration={})
+
+
+def test_compiler_direct_agy_command_and_capture_without_native_effect(case, tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from dataclasses import replace
+    from ai_commerce.creative import live
+    from ai_commerce.engineering.profile import ExecutorSelection
+
+    def never_launch(*args, **kwargs):
+        pytest.fail("source-only direct command/check cannot invoke a provider or probe")
+
+    monkeypatch.setattr(subprocess, "Popen", never_launch)
+    monkeypatch.setattr(live, "_bounded_cli_process", never_launch)
+    prepared = prepare(**case)
+    request = json.loads(case["request_bytes"])
+    root = tmp_path.resolve()
+    cwd = root / "empty"
+    cwd.mkdir()
+    exe = root / ("agy.exe" if os.name == "nt" else "agy")
+    exe.write_bytes(b"fixture only; no native invocation")
+    client = live.AntigravityCliCreativeClient(str(exe), sha(exe.read_bytes()))
+    answer = {"schema_version": prepared["snapshot"]["response_schema"],
+              "request_sha256": case["expected_request_sha256"], "reservation_id": BINDING}
+    if "correlation_id" in request:
+        answer["correlation_id"] = request["correlation_id"]
+    schema = {"type": "object", "additionalProperties": False, "required": list(answer),
+              "properties": {k: {"type": "string", "const": v} for k, v in answer.items()}}
+    schema_file, settings_file = root / "schema.json", root / "settings.json"
+    schema_file.write_bytes(canonical_bytes(schema))
+    settings_file.write_bytes(canonical_bytes(live._AGY_DIRECT_SETTINGS))
+    direct = live.prepare_antigravity_direct_command(
+        client=client, selection=ExecutorSelection("antigravity", "gemini-4-neon-high", "high"),
+        requested_cli_version="1.6.3", owner_root=root, cwd=cwd, schema_file=schema_file,
+        settings_file=settings_file, request_bytes=case["request_bytes"], request_sha256=case["expected_request_sha256"],
+        snapshot_bytes=canonical_bytes(prepared["snapshot"]), snapshot_sha256=prepared["snapshot_sha256"],
+        prompt_bytes=prepared["prompt"].encode(), prompt_sha256=prepared["snapshot"]["prompt_sha256"],
+        task_binding_id=BINDING, schema_sha256=sha(schema_file.read_bytes()),
+        settings_sha256=sha(settings_file.read_bytes()))
+    assert direct.snapshot_sha256 == prepared["snapshot_sha256"]
+    assert direct.prompt_sha256 == prepared["snapshot"]["prompt_sha256"]
+    assert direct.request_sha256 == case["expected_request_sha256"]
+    cid = "fixture"
+    events = [{"event": "init", "init": {
+        "conversation_id": cid, "cwd": str(cwd), "model": "gemini-4-neon-high",
+        "permission_mode": "strict", "json_schema": schema,
+    }}] + [{"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": index, "step_type": step, "state": "DONE",
+    }} for index, step in enumerate(("user_input", "agent_response", "finish"))] + [
+        {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1,
+                                      "json_schema": schema, "structured_output": answer, "response": "fixture"}}]
+    raw = b"".join(canonical_bytes(event) + b"\n" for event in events)
+    result = live.check_antigravity_direct_capture(
+        direct, stdout=raw, stderr=b"", returncode=0, capture_complete=True)
+    assert result.status == "STRUCTURE_VERIFIED" and not result.native_verified
+    changed = replace(direct, request_sha256="e" * 64)
+    bad = live.check_antigravity_direct_capture(
+        changed, stdout=raw, stderr=b"", returncode=0, capture_complete=True)
+    assert bad.status == "HOLD" and bad.error_code == "AGY_DIRECT_OUTPUT_BINDING"
+
+
+def test_registered_a10_method_to_agy_direct_keeps_wire_raw_and_canonical_pins(tmp_path, monkeypatch):
+    """Existing owner registration + exact compiled method, no invocation or acceptance."""
+    import os
+    import subprocess
+    from dataclasses import replace
+    from test_production_orchestration import _m00_direct_fixture, _m00_synthetic_research_payload
+    from ai_commerce.creative import live
+    from ai_commerce.engineering.profile import ExecutorSelection
+    from ai_commerce.opportunity.core.models import direct_research_binding, validate_research_result_bytes
+
+    owner, request, args, key, _ = _m00_direct_fixture(tmp_path, monkeypatch)
+    registration, accepted = owner._load_committed_a10_research_pair(key)
+    assert accepted is None
+    raw = (args["state_dir"] / request["job_id"] / "research_request.json").read_bytes()
+    canonical = canonical_bytes(request)
+    assert raw == canonical + b"\n" and key != sha(raw) and key != sha(canonical)
+    binding = direct_research_binding(key)
+    skill_root = tmp_path / "pinned-s4-skills"
+    skill = "market-research-intelligence"
+    (skill_root / skill).mkdir(parents=True)
+    method = b"---\nname: market-research-intelligence\n---\nSynthetic source-only method.\n"
+    (skill_root / skill / "SKILL.md").write_bytes(method)
+    template = b"Trusted source-only guidance."
+    pins = dict(schema_version="MethodPins.v1", stage="A10.M00", skill_release="1.25.0",
+                source_sha=request["source_sha"], owner_template_sha256=sha(template),
+                documents=[dict(skill_id=skill, relative_path="SKILL.md", sha256=sha(method))])
+
+    def compile_exact(request_raw):
+        return prepare(pins=pins, skill_root=skill_root, request_bytes=request_raw,
+                       expected_request_sha256=sha(request_raw), expected_source_sha=request["source_sha"],
+                       task_binding_id=binding, owner_template=template, a10_registration=registration)
+
+    compiled = compile_exact(raw)
+    root = tmp_path.resolve()
+    cwd = root / "s4-empty"
+    cwd.mkdir()
+    exe = root / ("agy.exe" if os.name == "nt" else "agy")
+    exe.write_bytes(b"source-only fixture; not native")
+    client = live.AntigravityCliCreativeClient(str(exe), sha(exe.read_bytes()))
+    output = {**_m00_synthetic_research_payload(), "schema_version": "A10ResearchResult.v1",
+              "request_sha256": key, "reservation_id": binding}
+    schema = {"type": "object", "additionalProperties": False, "required": list(output),
+              "properties": {field: {"const": value} for field, value in output.items()}}
+    schema_file, settings_file = root / "s4-schema.json", root / "s4-settings.json"
+    schema_file.write_bytes(canonical_bytes(schema))
+    settings_file.write_bytes(canonical_bytes(live._AGY_DIRECT_SETTINGS))
+
+    def never_launch(*args, **kwargs):
+        pytest.fail("registered source-only transport cannot invoke provider or probe")
+
+    monkeypatch.setattr(subprocess, "Popen", never_launch)
+    monkeypatch.setattr(live, "_bounded_cli_process", never_launch)
+
+    def prepare_args(request_raw, method_snapshot):
+        return dict(client=client, selection=ExecutorSelection("antigravity", "gemini-4-neon-high", "high"),
+                    requested_cli_version="1.6.3", owner_root=root, cwd=cwd, schema_file=schema_file,
+                    settings_file=settings_file, request_bytes=request_raw, request_sha256=sha(request_raw),
+                    snapshot_bytes=canonical_bytes(method_snapshot["snapshot"]),
+                    snapshot_sha256=method_snapshot["snapshot_sha256"],
+                    prompt_bytes=method_snapshot["prompt"].encode(),
+                    prompt_sha256=method_snapshot["snapshot"]["prompt_sha256"], task_binding_id=binding,
+                    schema_sha256=sha(schema_file.read_bytes()), settings_sha256=sha(settings_file.read_bytes()),
+                    a10_registration=registration, registered_request_sha256=key)
+
+    kwargs = prepare_args(raw, compiled)
+    native = live.prepare_antigravity_direct_command(**kwargs)
+    assert native.request_identity_kind == "A10_REGISTERED_REQUEST"
+    assert native.request_sha256 == key and native.request_bytes_sha256 == sha(raw)
+    assert native.canonical_request_sha256 == sha(canonical)
+    assert registration["authorization_ref"] not in native.argv[2]
+    assert registration["a10_state_dir"] not in native.argv[2]
+    # The existing MethodSnapshot contract also permits canonical bytes in
+    # registered mode; the independently pinned raw hash changes, not the wire.
+    canonical_prep = live.prepare_antigravity_direct_command(**prepare_args(canonical, compile_exact(canonical)))
+    assert canonical_prep.request_sha256 == key
+    assert canonical_prep.request_bytes_sha256 == canonical_prep.canonical_request_sha256 == sha(canonical)
+
+    cid = "registered-fixture"
+    events = [{"event": "init", "init": {
+        "conversation_id": cid, "cwd": str(cwd), "model": "gemini-4-neon-high",
+        "permission_mode": "strict", "json_schema": schema,
+    }}] + [{"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": index, "step_type": step, "state": "DONE",
+    }} for index, step in enumerate(("user_input", "agent_response", "finish"))] + [
+        {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1,
+                                      "json_schema": schema, "structured_output": output, "response": "fixture"}}]
+    def capture(event_rows, prepared=native):
+        stream = b"".join(canonical_bytes(event) + b"\n" for event in event_rows)
+        return live.check_antigravity_direct_capture(
+            prepared, stdout=stream, stderr=b"", returncode=0, capture_complete=True)
+
+    result = capture(events)
+    assert result.status == "STRUCTURE_VERIFIED" and not result.native_verified
+    assert result.request_sha256 == key and result.request_bytes_sha256 == sha(raw)
+    assert result.canonical_request_sha256 == sha(canonical)
+    assert result.request_identity_kind == "A10_REGISTERED_REQUEST"
+    assert validate_research_result_bytes(result.structured_output_bytes,
+                                          expected_request_sha256=key,
+                                          expected_reservation_id=binding)[0] == output
+    altered = replace(native, task_binding_id="f" * 64)
+    assert capture(events, altered).error_code == "AGY_DIRECT_REGISTRATION_BINDING"
+    events[-1]["result"]["structured_output"] = {**output, "request_sha256": sha(raw)}
+    assert capture(events).status == "HOLD"
+
+    for overrides in (
+        {"registered_request_sha256": "f" * 64}, {"a10_registration": None},
+        {"registered_request_sha256": None},
+        {"a10_registration": {**registration, "authorization_ref": "changed"}},
+        {"task_binding_id": "e" * 64},
+    ):
+        with pytest.raises(ValueError, match="AGY_DIRECT_"):
+            live.prepare_antigravity_direct_command(**(kwargs | overrides))
+    for field in ("request_bytes_sha256", "canonical_request_sha256", "request_sha256"):
+        changed_snapshot = {**compiled["snapshot"], field: "e" * 64}
+        changed_raw = canonical_bytes(changed_snapshot)
+        with pytest.raises(ValueError, match="AGY_DIRECT_REGISTRATION_BINDING"):
+            live.prepare_antigravity_direct_command(**(kwargs | {
+                "snapshot_bytes": changed_raw, "snapshot_sha256": sha(changed_raw)}))
+
+    # A forged final prompt can recompute its own snapshot/prompt digests
+    # but cannot rebind the independently supplied original registration.
+    prefix, wire = kwargs["prompt_bytes"].rsplit(b"\n", 1)
+    forged_prompt = prefix + b"\n" + canonical_bytes({**json.loads(wire), "request_sha256": sha(raw)})
+    forged_snapshot = canonical_bytes({**compiled["snapshot"], "prompt_sha256": sha(forged_prompt)})
+    with pytest.raises(ValueError, match="AGY_DIRECT_REGISTRATION_BINDING"):
+        live.prepare_antigravity_direct_command(**(kwargs | {
+            "prompt_bytes": forged_prompt, "prompt_sha256": sha(forged_prompt),
+            "snapshot_bytes": forged_snapshot, "snapshot_sha256": sha(forged_snapshot)}))
+
+    assert not any(cwd.iterdir()) and owner.inspect_a10_research(key) is None

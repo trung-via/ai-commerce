@@ -7,6 +7,7 @@ Solely an advisory manual-review artifact integrating:
 - A12 product/variant snapshot, identity, claim, offer, and rights evidence (ProductEvidencePack.v1)
 - A07 channel capability snapshot/decision (ChannelCapabilitySnapshot.v1 / ChannelCapabilityDecision.v1)
 - A08 manual distribution handoff package (DistributionPackage.v1, optional)
+- A08 A03 offline preview (A08A03DistributionPackage.v1, ineligible for affiliate release)
 
 Revalidates account/product/variant/channel/market/surface/link scope, required
 commercial disclosure, active date/expiry/revocation, hostile URL/tampered hash,
@@ -1351,6 +1352,30 @@ def _revalidate_capability_evidence(
     )
 
 
+def _a03_preview_handoff(preview: dict[str, Any] | None):
+    """A portable preview is neither corrupt by design nor commerce evidence."""
+    checked = preview is not None
+    return (
+        {
+            "present": True,
+            "package_id": preview["package_id"] if checked else None,
+            "package_sha256": preview["package_sha256"] if checked else None,
+            "video_sha256": preview["video_sha256"] if checked else None,
+            "state": "INVALID",
+            "scope_matched": False,
+            "tamper_checked": checked,
+            "reason_codes": [
+                "A03_PREVIEW_NOT_AFFILIATE_RELEASE_ELIGIBLE",
+                "A03_PREVIEW_PORTABLE_INTEGRITY_ONLY" if checked else "A03_PREVIEW_DIRECTORY_REQUIRED",
+            ],
+        },
+        [],  # No A08 commerce evidence ref or source-custody claim.
+        True,
+        False,
+        checked,
+    )
+
+
 def _revalidate_distribution_handoff(
     distribution_package: Path | str | dict[str, Any] | bytes | None,
     *,
@@ -1385,18 +1410,38 @@ def _revalidate_distribution_handoff(
             True,
         )
 
+    from ai_commerce.distribution.a03_assisted import SCHEMA, _snapshot, inspect_a03_package
+    from ai_commerce.media.base import MediaProviderError
+    from ai_commerce.operations.errors import MediaOperationError
+    from ai_commerce.operations.manifest import strict_json
+
     try:
         if isinstance(distribution_package, (Path, str)):
+            # Classify with the bounded, unlinked local reader before either
+            # package reader opens files. A malformed or unsafe marker never
+            # falls back to the other schema's reader.
+            marker = strict_json(_snapshot(Path(distribution_package), "package.json"))
+            if not isinstance(marker, dict):
+                raise DistributionError("INVALID_DISTRIBUTION_PACKAGE")
+            if marker.get("schema_version") == SCHEMA:
+                return _a03_preview_handoff(inspect_a03_package(distribution_package))
+            if marker.get("schema_version") != "DistributionPackage.v1":
+                raise DistributionError("INVALID_DISTRIBUTION_PACKAGE")
             pkg_dict = inspect_package(distribution_package)
         elif isinstance(distribution_package, bytes):
             pkg_dict = parse_json(distribution_package)
+            if isinstance(pkg_dict, dict) and pkg_dict.get("schema_version") == SCHEMA:
+                return _a03_preview_handoff(None)
             _check_a08_fields(pkg_dict)
         elif isinstance(distribution_package, dict):
             pkg_dict = dict(distribution_package)
+            if pkg_dict.get("schema_version") == SCHEMA:
+                return _a03_preview_handoff(None)
             _check_a08_fields(pkg_dict)
         else:
             raise DistributionError("INVALID_DISTRIBUTION_PACKAGE")
-    except (DistributionError, CapabilityError, ProductError, ValueError, TypeError, KeyError, OSError):
+    except (DistributionError, CapabilityError, ProductError, ValueError, TypeError, KeyError, OSError,
+            MediaProviderError, MediaOperationError, RecursionError):
         return (
             {
                 "present": True,
