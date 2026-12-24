@@ -1,0 +1,22 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "onebrain-method-snapshot",
+  "sources": [
+    "src/ai_commerce/production_orchestration/method_snapshot.py"
+  ],
+  "tests": [
+    "tests/test_onebrain_method_snapshot.py"
+  ],
+  "acs": [
+    "ONEBRAIN.method-pins",
+    "ONEBRAIN.portable-task",
+    "ONEBRAIN.no-invocation"
+  ],
+  "consumers": [
+    "src/ai_commerce/production_orchestration/a03_brain_request.py",
+    "src/ai_commerce/opportunity/core/models.py",
+    "src/ai_commerce/creative/briefs.py",
+    "src/ai_commerce/core/provenance.py"
+  ],
+  "contracts": []
+}

@@ -1,0 +1,9 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "onebrain-journey-index",
+  "sources": ["src/ai_commerce/production_orchestration/journey_index.py"],
+  "tests": ["tests/test_journey_index.py"],
+  "acs": ["PRODUCTION.A10-A03.read-only-journey-index"],
+  "consumers": [],
+  "contracts": []
+}

@@ -2134,6 +2134,15 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         binding = next(e["binding"] for e in selected["groups"] if e["group"] == name)
         assert binding["candidate_files"][path] == real_tree.files[path]
 
+    # The read-only journey projection consumes the incumbent orchestrator,
+    # which itself directly imports both M05 sources. This is a real two-edge
+    # source dependency; no shared CLI registration was added for the index.
+    index_path = "src/ai_commerce/production_orchestration/journey_index.py"
+    _assert_import_chain(real_tree.graph[0], [
+        index_path, "src/ai_commerce/production_orchestration/orchestrator.py", path])
+    assert index_path in selected["affected_paths"]
+    assert "onebrain-journey-index" in real_tree.persisted_names
+
     if v21:
         # V2.1 bounds imports to two edges. The schema reaches the A03
         # registration via briefs.py before it reaches any A03 source or test.
@@ -2165,6 +2174,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         assert wakehub_runner in selected["affected_paths"]
         expected_v21 = {
             "a03", "a10", "cli", "observability", "production-orchestration",
+            "onebrain-journey-index",
             "training-native-admission", "wakehub-cdp-native", "wakehub-runtime",
         } | production_consumers | runner_consumers | real01_cli_owners
         if path == producer:
@@ -2272,7 +2282,8 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert publication in next(g for g in groups if g.name == "training-publication").paths
     assert owner_local in next(g for g in groups if g.name == "training-objective-grader").consumers
     assert {publication, owner_local} <= set(selected["affected_paths"])
-    expected.update(runner_consumers | real01_cli_owners | {"training-publication", "training-objective-grader"})
+    expected.update(runner_consumers | real01_cli_owners | {"training-publication", "training-objective-grader",
+                                                           "onebrain-journey-index"})
     assert set(selected["selected_groups"]) == expected
     assert selected["reason_codes"] == []
     # Creative's production import and CLI smoke still reach the bridge
