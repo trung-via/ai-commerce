@@ -12,11 +12,6 @@
     "ONEBRAIN.portable-task",
     "ONEBRAIN.no-invocation"
   ],
-  "consumers": [
-    "src/ai_commerce/production_orchestration/a03_brain_request.py",
-    "src/ai_commerce/opportunity/core/models.py",
-    "src/ai_commerce/creative/briefs.py",
-    "src/ai_commerce/core/provenance.py"
-  ],
+  "consumers": [],
   "contracts": []
 }
