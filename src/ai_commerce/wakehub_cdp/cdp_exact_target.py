@@ -6,7 +6,7 @@ different version. Portable packaging is a separate shared-collection
 review; the main dependency set and pyproject.toml are unchanged here.
 """
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from importlib.metadata import PackageNotFoundError, version
 import json
 import math
@@ -22,6 +22,15 @@ _MAX_ASSISTANT_WIRE = 512 * 1024  # bounded UTF-8/JSON envelope, parser retains 
 _MAX_SNAPSHOT_WIRE = 768 * 1024  # 8192 existing max 64-byte refs plus JSON
 _MAX_FIXED_DOT_REQUEST = 1024 * 1024  # bounded existing source program + exact refs and ASCII request
 _TIMEOUT = 3.0
+# CDP can acknowledge an observation slowly just after a background page paint.
+# Keep the existing write/input timeout; give only the pre-press proof one
+# bounded window to receive its original read response, never a retry.
+_PREPRESS_READ_RESPONSE_SECONDS = 8.0
+_PREPRESS_READ_WINDOW_SECONDS = 15.0
+_PREPRESS_READ_METHODS = frozenset({
+    "Target.getTargetInfo", "Page.getFrameTree", "Page.createIsolatedWorld",
+    "Runtime.evaluate", "Runtime.callFunctionOn",
+})
 _WEBSOCKETS_VERSION = "16.1.1"
 
 
@@ -107,6 +116,17 @@ def _approved_connect():
         raise ExactTargetError("CDP_DEPENDENCY_UNAVAILABLE") from None
 
 
+@contextmanager
+def _prepress_read_window(wire):
+    _require(getattr(wire, "_prepress_read_deadline", None) is None,
+             "CDP_PROTOCOL_INVALID")
+    wire._prepress_read_deadline = asyncio.get_running_loop().time() + _PREPRESS_READ_WINDOW_SECONDS
+    try:
+        yield
+    finally:
+        wire._prepress_read_deadline = None
+
+
 class _Wire:
     def __init__(self, socket, check_owner):
         self.socket = socket
@@ -118,6 +138,7 @@ class _Wire:
         self.detaching = False
         self.detach_event = False
         self.broken = False
+        self._prepress_read_deadline = None
 
     async def call(self, method, params, *, session=False, assistant_response=False,
                    fixed_dot=False, snapshot_response=False):
@@ -137,12 +158,20 @@ class _Wire:
             request["sessionId"] = self.session
         raw_request = json.dumps(request, ensure_ascii=True, allow_nan=False)
         _require(len(raw_request) <= (_MAX_FIXED_DOT_REQUEST if fixed_dot else _MAX), "CDP_REQUEST_TOO_LARGE")
-        end = asyncio.get_running_loop().time() + _TIMEOUT
+        loop = asyncio.get_running_loop()
+        proof_deadline = self._prepress_read_deadline
+        _require(proof_deadline is None or method in _PREPRESS_READ_METHODS,
+                 "CDP_PROTOCOL_INVALID")
+        end = loop.time() + _TIMEOUT
+        if proof_deadline is not None:
+            end = min(end, proof_deadline)
         phase = "CDP_WRITE_TIMEOUT"
         try:
-            async with asyncio.timeout_at(end):
+            async with asyncio.timeout_at(end) as command_deadline:
                 await self.socket.send(raw_request)
                 phase = "CDP_RESPONSE_TIMEOUT"
+                if proof_deadline is not None:
+                    command_deadline.reschedule(min(proof_deadline, loop.time() + _PREPRESS_READ_RESPONSE_SECONDS))
                 for _ in range(16):
                     self.check_owner()
                     result = _json(await self.socket.recv(), _MAX_SNAPSHOT_WIRE if snapshot_response
