@@ -91,8 +91,8 @@ def _record(payload):
     return {**record, "package_sha256": sha256_bytes(canonical_bytes(record))}
 
 
-def _verify_source(source):
-    manifest = verify_package(source)
+def _verify_source(source, *, direct_owner=None):
+    manifest = verify_package(source, direct_owner=direct_owner)
     manifest_raw = _read(source / "custody" / MANIFEST)
     package_raw = _read(source / "custody" / PACKAGE)
     exact = _canonical(manifest_raw)
@@ -112,7 +112,7 @@ def _snapshot(root, name):
     return _read(_local(root / name))
 
 
-def _inspect(root, *, source=None):
+def _inspect(root, *, source=None, direct_owner=None):
     root = _local(root)
     raw = _snapshot(root, "package.json")
     record = _canonical(raw)
@@ -159,7 +159,7 @@ def _inspect(root, *, source=None):
              and set(p.name for p in _local(root / "e01").iterdir()) == {name.split("/")[1] for name in file_hashes if "/" in name},
              "A03_EXPORT_UNEXPECTED_FILES")
     if source is not None:
-        _, original_manifest, original_package = _verify_source(_local(source))
+        _, original_manifest, original_package = _verify_source(_local(source), direct_owner=direct_owner)
         _require(original_manifest == manifest_raw and original_package == package_raw, "A03_EXPORT_SOURCE_MISMATCH")
         return _inspection(expected, verified_source=True)
     return _inspection(expected, verified_source=False)
@@ -176,17 +176,17 @@ def _inspection(record, *, verified_source):
     }}
 
 
-def inspect_a03_package(root, *, source=None):
+def inspect_a03_package(root, *, source=None, direct_owner=None):
     """Read back portable bytes; optional source reopens original full-decode custody."""
     try:
-        return _inspect(root, source=source)
+        return _inspect(root, source=source, direct_owner=direct_owner)
     except (OSError, ValueError, TypeError, KeyError, MediaProviderError, MediaOperationError, RenderError, sqlite3.DatabaseError, CapabilityError) as exc:
         if isinstance(exc, DistributionError):
             raise
         raise DistributionError("A03_EXPORT_READ_OR_VALIDATION_FAILED") from exc
 
 
-def export_a03_package(source, output, *, channel, account=DEFAULT_ACCOUNT, brief=None, capability_db=None):
+def export_a03_package(source, output, *, channel, account=DEFAULT_ACCOUNT, brief=None, capability_db=None, direct_owner=None):
     """Prepare a fresh offline review bundle; no journal or external effect."""
     try:
         _require(capability_db is None, "A03_CALLER_CAPABILITY_DB_UNSUPPORTED")
@@ -196,7 +196,7 @@ def export_a03_package(source, output, *, channel, account=DEFAULT_ACCOUNT, brie
                  "A03_OUTPUT_EXISTS_OR_ALIASES_SOURCE")
         platform, surface = CHANNELS[channel]
         account_ref = _account(platform, account)
-        manifest, manifest_raw, package_raw = _verify_source(source)
+        manifest, manifest_raw, package_raw = _verify_source(source, direct_owner=direct_owner)
         brief_raw = _read(_local(brief)) if brief is not None else None
         qa_raw = canonical_bytes(package_preflight_advisory(_canonical(package_raw), manifest,
                                           source_brief=_canonical(brief_raw) if brief_raw is not None else None))

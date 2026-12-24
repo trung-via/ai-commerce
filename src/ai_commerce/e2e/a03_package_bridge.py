@@ -27,8 +27,10 @@ PACKAGE = "e01/source_package.json"
 REQUEST = "e01/package_request.json"
 MANIFEST = "e01/package_manifest.json"
 OWNER_RECEIPT = "e01/owner_receipt.json"
+DIRECT_READINESS = "e01/direct-readiness.json"
 MAX_JSON = 1024 * 1024
-ORIGINS = {"HUMAN_SUPPLIED": "LOCAL_IMPORT", "SYNTHETIC_FIXTURE": "SYNTHETIC_FIXTURE"}
+ORIGINS = {"HUMAN_SUPPLIED": "LOCAL_IMPORT", "SYNTHETIC_FIXTURE": "SYNTHETIC_FIXTURE",
+           "LOCAL_IMPORTED_PREVIEW": "LOCAL_IMPORT"}
 CLAIMS = {
     "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN",
     "realization_claim": False, "generation_performed": False,
@@ -122,7 +124,20 @@ def _owner_binding(pkg, raw, receipt_raw, expected):
     return "OWNER_DIRECT_IMPORT"
 
 
-def _package(raw, *, expected=None, owner_raw=None, brain_path=None, brain_id=None):
+def _direct_readiness(owner, a10_key, raw):
+    from ai_commerce.production_orchestration.a03_brain_acceptance import inspect_a04_direct_readiness
+    _digest(a10_key)
+    status, _, readiness = inspect_a04_direct_readiness(owner, a10_key)
+    _require(status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readiness is not None
+             and readiness["package_sha256"] == sha256_bytes(raw)
+             and readiness["a10_request_sha256"] == a10_key
+             and readiness["provenance_mode"] == "LOCAL_MARK_D_TRANSFER",
+             "PACKAGE_DIRECT_READINESS_UNVERIFIED")
+    return canonical_bytes(readiness)
+
+
+def _package(raw, *, expected=None, owner_raw=None, brain_path=None, brain_id=None,
+             direct_owner=None, direct_a10_request_sha256=None):
     pkg = _canonical(raw)
     request_sha = _digest(pkg.get("request_sha256"))
     selection = pkg.get("selection_provenance")
@@ -133,7 +148,20 @@ def _package(raw, *, expected=None, owner_raw=None, brain_path=None, brain_id=No
              "PACKAGE_PREMATURE_CLAIM")
     if selection == "OWNER_ASSUMPTION":
         _require(pkg.get("evidence_refs") == [], "PACKAGE_OWNER_ASSUMPTION_EVIDENCE")
-    if pkg.get("schema") == "A03OwnerDirectPackage.v1":
+    direct = pkg.get("schema_version") == "A03DirectProductionPackage.v1"
+    _require(direct or (direct_owner is None and direct_a10_request_sha256 is None),
+             "PACKAGE_DIRECT_SCOPE_MISMATCH")
+    if direct:
+        _require(owner_raw is None and brain_path is None and brain_id is None and direct_owner is not None
+                 and direct_a10_request_sha256 is not None,
+                 "PACKAGE_DIRECT_READINESS_UNVERIFIED")
+        _direct_readiness(direct_owner, direct_a10_request_sha256, raw)
+        _require(expected is None or _digest(expected) == sha256_bytes(raw), "PACKAGE_BYTES_MISMATCH")
+        _require(pkg.get("scope") == "LOCAL_MARK_D_TRANSFER" and pkg.get("native_transport") == "NOT_VERIFIED"
+                 and pkg.get("a04_readiness") == "UNVERIFIED", "PACKAGE_DIRECT_SCOPE_MISMATCH")
+        mode = "LOCAL_MARK_D_TRANSFER"
+        spec = ProductionPackageSpec.from_dict(pkg["spec"])
+    elif pkg.get("schema") == "A03OwnerDirectPackage.v1":
         _require(brain_path is None and brain_id is None, "PACKAGE_OWNER_NOT_BRAIN")
         mode = _owner_binding(pkg, raw, owner_raw, expected)
         spec = ProductionPackageSpec.from_dict(pkg["production_spec"])
@@ -383,17 +411,21 @@ def _assets(mapping, timeline):
 
 
 def _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
-             owner_sha, brain_id, brain_sha, audio_binding=None):
+             owner_sha, brain_id, brain_sha, audio_binding=None, direct_raw=None):
     value = {"schema_version": "E01PackageRequest.v1",
             "package_sha256": sha256_bytes(raw), "request_sha256": pkg["request_sha256"],
             "provenance_mode": mode, "selection_provenance": pkg.get("selection_provenance"),
             "owner_receipt_sha256": owner_sha, "a04_handoff_receipt_id": brain_id,
             "brain_receipt_validation": ("EXISTING_RECEIPT_ID_AND_PACKAGE_BINDING_ONLY"
-                                         if mode == "BRAIN_WITNESSED" else "NOT_APPLICABLE"),
+                                         if mode == "BRAIN_WITNESSED" else
+                                          "DIRECT_OWNER_READBACK" if mode == "LOCAL_MARK_D_TRANSFER" else "NOT_APPLICABLE"),
             "a04_handoff_receipt_sha256": brain_sha, "canvas": canvas.to_dict(),
             "silence": silence, "audio_plan": spec.audio.to_dict(),
             "audio_mode": "SILENT_AAC" if silence else "NO_AUDIO_TRACK",
             "scene_timeline": timeline, "source_assets": source_assets, **CLAIMS}
+    if direct_raw is not None:
+        value["direct_readiness_sha256"] = sha256_bytes(direct_raw)
+        value["direct_a10_request_sha256"] = _canonical(direct_raw)["a10_request_sha256"]
     if audio_binding is not None:
         value["audio_binding"] = audio_binding
         if not audio_binding["audio_clock_only"]:
@@ -428,6 +460,9 @@ def _manifest(request, request_raw, assets, comp, comp_ref, render, renderer, mu
              "video_ref": "video.mp4", "output_sha256": output["sha256"], "output_size_bytes": output["size_bytes"],
              "video_verification": output["verification"],
              **CLAIMS}
+    if "direct_readiness_sha256" in request:
+        value["direct_readiness_sha256"] = request["direct_readiness_sha256"]
+        value["direct_a10_request_sha256"] = request["direct_a10_request_sha256"]
     if "audio_binding" in request:
         value.update(request["audio_binding"])
         value["mux"] = mux
@@ -473,7 +508,8 @@ def _needs_mux(audio):
 def run_package(package_path, scene_assets, output, *, package_sha256=None, owner_receipt=None,
                 a04_receipt=None, a04_handoff_receipt_id=None, width=1080, height=1920,
                 fps=24, silence=True, audio_wav=None, audio_origin=None, subtitles_srt=None,
-                subtitle_mode="sidecar", subtitle_origin=None):
+                subtitle_mode="sidecar", subtitle_origin=None,
+                direct_owner=None, direct_a10_request_sha256=None):
     """Render only local stills; supply the detached receipt ID from an existing
     verified A04 consumer. Its package binding is checked, not native reauthentication.
     """
@@ -481,7 +517,10 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     owner_raw = _read(owner_receipt) if owner_receipt is not None else None
     brain_raw = _read(a04_receipt) if a04_receipt is not None else None
     pkg, spec, mode = _package(raw, expected=package_sha256, owner_raw=owner_raw,
-                               brain_path=a04_receipt, brain_id=a04_handoff_receipt_id)
+                               brain_path=a04_receipt, brain_id=a04_handoff_receipt_id,
+                               direct_owner=direct_owner, direct_a10_request_sha256=direct_a10_request_sha256)
+    direct_raw = (_direct_readiness(direct_owner, direct_a10_request_sha256, raw)
+                  if mode == "LOCAL_MARK_D_TRANSFER" else None)
     canvas = RenderCanvas(width, height, fps)
     _require(type(silence) is bool, "PACKAGE_AUDIO_INVALID")
     timeline = _timeline(spec, fps)
@@ -497,6 +536,8 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     _require(registry.put_immutable(PACKAGE, raw) is True, "PACKAGE_OUTPUT_NOT_EMPTY")
     if owner_raw is not None:
         registry.put_immutable(OWNER_RECEIPT, owner_raw)
+    if direct_raw is not None:
+        registry.put_immutable(DIRECT_READINESS, direct_raw)
     if brain_raw is not None:
         ref = f"e01/{a04_handoff_receipt_id}.json"
         registry.put_immutable(ref, brain_raw)
@@ -532,7 +573,7 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
                        "link_ref": bridge.save(link), "link_id": link.link_id})
     request = _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
                        sha256_bytes(owner_raw) if owner_raw else None, a04_handoff_receipt_id,
-                       sha256_bytes(brain_raw) if brain_raw else None, audio_binding)
+                       sha256_bytes(brain_raw) if brain_raw else None, audio_binding, direct_raw)
     request_raw = canonical_bytes(request)
     registry.put_immutable(REQUEST, request_raw)
     comp = compose_images(spec.narrative_intention, [(ref, s["duration_frames"]) for ref, s in zip(refs, timeline)],
@@ -560,10 +601,10 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     _copy_output(root, registry.safe_path(delivered["ref"]),
                  (manifest["output_sha256"], manifest["output_size_bytes"]))
     registry.put_immutable(MANIFEST, canonical_bytes(manifest))
-    return verify_package(root)
+    return verify_package(root, direct_owner=direct_owner)
 
 
-def verify_package(output):
+def verify_package(output, *, direct_owner=None):
     """Reconstruct all bindings and decode the saved MP4; never rerender."""
     root = _local(output)
     _require(root.is_dir() and (root / "custody").is_dir(), "PACKAGE_INCOMPLETE")
@@ -580,8 +621,17 @@ def verify_package(output):
     _require((sha256_bytes(owner_raw) if owner_raw is not None else None) == owner_sha
              and (sha256_bytes(_read(brain_path)) if brain_path else None) == brain_sha,
              "PACKAGE_RECEIPT_TAMPERED")
+    direct_key = request.get("direct_a10_request_sha256")
+    direct_sha = request.get("direct_readiness_sha256")
+    _require((direct_key is None) == (direct_sha is None), "PACKAGE_DIRECT_SCOPE_MISMATCH")
+    direct_raw = _read(registry.safe_path(DIRECT_READINESS)) if direct_key is not None else None
+    if direct_raw is not None:
+        _require(sha256_bytes(direct_raw) == direct_sha and direct_owner is not None
+                 and _direct_readiness(direct_owner, direct_key, raw) == direct_raw,
+                 "PACKAGE_DIRECT_READINESS_UNVERIFIED")
     pkg, spec, mode = _package(raw, expected=request["package_sha256"], owner_raw=owner_raw,
-                               brain_path=brain_path, brain_id=brain_id)
+                               brain_path=brain_path, brain_id=brain_id, direct_owner=direct_owner,
+                               direct_a10_request_sha256=direct_key)
     canvas = RenderCanvas.from_dict(request["canvas"])
     timeline = _timeline(spec, canvas.fps)
     silence = request["silence"]
@@ -614,7 +664,7 @@ def verify_package(output):
     audio_binding = m6.reopen(registry, timeline, canvas.fps, request["audio_binding"]) if "audio_binding" in request else None
     _require(audio_binding is None or audio_binding["audio_clock_only"] or not silence, "M6_AUDIO_BASE_MISMATCH")
     expected_request = _request(raw, pkg, spec, mode, canvas, silence, timeline,
-                                source_assets, owner_sha, brain_id, brain_sha, audio_binding)
+                                source_assets, owner_sha, brain_id, brain_sha, audio_binding, direct_raw)
     _require(canonical_bytes(expected_request) == request_raw, "PACKAGE_REQUEST_MISMATCH")
     store = CompositionStore(registry.root)
     comp = store.load(manifest["composition"]["id"], manifest["composition"]["revision"])
@@ -640,7 +690,9 @@ def verify_package(output):
              and _read(registry.safe_path(REQUEST)) == request_raw
              and _read(registry.safe_path(PACKAGE)) == raw
              and (owner_raw is None or _read(registry.safe_path(OWNER_RECEIPT)) == owner_raw)
-             and (brain_path is None or sha256_bytes(_read(brain_path)) == brain_sha),
+             and (brain_path is None or sha256_bytes(_read(brain_path)) == brain_sha)
+             and (direct_raw is None or _read(registry.safe_path(DIRECT_READINESS)) == direct_raw
+                  and _direct_readiness(direct_owner, direct_key, raw) == direct_raw),
              "PACKAGE_MANIFEST_MISMATCH")
     _require(hash_file(_local(root / "video.mp4")) ==
              (manifest["output_sha256"], manifest["output_size_bytes"]), "PACKAGE_OUTPUT_MISMATCH")
