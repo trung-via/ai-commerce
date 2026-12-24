@@ -476,8 +476,17 @@ def test_direct_s3_preview_and_a08_require_owner_readback(direct, tmp_path, prov
     with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
         run_package(package, assets, out, width=64, height=96)
     assert not out.exists()
+    caption = {}
+    if provider:
+        srt = tmp_path / "provider-direct.srt"
+        srt.write_bytes("1\n00:00:00,000 --> 00:00:00,500\nPlanned preview only\n\n".encode())
+        caption = {"subtitles_srt": srt, "subtitle_origin": "SYNTHETIC_FIXTURE"}
     result = run_package(package, assets, out, width=64, height=96, silence=False,
-                         direct_owner=owner, direct_a10_request_sha256=key)
+                         direct_owner=owner, direct_a10_request_sha256=key, **caption)
+    if provider:
+        assert result["audio_clock_only"] is True and result["audio_mode"] == "NO_AUDIO_TRACK"
+        assert result["speech_sync"] == "NOT_ESTABLISHED"
+        assert (out / "subtitles.srt").read_bytes() == srt.read_bytes()
     assert result["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
     assert result["direct_readiness_sha256"] == sha256_bytes(canonical_bytes(readiness))
     assert result["brain_receipt_validation"] == "DIRECT_OWNER_READBACK"
@@ -490,6 +499,9 @@ def test_direct_s3_preview_and_a08_require_owner_readback(direct, tmp_path, prov
     assert output["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
     assert output["publication_status"] == "NOT_ATTEMPTED"
     assert bool(output["disclosure"]) is provider
+    if provider:
+        assert (exported / "subtitles.srt").read_bytes() == srt.read_bytes()
+        assert output["speech_sync"] == "NOT_ESTABLISHED"
     assert inspect_a03_package(exported)["inspection"]["scope"] == "BYTE_INTEGRITY_ONLY"
     assert inspect_a03_package(exported, source=out, direct_owner=owner) == output
     package.write_bytes(raw + b" ")
@@ -565,6 +577,14 @@ def test_provider_origin_package_and_a08_fixture(tmp_path, distinct):
     assert len(bundle["disclosure"]["scenes"]) == 4
     assert bundle["disclosure"]["publication_authority"] == "NONE"
     assert "AI-generated visual disclosure checklist" in (export / "publish-instructions.md").read_text()
+    manifest_path = out / "custody/e01/package_manifest.json"
+    manifest_raw = manifest_path.read_bytes()
+    changed = json.loads(manifest_raw)
+    changed["assets"][0]["asset_origin"] = "HUMAN_SUPPLIED"
+    manifest_path.write_bytes(canonical_bytes(changed))
+    with pytest.raises(E01Error, match="FLOW_PROVIDER_ORIGIN_RELABELED"):
+        verify_package(out)
+    manifest_path.write_bytes(manifest_raw)
     proof_path = out / "custody" / store.load(result["assets"][0]["link_ref"]).provider_request_ref
     raw = proof_path.read_bytes()
     proof_path.write_bytes(raw + b" ")
