@@ -6,7 +6,7 @@
     "src/ai_commerce/production_orchestration/contracts.py",
     "src/ai_commerce/production_orchestration/orchestrator.py"
   ],
-  "tests": ["tests/test_production_orchestration.py"],
+  "tests": ["tests/test_production_orchestration.py", "tests/test_a10_direct_research.py"],
   "acs": ["PRODUCTION.orchestration-p0"],
   "consumers": [
     "src/ai_commerce/opportunity/bridge/briefs.py",

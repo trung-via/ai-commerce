@@ -10,7 +10,7 @@ from ai_commerce.core.provenance import canonical_bytes
 from ai_commerce.creative._validation import read_json
 from ai_commerce.creative.briefs import intake_brief
 from ai_commerce.opportunity.core.models import (
-    RESEARCH_RESULT_SCHEMA, validate_research_request,
+    RESEARCH_RESULT_SCHEMA, direct_research_binding, validate_research_request,
 )
 from .a03_brain_request import A03CreativeBrainRequest, _CARRIER_GUIDANCE, _CARRIER_SCHEMA_FIELDS
 from .contracts import canonical_bytes as production_bytes
@@ -57,7 +57,7 @@ def a03_owner_template() -> bytes:
     return (_CARRIER_GUIDANCE + "\n" + shape).encode("utf-8")
 
 
-def _task(stage, raw, source_sha):
+def _task(stage, raw, source_sha, *, registered=False):
     check(type(raw) is bytes and 0 < len(raw) <= MAX_REQUEST, "METHOD_REQUEST_LIMIT")
     task = read_json(raw.decode("utf-8"))
     if stage == "A10.M00":
@@ -83,17 +83,42 @@ def _task(stage, raw, source_sha):
         expected = typed.request_bytes
         schema = typed.RESPONSE_SCHEMA
     check(task["source_sha"] == source_sha, "METHOD_SOURCE_MISMATCH")
-    check(raw == expected, "METHOD_REQUEST_NONCANONICAL")
-    return task, schema
+    check(raw == expected or (registered and raw == expected + b"\n"),
+          "METHOD_REQUEST_NONCANONICAL")
+    return task, schema, expected
+
+
+def _registered_a10_identity(registration, task, task_binding_id):
+    """Recompute the exact existing register-row identity, not a new ledger or grant."""
+    _closed(registration, ("schema_version", "request_sha256", "journey_id", "cycle_id",
+                           "job_id", "source_sha", "authorization_ref", "a10_state_dir",
+                           "authorized_effects", "request"))
+    check(registration["schema_version"] == "A10DirectResearchRequestRegistered.v1"
+          and canonical_bytes(registration["request"]) == canonical_bytes(task)
+          and registration["job_id"] == task["job_id"]
+          and registration["source_sha"] == task["source_sha"]
+          and digest(registration["request_sha256"]), "METHOD_REGISTRATION_MISMATCH")
+    wire_sha = sha(production_bytes({key: value for key, value in registration.items()
+                                     if key != "request_sha256"}))
+    check(wire_sha == registration["request_sha256"]
+          and task_binding_id == direct_research_binding(wire_sha),
+          "METHOD_REGISTRATION_BINDING")
+    return wire_sha
 
 
 def prepare(*, pins: dict, skill_root: Path, request_bytes: bytes,
             expected_request_sha256: str, expected_source_sha: str,
-            task_binding_id: str, owner_template: bytes) -> dict:
+            task_binding_id: str, owner_template: bytes,
+            a10_registration: dict | None = None) -> dict:
     """Return prepared artifacts; caller pins must come from the approved release/owner.
 
     No caller-supplied task is a method pin. No authority, reservation, tool invocation,
     skill activation or provider receipt is inferred from this result.
+    If a10_registration is supplied, it must be the exact committed direct
+    registration record independently read by the trusted owner (not model data).
+    expected_request_sha256 remains the hash of supplied raw request bytes;
+    the result wire instead uses the registration digest. The registration
+    itself (including local paths and authorization) is never sent to the model.
     """
     _closed(pins, ("schema_version", "stage", "skill_release", "source_sha",
                    "owner_template_sha256", "documents"))
@@ -111,7 +136,15 @@ def prepare(*, pins: dict, skill_root: Path, request_bytes: bytes,
           "METHOD_TEMPLATE_DIGEST")
     if stage == "A03.R2_R3":
         check(owner_template == a03_owner_template(), "METHOD_OWNER_TEMPLATE")
-    task, response_schema = _task(stage, request_bytes, expected_source_sha)
+    registered = a10_registration is not None
+    check(not registered or stage == "A10.M00", "METHOD_REGISTRATION_STAGE")
+    task, response_schema, canonical_request = _task(
+        stage, request_bytes, expected_source_sha, registered=registered)
+    wire_request_sha256 = (_registered_a10_identity(a10_registration, task, task_binding_id)
+                           if registered else expected_request_sha256)
+    request_identity = ({"request_identity_kind": "A10_REGISTERED_REQUEST",
+                         "request_bytes_sha256": expected_request_sha256,
+                         "canonical_request_sha256": sha(canonical_request)} if registered else {})
     root = skill_root.resolve(strict=True)
     documents = pins["documents"]
     check(type(documents) is list and 0 < len(documents) <= 32, "METHOD_DOCUMENT_COUNT")
@@ -152,7 +185,7 @@ def prepare(*, pins: dict, skill_root: Path, request_bytes: bytes,
         b" it is NOT a Wake reservation. Do not claim invocation, access or receipt.\n"
     )
     binding = {"binding_kind": "DIRECT_TASK_ONLY", "task_binding_id": task_binding_id,
-               "request_sha256": expected_request_sha256, "task": task}
+               "request_sha256": wire_request_sha256, "task": task}
     prompt = header + method + frame + canonical_bytes(binding)
     check(len(prompt) <= MAX_PROMPT, "METHOD_PROMPT_LIMIT")
     refs = [{"skill_id": skill, "relative_path": rel, "sha256": sha(found[(skill, rel)]),
@@ -164,7 +197,8 @@ def prepare(*, pins: dict, skill_root: Path, request_bytes: bytes,
                 "ai_commerce.creative.brain_aggregate.parse_aggregate_r3"])
     snapshot = {"schema_version": "MethodSnapshot.v1", "stage": stage,
                 "skill_release": pins["skill_release"], "source_sha": expected_source_sha,
-                "request_sha256": expected_request_sha256, "task_binding_id": task_binding_id,
+                "request_sha256": wire_request_sha256, "task_binding_id": task_binding_id,
+                **request_identity,
                 "binding_kind": "DIRECT_TASK_ONLY", "request_schema": task["schema_version"],
                 "response_schema": response_schema, "response_parser_refs": parsers,
                 "owner_template_sha256": sha(owner_template), "documents": refs,
@@ -182,11 +216,18 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("request-sha256", "source-sha", "task-binding-id"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--a10-registration", type=Path,
+                        help="Exact committed A10 direct registration record from trusted owner")
     args = parser.parse_args()
+    registration = None
+    if args.a10_registration is not None:
+        registration = read_json(_read(args.a10_registration, MAX_REQUEST).decode("utf-8"))
+        check(type(registration) is dict, "METHOD_REGISTRATION_MISMATCH")
     result = prepare(pins=read_json(_read(args.pins, MAX_MANIFEST).decode("utf-8")),
                      skill_root=args.skill_root, request_bytes=_read(args.request, MAX_REQUEST),
                      expected_request_sha256=args.request_sha256, expected_source_sha=args.source_sha,
-                     task_binding_id=args.task_binding_id, owner_template=_read(args.owner_template, MAX_DOCUMENT))
+                     task_binding_id=args.task_binding_id, owner_template=_read(args.owner_template, MAX_DOCUMENT),
+                     a10_registration=registration)
     import sys
     sys.stdout.buffer.write(canonical_bytes(result) + b"\n")
 

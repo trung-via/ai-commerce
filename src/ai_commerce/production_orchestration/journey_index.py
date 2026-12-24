@@ -11,6 +11,10 @@ from pathlib import Path
 import re
 import sqlite3
 
+from ai_commerce.opportunity.core.models import (
+    DIRECT_RESEARCH_RECEIPT_SCHEMA, build_research_input_manifest,
+    direct_research_binding, verify_research_job_artifacts,
+)
 from ai_commerce.opportunity.signals.files import local_path, read_local
 
 from .contracts import OrchestrationError, bytes_digest, digest
@@ -36,7 +40,8 @@ def _ref(root: Path, path: Path, owner: str, **hashes: str) -> dict:
 
 
 def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
-                    authorization_ref: str, request_sha256: str, job_id: str) -> dict:
+                    authorization_ref: str, request_sha256: str, job_id: str,
+                    direct_research: bool = False) -> dict:
     """Project exact owner-verified evidence, with no new claim of authority.
 
     The caller's existing source authorization reference is required and never
@@ -46,12 +51,13 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
     """
     if not isinstance(request_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", request_sha256):
         raise OrchestrationError("JOURNEY_SELECTOR_INVALID")
-    if not authorization_ref or not job_id:
+    if not authorization_ref or not job_id or type(direct_research) is not bool:
         raise OrchestrationError("JOURNEY_SELECTOR_INVALID")
     try:
         opened = ProductionPipelineOrchestrator.open_committed_a10_research(
             state_dir=state_dir, a10_state_dir=a10_state_dir,
             authorization_ref=authorization_ref, request_sha256=request_sha256,
+            **({"direct_research": True} if direct_research else {}),
         )
         if opened is None:
             return _unverified(request_sha256)
@@ -80,6 +86,11 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
             "a03": {"request_status": "NOT_OBSERVED", "R2": "NOT_OBSERVED", "R3": "NOT_OBSERVED",
                     "reasoning_boundary": "AUTHENTICATED_CUSTODY_NOT_REOPENED"},
         }
+        if direct_research:
+            result["research_origin"] = "LOCAL_MARK_D_TRANSFER"
+            result["native_transport"] = "NOT_VERIFIED"
+            result["direct_binding_sha256"] = direct_research_binding(request_sha256)
+            result["a03"]["reasoning_boundary"] = "DIRECT_RESULT_NOT_OBSERVED"
         original = owner.inspect_a10_research(request_sha256)
         if original is not None:
             receipt, raw = original
@@ -100,6 +111,12 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
                 "receipt": _ref(a10, receipt_path, "A10", raw_sha256=bytes_digest(receipt_bytes),
                                 canonical_record_sha256=digest(receipt)),
             }
+            if direct_research:
+                if (receipt["schema_version"] != DIRECT_RESEARCH_RECEIPT_SCHEMA
+                        or receipt["direct_binding_sha256"] != result["direct_binding_sha256"]):
+                    return _unverified(request_sha256)
+                stages["M00"]["native_transport"] = "NOT_VERIFIED"
+                stages["M00"]["transfer_origin"] = "LOCAL_MARK_D_TRANSFER"
         if (original is None) != (candidate.accepted_receipt is None):
             return _unverified(request_sha256)
         if original is not None and original[0] != candidate.accepted_receipt:
@@ -107,6 +124,8 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
 
         assumption = owner._read_owner_assumption_for_request(request_sha256)
         if assumption is not None:
+            if direct_research:
+                return _unverified(request_sha256)
             result["selection_provenance"] = "OWNER_ASSUMPTION"
             result["assumption"] = {"owner": "Production", "path": "production.sqlite",
                                     "registration_sha256": request_sha256,
@@ -140,7 +159,30 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
                     return _unverified(request_sha256)
                 event_ref = _ref(a10, event_path, "A10", raw_sha256=bytes_digest(event_bytes),
                                  canonical_record_sha256=digest(event))
-                result["selection_provenance"] = "ACCEPTED_M00_ROUTE"
+                result["selection_provenance"] = (
+                    "ACCEPTED_DIRECT_M00_ROUTE" if direct_research else "ACCEPTED_M00_ROUTE")
+                if direct_research:
+                    # Verify the actual normalized M00 captures in the existing
+                    # producer artifacts, not independent/provider-authenticated bytes.
+                    receipt, raw = original
+                    manifest, _ = build_research_input_manifest(
+                        candidate.request, request_sha256=request_sha256,
+                        research_receipt=receipt, response_bytes=raw)
+                    verify_research_job_artifacts(job, {
+                        "request": candidate.request, "request_sha256": request_sha256,
+                        "research_receipt": receipt, "response_bytes": raw, "manifest": manifest})
+                    stages["M00"]["normalized_capture_manifest"] = _ref(
+                        a10, job / "research_manifest.json", "A10",
+                        raw_sha256=bytes_digest(artifact_bytes(manifest) + b"\n"),
+                        canonical_record_sha256=digest(manifest))
+                    stages["M00"]["normalized_captures"] = [
+                        {**_ref(a10, job / item["file"], "A10", raw_sha256=item["sha256"]),
+                         "source_key": item["primary_source_key"],
+                         "source_ref_sha256": digest(item["snapshot"]["source_ref"]),
+                         "capture_kind": item["snapshot"]["source_kind"],
+                         "verification_status": item["snapshot"]["verification_status"]}
+                        for item in manifest["sources"]
+                    ]
                 for stage, fields in _LOGICAL_FIELDS.items():
                     observed = any(event[field] for field in fields)
                     stages[stage] = {
@@ -184,6 +226,8 @@ def main() -> int:
     parser.add_argument("--authorization-ref", required=True)
     parser.add_argument("--request-sha256", required=True)
     parser.add_argument("--job-id", required=True)
+    parser.add_argument("--direct-research", action="store_true",
+                        help="Exact local-direct lookup only; never native discovery.")
     args = parser.parse_args()
     try:
         result = inspect_journey(**vars(args))

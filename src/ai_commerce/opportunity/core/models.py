@@ -1698,6 +1698,23 @@ def validate_opportunity_decision(record: dict, **context) -> A10OpportunityDeci
 RESEARCH_REQUEST_SCHEMA = "A10ResearchRequest.v1"
 RESEARCH_RESULT_SCHEMA = "A10ResearchResult.v1"
 RESEARCH_RECEIPT_SCHEMA = "A10ResearchReceipt.v1"
+DIRECT_RESEARCH_RECEIPT_SCHEMA = "A10DirectResearchReceipt.v1"
+
+
+def direct_research_binding(request_sha256: str) -> str:
+    """A deterministic local task binding, NOT a Wake reservation.
+
+    The request digest includes the origin-specific durable registration.
+    A10ResearchResult.v1's historic reservation_id wire field carries this
+    binding only in the direct lane; the receipt uses the distinct name.
+    """
+    return digest({"schema_version": "A10DirectTaskBinding.v1", "request_sha256": request_sha256})
+
+
+def research_receipt_binding(receipt: dict) -> str:
+    return (receipt["direct_binding_sha256"] if receipt["schema_version"] == DIRECT_RESEARCH_RECEIPT_SCHEMA
+            else receipt["reservation_id"])
+
 RESEARCH_MANIFEST_SCHEMA = "A10ResearchInputManifest.v1"
 RESEARCH_CHOICE_POLICY = "A10BrainResearchChoice.v1"
 RESEARCH_REQUEST_MAX_BYTES = 256 * 1024
@@ -1963,17 +1980,24 @@ def make_a10_research_receipt(
     job_id: str,
     source_sha: str,
     authorization_ref: str,
-    reservation_id: str,
-    local_correlation: dict,
+    reservation_id: str | None = None,
+    local_correlation: dict | None = None,
     response_bytes: bytes,
     response_ref: str,
     accepted_at: str | None = None,
+    direct_binding_sha256: str | None = None,
 ) -> dict:
-    """Build immutable A10ResearchReceipt.v1 from exact correlated Brain response bytes."""
+    """Build a native or explicit direct-transfer receipt from exact response bytes."""
+    direct = direct_binding_sha256 is not None
+    require((direct and reservation_id is None and local_correlation is None
+             and direct_binding_sha256 == direct_research_binding(request_sha256)
+             and accepted_at is not None)
+            or (not direct and reservation_id is not None and local_correlation is not None),
+            "RESEARCH_RECEIPT_CORRELATION_INVALID")
     parsed, checked_bytes, response_sha = validate_research_result_bytes(
         response_bytes,
         expected_request_sha256=request_sha256,
-        expected_reservation_id=reservation_id,
+        expected_reservation_id=direct_binding_sha256 if direct else reservation_id,
     )
     require(checked_bytes == response_bytes, "RESEARCH_RESPONSE_BYTES_MISMATCH")
     inferences = [
@@ -1997,15 +2021,17 @@ def make_a10_research_receipt(
     if honest_note not in limitations:
         limitations.append(honest_note)
     body = {
-        "schema_version": RESEARCH_RECEIPT_SCHEMA,
+        "schema_version": DIRECT_RESEARCH_RECEIPT_SCHEMA if direct else RESEARCH_RECEIPT_SCHEMA,
         "request_sha256": request_sha256,
         "journey_id": journey_id,
         "cycle_id": cycle_id,
         "job_id": job_id,
         "source_sha": source_sha,
         "authorization_ref": authorization_ref,
-        "reservation_id": reservation_id,
-        "local_correlation": deepcopy(local_correlation),
+        **({"direct_binding_sha256": direct_binding_sha256,
+            "transfer_origin": "LOCAL_MARK_D_TRANSFER",
+            "native_transport": "NOT_VERIFIED"} if direct else
+           {"reservation_id": reservation_id, "local_correlation": deepcopy(local_correlation)}),
         "response_bytes_sha256": response_sha,
         "response_ref": response_ref,
         "outcome": parsed["outcome"],
@@ -2037,19 +2063,24 @@ def validate_a10_research_receipt(
 ) -> dict:
     """Validate immutable A10ResearchReceipt.v1; never accepts fabricated CLI/provider proof."""
     _ai_bounded(receipt)
+    direct = isinstance(receipt, dict) and receipt.get("schema_version") == DIRECT_RESEARCH_RECEIPT_SCHEMA
     _ai_object(receipt, {
         "schema_version", "receipt_id", "request_sha256", "journey_id", "cycle_id",
-        "job_id", "source_sha", "authorization_ref", "reservation_id", "local_correlation",
+        "job_id", "source_sha", "authorization_ref",
         "response_bytes_sha256", "response_ref", "outcome", "selected_candidate_key",
         "source_status", "factual_status", "rights_status", "capture_provenance",
         "reported_model", "reported_effort", "cli_execution_receipt",
         "candidate_inferences", "limitations",
-    } | ({"accepted_at"} if isinstance(receipt, dict) and "accepted_at" in receipt else set()),
+    } | ({"direct_binding_sha256", "transfer_origin", "native_transport", "accepted_at"} if direct else
+         {"reservation_id", "local_correlation"} | ({"accepted_at"} if isinstance(receipt, dict)
+                                                   and "accepted_at" in receipt else set())),
         "RESEARCH_RECEIPT_INVALID")
     if "accepted_at" in receipt:
         research_acceptance_time(receipt["accepted_at"])
-    require(receipt["schema_version"] == RESEARCH_RECEIPT_SCHEMA, "RESEARCH_RECEIPT_INVALID")
-    for sha_key in ("request_sha256", "reservation_id", "response_bytes_sha256"):
+    require(receipt["schema_version"] in (RESEARCH_RECEIPT_SCHEMA, DIRECT_RESEARCH_RECEIPT_SCHEMA),
+            "RESEARCH_RECEIPT_INVALID")
+    for sha_key in ("request_sha256", "direct_binding_sha256" if direct else "reservation_id",
+                    "response_bytes_sha256"):
         require(isinstance(receipt[sha_key], str) and re.fullmatch(r"[a-f0-9]{64}", receipt[sha_key]) is not None,
                 "RESEARCH_RECEIPT_INVALID")
     require(isinstance(receipt["job_id"], str)
@@ -2060,15 +2091,21 @@ def validate_a10_research_receipt(
             "RESEARCH_RECEIPT_INVALID")
     for text_key in ("journey_id", "cycle_id", "authorization_ref", "response_ref"):
         _research_text(receipt[text_key], max_len=1024, code="RESEARCH_RECEIPT_INVALID")
-    corr = receipt["local_correlation"]
-    _ai_object(corr, {"document", "turn_ref", "chat_url", "assistant_sha256", "reservation_id"},
-               "RESEARCH_RECEIPT_CORRELATION_INVALID")
-    require(isinstance(corr["document"], str) and re.fullmatch(r"[a-f0-9]{64}", corr["document"]) is not None
-            and isinstance(corr["turn_ref"], str) and re.fullmatch(r"[0-9a-zA-Z._-]{1,64}", corr["turn_ref"]) is not None
-            and (corr["chat_url"] is None or (isinstance(corr["chat_url"], str) and 0 < len(corr["chat_url"]) <= 512))
-            and corr["assistant_sha256"] == receipt["response_bytes_sha256"]
-            and corr["reservation_id"] == receipt["reservation_id"],
-            "RESEARCH_RECEIPT_CORRELATION_INVALID")
+    if direct:
+        require(receipt["direct_binding_sha256"] == direct_research_binding(receipt["request_sha256"])
+                and receipt["transfer_origin"] == "LOCAL_MARK_D_TRANSFER"
+                and receipt["native_transport"] == "NOT_VERIFIED",
+                "RESEARCH_RECEIPT_CORRELATION_INVALID")
+    else:
+        corr = receipt["local_correlation"]
+        _ai_object(corr, {"document", "turn_ref", "chat_url", "assistant_sha256", "reservation_id"},
+                   "RESEARCH_RECEIPT_CORRELATION_INVALID")
+        require(isinstance(corr["document"], str) and re.fullmatch(r"[a-f0-9]{64}", corr["document"]) is not None
+                and isinstance(corr["turn_ref"], str) and re.fullmatch(r"[0-9a-zA-Z._-]{1,64}", corr["turn_ref"]) is not None
+                and (corr["chat_url"] is None or (isinstance(corr["chat_url"], str) and 0 < len(corr["chat_url"]) <= 512))
+                and corr["assistant_sha256"] == receipt["response_bytes_sha256"]
+                and corr["reservation_id"] == receipt["reservation_id"],
+                "RESEARCH_RECEIPT_CORRELATION_INVALID")
     require(receipt["outcome"] in RESEARCH_OUTCOMES, "RESEARCH_RECEIPT_INVALID")
     if receipt["outcome"] == "SELECT":
         require(isinstance(receipt["selected_candidate_key"], str)
@@ -2128,7 +2165,7 @@ def build_research_input_manifest(
     parsed, _, response_sha = validate_research_result_bytes(
         response_bytes,
         expected_request_sha256=request_sha256,
-        expected_reservation_id=research_receipt["reservation_id"],
+        expected_reservation_id=research_receipt_binding(research_receipt),
     )
     sources_by_key = {src["source_key"]: src for src in parsed["sources"]}
     if "accepted_at" in research_receipt:
@@ -2150,7 +2187,10 @@ def build_research_input_manifest(
         rebuilt = make_a10_research_receipt(
             **{key: research_receipt[key] for key in (
                 "request_sha256", "journey_id", "cycle_id", "job_id", "source_sha", "authorization_ref",
-                "reservation_id", "local_correlation", "response_ref", "accepted_at")},
+                "response_ref", "accepted_at")},
+            **({"direct_binding_sha256": research_receipt["direct_binding_sha256"]}
+               if research_receipt["schema_version"] == DIRECT_RESEARCH_RECEIPT_SCHEMA else
+               {k: research_receipt[k] for k in ("reservation_id", "local_correlation")}),
             response_bytes=response_bytes)
         require(rebuilt == research_receipt, "RESEARCH_RECEIPT_BINDING_MISMATCH")
     manifest_sources: list[dict] = []
@@ -2331,7 +2371,7 @@ def _bound_brain_research_choice(
     parsed, _, _ = validate_research_result_bytes(
         response_bytes,
         expected_request_sha256=req_sha,
-        expected_reservation_id=receipt["reservation_id"],
+        expected_reservation_id=research_receipt_binding(receipt),
     )
     require(parsed["outcome"] == receipt["outcome"]
             and parsed["selected_candidate_key"] == receipt["selected_candidate_key"],
@@ -2431,11 +2471,12 @@ def _bound_brain_research_choice(
         "receipt_id": receipt["receipt_id"],
         "receipt_sha256": receipt_sha,
         "request_sha256": req_sha,
-        "reservation_id": receipt["reservation_id"],
+        **({k: receipt[k] for k in ("direct_binding_sha256", "transfer_origin", "native_transport")}
+           if receipt["schema_version"] == DIRECT_RESEARCH_RECEIPT_SCHEMA else
+           {"reservation_id": receipt["reservation_id"], "local_correlation": deepcopy(receipt["local_correlation"])}),
         "response_bytes_sha256": receipt["response_bytes_sha256"],
         "selected_candidate_key": parsed["selected_candidate_key"],
         "candidate_mappings": {k: deepcopy(mappings[k]) for k in sorted(mappings)},
-        "local_correlation": deepcopy(receipt["local_correlation"]),
         "source_status": BRAIN_RESEARCH_SOURCE_STATUS,
     }
     return choice, receipt["receipt_id"], receipt_sha, provenance
