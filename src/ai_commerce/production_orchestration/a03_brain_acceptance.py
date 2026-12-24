@@ -404,9 +404,17 @@ def _resume_direct(store, record, *, read_only=False):
     except CreativeValidationError:
         return A03BrainOwnerReadback("R3_OUTPUT_INVALID_R2_RETAINED", observation_sha, r2_sha)
     pkg, r3 = direct_a03_r3_records(record, observation_sha, r2_sha, parsed_r3)
-    package_sha = persist(store, "brain-production-packages", pkg)
-    require(package_sha == r3["package_sha256"], "A03_DIRECT_PACKAGE_MISMATCH")
-    r3_sha = persist(store, "brain-r3-results", r3)
+    try:
+        package_sha = persist(store, "brain-production-packages", pkg)
+        require(package_sha == r3["package_sha256"], "A03_DIRECT_PACKAGE_MISMATCH")
+        r3_sha = persist(store, "brain-r3-results", r3)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        if not read_only:
+            raise
+        # The original and exact durable R2 already passed their owner reads.
+        # Missing or corrupted later custody cannot certify R3 or a package;
+        # preserve only earlier independently verified evidence, never repair it.
+        return A03BrainOwnerReadback("R3_READBACK_UNVERIFIED_R2_RETAINED", observation_sha, r2_sha)
     return A03BrainOwnerReadback("R2_R3_DIRECT_OUTPUT_VERIFIED", observation_sha, r2_sha, r3_sha, package_sha)
 
 
