@@ -110,3 +110,82 @@ def test_reject_schema_changed_even_with_new_digest(case):
     raw = canonical_bytes(raw)
     with pytest.raises((ValueError, TypeError)):
         prepare(**{**case, "request_bytes": raw, "expected_request_sha256": sha(raw)})
+
+
+def test_registered_a10_direct_transfer_uses_original_owner_binding(tmp_path, monkeypatch):
+    """Synthetic workflow: real registration/readback and wire, never a model call."""
+    from test_production_orchestration import _m00_direct_fixture
+    from test_production_orchestration import _m00_synthetic_research_payload
+    from ai_commerce.opportunity.core.models import direct_research_binding
+    from ai_commerce.production_orchestration.contracts import digest as registration_digest
+
+    owner, request, args, key, scope = _m00_direct_fixture(tmp_path, monkeypatch)
+    registration, accepted = owner._load_committed_a10_research_pair(key)
+    assert accepted is None
+    raw = (args["state_dir"] / request["job_id"] / "research_request.json").read_bytes()
+    assert raw == canonical_bytes(request) + b"\n"
+    assert key != sha(raw) and key != sha(canonical_bytes(request))
+
+    root = tmp_path / "skills"
+    skill = "market-research-intelligence"
+    skill_body = b"---\nname: market-research-intelligence\n---\nSynthetic method.\n"
+    (root / skill).mkdir(parents=True)
+    (root / skill / "SKILL.md").write_bytes(skill_body)
+    template = b"Trusted test owner guidance."
+    pins = dict(schema_version="MethodPins.v1", stage="A10.M00", skill_release="1.25.0",
+                source_sha=request["source_sha"], owner_template_sha256=sha(template),
+                documents=[dict(skill_id=skill, relative_path="SKILL.md", sha256=sha(skill_body))])
+    kwargs = dict(pins=pins, skill_root=root, request_bytes=raw,
+                  expected_request_sha256=sha(raw), expected_source_sha=request["source_sha"],
+                  task_binding_id=direct_research_binding(key), owner_template=template,
+                  a10_registration=registration)
+    prepared = prepare(**kwargs)
+    assert prepare(**kwargs) == prepared
+    snapshot = prepared["snapshot"]
+    assert snapshot["request_sha256"] == key
+    assert snapshot["request_bytes_sha256"] == sha(raw)
+    assert snapshot["canonical_request_sha256"] == sha(canonical_bytes(request))
+    assert snapshot["request_identity_kind"] == "A10_REGISTERED_REQUEST"
+    wire = json.loads(prepared["prompt"].splitlines()[-1])
+    assert wire["request_sha256"] == key and wire["task"] == request
+    assert wire["task_binding_id"] == direct_research_binding(key)
+    assert "authorization_ref" not in prepared["prompt"] and "a10_state_dir" not in prepared["prompt"]
+    assert owner.inspect_a10_research(key) is None
+    with pytest.raises(ValueError, match="METHOD_REGISTRATION_BINDING"):
+        prepare(**{**kwargs, "task_binding_id": "f"*64})
+    with pytest.raises(ValueError, match="METHOD_REGISTRATION_BINDING"):
+        prepare(**{**kwargs, "a10_registration": {**registration, "authorization_ref": "changed"}})
+    with pytest.raises(ValueError, match="METHOD_REGISTRATION_MISMATCH"):
+        prepare(**{**kwargs, "a10_registration": {**registration,
+                                                 "schema_version": "A10ResearchRequestRegistered.v1"}})
+    changed = {**registration, "request": {**request, "objective": "Other request"}}
+    changed["request_sha256"] = registration_digest({k: v for k, v in changed.items()
+                                                        if k != "request_sha256"})
+    with pytest.raises(ValueError, match="METHOD_REGISTRATION_MISMATCH"):
+        prepare(**{**kwargs, "a10_registration": changed})
+    with pytest.raises(ValueError, match="METHOD_REQUEST_NONCANONICAL"):
+        prepare(**{**kwargs, "request_bytes": raw + b"\n", "expected_request_sha256": sha(raw + b"\n")})
+    with pytest.raises(ValueError, match="METHOD_REQUEST_NONCANONICAL"):
+        prepare(**{**kwargs, "a10_registration": None})
+
+    output = canonical_bytes({**_m00_synthetic_research_payload(),
+                              "schema_version": "A10ResearchResult.v1",
+                              "request_sha256": wire["request_sha256"],
+                              "reservation_id": wire["task_binding_id"]})
+    response = tmp_path / "direct-transfer.json"
+    response.write_bytes(output)
+    receipt, duplicate = owner.accept_a10_direct_research_result(
+        key, response_path=response, response_sha256=sha(output))
+    assert not duplicate and receipt["native_transport"] == "NOT_VERIFIED"
+    assert owner.inspect_a10_research(key) == (receipt, output)
+    assert owner.continue_a10_research(key)[1].status == "SUCCESS"
+    assert owner.inspect_a03_brain_request(key)[0] == "A03_BRAIN_REQUEST_READY"
+
+
+def test_registration_mode_rejects_other_stage(case):
+    if case["pins"]["stage"] == "A03.R2_R3":
+        with pytest.raises(ValueError, match="METHOD_REGISTRATION_STAGE"):
+            prepare(**case, a10_registration={})
+    else:
+        with pytest.raises(ValueError, match="METHOD_SCHEMA"):
+            prepare(**case, a10_registration={})

@@ -2406,6 +2406,33 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert not selected["narrow_execution_observed"]  # Selection is not a test result.
 
 
+def test_onebrain_s2_direct_existing_owner_import_closure(real_tree, monkeypatch):
+    """Direct S2 is the existing A10/production lane, not a separate owner."""
+    monkeypatch.setattr(mt, "import_graph", lambda *_: real_tree.graph)
+    changed = [
+        "src/ai_commerce/opportunity/core/models.py",
+        "src/ai_commerce/opportunity/bridge/cli.py",
+        "src/ai_commerce/production_orchestration/orchestrator.py",
+        "src/ai_commerce/production_orchestration/journey_index.py",
+        "src/ai_commerce/production_orchestration/method_snapshot.py",
+    ]
+    selected = mt.select_plan(
+        repo=ROOT, base_sha=real_tree.sha, base_files=real_tree.files,
+        candidate_files=real_tree.files, changed_paths=changed, required_acs=(),
+        fallback_argv=real_tree.registry["project-tests"], groups=real_tree.groups,
+        registered_only=True, registered_profiles=real_tree.registry, env={})
+    assert not selected["fallback"]
+    assert {"a10", "production-orchestration", "onebrain-journey-index",
+            "onebrain-method-snapshot"} <= set(selected["selected_groups"])
+    mapping = selected["consumer_map"]["production-orchestration"]
+    assert mapping["tests"] == ["tests/test_production_orchestration.py"]
+    assert changed[0] in mapping["closure"]
+    binding = next(e["binding"] for e in selected["groups"] if e["group"] == "production-orchestration")
+    assert binding["argv"] == real_tree.registry["mt01-production-orchestration-tests"]
+    assert binding["candidate_files"][changed[0]] == real_tree.files[changed[0]]
+    assert not selected["narrow_execution_observed"]
+
+
 @pytest.mark.parametrize("path,acs,aggregate,reason", [
     ("pyproject.toml", (), (), "SHARED_TEST_CONFIGURATION_REQUIRES_FULL_SUITE"),
     ("unknown/path.py", (), (), "PATH_OR_AC_MAP_INCOMPLETE"),

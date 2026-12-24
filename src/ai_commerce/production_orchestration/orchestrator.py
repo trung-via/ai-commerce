@@ -41,6 +41,8 @@ from ai_commerce.opportunity.core.models import (
     RESEARCH_RESULT_MAX_BYTES,
     OpportunityError,
     make_a10_research_receipt,
+    direct_research_binding,
+    research_receipt_binding,
     research_acceptance_time,
     research_instant,
     validate_a10_research_receipt,
@@ -80,6 +82,8 @@ from .contracts import (
     bytes_digest, canonical_bytes, digest, require, validate_local_correlation,
 )
 
+_DIRECT_RESEARCH_REGISTERED = "A10DirectResearchRequestRegistered.v1"
+_DIRECT_RESEARCH_ACCEPTED = "A10DirectResearchResultAccepted.v1"
 _OWNER_ASSUMPTION = "A10OwnerAssumptionSelected.v1"
 _OWNER_ASSUMPTION_STAGE = "A10.OWNER_ASSUMPTION"
 _OWNER_ASSUMPTION_ACTOR = "ai_commerce.hostops_v3.personal:_publish_project_issue_config"
@@ -3864,11 +3868,11 @@ class ProductionPipelineOrchestrator:
 
     @staticmethod
     def _validate_a10_research_journal_rows(db) -> tuple[dict[str, dict], dict[str, dict]]:
-        """Validate integrity of A10ResearchRequestRegistered.v1 and A10ResearchResultAccepted.v1 rows."""
+        """Validate both local-direct and native registrations and accepted results in the same journal."""
         rows = db.execute(
             "SELECT seq, key, kind, body FROM journal "
-            "WHERE kind IN ('A10ResearchRequestRegistered.v1', 'A10ResearchResultAccepted.v1') "
-            "ORDER BY seq"
+            "WHERE kind IN ('A10ResearchRequestRegistered.v1', 'A10ResearchResultAccepted.v1', ?, ?) "
+            "ORDER BY seq", (_DIRECT_RESEARCH_REGISTERED, _DIRECT_RESEARCH_ACCEPTED)
         ).fetchall()
         registered: dict[str, dict] = {}
         accepted: dict[str, dict] = {}
@@ -3890,7 +3894,7 @@ class ProductionPipelineOrchestrator:
                 raise OrchestrationError("A10_RESEARCH_JOURNAL_TAMPERED") from None
             require(type(body) is dict and raw_body == canonical_bytes(body).decode("utf-8"),
                     "A10_RESEARCH_JOURNAL_TAMPERED")
-            if kind == "A10ResearchRequestRegistered.v1":
+            if kind in ("A10ResearchRequestRegistered.v1", _DIRECT_RESEARCH_REGISTERED):
                 require(set(body) == reg_fields and body["schema_version"] == kind,
                         "A10_RESEARCH_JOURNAL_TAMPERED")
                 expected_sha = digest({k: v for k, v in body.items() if k != "request_sha256"})
@@ -3905,13 +3909,24 @@ class ProductionPipelineOrchestrator:
                         "A10_RESEARCH_JOURNAL_TAMPERED")
                 registered[row_key] = body
             else:
-                require(set(body) in (acc_fields, acc_fields | {"accepted_at"}) and body["schema_version"] == kind,
+                direct = kind == _DIRECT_RESEARCH_ACCEPTED
+                direct_fields = (acc_fields - {"reservation_id", "local_correlation"}) | {
+                    "direct_binding_sha256", "transfer_origin", "native_transport", "accepted_at"}
+                require((set(body) == direct_fields if direct else
+                         set(body) in (acc_fields, acc_fields | {"accepted_at"}))
+                        and body["schema_version"] == kind,
                         "A10_RESEARCH_JOURNAL_TAMPERED")
                 expected_rec = digest({k: v for k, v in body.items() if k != "record_sha256"})
                 require(row_key == body["request_sha256"] and body["record_sha256"] == expected_rec
                         and row_key in registered and row_key not in accepted,
                         "A10_RESEARCH_JOURNAL_TAMPERED")
                 reg = registered[row_key]
+                require((reg["schema_version"] == _DIRECT_RESEARCH_REGISTERED) == direct,
+                        "A10_RESEARCH_JOURNAL_TAMPERED")
+                if direct:
+                    require(body["direct_binding_sha256"] == direct_research_binding(row_key)
+                            and body["transfer_origin"] == "LOCAL_MARK_D_TRANSFER"
+                            and body["native_transport"] == "NOT_VERIFIED", "A10_RESEARCH_JOURNAL_TAMPERED")
                 require(
                     body["journey_id"] == reg["journey_id"]
                     and body["cycle_id"] == reg["cycle_id"]
@@ -3947,14 +3962,21 @@ class ProductionPipelineOrchestrator:
         request: dict,
         a10_state_dir: str | Path,
         authorized_effects: Iterable[str],
+        direct_research: bool = False,
     ) -> tuple[str, bool]:
-        """Durably register one immutable A10ResearchRequest.v1 in production.sqlite journal."""
+        """Register one immutable A10 request with a caller-owned local grant.
+
+        direct_research is trusted caller configuration, never an input/model field.
+        It does not authorize provider effects or establish a native ChatGPT turn.
+        """
         grant = self._grant()
         require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
         try:
             validated = validate_research_request(request)
         except OpportunityError as exc:
             raise OrchestrationError(exc.code) from None
+        require(type(direct_research) is bool and (not direct_research or grant.job_id != _ASSUMPTION_REAL_JOB),
+                "A10_DIRECT_RESEARCH_SCOPE_INVALID")
         canonical_req = json.loads(artifact_bytes(validated).decode("utf-8"))
         require(canonical_req["job_id"] == grant.job_id, "JOB_ID_MISMATCH")
         require(canonical_req["source_sha"] == grant.source_sha, "JOB_SOURCE_SHA_MISMATCH")
@@ -3968,7 +3990,7 @@ class ProductionPipelineOrchestrator:
             "PERMISSION_DENIED",
         )
         reg_body = {
-            "schema_version": "A10ResearchRequestRegistered.v1",
+            "schema_version": _DIRECT_RESEARCH_REGISTERED if direct_research else "A10ResearchRequestRegistered.v1",
             "journey_id": grant.journey_id,
             "cycle_id": grant.cycle_id,
             "job_id": grant.job_id,
@@ -3988,7 +4010,7 @@ class ProductionPipelineOrchestrator:
             for existing in registered.values():
                 if existing["job_id"] == grant.job_id:
                     raise OrchestrationError("A10_RESEARCH_REQUEST_CONFLICT")
-            self._journal(db, request_sha256, "A10ResearchRequestRegistered.v1", full_record)
+            self._journal(db, request_sha256, reg_body["schema_version"], full_record)
         return request_sha256, False
 
     @classmethod
@@ -4001,8 +4023,11 @@ class ProductionPipelineOrchestrator:
         include_accepted: bool = False,
         request_sha256: str | None = None,
         _read_deadline: float | None = None,
+        direct_research: bool = False,
     ) -> tuple[A10ResearchCandidate, ...]:
-        """Read-only discovery of committed A10 M00 research requests for one explicit scope."""
+        """Native Wake discovery by default. Direct lookup is exact-request only."""
+        require(type(direct_research) is bool and (not direct_research or request_sha256 is not None),
+                "A10_DIRECT_RESEARCH_SCOPE_INVALID")
         require(type(authorization_ref) is str and 0 < len(authorization_ref.strip()) <= 512,
                 "LOCAL_AUTHORIZATION_REQUIRED")
         resolved_state = local_path(state_dir)
@@ -4023,6 +4048,8 @@ class ProductionPipelineOrchestrator:
         found: list[A10ResearchCandidate] = []
         for req_sha, reg in registered.items():
             probe._check_read_deadline()
+            if (reg["schema_version"] == _DIRECT_RESEARCH_REGISTERED) != direct_research:
+                continue
             if request_sha256 is not None and req_sha != request_sha256:
                 continue
             if reg["authorization_ref"] != authorization_ref:
@@ -4097,6 +4124,7 @@ class ProductionPipelineOrchestrator:
         authorization_ref: str,
         request_sha256: str,
         _read_deadline: float | None = None,
+        direct_research: bool = False,
     ) -> tuple[ProductionPipelineOrchestrator, A10ResearchCandidate] | None:
         """Open a single verified committed A10 research owner + candidate by request digest."""
         matches = cls.discover_committed_a10_research(
@@ -4105,6 +4133,7 @@ class ProductionPipelineOrchestrator:
             authorization_ref=authorization_ref,
             include_accepted=True,
             request_sha256=request_sha256,
+            **({"direct_research": True} if direct_research else {}),
             **({"_read_deadline": _read_deadline} if _read_deadline is not None else {}),
         )
         if len(matches) != 1:
@@ -4159,7 +4188,7 @@ class ProductionPipelineOrchestrator:
             validate_research_result_bytes(
                 saved_resp,
                 expected_request_sha256=request_sha256,
-                expected_reservation_id=saved_receipt["reservation_id"],
+                expected_reservation_id=research_receipt_binding(saved_receipt),
             )
         except OpportunityError:
             raise OrchestrationError("A10_RESEARCH_RECEIPT_TAMPERED") from None
@@ -4305,20 +4334,52 @@ class ProductionPipelineOrchestrator:
             and bytes_digest(observation.assistant_bytes) == observation.assistant_sha256,
             "WAKEHUB_CORRELATED_OBSERVATION_REQUIRED",
         )
+        return self._accept_a10_research_bytes(
+            request_sha256, response_bytes=observation.assistant_bytes,
+            response_sha256=observation.assistant_sha256, binding=observation.reservation_id,
+            local_correlation={
+                "document": observation.document, "turn_ref": observation.turn_ref,
+                "chat_url": observation.chat_url, "assistant_sha256": observation.assistant_sha256,
+                "reservation_id": observation.reservation_id,
+            }, direct=False)
+
+    def accept_a10_direct_research_result(
+        self, request_sha256: str, *, response_path: str | Path, response_sha256: str,
+    ) -> tuple[dict, bool]:
+        """Accept an exact local Mark D transfer, not an authenticated native turn.
+
+        A trusted local caller must have supplied this owner's matching LocalAuthorization
+        and the pinned response path/hash independently of the response itself.
+        No model/room/transport identity is inferred from bytes or hashes.
+        """
+        self._grant()
+        response_bytes = read_local(local_path(response_path), limit=RESEARCH_RESULT_MAX_BYTES)
+        require(bytes_digest(response_bytes) == response_sha256, "A10_RESEARCH_RESPONSE_INVALID")
+        return self._accept_a10_research_bytes(
+            request_sha256, response_bytes=response_bytes, response_sha256=response_sha256,
+            binding=direct_research_binding(request_sha256), local_correlation=None, direct=True)
+
+    def _accept_a10_research_bytes(
+        self, request_sha256: str, *, response_bytes: bytes, response_sha256: str, binding: str,
+        local_correlation: dict | None, direct: bool,
+    ) -> tuple[dict, bool]:
+        grant = self._grant()
+        require(grant.route_id == "a10-m05-to-a03", "LOCAL_ROUTE_MISMATCH")
         try:
             parsed_response, checked_bytes, checked_sha = validate_research_result_bytes(
-                observation.assistant_bytes,
-                expected_request_sha256=request_sha256,
-                expected_reservation_id=observation.reservation_id,
+                response_bytes, expected_request_sha256=request_sha256,
+                expected_reservation_id=binding,
             )
         except OpportunityError as exc:
             raise OrchestrationError(exc.code) from None
-        require(checked_bytes == observation.assistant_bytes and checked_sha == observation.assistant_sha256,
+        require(checked_bytes == response_bytes and checked_sha == response_sha256,
                 "A10_RESEARCH_RESPONSE_INVALID")
 
         pair = self._load_committed_a10_research_pair(request_sha256)
         require(pair is not None, "A10_RESEARCH_REQUEST_NOT_FOUND")
         reg, _ = pair
+        require((reg["schema_version"] == _DIRECT_RESEARCH_REGISTERED) == direct,
+                "A10_RESEARCH_ORIGIN_MISMATCH")
         require(
             reg["journey_id"] == grant.journey_id
             and reg["cycle_id"] == grant.cycle_id
@@ -4333,13 +4394,6 @@ class ProductionPipelineOrchestrator:
                 "A10_RESEARCH_REQUEST_TAMPERED")
         resp_path = local_path(job_dir / "research_response.json")
         receipt_path = local_path(job_dir / "research_receipt.json")
-        local_correlation = {
-            "document": observation.document,
-            "turn_ref": observation.turn_ref,
-            "chat_url": observation.chat_url,
-            "assistant_sha256": observation.assistant_sha256,
-            "reservation_id": observation.reservation_id,
-        }
         with self._database() as db:
             registered, accepted = self._validate_a10_research_journal_rows(db)
             require(registered.get(request_sha256) == reg, "A10_RESEARCH_REQUEST_NOT_FOUND")
@@ -4350,12 +4404,12 @@ class ProductionPipelineOrchestrator:
                 from base64 import b64encode
 
                 kind = "A10LateResearchObservedOnly.v1"
-                require(assumption["original_reservation_id"] == observation.reservation_id,
+                require(assumption["original_reservation_id"] == binding,
                         "A10_OWNER_ASSUMPTION_ORIGINAL_MISMATCH")
-                prior_observed = self._read_late_m00_evidence(db, request_sha256, observation.reservation_id)
+                prior_observed = self._read_late_m00_evidence(db, request_sha256, binding)
                 observed_only = {
                     "schema_version": kind, "request_sha256": request_sha256,
-                    "reservation_id": observation.reservation_id, "correlation": local_correlation,
+                    "reservation_id": binding, "correlation": local_correlation,
                     "bytes_b64": b64encode(checked_bytes).decode("ascii"),
                     "outcome": parsed_response["outcome"], "owner_assumption_sha256": digest(assumption),
                 }
@@ -4391,8 +4445,8 @@ class ProductionPipelineOrchestrator:
                     job_id=grant.job_id,
                     source_sha=grant.source_sha,
                     authorization_ref=grant.authorization_ref,
-                    reservation_id=observation.reservation_id,
-                    local_correlation=local_correlation,
+                    **({"direct_binding_sha256": binding} if direct else
+                       {"reservation_id": binding, "local_correlation": local_correlation}),
                     response_bytes=checked_bytes,
                     response_ref=str(resp_path),
                     accepted_at=accepted_at,
@@ -4401,20 +4455,20 @@ class ProductionPipelineOrchestrator:
                 raise OrchestrationError(exc.code) from None
             receipt_sha = bytes_digest(artifact_bytes(receipt))
             acc_body = {
-                "schema_version": "A10ResearchResultAccepted.v1",
+                "schema_version": _DIRECT_RESEARCH_ACCEPTED if direct else "A10ResearchResultAccepted.v1",
                 "request_sha256": request_sha256,
                 "journey_id": grant.journey_id,
                 "cycle_id": grant.cycle_id,
                 "job_id": grant.job_id,
                 "source_sha": grant.source_sha,
                 "authorization_ref": grant.authorization_ref,
-                "reservation_id": observation.reservation_id,
                 "receipt_id": receipt["receipt_id"],
                 "receipt_sha256": receipt_sha,
                 "response_bytes_sha256": checked_sha,
                 "outcome": receipt["outcome"],
                 "selected_candidate_key": receipt["selected_candidate_key"],
-                "local_correlation": local_correlation,
+                **({k: receipt[k] for k in ("direct_binding_sha256", "transfer_origin", "native_transport")}
+                   if direct else {"reservation_id": binding, "local_correlation": local_correlation}),
             }
             if accepted_at is not None:
                 acc_body["accepted_at"] = accepted_at
@@ -4431,7 +4485,7 @@ class ProductionPipelineOrchestrator:
             # Persist immutable files before committing acceptance row.
             self._write_immutable_bytes(resp_path, checked_bytes, limit=RESEARCH_RESULT_MAX_BYTES)
             self._write_immutable_bytes(receipt_path, artifact_bytes(receipt) + b"\n", limit=1024 * 1024)
-            self._journal(db, request_sha256, "A10ResearchResultAccepted.v1", acc_full)
+            self._journal(db, request_sha256, acc_body["schema_version"], acc_full)
 
         reopened = self.inspect_a10_research(request_sha256)
         require(reopened is not None and reopened == (receipt, checked_bytes),
@@ -4468,5 +4522,6 @@ class ProductionPipelineOrchestrator:
             mode="brain-research",
             permissions=tuple(reg["authorized_effects"]),
             production=self,
+            **({"direct_research": True} if reg["schema_version"] == _DIRECT_RESEARCH_REGISTERED else {}),
         )
         return producer_result, self.last_result

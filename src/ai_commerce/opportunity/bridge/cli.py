@@ -76,7 +76,7 @@ from ..audience.models import MAX_NOTES_BYTES, prepare_bytes as prepare_notes, p
 from ..core.models import (
     AI_MAX_BYTES, RESEARCH_REQUIRED_EFFECTS, OpportunityError, ai_connector_selector,
     ai_handoff_packet, ai_research_receipt, build_research_input_manifest, digest,
-    make_ai_research_task, make_opportunity_decision, parse_json, require,
+    make_ai_research_task, make_opportunity_decision, parse_json, require, research_receipt_binding,
     run_ai_research, validate_ai_provider_name, validate_ai_research_receipt,
     validate_opportunity_decision, validate_research_request, validate_research_result_bytes,
 )
@@ -477,7 +477,7 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
                    mode: str, permissions=(), selection: dict | None = None,
                    capability: dict | None = None, runner=None,
                    attended_output: bytes | None = None, human_identity: dict | None = None,
-                   production=None, result_path: Path | None = None) -> dict:
+                   production=None, result_path: Path | None = None, direct_research: bool = False) -> dict:
     """Run genuine M01-M05, then optionally hand its committed result to P1.
 
     ``production`` is a caller-owned ProductionPipelineOrchestrator with an
@@ -492,12 +492,15 @@ def run_automation(manifest: dict, *, base_dir: Path, source_sha: str, state_dir
         if type(production) is not ProductionPipelineOrchestrator:
             raise CreativeBridgeError("JOB_PRODUCTION_OWNER_REQUIRED")
         production.last_result = None
+    if type(direct_research) is not bool or (direct_research and mode != "brain-research"):
+        raise CreativeBridgeError("A10_DIRECT_MODE_INVALID")
     if mode == "brain-research":
         result = _run_brain_research_automation(
             manifest, source_sha=source_sha, state_dir=state_dir,
             permissions=permissions, selection=selection, capability=capability,
             runner=runner, attended_output=attended_output, human_identity=human_identity,
             production=production,
+            **({"direct_research": True} if direct_research else {}),
         )
     else:
         result = _run_automation(manifest, base_dir=base_dir, source_sha=source_sha, state_dir=state_dir,
@@ -544,6 +547,7 @@ def _run_brain_research_automation(
     attended_output: bytes | None = None,
     human_identity: dict | None = None,
     production=None,
+    direct_research: bool = False,
 ) -> dict:
     """Bounded A10-M00-R1 Brain-owned live acquisition lane; zero model/browser effects here."""
     from ai_commerce.production_orchestration import OrchestrationError
@@ -616,6 +620,7 @@ def _run_brain_research_automation(
             request=request,
             a10_state_dir=a10_root,
             authorized_effects=authorized_effects,
+            **({"direct_research": True} if direct_research else {}),
         )
         result["research_request_sha256"] = request_sha256
         _write_job_record(job_dir / "research_request.json", request)
@@ -630,7 +635,7 @@ def _run_brain_research_automation(
         parsed_result, resp_bytes, _ = validate_research_result_bytes(
             response_bytes,
             expected_request_sha256=request_sha256,
-            expected_reservation_id=research_receipt["reservation_id"],
+            expected_reservation_id=research_receipt_binding(research_receipt),
         )
         research_manifest, capture_files = build_research_input_manifest(
             request,

@@ -177,3 +177,55 @@ def test_accepted_m00_nonselect_is_not_a03_intake(tmp_path, monkeypatch, outcome
     assert "intake_receipt" not in result["a03"]
     assert result["stages"]["M05"]["status"] == "NOT_OBSERVED"
     assert _snapshot(tmp_path) == before
+
+
+def test_direct_index_explicit_scope_readback_and_capture_refs(tmp_path, monkeypatch):
+    from test_production_orchestration import _m00_direct_fixture as direct_fixture, _m00_direct_write
+    owner, req, _, key, scope = direct_fixture(tmp_path, monkeypatch)
+    args = dict(**scope, request_sha256=key, job_id=req["job_id"])
+    assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+    pending = inspect_journey(**args, direct_research=True)
+    assert pending["research_origin"] == "LOCAL_MARK_D_TRANSFER"
+    assert pending["native_transport"] == "NOT_VERIFIED"
+    assert pending["stages"]["M00"]["status"] == "NOT_OBSERVED"
+    assert pending["a03"]["reasoning_boundary"] == "DIRECT_RESULT_NOT_OBSERVED"
+    path, sha, _ = _m00_direct_write(tmp_path, key)
+    receipt, _ = owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
+    accepted = inspect_journey(**args, direct_research=True)
+    assert accepted["stages"]["M00"]["outcome"] == "SELECT"
+    assert accepted["stages"]["M00"]["market_research_pass"] == "NOT_ESTABLISHED"
+    assert "normalized_captures" not in accepted["stages"]["M00"]
+    _, dispatch = owner.continue_a10_research(key)
+    assert dispatch.status == "SUCCESS"
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+    value = inspect_journey(**args, direct_research=True)
+    assert value == inspect_journey(**args, direct_research=True)
+    assert value["selection_provenance"] == "ACCEPTED_DIRECT_M00_ROUTE"
+    assert value["direct_binding_sha256"] == receipt["direct_binding_sha256"]
+    assert value["stages"]["M00"]["response"]["raw_sha256"] == sha
+    assert value["stages"]["M00"]["receipt"]["canonical_record_sha256"] == digest(receipt)
+    assert value["stages"]["M00"]["native_transport"] == "NOT_VERIFIED"
+    assert value["stages"]["M00"]["market_research_pass"] == "NOT_ESTABLISHED"
+    captures = value["stages"]["M00"]["normalized_captures"]
+    assert len(captures) == 2 and {c["source_key"] for c in captures} == {"s_alpha", "s_beta"}
+    for capture in captures:
+        assert before["a10/" + capture["path"]] == capture["raw_sha256"]
+        assert capture["capture_kind"] == "BRAIN_WEB_RESEARCH_CAPTURE"
+        assert "source_ref_sha256" in capture
+    manifest = value["stages"]["M00"]["normalized_capture_manifest"]
+    assert before["a10/" + manifest["path"]] == manifest["raw_sha256"]
+    assert value["a03"]["request_status"] == "A03_BRAIN_REQUEST_READY"
+    assert value["a03"]["R2"] == value["a03"]["R3"] == "NOT_OBSERVED"
+    assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+    assert inspect_journey(**(args | {"authorization_ref": "other"}), direct_research=True)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+    assert _snapshot(tmp_path) == before
+    serialized = json.dumps(value)
+    assert str(tmp_path) not in serialized and scope["authorization_ref"] not in serialized
+    cli = subprocess.run([sys.executable, "-m", "ai_commerce.production_orchestration.journey_index",
+                         *[arg for k, v in args.items() for arg in ("--" + k.replace("_", "-"), str(v))],
+                         "--direct-research"], capture_output=True, text=True, check=True)
+    assert json.loads(cli.stdout) == value
+    capture_path = scope["a10_state_dir"] / captures[0]["path"]
+    capture_path.write_bytes(capture_path.read_bytes() + b" ")
+    assert inspect_journey(**args, direct_research=True)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
