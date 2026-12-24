@@ -12,7 +12,7 @@ from ..remote import cdp_doorbell as dot
 from .cdp_exact_dot import ExactDotReads, _dot_read_parameters
 from .cdp_exact_target import (
     ExactTargetSession, _MAX, _MAX_FIXED_DOT_REQUEST, _MAX_SNAPSHOT_WIRE, _TIMEOUT, _WS_URL, _Wire, _approved_connect, _identifier,
-    _owned_version_url, _require, open_exact_target,
+    _owned_version_url, _prepress_read_window, _require, open_exact_target,
 )
 
 
@@ -388,11 +388,13 @@ class NativeDotDriver:
         return tuple(point)
 
     async def _hit_or_refresh_once(self, doc, handle, prior_refs, *, reprove_room=True):
-        if reprove_room:
-            await self.reprove(doc, effect=True)
-        else:
-            await self._assert_document(doc)
-            if self._room is not None:
+        # _hit_xy itself proves exact target/frame/clock before and after the
+        # read. Only a typed room adds an independent anchor proof here.
+        if self._room is not None:
+            if reprove_room:
+                await self.reprove(doc, effect=True)
+            else:
+                await self._assert_document(doc)
                 _require(self._room_current() == self._room, "A03_BRAIN_OWNER_ROOM_UNPROVEN")
         point = await self._hit_xy(doc, handle, prior_refs)
         if point is not None:
@@ -401,11 +403,13 @@ class NativeDotDriver:
         refreshed = await self._resolve_button(doc, prior_refs)
         if refreshed is None:
             return None
-        if reprove_room:
-            await self.reprove(doc, effect=True)
-        else:
-            await self._assert_document(doc)
-            if self._room is not None:
+        # _hit_xy itself proves exact target/frame/clock before and after the
+        # read. Only a typed room adds an independent anchor proof here.
+        if self._room is not None:
+            if reprove_room:
+                await self.reprove(doc, effect=True)
+            else:
+                await self._assert_document(doc)
                 _require(self._room_current() == self._room, "A03_BRAIN_OWNER_ROOM_UNPROVEN")
         _require(self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
         point = await self._hit_xy(doc, refreshed, prior_refs)
@@ -415,7 +419,8 @@ class NativeDotDriver:
         _require(not self._click_started and handle is self._button and handle is not None
                  and handle.document is doc and prior_refs == self._prior
                  and self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
-        resolved = await self._hit_or_refresh_once(doc, handle, prior_refs, reprove_room=False)
+        with _prepress_read_window(self._wire):
+            resolved = await self._hit_or_refresh_once(doc, handle, prior_refs, reprove_room=False)
         _require(self._sending(doc.document, prior_refs) is True, "SEND_BLOCKED")
         if resolved is None:
             self._hit = None
@@ -448,7 +453,8 @@ class NativeDotDriver:
             "clip": {"x": 0, "y": 0, "width": 1, "height": 1, "scale": 1},
         }, session=True)
         self._native_click_stage = "HIT_PROOF"
-        resolved = await self._hit_or_refresh_once(doc, native_hit.button, self._prior, reprove_room=True)
+        with _prepress_read_window(self._wire):
+            resolved = await self._hit_or_refresh_once(doc, native_hit.button, self._prior, reprove_room=True)
         _require(resolved is not None and self._sending(doc.document, self._prior) is True, "SEND_BLOCKED")
         button, point = resolved
         self._button = button

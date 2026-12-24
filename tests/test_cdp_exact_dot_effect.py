@@ -295,6 +295,28 @@ class NativeDotDriverTests(unittest.IsolatedAsyncioTestCase):
                     await d.click_once(doc,hit)
                 self.assertEqual([p["type"] for m,p,_ in w.calls if m=="Input.dispatchMouseEvent"],expected_events)
 
+    async def test_hit_proof_window_is_read_only_and_cleared_before_native_input(self):
+        d, w, doc, refs = await self.prepare()
+        button = await self.stage(d, doc, refs)
+        self.state["send"] = True
+        original = w.call
+        proofs = []
+        inputs = []
+        async def observed(method, params, **kwargs):
+            in_read_window = getattr(w, "_prepress_read_deadline", None) is not None
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == _BUTTON_HIT:
+                proofs.append((d.native_click_stage, in_read_window))
+            if method == "Input.dispatchMouseEvent":
+                inputs.append((params["type"], in_read_window))
+            return await original(method, params, **kwargs)
+        w.call = observed
+        hit = await d.revalidate_hit(doc, button, refs)
+        assert hit is not None and w._prepress_read_deadline is None
+        await d.click_once(doc, hit)
+        assert proofs == [(None, True), ("HIT_PROOF", True)]
+        assert inputs == [("mousePressed", False), ("mouseReleased", False)]
+        assert w._prepress_read_deadline is None
+
     async def test_no_second_attempt_after_lost_or_changed_press(self):
         for flags in ({"lost_press":True},{"drift_after_press":True}):
             d,w,doc,refs=await self.prepare(flags)

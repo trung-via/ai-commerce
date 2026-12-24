@@ -209,6 +209,66 @@ async def test_blocked_write_or_read_cancels_exact_lane_and_closes_without_detac
 
 
 @_run
+async def test_prepress_proof_accepts_only_original_delayed_read_response():
+    class Delayed(Fixture):
+        async def recv(self):
+            if self.calls[-1]["method"] == "Runtime.evaluate":
+                await asyncio.sleep(0.075)
+            return await super().recv()
+
+    with patch.object(cdp, "_TIMEOUT", 0.04), \
+         patch.object(cdp, "_PREPRESS_READ_RESPONSE_SECONDS", 0.25), \
+         patch.object(cdp, "_PREPRESS_READ_WINDOW_SECONDS", 0.5):
+        f = Delayed()
+        async with f.open() as target:
+            wire = target._wire
+            with cdp._prepress_read_window(wire):
+                assert await target.read_document_clock() == 5471.25
+                # Input commands are not admitted under an observation budget.
+                with unittest.TestCase().assertRaisesRegex(cdp.ExactTargetError, "CDP_PROTOCOL_INVALID"):
+                    await wire.call("Input.dispatchMouseEvent", {}, session=True)
+            assert wire._prepress_read_deadline is None
+            assert sum(x["method"] == "Runtime.evaluate" for x in f.calls) == 1
+            assert not any(x["method"] == "Input.dispatchMouseEvent" for x in f.calls)
+            # Outside the proof window the original 3-second policy (scaled here)
+            # still applies. A lost reply poisons the wire, no second command.
+            with unittest.TestCase().assertRaisesRegex(cdp.ExactTargetError, "CDP_RESPONSE_TIMEOUT"):
+                await target.read_document_clock()
+            assert wire.broken
+            assert sum(x["method"] == "Runtime.evaluate" for x in f.calls) == 2
+
+
+@_run
+async def test_prepress_proof_keeps_write_timeout_and_total_deadline():
+    class Blocked(Fixture):
+        async def send(self, raw):
+            if json.loads(raw)["method"] == "Runtime.evaluate":
+                self.calls.append(json.loads(raw))
+                await asyncio.Event().wait()
+            await super().send(raw)
+
+    class SlowRead(Fixture):
+        async def recv(self):
+            if self.calls[-1]["method"] == "Runtime.evaluate":
+                await asyncio.Event().wait()
+            return await super().recv()
+
+    with patch.object(cdp, "_TIMEOUT", 0.04), \
+         patch.object(cdp, "_PREPRESS_READ_RESPONSE_SECONDS", 0.5), \
+         patch.object(cdp, "_PREPRESS_READ_WINDOW_SECONDS", 0.13):
+        for fixture, reason in ((Blocked(), "CDP_WRITE_TIMEOUT"), (SlowRead(), "CDP_RESPONSE_TIMEOUT")):
+            async with fixture.open() as target:
+                wire = target._wire
+                with unittest.TestCase().assertRaisesRegex(cdp.ExactTargetError, reason):
+                    with cdp._prepress_read_window(wire):
+                        await target.read_document_clock()
+                assert wire.broken and wire._prepress_read_deadline is None
+                assert sum(x["method"] == "Runtime.evaluate" for x in fixture.calls) == 1
+                with unittest.TestCase().assertRaisesRegex(cdp.ExactTargetError, "CDP_SESSION_UNAVAILABLE"):
+                    await target.read_document_clock()
+
+
+@_run
 async def test_after_normal_exit_saved_view_cannot_send():
     f = Fixture()
     async with f.open() as target:
