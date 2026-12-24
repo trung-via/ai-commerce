@@ -284,17 +284,23 @@ def _direct_store(owner, a10_request_sha256):
     pair = owner._load_committed_a10_research_pair(a10_request_sha256)
     require(pair is not None and pair[0]["schema_version"] == _DIRECT_RESEARCH_REGISTERED,
             "A03_DIRECT_ORIGIN_REQUIRED")
+    assumed = owner._read_owner_assumption_for_request(a10_request_sha256)
     accepted = owner.inspect_a10_research(a10_request_sha256)
-    require(accepted is not None and accepted[0]["schema_version"] == DIRECT_RESEARCH_RECEIPT_SCHEMA
-            and accepted[0]["outcome"] == "SELECT", "A03_DIRECT_RESEARCH_REQUIRED")
     status, task = owner.inspect_a03_brain_request(a10_request_sha256)
-    require(status == "A03_BRAIN_REQUEST_READY" and task is not None and task.selection_provenance is None,
-            "A03_DIRECT_INTAKE_REQUIRED")
+    require(status == "A03_BRAIN_REQUEST_READY" and task is not None, "A03_DIRECT_INTAKE_REQUIRED")
+    if assumed is not None:
+        require(accepted is None and assumed["schema_version"] == "A10DirectOwnerAssumptionSelected.v1"
+                and task.selection_provenance == "OWNER_ASSUMPTION", "A03_DIRECT_ASSUMPTION_REQUIRED")
+        source = {"a10_assumption_sha256": bytes_digest(canonical_bytes(assumed))}
+    else:
+        require(accepted is not None and accepted[0]["schema_version"] == DIRECT_RESEARCH_RECEIPT_SCHEMA
+                and accepted[0]["outcome"] == "SELECT", "A03_DIRECT_RESEARCH_REQUIRED")
+        require(task.selection_provenance is None, "A03_DIRECT_INTAKE_REQUIRED")
+        source = {"a10_receipt_sha256": bytes_digest(canonical_bytes(accepted[0]))}
     root = local_path(owner._state_dir / "creative")
     store = CreativeSidecarStore(CreativeStore(root))
     record = direct_a03_task_record(task, a10_request_sha256=a10_request_sha256,
-                                    a10_receipt_sha256=bytes_digest(canonical_bytes(accepted[0])),
-                                    authorization_ref=grant.authorization_ref)
+                                    authorization_ref=grant.authorization_ref, **source)
     return store, record
 
 

@@ -149,20 +149,24 @@ DIRECT_PACKAGE_SCHEMA = "A03DirectProductionPackage.v1"
 DIRECT_R3_SCHEMA = "A03DirectR3Readback.v1"
 
 
-def direct_a03_task_record(task, *, a10_request_sha256, a10_receipt_sha256, authorization_ref):
+def direct_a03_task_record(task, *, a10_request_sha256, a10_receipt_sha256=None, authorization_ref, a10_assumption_sha256=None):
     """Pure local transfer task, never Wake or provider authority.
 
     The historically named reservation_id in the aggregate response wire carries
     this direct task binding only; the persisted records use the distinct name.
     """
     require_digest(a10_request_sha256)
-    require_digest(a10_receipt_sha256)
+    assumed = task.selection_provenance == "OWNER_ASSUMPTION"
+    _need(assumed == (a10_assumption_sha256 is not None)
+          and assumed == (a10_receipt_sha256 is None), "A03 direct source identity mismatch")
+    require_digest(a10_assumption_sha256 if assumed else a10_receipt_sha256)
     require_text(authorization_ref, "A03 local authorization reference")
-    _need(task.selection_provenance is None, "A03 direct cannot adopt an owner assumption")
+    _need(task.selection_provenance in (None, "OWNER_ASSUMPTION"), "A03 direct provenance")
     body = {
         "schema_version": DIRECT_TASK_SCHEMA,
         "request": task.to_dict(), "request_sha256": task.request_sha256,
-        "a10_request_sha256": a10_request_sha256, "a10_receipt_sha256": a10_receipt_sha256,
+        "a10_request_sha256": a10_request_sha256,
+        **({"a10_assumption_sha256": a10_assumption_sha256} if assumed else {"a10_receipt_sha256": a10_receipt_sha256}),
         "authorization_ref": authorization_ref,
         "transfer_origin": "LOCAL_MARK_D_TRANSFER", "native_transport": "NOT_VERIFIED",
     }
@@ -195,6 +199,7 @@ def direct_a03_observation(record, raw):
 def direct_a03_r2_record(record, observation_sha256, r2):
     return {
         "schema_version": DIRECT_R2_SCHEMA, "scope": "LOCAL_MARK_D_TRANSFER",
+        **({"selection_provenance": "OWNER_ASSUMPTION"} if record["request"].get("selection_provenance") == "OWNER_ASSUMPTION" else {}),
         "native_transport": "NOT_VERIFIED", "factual_status": "UNVERIFIED",
         "request_sha256": record["request_sha256"],
         "direct_binding_sha256": record["direct_binding_sha256"],
@@ -215,6 +220,7 @@ def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
         "request_sha256": record["request_sha256"],
         "direct_binding_sha256": record["direct_binding_sha256"],
         "scope": "LOCAL_MARK_D_TRANSFER", "native_transport": "NOT_VERIFIED",
+        **({"selection_provenance": "OWNER_ASSUMPTION"} if record["request"].get("selection_provenance") == "OWNER_ASSUMPTION" else {}),
         "factual_status": "UNVERIFIED", "observation_sha256": observation_sha256,
         "r2_receipt_sha256": r2_sha256,
     }

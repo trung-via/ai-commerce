@@ -85,6 +85,8 @@ from .contracts import (
 _DIRECT_RESEARCH_REGISTERED = "A10DirectResearchRequestRegistered.v1"
 _DIRECT_RESEARCH_ACCEPTED = "A10DirectResearchResultAccepted.v1"
 _OWNER_ASSUMPTION = "A10OwnerAssumptionSelected.v1"
+_DIRECT_OWNER_ASSUMPTION = "A10DirectOwnerAssumptionSelected.v1"
+_DIRECT_OWNER_ASSUMPTION_ACTOR = "ai_commerce.production_orchestration.orchestrator:select_direct_owner_assumption"
 _OWNER_ASSUMPTION_STAGE = "A10.OWNER_ASSUMPTION"
 _OWNER_ASSUMPTION_ACTOR = "ai_commerce.hostops_v3.personal:_publish_project_issue_config"
 _ASSUMPTION_REAL_JOB = "a10_a03_e2e_real_01"
@@ -122,6 +124,32 @@ def _owner_assumption_body(*, registration, approval_sha256, native_run_sha256, 
         "selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED",
         "brief": brief, "brief_sha256": digest(brief),
     }
+
+
+
+def _direct_owner_assumption_body(registration, *, product):
+    """A new local-only provisional intake, not a research result or native Run."""
+    require(registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED
+            and registration["job_id"] != _ASSUMPTION_REAL_JOB
+            and registration["request"]["locale"] == "vi-VN"
+            and registration["request"]["market"] == "VN"
+            and type(product) is str and product == "generic-cable-clip", "A10_DIRECT_ASSUMPTION_SCOPE")
+    identity = {key: registration[key] for key in
+                ("request_sha256", "journey_id", "cycle_id", "job_id", "source_sha", "authorization_ref")}
+    brief = {
+        "brief_id": "brief:owner-assumption:" + identity["request_sha256"],
+        "objective": "Explore a provisional Vietnamese creative demonstration of generic cable clips.",
+        "prompt": ("Human-authorized product hypothesis only. Show a hypothetical desk cable organization use case; "
+                   "no SKU, price, dimensions, adhesion, performance, demand, rights, or commercial claims. "
+                   "No media generation, publication or affiliate placement from this request."),
+        "audience": "Nguoi muon sap xep day cap tren ban lam viec",
+        "product_ref": None, "source_refs": [],
+        "selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED",
+    }
+    require(intake_brief(brief) == brief, "A10_OWNER_ASSUMPTION_BRIEF")
+    return {**identity, "schema_version": _DIRECT_OWNER_ASSUMPTION, "product": product,
+            "selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED",
+            "brief": brief, "brief_sha256": digest(brief)}
 
 
 
@@ -550,7 +578,8 @@ class ProductionPipelineOrchestrator:
     @staticmethod
     def _read_owner_assumption(db, request_sha256: str, registration: dict) -> dict | None:
         rows = db.execute(
-            "SELECT body FROM journal WHERE key=? AND kind=?", (request_sha256, _OWNER_ASSUMPTION),
+            "SELECT body FROM journal WHERE key=? AND kind=?", (request_sha256, _DIRECT_OWNER_ASSUMPTION if registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED
+             else _OWNER_ASSUMPTION),
         ).fetchall()
         if not rows:
             return None
@@ -559,18 +588,17 @@ class ProductionPipelineOrchestrator:
         body = json.loads(raw)
         require(type(body) is dict and raw == canonical_bytes(body).decode("utf-8"),
                 "A10_OWNER_ASSUMPTION_TAMPERED")
-        recomputed = _owner_assumption_body(
+        recomputed = (_direct_owner_assumption_body(registration, product=body.get("product"))
+                      if registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED else _owner_assumption_body(
             registration=registration, approval_sha256=body.get("approval_sha256"),
             native_run_sha256=body.get("native_run_sha256"),
             reservation_id=body.get("original_reservation_id"), product=body.get("product"),
-        )
+        ))
         require(recomputed == body, "A10_OWNER_ASSUMPTION_TAMPERED")
         return body
 
 
     def _read_owner_assumption_for_request(self, request_sha256: str) -> dict | None:
-        if self._grant().job_id != _ASSUMPTION_REAL_JOB:
-            return None
         try:
             with self._read_database() as db:
                 db.execute("BEGIN")
@@ -578,8 +606,12 @@ class ProductionPipelineOrchestrator:
                 registered = reg.get(request_sha256)
                 if registered is None:
                     return None
-                require(self._assumption_grant_matches(registered), "A10_OWNER_ASSUMPTION_SCOPE")
-                return self._read_owner_assumption(db, request_sha256, registered)
+                if registered["schema_version"] != _DIRECT_RESEARCH_REGISTERED and self._grant().job_id != _ASSUMPTION_REAL_JOB:
+                    return None
+                body = self._read_owner_assumption(db, request_sha256, registered)
+                if body is not None or self._grant().job_id == _ASSUMPTION_REAL_JOB:
+                    require(self._assumption_grant_matches(registered), "A10_OWNER_ASSUMPTION_SCOPE")
+                return body
         except OrchestrationError as exc:
             if str(exc) == "JOURNAL_ABSENT":
                 return None
@@ -658,7 +690,8 @@ class ProductionPipelineOrchestrator:
             output_sha256=body["brief_sha256"],
             idempotency_key=digest({"handoff": handoff.to_dict(), "consumer": consumer, "output": body["brief_sha256"]}),
             local_handoff=handoff, provenance=Provenance(
-                actor_ref=_OWNER_ASSUMPTION_ACTOR, source_ref=reference,
+                actor_ref=(_DIRECT_OWNER_ASSUMPTION_ACTOR if body["schema_version"] == _DIRECT_OWNER_ASSUMPTION
+                           else _OWNER_ASSUMPTION_ACTOR), source_ref=reference,
                 source_sha256=source_digest, evidence_type="HUMAN_SUPPLIED",
             ),
             authorization=RouteAuthorization(
@@ -723,6 +756,44 @@ class ProductionPipelineOrchestrator:
                 self._journal(db, key, completed.schema_version, completed.to_dict())
             revalidate()
             return completed, existing
+
+    def select_direct_owner_assumption(self, request_sha256: str, *, product: str):
+        """Trusted SOURCE_ONLY_LOCAL caller must bind actual Human approval in its grant.
+
+        A direct registration must be fresh, with no accepted M00 or downstream
+        occupancy. This deterministic intake never asserts a research receipt,
+        native authority or provider permission.
+        """
+        grant = self._grant()
+        require(grant.route_id == "a10-m05-to-a03", "A10_DIRECT_ASSUMPTION_SCOPE")
+        with self._database() as db:
+            registered, accepted = self._validate_a10_research_journal_rows(db)
+            reg = registered.get(request_sha256)
+            require(reg is not None and self._assumption_grant_matches(reg)
+                    and request_sha256 not in accepted, "A10_DIRECT_ASSUMPTION_SCOPE")
+            job_dir = local_path(local_path(reg["a10_state_dir"]) / reg["job_id"])
+            req_path = local_path(job_dir / "research_request.json")
+            require(all(not local_path(job_dir / name).exists() for name in
+                        ("research_response.json", "research_receipt.json", "job.json")),
+                    "A10_DIRECT_ASSUMPTION_M00_OCCUPIED")
+            require(read_local(req_path, limit=256 * 1024 + 16) == artifact_bytes(reg["request"]) + b"\n",
+                    "A10_RESEARCH_REQUEST_TAMPERED")
+            body = _direct_owner_assumption_body(reg, product=product)
+            completed = self._assumption_completed(body)
+            key, slot = completed.spec.idempotency_key, self._base_slot(grant)
+            rows = db.execute("SELECT * FROM outbox WHERE slot=? OR key=?", (slot, key)).fetchall()
+            previous = self._read_owner_assumption(db, request_sha256, reg)
+            if previous is None:
+                require(not rows, "A10_OWNER_ASSUMPTION_DOWNSTREAM_OCCUPIED")
+                self._journal(db, request_sha256, _DIRECT_OWNER_ASSUMPTION, body)
+                db.execute("INSERT INTO outbox(key,slot,completed,state) VALUES (?,?,?,'PENDING')",
+                           (key, slot, canonical_bytes(completed.to_dict()).decode("utf-8")))
+                self._journal(db, key, completed.schema_version, completed.to_dict())
+            else:
+                require(previous == body and len(rows) == 1 and rows[0]["key"] == key
+                        and rows[0]["slot"] == slot and json.loads(rows[0]["completed"]) == completed.to_dict(),
+                        "A10_OWNER_ASSUMPTION_CONFLICT")
+        return self._dispatch_local(key, _direct_assumption=True)
 
     def _assumption_grant_matches(self, registration: dict) -> bool:
         grant = self._grant()
@@ -1369,7 +1440,7 @@ class ProductionPipelineOrchestrator:
                     and spec.authorization.scope == "SOURCE_ONLY_LOCAL", "ROUTE_NOT_AUTHORIZED")
             if spec.stage_id == _OWNER_ASSUMPTION_STAGE:
                 require(spec.route_id == "a03-creative-brief"
-                        and spec.provenance.actor_ref == _OWNER_ASSUMPTION_ACTOR,
+                        and spec.provenance.actor_ref in (_OWNER_ASSUMPTION_ACTOR, _DIRECT_OWNER_ASSUMPTION_ACTOR),
                         "A10_OWNER_ASSUMPTION_SCOPE")
                 self._verified_assumption_source(completed)
                 return
@@ -1938,13 +2009,18 @@ class ProductionPipelineOrchestrator:
         require(callable(revalidate), "A10_OWNER_ASSUMPTION_AUTHORITY")
         return self._dispatch_local(key, _assumption_scope=(approval_sha256, native_run_sha256, revalidate))
 
-    def _dispatch_local(self, key: str, *, _assumption_scope=None) -> DispatchResult:
+    def _dispatch_local(self, key: str, *, _assumption_scope=None, _direct_assumption=False) -> DispatchResult:
         self._grant()
         def reprove_assumption(completed):
             if completed.spec.stage_id != _OWNER_ASSUMPTION_STAGE:
-                require(_assumption_scope is None, "A10_OWNER_ASSUMPTION_AUTHORITY")
+                require(_assumption_scope is None and not _direct_assumption, "A10_OWNER_ASSUMPTION_AUTHORITY")
                 return
-            require(_assumption_scope is not None, "A10_OWNER_ASSUMPTION_AUTHORITY")
+            if completed.spec.provenance.actor_ref == _DIRECT_OWNER_ASSUMPTION_ACTOR:
+                require(_direct_assumption and _assumption_scope is None
+                        and self._verified_assumption_source(completed)["schema_version"] == _DIRECT_OWNER_ASSUMPTION,
+                        "A10_OWNER_ASSUMPTION_AUTHORITY")
+                return
+            require(not _direct_assumption and _assumption_scope is not None, "A10_OWNER_ASSUMPTION_AUTHORITY")
             approval, native_run, revalidate = _assumption_scope
             original = self._verified_assumption_source(completed)
             require((original["approval_sha256"], original["native_run_sha256"]) == (approval, native_run),
@@ -2115,7 +2191,7 @@ class ProductionPipelineOrchestrator:
                 keys = [row[0] for row in db.execute(
                     "SELECT key FROM outbox WHERE slot LIKE ? ORDER BY rowid", (base_slot + ":%",),
                 )]
-            elif grant.route_id == "a10-m05-to-a03" and grant.job_id == _ASSUMPTION_REAL_JOB:
+            elif grant.route_id == "a10-m05-to-a03":
                 keys = []
                 for row in db.execute("SELECT key,completed FROM outbox WHERE slot=?", (base_slot,)):
                     completed = ProductionStageCompleted.from_dict(json.loads(row["completed"]))
@@ -4398,9 +4474,10 @@ class ProductionPipelineOrchestrator:
             registered, accepted = self._validate_a10_research_journal_rows(db)
             require(registered.get(request_sha256) == reg, "A10_RESEARCH_REQUEST_NOT_FOUND")
 
-            assumption = (self._read_owner_assumption(db, request_sha256, reg)
-                          if grant.job_id == _ASSUMPTION_REAL_JOB else None)
+            assumption = self._read_owner_assumption(db, request_sha256, reg)
             if assumption is not None:
+                require(assumption["schema_version"] != _DIRECT_OWNER_ASSUMPTION,
+                        "A10_OWNER_ASSUMPTION_ALREADY_SELECTED")
                 from base64 import b64encode
 
                 kind = "A10LateResearchObservedOnly.v1"
