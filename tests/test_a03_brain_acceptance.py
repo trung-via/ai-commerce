@@ -843,3 +843,54 @@ def test_direct_owner_assumption_fresh_no_m00_native_or_factual_claim(tmp_path, 
     with pytest.raises(OrchestrationError, match="A10_OWNER_ASSUMPTION_ALREADY_SELECTED"):
         owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
     assert owner.inspect_a10_research(key) is None
+
+    # Continue the same committed assumption through the real local FFmpeg preview
+    # and offline A08 handoff; only the scene images and upstream response are fixtures.
+    from ai_commerce.e2e.a03_package_bridge import run_package, verify_package, E01Error
+    from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
+    from test_a06_e01 import png
+    import json
+
+    store = CreativeSidecarStore(CreativeStore(root / "creative"))
+    package = store._path("brain-production-packages", result.package_sha256)
+    raw = package.read_bytes()
+    package_body = json.loads(raw)
+    assert package_body["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert package_body["native_transport"] == "NOT_VERIFIED" and package_body["evidence_refs"] == []
+    assets = {}
+    for i, scene in enumerate(package_body["spec"]["scenes"]):
+        path = tmp_path / f"assumption-preview-{i}.png"
+        path.write_bytes(png(11 + i * 40))
+        assets[scene["scene_id"]] = {"path": str(path), "asset_origin": "SYNTHETIC_FIXTURE"}
+    out = tmp_path / "local-preview"
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        run_package(package, assets, out, width=64, height=96, silence=False)
+    assert not out.exists()
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        run_package(package, assets, out, width=64, height=96, silence=False,
+                    direct_owner=wrong, direct_a10_request_sha256=key)
+    assert not out.exists()
+    preview = run_package(package, assets, out, width=64, height=96, silence=False,
+                          direct_owner=owner, direct_a10_request_sha256=key)
+    assert preview["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert preview["direct_readiness_sha256"] == sha256_bytes(canonical_bytes(readiness))
+    assert preview["provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
+    assert preview["ffprobe_full_decode"] is True and preview["audio_mode"] == "NO_AUDIO_TRACK"
+    assert preview["generation_performed"] is preview["native_witness_reverified"] is False
+    assert preview["factual_status"] == "UNVERIFIED" and preview["rights_status"] == "UNKNOWN"
+    assert preview == verify_package(out, direct_owner=owner)
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        verify_package(out)
+    exported = tmp_path / "offline-export"
+    distribution = export_a03_package(out, exported, channel="tiktok", direct_owner=owner)
+    assert distribution["selection_provenance"] == "OWNER_ASSUMPTION"
+    assert distribution["publication_status"] == "NOT_ATTEMPTED"
+    assert distribution["generation_performed"] is False and distribution["capability"]["decision"] == "UNKNOWN"
+    assert inspect_a03_package(exported, source=out, direct_owner=owner) == distribution
+    assert inspect_a03_package(exported)["inspection"]["scope"] == "BYTE_INTEGRITY_ONLY"
+    assert owner.inspect_a10_research(key) is None
+    assert owner.resume_local() == ()
+    package.write_bytes(raw + b" ")
+    with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
+        verify_package(out, direct_owner=owner)
