@@ -37,7 +37,27 @@ CLAIMS = {"factual_status": "UNVERIFIED", "rights_status": "UNKNOWN", "voice_con
           "native_witness_reverified": False, "publication_status": "NOT_ATTEMPTED"}
 
 
-def _text_files(platform, surface, account, selection):
+def _provider_disclosure(manifest):
+    providers = []
+    for asset in manifest["assets"]:
+        proof = asset.get("provider_proof")
+        if asset["asset_origin"] == "PROVIDER_GENERATED":
+            _require(type(proof) is dict and proof.get("provider") == "google_flow"
+                     and proof.get("watermark_visible") is True
+                     and proof.get("product_evidence") == "NOT_ESTABLISHED"
+                     and proof.get("rights_status") == "UNKNOWN", "A03_PROVIDER_DISCLOSURE_INVALID")
+            providers.append({"scene_id": asset["scene_id"], "asset_origin": "PROVIDER_GENERATED",
+                              "receipt_sha256": proof["receipt_sha256"],
+                              "model": proof["model"], "watermark_visible": True})
+        else:
+            _require(proof is None, "A03_PROVIDER_ORIGIN_RELABELED")
+    return ({"ai_generated_visuals": True, "provider": "google_flow",
+             "watermark_visible": True, "rights_status": "UNKNOWN",
+             "product_evidence": "NOT_ESTABLISHED", "scenes": providers,
+             "publication_authority": "NONE"} if providers else None)
+
+
+def _text_files(platform, surface, account, selection, manifest):
     instruction = _instructions(platform, surface, account) + (
         "\n## Preview limitations\n"
         f"Selection provenance: {selection or 'UNKNOWN'}.\n"
@@ -46,6 +66,13 @@ def _text_files(platform, surface, account, selection):
         "Review e01/bq02a_preflight.json and any subtitles.srt. No posting, product claims, "
         "provider eligibility or release authority is established by this bundle.\n"
     )
+    disclosure = _provider_disclosure(manifest)
+    if disclosure is not None:
+        instruction += ("\n## AI-generated visual disclosure checklist\n"
+                        "- [ ] Disclose AI-generated Google Flow visuals (visible AI watermark).\n"
+                        "- [ ] Review current platform AI-label rules and rights/consent before any use.\n"
+                        "- [ ] Keep original receipt references and do not present as verified product footage.\n"
+                        "- [ ] Manual review only; no permission to post is supplied.\n")
     return {"title.txt": TITLE.encode(), "caption.txt": CAPTION.encode(), "hashtags.txt": b"\n",
             "publish-instructions.md": instruction.encode()}
 
@@ -81,7 +108,7 @@ def _payload(channel, account, capability, manifest, manifest_raw, package_raw, 
             "video_sha256": manifest["output_sha256"], "subtitles_sha256": manifest.get("srt_source_sha256"),
             "qa_sha256": sha256_bytes(qa_raw), "audio_origin": manifest.get("audio_origin"),
             "subtitle_origin": manifest.get("subtitle_origin"), "speech_sync": manifest.get("speech_sync", "NOT_ESTABLISHED"),
-            "title": TITLE, "caption": CAPTION, "hashtags": [], "product_ref": None, "disclosure": None,
+            "title": TITLE, "caption": CAPTION, "hashtags": [], "product_ref": None, "disclosure": _provider_disclosure(manifest),
             "capability": capability, "files": file_hashes, **CLAIMS}
 
 
@@ -142,7 +169,7 @@ def _inspect(root, *, source=None, direct_owner=None):
     file_hashes = {PACKAGE: sha256_bytes(package_raw), MANIFEST: sha256_bytes(manifest_raw), QA: sha256_bytes(qa_raw)}
     if brief_raw is not None:
         file_hashes[BRIEF] = sha256_bytes(brief_raw)
-    expected_files = _text_files(platform, surface, account, manifest["selection_provenance"])
+    expected_files = _text_files(platform, surface, account, manifest["selection_provenance"], manifest)
     for name, data in expected_files.items():
         _require(_snapshot(root, name) == data, "A03_PREVIEW_METADATA_MISMATCH:" + name)
         file_hashes[name] = sha256_bytes(data)
@@ -201,7 +228,7 @@ def export_a03_package(source, output, *, channel, account=DEFAULT_ACCOUNT, brie
         qa_raw = canonical_bytes(package_preflight_advisory(_canonical(package_raw), manifest,
                                           source_brief=_canonical(brief_raw) if brief_raw is not None else None))
         capability = _capability(channel, account_ref)
-        files_bytes = _text_files(platform, surface, account_ref, manifest["selection_provenance"])
+        files_bytes = _text_files(platform, surface, account_ref, manifest["selection_provenance"], manifest)
         files_bytes.update({PACKAGE: package_raw, MANIFEST: manifest_raw, QA: qa_raw})
         if brief_raw is not None:
             files_bytes[BRIEF] = brief_raw
