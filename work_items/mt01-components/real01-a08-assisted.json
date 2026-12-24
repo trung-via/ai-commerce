@@ -1,0 +1,34 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "real01-a08-assisted",
+  "sources": [
+    "src/ai_commerce/distribution/a03_assisted.py"
+  ],
+  "tests": [
+    "tests/test_a08_a03_distribution.py"
+  ],
+  "acs": [
+    "REAL01.package-bound-preflight-advisory",
+    "REAL01.a08-manual-export-readback",
+    "REAL01.a08-no-provider-effect"
+  ],
+  "consumers": [
+    "src/ai_commerce/cli.py",
+    "src/ai_commerce/distribution/assisted_cli.py",
+    "src/ai_commerce/distribution/receipt.py",
+    "src/ai_commerce/distribution/assisted.py",
+    "src/ai_commerce/distribution/model.py",
+    "src/ai_commerce/distribution/evaluator.py",
+    "src/ai_commerce/distribution/registry.py",
+    "src/ai_commerce/e2e/a03_package_bridge.py",
+    "src/ai_commerce/e2e/package_audio.py",
+    "src/ai_commerce/creative_quality/behavioral.py",
+    "src/ai_commerce/creative_quality/causality.py",
+    "src/ai_commerce/creative/briefs.py",
+    "src/ai_commerce/creative/models.py",
+    "src/ai_commerce/media/files.py",
+    "src/ai_commerce/core/provenance.py",
+    "src/ai_commerce/creative_quality/critic.py"
+  ],
+  "contracts": []
+}

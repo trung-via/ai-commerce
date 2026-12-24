@@ -82,7 +82,19 @@ class PublicationJournal:
         return db
 
     def create(self, package_dir: str | Path, *, idempotency_key: str) -> dict[str, Any]:
-        pkg = inspect_package(package_dir)
+        try:
+            pkg = inspect_package(package_dir)  # legacy path unchanged
+        except DistributionError as legacy_error:
+            from .a03_assisted import SCHEMA, _snapshot, inspect_a03_package
+            from ai_commerce.media.base import MediaProviderError
+            from ai_commerce.operations.errors import MediaOperationError
+            try:
+                marker = strict_json(_snapshot(Path(package_dir), "package.json"))
+            except (OSError, ValueError, TypeError, MediaProviderError, MediaOperationError):
+                raise legacy_error
+            if not isinstance(marker, dict) or marker.get("schema_version") != SCHEMA:
+                raise legacy_error
+            pkg = inspect_a03_package(package_dir)
         _require(isinstance(idempotency_key, str) and 1 <= len(idempotency_key) <= 200,
                  "INVALID_IDEMPOTENCY_KEY")
         digest = pkg["package_sha256"]

@@ -296,3 +296,110 @@ def preflight_critique(plan, *, plan_digest, direction=None, direction_digest=No
         direction = direction.to_dict()
     data = _direction(direction, direction_digest, valid)
     return BQ02aPreflightCritique.from_dict(_payload(valid, data, direction_digest, [] if caller_notes is None else caller_notes))
+
+
+def package_preflight_advisory(package, manifest, *, source_brief=None):
+    """Derive a bounded, simulated-only Q2 review from verified package snapshots.
+
+    Caller verifies actual source custody/full decode. This pure function checks
+    exact snapshot binding; it cannot prove native invocation, observed behavior,
+    creative quality, voice consent or publication authority.
+    """
+    from fractions import Fraction
+    from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
+    from ai_commerce.creative.briefs import brief_digest, intake_brief
+    from ai_commerce.creative.models import ProductionPackageSpec
+
+    def need(ok, reason):
+        if not ok:
+            raise Error(reason)
+
+    need(manifest.get("schema_version") == "E01PackageManifest.v1"
+         and manifest.get("state") == "DELIVERED"
+         and manifest.get("package_sha256") == sha256_bytes(canonical_bytes(package))
+         and manifest.get("request_sha256") == package.get("request_sha256")
+         and manifest.get("selection_provenance") == package.get("selection_provenance")
+         and manifest.get("record_sha256") == sha256_bytes(canonical_bytes(
+             {k: v for k, v in manifest.items() if k != "record_sha256"})), "package advisory source binding")
+    need(all(manifest.get(k) == v for k, v in {
+        "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN", "publication_status": "NOT_ATTEMPTED",
+        "generation_performed": False, "realization_claim": False, "native_witness_reverified": False,
+    }.items()) and package.get("media") == "NOT_GENERATED" and package.get("media_qa") == "UNVERIFIED"
+         and package.get("factual_status", "UNVERIFIED") == "UNVERIFIED"
+         and package.get("rights_status", "UNKNOWN") == "UNKNOWN", "package advisory premature claim")
+    owner = package.get("schema") == "A03OwnerDirectPackage.v1"
+    need(owner or package.get("schema_version") == "A03BrainProductionPackage.v1", "package advisory schema")
+    need(manifest.get("provenance_mode") == ("OWNER_DIRECT_IMPORT" if owner else "BRAIN_WITNESSED")
+         and manifest.get("brain_receipt_validation") == ("NOT_APPLICABLE" if owner else "EXISTING_RECEIPT_ID_AND_PACKAGE_BINDING_ONLY")
+         and manifest.get("selection_provenance") in (None, "OWNER_ASSUMPTION")
+         and (manifest.get("selection_provenance") != "OWNER_ASSUMPTION" or package.get("evidence_refs") == []),
+         "package advisory provenance mismatch")
+    if owner:
+        need(package.get("provenance") == "OWNER_DIRECT_IMPORT" and package.get("native_transport") == "NOT_VERIFIED"
+             and package.get("a04_invoked") is False and package.get("skill_invocation_proof") == "UNVERIFIED"
+             and package.get("model") == package.get("effort") == "UNKNOWN", "package advisory owner provenance mismatch")
+    else:
+        need(package.get("a04_readiness") == "UNVERIFIED", "package advisory brain readiness mismatch")
+    need(all(manifest.get(k) is False for k in ("generation_performed", "realization_claim", "native_witness_reverified")),
+         "package advisory premature effect")
+    spec = ProductionPackageSpec.from_dict(package["production_spec" if owner else "spec"])
+    pin = package["selection" if owner else "selected_pin"]
+    source_digest = pin["source_brief_digest"]
+    native = None
+    derivative_state = "SOURCE_BRIEF_NOT_SUPPLIED"
+    if source_brief is not None:
+        brief = intake_brief(source_brief)
+        need(brief == source_brief and brief_digest(brief) == source_digest
+             and brief["brief_id"] == pin["brief_id"], "package advisory original brief mismatch")
+        hypotheses = package.get("hypotheses", [])
+        derivative_state = "PACKAGE_HYPOTHESES_NOT_AVAILABLE"
+        if hypotheses:
+            # Actual source hypothesis text stays a hypothesis, never an observed outcome.
+            source_hypotheses = [{"id": f"h{i+1}", "statement": h,
+                                  "assumptions": ["Derived package hypothesis; audience outcome not observed."],
+                                  "counterexamples": ["Audience response may differ; no outcome evidence supplied."],
+                                  "source_refs": [behavioral.A03_INTAKE_REF], "truth": "HYPOTHESIS"}
+                                 for i, h in enumerate(hypotheses)]
+            draft = behavioral.build_behavioral_brief(brief, source_brief_digest=source_digest,
+                                                       hypotheses=source_hypotheses, provenance="UNKNOWN")
+            timeline = manifest["scene_timeline"]
+            need(len(timeline) == len(spec.scenes), "package advisory timeline mismatch")
+            shots = []
+            elapsed = Fraction(0)
+            for i, (scene, entry) in enumerate(zip(spec.scenes, timeline)):
+                span = Fraction(str(scene.duration_seconds)) * 1000
+                need(entry["scene_id"] == scene.scene_id and entry["order"] == scene.order
+                     and Fraction(str(entry["duration_seconds"])) * 1000 == span
+                     and elapsed.denominator == span.denominator == 1, "package advisory timeline mismatch")
+                description = f"Requested only: {scene.state_s0} / {scene.action} / {scene.state_s1}"
+                # Position/motion and actual identity are not established by still images or a plan.
+                objects = [{"object_id": ref, "identity": "UNKNOWN", "position_in": "UNKNOWN",
+                            "position_out": "UNKNOWN", "motion_in": "UNKNOWN", "motion_out": "UNKNOWN"}
+                           for ref in scene.identity_refs]
+                shots.append({"id": scene.scene_id, "order": i, "start_ms": int(elapsed),
+                              "end_ms": int(elapsed + span), "description": description,
+                              "objects": objects, "constraints": []})
+                elapsed += span
+            # The source transition list declares editorial order, not causal edges.
+            # STYLIZED is the derived still-preview form, not a real-world motion claim.
+            plan = causality.build_causal_plan(draft, behavioral_brief_digest=draft.digest,
+                 shots=shots, edges=[], visual_form="STYLIZED", physics_intent="UNKNOWN")
+            native = preflight_critique(plan, plan_digest=plan.digest).to_dict()
+            derivative_state = "DERIVED_SIMULATED_ONLY"
+    items = [{"id": "facts", "dimension": "claim_rights", "severity": "P2", "uncertainty": "BLOCKING_UNKNOWN",
+              "assertion": "Factual claims and rights remain UNVERIFIED / UNKNOWN."},
+             {"id": "continuity", "dimension": "temporal", "severity": "P2", "uncertainty": "BLOCKING_UNKNOWN",
+              "assertion": "Planned timing is not measured physical or identity continuity."},
+             {"id": "voice", "dimension": "audio", "severity": "P2", "uncertainty": "BLOCKING_UNKNOWN",
+              "assertion": "Voice consent, speech and naturalness are not established."}]
+    record = {"schema_version": "BQ02aPackageAdvisory.v1", "scope": "OFFLINE_MANUAL_REVIEW_ONLY",
+              "source_package_sha256": manifest["package_sha256"],
+              "source_manifest_sha256": sha256_bytes(canonical_bytes(manifest)),
+              "source_brief_sha256": source_digest, "original_causal_plan": "NOT_SUPPLIED",
+              "derived_plan_state": derivative_state, "derived_native_critique": native,
+              "technical_media_state": "SOURCE_FULL_DECODE_REPORTED_AT_EXPORT_NOT_AUTHENTICATION",
+              "continuity": "NOT_MEASURED", "voice": "NOT_ESTABLISHED",
+              "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN",
+              "items": items, "status": _plan_status(items), "release_authorization": "NONE",
+              "authority": AUTHORITY}
+    return {**record, "record_sha256": sha256_bytes(canonical_bytes(record))}

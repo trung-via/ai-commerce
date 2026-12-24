@@ -723,7 +723,13 @@ def test_registered_owner_minimum_closure_uses_real_readonly_consumers():
     assert manifest["contracts"] == [] and manifest["acs"] == work["acceptance"]
     assert work["verification_profile"] == "mt01-component-onboarding"
     assert work["allowed_paths"] == ADDITIONS and work["source_sha"] == BASE
-    assert selected["selected_groups"] == ["a03", "a13", "bq-01a", "bq-01b", "bq-02a"]
+    # M7 adds a real A08 package adapter consuming critic.py. The protected
+    # historical base still selected its original five groups; current source
+    # also requires A08 and its two existing downstream consumer owners.
+    assert selected["selected_groups"] == ["a03", "a08", "a13", "a17-2", "a17-3", "bq-01a", "bq-01b", "bq-02a"]
+    assert {"tests/test_a08_distribution.py", "tests/test_a17_direct_post_adapter.py",
+            "tests/test_a17_multichannel.py", "tests/test_bq_01a_brief_causality.py",
+            "tests/test_bq_01b_voice_acoustics.py", "tests/test_bq_02a_critic_t1.py"} <= set(selected["impact_v21"]["selected_tests"])
     assert not selected["impact_v21"]["missing_mapping"] and not selected["unknown_consumers"]
     assert not selected["unknown_acs"] and not selected["unknown_tests"] and not selected["fallback"]
     assert "ONBOARD_CONSUMER_OWNER_CLOSURE" in selected["reason_codes"]
