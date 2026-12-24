@@ -1,0 +1,32 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "real01-package-bridge",
+  "sources": [
+    "src/ai_commerce/e2e/a03_package_bridge.py"
+  ],
+  "tests": [
+    "tests/test_a06_a03_package_bridge.py"
+  ],
+  "acs": [
+    "REAL01.package-offline-mp4",
+    "REAL01.package-provenance-no-fake-effects",
+    "REAL01.package-full-decode-readback"
+  ],
+  "consumers": [
+    "src/ai_commerce/cli.py",
+    "src/ai_commerce/creative/models.py",
+    "src/ai_commerce/media/generation.py",
+    "src/ai_commerce/media/files.py",
+    "src/ai_commerce/operations/runner.py",
+    "src/ai_commerce/operations/registry.py",
+    "src/ai_commerce/bridge/link.py",
+    "src/ai_commerce/bridge/store.py",
+    "src/ai_commerce/bridge/render_plan.py",
+    "src/ai_commerce/composition/authoring.py",
+    "src/ai_commerce/composition/models.py",
+    "src/ai_commerce/composition/store.py",
+    "src/ai_commerce/render/renderer.py",
+    "src/ai_commerce/render/verify.py"
+  ],
+  "contracts": []
+}

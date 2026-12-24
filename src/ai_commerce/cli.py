@@ -149,6 +149,24 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--full-decode", action="store_true",
                              help="Explicit flag; A05 verifier always full-decodes")
 
+    package_run = e01_commands.add_parser("run-package", help="Render an exact A03 package from labeled local stills")
+    package_run.add_argument("--package", type=Path, required=True)
+    package_run.add_argument("--package-sha256", help="Expected original package file SHA256 (required without a detached receipt)")
+    package_run.add_argument("--owner-receipt", type=Path, help="Existing detached A03 owner validation receipt")
+    package_run.add_argument("--a04-receipt", type=Path, help="Detached receipt from an existing verified A04 consumer; no native reauthentication")
+    package_run.add_argument("--a04-handoff-receipt-id", help="Expected receipt ID from the existing verified A04 consumer (binding only)")
+    package_run.add_argument("--scene-assets", type=Path, required=True,
+                             help="JSON mapping scene ID to {path, asset_origin}")
+    package_run.add_argument("--output", type=Path, required=True)
+    package_run.add_argument("--width", type=int, default=1080)
+    package_run.add_argument("--height", type=int, default=1920)
+    package_run.add_argument("--fps", type=int, default=24)
+    package_run.add_argument("--silence", action=argparse.BooleanOptionalAction, default=True,
+                             help="Silent AAC track (default); no speech generation")
+    package_verify = e01_commands.add_parser("verify-package", help="Verify original package, custody and playable video.mp4")
+    package_verify.add_argument("--run", type=Path, required=True)
+    package_verify.add_argument("--full-decode", action="store_true", help="Full decode is always performed")
+
     channel = commands.add_parser("channel-capability", help="A07 offline capability registry; never publishes")
     channel_ops = channel.add_subparsers(dest="channel_operation", required=True)
     ch_validate = channel_ops.add_parser("validate", help="Validate a snapshot without importing")
@@ -427,6 +445,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                                  frames=args.frames, silence=args.silence)
             elif args.e01_command == "inspect":
                 result = e01_inspect(args.run)
+            elif args.e01_command == "run-package":
+                from ai_commerce.e2e.a03_package_bridge import run_package
+                result = run_package(args.package, args.scene_assets, args.output,
+                                     package_sha256=args.package_sha256, owner_receipt=args.owner_receipt,
+                                     a04_receipt=args.a04_receipt, a04_handoff_receipt_id=args.a04_handoff_receipt_id,
+                                     width=args.width, height=args.height, fps=args.fps, silence=args.silence)
+            elif args.e01_command == "verify-package":
+                from ai_commerce.e2e.a03_package_bridge import verify_package
+                result = verify_package(args.run)
             else:
                 result = e01_verify(args.run)
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
