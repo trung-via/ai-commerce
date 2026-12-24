@@ -163,6 +163,11 @@ def build_parser() -> argparse.ArgumentParser:
     package_run.add_argument("--fps", type=int, default=24)
     package_run.add_argument("--silence", action=argparse.BooleanOptionalAction, default=True,
                              help="Silent AAC track (default); no speech generation")
+    package_run.add_argument("--audio-wav", type=Path, help="Local PCM16 WAV only")
+    package_run.add_argument("--audio-origin", choices=("HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE"))
+    package_run.add_argument("--subtitles-srt", type=Path, help="Local SRT only")
+    package_run.add_argument("--subtitle-origin", choices=("HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE"))
+    package_run.add_argument("--subtitle-mode", choices=("sidecar", "burn"), default="sidecar")
     package_verify = e01_commands.add_parser("verify-package", help="Verify original package, custody and playable video.mp4")
     package_verify.add_argument("--run", type=Path, required=True)
     package_verify.add_argument("--full-decode", action="store_true", help="Full decode is always performed")
@@ -450,7 +455,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result = run_package(args.package, args.scene_assets, args.output,
                                      package_sha256=args.package_sha256, owner_receipt=args.owner_receipt,
                                      a04_receipt=args.a04_receipt, a04_handoff_receipt_id=args.a04_handoff_receipt_id,
-                                     width=args.width, height=args.height, fps=args.fps, silence=args.silence)
+                                     width=args.width, height=args.height, fps=args.fps, silence=args.silence,
+                                     audio_wav=args.audio_wav, audio_origin=args.audio_origin,
+                                     subtitles_srt=args.subtitles_srt, subtitle_mode=args.subtitle_mode,
+                                     subtitle_origin=args.subtitle_origin)
             elif args.e01_command == "verify-package":
                 from ai_commerce.e2e.a03_package_bridge import verify_package
                 result = verify_package(args.run)

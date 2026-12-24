@@ -22,14 +22,14 @@ class ToolRunner:
             raise ValueError("Tool timeout must be in (0, 3600] seconds")
         self.directory, self.timeout, self.diagnostics = directory, timeout, diagnostics
 
-    def run(self, argv: list[str], stage: str, *, strict_errors: bool = True) -> bytes:
+    def run(self, argv: list[str], stage: str, *, strict_errors: bool = True, cwd: Path | None = None) -> bytes:
         started = time.monotonic()
         code, timed_out, launch_error = None, False, None
         with tempfile.TemporaryFile(dir=self.directory) as out, tempfile.TemporaryFile(dir=self.directory) as err:
             try:
                 completed = subprocess.run(
                     argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                    shell=False, timeout=self.timeout, check=False,
+                    shell=False, timeout=self.timeout, check=False, cwd=cwd,
                 )
                 code = completed.returncode
             except subprocess.TimeoutExpired:

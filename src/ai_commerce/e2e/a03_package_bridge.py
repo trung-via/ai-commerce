@@ -21,6 +21,7 @@ from ai_commerce.operations import ArtifactRegistry, LocalMediaRunner
 from ai_commerce.operations.manifest import strict_json
 from ai_commerce.render import FFmpegRenderer, RenderPlan
 from ai_commerce.render.models import Canvas as RenderCanvas
+from . import package_audio as m6
 
 PACKAGE = "e01/source_package.json"
 REQUEST = "e01/package_request.json"
@@ -212,8 +213,8 @@ def _assets(mapping, timeline):
 
 
 def _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
-             owner_sha, brain_id, brain_sha):
-    return {"schema_version": "E01PackageRequest.v1",
+             owner_sha, brain_id, brain_sha, audio_binding=None):
+    value = {"schema_version": "E01PackageRequest.v1",
             "package_sha256": sha256_bytes(raw), "request_sha256": pkg["request_sha256"],
             "provenance_mode": mode, "selection_provenance": pkg.get("selection_provenance"),
             "owner_receipt_sha256": owner_sha, "a04_handoff_receipt_id": brain_id,
@@ -223,6 +224,11 @@ def _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
             "silence": silence, "audio_plan": spec.audio.to_dict(),
             "audio_mode": "SILENT_AAC" if silence else "NO_AUDIO_TRACK",
             "scene_timeline": timeline, "source_assets": source_assets, **CLAIMS}
+    if audio_binding is not None:
+        value["audio_binding"] = audio_binding
+        if not audio_binding["audio_clock_only"]:
+            value["audio_mode"] = "LOCAL_PCM_AAC"
+    return value
 
 
 def _render_evidence(renderer, job_id, plan):
@@ -233,8 +239,8 @@ def _render_evidence(renderer, job_id, plan):
     return record
 
 
-def _manifest(request, request_raw, assets, comp, comp_ref, render, renderer):
-    output = render["output"]
+def _manifest(request, request_raw, assets, comp, comp_ref, render, renderer, mux=None):
+    output = render["output"] if mux is None else mux["output"]
     value = {"schema_version": "E01PackageManifest.v1", "state": "DELIVERED",
              "package_sha256": request["package_sha256"],
              "request_sha256": request["request_sha256"],
@@ -252,11 +258,14 @@ def _manifest(request, request_raw, assets, comp, comp_ref, render, renderer):
              "video_ref": "video.mp4", "output_sha256": output["sha256"], "output_size_bytes": output["size_bytes"],
              "video_verification": output["verification"],
              **CLAIMS}
+    if "audio_binding" in request:
+        value.update(request["audio_binding"])
+        value["mux"] = mux
     return {**value, "record_sha256": sha256_bytes(canonical_bytes(value))}
 
 
-def _copy_output(root, source, identity):
-    dest = root / "video.mp4"
+def _copy_output(root, source, identity, *, filename="video.mp4"):
+    dest = root / filename
     with tempfile.NamedTemporaryFile(dir=root, prefix=".package-video-", delete=False) as stream:
         temp = Path(stream.name)
         try:
@@ -279,9 +288,22 @@ def _copy_output(root, source, identity):
         temp.unlink(missing_ok=True)
 
 
+def _mux_binding(audio, base, output):
+    body = {"schema_version": "E01LocalMuxReceipt.v1", "base_output_sha256": base["sha256"],
+            "audio_source_sha256": audio["audio_source_sha256"], "audio_clock_only": audio["audio_clock_only"],
+            "srt_source_sha256": audio["srt_source_sha256"], "subtitle_mode": audio["subtitle_mode"],
+            "output": output, "native_witness_reverified": False, "realization_claim": False}
+    return {**body, "record_sha256": sha256_bytes(canonical_bytes(body))}
+
+
+def _needs_mux(audio):
+    return audio is not None and (not audio["audio_clock_only"] or audio["subtitle_mode"] == "burn")
+
+
 def run_package(package_path, scene_assets, output, *, package_sha256=None, owner_receipt=None,
                 a04_receipt=None, a04_handoff_receipt_id=None, width=1080, height=1920,
-                fps=24, silence=True):
+                fps=24, silence=True, audio_wav=None, audio_origin=None, subtitles_srt=None,
+                subtitle_mode="sidecar", subtitle_origin=None):
     """Render only local stills; supply the detached receipt ID from an existing
     verified A04 consumer. Its package binding is checked, not native reauthentication.
     """
@@ -311,6 +333,13 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
         # Bind exact captured receipt bytes, not a second external read.
         _package(raw, expected=package_sha256, brain_path=registry.safe_path(ref),
                  brain_id=a04_handoff_receipt_id)
+    audio_binding = m6.capture(registry, timeline, fps,
+        wav=_local(audio_wav) if audio_wav is not None else None, audio_origin=audio_origin,
+        subtitle=_local(subtitles_srt) if subtitles_srt is not None else None,
+        subtitle_origin=subtitle_origin, subtitle_mode=subtitle_mode)
+    if audio_wav is not None:
+        # The supplied local source replaces, never mixes with, the default silence.
+        silence = False
     runner, bridge = LocalMediaRunner(registry), BridgeStore(registry)
     refs, assets, source_assets = [], [], []
     for scene, (path, mime, origin, digest, size) in zip(timeline, sources):
@@ -333,7 +362,7 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
                        "link_ref": bridge.save(link), "link_id": link.link_id})
     request = _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
                        sha256_bytes(owner_raw) if owner_raw else None, a04_handoff_receipt_id,
-                       sha256_bytes(brain_raw) if brain_raw else None)
+                       sha256_bytes(brain_raw) if brain_raw else None, audio_binding)
     request_raw = canonical_bytes(request)
     registry.put_immutable(REQUEST, request_raw)
     comp = compose_images(spec.narrative_intention, [(ref, s["duration_frames"]) for ref, s in zip(refs, timeline)],
@@ -346,8 +375,19 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     rendered = renderer.render(plan).to_dict()
     _require(rendered["state"] == "SUCCEEDED", "PACKAGE_RENDER_FAILED")
     render = _render_evidence(renderer, rendered["job_id"], plan)
-    manifest = _manifest(request, request_raw, assets, comp, comp_ref, render, renderer)
-    _copy_output(root, registry.safe_path(render["output"]["ref"]),
+    mux = None
+    delivered = render["output"]
+    if _needs_mux(audio_binding):
+        delivered = renderer.mux_local(plan, delivered,
+            wav=None if audio_binding["audio_clock_only"] else (m6.WAV, audio_binding["audio_source_sha256"]),
+            burn_srt=(m6.SRT, audio_binding["srt_source_sha256"]) if audio_binding["subtitle_mode"] == "burn" else None)
+        mux = _mux_binding(audio_binding, render["output"], delivered)
+        registry.put_immutable("e01/mux_receipt.json", canonical_bytes(mux))
+    if audio_binding is not None and audio_binding["srt_source_sha256"] is not None:
+        caption = registry.safe_path(m6.SRT)
+        _copy_output(root, caption, hash_file(caption), filename="subtitles.srt")
+    manifest = _manifest(request, request_raw, assets, comp, comp_ref, render, renderer, mux)
+    _copy_output(root, registry.safe_path(delivered["ref"]),
                  (manifest["output_sha256"], manifest["output_size_bytes"]))
     registry.put_immutable(MANIFEST, canonical_bytes(manifest))
     return verify_package(root)
@@ -401,8 +441,10 @@ def verify_package(output):
                        "manifest_ref": ref, "manifest_sha256": record["record_sha256"],
                        "link_ref": a["link_ref"], "link_id": link.link_id})
         refs.append(MediaReference.from_manifest(record))
+    audio_binding = m6.reopen(registry, timeline, canvas.fps, request["audio_binding"]) if "audio_binding" in request else None
+    _require(audio_binding is None or audio_binding["audio_clock_only"] or not silence, "M6_AUDIO_BASE_MISMATCH")
     expected_request = _request(raw, pkg, spec, mode, canvas, silence, timeline,
-                                source_assets, owner_sha, brain_id, brain_sha)
+                                source_assets, owner_sha, brain_id, brain_sha, audio_binding)
     _require(canonical_bytes(expected_request) == request_raw, "PACKAGE_REQUEST_MISMATCH")
     store = CompositionStore(registry.root)
     comp = store.load(manifest["composition"]["id"], manifest["composition"]["revision"])
@@ -413,7 +455,16 @@ def verify_package(output):
     plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref)
     renderer = FFmpegRenderer(registry)
     render = _render_evidence(renderer, manifest["render"]["job_id"], plan)
-    expected_manifest = _manifest(request, request_raw, assets, comp, comp_ref, render, renderer)
+    mux = None
+    if _needs_mux(audio_binding):
+        supplied = _canonical(_read(registry.safe_path("e01/mux_receipt.json")))
+        verified = renderer.verify_local_mux(plan, supplied["output"],
+                                             expected_audio=not audio_binding["audio_clock_only"] or silence)
+        mux = _mux_binding(audio_binding, render["output"], verified)
+        _require(supplied == mux, "M6_MUX_RECEIPT_CHANGED")
+    if audio_binding is not None and audio_binding["srt_source_sha256"] is not None:
+        _require(hash_file(_local(root / "subtitles.srt"))[0] == audio_binding["srt_source_sha256"], "M6_SIDECAR_CHANGED")
+    expected_manifest = _manifest(request, request_raw, assets, comp, comp_ref, render, renderer, mux)
     _require(canonical_bytes(expected_manifest) == manifest_raw
              and _read(registry.safe_path(MANIFEST)) == manifest_raw
              and _read(registry.safe_path(REQUEST)) == request_raw
