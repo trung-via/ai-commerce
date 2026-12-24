@@ -60,11 +60,19 @@ class LocalMediaRunner:
                                   job_id=job_id, attempt=attempt)
 
     def import_file(self, request: MediaRequest, *, job_id: str | None = None,
-                    attempt: int = 1) -> AssetJobManifest:
-        """Explicit opt-in streaming import; original run()/providers stay V1."""
+                    attempt: int = 1, expected_sha256: str | None = None,
+                    expected_size_bytes: int | None = None) -> AssetJobManifest:
+        """Streaming import; optional input pins verify the actual captured bytes before any job write."""
         if not isinstance(request, MediaRequest) or request.mode != "import" or request.source_path is None:
             raise MediaValidationError("File import requires import mode and a local source")
+        if ((expected_sha256 is None) != (expected_size_bytes is None) or
+                (expected_sha256 is not None and (type(expected_sha256) is not str or len(expected_sha256) != 64
+                 or any(c not in "0123456789abcdef" for c in expected_sha256) or
+                 type(expected_size_bytes) is not int or expected_size_bytes <= 0))):
+            raise MediaValidationError("Invalid expected import identity")
         with self.registry.capture_file(request.source_path) as captured:
+            if expected_sha256 is not None and (captured.sha256, captured.size_bytes) != (expected_sha256, expected_size_bytes):
+                raise MediaValidationError("Captured import differs from expected source identity")
             validate_media_file(captured.path, request.mime_type)
             caps = MediaCapabilities("local-validated-file-import", "LOCAL_IMPORT",
                                      ("import",), tuple(SUPPORTED_MIME_KINDS))

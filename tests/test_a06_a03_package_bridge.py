@@ -12,7 +12,7 @@ from ai_commerce.creative.models import (
 )
 from ai_commerce.e2e.a03_package_bridge import run_package, verify_package, E01Error
 from ai_commerce.media.generation import accept_a03_brain_production_package
-from test_a03_brain_acceptance import staged
+from test_a03_brain_acceptance import staged, direct
 from test_a03_brain_aggregate import make
 from test_a06_e01 import png
 
@@ -68,6 +68,196 @@ def stills(root):
         path.write_bytes(png(i * 40))
         assets[f"s{i}"] = {"path": str(path), "asset_origin": "HUMAN_SUPPLIED" if i == 2 else "SYNTHETIC_FIXTURE"}
     return assets
+
+
+def flow_case(tmp_path, *, kind="SYNTHETIC_FIXTURE"):
+    from ai_commerce.creative.models import ConceptSelection
+    from ai_commerce.operations import ArtifactRegistry
+    package, owner, payload = make_owner(tmp_path)
+    image = tmp_path / "one-fixture.png"
+    image.write_bytes(png(20))
+    prompt = b"A fictional scene-preview fixture, not a generation."
+    capture = b"Synthetic observation metadata; no real browser or provider call."
+    observation = {"schema_version": "FlowImageObservationInput.v1", "observation_kind": kind,
+                   "provider_result_ref": "fixture-result-1", "package_sha256": sha256_bytes(package.read_bytes()),
+                   "owner_receipt_sha256": sha256_bytes(owner.read_bytes()), "request_sha256": payload["request_sha256"],
+                   "selection_id": ConceptSelection.from_dict(payload["selection"]).selection_id,
+                   "scene_id": "s1", "target_id": "v1", "prompt_sha256": sha256_bytes(prompt),
+                   "ui_capture_sha256": sha256_bytes(capture), "image_sha256": sha256_bytes(image.read_bytes()),
+                   "image_size_bytes": len(image.read_bytes()), "mime_type": "image/png"}
+    raw = canonical_bytes(observation)
+    registry = ArtifactRegistry(tmp_path / "custody")
+    return registry, dict(observation_sha256=sha256_bytes(raw), observation_raw=raw,
+                          package_raw=package.read_bytes(), owner_receipt_raw=owner.read_bytes(),
+                          prompt_raw=prompt, ui_capture_raw=capture, image_path=image)
+
+
+@pytest.mark.parametrize("kind", ["SYNTHETIC_FIXTURE", "REPORTED_UI_CAPTURE"])
+def test_flow_image_observation_local_only_readback(tmp_path, monkeypatch, kind):
+    from ai_commerce.e2e.a03_package_bridge import import_flow_image_observation, verify_flow_image_observation
+    from ai_commerce.operations import LocalMediaRunner
+    from ai_commerce.bridge import BridgeStore
+    from ai_commerce.render import FFmpegRenderer
+    from ai_commerce.operations.generation import GenerationJobRunner
+    import socket
+    def forbidden(*args, **kwargs):
+        pytest.fail("observation path performed a provider/render/network effect")
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(FFmpegRenderer, "render", forbidden)
+    monkeypatch.setattr(GenerationJobRunner, "submit", forbidden)
+    registry, args = flow_case(tmp_path, kind=kind)
+    receipt = import_flow_image_observation(registry, **args)
+    assert receipt["status"] == "LOCAL_IMPORT_VERIFIED"
+    assert receipt["provider_origin_claim"] == ("UNKNOWN" if kind == "SYNTHETIC_FIXTURE" else "FLOW_UI_REPORTED")
+    assert receipt["provider_attested"] is receipt["provider_generation_verified"] is False
+    assert receipt["observation_authenticity"] == "UNVERIFIED"
+    assert receipt["verification_scope"] == "LOCAL_MEDIA_CUSTODY_AND_REPORTED_EVIDENCE_BYTES_ONLY"
+    assert receipt["model"] == receipt["cost_status"] == receipt["rights_status"] == receipt["source_generation"] == "UNKNOWN"
+    assert receipt["generation_performed"] is receipt["realization_claim"] is receipt["a04_invoked"] is False
+    assert receipt["publication_status"] == "NOT_ATTEMPTED"
+    assert registry.safe_path(receipt["artifact_ref"]).read_bytes() == args["image_path"].read_bytes()
+    base = "flow-observations/" + args["observation_sha256"]
+    assert registry.read(base + "/prompt.txt") == args["prompt_raw"]
+    assert registry.read(base + "/ui-capture.bin") == args["ui_capture_raw"]
+    link = BridgeStore(registry).load(receipt["link_ref"])
+    assert link.prompt == args["prompt_raw"].decode("utf-8") and link.provenance_class == "LOCAL_IMPORT"
+    assert link.realization_claim is False and link.provider_request_ref is None
+    def tree():
+        return {p.relative_to(registry.root): p.read_bytes() for p in registry.root.rglob("*") if p.is_file()}
+    before = tree()
+    monkeypatch.setattr(LocalMediaRunner, "import_file", forbidden)
+    assert verify_flow_image_observation(registry, args["observation_sha256"]) == receipt
+    assert import_flow_image_observation(registry, **args) == receipt
+    assert tree() == before
+    from ai_commerce.operations.errors import ArtifactCorruptError
+    stored = registry.safe_path(receipt["artifact_ref"])
+    original = stored.read_bytes()
+    stored.write_bytes(original + b"x")
+    with pytest.raises(ArtifactCorruptError):
+        verify_flow_image_observation(registry, args["observation_sha256"])
+    stored.write_bytes(original)
+    changed = {**receipt, "provider_attested": True}
+    changed["record_sha256"] = sha256_bytes(canonical_bytes({k: v for k, v in changed.items() if k != "record_sha256"}))
+    registry.safe_path(base + "/receipt.json").write_bytes(canonical_bytes(changed))
+    with pytest.raises(E01Error, match="FLOW_RECEIPT_MISMATCH"):
+        verify_flow_image_observation(registry, args["observation_sha256"])
+    registry.safe_path(base + "/receipt.json").write_bytes(canonical_bytes(receipt))
+    registry.safe_path(base + "/ui-capture.bin").write_bytes(b"changed capture")
+    with pytest.raises(E01Error, match="FLOW_INPUT_PIN_MISMATCH"):
+        verify_flow_image_observation(registry, args["observation_sha256"])
+
+
+@pytest.mark.parametrize("field,value", [("selection_id", "selection:"+"0"*64), ("scene_id", "missing"),
+    ("target_id", "missing"), ("prompt_sha256", "0"*64), ("ui_capture_sha256", "0"*64),
+    ("image_sha256", "0"*64), ("image_size_bytes", True), ("provider_result_ref", "https://example.invalid/token"),
+    ("rights_status", "GRANTED"), ("provider_attested", True), ("observation_kind", "NATIVE_AUTHENTICATED")])
+def test_flow_image_observation_rejects_before_import(tmp_path, monkeypatch, field, value):
+    from ai_commerce.e2e.a03_package_bridge import import_flow_image_observation
+    from ai_commerce.operations import LocalMediaRunner
+    registry, args = flow_case(tmp_path)
+    observation = json.loads(args["observation_raw"])
+    observation[field] = value
+    args["observation_raw"] = canonical_bytes(observation)
+    args["observation_sha256"] = sha256_bytes(args["observation_raw"])
+    def forbidden(*a, **kw):
+        pytest.fail("invalid observation reached local import")
+    monkeypatch.setattr(LocalMediaRunner, "import_file", forbidden)
+    with pytest.raises(E01Error):
+        import_flow_image_observation(registry, **args)
+    assert not list(registry.root.rglob("*.json"))
+
+
+@pytest.mark.parametrize("problem", ["hardlink", "wrong_mime", "traversal"])
+def test_flow_image_source_guard(tmp_path, monkeypatch, problem):
+    import os
+    from ai_commerce.e2e.a03_package_bridge import import_flow_image_observation
+    from ai_commerce.media.base import MediaValidationError
+    from ai_commerce.operations import LocalMediaRunner
+    registry, args = flow_case(tmp_path)
+    if problem == "hardlink":
+        os.link(args["image_path"], tmp_path / "alias.png")
+    elif problem == "wrong_mime":
+        observation = json.loads(args["observation_raw"])
+        observation["mime_type"] = "image/webp"
+        args["observation_raw"] = canonical_bytes(observation)
+        args["observation_sha256"] = sha256_bytes(args["observation_raw"])
+    else:
+        args["image_path"] = tmp_path / "missing" / ".." / args["image_path"].name
+    def forbidden(*a, **kw):
+        pytest.fail("unsafe local file reached import")
+    monkeypatch.setattr(LocalMediaRunner, "import_file", forbidden)
+    with pytest.raises((E01Error, MediaValidationError)):
+        import_flow_image_observation(registry, **args)
+    assert not list(registry.root.rglob("*.json"))
+
+
+def test_flow_image_change_at_capture_no_wrong_commit_and_exact_recovery(tmp_path, monkeypatch):
+    from ai_commerce.e2e.a03_package_bridge import import_flow_image_observation, verify_flow_image_observation
+    from ai_commerce.operations import LocalMediaRunner
+    from ai_commerce.media.base import MediaValidationError
+    registry, args = flow_case(tmp_path)
+    original = args["image_path"].read_bytes()
+    replacement = png(90)
+    assert replacement != original and len(replacement) == len(original)
+    import_file = LocalMediaRunner.import_file
+    def swap_before_capture(self, request, **kwargs):
+        request.source_path.write_bytes(replacement)
+        return import_file(self, request, **kwargs)
+    monkeypatch.setattr(LocalMediaRunner, "import_file", swap_before_capture)
+    with pytest.raises(MediaValidationError, match="Captured import differs from expected source identity"):
+        import_flow_image_observation(registry, **args)
+    # Exact A evidence may be retained, but neither wrong B nor any job can be bound.
+    assert not (registry.root / "jobs").exists()
+    assert not (registry.root / "objects").exists()
+    assert not list(registry.root.rglob("receipt.json"))
+    args["image_path"].write_bytes(original)
+    monkeypatch.setattr(LocalMediaRunner, "import_file", import_file)
+    result = import_flow_image_observation(registry, **args)
+    assert registry.read(result["artifact_ref"]) == original
+    assert verify_flow_image_observation(registry, args["observation_sha256"]) == result
+
+
+def test_flow_image_direct_s3_requires_live_owner_readiness(direct, tmp_path, monkeypatch):
+    from ai_commerce.e2e.a03_package_bridge import import_flow_image_observation, verify_flow_image_observation
+    from ai_commerce.production_orchestration import a03_brain_acceptance as m
+    from ai_commerce.creative.models import ConceptSelection
+    from test_a03_brain_acceptance import _body, _transfer
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, _body(task)))
+    status, _, readiness = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED"
+    package = store._path("brain-production-packages", accepted.package_sha256).read_bytes()
+    pkg = json.loads(package)
+    root = tmp_path / "flow"
+    root.mkdir()
+    registry, args = flow_case(root)
+    observation = json.loads(args["observation_raw"])
+    observation.pop("owner_receipt_sha256")
+    target = next(t for t in pkg["spec"]["media_targets"] if t["media_kind"] in ("image", "video", "storyboard_frame"))
+    raw = canonical_bytes(readiness)
+    observation.update(package_sha256=accepted.package_sha256, request_sha256=pkg["request_sha256"],
+                       selection_id=ConceptSelection.from_dict(pkg["selected_pin"]).selection_id,
+                       scene_id=target["scene_refs"][0], target_id=target["target_id"],
+                       a10_request_sha256=key, direct_readiness_sha256=sha256_bytes(raw))
+    args.pop("owner_receipt_raw")
+    args.update(package_raw=package, direct_readiness_raw=raw, observation_raw=canonical_bytes(observation))
+    args["observation_sha256"] = sha256_bytes(args["observation_raw"])
+    with pytest.raises(E01Error, match="FLOW_DIRECT_READINESS_UNVERIFIED"):
+        import_flow_image_observation(registry, **args)
+    assert not list(registry.root.rglob("*.json"))
+    result = import_flow_image_observation(registry, **args, direct_owner=owner)
+    assert result["source_provenance_mode"] == "LOCAL_MARK_D_TRANSFER"
+    assert result["provider_attested"] is result["generation_performed"] is result["a04_invoked"] is False
+    assert result["rights_status"] == "UNKNOWN"
+    assert verify_flow_image_observation(registry, args["observation_sha256"], direct_owner=owner) == result
+    with pytest.raises(E01Error, match="FLOW_DIRECT_READINESS_UNVERIFIED"):
+        verify_flow_image_observation(registry, args["observation_sha256"])
+    # Detached readiness bytes cannot survive loss of the actual source proof.
+    pkg_path = store._path("brain-production-packages", accepted.package_sha256)
+    pkg_path.write_bytes(package + b" ")
+    with pytest.raises(E01Error, match="FLOW_DIRECT_READINESS_UNVERIFIED"):
+        verify_flow_image_observation(registry, args["observation_sha256"], direct_owner=owner)
 
 
 def test_owner_four_scene_video_cli_reopen_and_tampering(tmp_path, monkeypatch, capsys):
