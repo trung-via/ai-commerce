@@ -2097,6 +2097,16 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert cli_path in selected["affected_paths"]
     assert "tests/test_hov01_observability.py" in observability.tests
 
+    # The packaged REAL-01 M4/M6/M7 routes each declare this same affected
+    # CLI as a consumer. They are not unrelated generic CLI test fanout.
+    real01_cli_owners = {"real01-package-bridge", "real01-m6-audio-srt", "real01-a08-assisted"}
+    assert real01_cli_owners <= real_tree.persisted_names
+    for name in real01_cli_owners:
+        group = next(g for g in real_tree.groups if g.name == name)
+        assert cli_path in group.consumers
+        binding = next(e["binding"] for e in selected["groups"] if e["group"] == name)
+        assert set(group.tests) <= set(binding["argv"])
+
     # Training's protected admission reuses the same Supervisor runner.
     # The runner imports the bridge package, so both planners reach this
     # registered consumer without adding a direct Training-to-M05 edge.
@@ -2156,7 +2166,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         expected_v21 = {
             "a03", "a10", "cli", "observability", "production-orchestration",
             "training-native-admission", "wakehub-cdp-native", "wakehub-runtime",
-        } | production_consumers | runner_consumers
+        } | production_consumers | runner_consumers | real01_cli_owners
         if path == producer:
             # The orchestrator is used by creative/v2.py, A04's registered
             # contract. The opportunity initializer re-exports briefs.py.
@@ -2262,7 +2272,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert publication in next(g for g in groups if g.name == "training-publication").paths
     assert owner_local in next(g for g in groups if g.name == "training-objective-grader").consumers
     assert {publication, owner_local} <= set(selected["affected_paths"])
-    expected.update(runner_consumers | {"training-publication", "training-objective-grader"})
+    expected.update(runner_consumers | real01_cli_owners | {"training-publication", "training-objective-grader"})
     assert set(selected["selected_groups"]) == expected
     assert selected["reason_codes"] == []
     # Creative's production import and CLI smoke still reach the bridge
@@ -4090,7 +4100,10 @@ def test_pr_ci_real_a12_component_can_select_narrow_test_files(pr_ci_module, rea
     assert v21.mode == "AFFECTED"
     assert v21.reason_codes == ("SCOPED_CONSUMER_CLOSURE",)
     assert v21.missing_mapping == ()
-    expected_v21_groups = ("a12", "a13", "a14-e04", "a16", "b4-feed-readiness", "cli", "observability")
+    expected_v21_groups = (
+        "a12", "a13", "a14-e04", "a16", "b4-feed-readiness", "cli", "observability",
+        "real01-a08-assisted", "real01-m6-audio-srt", "real01-package-bridge",
+    )
     assert v21.selected_groups == expected_v21_groups
     by_name = {group.name: group for group in real_tree.groups}
     # HOV-01 explicitly registers the shared CLI; this is not arbitrary
@@ -4098,6 +4111,10 @@ def test_pr_ci_real_a12_component_can_select_narrow_test_files(pr_ci_module, rea
     assert "src/ai_commerce/cli.py" in v21.affected_paths
     assert "src/ai_commerce/cli.py" in by_name["observability"].consumers
     assert "tests/test_hov01_observability.py" in by_name["observability"].tests
+    # M4/M6/M7 have reviewed registrations of the same affected CLI.
+    for name in ("real01-a08-assisted", "real01-m6-audio-srt", "real01-package-bridge"):
+        assert name in real_tree.persisted_names
+        assert "src/ai_commerce/cli.py" in by_name[name].consumers
     expected_v21_tests = tuple(sorted({
         test for name in expected_v21_groups for test in by_name[name].tests
     }))
